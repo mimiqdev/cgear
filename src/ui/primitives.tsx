@@ -1,6 +1,21 @@
 import type { JSX, StyleProp, ViewStyle } from "nsh";
 import { Image, Text, View } from "nsh";
-import { Button as BaseButton, Input, Switch } from "nsh/base";
+import {
+  Alert,
+  AlertDescription,
+  Badge,
+  type BadgeVariant,
+  Button,
+  type ButtonVariant as ShadcnButtonVariant,
+  Card,
+  CardContent,
+  Field,
+  FieldDescription,
+  FieldLabel,
+  Input,
+  Switch,
+  Textarea,
+} from "nsh-shadcn";
 
 import type { Tone } from "./logic";
 
@@ -8,7 +23,21 @@ const CHEVRON_DOWN_ICON =
   "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E";
 
 export type ButtonVariant = "primary" | "secondary" | "ghost" | "danger";
-export type ButtonSize = "xs" | "sm" | "md";
+export type ButtonSize = "xs" | "sm" | "md" | "lg";
+
+function mapButtonVariant(variant: ButtonVariant | undefined): ShadcnButtonVariant {
+  switch (variant) {
+    case "primary":
+      return "default";
+    case "danger":
+      return "destructive";
+    case "ghost":
+      return "ghost";
+    case "secondary":
+    case undefined:
+      return "outline";
+  }
+}
 
 export interface UiButtonProps {
   variant?: ButtonVariant;
@@ -26,42 +55,65 @@ export interface UiButtonProps {
 }
 
 export function UiButton(props: UiButtonProps) {
+  const isDisabled = () => Boolean(props.disabled || props.busy);
   return (
-    <BaseButton
-      disabled={props.disabled || props.busy}
-      busy={props.busy}
-      selected={props.selected}
+    <Button
+      variant={mapButtonVariant(props.variant)}
+      size={props.size === "lg" ? "lg" : props.size === "xs" ? "xs" : "sm"}
+      label={props.label}
+      disabled={isDisabled()}
       accessibilityLabel={props.accessibilityLabel}
+      accessibilityState={{
+        selected: props.selected,
+        busy: props.busy,
+        disabled: isDisabled(),
+      }}
       onPress={props.onPress}
       style={props.style}
       testID={props.testID}
-      class="flex-row items-center justify-center gap-1.5 rounded-md border font-medium transition active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-40"
+      class="flex-row items-center justify-center rounded-md border font-medium transition active:opacity-80 disabled:opacity-40"
       classList={{
-        "h-6 px-2 text-xs": props.size === "xs",
-        "h-7 px-2.5 text-xs": props.size === "sm",
-        "h-8 px-3 text-sm": props.size === "md" || props.size === undefined,
-        "border-transparent bg-primary text-primary-foreground hover:bg-primary/90":
-          props.variant === "primary",
-        "border-red-600/20 bg-red-600 text-white hover:bg-red-700 dark:border-red-400/30 dark:bg-red-500 dark:hover:bg-red-400":
+        "h-6 gap-1 px-2 text-xs": props.size === "xs",
+        "h-7 gap-1.5 px-2.5 text-xs": props.size === "sm",
+        "h-8 gap-1.5 px-3 text-sm": props.size === "md" || props.size === undefined,
+        "h-9 gap-2 px-4 text-sm": props.size === "lg",
+        "font-mono": props.mono === true,
+        "border-transparent":
+          props.variant === "primary" ||
+          props.variant === "ghost" ||
           props.variant === "danger",
-        "border-transparent bg-transparent text-muted-foreground hover:bg-accent/80 hover:text-foreground":
-          props.variant === "ghost",
-        "border-border/70 bg-background text-foreground hover:bg-accent/80 hover:text-accent-foreground":
-          props.variant === "secondary" || props.variant === undefined,
+        "border-border/70":
+          (props.variant === "secondary" || props.variant === undefined) &&
+          props.selected !== true,
+        "border-border bg-accent text-accent-foreground":
+          props.selected === true &&
+          props.variant !== "primary" &&
+          props.variant !== "danger",
       }}
     >
-      <View class="flex-row items-center justify-center gap-1.5">
-        <If when={props.label}>
-          {(label) => (
-            <Text class="truncate" classList={{ "font-mono": props.mono === true }}>
-              {label()}
-            </Text>
-          )}
-        </If>
-        {props.children}
-      </View>
-    </BaseButton>
+      <If when={props.children !== undefined}>
+        <View class="flex-row items-center justify-center gap-1.5">
+          {props.children}
+        </View>
+      </If>
+    </Button>
   );
+}
+
+function mapBadgeVariant(tone: Tone | undefined): BadgeVariant {
+  switch (tone) {
+    case "accent":
+      return "default";
+    case "danger":
+      return "destructive";
+    case "info":
+    case "success":
+    case "warning":
+      return "outline";
+    case "neutral":
+    case undefined:
+      return "secondary";
+  }
 }
 
 export interface UiBadgeProps {
@@ -73,10 +125,13 @@ export interface UiBadgeProps {
 
 export function UiBadge(props: UiBadgeProps) {
   return (
-    <View
+    <Badge
+      label={props.label}
+      variant={mapBadgeVariant(props.tone)}
       testID={props.testID}
-      class="flex-row items-center rounded-full border px-1.5 py-0.5"
+      class="flex-row items-center rounded-full border px-1.5 py-0.5 text-xs font-medium leading-none"
       classList={{
+        "font-mono": props.mono === true,
         "border-border/80 bg-muted/70 text-muted-foreground":
           props.tone === undefined || props.tone === "neutral",
         "border-sky-500/25 bg-sky-500/12 text-sky-700 dark:border-sky-400/30 dark:text-sky-300":
@@ -89,14 +144,7 @@ export function UiBadge(props: UiBadgeProps) {
           props.tone === "danger",
         "border-primary/25 bg-primary/10 text-primary": props.tone === "accent",
       }}
-    >
-      <Text
-        class="text-xs font-medium leading-none"
-        classList={{ "font-mono": props.mono === true }}
-      >
-        {props.label}
-      </Text>
-    </View>
+    />
   );
 }
 
@@ -111,8 +159,13 @@ export function UiErrorBanner(props: UiErrorBannerProps) {
   return (
     <If when={props.message}>
       {(message) => (
-        <View
-          class="flex-row items-start gap-2 rounded-lg border px-2.5 py-2"
+        <Alert
+          variant={
+            props.tone === undefined || props.tone === "error"
+              ? "destructive"
+              : "default"
+          }
+          class="flex flex-row items-start gap-2 rounded-lg border px-2.5 py-2 text-xs"
           classList={{
             "border-red-500/30 bg-red-500/10 text-red-700 dark:border-red-400/30 dark:text-red-300":
               props.tone === undefined || props.tone === "error",
@@ -124,7 +177,17 @@ export function UiErrorBanner(props: UiErrorBannerProps) {
               props.tone === "success",
           }}
         >
-          <Text class="flex-1 text-xs leading-relaxed select-text">{message()}</Text>
+          <AlertDescription
+            description={message()}
+            class="flex flex-1 min-w-0 text-xs leading-relaxed select-text"
+            classList={{
+              "text-red-700 dark:text-red-300":
+                props.tone === undefined || props.tone === "error",
+              "text-amber-800 dark:text-amber-300": props.tone === "warning",
+              "text-sky-800 dark:text-sky-300": props.tone === "info",
+              "text-emerald-800 dark:text-emerald-300": props.tone === "success",
+            }}
+          />
           <If when={props.actionLabel && props.onAction}>
             <UiButton
               size="xs"
@@ -133,7 +196,7 @@ export function UiErrorBanner(props: UiErrorBannerProps) {
               onPress={() => props.onAction?.()}
             />
           </If>
-        </View>
+        </Alert>
       )}
     </If>
   );
@@ -154,26 +217,45 @@ export interface UiFieldProps {
 
 export function UiField(props: UiFieldProps) {
   return (
-    <View class="flex-1 gap-1 min-w-0">
-      <Text class="text-xs font-medium text-muted-foreground">{props.label}</Text>
-      <Input
-        testID={props.testID}
-        value={props.value}
-        onChange={({ value }) => props.onChange(value)}
-        onSubmit={() => props.onSubmit?.()}
-        placeholder={props.placeholder}
-        masked={props.masked}
-        multiline={props.multiline}
-        submitBehavior={props.multiline ? "newline" : "submit"}
-        autoCapitalize="none"
-        autoCorrect={false}
-        class="w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-sm text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
-        classList={{ "font-mono text-xs": props.mono === true }}
+    <Field class="flex-1 gap-1 min-w-0">
+      <FieldLabel
+        label={props.label}
+        class="text-xs font-medium text-muted-foreground"
       />
-      <If when={props.hint}>
-        {(hint) => <Text class="text-xs text-muted-foreground">{hint()}</Text>}
+      <If
+        when={props.multiline}
+        else={
+          <Input
+            testID={props.testID}
+            type={props.masked ? "password" : "text"}
+            value={props.value}
+            onChange={({ value }) => props.onChange(value)}
+            onSubmit={() => props.onSubmit?.()}
+            placeholder={props.placeholder}
+            class="h-8 w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-sm text-foreground placeholder:text-muted-foreground"
+            classList={{ "font-mono text-xs": props.mono === true }}
+          />
+        }
+      >
+        <Textarea
+          testID={props.testID}
+          value={props.value}
+          onChange={({ value }) => props.onChange(value)}
+          onSubmit={() => props.onSubmit?.()}
+          placeholder={props.placeholder}
+          class="min-h-16 w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-sm text-foreground placeholder:text-muted-foreground"
+          classList={{ "font-mono text-xs": props.mono === true }}
+        />
       </If>
-    </View>
+      <If when={props.hint}>
+        {(hint) => (
+          <FieldDescription
+            label={hint()}
+            class="mt-0 text-xs text-muted-foreground"
+          />
+        )}
+      </If>
+    </Field>
   );
 }
 
@@ -213,10 +295,8 @@ export function UiToggle(props: UiToggleProps) {
     <View class="flex-row items-center gap-2">
       <Switch
         checked={props.checked}
-        onChange={({ checked }) => props.onChange(checked)}
+        onCheckedChange={(e) => props.onChange(e.checked)}
         accessibilityLabel={props.accessibilityLabel ?? props.label}
-        trackClass="h-5 w-9 rounded-full border border-border bg-muted transition-colors checked:border-primary checked:bg-primary"
-        thumbClass="size-4 rounded-full bg-background shadow-sm translate-x-0.5 checked:translate-x-4 transition-transform"
       />
       <Text class="text-xs text-muted-foreground">{props.label}</Text>
     </View>
@@ -232,22 +312,24 @@ export interface UiStatProps {
 
 export function UiStat(props: UiStatProps) {
   return (
-    <View class="flex-1 gap-0.5 rounded-lg border border-border/80 bg-card px-3 py-2 shadow-sm">
-      <Text class="text-xs text-muted-foreground">{props.label}</Text>
-      <Text
-        class="text-sm font-semibold text-foreground"
-        classList={{
-          "font-mono": props.mono === true,
-          "text-foreground": props.tone === undefined || props.tone === "neutral",
-          "text-sky-700 dark:text-sky-300": props.tone === "info",
-          "text-emerald-700 dark:text-emerald-300": props.tone === "success",
-          "text-amber-700 dark:text-amber-300": props.tone === "warning",
-          "text-red-700 dark:text-red-300": props.tone === "danger",
-          "text-primary": props.tone === "accent",
-        }}
-      >
-        {props.value}
-      </Text>
-    </View>
+    <Card class="flex-1 gap-0 rounded-lg border-border/80 py-0 shadow-sm">
+      <CardContent class="gap-0.5 px-3 py-2">
+        <Text class="text-xs text-muted-foreground">{props.label}</Text>
+        <Text
+          class="text-sm font-semibold text-foreground"
+          classList={{
+            "font-mono": props.mono === true,
+            "text-foreground": props.tone === undefined || props.tone === "neutral",
+            "text-sky-700 dark:text-sky-300": props.tone === "info",
+            "text-emerald-700 dark:text-emerald-300": props.tone === "success",
+            "text-amber-700 dark:text-amber-300": props.tone === "warning",
+            "text-red-700 dark:text-red-300": props.tone === "danger",
+            "text-primary": props.tone === "accent",
+          }}
+        >
+          {props.value}
+        </Text>
+      </CardContent>
+    </Card>
   );
 }

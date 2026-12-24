@@ -1,7 +1,21 @@
-import { computed, effect, keymap, signal, Text, View } from "nsh";
-import { Button, Popover, Switch } from "nsh/base";
+import { cleanup, computed, effect, keymap, signal, Text, View } from "nsh";
+import {
+  Alert,
+  AlertDescription,
+  Badge,
+  Button,
+  Field,
+  FieldContent,
+  FieldDescription,
+  FieldLabel,
+  Popover,
+  PopoverContent,
+  Separator,
+  Switch,
+  toast,
+} from "nsh-shadcn";
 
-import { UiIcon, UiIconButton } from "./icons";
+import { UiIcon } from "./icons";
 import {
   NOTIFICATION_MODE_DESCRIPTIONS,
   NOTIFICATION_MODE_LABELS,
@@ -38,27 +52,27 @@ function permissionBadge(state: NotificationPermissionState): {
     case "granted":
       return {
         label: "Allowed",
-        toneClass: "text-emerald-700 dark:text-emerald-300",
+        toneClass: "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:border-emerald-400/30 dark:text-emerald-300",
       };
     case "denied":
       return {
         label: "Blocked",
-        toneClass: "text-red-700 dark:text-red-300",
+        toneClass: "border-red-500/30 bg-red-500/10 text-red-700 dark:border-red-400/30 dark:text-red-300",
       };
     case "insecure":
       return {
         label: "HTTPS required",
-        toneClass: "text-amber-700 dark:text-amber-300",
+        toneClass: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:border-amber-400/30 dark:text-amber-300",
       };
     case "unsupported":
       return {
         label: "Unavailable",
-        toneClass: "text-muted-foreground",
+        toneClass: "border-border/80 bg-muted/70 text-muted-foreground",
       };
     case "default":
       return {
         label: "Not asked",
-        toneClass: "text-muted-foreground",
+        toneClass: "border-border/80 bg-muted/70 text-muted-foreground",
       };
   }
 }
@@ -90,7 +104,6 @@ export function ThreadNotificationsControl(props: ThreadNotificationsControlProp
     };
   });
 
-
   const isActive = computed(
     () => props.preferences.mode !== "off" || props.preferences.inAppEnabled,
   );
@@ -99,21 +112,21 @@ export function ThreadNotificationsControl(props: ThreadNotificationsControlProp
     <Popover
       open={open()}
       onOpenChange={({ open: nextOpen }) => open.set(nextOpen)}
-      placement="top"
+      side="top"
       align="start"
-      offset={6}
-      popupClass="w-72 overflow-hidden rounded-xl border border-border/80 bg-popover p-2 text-popover-foreground shadow-xl"
-      style={{ maxWidth: 268 }}
+      sideOffset={6}
       trigger={
         <Button
+          variant="ghost"
+          size="icon-sm"
           testID="sidebar-toggle-notifications"
-          selected={isActive()}
+          accessibilityState={{ selected: isActive() }}
           accessibilityLabel={
             badgeCount() > 0
               ? `Notifications: ${NOTIFICATION_MODE_LABELS[props.preferences.mode]}, ${badgeCount()} unread`
               : `Notifications: ${NOTIFICATION_MODE_LABELS[props.preferences.mode]}`
           }
-          class="relative size-7 items-center justify-center rounded-md transition active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          class="relative size-7 items-center justify-center rounded-md transition active:opacity-80"
           classList={{
             "bg-accent text-foreground": isActive(),
             "bg-transparent hover:bg-accent/80": !isActive(),
@@ -128,19 +141,22 @@ export function ThreadNotificationsControl(props: ThreadNotificationsControlProp
             }
           />
           <If when={badgeCount() > 0}>
-            <View
+            <Badge
+              variant="destructive"
+              label={badgeCount() > 9 ? "9+" : String(badgeCount())}
               testID="sidebar-notifications-badge"
-              class="absolute -right-0.5 -top-0.5 min-w-3.5 h-3.5 items-center justify-center rounded-full bg-red-600 px-1"
-            >
-              <Text class="text-[9px] font-semibold leading-none text-white tabular-nums">
-                {badgeCount() > 9 ? "9+" : String(badgeCount())}
-              </Text>
-            </View>
+              class="absolute -right-0.5 -top-0.5 h-3.5 min-w-3.5 px-1 py-0 text-[9px] font-semibold leading-none tabular-nums"
+            />
           </If>
         </Button>
       }
     >
-      <NotificationOptions {...props} />
+      <PopoverContent
+        class="w-72 overflow-hidden rounded-xl border-border/80 p-2 shadow-xl"
+        style={{ maxWidth: 268 }}
+      >
+        <NotificationOptions {...props} />
+      </PopoverContent>
     </Popover>
   );
 }
@@ -183,128 +199,137 @@ export function NotificationOptions(props: Omit<ThreadNotificationsControlProps,
   };
 
   return (
-      <View class="gap-2" testID="notification-settings-popover">
-        <View class="flex-row items-center justify-between gap-2 px-1">
-          <View class="min-w-0 flex-row items-center gap-1.5">
-            <Text class="text-xs font-semibold text-foreground">Notifications</Text>
-            <Text class={`text-[10px] font-medium ${statusInfo().toneClass}`}>
-              {statusInfo().label}
-            </Text>
-          </View>
-          <If when={(props.pendingCount ?? 0) > 0 || (props.toastCount ?? 0) > 0}>
-            <Button
-              testID="notification-clear-all"
-              accessibilityLabel="Clear all notifications"
-              onPress={props.onClearAll}
-              class="rounded px-1.5 py-0.5 hover:bg-accent/80 active:opacity-80"
-            >
-              <Text class="text-[11px] text-muted-foreground">Clear</Text>
-            </Button>
-          </If>
+    <View class="gap-2" testID="notification-settings-popover">
+      <View class="flex-row items-center justify-between gap-2 px-1">
+        <View class="min-w-0 flex-row items-center gap-1.5">
+          <Text class="text-xs font-semibold text-foreground">Notifications</Text>
+          <Badge
+            variant="outline"
+            label={statusInfo().label}
+            class={`px-1.5 py-0 text-[10px] font-medium leading-tight ${statusInfo().toneClass}`}
+          />
         </View>
+        <If when={(props.pendingCount ?? 0) > 0 || (props.toastCount ?? 0) > 0}>
+          <Button
+            variant="ghost"
+            size="xs"
+            label="Clear"
+            testID="notification-clear-all"
+            accessibilityLabel="Clear all notifications"
+            onPress={props.onClearAll}
+            class="h-5 px-1.5 text-[11px] text-muted-foreground"
+          />
+        </If>
+      </View>
 
-        <View role="radiogroup" accessibilityLabel="Thread notification mode" class="gap-1">
-          <Each of={NOTIFICATION_MODES} key={(m) => m}>
-            {(mode) => {
-              const selected = computed(() => props.preferences.mode === mode());
-              return (
-                <Button
-                  role="radio"
-                  testID={`notification-mode-${mode()}`}
-                  disabled={busy()}
-                  selected={selected()}
-                  accessibilityState={{ checked: selected() }}
-                  accessibilityLabel={NOTIFICATION_MODE_LABELS[mode()]}
-                  onPress={() => handleModePress(mode())}
-                  class="flex-row items-start gap-2 rounded-lg border px-2 py-1.5 text-left transition active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-50"
+      <View role="radiogroup" accessibilityLabel="Thread notification mode" class="gap-1">
+        <Each of={NOTIFICATION_MODES} key={(m) => m}>
+          {(mode) => {
+            const selected = computed(() => props.preferences.mode === mode());
+            return (
+              <Button
+                variant="ghost"
+                role="radio"
+                testID={`notification-mode-${mode()}`}
+                disabled={busy()}
+                accessibilityState={{ checked: selected(), selected: selected() }}
+                accessibilityLabel={NOTIFICATION_MODE_LABELS[mode()]}
+                onPress={() => handleModePress(mode())}
+                class="h-auto w-full flex-row items-start justify-start gap-2 rounded-lg border px-2 py-1.5 text-left whitespace-normal transition active:opacity-80 disabled:opacity-50"
+                classList={{
+                  "border-primary/40 bg-primary/8": selected(),
+                  "border-transparent bg-transparent hover:bg-accent/60": !selected(),
+                }}
+              >
+                <View
+                  class="mt-0.5 size-3.5 shrink-0 items-center justify-center rounded-full border"
                   classList={{
-                    "border-primary/40 bg-primary/8": selected(),
-                    "border-transparent bg-transparent hover:bg-accent/60": !selected(),
+                    "border-primary bg-primary": selected(),
+                    "border-muted-foreground/40 bg-background": !selected(),
                   }}
                 >
-                  <View
-                    class="mt-0.5 size-3.5 shrink-0 items-center justify-center rounded-full border"
+                  <If when={selected()}>
+                    <View class="size-1.5 rounded-full bg-primary-foreground" />
+                  </If>
+                </View>
+                <View class="flex-1 min-w-0 gap-0.5">
+                  <Text
+                    class="text-xs font-medium"
                     classList={{
-                      "border-primary bg-primary": selected(),
-                      "border-muted-foreground/40 bg-background": !selected(),
+                      "text-foreground": selected(),
+                      "text-popover-foreground/90": !selected(),
                     }}
                   >
-                    <If when={selected()}>
-                      <View class="size-1.5 rounded-full bg-primary-foreground" />
-                    </If>
-                  </View>
-                  <View class="flex-1 min-w-0 gap-0.5">
-                    <Text
-                      class="text-xs font-medium"
-                      classList={{
-                        "text-foreground": selected(),
-                        "text-popover-foreground/90": !selected(),
-                      }}
-                    >
-                      {NOTIFICATION_MODE_LABELS[mode()]}
-                    </Text>
-                    <Text class="text-[11px] leading-tight text-muted-foreground">
-                      {NOTIFICATION_MODE_DESCRIPTIONS[mode()]}
-                    </Text>
-                  </View>
-                </Button>
-              );
-            }}
-          </Each>
-        </View>
-
-        <If when={showPermissionWarning() && inlineNotice() !== null}>
-          <View
-            role="alert"
-            testID="notification-permission-message"
-            class="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2 py-1.5"
-          >
-            <Text class="text-[11px] leading-snug text-amber-800 dark:text-amber-300">
-              {inlineNotice() ?? ""}
-            </Text>
-          </View>
-        </If>
-
-        <View class="border-t border-border/60 pt-2 gap-2 px-1">
-          <View class="flex-row items-center justify-between gap-2">
-            <View class="flex-1 min-w-0">
-              <Text class="text-xs font-medium text-foreground">In-app alerts</Text>
-              <Text class="text-[11px] text-muted-foreground">
-                Show banners for background threads.
-              </Text>
-            </View>
-            <Switch
-              testID="notification-in-app-toggle"
-              checked={props.preferences.inAppEnabled}
-              onChange={({ checked }) => props.onToggleInApp(checked)}
-              accessibilityLabel="Enable in-app notification banners"
-              trackClass="h-5 w-9 shrink-0 rounded-full border border-border bg-muted transition-colors checked:border-primary checked:bg-primary"
-              thumbClass="size-4 rounded-full bg-background shadow-sm translate-x-0.5 checked:translate-x-4 transition-transform"
-            />
-          </View>
-
-          <View class="flex-row items-center justify-between gap-2">
-            <View class="flex-1 min-w-0">
-              <Text class="text-xs font-medium text-foreground">Only when needed</Text>
-              <Text class="text-[11px] text-muted-foreground">
-                Mute desktop alerts and sounds for finished runs.
-              </Text>
-            </View>
-            <Switch
-              testID="notification-only-needed-toggle"
-              checked={props.preferences.onlyWhenNeeded}
-              onChange={({ checked }) => props.onToggleOnlyWhenNeeded(checked)}
-              accessibilityLabel="Only notify when attention is needed"
-              trackClass="h-5 w-9 shrink-0 rounded-full border border-border bg-muted transition-colors checked:border-primary checked:bg-primary"
-              thumbClass="size-4 rounded-full bg-background shadow-sm translate-x-0.5 checked:translate-x-4 transition-transform"
-            />
-          </View>
-        </View>
-
-        <Text class="px-1 text-[10px] leading-tight text-muted-foreground">
-          This device only. Settings sync is not yet connected.
-        </Text>
+                    {NOTIFICATION_MODE_LABELS[mode()]}
+                  </Text>
+                  <Text class="text-[11px] leading-tight text-muted-foreground">
+                    {NOTIFICATION_MODE_DESCRIPTIONS[mode()]}
+                  </Text>
+                </View>
+              </Button>
+            );
+          }}
+        </Each>
       </View>
+
+      <If when={showPermissionWarning() && inlineNotice() !== null}>
+        <Alert
+          testID="notification-permission-message"
+          class="flex flex-row rounded-lg border-amber-500/30 bg-amber-500/10 px-2 py-1.5"
+        >
+          <AlertDescription
+            description={inlineNotice() ?? ""}
+            class="flex min-w-0 flex-1 text-[11px] leading-snug text-amber-800 dark:text-amber-300"
+          />
+        </Alert>
+      </If>
+
+      <Separator class="bg-border/60" />
+
+      <View class="gap-2 px-1">
+        <Field orientation="horizontal" class="items-center justify-between gap-2">
+          <FieldContent class="gap-0 min-w-0">
+            <FieldLabel
+              label="In-app alerts"
+              class="text-xs font-medium text-foreground"
+            />
+            <FieldDescription
+              label="Show banners for background threads."
+              class="mt-0 text-[11px] leading-tight text-muted-foreground"
+            />
+          </FieldContent>
+          <Switch
+            testID="notification-in-app-toggle"
+            checked={props.preferences.inAppEnabled}
+            onCheckedChange={({ checked }) => props.onToggleInApp(checked)}
+            accessibilityLabel="Enable in-app notification banners"
+          />
+        </Field>
+
+        <Field orientation="horizontal" class="items-center justify-between gap-2">
+          <FieldContent class="gap-0 min-w-0">
+            <FieldLabel
+              label="Only when needed"
+              class="text-xs font-medium text-foreground"
+            />
+            <FieldDescription
+              label="Mute desktop alerts and sounds for finished runs."
+              class="mt-0 text-[11px] leading-tight text-muted-foreground"
+            />
+          </FieldContent>
+          <Switch
+            testID="notification-only-needed-toggle"
+            checked={props.preferences.onlyWhenNeeded}
+            onCheckedChange={({ checked }) => props.onToggleOnlyWhenNeeded(checked)}
+            accessibilityLabel="Only notify when attention is needed"
+          />
+        </Field>
+      </View>
+
+      <Text class="px-1 text-[10px] leading-tight text-muted-foreground">
+        This device only. Settings sync is not yet connected.
+      </Text>
+    </View>
   );
 }
 
@@ -314,62 +339,64 @@ export interface ThreadNotificationToastsProps {
   onDismiss: (toastId: string) => void;
 }
 
-function toastToneClass(kind: ThreadNotificationKind): string {
+function showNotificationToast(
+  kind: ThreadNotificationKind,
+  title: string,
+  options: {
+    description: string;
+    duration: null;
+    action: { label: string; onClick: () => void };
+  },
+): number {
   switch (kind) {
     case "completion":
-      return "bg-emerald-500";
+      return toast.success(title, options);
     case "failed":
-      return "bg-red-500";
+      return toast.error(title, options);
     case "approval":
     case "input":
-      return "bg-amber-500";
+      return toast.warning(title, options);
   }
 }
 
 export function ThreadNotificationToasts(props: ThreadNotificationToastsProps) {
-  return (
-    <If when={props.items.length > 0}>
-      <View
-        role="status"
-        testID="notification-toast-stack"
-        class="shrink-0 gap-1.5 border-t border-sidebar-border px-2 py-1.5"
-      >
-        <Each of={props.items} key={(item) => item.id}>
-          {(item) => (
-            <View
-              testID={`notification-toast-${item().threadId}`}
-              class="flex-row items-center gap-2 rounded-lg border border-border/80 bg-popover px-2 py-1.5 shadow-sm"
-            >
-              <View
-                class={`size-2 shrink-0 rounded-full ${toastToneClass(item().kind)}`}
-              />
-              <View class="flex-1 min-w-0">
-                <Text class="truncate text-[11px] font-semibold text-foreground">
-                  {item().title}
-                </Text>
-                <Text class="truncate text-[11px] text-muted-foreground">
-                  {item().body}
-                </Text>
-              </View>
-              <Button
-                testID={`notification-toast-open-${item().threadId}`}
-                accessibilityLabel={`Open thread ${item().body}`}
-                onPress={() => props.onOpen(item())}
-                class="h-6 shrink-0 items-center justify-center rounded-md border border-border/70 bg-background px-2 hover:bg-accent/80 active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
-              >
-                <Text class="text-[11px] font-medium text-foreground">Open</Text>
-              </Button>
-              <UiIconButton
-                icon="x"
-                size="xs"
-                accessibilityLabel={`Dismiss notification for ${item().body}`}
-                onPress={() => props.onDismiss(item().id)}
-                testID={`notification-toast-dismiss-${item().threadId}`}
-              />
-            </View>
-          )}
-        </Each>
-      </View>
-    </If>
-  );
+  const shownIds = new Map<string, number>();
+
+  effect(() => {
+    const items = props.items;
+    const currentIds = new Set<string>();
+    for (const item of items) {
+      currentIds.add(item.id);
+      if (shownIds.has(item.id)) continue;
+      const numericId = showNotificationToast(item.kind, item.title, {
+        description: item.body,
+        // Coordinator owns auto-dismiss timing for completion toasts and keeps
+        // failure/approval/input alerts open until dismissed or opened.
+        duration: null,
+        action: {
+          label: "Open",
+          onClick: () => {
+            shownIds.delete(item.id);
+            props.onOpen(item);
+          },
+        },
+      });
+      shownIds.set(item.id, numericId);
+    }
+    for (const [itemId, numericId] of shownIds) {
+      if (!currentIds.has(itemId)) {
+        toast.dismiss(numericId);
+        shownIds.delete(itemId);
+      }
+    }
+  });
+
+  cleanup(() => {
+    for (const numericId of shownIds.values()) {
+      toast.dismiss(numericId);
+    }
+    shownIds.clear();
+  });
+
+  return null;
 }

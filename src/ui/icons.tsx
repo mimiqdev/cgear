@@ -1,6 +1,6 @@
 import type { StyleProp, ViewStyle } from "nsh";
-import { Image, View } from "nsh";
-import { Button as BaseButton } from "nsh/base";
+import { Image } from "nsh";
+import { Button } from "nsh-shadcn";
 
 function svgDataUri(paths: string): string {
   const svg = `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'>${paths}</svg>`;
@@ -207,10 +207,15 @@ export function UiIconButton(props: UiIconButtonProps) {
   };
 
   return (
-    <BaseButton
+    <Button
+      variant={props.tone === "primary" ? "default" : "ghost"}
+      size={props.size === "xs" ? "icon-xs" : "icon-sm"}
       disabled={props.disabled}
-      selected={props.active}
       accessibilityLabel={props.accessibilityLabel}
+      accessibilityState={{
+        selected: props.active,
+        disabled: props.disabled,
+      }}
       onPress={props.onPress}
       style={props.style}
       testID={props.testID}
@@ -219,18 +224,15 @@ export function UiIconButton(props: UiIconButtonProps) {
         "size-6": props.size === "xs",
         "size-7": props.size === "sm" || props.size === undefined,
         "size-8": props.size === "md",
-        "bg-primary hover:bg-primary/90": props.tone === "primary",
         "hover:bg-red-500/10": props.tone === "danger",
         "bg-accent text-foreground": props.tone !== "primary" && props.active === true,
         "bg-transparent hover:bg-accent/80": props.tone !== "primary" && props.active !== true,
       }}
     >
-      <View class="items-center justify-center">
-        <Image
-          src={ICONS[props.icon]}
-          class={`shrink-0 ${props.size === "xs" ? "size-3" : "size-3.5"} ${iconToneClass()}`}
-        />
-      </View>
-    </BaseButton>
+      <Image
+        src={ICONS[props.icon]}
+        class={`shrink-0 ${props.size === "xs" ? "size-3" : "size-3.5"} ${iconToneClass()}`}
+      />
+    </Button>
   );
 }
