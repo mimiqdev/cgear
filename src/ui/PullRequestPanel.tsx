@@ -1545,6 +1545,9 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                       registry={props.registry}
                       pr={pr()}
                       revision={activityRevision()}
+                      linked={isForeignLinkedPr()}
+                      onLinkPress={handleDescriptionLinkPress}
+                      onScrollTopChange={handleScrollTopChange}
                     />
                   </View>
                 </If>

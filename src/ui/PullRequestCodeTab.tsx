@@ -1,12 +1,13 @@
 // Upstream reference: /tmp/t3code@739704f1
 // (apps/web/src/components/pullRequest/PullRequestCodeTab.tsx & DiffFileTree.tsx)
-import { cleanup, computed, effect, signal, Text, untracked, View } from "nsh";
+import { Clipboard, cleanup, computed, effect, Scroll, signal, Storage, Text, untracked, View } from "nsh";
 import {
   Button as BaseButton,
   DiffView,
   ResizablePanel,
   ResizablePanelGroup,
   Tree,
+  type DiffAnnotation,
   type DiffFile,
   type DiffLayout,
   type DiffViewRef,
@@ -18,6 +19,12 @@ import {
   AlertDescription,
   Badge,
   Button,
+  Card,
+  CardContent,
+  Checkbox,
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
   Empty,
   EmptyContent,
   EmptyDescription,
@@ -26,6 +33,7 @@ import {
   EmptyTitle,
   Input,
   Spinner,
+  toast,
 } from "nsh-shadcn";
 
 import type {
@@ -33,16 +41,20 @@ import type {
   PullRequestDiffFileStatus,
   PullRequestDiffResponse,
   PullRequestInfo,
+  PullRequestReviewThread,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { UiIcon, UiIconButton } from "./icons";
 import { describeError } from "./logic";
+import { TimelineMarkdown } from "./MarkdownExtensions";
 import { UiBadge, UiErrorBanner, UiTooltip } from "./primitives";
 import {
+  buildCombinedPatchLineMap,
   buildCombinedPullRequestPatch,
   buildPrDiffTree,
   filterDiffFiles,
   formatDiffFileStatus,
+  isTestChangedFile,
   parseUnifiedPatch,
   type PrDiffTreeNode,
 } from "./pullRequestDiff";
@@ -51,9 +63,34 @@ export interface PullRequestCodeTabProps {
   registry: ClientRegistry;
   pr: PullRequestInfo;
   revision: number;
+  linked?: boolean;
+  onLinkPress?: (url: string) => void;
+  onScrollTopChange?: (scrollTop: number) => void;
 }
 
 const DIFF_ROW_HEIGHT = 20;
+const VIEWED_STORAGE_PREFIX = "cgear:pr-viewed-files:v1:";
+
+async function readViewedSet(storageKey: string): Promise<ReadonlySet<string>> {
+  try {
+    const raw = await Storage.getItem(storageKey);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((entry): entry is string => typeof entry === "string"));
+  } catch {
+    return new Set();
+  }
+}
+
+async function writeViewedSet(storageKey: string, paths: ReadonlySet<string>): Promise<void> {
+  try {
+    if (paths.size === 0) await Storage.removeItem(storageKey);
+    else await Storage.setItem(storageKey, JSON.stringify([...paths]));
+  } catch {
+    // Ignore storage quota or restricted environments.
+  }
+}
 
 function diffFileStatusFallback(status: DiffFile["status"]): PullRequestDiffFileStatus {
   switch (status) {
@@ -86,12 +123,17 @@ function toNshTreeItems(nodes: readonly PrDiffTreeNode[]): TreeItem[] {
 
 export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
   const diff = signal<PullRequestDiffResponse | null>(null);
+  const reviewThreads = signal<PullRequestReviewThread[]>([]);
   const loading = signal(false);
   const error = signal<string | null>(null);
   const filterQuery = signal("");
   const splitView = signal(false);
   const wordWrapOverride = signal<boolean | null>(null);
+  const ignoreWhitespace = signal(false);
+  const hideTestFiles = signal(false);
+  const orphansOpen = signal(false);
   const collapsedPaths = signal<ReadonlySet<string>>(new Set());
+  const viewedPaths = signal<ReadonlySet<string>>(new Set());
   const fileTreeOpen = signal(false);
   const collapsedTreeDirs = signal<ReadonlySet<string>>(new Set());
   const selectedTreeId = signal<string | null>(null);
@@ -104,12 +146,16 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
     () =>
       `${props.pr.forge}:${props.pr.repo}:${props.pr.number}:${props.pr.headSha ?? ""}`,
   );
+  const viewedStorageKey = computed(
+    () => `${VIEWED_STORAGE_PREFIX}${props.pr.url}:${props.pr.headSha ?? ""}`,
+  );
   const scope = computed(() =>
     JSON.stringify([
       props.registry.activeEnvironmentId(),
       props.registry.activeThreadId(),
       prIdentity(),
       props.revision,
+      props.linked === true,
     ]),
   );
 
@@ -139,14 +185,32 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
     loading.set(true);
     error.set(null);
     try {
-      const response = await props.registry.fetchPullRequestDiff(
-        envId,
-        threadId,
-        props.pr,
-        request.signal,
-      );
+      const threadsPromise =
+        props.pr.forge === "github"
+          ? props.registry
+              .fetchPullRequestDiscussions(
+                envId,
+                threadId,
+                props.pr,
+                request.signal,
+                undefined,
+                undefined,
+                props.linked,
+              )
+              .catch(() => null)
+          : Promise.resolve(null);
+
+      const [response, discussionsPage] = await Promise.all([
+        props.registry.fetchPullRequestDiff(envId, threadId, props.pr, request.signal),
+        threadsPromise,
+      ]);
       if (!valid()) return;
       diff.set(response);
+      if (discussionsPage && discussionsPage.kind === "threads") {
+        reviewThreads.set(discussionsPage.threads);
+      } else {
+        reviewThreads.set([]);
+      }
     } catch (err) {
       if (!valid()) return;
       error.set(describeError(err));
@@ -164,10 +228,25 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
     if (identity !== previousIdentity) {
       previousIdentity = identity;
       diff.set(null);
+      reviewThreads.set([]);
       filterQuery.set("");
       collapsedPaths.set(new Set());
       collapsedTreeDirs.set(new Set());
       selectedTreeId.set(null);
+      viewedPaths.set(new Set());
+      const storageKey = viewedStorageKey();
+      untracked(() => {
+        void readViewedSet(storageKey).then((stored) => {
+          if (viewedStorageKey() !== storageKey || stored.size === 0) return;
+          viewedPaths.set(stored);
+          const nextCollapsed = new Set(collapsedPaths());
+          for (const filePath of stored) {
+            nextCollapsed.add(filePath);
+            diffViewRef?.collapseFile(filePath);
+          }
+          collapsedPaths.set(nextCollapsed);
+        });
+      });
     }
     if (key !== previousScope) {
       previousScope = key;
@@ -177,7 +256,16 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
   });
 
   const allFiles = computed(() => diff()?.files ?? []);
-  const filteredFiles = computed(() => filterDiffFiles(allFiles(), filterQuery()));
+  const testFileCount = computed(
+    () => allFiles().filter((file) => isTestChangedFile(file.path)).length,
+  );
+  const nonTestFiles = computed(() =>
+    hideTestFiles() ? allFiles().filter((file) => !isTestChangedFile(file.path)) : allFiles(),
+  );
+  const hiddenTestFileCount = computed(() =>
+    hideTestFiles() ? allFiles().length - nonTestFiles().length : 0,
+  );
+  const filteredFiles = computed(() => filterDiffFiles(nonTestFiles(), filterQuery()));
   const filesByPath = computed(() => {
     const map = new Map<string, PullRequestDiffFile>();
     for (const file of filteredFiles()) {
@@ -186,6 +274,39 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
     return map;
   });
   const combinedPatch = computed(() => buildCombinedPullRequestPatch(filteredFiles()));
+  const combinedLineMap = computed(() => buildCombinedPatchLineMap(filteredFiles()));
+
+  const anchoredAndOrphanThreads = computed(() => {
+    const lineMap = combinedLineMap();
+    const annotations: DiffAnnotation[] = [];
+    const threadsByAnnotationId = new Map<string, PullRequestReviewThread[]>();
+    const orphans: PullRequestReviewThread[] = [];
+
+    for (const thread of reviewThreads()) {
+      if (thread.isOutdated || !thread.line) {
+        orphans.push(thread);
+        continue;
+      }
+      const key = `${thread.path}:${thread.side}:${thread.line}`;
+      const diffLine = lineMap.get(key);
+      if (diffLine === undefined) {
+        orphans.push(thread);
+        continue;
+      }
+      const diffSide = thread.side === "left" ? "old" : "new";
+      const annId = `${diffSide}:${diffLine}`;
+      const existing = threadsByAnnotationId.get(annId);
+      if (existing) {
+        existing.push(thread);
+      } else {
+        threadsByAnnotationId.set(annId, [thread]);
+        annotations.push({ id: annId, side: diffSide, line: diffLine });
+      }
+    }
+
+    return { annotations, threadsByAnnotationId, orphans };
+  });
+
   const builtTree = computed(() => buildPrDiffTree(filteredFiles()));
   const treeItems = computed(() => toNshTreeItems(builtTree().items));
   const expandedTreeDirList = computed(() => {
@@ -201,13 +322,17 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
 
   const totalAdditions = computed(() => diff()?.totalAdditions ?? 0);
   const totalDeletions = computed(() => diff()?.totalDeletions ?? 0);
+  const viewedCount = computed(() => {
+    const viewed = viewedPaths();
+    return nonTestFiles().filter((file) => viewed.has(file.path)).length;
+  });
   const diffLayout = computed<DiffLayout>(() => (splitView() ? "split" : "unified"));
   const effectiveWordWrap = computed(() => {
     const override = wordWrapOverride();
     return override !== null ? override : !splitView();
   });
   const fileCountLabel = computed(() => {
-    const count = allFiles().length;
+    const count = nonTestFiles().length;
     return `${count} ${count === 1 ? "file" : "files"}`;
   });
 
@@ -217,6 +342,32 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
     const collapsed = collapsedPaths();
     return visible.every((file) => collapsed.has(file.path));
   });
+
+  const setFileViewed = (filePath: string, nextViewed: boolean) => {
+    const next = new Set(viewedPaths());
+    if (nextViewed) next.add(filePath);
+    else next.delete(filePath);
+    viewedPaths.set(next);
+    void writeViewedSet(viewedStorageKey(), next);
+
+    // Match T3 Code: marking a file Viewed automatically collapses it; unmarking expands it.
+    const nextCollapsed = new Set(collapsedPaths());
+    if (nextViewed) {
+      nextCollapsed.add(filePath);
+      diffViewRef?.collapseFile(filePath);
+    } else {
+      nextCollapsed.delete(filePath);
+      diffViewRef?.expandFile(filePath);
+    }
+    collapsedPaths.set(nextCollapsed);
+  };
+
+  const copyFilePath = (path: string) => {
+    void Clipboard.writeText(path).then(
+      () => toast.success("File path copied"),
+      () => toast.error("Failed to copy file path."),
+    );
+  };
 
   const toggleAllFiles = () => {
     const visible = filteredFiles();
@@ -278,11 +429,67 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
     }
   };
 
+  const renderAnnotation = (annotation: DiffAnnotation) => {
+    const threads = anchoredAndOrphanThreads().threadsByAnnotationId.get(annotation.id) ?? [];
+    if (threads.length === 0) return <View />;
+    return (
+      <View class="gap-2 bg-muted/20 px-3 py-2">
+        <Each of={threads} key={(thread) => thread.id}>
+          {(thread) => (
+            <Card
+              testID={`pr-code-inline-thread-${thread().id}`}
+              class="gap-0 overflow-hidden rounded-lg border-border/60 bg-background py-0 shadow-none"
+            >
+              <View class="flex-row items-center justify-between gap-2 bg-muted/30 px-2.5 py-1.5">
+                <View class="min-w-0 flex-row items-center gap-1.5">
+                  <Text class="text-xs font-medium text-foreground">
+                    {`@${thread().comments[0]?.author ?? "Unknown"}`}
+                  </Text>
+                  <If when={thread().isResolved}>
+                    <Badge
+                      variant="outline"
+                      label="Resolved"
+                      class="h-4 border-emerald-500/30 bg-emerald-500/10 px-1.5 text-[10px] text-emerald-700 dark:text-emerald-300"
+                    />
+                  </If>
+                </View>
+                <Text class="font-mono text-[10px] text-muted-foreground">
+                  {thread().line ? `L${thread().line}` : ""}
+                </Text>
+              </View>
+              <CardContent class="gap-2 px-2.5 py-2">
+                <Each of={thread().comments} key={(comment) => comment.id}>
+                  {(comment) => (
+                    <View class="gap-0.5">
+                      <If when={comment().id !== thread().comments[0]?.id}>
+                        <Text class="text-[11px] font-medium text-muted-foreground">
+                          {`@${comment().author}`}
+                        </Text>
+                      </If>
+                      <TimelineMarkdown
+                        markdown={comment().text}
+                        streaming={false}
+                        compact
+                        defaultRepo={props.pr.repo}
+                        onLinkPress={(url) => props.onLinkPress?.(url)}
+                      />
+                    </View>
+                  )}
+                </Each>
+              </CardContent>
+            </Card>
+          )}
+        </Each>
+      </View>
+    );
+  };
+
   const renderTreeItem = (entry: TreeEntry) => {
     const isFile = entry.id.startsWith("file:");
     const filePath = isFile ? entry.id.slice("file:".length) : null;
     const fileMeta = filePath !== null ? filesByPath().get(filePath) : undefined;
     const status = fileMeta ? formatDiffFileStatus(fileMeta.status) : null;
+    const isViewed = filePath !== null && viewedPaths().has(filePath);
     const isDirCollapsed = !isFile && collapsedTreeDirs().has(entry.id);
     const indentPx = entry.depth * 12;
 
@@ -314,7 +521,11 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
             <If when={status !== null}>
               <UiBadge label={status!.badge} tone={status!.tone} mono />
             </If>
-            <Text class="min-w-0 flex-1 truncate font-mono text-xs text-foreground">
+            <Text
+              class={`min-w-0 flex-1 truncate font-mono text-xs ${
+                isViewed ? "text-muted-foreground line-through" : "text-foreground"
+              }`}
+            >
               {entry.label}
             </Text>
             <If when={fileMeta !== undefined}>
@@ -344,6 +555,7 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
     );
     const additions = meta?.additions ?? diffFile.added;
     const deletions = meta?.deletions ?? diffFile.deleted;
+    const isViewed = viewedPaths().has(diffFile.path);
     const omittedLabel =
       meta?.patchOmitted === true
         ? "Diff omitted"
@@ -358,26 +570,43 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
     );
 
     return (
-      <BaseButton
-        testID={`pr-code-file-toggle-${diffFile.path}`}
-        accessibilityLabel={`${diffFile.collapsed ? "Expand" : "Collapse"} diff for ${diffFile.path}`}
-        onPress={() => {
-          selectedTreeId.set(`file:${diffFile.path}`);
-          diffViewRef?.toggleFile(diffFile.path);
-        }}
-        class="h-8 w-full flex-row items-center gap-2 border-y border-border/60 bg-muted/35 px-3 py-0 transition hover:bg-muted/55 active:opacity-80"
-      >
-        <UiIcon
-          name={diffFile.collapsed ? "chevronRight" : "chevronDown"}
-          class="size-3.5 shrink-0 tint-muted-foreground"
-        />
-        <UiBadge label={status.badge} tone={status.tone} mono />
-        <Text
-          testID={`pr-code-file-${diffFile.path}`}
-          class="flex-1 min-w-0 truncate text-xs font-mono text-foreground select-text"
+      <View class="h-8 w-full flex-row items-center gap-2 border-y border-border/60 bg-muted/35 px-2.5">
+        <BaseButton
+          testID={`pr-code-file-toggle-${diffFile.path}`}
+          accessibilityLabel={`${diffFile.collapsed ? "Expand" : "Collapse"} diff for ${diffFile.path}`}
+          onPress={() => {
+            selectedTreeId.set(`file:${diffFile.path}`);
+            diffViewRef?.toggleFile(diffFile.path);
+          }}
+          class="min-w-0 flex-1 flex-row items-center gap-2 py-1 transition hover:opacity-80"
         >
-          {displayPath}
-        </Text>
+          <UiIcon
+            name={diffFile.collapsed ? "chevronRight" : "chevronDown"}
+            class="size-3.5 shrink-0 tint-muted-foreground"
+          />
+          <UiBadge label={status.badge} tone={status.tone} mono />
+          <Text
+            testID={`pr-code-file-${diffFile.path}`}
+            class="min-w-0 flex-1 truncate text-xs font-mono text-foreground select-text"
+          >
+            {displayPath}
+          </Text>
+        </BaseButton>
+
+        <UiTooltip
+          text="Copy file path"
+          side="bottom"
+          trigger={
+            <UiIconButton
+              icon="copy"
+              size="xs"
+              accessibilityLabel={`Copy path ${diffFile.path}`}
+              onPress={() => copyFilePath(diffFile.path)}
+              testID={`pr-code-copy-path-${diffFile.path}`}
+            />
+          }
+        />
+
         <If when={omittedLabel !== null}>
           <Badge
             variant="outline"
@@ -385,6 +614,7 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
             class="h-4 shrink-0 px-1.5 text-[10px] font-normal text-muted-foreground"
           />
         </If>
+
         <View class="shrink-0 flex-row items-center gap-1.5">
           <If when={additions > 0 || deletions === 0}>
             <Text class="text-[11px] font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
@@ -397,14 +627,32 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
             </Text>
           </If>
         </View>
-      </BaseButton>
+
+        {/* T3 FileViewedToggle */}
+        <View class="shrink-0 flex-row items-center gap-1.5 pl-1">
+          <Checkbox
+            testID={`pr-code-file-viewed-${diffFile.path}`}
+            checked={isViewed}
+            onCheckedChange={({ checked }) => setFileViewed(diffFile.path, checked === true)}
+            accessibilityLabel={`Mark ${diffFile.path} as viewed`}
+            class="size-3.5"
+          />
+          <BaseButton
+            accessibilityLabel={`Toggle ${diffFile.path} viewed`}
+            onPress={() => setFileViewed(diffFile.path, !isViewed)}
+            class="py-0.5 transition hover:opacity-80"
+          >
+            <Text class="text-[11px] text-muted-foreground">Viewed</Text>
+          </BaseButton>
+        </View>
+      </View>
     );
   };
 
   return (
     <View class="flex-1 min-h-0 flex-col bg-background" testID="pr-code-tab">
       {/* T3 single-row Code toolbar */}
-      <View class="h-9 shrink-0 flex-row items-center justify-between gap-2 border-b border-border/60 px-3">
+      <View class="h-10 shrink-0 flex-row items-center justify-between gap-2 border-b border-border/60 px-4">
         <View class="min-w-0 flex-1 flex-row items-center gap-2">
           <Text class="shrink-0 text-xs text-muted-foreground tabular-nums">
             {diff() === null ? "Changed files" : fileCountLabel()}
@@ -419,6 +667,25 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
               </Text>
             </View>
           </If>
+          <If when={nonTestFiles().length > 0}>
+            <Text class="shrink-0 text-xs text-muted-foreground/60">·</Text>
+            <Text
+              testID="pr-code-viewed-count"
+              class="shrink-0 text-xs text-muted-foreground tabular-nums"
+            >
+              {`${viewedCount()} / ${nonTestFiles().length} viewed`}
+            </Text>
+          </If>
+          <If when={hiddenTestFileCount() > 0}>
+            <Button
+              testID="pr-code-hidden-tests"
+              size="xs"
+              variant="ghost"
+              label={`${hiddenTestFileCount()} test ${hiddenTestFileCount() === 1 ? "file" : "files"} hidden`}
+              class="h-6 px-1.5 text-xs text-primary hover:underline"
+              onPress={() => hideTestFiles.set(false)}
+            />
+          </If>
           <If when={filterQuery().trim() !== ""}>
             <Badge
               variant="secondary"
@@ -428,22 +695,56 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
           </If>
         </View>
 
-        <View class="shrink-0 flex-row items-center gap-0.5">
+        <View class="shrink-0 flex-row items-center gap-1">
           <UiTooltip
-            text={splitView() ? "Unified diff" : "Split diff"}
+            text={ignoreWhitespace() ? "Show whitespace changes" : "Hide whitespace changes"}
             side="bottom"
             trigger={
               <UiIconButton
-                icon="columns"
+                icon="pilcrow"
                 size="xs"
-                active={splitView()}
+                active={ignoreWhitespace()}
                 accessibilityLabel={
-                  splitView() ? "Switch to unified diff view" : "Switch to split diff view"
+                  ignoreWhitespace() ? "Show whitespace changes" : "Hide whitespace changes"
                 }
-                onPress={() => splitView.update((value) => !value)}
+                onPress={() => ignoreWhitespace.update((v) => !v)}
+                testID="pr-code-whitespace-toggle"
               />
             }
           />
+
+          {/* T3 Stacked | Split segmented toggle */}
+          <View class="flex-row items-center gap-0.5 rounded-md bg-muted/60 p-0.5">
+            <UiTooltip
+              text="Stacked diff view"
+              side="bottom"
+              trigger={
+                <UiIconButton
+                  icon="rows3"
+                  size="xs"
+                  active={!splitView()}
+                  accessibilityLabel="Stacked diff view"
+                  onPress={() => splitView.set(false)}
+                  testID="pr-code-layout-unified"
+                />
+              }
+            />
+            <UiTooltip
+              text="Split diff view"
+              side="bottom"
+              trigger={
+                <UiIconButton
+                  icon="columns"
+                  size="xs"
+                  active={splitView()}
+                  accessibilityLabel="Split diff view"
+                  onPress={() => splitView.set(true)}
+                  testID="pr-code-layout-split"
+                />
+              }
+            />
+          </View>
+
           <UiTooltip
             text={effectiveWordWrap() ? "Disable line wrapping" : "Enable line wrapping"}
             side="bottom"
@@ -460,6 +761,7 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
               />
             }
           />
+
           <If when={filteredFiles().length > 0}>
             <UiTooltip
               text={allCollapsed() ? "Expand all files" : "Collapse all files"}
@@ -475,6 +777,24 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
               }
             />
           </If>
+
+          <If when={testFileCount() > 0}>
+            <UiTooltip
+              text={hideTestFiles() ? "Show test files" : "Hide test files"}
+              side="bottom"
+              trigger={
+                <UiIconButton
+                  icon="flaskConicalOff"
+                  size="xs"
+                  active={hideTestFiles()}
+                  accessibilityLabel={hideTestFiles() ? "Show test files" : "Hide test files"}
+                  onPress={() => hideTestFiles.update((v) => !v)}
+                  testID="pr-code-hide-tests-toggle"
+                />
+              }
+            />
+          </If>
+
           <If when={allFiles().length > 0}>
             <UiTooltip
               text={fileTreeOpen() ? "Hide file tree" : "Show file tree"}
@@ -495,8 +815,58 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
         </View>
       </View>
 
+      {/* Unanchored / outdated review threads banner (T3 style) */}
+      <If when={anchoredAndOrphanThreads().orphans.length > 0}>
+        <View class="shrink-0 border-b border-border/60">
+          <Collapsible open={orphansOpen()} onOpenChange={({ open }) => orphansOpen.set(open)}>
+            <CollapsibleTrigger
+              testID="pr-code-orphans-toggle"
+              class="w-full flex-row items-center gap-1.5 px-4 py-2 text-xs text-muted-foreground transition hover:bg-muted/30"
+            >
+              <Text class="text-xs text-muted-foreground">
+                Conversations not on the current diff
+              </Text>
+              <UiIcon
+                name={orphansOpen() ? "chevronDown" : "chevronRight"}
+                class="size-3.5 shrink-0 tint-muted-foreground"
+              />
+              <Text class="text-xs tabular-nums text-muted-foreground">
+                {String(anchoredAndOrphanThreads().orphans.length)}
+              </Text>
+            </CollapsibleTrigger>
+            <CollapsibleContent>
+              <Scroll style={{ maxHeight: 200 }} contentClass="gap-2 px-4 pb-3">
+                <Each of={anchoredAndOrphanThreads().orphans} key={(thread) => thread.id}>
+                  {(thread) => (
+                    <Card class="gap-0 overflow-hidden rounded-lg border-border/60 bg-background py-0 shadow-none">
+                      <View class="flex-row items-center justify-between gap-2 bg-muted/25 px-2.5 py-1.5">
+                        <Text class="min-w-0 flex-1 truncate font-mono text-[11px] text-muted-foreground">
+                          {thread().path}
+                        </Text>
+                        <If when={thread().isOutdated}>
+                          <Badge
+                            variant="outline"
+                            label="Outdated"
+                            class="h-4 border-amber-500/30 bg-amber-500/10 px-1.5 text-[10px] text-amber-700 dark:text-amber-300"
+                          />
+                        </If>
+                      </View>
+                      <CardContent class="px-2.5 py-2">
+                        <Text class="text-xs text-foreground">
+                          {thread().comments[0]?.text ?? ""}
+                        </Text>
+                      </CardContent>
+                    </Card>
+                  )}
+                </Each>
+              </Scroll>
+            </CollapsibleContent>
+          </Collapsible>
+        </View>
+      </If>
+
       <If when={diff()?.truncated === true}>
-        <View class="shrink-0 border-b border-border/60 px-3 py-1.5">
+        <View class="shrink-0 border-b border-border/60 px-4 py-1.5">
           <Alert
             variant="default"
             icon="triangle-alert"
@@ -511,7 +881,7 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
       </If>
 
       <If when={error() !== null}>
-        <View class="shrink-0 border-b border-border/60 px-3 py-2">
+        <View class="shrink-0 border-b border-border/60 px-4 py-2">
           <UiErrorBanner
             message={error()}
             actionLabel="Retry"
@@ -558,7 +928,11 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
                   <EmptyMedia variant="icon" icon="search" />
                   <EmptyTitle title="No matching files" class="text-xs font-medium" />
                   <EmptyDescription
-                    description="No files match your filter."
+                    description={
+                      hiddenTestFileCount() > 0 && filterQuery().trim() === ""
+                        ? "All changed files are hidden test files."
+                        : "No files match your filter."
+                    }
                     class="text-xs"
                   />
                 </EmptyHeader>
@@ -566,8 +940,11 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
                   <Button
                     size="xs"
                     variant="outline"
-                    label="Clear filter"
-                    onPress={() => filterQuery.set("")}
+                    label={filterQuery().trim() !== "" ? "Clear filter" : "Show test files"}
+                    onPress={() => {
+                      if (filterQuery().trim() !== "") filterQuery.set("");
+                      else hideTestFiles.set(false);
+                    }}
                     class="h-6 px-2 text-xs"
                   />
                 </EmptyContent>
@@ -585,12 +962,16 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
                   }}
                   patch={combinedPatch()}
                   layout={diffLayout()}
+                  ignoreWhitespace={ignoreWhitespace()}
                   inline="wordAlt"
                   indicators="classic"
                   softWrap={effectiveWordWrap()}
                   fontSize={11}
                   lineHeight={DIFF_ROW_HEIGHT}
+                  annotations={anchoredAndOrphanThreads().annotations}
+                  renderAnnotation={renderAnnotation}
                   renderFileHeader={renderFileHeader}
+                  onScroll={({ offset }) => props.onScrollTopChange?.(offset.y)}
                   onFileToggle={({ file }) => {
                     const next = new Set(collapsedPaths());
                     if (file.collapsed) next.add(file.path);

@@ -333,3 +333,88 @@ export function buildPrDiffTree(files: readonly PullRequestDiffFile[]): BuiltPrD
     dirIds,
   };
 }
+
+// Ported from /tmp/t3code@739704f1 (packages/shared/src/changedFileKind.ts)
+const MOCK_NAME_RE = /(\.snap$|\.(mocks?|fixtures?|stubs?|fakes?)\.[^.]+$)/i;
+const MOCK_PREFIX_RE = /^([Mm]ocks?|[Ff]ixtures?|[Ss]tubs?|[Ff]akes?)([-_.A-Z]|$)/;
+const MOCK_DIRS = new Set([
+  "__fixtures__",
+  "__mocks__",
+  "__snapshots__",
+  "fakes",
+  "fixture",
+  "fixtures",
+  "mock",
+  "mocks",
+  "stubs",
+  "testdata",
+]);
+const TEST_NAME_RE =
+  /(\.(test|spec|e2e|eval|stories)\.[^.]+$|\.(test|spec)-d\.[cm]?[jt]sx?$|\.cy\.[cm]?[jt]sx?$|_(tests?|spec)\.[^.]+$|^test_.+\.py$|^tests\.(py|rs)$|^conftest\.py$|^(vitest|jest)\.setup\.[^.]+$)/i;
+const CLASS_TEST_NAME_RE = /(Tests?|Spec)\.(java|kt|kts|scala|groovy|cs|php|swift|m)$/;
+const STANDALONE_JS_TEST_RE = /^(test|spec)\.([cm]?[jt]s|[jt]sx)$/i;
+const TEST_DIRS = new Set([
+  "__tests__",
+  "__test__",
+  "cypress",
+  "e2e",
+  "evals",
+  "spec",
+  "specs",
+  "test",
+  "tests",
+]);
+
+export function isTestChangedFile(path: string): boolean {
+  const segments = path.split("/");
+  const name = segments.pop() ?? "";
+  const dirs = segments.map((segment) => segment.toLowerCase());
+  if (
+    MOCK_NAME_RE.test(name) ||
+    MOCK_PREFIX_RE.test(name) ||
+    dirs.some((dir) => MOCK_DIRS.has(dir))
+  ) {
+    return true;
+  }
+  return (
+    TEST_NAME_RE.test(name) ||
+    CLASS_TEST_NAME_RE.test(name) ||
+    STANDALONE_JS_TEST_RE.test(name) ||
+    dirs.some((dir) => TEST_DIRS.has(dir))
+  );
+}
+
+/**
+ * Maps `(filePath, side, 1-based file line number)` to the cumulative 0-based
+ * side index used by NSH `DiffView` annotations across a combined multi-file patch.
+ */
+export function buildCombinedPatchLineMap(
+  files: readonly PullRequestDiffFile[],
+): ReadonlyMap<string, number> {
+  const map = new Map<string, number>();
+  let oldCursor = 0;
+  let newCursor = 0;
+
+  for (const file of files) {
+    if (file.patchOmitted === true || typeof file.patch !== "string") continue;
+    const hunks = parseUnifiedPatch(file.patch);
+    for (const hunk of hunks) {
+      for (const line of hunk.lines) {
+        if (line.kind === "context") {
+          if (line.oldLine !== null) map.set(`${file.path}:left:${line.oldLine}`, oldCursor);
+          if (line.newLine !== null) map.set(`${file.path}:right:${line.newLine}`, newCursor);
+          oldCursor += 1;
+          newCursor += 1;
+        } else if (line.kind === "del") {
+          if (line.oldLine !== null) map.set(`${file.path}:left:${line.oldLine}`, oldCursor);
+          oldCursor += 1;
+        } else if (line.kind === "add") {
+          if (line.newLine !== null) map.set(`${file.path}:right:${line.newLine}`, newCursor);
+          newCursor += 1;
+        }
+      }
+    }
+  }
+
+  return map;
+}
