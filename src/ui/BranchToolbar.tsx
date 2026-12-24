@@ -24,6 +24,8 @@ import {
   PopoverContent,
   Separator,
   Spinner,
+  Tooltip,
+  TooltipContent,
 } from "nsh-shadcn";
 
 import type {
@@ -33,7 +35,7 @@ import type {
   GitRefKind,
   ThreadId,
 } from "../contracts";
-import type { ClientRegistry } from "../runtime";
+import { CommandRejectedError, type ClientRegistry } from "../runtime";
 import {
   branchListQueryKey,
   branchRefAccessibilityLabel,
@@ -42,6 +44,7 @@ import {
   branchRefUpstreamLabel,
   buildBranchListRequestOptions,
   canRequestBranchLoadMore,
+  canSwitchThreadToWorktree,
   filterBranchesForView,
   formatBranchLoadError,
   isCurrentLocalBranch,
@@ -55,6 +58,11 @@ import {
 import { UiIcon, UiIconButton } from "./icons";
 import { describeError, environmentById } from "./logic";
 import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
+import { WorktreeBaseDialog, type WorktreeTarget } from "./WorktreeBaseDialog";
+
+interface BranchWorktreeTarget extends WorktreeTarget {
+  readonly sourceThreadId: ThreadId;
+}
 
 export interface BranchToolbarProps {
   registry: ClientRegistry;
@@ -97,6 +105,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
   const imeComposing = signal(false);
   const newBranchOpen = signal(false);
   const newBranchName = signal("");
+  const worktreeTargets = signal<BranchWorktreeTarget[]>([]);
 
   let generation = 0;
   let contextEpoch = 0;
@@ -126,6 +135,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
     clearSearchTimer();
     clearFocusRestoreTimer();
     branchRowRefs.clear();
+    worktreeTargets.set([]);
     triggerRef = null;
     searchInputRef = null;
   });
@@ -158,6 +168,36 @@ export function BranchToolbar(props: BranchToolbarProps) {
 
   const isWorktree = computed(() => activeThread()?.workspace?.mode === "worktree");
   const workspaceModeLabel = computed(() => (isWorktree() ? "Worktree" : "Local"));
+  const canSwitchToWorktree = computed(() =>
+    canSwitchThreadToWorktree({
+      thread: activeThread(),
+      detail: detail(),
+      activeThreadId: threadId(),
+    }),
+  );
+  const worktreeContext = () =>
+    JSON.stringify([
+      props.registry.activeEnvironmentId(),
+      props.registry.activeProjectId(),
+      props.registry.activeThreadId(),
+    ]);
+  effect(() => {
+    const target = worktreeTargets()[0];
+    if (target && target.context !== worktreeContext()) worktreeTargets.set([]);
+  });
+  const openWorktreeDialog = () => {
+    const env = environmentId();
+    const thread = activeThread();
+    if (env === null || thread === null || !canSwitchToWorktree()) return;
+    worktreeTargets.set([
+      {
+        environmentId: env,
+        projectId: thread.projectId,
+        sourceThreadId: thread.id,
+        context: worktreeContext(),
+      },
+    ]);
+  };
 
   const currentBranch = computed(() =>
     resolveCurrentBranchName({
@@ -725,10 +765,36 @@ export function BranchToolbar(props: BranchToolbarProps) {
           </If>
 
           <If when={activeThread() !== null}>
-            <View class="shrink-0 flex-row items-center gap-1">
-              <UiIcon name="gitBranch" class="size-3 shrink-0 tint-muted-foreground" />
-              <Text class="text-xs text-muted-foreground">{workspaceModeLabel()}</Text>
-            </View>
+            <If
+              when={canSwitchToWorktree()}
+              else={
+                <View class="shrink-0 flex-row items-center gap-1">
+                  <UiIcon name="gitBranch" class="size-3 shrink-0 tint-muted-foreground" />
+                  <Text class="text-xs text-muted-foreground">{workspaceModeLabel()}</Text>
+                </View>
+              }
+            >
+              <Tooltip
+                side="top"
+                delayDuration={400}
+                trigger={
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    accessibilityLabel="Local workspace, switch to Worktree"
+                    onPress={openWorktreeDialog}
+                    testID="composer-workspace-mode"
+                    class="h-6 shrink-0 flex-row items-center gap-1 rounded-md px-1.5 text-xs font-normal text-muted-foreground transition hover:bg-accent/70 hover:text-foreground active:opacity-80"
+                  >
+                    <UiIcon name="gitBranch" class="size-3 shrink-0 tint-muted-foreground" />
+                    <Text class="text-xs text-muted-foreground">Local</Text>
+                    <UiIcon name="chevronDown" class="size-3 shrink-0 tint-muted-foreground" />
+                  </Button>
+                }
+              >
+                <TooltipContent text="Switch to Worktree" />
+              </Tooltip>
+            </If>
           </If>
         </View>
 
@@ -1062,6 +1128,49 @@ export function BranchToolbar(props: BranchToolbarProps) {
           </Popover>
         </If>
       </View>
+      <Each
+        of={worktreeTargets()}
+        key={(target) =>
+          JSON.stringify([target.environmentId, target.projectId, target.sourceThreadId])
+        }
+      >
+        {(target) => (
+          <WorktreeBaseDialog
+            registry={props.registry}
+            target={target()}
+            onClose={() => worktreeTargets.set([])}
+            onCreate={async (command) => {
+              const owner = target();
+              const current = () =>
+                worktreeTargets()[0] === owner && owner.context === worktreeContext();
+              if (!current()) return;
+              const receipt = await props.registry.dispatchCommand(owner.environmentId, command);
+              if (!current()) return;
+              if (receipt.status !== "accepted") {
+                throw new CommandRejectedError(null, receipt);
+              }
+              const unsentDraft = props.registry.getDraft(
+                owner.environmentId,
+                owner.sourceThreadId,
+              );
+              if (unsentDraft !== "") {
+                void props.registry
+                  .setDraft(owner.environmentId, command.threadId, unsentDraft)
+                  .catch(() => undefined);
+                void props.registry
+                  .clearDraft(owner.environmentId, owner.sourceThreadId)
+                  .catch(() => undefined);
+              }
+              worktreeTargets.set([]);
+              props.registry.selectEnvironmentProjectThread(
+                owner.environmentId,
+                owner.projectId,
+                command.threadId,
+              );
+            }}
+          />
+        )}
+      </Each>
     </If>
   );
 }

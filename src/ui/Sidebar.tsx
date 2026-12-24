@@ -1025,6 +1025,12 @@ export function Sidebar(props: SidebarProps) {
     void createThread(target.environmentId, target.projectId, "shared");
   };
 
+  const createGlobalWorktreeThread = () => {
+    const target = newThreadTarget();
+    if (target === null) return;
+    void createThread(target.environmentId, target.projectId, "worktree");
+  };
+
   const cycleTheme = () => {
     const next = nextTheme(theme());
     void props.registry.setTheme(next).catch((error) => {
@@ -2276,6 +2282,18 @@ export function Sidebar(props: SidebarProps) {
                         </If>
                       </Button>
                       <UiIconButton
+                        icon="gitBranch"
+                        size="xs"
+                        accessibilityLabel={`New worktree thread in ${item().project.title}`}
+                        onPress={() => {
+                          const target = item();
+                          scopeMenuOpen.set(false);
+                          projectScopeQuery.set("");
+                          void createThread(target.environmentId, target.project.id, "worktree");
+                        }}
+                        testID={`sidebar-scope-project-worktree-${item().project.id}`}
+                      />
+                      <UiIconButton
                         icon="settings"
                         size="xs"
                         accessibilityLabel={`Project settings for ${item().project.title}`}
@@ -2524,6 +2542,21 @@ export function Sidebar(props: SidebarProps) {
           onPress={createGlobalThread}
           testID="sidebar-new-thread"
         />
+        <Tooltip
+          side="bottom"
+          trigger={
+            <UiIconButton
+              icon="gitBranch"
+              size="sm"
+              disabled={newThreadTarget() === null}
+              accessibilityLabel="New worktree thread"
+              onPress={createGlobalWorktreeThread}
+              testID="sidebar-new-worktree-thread"
+            />
+          }
+        >
+          <TooltipContent text="New worktree thread" />
+        </Tooltip>
       </View>
 
       <If when={hasActiveScopeOrFilter()}>
@@ -2903,15 +2936,33 @@ export function Sidebar(props: SidebarProps) {
                       <EmptyTitle title="No active threads" class="text-xs font-medium text-muted-foreground" />
                     </EmptyHeader>
                     <EmptyContent>
-                      <UiButton
-                        size="xs"
-                        variant="secondary"
-                        label="New thread"
-                        accessibilityLabel="New thread"
-                        disabled={newThreadTarget() === null}
-                        onPress={createGlobalThread}
-                        testID="sidebar-empty-new-thread"
-                      />
+                      <View class="flex-row flex-wrap items-center justify-center gap-1.5">
+                        <UiButton
+                          size="xs"
+                          variant="secondary"
+                          label="New thread"
+                          accessibilityLabel="New thread"
+                          disabled={newThreadTarget() === null}
+                          onPress={createGlobalThread}
+                          testID="sidebar-empty-new-thread"
+                        />
+                        <Button
+                          variant="outline"
+                          size="xs"
+                          leading={
+                            <UiIcon
+                              name="gitBranch"
+                              class="size-3 shrink-0 tint-foreground"
+                            />
+                          }
+                          label="New worktree thread"
+                          accessibilityLabel="New worktree thread"
+                          disabled={newThreadTarget() === null}
+                          onPress={createGlobalWorktreeThread}
+                          testID="sidebar-empty-new-worktree-thread"
+                          class="h-6 gap-1 rounded-md border border-border/70 px-2 text-xs font-medium"
+                        />
+                      </View>
                     </EmptyContent>
                   </Empty>
                 </If>

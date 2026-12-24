@@ -51,6 +51,8 @@ import {
   computeSidebarFilterCounts,
   resolveEffectiveSnoozedUntil,
 } from "./sidebarSnooze";
+import { canSwitchThreadToWorktree } from "./branchToolbarLogic";
+import { canSteerQueuedRun } from "./composerQueue";
 
 const iso = "2026-01-01T10:00:00Z";
 
@@ -654,4 +656,164 @@ test("classifyNonUserTimelineMessage classifies non-user user_message items", ()
     icon: null,
     title: "Sent by C-Gear",
   });
+});
+
+test("empty non-worktree threads are eligible for Local to Worktree switching", () => {
+  const emptyShared = thread({
+    id: "t-empty",
+    title: "New thread",
+    workspace: { mode: "shared", backend: "git-worktree", rootPath: "/repo" },
+    itemCount: 0,
+    activeRunId: null,
+    latestRunId: null,
+  });
+
+  expect(
+    canSwitchThreadToWorktree({
+      thread: emptyShared,
+      detail: null,
+      activeThreadId: "t-empty",
+    }),
+  ).toBe(true);
+
+  expect(
+    canSwitchThreadToWorktree({
+      thread: emptyShared,
+      detail: { thread: { id: "t-empty" }, runs: [], items: [] },
+      activeThreadId: "t-empty",
+    }),
+  ).toBe(true);
+
+  expect(
+    canSwitchThreadToWorktree({
+      thread: thread({
+        id: "t-no-ws",
+        title: "New thread",
+        itemCount: 0,
+        activeRunId: null,
+        latestRunId: null,
+      }),
+      detail: null,
+      activeThreadId: "t-no-ws",
+    }),
+  ).toBe(true);
+
+  // Stale detail from a previously selected thread must not block switching.
+  expect(
+    canSwitchThreadToWorktree({
+      thread: emptyShared,
+      detail: { thread: { id: "t-other" }, runs: [{}], items: [{}] },
+      activeThreadId: "t-empty",
+    }),
+  ).toBe(true);
+
+  // Already a worktree thread.
+  const worktreeThread: ThreadShell = {
+    ...emptyShared,
+    workspace: { mode: "worktree", backend: "git-worktree", rootPath: "/wt", branch: "feat/x" },
+  };
+  expect(
+    canSwitchThreadToWorktree({
+      thread: worktreeThread,
+      detail: { thread: { id: "t-empty" }, runs: [], items: [] },
+      activeThreadId: "t-empty",
+    }),
+  ).toBe(false);
+
+  // Side chat threads cannot switch to worktree.
+  expect(
+    canSwitchThreadToWorktree({
+      thread: { ...emptyShared, sideChat: true },
+      detail: null,
+      activeThreadId: "t-empty",
+    }),
+  ).toBe(false);
+
+  // Threads with runs or items are ineligible.
+  expect(
+    canSwitchThreadToWorktree({
+      thread: { ...emptyShared, itemCount: 1 },
+      detail: null,
+      activeThreadId: "t-empty",
+    }),
+  ).toBe(false);
+  expect(
+    canSwitchThreadToWorktree({
+      thread: { ...emptyShared, activeRunId: "r1" },
+      detail: null,
+      activeThreadId: "t-empty",
+    }),
+  ).toBe(false);
+  expect(
+    canSwitchThreadToWorktree({
+      thread: { ...emptyShared, latestRunId: "r1" },
+      detail: null,
+      activeThreadId: "t-empty",
+    }),
+  ).toBe(false);
+  expect(
+    canSwitchThreadToWorktree({
+      thread: emptyShared,
+      detail: { thread: { id: "t-empty" }, runs: [{}], items: [] },
+      activeThreadId: "t-empty",
+    }),
+  ).toBe(false);
+  expect(
+    canSwitchThreadToWorktree({
+      thread: emptyShared,
+      detail: { thread: { id: "t-empty" }, runs: [], items: [{}] },
+      activeThreadId: "t-empty",
+    }),
+  ).toBe(false);
+
+  // Missing thread or activeThreadId.
+  expect(
+    canSwitchThreadToWorktree({ thread: null, detail: null, activeThreadId: "t-empty" }),
+  ).toBe(false);
+  expect(
+    canSwitchThreadToWorktree({ thread: emptyShared, detail: null, activeThreadId: null }),
+  ).toBe(false);
+});
+
+test("queued run Steer button visibility follows active steering capability and content", () => {
+  expect(
+    canSteerQueuedRun({
+      activeRunningRunId: "r-active",
+      supportsActiveSteering: true,
+      rawText: "Focus on the failing test",
+    }),
+  ).toBe(true);
+
+  expect(
+    canSteerQueuedRun({
+      activeRunningRunId: null,
+      supportsActiveSteering: true,
+      rawText: "Focus on the failing test",
+    }),
+  ).toBe(false);
+
+  expect(
+    canSteerQueuedRun({
+      activeRunningRunId: "r-active",
+      supportsActiveSteering: false,
+      rawText: "Focus on the failing test",
+    }),
+  ).toBe(false);
+
+  expect(
+    canSteerQueuedRun({
+      activeRunningRunId: "r-active",
+      supportsActiveSteering: true,
+      rawText: "   \n  ",
+    }),
+  ).toBe(false);
+
+  expect(
+    canSteerQueuedRun({
+      activeRunningRunId: "r-active",
+      supportsActiveSteering: true,
+      rawText: "See attached screenshot",
+      hasAttachments: true,
+    }),
+  ).toBe(false);
 });
