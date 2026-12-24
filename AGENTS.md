@@ -46,5 +46,6 @@ Choose the smallest relevant checks per change. For documentation, check the dif
 | `<Scroll class="flex-1">` inside `<Dialog>` requires definite `style={{ height }}` | `scripts/check-repo.mjs` (`dialog-flex-scroll-height`) |
 | Static HTML Web UI responses send `Cache-Control: no-cache` | `scripts/check-repo.mjs` (`web-html-no-cache`) |
 | `/api/rpc/dispatch` & `/api/peer/handoff/receive` raise Axum 2 MiB body limit | `scripts/check-repo.mjs` (`large-body-limit`) |
+| Organize & name tests by module/feature (never dev phases, waves, batches, slices, or ticket IDs) | `scripts/check-repo.mjs` (`no-phase-named-tests`) |
 | `src/contracts.ts` wire parity & UI type safety | `nsh check && nsh test` |
 | Rust workspace correctness & zero warnings | `cargo test --offline --workspace -- --test-threads=1` |

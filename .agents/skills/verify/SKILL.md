@@ -66,7 +66,7 @@ This optional mode needs Node-resolvable `playwright-core` and its Chromium. Set
 For deeper multi-host PeerLink / Handoff / PTY / Checkpoint proofs, also run:
 ```bash
 node scripts/verify-mvp.mjs
-node scripts/verify-p2-p3.mjs
+node scripts/verify-dual-host.mjs
 ```
 
 ## Evidence

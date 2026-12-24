@@ -483,7 +483,7 @@ test("separated storage never writes tokens to Storage and updates profile/crede
   expect((await loadLastSelection()).environmentId).toBeNull();
 });
 
-test("ClientRegistry with separated CredentialStore preserves A16 rollback, reload, and A17 recovery", async () => {
+test("ClientRegistry with separated CredentialStore preserves failed re-pair rollback, reload, and connection recovery", async () => {
   await Storage.clear();
   const originalFetch = globalThis.fetch;
   const originalConnect = RpcWebSocket.connect;

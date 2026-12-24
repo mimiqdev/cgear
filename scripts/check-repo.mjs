@@ -147,6 +147,90 @@ function rel(file) {
   }
 }
 
+// 6. Forbid development-phase, wave, batch, slice, or ticket names in test files and test names.
+{
+  const testFileBadName =
+    /(?:^|[_.-])(phase\d|stage\d|wave\d|batch\d|slice\d|p\d+[a-z]?|a\d{2,}|b\d{2,}|m\d+|v2)(?:[_.-]|$)|^smoke\.test\./i;
+  const rustTestFnBadName =
+    /(?:^|_)(phase\d|stage\d|waveo?\d|batch\d|slice\d|item\d+|p\d+[a-z]?|a\d{2,}|b\d{2,}|v2)(?:_|$)/i;
+  const tsTestTitleBadName =
+    /\b(phase\s*\d|stage\s*\d|wave\s*o?\d|batch\s*\d|slice\s*\d|item\s*\d+|p\d+[a-z]?|a\d{2,}|b\d{2,})\b/i;
+  const testBodyBadMarker =
+    /\b(phase[ _-]?\d|stage[ _-]?\d|wave[ _-]?o?\d|batch[ _-]?\d|slice[ _-]?\d|cgear-p\d)/i;
+
+  const rustFiles = walkFiles(path.join(REPO_ROOT, "crates"), [".rs"]);
+  const rustIntegrationTestFiles = rustFiles.filter((file) => rel(file).includes("/tests/"));
+  const tsTestFiles = walkFiles(path.join(REPO_ROOT, "src"), [".test.ts", ".test.tsx"]);
+  const verifyScripts = walkFiles(path.join(REPO_ROOT, "scripts"), [".mjs"]).filter((file) =>
+    path.basename(file).startsWith("verify-"),
+  );
+
+  for (const file of [...rustIntegrationTestFiles, ...tsTestFiles, ...verifyScripts]) {
+    const base = path.basename(file);
+    if (testFileBadName.test(base)) {
+      fail(
+        "no-phase-named-tests",
+        rel(file),
+        null,
+        `Test file \`${base}\` uses a development phase/wave/batch/ticket or catch-all name.`,
+        "Rename the test file after the module and functionality it verifies.",
+      );
+    }
+    const lines = fs.readFileSync(file, "utf8").split("\n");
+    lines.forEach((text, idx) => {
+      const m = text.match(testBodyBadMarker);
+      if (m) {
+        fail(
+          "no-phase-named-tests",
+          rel(file),
+          idx + 1,
+          `Found development-phase marker \`${m[0]}\` inside test file.`,
+          "Use module/feature names instead of development phase/wave/batch/slice markers in test files.",
+        );
+      }
+    });
+  }
+
+  const rustTestAttrRe = /#\[(?:tokio::)?test(?:\([^\]]*\))?\]/g;
+  for (const file of rustFiles) {
+    const content = fs.readFileSync(file, "utf8");
+    for (const match of content.matchAll(rustTestAttrRe)) {
+      const after = content.slice(match.index + match[0].length, match.index + match[0].length + 240);
+      const fnMatch = after.match(/^(?:\s*#\[[^\]]*\])*\s*(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z0-9_]+)/);
+      if (!fnMatch) continue;
+      const fnName = fnMatch[1];
+      if (rustTestFnBadName.test(fnName)) {
+        const line = content.slice(0, match.index).split("\n").length;
+        fail(
+          "no-phase-named-tests",
+          rel(file),
+          line,
+          `Rust test function \`${fnName}\` contains a development phase/wave/item/ticket marker.`,
+          "Rename the test function to describe the module behavior under test.",
+        );
+      }
+    }
+  }
+
+  const tsTestCallRe = /(?:^|[^\w$])(?:test|it|describe)\s*\(\s*(["'`])((?:\\.|(?!\1).)*)\1/gm;
+  for (const file of tsTestFiles) {
+    const content = fs.readFileSync(file, "utf8");
+    for (const match of content.matchAll(tsTestCallRe)) {
+      const title = match[2];
+      if (tsTestTitleBadName.test(title)) {
+        const line = content.slice(0, match.index).split("\n").length;
+        fail(
+          "no-phase-named-tests",
+          rel(file),
+          line,
+          `Test title \`${title}\` contains a development phase/slice/ticket marker.`,
+          "Rename the test title to describe the behavior under test.",
+        );
+      }
+    }
+  }
+}
+
 if (failures.length > 0) {
   console.error(`check-repo FAILED (${failures.length} issue${failures.length === 1 ? "" : "s"}):\n`);
   for (const f of failures) {
@@ -157,4 +241,4 @@ if (failures.length > 0) {
   process.exit(1);
 }
 
-console.log("✓ check-repo passed (5 structural checks, 0 violations)");
+console.log("✓ check-repo passed (6 structural checks, 0 violations)");

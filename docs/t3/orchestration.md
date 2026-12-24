@@ -56,9 +56,9 @@
 - `silent` 不承担唤醒责任。最后一个结果唤醒父线程后，若该轮仍未完成目标且没有其他待唤醒的子任务，恢复原有 Goal 迭代规则。正常回执仍逐条投递。
 - 这项判断只在父轮结束时执行。若用户在父线程空闲后取消最后一个子任务、改为静默或处置通知，这些操作本身不启动新一轮。
 
-[回归测试](../../crates/cgear-core/tests/restart_continuation_integration.rs)覆盖两个子任务依次返回、先于父轮完成、静默、完成标记、失败回执、处置与用户排队。2026-12-23 新增跨轮迟到结果测试，并将子任务重启恢复和失败处置用例扩展到两种唤醒策略。测试使用内存 SQLite 和模拟服务商。
+[回归测试](../../crates/cgear-core/tests/restart_continuation.rs)覆盖两个子任务依次返回、先于父轮完成、静默、完成标记、失败回执、处置与用户排队。2026-12-23 新增跨轮迟到结果测试，并将子任务重启恢复和失败处置用例扩展到两种唤醒策略。测试使用内存 SQLite 和模拟服务商。
 
-运行 `cargo test --offline -p cgear-core --test restart_continuation_integration --test phase2_resilience -- --test-threads=1` 通过 23 项。隔离 release 实例的 `node .agents/skills/verify/scripts/drive.mjs` 通过 12 项（本机证据 `2026-12-23T09-55-16-379Z`），其中验证了 Goal 重启续跑。真实多服务商回执及投递中途断电尚未实测。
+运行 `cargo test --offline -p cgear-core --test restart_continuation --test queue_history_and_compaction -- --test-threads=1` 通过 23 项（2026-12-23 原名 `restart_continuation_integration`、`phase2_resilience`）。隔离 release 实例的 `node .agents/skills/verify/scripts/drive.mjs` 通过 12 项（本机证据 `2026-12-23T09-55-16-379Z`），其中验证了 Goal 重启续跑。真实多服务商回执及投递中途断电尚未实测。
 
 ## 三种方向分别处理
 

@@ -476,7 +476,7 @@ test("registry pairAndConnect rejects incompatible protocolVersion without savin
   }
 });
 
-test("healthy wakeup probe resubscribes streams with committed cursors without duplicating terminals and preserves A42 dedup", async () => {
+test("healthy wakeup probe resubscribes streams with committed cursors without duplicating terminals and preserves stream sequence dedup", async () => {
   const originalConnect = RpcWebSocket.connect;
   const originalFetch = globalThis.fetch;
   const connections: FakeConnection[] = [];

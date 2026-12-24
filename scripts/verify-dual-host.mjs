@@ -1,12 +1,12 @@
 #!/usr/bin/env node
-// Real dual-host headless E2E acceptance test for Phase 2 + Phase 3 (Bootstrapping):
+// Real dual-host headless E2E acceptance test for workspace isolation and peer handoff:
 // Spawns TWO independent compiled `cgear-server` binaries (Host A & Host B) with
 // separate `--data-dir`s, separate real Git repos, and DISPLAY/WAYLAND_DISPLAY unset.
 // Verifies:
-// 1. Phase 2: Worktree thread creation -> isolated branch/checkout -> Remote FS read/write +
+// 1. Workspace: Worktree thread creation -> isolated branch/checkout -> Remote FS read/write +
 //    optimistic conflict detection -> VCS status/diff/stage/commit -> Checkpoint capture & rollback ->
 //    Unix PTY create/attach/command/detach/reattach buffered replay.
-// 2. Phase 3: Server-to-server `peer-pair` CLI -> fenced `linkOrigin` enforcement ->
+// 2. Peers & Handoff: Server-to-server `peer-pair` CLI -> fenced `linkOrigin` enforcement ->
 //    Cross-machine `/mcp` `delegate_task` (Host A -> Host B) -> `PeerThreadRelay` live read ->
 //    `ThreadHandoff` (`with-workspace`, carrying unpushed commit + dirty edit) A -> B ->
 //    Host A locked read-only, Host B adopts in `approval-required` with exact files & transcript ->
@@ -252,7 +252,7 @@ async function api(baseUrl, token, method, route, body) {
 }
 
 async function main() {
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "cgear-p2p3-e2e-"));
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "cgear-dual-host-e2e-"));
   const dataA = path.join(tmpRoot, "data-a");
   const dataB = path.join(tmpRoot, "data-b");
   const repoA = path.join(tmpRoot, "repo-a");
@@ -285,7 +285,7 @@ async function main() {
     const projA = projectsA[0].id;
     const projB = projectsB[0].id;
 
-    // --- PHASE 2: Worktree, Remote FS + Conflict, VCS, Checkpoint/Rollback, PTY ---
+    // --- Workspace: Worktree, Remote FS + Conflict, VCS, Checkpoint/Rollback, PTY ---
     const threadId = `thr_${crypto.randomUUID()}`;
     await api(urlA, authA.accessToken, "POST", "/api/rpc/dispatch", {
       commandId: `cmd_${crypto.randomUUID()}`,
@@ -334,7 +334,7 @@ async function main() {
     assert.ok(commit1.commitSha);
     // Main repoA must remain untouched!
     assert.equal(fs.readFileSync(path.join(repoA, "README.md"), "utf8"), "# Host A Repo\n");
-    console.log("2. Phase 2 Worktree + Remote FS (with conflict) + VCS stage/commit verified");
+    console.log("2. Worktree + Remote FS (with conflict) + VCS stage/commit verified");
 
     // Checkpoint capture & rollback
     const run1Id = `run_${crypto.randomUUID()}`;
@@ -364,7 +364,7 @@ async function main() {
     await api(urlA, authA.accessToken, "POST", `/api/threads/${threadId}/checkpoints/${run1Id}/rollback`);
     const afterRb = await api(urlA, authA.accessToken, "GET", `/api/threads/${threadId}/files/read?path=step1.txt`);
     assert.equal(afterRb.content, "v1", "checkpoint rollback restored file");
-    console.log("3. Phase 2 Checkpoint capture & safe rollback verified");
+    console.log("3. Checkpoint capture & safe rollback verified");
 
     // Unix PTY create -> attach -> run command -> detach -> reattach buffered output
     const term = await api(urlA, authA.accessToken, "POST", `/api/threads/${threadId}/terminals`, { cols: 80, rows: 24 });
@@ -383,9 +383,9 @@ async function main() {
     await wsA2.waitFor((f) => f.type === "terminalOutput" && f.terminalId === term.id && f.data.includes("CGEAR_PTY_OK"), 8000, "pty replay");
     wsA2.close();
     await api(urlA, authA.accessToken, "DELETE", `/api/threads/${threadId}/terminals/${term.id}`);
-    console.log("4. Phase 2 Remote Unix PTY + detach/reattach buffered replay verified");
+    console.log("4. Remote Unix PTY + detach/reattach buffered replay verified");
 
-    // --- PHASE 3: PeerLinks (peer-pair CLI), Cross-machine MCP delegate_task, PeerThreadRelay, ThreadHandoff A->B->A ---
+    // --- Peers & Handoff: PeerLinks (peer-pair CLI), Cross-machine MCP delegate_task, PeerThreadRelay, ThreadHandoff A->B->A ---
     const inviteOnB = JSON.parse(
       execFileSync(SERVER_BIN, ["--data-dir", dataB, "invite", "--json", "--label", "from-A", "--max-permission", "full-access"], { encoding: "utf8" }),
     );
@@ -416,7 +416,7 @@ async function main() {
         "--json",
       ], { encoding: "utf8" }),
     );
-    console.log("5. Phase 3 Bidirectional peer-pair CLI verified:", peerAtoB.id, "<->", peerBtoA.id);
+    console.log("5. Bidirectional peer-pair CLI verified:", peerAtoB.id, "<->", peerBtoA.id);
 
     // Cross-machine MCP delegate_task (Host A Pi -> Host B) + PeerThreadRelay live read
     const wsRelay = new TestWsClient(urlA, authA.accessToken);
@@ -455,7 +455,7 @@ async function main() {
     );
     assert.equal(relaySnap.message.detail.thread.id, remoteThreadId);
     wsRelay.close();
-    console.log("6. Phase 3 Cross-machine /mcp delegate_task + PeerThreadRelay verified:", remoteThreadId);
+    console.log("6. Cross-machine /mcp delegate_task + PeerThreadRelay verified:", remoteThreadId);
 
     // ThreadHandoff A -> B (`with-workspace`, carrying unpushed commit + dirty file!)
     await api(urlA, authA.accessToken, "POST", `/api/threads/${threadId}/files/write`, {
@@ -493,8 +493,8 @@ async function main() {
     const detailAReturned = await api(urlA, authA.accessToken, "GET", `/api/threads/${threadId}`);
     assert.equal(detailAReturned.thread.handoff?.status, "adopted", "Host A re-adopted thread");
     assert.equal(detailAReturned.thread.workspace?.rootPath, origWorktreePath, "Host A resumed original worktree");
-    console.log("7. Phase 3 ThreadHandoff A -> B (with-workspace) -> A (handback resuming worktree) verified");
-    console.log("\nALL PHASE 2 & PHASE 3 DUAL-HOST BOOTSTRAPPING CHECKS PASSED!");
+    console.log("7. ThreadHandoff A -> B (with-workspace) -> A (handback resuming worktree) verified");
+    console.log("\nALL DUAL-HOST WORKSPACE & PEER HANDOFF CHECKS PASSED!");
   } finally {
     srvA.kill("SIGTERM");
     srvB.kill("SIGTERM");

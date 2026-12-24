@@ -624,7 +624,7 @@ impl TestHarness {
         host_max_runtime_mode: RuntimeMode,
         extra: Option<(Arc<dyn ProviderAdapter>, &'static str)>,
     ) -> Self {
-        let dir = TempDir::new("cgear-phase1-approval-race");
+        let dir = TempDir::new("cgear-approval-race");
         let data_dir = dir.path().join("data");
         let project_dir = dir.path().join("workspace");
         std::fs::create_dir_all(&data_dir).expect("create data dir");
@@ -1594,7 +1594,7 @@ async fn disconnect_reconnect_replay_and_stale_retry_converge_single_delivery() 
 }
 
 #[tokio::test]
-async fn a18_scope_revocation_and_fenced_origin_during_approval_race() {
+async fn scope_revocation_and_fenced_origin_during_approval_race() {
     let h = TestHarness::start(RuntimeMode::Auto).await;
     let client_a = h
         .pair_client("auth-admin", default_scopes(), RuntimeMode::Auto)
@@ -1606,9 +1606,9 @@ async fn a18_scope_revocation_and_fenced_origin_during_approval_race() {
         .pair_client("auth-revoked", default_scopes(), RuntimeMode::Auto)
         .await;
 
-    let project_id = "proj-a18-race";
-    let thread_id = "thread-a18-race";
-    let native_id = "native-req-a18-4";
+    let project_id = "proj-scope-revocation-race";
+    let thread_id = "thread-scope-revocation-race";
+    let native_id = "native-req-scope-revocation-4";
     h.create_project_and_thread(&client_a, "pi", project_id, thread_id, "approval-required")
         .await;
     let pending = h.trigger_approval(&client_a, thread_id, native_id).await;

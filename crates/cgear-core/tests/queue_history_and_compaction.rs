@@ -209,8 +209,8 @@ async fn setup_project_and_thread(
         .dispatch(OrchestrationCommand::ProjectCreate {
             command_id: CommandId::generate(),
             project_id: project_id.clone(),
-            title: "Phase 2".to_owned(),
-            workspace_root: "/tmp/phase2".to_owned(),
+            title: "Queue History & Compaction".to_owned(),
+            workspace_root: "/tmp/queue-history".to_owned(),
             default_model_selection: Some(model_selection(provider, model)),
         })
         .await
@@ -1149,9 +1149,9 @@ async fn delegated_wake_policy_silent_skips_parent_wake_and_tracks_observation()
 }
 
 #[test]
-fn database_init_adds_phase2_columns_to_existing_schema() {
+fn database_init_adds_resilience_columns_to_existing_schema() {
     let dir = std::env::temp_dir().join(format!(
-        "cgear-phase2-upgrade-{}",
+        "cgear-schema-upgrade-{}",
         uuid::Uuid::new_v4()
     ));
     std::fs::create_dir_all(&dir).unwrap();
@@ -2017,7 +2017,7 @@ async fn maybe_idle_compact_honors_idle_window_and_pending_requests() {
 }
 
 #[tokio::test]
-async fn provider_session_persists_model_selection_and_cwd_for_a50() {
+async fn provider_session_persists_model_selection_and_cwd_for_resume() {
     let orch = make_orchestrator();
     let (_project_id, thread_id) = setup_project_and_thread(&orch, "mock", "m1").await;
     let session_id = cgear_contracts::SessionId::generate();
@@ -2244,7 +2244,7 @@ async fn cold_open_long_turn_retains_opening_user_message_and_jump_loads_deep_it
         .unwrap();
     }
 
-    // A46: Cold open MUST retain the opening UserMessage (101 items total) instead of chopping at 75.
+    // Cold open MUST retain the opening UserMessage (101 items total) instead of chopping at 75.
     let detail = orch.get_thread_detail(&thread_id).unwrap().unwrap();
     assert_eq!(detail.items.len(), 101);
     assert!(!detail.has_earlier_items);
@@ -2253,7 +2253,7 @@ async fn cold_open_long_turn_retains_opening_user_message_and_jump_loads_deep_it
         TurnItem::UserMessage { id, .. } if id.as_str() == "u_opening"
     ));
 
-    // B01: Jump-loading across >500 items reaches an early item in a single page.
+    // Jump-loading across >500 items reaches an early item in a single page.
     let (_p2, deep_thread) = setup_project_and_thread(&orch, "mock", "m1").await;
     {
         let mut db = orch.db().lock().unwrap();
@@ -2294,7 +2294,7 @@ async fn cold_open_long_turn_retains_opening_user_message_and_jump_loads_deep_it
     );
     assert!(jumped.has_earlier_items, "items 0..4 still remain earlier");
 
-    // P3 A46: When an unmatched turn is truncated to `max_items`, `encoded_bytes` must equal
+    // When an unmatched turn is truncated to `max_items`, `encoded_bytes` must equal
     // the exact sum of the retained items' serialized byte lengths.
     let mut tight_policy = INITIAL_THREAD_HISTORY_POLICY;
     tight_policy.max_items = 5;

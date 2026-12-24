@@ -26,7 +26,7 @@ fn make_orchestrator() -> Orchestrator {
         db,
         OrchestratorConfig {
             host_max_runtime_mode: RuntimeMode::FullAccess,
-            display_name: "wave-o2-test".to_owned(),
+            display_name: "session-context-test".to_owned(),
             ..Default::default()
         },
     )
@@ -46,8 +46,8 @@ async fn create_project(orch: &Orchestrator, instance_id: &str) -> ProjectId {
         .dispatch(OrchestrationCommand::ProjectCreate {
             command_id: CommandId::generate(),
             project_id: project_id.clone(),
-            title: "Wave O2".to_owned(),
-            workspace_root: "/tmp/wave-o2".to_owned(),
+            title: "Session Context".to_owned(),
+            workspace_root: "/tmp/session-context".to_owned(),
             default_model_selection: Some(model_selection(instance_id)),
         })
         .await
@@ -331,7 +331,7 @@ impl ProviderAdapter for RecordingAdapter {
 }
 
 #[tokio::test]
-async fn item1_developer_instructions_parent_child_and_custom_settings() {
+async fn developer_instructions_parent_child_and_custom_settings() {
     let parent_text = build_orchestration_instructions(false, Some("Always prefer Rust."));
     assert!(parent_text.starts_with("<cgear_instructions>"));
     assert!(parent_text.ends_with("</cgear_instructions>"));
@@ -423,7 +423,7 @@ async fn item1_developer_instructions_parent_child_and_custom_settings() {
 }
 
 #[tokio::test]
-async fn item9_provider_switch_clears_native_id_and_injects_context_handoff() {
+async fn provider_switch_clears_native_id_and_injects_context_handoff() {
     let orch = make_orchestrator();
     let registry = ProviderRegistry::new();
     let adapter_a = Arc::new(RecordingAdapter::new("inst-a", ProviderDriverKind::Antigravity));
@@ -491,7 +491,7 @@ async fn item9_provider_switch_clears_native_id_and_injects_context_handoff() {
 }
 
 #[tokio::test]
-async fn item10_forked_thread_injects_copied_history_on_first_turn_only() {
+async fn forked_thread_injects_copied_history_on_first_turn_only() {
     let orch = make_orchestrator();
     let registry = ProviderRegistry::new();
     let adapter = Arc::new(RecordingAdapter::new("inst-a", ProviderDriverKind::Pi));
@@ -555,7 +555,7 @@ async fn item10_forked_thread_injects_copied_history_on_first_turn_only() {
 }
 
 #[tokio::test]
-async fn item11_session_manager_recycles_on_runtime_mode_or_cwd_change() {
+async fn session_manager_recycles_on_runtime_mode_or_cwd_change() {
     let orch = make_orchestrator();
     let registry = ProviderRegistry::new();
     let adapter = Arc::new(RecordingAdapter::new("inst-a", ProviderDriverKind::Pi));
@@ -623,7 +623,7 @@ async fn item11_session_manager_recycles_on_runtime_mode_or_cwd_change() {
 }
 
 #[tokio::test]
-async fn item12_compact_digest_and_usage_limit_classifier_and_auto_retry() {
+async fn compact_digest_and_usage_limit_classifier_and_auto_retry() {
     // Classifier checks
     assert_eq!(
         classify_usage_limit_retry_secs("RESOURCE_EXHAUSTED retryDelay: 42s", Some("429")),
@@ -760,7 +760,7 @@ async fn item12_compact_digest_and_usage_limit_classifier_and_auto_retry() {
 }
 
 #[tokio::test]
-async fn item3_interrupt_timeout_force_closes_unresponsive_session() {
+async fn interrupt_timeout_force_closes_unresponsive_session() {
     let orch = make_orchestrator();
     let registry = ProviderRegistry::new();
     let adapter = Arc::new(

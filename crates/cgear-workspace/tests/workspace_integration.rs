@@ -787,7 +787,7 @@ fn git_init_pull_push_and_error_classification() {
         GitActionErrorKind::Other
     );
 
-    let temp = TestDir::new("phase1-sync");
+    let temp = TestDir::new("git-sync");
     let bare = temp.join("remote.git");
     fs::create_dir_all(&bare).unwrap();
     git(&bare, &["init", "--bare", "-q", "-b", "main"]);
@@ -855,7 +855,7 @@ fn git_init_pull_push_and_error_classification() {
 
 #[test]
 fn git_remote_branches_commits_and_scoped_diffs() {
-    let temp = TestDir::new("phase1-diff");
+    let temp = TestDir::new("git-diff");
     let bare = temp.join("remote.git");
     fs::create_dir_all(&bare).unwrap();
     git(&bare, &["init", "--bare", "-q", "-b", "main"]);

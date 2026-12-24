@@ -206,7 +206,7 @@ test("question request detection covers user-input and structured questions", ()
   ).toBe(false);
 });
 
-test("Phase 2/3 helpers format VCS, diff, checkpoints, bundles, and handoffs", () => {
+test("VCS, diff, checkpoint, bundle, and handoff helpers format workspace state", () => {
   expect(formatBytes(512)).toBe("512 B");
   expect(formatBytes(1536)).toBe("1.5 KiB");
   expect(formatBytes(MAX_HANDOFF_BUNDLE_BYTES)).toBe("50 MiB");
