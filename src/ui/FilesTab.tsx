@@ -108,6 +108,7 @@ import {
   formatFileConflictDiffSummary,
 } from "./filesConflict";
 import { UiIcon } from "./icons";
+import { UiTooltip } from "./primitives";
 import { describeError } from "./logic";
 
 export interface FilesTabProps {
@@ -2121,7 +2122,10 @@ export function FilesTab(props: FilesTabProps) {
               class="h-5 shrink-0 px-1.5 text-[11px]"
             />
           </If>
-          <Tooltip
+          <UiTooltip
+            text="Refresh files"
+            side="bottom"
+            align="end"
             trigger={
               <Button
                 variant="ghost"
@@ -2135,9 +2139,7 @@ export function FilesTab(props: FilesTabProps) {
                 testID="files-refresh"
               />
             }
-          >
-            <TooltipContent text="Refresh files" />
-          </Tooltip>
+          />
         </View>
 
         <View class="flex-row items-center gap-1">

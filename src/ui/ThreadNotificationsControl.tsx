@@ -16,6 +16,7 @@ import {
 } from "nsh-shadcn";
 
 import { UiIcon } from "./icons";
+import { UiTooltip } from "./primitives";
 import {
   NOTIFICATION_MODE_DESCRIPTIONS,
   NOTIFICATION_MODE_LABELS,
@@ -109,29 +110,34 @@ export function ThreadNotificationsControl(props: ThreadNotificationsControlProp
   );
   const badgeCount = computed(() => props.pendingCount);
   return (
-    <Popover
-      open={open()}
-      onOpenChange={({ open: nextOpen }) => open.set(nextOpen)}
+    <UiTooltip
+      text="Notifications"
       side="top"
-      align="start"
-      sideOffset={6}
+      open={open() ? false : null}
       trigger={
-        <View
-          role="button"
-          focusable
-          testID="sidebar-toggle-notifications"
-          accessibilityState={{ selected: isActive(), expanded: open() }}
-          accessibilityLabel={
-            badgeCount() > 0
-              ? `Notifications: ${NOTIFICATION_MODE_LABELS[props.preferences.mode]}, ${badgeCount()} unread`
-              : `Notifications: ${NOTIFICATION_MODE_LABELS[props.preferences.mode]}`
-          }
-          class="relative size-7 shrink-0 cursor-pointer items-center justify-center rounded-md transition active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
-          classList={{
-            "bg-accent text-foreground": isActive(),
-            "bg-transparent hover:bg-accent/80": !isActive(),
-          }}
-        >
+        <Popover
+          open={open()}
+          onOpenChange={({ open: nextOpen }) => open.set(nextOpen)}
+          side="top"
+          align="start"
+          sideOffset={6}
+          trigger={
+            <View
+              role="button"
+              focusable
+              testID="sidebar-toggle-notifications"
+              accessibilityState={{ selected: isActive(), expanded: open() }}
+              accessibilityLabel={
+                badgeCount() > 0
+                  ? `Notifications: ${NOTIFICATION_MODE_LABELS[props.preferences.mode]}, ${badgeCount()} unread`
+                  : `Notifications: ${NOTIFICATION_MODE_LABELS[props.preferences.mode]}`
+              }
+              class="relative size-7 shrink-0 cursor-pointer items-center justify-center rounded-md transition active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
+              classList={{
+                "bg-accent text-foreground": isActive(),
+                "bg-transparent hover:bg-accent/80 dark:hover:bg-accent/50": !isActive(),
+              }}
+            >
           <UiIcon
             name="bell"
             class={
@@ -157,7 +163,9 @@ export function ThreadNotificationsControl(props: ThreadNotificationsControlProp
       >
         <NotificationOptions {...props} />
       </PopoverContent>
-    </Popover>
+        </Popover>
+      }
+    />
   );
 }
 

@@ -13,6 +13,7 @@ import {
   Input,
   Switch,
   Textarea,
+  Tooltip,
 } from "nsh-shadcn";
 
 import type { Tone } from "./logic";
@@ -271,5 +272,32 @@ export function UiToggle(props: UiToggleProps) {
       />
       <Text class="text-xs text-muted-foreground">{props.label}</Text>
     </View>
+  );
+}
+
+export interface UiTooltipProps {
+  text: string;
+  side?: "top" | "bottom" | "left" | "right";
+  align?: "start" | "center" | "end";
+  delayDuration?: number;
+  sideOffset?: number;
+  open?: boolean | null;
+  trigger: JSX.Element;
+}
+
+export function UiTooltip(props: UiTooltipProps) {
+  return (
+    <Tooltip
+      open={props.open ?? null}
+      side={props.side ?? "top"}
+      align={props.align ?? "center"}
+      delayDuration={props.delayDuration ?? 400}
+      sideOffset={props.sideOffset ?? 0}
+      trigger={props.trigger}
+    >
+      <View class="z-50 w-fit rounded-md bg-foreground px-2.5 py-1 shadow-md">
+        <Text class="text-xs text-background">{props.text}</Text>
+      </View>
+    </Tooltip>
   );
 }

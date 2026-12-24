@@ -140,7 +140,7 @@ import {
   subscribeReviewSessionAnnotations,
   type ReviewSessionDraft,
 } from "./reviewSession";
-import { UiErrorBanner } from "./primitives";
+import { UiErrorBanner, UiTooltip } from "./primitives";
 
 export interface ChangesTabProps {
   registry: ClientRegistry;
@@ -3943,7 +3943,10 @@ export function ChangesTab(props: ChangesTabProps) {
               <Spinner class="size-3" />
             </If>
           </Button>
-          <Tooltip
+          <UiTooltip
+            text={newBranchOpen() ? "Cancel new branch" : "New branch"}
+            side="bottom"
+            align="end"
             trigger={
               <UiIconButton
                 icon="plus"
@@ -3959,9 +3962,7 @@ export function ChangesTab(props: ChangesTabProps) {
                 testID="vcs-new-branch-toggle"
               />
             }
-          >
-            <TooltipContent text={newBranchOpen() ? "Cancel new branch" : "New branch"} />
-          </Tooltip>
+          />
         </View>
 
         <If when={newBranchOpen()}>
@@ -4042,7 +4043,9 @@ export function ChangesTab(props: ChangesTabProps) {
               </Text>
             </Badge>
           </If>
-          <Tooltip
+          <UiTooltip
+            text={ignoreWhitespace() ? "Show whitespace" : "Ignore whitespace"}
+            side="bottom"
             trigger={
               <Button
                 size="xs"
@@ -4056,10 +4059,10 @@ export function ChangesTab(props: ChangesTabProps) {
                 class="h-6 px-1.5 font-mono text-xs"
               />
             }
-          >
-            <TooltipContent text={ignoreWhitespace() ? "Show whitespace" : "Ignore whitespace"} />
-          </Tooltip>
-          <Tooltip
+          />
+          <UiTooltip
+            text={splitView() ? "Unified diff" : "Split diff"}
+            side="bottom"
             trigger={
               <UiIconButton
                 icon="columns"
@@ -4072,10 +4075,11 @@ export function ChangesTab(props: ChangesTabProps) {
                 testID="diff-split-toggle"
               />
             }
-          >
-            <TooltipContent text={splitView() ? "Unified diff" : "Split diff"} />
-          </Tooltip>
-          <Tooltip
+          />
+          <UiTooltip
+            text={effectiveWrapText() ? "Disable wrap" : "Wrap lines"}
+            side="bottom"
+            align="end"
             trigger={
               <UiIconButton
                 icon="wrapText"
@@ -4093,10 +4097,11 @@ export function ChangesTab(props: ChangesTabProps) {
                 testID="vcs-wrap-toggle"
               />
             }
-          >
-            <TooltipContent text={effectiveWrapText() ? "Disable wrap" : "Wrap lines"} />
-          </Tooltip>
-          <Tooltip
+          />
+          <UiTooltip
+            text="Refresh changes"
+            side="bottom"
+            align="end"
             trigger={
               <UiIconButton
                 icon="refresh"
@@ -4107,9 +4112,7 @@ export function ChangesTab(props: ChangesTabProps) {
                 testID="vcs-refresh"
               />
             }
-          >
-            <TooltipContent text="Refresh changes" />
-          </Tooltip>
+          />
         </View>
 
         <If when={diffScope() === "branch_base"}>

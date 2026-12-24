@@ -34,6 +34,7 @@ import type {
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { UiIcon } from "./icons";
+import { UiTooltip } from "./primitives";
 import {
   connectionMeta,
   findModelInfoForSelection,
@@ -1197,26 +1198,32 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
   };
 
   return (
-    <Popover
-      open={open()}
-      onOpenChange={({ open: next }) => open.set(next)}
+    <UiTooltip
+      text="Thread details"
       side="bottom"
       align="end"
-      sideOffset={6}
+      open={open() ? false : null}
       trigger={
-        <View
-          role="button"
-          focusable
-          testID="header-thread-details"
-          accessibilityLabel="Toggle thread details panel"
-          accessibilityState={{ selected: open(), expanded: open() }}
-          class="size-7 shrink-0 cursor-pointer items-center justify-center rounded-md transition hover:bg-accent active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
-          classList={{ "bg-accent": open() }}
+        <Popover
+          open={open()}
+          onOpenChange={({ open: next }) => open.set(next)}
+          side="bottom"
+          align="end"
+          sideOffset={6}
+          trigger={
+            <View
+              role="button"
+              focusable
+              testID="header-thread-details"
+              accessibilityLabel="Toggle thread details panel"
+              accessibilityState={{ selected: open(), expanded: open() }}
+              class="size-7 shrink-0 cursor-pointer items-center justify-center rounded-md transition hover:bg-accent dark:hover:bg-accent/50 active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
+              classList={{ "bg-accent": open() }}
+            >
+              <UiIcon name="squareMenu" class="size-4 tint-muted-foreground" />
+            </View>
+          }
         >
-          <UiIcon name="squareMenu" class="size-4 tint-muted-foreground" />
-        </View>
-      }
-    >
       <PopoverContent class="w-80 overflow-hidden rounded-xl border-border/80 bg-popover p-0 text-popover-foreground shadow-xl">
         <View class="overflow-hidden">
           <View class="flex-row items-center justify-between border-b border-border/50 px-3 py-2">
@@ -1321,6 +1328,8 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
           </Scroll>
         </View>
       </PopoverContent>
-    </Popover>
+        </Popover>
+      }
+    />
   );
 }

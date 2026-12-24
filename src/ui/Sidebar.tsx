@@ -25,8 +25,6 @@ import {
   Separator,
   Spinner,
   toast,
-  Tooltip,
-  TooltipContent,
 } from "nsh-shadcn";
 
 import type {
@@ -80,7 +78,7 @@ import {
   type ThreadGroupDialogRequest,
   type ThreadGroupTarget,
 } from "./ThreadGroupDialog";
-import { UiButton, UiErrorBanner, UiField } from "./primitives";
+import { UiButton, UiErrorBanner, UiField, UiTooltip } from "./primitives";
 import {
   buildCrossGroupSameTitleHints,
   buildGroupedThreadRows,
@@ -2024,33 +2022,46 @@ export function Sidebar(props: SidebarProps) {
                 C-Gear
               </Text>
               <View class="shrink-0 flex-row items-center gap-0.5">
-                <Button
-                  ref={(el) => { backButton = el; }}
-                  variant="ghost"
-                  size="icon-xs"
-                  icon="arrow-left"
-                  testID="sidebar-nav-back"
-                  accessibilityLabel="Navigate back"
-                  disabled={!props.registry.canGoBack()}
-                  onPress={() => navigate(true)}
-                  class="size-6 rounded-md text-muted-foreground hover:bg-sidebar-accent/80 hover:text-sidebar-foreground disabled:opacity-35"
+                <UiTooltip
+                  text="Back"
+                  side="bottom"
+                  trigger={
+                    <Button
+                      ref={(el) => { backButton = el; }}
+                      variant="ghost"
+                      size="icon-xs"
+                      icon="arrow-left"
+                      testID="sidebar-nav-back"
+                      accessibilityLabel="Navigate back"
+                      disabled={!props.registry.canGoBack()}
+                      onPress={() => navigate(true)}
+                      class="size-6 rounded-md text-muted-foreground hover:bg-sidebar-accent/80 hover:text-sidebar-foreground disabled:opacity-35"
+                    />
+                  }
                 />
-                <Button
-                  ref={(el) => { forwardButton = el; }}
-                  variant="ghost"
-                  size="icon-xs"
-                  icon="arrow-right"
-                  testID="sidebar-nav-forward"
-                  accessibilityLabel="Navigate forward"
-                  disabled={!props.registry.canGoForward()}
-                  onPress={() => navigate(false)}
-                  class="size-6 rounded-md text-muted-foreground hover:bg-sidebar-accent/80 hover:text-sidebar-foreground disabled:opacity-35"
+                <UiTooltip
+                  text="Forward"
+                  side="bottom"
+                  trigger={
+                    <Button
+                      ref={(el) => { forwardButton = el; }}
+                      variant="ghost"
+                      size="icon-xs"
+                      icon="arrow-right"
+                      testID="sidebar-nav-forward"
+                      accessibilityLabel="Navigate forward"
+                      disabled={!props.registry.canGoForward()}
+                      onPress={() => navigate(false)}
+                      class="size-6 rounded-md text-muted-foreground hover:bg-sidebar-accent/80 hover:text-sidebar-foreground disabled:opacity-35"
+                    />
+                  }
                 />
               </View>
             </View>
             <View class="shrink-0 flex-row items-center gap-0.5">
               <If when={defaultEnvId() !== null}>
-                <Tooltip
+                <UiTooltip
+                  text="Add project"
                   side="bottom"
                   trigger={
                     <Button
@@ -2066,13 +2077,13 @@ export function Sidebar(props: SidebarProps) {
                       class="size-7 rounded-md text-muted-foreground hover:bg-accent/80 hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                     />
                   }
-                >
-                  <TooltipContent text="Add project" />
-                </Tooltip>
+                />
               </If>
               <If when={props.onCollapseSidebar !== undefined}>
-                <Tooltip
+                <UiTooltip
+                  text="Hide sidebar"
                   side="bottom"
+                  align="end"
                   trigger={
                     <UiIconButton
                       icon="panelLeft"
@@ -2082,9 +2093,7 @@ export function Sidebar(props: SidebarProps) {
                       testID="sidebar-collapse"
                     />
                   }
-                >
-                  <TooltipContent text="Hide sidebar" />
-                </Tooltip>
+                />
               </If>
             </View>
           </View>
@@ -2125,39 +2134,44 @@ export function Sidebar(props: SidebarProps) {
             />
           </If>
         </View>
-        <Popover
-          open={scopeMenuOpen()}
-          onOpenChange={({ open }) => {
-            scopeMenuOpen.set(open);
-            if (!open) projectScopeQuery.set("");
-          }}
-          placement="bottom"
-          align="start"
-          offset={6}
-          popupClass="w-72 overflow-hidden rounded-xl border border-border/80 bg-popover p-1.5 text-popover-foreground shadow-xl"
-          style={{ maxWidth: 268 }}
+        <UiTooltip
+          text="Filter projects and threads"
+          side="bottom"
+          open={scopeMenuOpen() ? false : null}
           trigger={
-            <View
-              ref={(el) => {
-                scopeTriggerRef = el;
+            <Popover
+              open={scopeMenuOpen()}
+              onOpenChange={({ open }) => {
+                scopeMenuOpen.set(open);
+                if (!open) projectScopeQuery.set("");
               }}
-              role="button"
-              focusable
-              accessibilityState={{
-                expanded: scopeMenuOpen(),
-                selected: hasActiveScopeOrFilter(),
-              }}
-              accessibilityLabel={
-                effectiveScopedProject() !== null
-                  ? `Project scope: ${effectiveScopedProject()!.project.title}`
-                  : "Filter projects and threads"
-              }
-              testID="sidebar-project-scope"
-              class="relative size-7 shrink-0 cursor-pointer items-center justify-center rounded-md transition hover:bg-accent active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
-              classList={{
-                "bg-accent text-foreground": hasActiveScopeOrFilter(),
-              }}
-            >
+              placement="bottom"
+              align="start"
+              offset={6}
+              popupClass="w-72 overflow-hidden rounded-xl border border-border/80 bg-popover p-1.5 text-popover-foreground shadow-xl"
+              style={{ maxWidth: 268 }}
+              trigger={
+                <View
+                  ref={(el) => {
+                    scopeTriggerRef = el;
+                  }}
+                  role="button"
+                  focusable
+                  accessibilityState={{
+                    expanded: scopeMenuOpen(),
+                    selected: hasActiveScopeOrFilter(),
+                  }}
+                  accessibilityLabel={
+                    effectiveScopedProject() !== null
+                      ? `Project scope: ${effectiveScopedProject()!.project.title}`
+                      : "Filter projects and threads"
+                  }
+                  testID="sidebar-project-scope"
+                  class="relative size-7 shrink-0 cursor-pointer items-center justify-center rounded-md transition hover:bg-accent dark:hover:bg-accent/50 active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
+                  classList={{
+                    "bg-accent text-foreground": hasActiveScopeOrFilter(),
+                  }}
+                >
               <UiIcon
                 name={effectiveScopedProject() !== null ? "folder" : "slidersHorizontal"}
                 class={
@@ -2537,17 +2551,27 @@ export function Sidebar(props: SidebarProps) {
               />
             </View>
           </View>
-        </Popover>
-        <UiIconButton
-          icon="squarePen"
-          size="sm"
-          disabled={newThreadTarget() === null}
-          accessibilityLabel="New thread"
-          onPress={createGlobalThread}
-          testID="sidebar-new-thread"
+            </Popover>
+          }
         />
-        <Tooltip
+        <UiTooltip
+          text="New thread"
           side="bottom"
+          trigger={
+            <UiIconButton
+              icon="squarePen"
+              size="sm"
+              disabled={newThreadTarget() === null}
+              accessibilityLabel="New thread"
+              onPress={createGlobalThread}
+              testID="sidebar-new-thread"
+            />
+          }
+        />
+        <UiTooltip
+          text="New worktree thread"
+          side="bottom"
+          align="end"
           trigger={
             <UiIconButton
               icon="gitBranch"
@@ -2558,9 +2582,7 @@ export function Sidebar(props: SidebarProps) {
               testID="sidebar-new-worktree-thread"
             />
           }
-        >
-          <TooltipContent text="New worktree thread" />
-        </Tooltip>
+        />
       </View>
 
       <If when={hasActiveScopeOrFilter()}>
@@ -3363,8 +3385,10 @@ export function Sidebar(props: SidebarProps) {
         class="h-9 shrink-0 border-t border-sidebar-border px-2 flex-row items-center gap-1"
       >
         <View class="shrink-0 flex-row items-center gap-0.5">
-          <Tooltip
+          <UiTooltip
+            text="Settings"
             side="top"
+            align="start"
             trigger={
               <UiIconButton
                 icon="settings"
@@ -3375,10 +3399,9 @@ export function Sidebar(props: SidebarProps) {
                 testID="open-settings"
               />
             }
-          >
-            <TooltipContent text="Settings" />
-          </Tooltip>
-          <Tooltip
+          />
+          <UiTooltip
+            text="Pair server"
             side="top"
             trigger={
               <UiIconButton
@@ -3389,9 +3412,7 @@ export function Sidebar(props: SidebarProps) {
                 testID="open-pairing"
               />
             }
-          >
-            <TooltipContent text="Pair server" />
-          </Tooltip>
+          />
           <ThreadNotificationsControl
             preferences={notificationPrefs()}
             permissionState={notificationPermission()}
@@ -3403,7 +3424,8 @@ export function Sidebar(props: SidebarProps) {
             onToggleOnlyWhenNeeded={(onlyWhenNeeded) => void notifications.update({ onlyWhenNeeded })}
             onClearAll={() => notificationCoordinator.clearAll()}
           />
-          <Tooltip
+          <UiTooltip
+            text={`Theme: ${theme()}`}
             side="top"
             trigger={
               <UiIconButton
@@ -3414,9 +3436,7 @@ export function Sidebar(props: SidebarProps) {
                 testID="sidebar-theme-toggle"
               />
             }
-          >
-            <TooltipContent text={`Theme: ${theme()}`} />
-          </Tooltip>
+          />
         </View>
       </View>
 
