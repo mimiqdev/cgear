@@ -29,7 +29,7 @@ use tracing::debug;
 
 use crate::models::{
     ANTIGRAVITY_DEFAULT_MODEL, CGEAR_MCP_BEARER_TOKEN_ENV, CGEAR_MCP_URL_ENV,
-    PermissionDisposition, antigravity_capabilities, antigravity_permission_disposition,
+    PermissionDisposition, antigravity_capabilities_for_version, antigravity_permission_disposition,
     antigravity_permission_mode, antigravity_session_mode, default_model_catalog,
     extract_model_catalog, extract_user_input_question, find_mode_config_option_id,
     find_model_config_option_id, find_thinking_config_option, is_antigravity_user_input_request,
@@ -40,7 +40,7 @@ use crate::rpc::{
     AcpIncomingEvent, AcpRpcConnection, AcpRpcError, DEFAULT_REQUEST_TIMEOUT,
     build_antigravity_acp_spawn_options, json_i32, json_str,
 };
-use crate::status::probe_status;
+use crate::status::{antigravity_steers_with_prompt, parse_antigravity_version, probe_version};
 
 const CLIENT_INFO_NAME: &str = "c-gear";
 const CLIENT_INFO_VERSION: &str = "0.1.0";
@@ -626,14 +626,151 @@ enum StreamKind {
     Reasoning,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SteerQueuedDecision {
+    None,
+    FinalizePriorReply,
+    Defer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SteerUpdateDecision {
+    None,
+    MarkReplyComplete,
+    FinalizeSubstantiveReply,
+    FinalizeReply,
+    ReleaseDeferred,
+}
+
+/// Port of T3 Code's `createAntigravityPromptSteerBoundary` (`AntigravityProtocol.ts`).
+/// Tracks `usage_update` reply boundaries so a prompt-steer starts a clean message segment
+/// instead of merging into a completed pre-steer reply.
+#[derive(Debug, Default)]
+struct AntigravityPromptSteerBoundary {
+    reply_open: bool,
+    answering_steer: bool,
+    reply_ends_in_text: bool,
+    answered_steer: bool,
+    awaiting_own_tool_call: bool,
+}
+
+impl AntigravityPromptSteerBoundary {
+    fn on_steer_queued(
+        &mut self,
+        previous_prompt_settled: bool,
+        has_pending_steers: bool,
+        has_assistant_reply: bool,
+    ) -> SteerQueuedDecision {
+        if !self.reply_open && !has_pending_steers && (has_assistant_reply || self.answered_steer) {
+            self.answering_steer = true;
+            return SteerQueuedDecision::FinalizePriorReply;
+        }
+        if self.reply_open || has_pending_steers || !previous_prompt_settled {
+            return SteerQueuedDecision::Defer;
+        }
+        self.answering_steer = true;
+        SteerQueuedDecision::None
+    }
+
+    fn on_usage_update(&mut self, has_pending_steers: bool) -> SteerUpdateDecision {
+        self.reply_open = false;
+        let answered = self.reply_ends_in_text;
+        self.reply_ends_in_text = false;
+        let previous_reply_complete = self.awaiting_own_tool_call && !answered;
+        self.awaiting_own_tool_call = answered;
+        if has_pending_steers {
+            return SteerUpdateDecision::MarkReplyComplete;
+        }
+        if previous_reply_complete {
+            return SteerUpdateDecision::FinalizeSubstantiveReply;
+        }
+        if !self.answering_steer || !answered {
+            return SteerUpdateDecision::None;
+        }
+        self.answering_steer = false;
+        self.answered_steer = true;
+        SteerUpdateDecision::FinalizeReply
+    }
+
+    fn on_chunk(
+        &mut self,
+        is_message_chunk: bool,
+        has_pending_steers: bool,
+        has_completed_pre_steer_reply: bool,
+    ) -> SteerUpdateDecision {
+        self.reply_open = true;
+        self.answered_steer = false;
+        if is_message_chunk {
+            self.reply_ends_in_text = true;
+        }
+        let previous_reply_complete = self.awaiting_own_tool_call;
+        self.awaiting_own_tool_call = false;
+        if !has_completed_pre_steer_reply || !has_pending_steers {
+            return if previous_reply_complete {
+                SteerUpdateDecision::FinalizeSubstantiveReply
+            } else {
+                SteerUpdateDecision::None
+            };
+        }
+        self.answering_steer = true;
+        SteerUpdateDecision::ReleaseDeferred
+    }
+
+    fn on_tool_update(
+        &mut self,
+        is_known_tool_call: bool,
+        has_pending_steers: bool,
+        has_completed_pre_steer_reply: bool,
+    ) -> SteerUpdateDecision {
+        if is_known_tool_call {
+            return SteerUpdateDecision::None;
+        }
+        self.reply_open = true;
+        self.answered_steer = false;
+        self.reply_ends_in_text = false;
+        self.awaiting_own_tool_call = false;
+        if !has_completed_pre_steer_reply || !has_pending_steers {
+            return SteerUpdateDecision::None;
+        }
+        self.answering_steer = true;
+        SteerUpdateDecision::ReleaseDeferred
+    }
+
+    fn on_permission_request(
+        &mut self,
+        is_known_tool_call: bool,
+        has_pending_steers: bool,
+        has_completed_pre_steer_reply: bool,
+    ) -> SteerUpdateDecision {
+        if is_known_tool_call {
+            return SteerUpdateDecision::None;
+        }
+        self.reply_open = true;
+        self.answered_steer = false;
+        self.awaiting_own_tool_call = false;
+        if !has_completed_pre_steer_reply || !has_pending_steers {
+            return SteerUpdateDecision::None;
+        }
+        self.answering_steer = true;
+        SteerUpdateDecision::ReleaseDeferred
+    }
+}
+
 struct ActiveTurnState {
     thread_id: ThreadId,
     run_id: RunId,
     interrupted: bool,
+    in_flight_prompts: usize,
+    pending_failure: Option<(String, Option<String>)>,
     current_stream: Option<(StreamKind, TurnItemId)>,
+    current_stream_has_text: bool,
     plan_item_id: Option<TurnItemId>,
     open_tools: HashMap<String, OpenToolCall>,
     usage: Option<TokenUsage>,
+    prompt_usage: Option<TokenUsage>,
+    steer_boundary: AntigravityPromptSteerBoundary,
+    pending_steers: usize,
+    has_completed_pre_steer_reply: bool,
 }
 
 impl ActiveTurnState {
@@ -642,11 +779,23 @@ impl ActiveTurnState {
             thread_id,
             run_id,
             interrupted: false,
+            in_flight_prompts: 1,
+            pending_failure: None,
             current_stream: None,
+            current_stream_has_text: false,
             plan_item_id: None,
             open_tools: HashMap::new(),
             usage: None,
+            prompt_usage: None,
+            steer_boundary: AntigravityPromptSteerBoundary::default(),
+            pending_steers: 0,
+            has_completed_pre_steer_reply: false,
         }
+    }
+
+    fn has_assistant_reply(&self) -> bool {
+        matches!(&self.current_stream, Some((StreamKind::Message, _)))
+            && self.current_stream_has_text
     }
 
     fn stream_item_id(&mut self, kind: StreamKind) -> TurnItemId {
@@ -657,11 +806,13 @@ impl ActiveTurnState {
         }
         let id = TurnItemId::generate();
         self.current_stream = Some((kind, id.clone()));
+        self.current_stream_has_text = false;
         id
     }
 
     fn break_stream(&mut self) {
         self.current_stream = None;
+        self.current_stream_has_text = false;
     }
 }
 
@@ -677,6 +828,7 @@ struct SessionState {
     applied_thought_level: Option<String>,
     pending_developer_instructions: Option<String>,
     prompt_capabilities: AcpPromptCapabilities,
+    steers_with_prompt: bool,
     active_turn: Option<ActiveTurnState>,
     pending_requests: HashMap<RequestId, PendingPermissionRequest>,
     closed_emitted: bool,
@@ -782,7 +934,7 @@ impl AcpSessionHandle {
                     } else {
                         None
                     },
-                    usage: turn.usage.take(),
+                    usage: turn.prompt_usage.take().or_else(|| turn.usage.take()),
                     completed_at: now,
                 });
             }
@@ -822,9 +974,140 @@ impl AcpSessionHandle {
     }
 }
 
+fn extract_initialize_version(init_response: &Value) -> Option<String> {
+    init_response
+        .pointer("/agentInfo/version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn add_token_usage(existing: Option<TokenUsage>, next: TokenUsage) -> TokenUsage {
+    match existing {
+        None => next,
+        Some(prev) => TokenUsage {
+            input_tokens: prev.input_tokens.saturating_add(next.input_tokens),
+            output_tokens: prev.output_tokens.saturating_add(next.output_tokens),
+            cache_read_tokens: prev.cache_read_tokens.saturating_add(next.cache_read_tokens),
+            cache_write_tokens: prev
+                .cache_write_tokens
+                .saturating_add(next.cache_write_tokens),
+            total_tokens: prev.total_tokens.saturating_add(next.total_tokens),
+        },
+    }
+}
+
+async fn rollback_failed_steer(
+    handle: &Arc<AcpSessionHandle>,
+    run_id: &RunId,
+    queued_deferred: bool,
+) {
+    let settle_args = {
+        let mut st = handle.state.lock().await;
+        if let Some(turn) = st.active_turn.as_mut()
+            && turn.run_id == *run_id
+        {
+            turn.in_flight_prompts = turn.in_flight_prompts.saturating_sub(1);
+            if queued_deferred {
+                turn.pending_steers = turn.pending_steers.saturating_sub(1);
+                if turn.pending_steers == 0 {
+                    turn.has_completed_pre_steer_reply = false;
+                }
+            }
+            if turn.in_flight_prompts == 0 {
+                if turn.interrupted {
+                    Some((None, None))
+                } else if let Some((msg, code)) = turn.pending_failure.take() {
+                    Some((Some(msg), code))
+                } else {
+                    Some((None, None))
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some((failure, code)) = settle_args {
+        handle
+            .settle_active_turn(Some(run_id), failure, code, true)
+            .await;
+    }
+}
+
+fn spawn_prompt_completion(
+    prompt_handle: Arc<AcpSessionHandle>,
+    run_id: RunId,
+    key: String,
+    rx: oneshot::Receiver<Result<Value, AcpRpcError>>,
+) {
+    tokio::spawn(async move {
+        let result = prompt_handle.conn.await_response(&key, rx).await;
+
+        // Drain all notifications that arrived before the prompt response.
+        prompt_handle.flush_event_pump().await;
+
+        let settle_args = {
+            let mut st = prompt_handle.state.lock().await;
+            let Some(turn) = st.active_turn.as_mut() else {
+                return;
+            };
+            if turn.run_id != run_id {
+                return;
+            }
+            turn.in_flight_prompts = turn.in_flight_prompts.saturating_sub(1);
+            let mut settle_now = false;
+            match result {
+                Ok(resp) => {
+                    let stop_reason = json_str(&resp, "stopReason").unwrap_or("end_turn");
+                    if let Some(usage) = parse_antigravity_usage(&resp) {
+                        turn.prompt_usage = Some(add_token_usage(turn.prompt_usage.take(), usage));
+                    }
+                    if stop_reason == "cancelled" {
+                        turn.interrupted = true;
+                        // Do not hang waiting on any companion steer prompt after cancellation.
+                        settle_now = true;
+                    }
+                }
+                Err(err) => {
+                    if !turn.interrupted {
+                        let code = match &err {
+                            AcpRpcError::Remote { code, .. } => code.map(|c| c.to_string()),
+                            _ => None,
+                        };
+                        turn.pending_failure
+                            .get_or_insert_with(|| (err.to_string(), code));
+                    }
+                }
+            }
+
+            if turn.in_flight_prompts == 0 || settle_now {
+                if turn.interrupted {
+                    Some((None, None))
+                } else if let Some((message, code)) = turn.pending_failure.take() {
+                    Some((Some(message), code))
+                } else {
+                    Some((None, None))
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some((failure, code)) = settle_args {
+            prompt_handle
+                .settle_active_turn(Some(&run_id), failure, code, true)
+                .await;
+        }
+    });
+}
+
 pub struct AntigravityProviderAdapter {
     config: AntigravityAdapterConfig,
     sessions: Arc<Mutex<HashMap<SessionId, Arc<AcpSessionHandle>>>>,
+    detected_version: Arc<std::sync::RwLock<Option<String>>>,
 }
 
 impl AntigravityProviderAdapter {
@@ -832,6 +1115,7 @@ impl AntigravityProviderAdapter {
         Self {
             config,
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            detected_version: Arc::new(std::sync::RwLock::new(None)),
         }
     }
 
@@ -839,8 +1123,24 @@ impl AntigravityProviderAdapter {
         &self.config
     }
 
+    fn record_detected_version(&self, version: &str) {
+        if parse_antigravity_version(version).is_some()
+            && let Ok(mut guard) = self.detected_version.write()
+        {
+            *guard = Some(version.trim().to_owned());
+        }
+    }
+
+    fn detected_version_snapshot(&self) -> Option<String> {
+        self.detected_version.read().ok().and_then(|g| g.clone())
+    }
+
     pub async fn probe_status(&self) -> ProviderStatus {
-        probe_status(&self.config.binary_path, &self.config.env).await
+        let (status, version) = probe_version(&self.config.binary_path, &self.config.env).await;
+        if let Some(version) = version {
+            self.record_detected_version(&version);
+        }
+        status
     }
 
     async fn get_session(&self, session_id: &SessionId) -> Result<Arc<AcpSessionHandle>, ProviderAdapterError> {
@@ -1142,7 +1442,7 @@ impl ProviderAdapter for AntigravityProviderAdapter {
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
-        antigravity_capabilities()
+        antigravity_capabilities_for_version(self.detected_version_snapshot().as_deref())
     }
 
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>, ProviderAdapterError> {
@@ -1161,8 +1461,12 @@ impl ProviderAdapter for AntigravityProviderAdapter {
         };
 
         let result = async {
-            conn.request_with_timeout("initialize", initialize_params(), LIST_MODELS_TIMEOUT)
+            let init_resp = conn
+                .request_with_timeout("initialize", initialize_params(), LIST_MODELS_TIMEOUT)
                 .await?;
+            if let Some(version) = extract_initialize_version(&init_resp) {
+                self.record_detected_version(&version);
+            }
             let session_resp = conn
                 .request_with_timeout(
                     "session/new",
@@ -1238,6 +1542,16 @@ impl ProviderAdapter for AntigravityProviderAdapter {
             }
         };
         let prompt_capabilities = AcpPromptCapabilities::from_initialize(&init_response);
+        let steers_with_prompt = match extract_initialize_version(&init_response) {
+            Some(version) => {
+                self.record_detected_version(&version);
+                antigravity_steers_with_prompt(&version)
+            }
+            None => self
+                .detected_version_snapshot()
+                .as_deref()
+                .is_some_and(antigravity_steers_with_prompt),
+        };
 
         let mcp_servers = build_mcp_servers(&merged_env, &input.extra_mcp_servers);
 
@@ -1376,6 +1690,7 @@ impl ProviderAdapter for AntigravityProviderAdapter {
             applied_thought_level: None,
             pending_developer_instructions,
             prompt_capabilities,
+            steers_with_prompt,
             active_turn: None,
             pending_requests: HashMap::new(),
             closed_emitted: false,
@@ -1464,19 +1779,46 @@ impl ProviderAdapter for AntigravityProviderAdapter {
             prompt_capabilities,
         )?;
 
-        let native_session_id = {
+        let (native_session_id, previous_instructions) = {
             let mut st = handle.state.lock().await;
             if st.active_turn.is_some() {
                 return Err(ProviderAdapterError::TurnStartFailed(
                     "a turn is already active on this Antigravity session".into(),
                 ));
             }
-            st.pending_developer_instructions = None;
+            let prev = st.pending_developer_instructions.take();
             st.active_turn = Some(ActiveTurnState::new(
                 input.thread_id.clone(),
                 input.run_id.clone(),
             ));
-            st.native_session_id.clone()
+            (st.native_session_id.clone(), prev)
+        };
+
+        let prompt_params = json!({
+            "sessionId": native_session_id,
+            "prompt": prompt_blocks,
+        });
+
+        let (key, rx) = match handle
+            .conn
+            .register_and_send("session/prompt", prompt_params)
+            .await
+        {
+            Ok(registered) => registered,
+            Err(err) => {
+                let mut st = handle.state.lock().await;
+                if st
+                    .active_turn
+                    .as_ref()
+                    .is_some_and(|t| t.run_id == input.run_id)
+                {
+                    st.active_turn = None;
+                }
+                if st.pending_developer_instructions.is_none() {
+                    st.pending_developer_instructions = previous_instructions;
+                }
+                return Err(ProviderAdapterError::TurnStartFailed(err.to_string()));
+            }
         };
 
         let _ = handle.events.send(ProviderEvent::TurnStarted {
@@ -1486,59 +1828,100 @@ impl ProviderAdapter for AntigravityProviderAdapter {
             started_at: IsoDateTime::now(),
         });
 
+        spawn_prompt_completion(Arc::clone(&handle), input.run_id, key, rx);
+
+        Ok(())
+    }
+
+    async fn steer_turn(&self, input: ProviderSteerTurnInput) -> Result<(), ProviderAdapterError> {
+        let handle = self.get_session(&input.session_id).await?;
+        let (native_session_id, prompt_capabilities, queued_deferred) = {
+            let mut st = handle.state.lock().await;
+            if !st.steers_with_prompt {
+                return Err(ProviderAdapterError::SteerUnsupported(
+                    "Antigravity CLI version < 1.5.0 does not support active-turn prompt steering"
+                        .into(),
+                ));
+            }
+            if st.closed_emitted {
+                return Err(ProviderAdapterError::SessionClosed(format!(
+                    "Antigravity session `{}` is closed",
+                    input.session_id
+                )));
+            }
+            let Some(turn) = st.active_turn.as_mut() else {
+                return Err(ProviderAdapterError::SteerFailed(
+                    "no active Antigravity turn to steer".into(),
+                ));
+            };
+            if turn.run_id != input.run_id {
+                return Err(ProviderAdapterError::SteerFailed(format!(
+                    "Antigravity run {} is not the active turn",
+                    input.run_id
+                )));
+            }
+            if turn.interrupted {
+                return Err(ProviderAdapterError::SteerFailed(
+                    "active Antigravity turn is already being interrupted".into(),
+                ));
+            }
+            let previous_prompt_settled = turn.in_flight_prompts == 0;
+            turn.in_flight_prompts += 1;
+            let queued_deferred = match turn.steer_boundary.on_steer_queued(
+                previous_prompt_settled,
+                turn.pending_steers > 0,
+                turn.has_assistant_reply(),
+            ) {
+                SteerQueuedDecision::FinalizePriorReply => {
+                    turn.break_stream();
+                    false
+                }
+                SteerQueuedDecision::Defer => {
+                    turn.pending_steers += 1;
+                    true
+                }
+                SteerQueuedDecision::None => false,
+            };
+            (
+                st.native_session_id.clone(),
+                st.prompt_capabilities,
+                queued_deferred,
+            )
+        };
+
+        let prompt_blocks = match build_antigravity_prompt_blocks(
+            &input.message.text,
+            &[],
+            None,
+            prompt_capabilities,
+        ) {
+            Ok(blocks) => blocks,
+            Err(err) => {
+                rollback_failed_steer(&handle, &input.run_id, queued_deferred).await;
+                return Err(ProviderAdapterError::SteerFailed(err.to_string()));
+            }
+        };
+
         let prompt_params = json!({
             "sessionId": native_session_id,
             "prompt": prompt_blocks,
         });
 
-        let run_id = input.run_id;
-        let prompt_handle = Arc::clone(&handle);
-        tokio::spawn(async move {
-            let result = prompt_handle
-                .conn
-                .request_unbounded("session/prompt", prompt_params)
-                .await;
-
-            // Drain all notifications that arrived before the prompt response.
-            prompt_handle.flush_event_pump().await;
-
-            match result {
-                Ok(resp) => {
-                    let stop_reason = json_str(&resp, "stopReason").unwrap_or("end_turn");
-                    {
-                        let mut st = prompt_handle.state.lock().await;
-                        if let Some(turn) = st.active_turn.as_mut() {
-                            if stop_reason == "cancelled" {
-                                turn.interrupted = true;
-                            }
-                            if let Some(usage) = parse_antigravity_usage(&resp) {
-                                turn.usage = Some(usage);
-                            }
-                        }
-                    }
-                    prompt_handle
-                        .settle_active_turn(Some(&run_id), None, None, true)
-                        .await;
-                }
-                Err(err) => {
-                    let code = match &err {
-                        AcpRpcError::Remote { code, .. } => code.map(|c| c.to_string()),
-                        _ => None,
-                    };
-                    prompt_handle
-                        .settle_active_turn(Some(&run_id), Some(err.to_string()), code, true)
-                        .await;
-                }
+        let (key, rx) = match handle
+            .conn
+            .register_and_send("session/prompt", prompt_params)
+            .await
+        {
+            Ok(registered) => registered,
+            Err(err) => {
+                rollback_failed_steer(&handle, &input.run_id, queued_deferred).await;
+                return Err(ProviderAdapterError::SteerFailed(err.to_string()));
             }
-        });
+        };
+
+        spawn_prompt_completion(Arc::clone(&handle), input.run_id, key, rx);
 
         Ok(())
-    }
-
-    async fn steer_turn(&self, _input: ProviderSteerTurnInput) -> Result<(), ProviderAdapterError> {
-        Err(ProviderAdapterError::SteerUnsupported(
-            "Antigravity ACP adapter does not support active-run steering".into(),
-        ))
     }
 
     async fn interrupt_turn(
@@ -1793,6 +2176,19 @@ async fn handle_permission_request(
 
     {
         let mut st = handle.state.lock().await;
+        if let Some(turn) = st.active_turn.as_mut() {
+            let is_known = turn.open_tools.contains_key(&tool_call_id);
+            let decision = turn.steer_boundary.on_permission_request(
+                is_known,
+                turn.pending_steers > 0,
+                turn.has_completed_pre_steer_reply,
+            );
+            if decision == SteerUpdateDecision::ReleaseDeferred {
+                turn.pending_steers = 0;
+                turn.has_completed_pre_steer_reply = false;
+                turn.break_stream();
+            }
+        }
         st.pending_requests.insert(
             request_id.clone(),
             PendingPermissionRequest {
@@ -1949,10 +2345,21 @@ async fn handle_session_update(handle: &Arc<AcpSessionHandle>, params: &Value) {
 
     match kind {
         "usage_update" => {
-            if let Some(usage) = parse_antigravity_usage(update) {
-                let mut st = handle.state.lock().await;
-                if let Some(turn) = st.active_turn.as_mut() {
+            let parsed_usage = parse_antigravity_usage(update);
+            let mut st = handle.state.lock().await;
+            if let Some(turn) = st.active_turn.as_mut() {
+                if let Some(usage) = parsed_usage {
                     turn.usage = Some(usage);
+                }
+                match turn.steer_boundary.on_usage_update(turn.pending_steers > 0) {
+                    SteerUpdateDecision::MarkReplyComplete => {
+                        turn.has_completed_pre_steer_reply = true;
+                    }
+                    SteerUpdateDecision::FinalizeSubstantiveReply
+                    | SteerUpdateDecision::FinalizeReply => {
+                        turn.break_stream();
+                    }
+                    SteerUpdateDecision::None | SteerUpdateDecision::ReleaseDeferred => {}
                 }
             }
         }
@@ -1978,7 +2385,27 @@ async fn handle_session_update(handle: &Arc<AcpSessionHandle>, params: &Value) {
                 let Some(turn) = st.active_turn.as_mut() else {
                     return;
                 };
+                match turn.steer_boundary.on_chunk(
+                    true,
+                    turn.pending_steers > 0,
+                    turn.has_completed_pre_steer_reply,
+                ) {
+                    SteerUpdateDecision::ReleaseDeferred => {
+                        turn.pending_steers = 0;
+                        turn.has_completed_pre_steer_reply = false;
+                        turn.break_stream();
+                    }
+                    SteerUpdateDecision::FinalizeSubstantiveReply => {
+                        turn.break_stream();
+                    }
+                    SteerUpdateDecision::None
+                    | SteerUpdateDecision::MarkReplyComplete
+                    | SteerUpdateDecision::FinalizeReply => {}
+                }
                 let item_id = turn.stream_item_id(StreamKind::Message);
+                if !delta.trim().is_empty() {
+                    turn.current_stream_has_text = true;
+                }
                 ProviderEvent::TextDelta {
                     thread_id: turn.thread_id.clone(),
                     run_id: turn.run_id.clone(),
@@ -2000,6 +2427,23 @@ async fn handle_session_update(handle: &Arc<AcpSessionHandle>, params: &Value) {
                 let Some(turn) = st.active_turn.as_mut() else {
                     return;
                 };
+                match turn.steer_boundary.on_chunk(
+                    false,
+                    turn.pending_steers > 0,
+                    turn.has_completed_pre_steer_reply,
+                ) {
+                    SteerUpdateDecision::ReleaseDeferred => {
+                        turn.pending_steers = 0;
+                        turn.has_completed_pre_steer_reply = false;
+                        turn.break_stream();
+                    }
+                    SteerUpdateDecision::FinalizeSubstantiveReply => {
+                        turn.break_stream();
+                    }
+                    SteerUpdateDecision::None
+                    | SteerUpdateDecision::MarkReplyComplete
+                    | SteerUpdateDecision::FinalizeReply => {}
+                }
                 let item_id = turn.stream_item_id(StreamKind::Reasoning);
                 ProviderEvent::ReasoningDelta {
                     thread_id: turn.thread_id.clone(),
@@ -2019,6 +2463,16 @@ async fn handle_session_update(handle: &Arc<AcpSessionHandle>, params: &Value) {
                 let Some(turn) = st.active_turn.as_mut() else {
                     return;
                 };
+                let exists = turn.open_tools.contains_key(native_id);
+                if turn.steer_boundary.on_tool_update(
+                    exists,
+                    turn.pending_steers > 0,
+                    turn.has_completed_pre_steer_reply,
+                ) == SteerUpdateDecision::ReleaseDeferred
+                {
+                    turn.pending_steers = 0;
+                    turn.has_completed_pre_steer_reply = false;
+                }
                 turn.break_stream();
                 let now = IsoDateTime::now();
                 let mut out = Vec::new();
@@ -2030,7 +2484,6 @@ async fn handle_session_update(handle: &Arc<AcpSessionHandle>, params: &Value) {
                 let update_kind = json_str(update, "kind");
                 let update_title = json_str(update, "title");
 
-                let exists = turn.open_tools.contains_key(native_id);
                 if !exists {
                     let tool_kind = update_kind.unwrap_or("other").to_owned();
                     let tool_name = update_title

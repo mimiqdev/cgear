@@ -6,7 +6,7 @@ use std::time::Duration;
 use cgear_contracts::adapter::{
     ProviderAdapter, ProviderAdapterError, ProviderEvent, ProviderInterruptTurnInput,
     ProviderOpenSessionInput, ProviderRespondRequestInput, ProviderRuntimePolicy,
-    ProviderStartTurnInput, ProviderTurnMessage,
+    ProviderStartTurnInput, ProviderSteerTurnInput, ProviderTurnMessage,
 };
 use cgear_contracts::ids::{IsoDateTime, ProviderInstanceId, RunId, SessionId, ThreadId};
 use cgear_contracts::orchestration::{
@@ -22,15 +22,18 @@ use cgear_contracts::provider::{
 use cgear_provider_antigravity::{
     ANTIGRAVITY_DEFAULT_MODEL, AntigravityAdapterConfig, AntigravityProviderAdapter,
     CGEAR_MCP_BEARER_TOKEN_ENV, CGEAR_MCP_URL_ENV, antigravity_capabilities,
-    antigravity_permission_mode, antigravity_session_mode, probe_status,
+    antigravity_permission_mode, antigravity_session_mode, antigravity_steers_with_prompt,
+    probe_status,
 };
 use serde_json::json;
 use tokio::sync::mpsc;
 
 const FAKE_AGY_SCRIPT: &str = r#"#!/usr/bin/env python3
-import json, sys, os
+import json, sys, os, threading, time
 
 log_path = os.environ.get("FAKE_AGY_LOG")
+fake_version = os.environ.get("FAKE_AGY_VERSION", "1.6.1")
+stdout_lock = threading.Lock()
 
 def log(obj):
     if not log_path:
@@ -39,8 +42,9 @@ def log(obj):
         f.write(json.dumps(obj) + "\n")
 
 def send(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
+    with stdout_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
 
 def recv():
     line = sys.stdin.readline()
@@ -49,7 +53,7 @@ def recv():
     return json.loads(line)
 
 if len(sys.argv) >= 2 and sys.argv[1] == "--version":
-    print("1.6.1")
+    print(fake_version)
     sys.exit(0)
 
 # Log argv for verification
@@ -57,6 +61,7 @@ log({"argv": sys.argv[1:]})
 
 session_id = "acp-session-123"
 pending_prompt_id = None
+pending_prompt_mode = None
 pending_perm_id = None
 
 def read_config_options():
@@ -106,7 +111,7 @@ while True:
             "id": msg_id,
             "result": {
                 "protocolVersion": 1,
-                "agentInfo": {"name": "fake-agy", "version": "1.6.1"},
+                "agentInfo": {"name": "fake-agy", "version": fake_version},
                 "agentCapabilities": agent_caps,
             },
         })
@@ -156,6 +161,84 @@ while True:
         })
     elif method == "session/prompt":
         text = (params.get("prompt") or [{}])[0].get("text", "")
+        if pending_prompt_id is not None and pending_prompt_mode == "STEER_TOOL":
+            primary_id = pending_prompt_id
+            steer_id = msg_id
+            pending_prompt_id = None
+            pending_prompt_mode = None
+            log({"steer_prompt": text})
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-steer",
+                        "status": "completed",
+                        "rawOutput": {"combinedOutput": "tool-done", "exitCode": 0},
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "usage_update",
+                        "inputTokens": 10,
+                        "outputTokens": 5,
+                        "totalTokens": 15,
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Steered reply"},
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "id": primary_id,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
+                },
+            })
+            def finish_steer(sid):
+                time.sleep(0.12)
+                send({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": " done"},
+                        },
+                    },
+                })
+                send({
+                    "jsonrpc": "2.0",
+                    "id": sid,
+                    "result": {
+                        "stopReason": "end_turn",
+                        "usage": {"inputTokens": 20, "outputTokens": 10, "totalTokens": 30},
+                    },
+                })
+            threading.Thread(target=finish_steer, args=(steer_id,), daemon=True).start()
+            continue
+        elif pending_prompt_id is not None and pending_prompt_mode == "STEER_HANG":
+            log({"steer_hang_received": text})
+            # Intentionally leave steer prompt unanswered to verify cancel does not hang.
+            continue
         if text == "STREAM":
             send({
                 "jsonrpc": "2.0",
@@ -311,6 +394,7 @@ while True:
             })
         elif text == "CANCEL":
             pending_prompt_id = msg_id
+            pending_prompt_mode = "CANCEL"
             send({
                 "jsonrpc": "2.0",
                 "method": "session/update",
@@ -325,6 +409,68 @@ while True:
                     },
                 },
             })
+        elif text == "STEER_TOOL":
+            pending_prompt_id = msg_id
+            pending_prompt_mode = "STEER_TOOL"
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Working..."},
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "usage_update",
+                        "inputTokens": 3,
+                        "outputTokens": 2,
+                        "totalTokens": 5,
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-steer",
+                        "title": "Run long tool",
+                        "kind": "execute",
+                        "status": "in_progress",
+                        "rawInput": {"CommandLine": "sleep 1"},
+                    },
+                },
+            })
+        elif text == "STEER_HANG":
+            pending_prompt_id = msg_id
+            pending_prompt_mode = "STEER_HANG"
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-hang",
+                        "title": "Sleep forever",
+                        "kind": "execute",
+                        "status": "in_progress",
+                    },
+                },
+            })
+        elif text == "HOLD":
+            pending_prompt_id = msg_id
+            pending_prompt_mode = "HOLD"
         elif text == "USAGE_NOTIFY":
             send({
                 "jsonrpc": "2.0",
@@ -1585,6 +1731,461 @@ for line in sys.stdin:
 
     adapter.close_session(&session_id).await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn steer_turn_waits_for_in_flight_tool_call_and_settles_after_steer_prompt() {
+    let (script, log) = write_fake_agy("steer-tool");
+    let mut env = BTreeMap::new();
+    env.insert("FAKE_AGY_LOG".to_owned(), log.to_string_lossy().into_owned());
+    env.insert("FAKE_AGY_VERSION".to_owned(), "1.5.26".to_owned());
+
+    let instance_id = ProviderInstanceId::new("agy-steer");
+    let adapter = AntigravityProviderAdapter::new(
+        AntigravityAdapterConfig::new(instance_id.clone())
+            .with_binary_path(script.to_string_lossy().into_owned())
+            .with_env(env.clone()),
+    );
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session_id = SessionId::generate();
+    let thread_id = ThreadId::generate();
+    let run_id = RunId::generate();
+
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: session_id.clone(),
+                thread_id: thread_id.clone(),
+                model_selection: ModelSelection {
+                    instance_id: instance_id.clone(),
+                    model: ANTIGRAVITY_DEFAULT_MODEL.to_owned(),
+                    options: Vec::new(),
+                },
+                runtime_policy: test_policy(RuntimeMode::Auto, env.clone()),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .unwrap();
+    assert!(adapter.capabilities().turns.supports_active_steering);
+
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: session_id.clone(),
+            thread_id: thread_id.clone(),
+            run_id: run_id.clone(),
+            model_selection: ModelSelection {
+                instance_id,
+                model: ANTIGRAVITY_DEFAULT_MODEL.to_owned(),
+                options: Vec::new(),
+            },
+            runtime_policy: test_policy(RuntimeMode::Auto, env),
+            message: test_message("STEER_TOOL"),
+            attachments: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    // Wait for the in-flight tool call before steering.
+    let mut pre_steer_item_id = None;
+    loop {
+        match recv_event(&mut rx).await {
+            ProviderEvent::TextDelta { item_id, delta, .. } => {
+                assert_eq!(delta, "Working...");
+                pre_steer_item_id = Some(item_id);
+            }
+            ProviderEvent::ToolCallStarted {
+                native_item_id, ..
+            } if native_item_id.as_deref() == Some("tc-steer") => break,
+            other => {
+                if let ProviderEvent::TurnFailed { message, .. } = other {
+                    panic!("unexpected failure: {message}");
+                }
+            }
+        }
+    }
+    let pre_steer_item_id = pre_steer_item_id.expect("expected pre-steer text delta");
+
+    adapter
+        .steer_turn(ProviderSteerTurnInput {
+            session_id: session_id.clone(),
+            thread_id: thread_id.clone(),
+            run_id: run_id.clone(),
+            message: test_message("Focus on summary"),
+        })
+        .await
+        .unwrap();
+
+    let mut tool_completed = false;
+    let mut steered_text = String::new();
+    let mut steered_item_id = None;
+
+    let settled_usage = loop {
+        match recv_event(&mut rx).await {
+            ProviderEvent::ToolCallCompleted {
+                status,
+                exit_code,
+                output,
+                ..
+            } => {
+                assert_eq!(status, ToolCallStatus::Completed);
+                assert_eq!(exit_code, Some(0));
+                assert_eq!(
+                    output,
+                    Some(json!({ "combinedOutput": "tool-done", "exitCode": 0 }))
+                );
+                tool_completed = true;
+            }
+            ProviderEvent::TextDelta {
+                run_id: event_run_id,
+                item_id,
+                delta,
+                ..
+            } => {
+                assert_eq!(event_run_id, run_id);
+                steered_item_id.get_or_insert(item_id);
+                steered_text.push_str(&delta);
+            }
+            ProviderEvent::TurnSettled {
+                run_id: event_run_id,
+                summary,
+                usage,
+                ..
+            } => {
+                assert_eq!(event_run_id, run_id);
+                assert_eq!(summary, None);
+                break usage;
+            }
+            ProviderEvent::TurnFailed { message, .. } => panic!("unexpected failure: {message}"),
+            _ => {}
+        }
+    };
+
+    assert!(tool_completed);
+    assert_eq!(steered_text, "Steered reply done");
+    assert_ne!(steered_item_id.as_ref(), Some(&pre_steer_item_id));
+    assert_eq!(
+        settled_usage,
+        Some(TokenUsage {
+            input_tokens: 30,
+            output_tokens: 15,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            total_tokens: 45,
+        })
+    );
+
+    adapter.close_session(&session_id).await.unwrap();
+
+    let entries = read_log(&log);
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e.pointer("/in/method") == Some(&json!("session/cancel"))),
+        "steer_turn must not cancel in-flight tool calls"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.get("steer_prompt") == Some(&json!("Focus on summary"))),
+        "expected steer session/prompt on the wire"
+    );
+}
+
+#[tokio::test]
+async fn steer_turn_returns_error_when_no_turn_is_active() {
+    let (script, log) = write_fake_agy("steer-inactive");
+    let mut env = BTreeMap::new();
+    env.insert("FAKE_AGY_LOG".to_owned(), log.to_string_lossy().into_owned());
+    env.insert("FAKE_AGY_VERSION".to_owned(), "1.5.26".to_owned());
+
+    let instance_id = ProviderInstanceId::new("agy-steer-inactive");
+    let adapter = AntigravityProviderAdapter::new(
+        AntigravityAdapterConfig::new(instance_id.clone())
+            .with_binary_path(script.to_string_lossy().into_owned())
+            .with_env(env.clone()),
+    );
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let session_id = SessionId::generate();
+    let thread_id = ThreadId::generate();
+
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: session_id.clone(),
+                thread_id: thread_id.clone(),
+                model_selection: ModelSelection {
+                    instance_id,
+                    model: ANTIGRAVITY_DEFAULT_MODEL.to_owned(),
+                    options: Vec::new(),
+                },
+                runtime_policy: test_policy(RuntimeMode::Auto, env),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .unwrap();
+
+    let err = adapter
+        .steer_turn(ProviderSteerTurnInput {
+            session_id: session_id.clone(),
+            thread_id,
+            run_id: RunId::generate(),
+            message: test_message("Should fail"),
+        })
+        .await
+        .expect_err("steer_turn without active turn must fail");
+    assert!(
+        matches!(err, ProviderAdapterError::SteerFailed(_)),
+        "expected SteerFailed, got {err:?}"
+    );
+
+    adapter.close_session(&session_id).await.unwrap();
+}
+
+#[tokio::test]
+async fn steer_turn_on_older_version_returns_unsupported_and_advertises_false() {
+    let (script, log) = write_fake_agy("steer-old-version");
+    let mut env = BTreeMap::new();
+    env.insert("FAKE_AGY_LOG".to_owned(), log.to_string_lossy().into_owned());
+    env.insert("FAKE_AGY_VERSION".to_owned(), "1.4.9".to_owned());
+
+    let instance_id = ProviderInstanceId::new("agy-old");
+    let adapter = AntigravityProviderAdapter::new(
+        AntigravityAdapterConfig::new(instance_id.clone())
+            .with_binary_path(script.to_string_lossy().into_owned())
+            .with_env(env.clone()),
+    );
+
+    assert_eq!(adapter.probe_status().await, ProviderStatus::Ready);
+    assert!(!adapter.capabilities().turns.supports_active_steering);
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session_id = SessionId::generate();
+    let thread_id = ThreadId::generate();
+    let run_id = RunId::generate();
+
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: session_id.clone(),
+                thread_id: thread_id.clone(),
+                model_selection: ModelSelection {
+                    instance_id: instance_id.clone(),
+                    model: ANTIGRAVITY_DEFAULT_MODEL.to_owned(),
+                    options: Vec::new(),
+                },
+                runtime_policy: test_policy(RuntimeMode::Auto, env.clone()),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .unwrap();
+    assert!(!adapter.capabilities().turns.supports_active_steering);
+
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: session_id.clone(),
+            thread_id: thread_id.clone(),
+            run_id: run_id.clone(),
+            model_selection: ModelSelection {
+                instance_id,
+                model: ANTIGRAVITY_DEFAULT_MODEL.to_owned(),
+                options: Vec::new(),
+            },
+            runtime_policy: test_policy(RuntimeMode::Auto, env),
+            message: test_message("HOLD"),
+            attachments: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let err = adapter
+        .steer_turn(ProviderSteerTurnInput {
+            session_id: session_id.clone(),
+            thread_id: thread_id.clone(),
+            run_id: run_id.clone(),
+            message: test_message("Try steering"),
+        })
+        .await
+        .expect_err("steer_turn on 1.4.9 must return SteerUnsupported");
+    assert!(
+        matches!(err, ProviderAdapterError::SteerUnsupported(_)),
+        "expected SteerUnsupported, got {err:?}"
+    );
+
+    adapter
+        .interrupt_turn(ProviderInterruptTurnInput {
+            session_id: session_id.clone(),
+            thread_id,
+            run_id,
+        })
+        .await
+        .unwrap();
+    loop {
+        if let ProviderEvent::TurnSettled { .. } = recv_event(&mut rx).await {
+            break;
+        }
+    }
+    adapter.close_session(&session_id).await.unwrap();
+}
+
+#[tokio::test]
+async fn capabilities_and_probe_advertise_active_steering_for_supported_version() {
+    assert!(!antigravity_steers_with_prompt("1.4.9"));
+    assert!(antigravity_steers_with_prompt("1.5.0"));
+    assert!(antigravity_steers_with_prompt("1.5.26"));
+    assert!(antigravity_steers_with_prompt("1.10.0"));
+    assert!(antigravity_steers_with_prompt("v1.5.0"));
+    assert!(antigravity_steers_with_prompt("agy_acp_server_1.5.26"));
+    assert!(!antigravity_steers_with_prompt("invalid"));
+
+    let (script, log) = write_fake_agy("steer-caps");
+    let mut env = BTreeMap::new();
+    env.insert("FAKE_AGY_LOG".to_owned(), log.to_string_lossy().into_owned());
+    env.insert("FAKE_AGY_VERSION".to_owned(), "1.5.26".to_owned());
+
+    let probed_adapter = AntigravityProviderAdapter::new(
+        AntigravityAdapterConfig::new(ProviderInstanceId::new("agy-probe"))
+            .with_binary_path(script.to_string_lossy().into_owned())
+            .with_env(env.clone()),
+    );
+    assert!(!probed_adapter.capabilities().turns.supports_active_steering);
+    assert_eq!(probed_adapter.probe_status().await, ProviderStatus::Ready);
+    assert!(probed_adapter.capabilities().turns.supports_active_steering);
+
+    // cgear-server calls list_models() before capabilities(), so initialize must also cache version.
+    let models_adapter = AntigravityProviderAdapter::new(
+        AntigravityAdapterConfig::new(ProviderInstanceId::new("agy-models-caps"))
+            .with_binary_path(script.to_string_lossy().into_owned())
+            .with_env(env),
+    );
+    assert!(!models_adapter.capabilities().turns.supports_active_steering);
+    let _ = models_adapter.list_models().await.unwrap();
+    assert!(models_adapter.capabilities().turns.supports_active_steering);
+}
+
+#[tokio::test]
+async fn interrupt_turn_during_in_flight_steer_cancels_cleanly_without_hanging() {
+    let (script, log) = write_fake_agy("steer-cancel");
+    let mut env = BTreeMap::new();
+    env.insert("FAKE_AGY_LOG".to_owned(), log.to_string_lossy().into_owned());
+    env.insert("FAKE_AGY_VERSION".to_owned(), "1.5.26".to_owned());
+
+    let instance_id = ProviderInstanceId::new("agy-steer-cancel");
+    let adapter = AntigravityProviderAdapter::new(
+        AntigravityAdapterConfig::new(instance_id.clone())
+            .with_binary_path(script.to_string_lossy().into_owned())
+            .with_env(env.clone()),
+    );
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let session_id = SessionId::generate();
+    let thread_id = ThreadId::generate();
+    let run_id = RunId::generate();
+
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: session_id.clone(),
+                thread_id: thread_id.clone(),
+                model_selection: ModelSelection {
+                    instance_id: instance_id.clone(),
+                    model: ANTIGRAVITY_DEFAULT_MODEL.to_owned(),
+                    options: Vec::new(),
+                },
+                runtime_policy: test_policy(RuntimeMode::Auto, env.clone()),
+                native_thread_id: None,
+                extra_mcp_servers: Vec::new(),
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .unwrap();
+
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: session_id.clone(),
+            thread_id: thread_id.clone(),
+            run_id: run_id.clone(),
+            model_selection: ModelSelection {
+                instance_id,
+                model: ANTIGRAVITY_DEFAULT_MODEL.to_owned(),
+                options: Vec::new(),
+            },
+            runtime_policy: test_policy(RuntimeMode::Auto, env),
+            message: test_message("STEER_HANG"),
+            attachments: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    loop {
+        if let ProviderEvent::ToolCallStarted { .. } = recv_event(&mut rx).await {
+            break;
+        }
+    }
+
+    adapter
+        .steer_turn(ProviderSteerTurnInput {
+            session_id: session_id.clone(),
+            thread_id: thread_id.clone(),
+            run_id: run_id.clone(),
+            message: test_message("Steer before cancel"),
+        })
+        .await
+        .unwrap();
+
+    adapter
+        .interrupt_turn(ProviderInterruptTurnInput {
+            session_id: session_id.clone(),
+            thread_id,
+            run_id,
+        })
+        .await
+        .unwrap();
+
+    let mut saw_cancelled_tool = false;
+    let mut saw_interrupted_turn = false;
+    while !saw_interrupted_turn {
+        match recv_event(&mut rx).await {
+            ProviderEvent::ToolCallCompleted { status, .. } => {
+                assert_eq!(status, ToolCallStatus::Cancelled);
+                saw_cancelled_tool = true;
+            }
+            ProviderEvent::TurnSettled { summary, .. } => {
+                assert_eq!(summary.as_deref(), Some("Interrupted"));
+                saw_interrupted_turn = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_cancelled_tool);
+    adapter.close_session(&session_id).await.unwrap();
+
+    let entries = read_log(&log);
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.get("steer_hang_received") == Some(&json!("Steer before cancel")))
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.pointer("/in/method") == Some(&json!("session/cancel")))
+    );
 }
 
 #[tokio::test]

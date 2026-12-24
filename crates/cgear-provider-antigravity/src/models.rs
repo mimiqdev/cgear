@@ -16,8 +16,15 @@ pub const CGEAR_MCP_BEARER_TOKEN_ENV: &str = "CGEAR_MCP_BEARER_TOKEN";
 const QUESTION_LABEL_LIMIT: usize = 512;
 const QUESTION_TEXT_LIMIT: usize = 8_000;
 
-/// Honest capability declaration for the Antigravity ACP adapter.
+/// Honest capability declaration for the Antigravity ACP adapter when the runtime version is unknown.
 pub fn antigravity_capabilities() -> ProviderCapabilities {
+    antigravity_capabilities_for_version(None)
+}
+
+/// Capability declaration for a specific detected Antigravity runtime version.
+/// `supports_active_steering` is enabled for `agy >= 1.5.0` (`PROMPT_STEERING_RELEASE`).
+pub fn antigravity_capabilities_for_version(version: Option<&str>) -> ProviderCapabilities {
+    let supports_active_steering = version.is_some_and(crate::status::antigravity_steers_with_prompt);
     ProviderCapabilities {
         sessions: ProviderSessionCapabilities {
             supports_model_switch_in_session: true,
@@ -26,7 +33,7 @@ pub fn antigravity_capabilities() -> ProviderCapabilities {
         },
         turns: ProviderTurnCapabilities {
             supports_interrupt: true,
-            supports_active_steering: false,
+            supports_active_steering,
             supports_queued_messages: true,
             emits_turn_started: true,
             emits_turn_completed: true,
