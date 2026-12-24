@@ -1,6 +1,6 @@
 import type { ViewRef } from "nsh";
 import { Text, View } from "nsh";
-import { Button as BaseButton } from "nsh/base";
+import { Toggle, ToggleGroup } from "nsh/base";
 import { Alert, AlertDescription, Badge, Button, Spinner } from "nsh-shadcn";
 
 import type { ThemePreference } from "../runtime";
@@ -13,7 +13,6 @@ import {
   formatThemeStatusSummary,
   formatThemeUndoFeedback,
   hasActiveThemePreview,
-  nextThemeOption,
   shouldShowThemeReset,
   themeModeLabel,
   themeTileTestId,
@@ -321,7 +320,9 @@ export function AppearanceSettings(props: AppearanceSettingsProps) {
   return (
     <View class="gap-3" testID="settings-appearance-panel">
       {/* Mode wireframe tiles (1:1 T3 ThemeSettings::renderModeTiles) */}
-      <View
+      <ToggleGroup
+        axis="horizontal"
+        disabled={props.state.saving}
         testID="settings-theme-mode-group"
         accessibilityLabel="Appearance mode"
         class="flex-row gap-3"
@@ -337,72 +338,60 @@ export function AppearanceSettings(props: AppearanceSettingsProps) {
               props.state.previewTheme === mode;
 
             return (
-              <View
-                class="flex-1 min-w-0"
-                onKeyDown={(event) => {
-                  if (event.isComposing) return;
-                  const next = nextThemeOption(mode, event.key);
-                  if (next !== null) {
-                    props.onPreview(next);
-                    focusTile(next);
-                  }
+              <Toggle
+                ref={(el) => registerTileRef(mode, el)}
+                pressed={isActive()}
+                disabled={props.state.saving}
+                accessibilityLabel={option().accessibilityLabel}
+                testID={themeTileTestId(mode)}
+                onChange={() => {
+                  focusTile(mode);
+                  props.onPreview(mode);
+                }}
+                class="flex-1 min-w-0 cursor-pointer flex-col items-stretch gap-2 rounded-xl border p-2.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-60"
+                classList={{
+                  "border-ring bg-accent/35 ring-1 ring-inset ring-ring": isActive(),
+                  "border-border bg-card hover:bg-accent/20": !isActive(),
                 }}
               >
-                <BaseButton
-                  ref={(el) => registerTileRef(mode, el)}
-                  disabled={props.state.saving}
-                  selected={isActive()}
-                  accessibilityLabel={option().accessibilityLabel}
-                  testID={themeTileTestId(mode)}
-                  onPress={() => {
-                    focusTile(mode);
-                    props.onPreview(mode);
-                  }}
-                  class="w-full flex-col items-stretch gap-2 rounded-xl border p-2.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-60"
-                  classList={{
-                    "border-ring bg-accent/35 ring-1 ring-inset ring-ring": isActive(),
-                    "border-border bg-card hover:bg-accent/20": !isActive(),
-                  }}
-                >
-                  <ThemeModeWireframe mode={mode} />
-                  <View class="flex-row items-center justify-between gap-2 px-0.5">
-                    <View class="flex-row items-center gap-1.5 min-w-0">
-                      <UiIcon
-                        name={option().icon}
-                        class={`size-3.5 shrink-0 ${
-                          isActive() ? "tint-foreground" : "tint-muted-foreground"
-                        }`}
-                      />
-                      <Text
-                        class="truncate text-sm font-medium"
-                        classList={{
-                          "text-foreground": isActive(),
-                          "text-muted-foreground": !isActive(),
-                        }}
-                      >
-                        {option().label}
-                      </Text>
-                    </View>
-                    <If when={isPreviewed()}>
-                      <Badge
-                        label="Preview"
-                        variant="outline"
-                        class="border-amber-500/35 bg-amber-500/10 text-amber-800 dark:border-amber-400/30 dark:text-amber-300"
-                      />
-                    </If>
-                    <If when={!isPreviewed() && isSaved()}>
-                      <Badge
-                        label={previewing() ? "Saved" : "Active"}
-                        variant={previewing() ? "secondary" : "default"}
-                      />
-                    </If>
+                <ThemeModeWireframe mode={mode} />
+                <View class="flex-row items-center justify-between gap-2 px-0.5">
+                  <View class="flex-row items-center gap-1.5 min-w-0">
+                    <UiIcon
+                      name={option().icon}
+                      class={`size-3.5 shrink-0 ${
+                        isActive() ? "tint-foreground" : "tint-muted-foreground"
+                      }`}
+                    />
+                    <Text
+                      class="truncate text-sm font-medium"
+                      classList={{
+                        "text-foreground": isActive(),
+                        "text-muted-foreground": !isActive(),
+                      }}
+                    >
+                      {option().label}
+                    </Text>
                   </View>
-                </BaseButton>
-              </View>
+                  <If when={isPreviewed()}>
+                    <Badge
+                      label="Preview"
+                      variant="outline"
+                      class="border-amber-500/35 bg-amber-500/10 text-amber-800 dark:border-amber-400/30 dark:text-amber-300"
+                    />
+                  </If>
+                  <If when={!isPreviewed() && isSaved()}>
+                    <Badge
+                      label={previewing() ? "Saved" : "Active"}
+                      variant={previewing() ? "secondary" : "default"}
+                    />
+                  </If>
+                </View>
+              </Toggle>
             );
           }}
         </Each>
-      </View>
+      </ToggleGroup>
 
       {/* Live preview bar (shown when previewing an unsaved theme) */}
       <If when={previewing()}>

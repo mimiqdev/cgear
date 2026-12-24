@@ -1,5 +1,5 @@
 import { cleanup, computed, effect, type JSX, Scroll, signal, Text, untracked, View } from "nsh";
-import { Button as BaseButton } from "nsh/base";
+import { Button as BaseButton, Progress } from "nsh/base";
 import {
   Alert,
   AlertDescription,
@@ -1146,17 +1146,24 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                 </Text>
               </View>
               <If when={info().usedPercent !== null}>
-                <View class="h-1 w-full overflow-hidden rounded-full bg-muted">
-                  <View
-                    class="h-full rounded-full"
-                    classList={{
-                      "bg-red-500": (info().usedPercent ?? 0) >= 90,
-                      "bg-amber-500": (info().usedPercent ?? 0) >= 80 && (info().usedPercent ?? 0) < 90,
-                      "bg-muted-foreground": (info().usedPercent ?? 0) < 80,
-                    }}
-                    style={{ width: `${Math.max(4, info().usedPercent ?? 0)}%` }}
-                  />
-                </View>
+                <Progress
+                  value={Math.max(0, Math.min(100, info().usedPercent ?? 0))}
+                  accessibilityLabel="Context window usage"
+                  class="h-1 w-full overflow-hidden rounded-full bg-muted"
+                  trackClass="h-full w-full"
+                  indicatorClass={
+                    (info().usedPercent ?? 0) >= 90
+                      ? "h-full rounded-full bg-red-500"
+                      : (info().usedPercent ?? 0) >= 80
+                        ? "h-full rounded-full bg-amber-500"
+                        : "h-full rounded-full bg-muted-foreground"
+                  }
+                  indicatorStyle={
+                    (info().usedPercent ?? 0) > 0 && (info().usedPercent ?? 0) < 4
+                      ? { minWidth: 4 }
+                      : undefined
+                  }
+                />
               </If>
               <If when={info().usage !== null}>
                 <Text class="font-mono text-xs text-muted-foreground">

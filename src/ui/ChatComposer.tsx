@@ -174,7 +174,6 @@ import {
   stashEntrySnippet,
   toStashedAttachment,
 } from "./composerDraftState";
-import { ImagePreviewDialog, type ImagePreviewItem } from "./ImagePreviewDialog";
 import { AssistantCitationCommentEditor } from "./AssistantCitation";
 import {
   assistantCitationLabel,

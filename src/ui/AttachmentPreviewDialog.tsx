@@ -52,17 +52,72 @@ import {
   type AttachmentMediaRegistry,
   type MediaKind,
 } from "./attachmentMedia";
-import {
-  IMAGE_PREVIEW_MAX_ZOOM,
-  IMAGE_PREVIEW_MIN_ZOOM,
-  clampPreviewZoom,
-  computeFittedImageSize,
-  formatPreviewZoomPercent,
-  navigatePreviewIndex,
-  stepPreviewZoom,
-} from "./ImagePreviewDialog";
 import { UiIcon } from "./icons";
 import { formatBytes } from "./logic";
+
+export const IMAGE_PREVIEW_MIN_ZOOM = 1;
+export const IMAGE_PREVIEW_MAX_ZOOM = 8;
+export const IMAGE_PREVIEW_ZOOM_STEP = 1.5;
+
+export interface ImagePreviewItem {
+  id: string;
+  src: string | null;
+  name: string;
+  mimeType?: string;
+  sizeBytes?: number;
+}
+
+export function clampPreviewZoom(zoom: number): number {
+  if (!Number.isFinite(zoom)) return IMAGE_PREVIEW_MIN_ZOOM;
+  return Math.min(IMAGE_PREVIEW_MAX_ZOOM, Math.max(IMAGE_PREVIEW_MIN_ZOOM, zoom));
+}
+
+export function stepPreviewZoom(zoom: number, direction: "in" | "out" | "reset"): number {
+  if (direction === "reset") return IMAGE_PREVIEW_MIN_ZOOM;
+  const current = clampPreviewZoom(zoom);
+  const next =
+    direction === "in"
+      ? current * IMAGE_PREVIEW_ZOOM_STEP
+      : current / IMAGE_PREVIEW_ZOOM_STEP;
+  return clampPreviewZoom(Math.round(next * 100) / 100);
+}
+
+export function formatPreviewZoomPercent(zoom: number): string {
+  return `${Math.round(clampPreviewZoom(zoom) * 100)}%`;
+}
+
+export function navigatePreviewIndex(current: number, total: number, delta: -1 | 1): number {
+  if (total <= 0) return 0;
+  return (((current + delta) % total) + total) % total;
+}
+
+export function computeFittedImageSize(
+  natural: { width: number; height: number } | null,
+  viewport: { width: number; height: number },
+  mimeType?: string,
+): { width: number; height: number } {
+  const maxWidth = Math.max(MIN_VIEWPORT_SIZE, viewport.width);
+  const maxHeight = Math.max(MIN_VIEWPORT_SIZE, viewport.height);
+  if (
+    natural === null ||
+    !Number.isFinite(natural.width) ||
+    !Number.isFinite(natural.height) ||
+    natural.width <= 0 ||
+    natural.height <= 0
+  ) {
+    return { width: maxWidth, height: maxHeight };
+  }
+  const allowUpscale = mimeType?.toLowerCase().split(";", 1)[0]?.trim() === "image/svg+xml";
+  const scale = Math.min(
+    allowUpscale ? Number.POSITIVE_INFINITY : 1,
+    maxWidth / natural.width,
+    maxHeight / natural.height,
+  );
+  return {
+    width: Math.max(1, Math.round(natural.width * scale)),
+    height: Math.max(1, Math.round(natural.height * scale)),
+  };
+}
 
 const DEFAULT_DIALOG_WIDTH = 760;
 const DEFAULT_IMAGE_HEIGHT = 460;

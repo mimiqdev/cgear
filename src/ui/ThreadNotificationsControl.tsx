@@ -1,4 +1,5 @@
 import { cleanup, computed, effect, keymap, signal, Text, View } from "nsh";
+import { Radio, RadioGroup } from "nsh/base";
 import {
   Alert,
   AlertDescription,
@@ -230,20 +231,24 @@ export function NotificationOptions(props: Omit<ThreadNotificationsControlProps,
         </If>
       </View>
 
-      <View role="radiogroup" accessibilityLabel="Thread notification mode" class="gap-1">
+      <RadioGroup
+        axis="vertical"
+        accessibilityLabel="Thread notification mode"
+        class="gap-1"
+      >
         <Each of={NOTIFICATION_MODES} key={(m) => m}>
           {(mode) => {
             const selected = computed(() => props.preferences.mode === mode());
             return (
-              <Button
-                variant="ghost"
-                role="radio"
-                testID={`notification-mode-${mode()}`}
+              <Radio
+                checked={selected()}
                 disabled={busy()}
-                accessibilityState={{ checked: selected(), selected: selected() }}
+                testID={`notification-mode-${mode()}`}
                 accessibilityLabel={NOTIFICATION_MODE_LABELS[mode()]}
-                onPress={() => handleModePress(mode())}
-                class="h-auto w-full flex-row items-start justify-start gap-2 rounded-lg border px-2 py-1.5 text-left whitespace-normal transition active:opacity-80 disabled:opacity-50"
+                onChange={({ checked }) => {
+                  if (checked) handleModePress(mode());
+                }}
+                class="group h-auto w-full cursor-pointer flex-row items-start justify-start gap-2 rounded-lg border px-2 py-1.5 text-left transition active:opacity-80 disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-ring"
                 classList={{
                   "border-primary/40 bg-primary/8": selected(),
                   "border-transparent bg-transparent hover:bg-accent/60": !selected(),
@@ -274,11 +279,11 @@ export function NotificationOptions(props: Omit<ThreadNotificationsControlProps,
                     {NOTIFICATION_MODE_DESCRIPTIONS[mode()]}
                   </Text>
                 </View>
-              </Button>
+              </Radio>
             );
           }}
         </Each>
-      </View>
+      </RadioGroup>
 
       <If when={showPermissionWarning() && inlineNotice() !== null}>
         <Alert

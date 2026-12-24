@@ -1385,6 +1385,9 @@ export function Workspace(props: WorkspaceProps) {
                   : 0
               }
               titleBarRightInset={titleBarInsets().headerRightInset}
+              titleBarLeadingOffset={
+                !sidebarOpen() && titleBarInsets().headerLeftInset > 0 ? 24 : 0
+              }
             />
 
             <If when={updater.bannerVisible()}>

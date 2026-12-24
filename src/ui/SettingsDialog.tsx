@@ -3,7 +3,7 @@ import { createNotificationSettings, type NotificationSettings } from "./threadN
 import type { InputRef, JSX, ViewRef } from "nsh";
 import { cleanup, colorScheme, computed, effect, Scroll, setColorScheme, signal, Text, View } from "nsh";
 import { isAvailable as isDesktopAvailable } from "nsh/desktop";
-import { Button as BaseButton, Dialog, Input as BaseInput } from "nsh/base";
+import { Button as BaseButton, Dialog, Input as BaseInput, NumberInput } from "nsh/base";
 import {
   Alert,
   AlertDescription,
@@ -858,7 +858,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const defaultRuntimeMode = signal<RuntimeMode>(DEFAULT_SETTINGS.defaultRuntimeMode);
   const defaultWorkspaceMode = signal<WorkspaceMode>(DEFAULT_SETTINGS.defaultWorkspaceMode);
   const fetchMs = signal(DEFAULT_SETTINGS.automaticGitFetchInterval);
-  const fetchDraft = signal("30");
+  const fetchDraft = signal<number | null>(DEFAULT_SETTINGS.automaticGitFetchInterval / 1000);
   const autoTitleEnabled = signal<boolean>(DEFAULT_SETTINGS.autoTitleEnabled);
   const keepAwakeWhileAgentsWork = signal<boolean>(DEFAULT_SETTINGS.keepAwakeWhileAgentsWork);
   const continueThreadsAfterServerUpdate = signal<boolean>(
@@ -939,7 +939,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const revokingSessionId = signal<string | null>(null);
 
   const inviteLabel = signal("");
-  const inviteTtl = signal("600");
+  const inviteTtl = signal<number | null>(600);
   const inviteMaxMode = signal<RuntimeMode>("approval-required");
   const inviteBusy = signal(false);
   const inviteError = signal<string | null>(null);
@@ -998,7 +998,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
     keepAwakeWhileAgentsWork.set(loaded.keepAwakeWhileAgentsWork);
     continueThreadsAfterServerUpdate.set(loaded.continueThreadsAfterServerUpdate);
     fetchMs.set(loaded.automaticGitFetchInterval);
-    fetchDraft.set(String(loaded.automaticGitFetchInterval / 1000));
+    fetchDraft.set(loaded.automaticGitFetchInterval / 1000);
     autoCompactThresholdTokens.set(loaded.autoCompactThresholdTokens ?? null);
     autoCompactIdleMinutes.set(loaded.autoCompactIdleMinutes ?? null);
     customInstructions.set(loaded.customInstructions ?? "");
@@ -1530,7 +1530,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
       } catch (error) {
         if (seq === generalSaveSeq && sameEnvironment()) {
           const savedMs = settingsBase().automaticGitFetchInterval;
-          if (fetchDraft() === String(fetchMs() / 1000)) fetchDraft.set(String(savedMs / 1000));
+          if (fetchDraft() === fetchMs() / 1000) fetchDraft.set(savedMs / 1000);
           fetchMs.set(savedMs);
           generalError.set(describeError(error));
         }
@@ -1538,13 +1538,13 @@ export function SettingsDialog(props: SettingsDialogProps) {
     });
   };
 
-  const commitFetchInterval = (step = 0) => {
+  const commitFetchInterval = (candidate?: number | null) => {
     if (settingsLoading() || activeEnvironmentId() !== lastLoadKey) return;
-    const raw = fetchDraft().trim();
-    const value = /^\d+$/.test(raw) ? Number(raw) : fetchMs() / 1000;
-    const seconds = Math.max(0, value + step);
+    const raw = candidate !== undefined ? candidate : fetchDraft();
+    const seconds =
+      raw !== null && Number.isFinite(raw) ? Math.max(0, Math.round(raw)) : fetchMs() / 1000;
     const ms = Number.isSafeInteger(seconds * 1000) ? seconds * 1000 : fetchMs();
-    fetchDraft.set(String(ms / 1000));
+    fetchDraft.set(ms / 1000);
     if (ms === fetchMs()) return;
     fetchMs.set(ms);
     saveGeneralDefaults();
@@ -1660,8 +1660,8 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const generateInvite = async () => {
     const envId = activeEnvironmentId();
     if (envId === null || inviteBusy()) return;
-    const ttlNumber = Number(inviteTtl().trim());
-    if (!Number.isInteger(ttlNumber) || ttlNumber <= 0) {
+    const ttlNumber = inviteTtl();
+    if (ttlNumber === null || !Number.isInteger(ttlNumber) || ttlNumber <= 0) {
       inviteError.set("TTL seconds must be a positive integer.");
       return;
     }
@@ -2540,35 +2540,33 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         title="Git fetch interval"
                         description="Refresh remote branches while Changes is open. Set to 0 to disable background fetch."
                         control={
-                          <View class="flex-row items-center gap-1.5">
-                            <Button
-                              size="icon"
-                              variant="outline"
-                              icon="minus"
-                              testID="settings-fetch-decrease"
-                              accessibilityLabel="Decrease Git fetch interval"
-                              onPress={() => commitFetchInterval(-5)}
-                            />
-                            <View style={{ width: 72 }}>
-                              <BaseInput
-                                ref={(el) => registerControlRef("git-fetch-interval", el)}
-                                class={`${SHADCN_INPUT_CLASS} text-center font-mono`}
-                                testID="settings-fetch-seconds"
-                                accessibilityLabel="Git fetch interval in seconds"
-                                value={fetchDraft()}
-                                onChange={({ value }) => fetchDraft.set(value)}
-                                onSubmit={() => commitFetchInterval()}
-                                onBlur={() => commitFetchInterval()}
-                                submitBehavior="submit"
-                              />
-                            </View>
-                            <Button
-                              size="icon"
-                              variant="outline"
-                              icon="plus"
-                              testID="settings-fetch-increase"
-                              accessibilityLabel="Increase Git fetch interval"
-                              onPress={() => commitFetchInterval(5)}
+                          <View class="flex-row items-center gap-2">
+                            <NumberInput
+                              ref={(el) => registerControlRef("git-fetch-interval", el)}
+                              value={fetchDraft()}
+                              min={0}
+                              step={5}
+                              testID="settings-fetch-seconds"
+                              accessibilityLabel="Git fetch interval in seconds"
+                              onChange={({ value }) => {
+                                fetchDraft.set(value);
+                                if (
+                                  value !== null &&
+                                  Number.isFinite(value) &&
+                                  Number.isInteger(value) &&
+                                  value >= 0
+                                ) {
+                                  commitFetchInterval(value);
+                                }
+                              }}
+                              onSubmit={({ value }) => commitFetchInterval(value)}
+                              onBlur={() => commitFetchInterval()}
+                              class="h-9 w-36 flex-row items-center overflow-hidden rounded-md border border-input bg-background shadow-xs focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/50 disabled:opacity-50"
+                              inputClass="min-w-0 flex-1 bg-transparent px-2 text-center font-mono text-sm text-foreground placeholder:text-muted-foreground outline-none"
+                              decrementButtonClass="h-full w-8 shrink-0 items-center justify-center border-r border-input hover:bg-accent active:bg-accent/80 disabled:opacity-35"
+                              incrementButtonClass="h-full w-8 shrink-0 items-center justify-center border-l border-input hover:bg-accent active:bg-accent/80 disabled:opacity-35"
+                              decrementButton={<Text class="text-sm font-medium leading-none text-foreground">−</Text>}
+                              incrementButton={<UiIcon name="plus" class="size-3.5 tint-foreground" />}
                             />
                             <Text class="text-xs text-muted-foreground">seconds</Text>
                           </View>
@@ -3337,14 +3335,30 @@ export function SettingsDialog(props: SettingsDialogProps) {
                           title="TTL (seconds)"
                           description="How long the invite stays valid."
                           control={
-                            <SettingsShortInput
-                              onInputRef={(el) => registerControlRef("invite-ttl", el)}
+                            <NumberInput
+                              ref={(el) => registerControlRef("invite-ttl", el)}
                               value={inviteTtl()}
-                              onChange={inviteTtl.set}
+                              min={1}
+                              step={60}
+                              controlsRight
                               placeholder="600"
                               testID="settings-invite-ttl"
-                              width={112}
-                              mono
+                              accessibilityLabel="Invite TTL in seconds"
+                              onChange={({ value }) => inviteTtl.set(value)}
+                              onSubmit={({ value }) => inviteTtl.set(value)}
+                              onBlur={() => {
+                                const current = inviteTtl();
+                                if (current !== null && Number.isFinite(current)) {
+                                  inviteTtl.set(Math.max(1, Math.round(current)));
+                                }
+                              }}
+                              class="h-9 w-28 flex-row items-center overflow-hidden rounded-md border border-input bg-background shadow-xs focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/50 disabled:opacity-50"
+                              inputClass="min-w-0 flex-1 bg-transparent px-2.5 text-sm font-mono text-foreground placeholder:text-muted-foreground outline-none"
+                              controlsClass="h-full w-6 shrink-0 flex-col border-l border-input"
+                              incrementButtonClass="flex-1 items-center justify-center border-b border-input hover:bg-accent active:bg-accent/80 disabled:opacity-35"
+                              decrementButtonClass="flex-1 items-center justify-center hover:bg-accent active:bg-accent/80 disabled:opacity-35"
+                              incrementButton={<UiIcon name="chevronUp" class="size-3 tint-muted-foreground" />}
+                              decrementButton={<UiIcon name="chevronDown" class="size-3 tint-muted-foreground" />}
                             />
                           }
                         />
