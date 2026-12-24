@@ -49,6 +49,7 @@ import {
 } from "./SubagentsTab";
 import { TerminalTab } from "./TerminalTab";
 import { PreviewPanel } from "./PreviewPanel";
+import { PullRequestPanel } from "./PullRequestPanel";
 import {
   createRightPanelSessionCache,
   DEFAULT_BUILT_IN_SURFACE,
@@ -79,6 +80,11 @@ export interface RightPanelProps {
   onClearRequestedFile?: () => void;
   requestedSubagent?: { threadId: ThreadId | null } | null;
   onClearRequestedSubagent?: () => void;
+  requestedPullRequest?: { nonce: number } | null;
+  onClearRequestedPullRequest?: () => void;
+  requestedChanges?: { nonce: number } | null;
+  onClearRequestedChanges?: () => void;
+  onCreatePullRequest?: () => void;
   onOpenFile?: (path: string, line?: number) => void;
   autoFocusOnMount?: boolean;
   storage?: WebStorageLike;
@@ -112,6 +118,8 @@ function surfaceIcon(kind: RightPanelSurface["kind"]): IconName {
     case "preview": return "monitor";
     case "peers":
       return "server";
+    case "pull-request":
+      return "gitPullRequest";
   }
 }
 
@@ -123,6 +131,7 @@ function surfaceTestId(surface: RightPanelSurface): string {
     case "terminal":
     case "preview":
     case "peers":
+    case "pull-request":
       return `inspector-tab-${surface.kind}`;
     case "thread":
       return `inspector-tab-thread-${surface.threadId}`;
@@ -317,6 +326,13 @@ export function RightPanel(props: RightPanelProps) {
   );
   const subagentBadgeRunning = computed(() => subagentSummary().runningCount > 0);
 
+  const activePullRequest = computed(() => {
+    const envId = environmentId();
+    const tid = threadId();
+    if (envId === null || tid === null) return null;
+    return props.registry.getThreadPullRequest(envId, tid)?.pullRequest ?? null;
+  });
+
   const surfaceTitle = (surface: RightPanelSurface): string => {
     switch (surface.kind) {
       case "changes":
@@ -330,6 +346,10 @@ export function RightPanel(props: RightPanelProps) {
       case "preview": return "Preview";
       case "peers":
         return "Peers";
+      case "pull-request": {
+        const pr = activePullRequest();
+        return pr !== null ? `PR #${pr.number}` : "Pull Request";
+      }
       case "thread": {
         const entry = subagentById().get(surface.threadId);
         const thread = store()?.threads().find((entryThread) => entryThread.id === surface.threadId);
@@ -786,6 +806,26 @@ export function RightPanel(props: RightPanelProps) {
     }
   });
 
+  effect(() => {
+    const requested = props.requestedPullRequest ?? null;
+    if (requested !== null) {
+      untracked(() => {
+        openOrActivateSurface({ id: "pull-request", kind: "pull-request" });
+        props.onClearRequestedPullRequest?.();
+      });
+    }
+  });
+
+  effect(() => {
+    const requested = props.requestedChanges ?? null;
+    if (requested !== null) {
+      untracked(() => {
+        openOrActivateSurface({ id: "changes", kind: "changes" });
+        props.onClearRequestedChanges?.();
+      });
+    }
+  });
+
   const activeSurface = computed<RightPanelSurface>(
     () =>
       surfaces().find((entry) => entry.id === activeSurfaceId()) ??
@@ -805,6 +845,7 @@ export function RightPanel(props: RightPanelProps) {
       { surface: { id: "terminal", kind: "terminal" }, label: "Terminal", icon: "terminal" },
       { surface: { id: "preview", kind: "preview" }, label: "Preview", icon: "monitor" },
       { surface: { id: "peers", kind: "peers" }, label: "Peers", icon: "server" },
+      { surface: { id: "pull-request", kind: "pull-request" }, label: "Pull Request", icon: "gitPullRequest" },
     ];
     for (const entry of subagentSummary().entries.slice(0, 8)) {
       items.push({ surface: threadSurface(entry.id), label: entry.title, icon: "bot" });
@@ -1312,6 +1353,12 @@ export function RightPanel(props: RightPanelProps) {
           </If>
           <If when={activeSurface().kind === "peers"}>
             <PeersPanel registry={props.registry} />
+          </If>
+          <If when={activeSurface().kind === "pull-request"}>
+            <PullRequestPanel
+              registry={props.registry}
+              onCreatePullRequest={props.onCreatePullRequest}
+            />
           </If>
           <If when={activeThreadSurfaceId()}>
             {(subId) => (
