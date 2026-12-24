@@ -356,7 +356,7 @@ export function buildMediaPreviewItemFromAttachment(
   };
 }
 
-function triggerBrowserDownload(url: string, fileName: string): boolean {
+export function triggerBrowserDownload(url: string, fileName: string): boolean {
   const g = globalThis as {
     document?: {
       createElement?: (tag: string) => {

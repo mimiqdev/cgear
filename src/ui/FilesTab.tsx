@@ -2,15 +2,19 @@ import {
   cleanup,
   computed,
   effect,
+  Image,
   keymap,
   Overlay,
   Scroll,
   signal,
   Text,
+  untracked,
   View,
+  WebView,
   type Bounds,
   type InputRef,
   type ScrollEvent,
+  type ScrollRef,
   type ViewRef,
 } from "nsh";
 import {
@@ -35,6 +39,7 @@ import {
   AlertTitle,
   Badge,
   Button,
+  ButtonGroup,
   Empty,
   EmptyDescription,
   EmptyHeader,
@@ -59,7 +64,45 @@ import type {
 } from "../contracts";
 import { onEnvironmentForgotten } from "../runtime/storage";
 import type { ClientRegistry } from "../runtime";
+import { resolveWorkspaceRawFileUrl } from "./attachmentMedia";
+import {
+  AttachmentPreviewDialog,
+  buildAudioPlayerHtml,
+  buildHtmlDataUri,
+  buildVideoPlayerHtml,
+  parseDelimitedRows,
+  triggerBrowserDownload,
+  type MediaPreviewItem,
+} from "./AttachmentPreviewDialog";
 import { copyTextToClipboard } from "./commandPaletteLogic";
+import {
+  delimitedSeparatorForPath,
+  fileBaseName,
+  fileExtension,
+  fileParentDirectory,
+  mimeTypeForPreviewPath,
+  previewCategoryIconName,
+  previewCategoryLabel,
+  previewModeLabel,
+  resolveFilePreview,
+  resolveMarkdownRelativePath,
+  shouldSkipTextRead,
+  type FilePreviewMode,
+} from "./filesPreviewMode";
+import {
+  IMAGE_PREVIEW_MAX_ZOOM,
+  IMAGE_PREVIEW_MIN_ZOOM,
+  clampPreviewZoom,
+  computeFittedImageSize,
+  formatPreviewZoomPercent,
+  stepPreviewZoom,
+} from "./ImagePreviewDialog";
+import { HtmlPreviewDialog, TimelineMarkdown } from "./MarkdownExtensions";
+import {
+  isSafeMarkdownLinkUrl,
+  resolveMarkdownImageTarget,
+  type HtmlPreviewRequest,
+} from "./markdownExtensionsLogic";
 import {
   buildFilesSearchRequest,
   contentLineNumberColumnWidth,
@@ -127,16 +170,19 @@ interface OpenFileOptions {
   readonly clampSelection?: FileSelectionRange | null;
 }
 
-const CODE_FILE_EXTENSIONS = new Set([
-  "ts",
-  "tsx",
-  "rs",
-  "js",
-  "json",
-  "css",
-  "md",
-  "toml",
-]);
+const MAX_FILES_TABLE_ROWS = 500;
+const CHECKER_BG_SVG =
+  "data:image/svg+xml," +
+  encodeURIComponent(
+    "<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 64 64'>" +
+      "<defs><pattern id='c' width='16' height='16' patternUnits='userSpaceOnUse'>" +
+      "<rect width='16' height='16' fill='#e4e4e7'/>" +
+      "<rect width='8' height='8' fill='#f4f4f5'/>" +
+      "<rect x='8' y='8' width='8' height='8' fill='#f4f4f5'/>" +
+      "</pattern></defs>" +
+      "<rect width='64' height='64' fill='url(#c)'/>" +
+      "</svg>",
+  );
 
 const ENTRY_MODE_ITEMS: SelectItem[] = [
   { value: "all", title: "All" },
@@ -150,13 +196,6 @@ const TREE_NOTE_PREFIX = "note:";
 const TREE_NOTE_LOADING = `${TREE_NOTE_PREFIX}loading:`;
 const TREE_NOTE_ERROR = `${TREE_NOTE_PREFIX}error:`;
 const TREE_NOTE_EMPTY = `${TREE_NOTE_PREFIX}empty:`;
-
-function fileIconName(name: string): "fileCode" | "file" {
-  const dot = name.lastIndexOf(".");
-  if (dot <= 0 || dot === name.length - 1) return "file";
-  const extension = name.slice(dot + 1).toLowerCase();
-  return CODE_FILE_EXTENSIONS.has(extension) ? "fileCode" : "file";
-}
 
 function sortEntries(entries: readonly FileEntry[]): FileEntry[] {
   const next = entries.slice();
@@ -494,6 +533,15 @@ export function FilesTab(props: FilesTabProps) {
 
   const openedFile = signal<FileContent | null>(null);
   const editorValue = signal("");
+  const activePreviewMode = signal<FilePreviewMode>("source");
+  const imageZoom = signal(IMAGE_PREVIEW_MIN_ZOOM);
+  const imageBgTone = signal<"checker" | "dark" | "light">("checker");
+  const imageFailedUrl = signal<string | null>(null);
+  const imageNaturalSize = signal<{ width: number; height: number } | null>(null);
+  const imageViewportSize = signal({ width: 560, height: 320 });
+  const mediaViewportSize = signal({ width: 560, height: 360 });
+  const markdownPreviewImage = signal<MediaPreviewItem | null>(null);
+  const markdownHtmlPreview = signal<HtmlPreviewRequest | null>(null);
   const draftRestored = signal(false);
   const draftDirty = signal(false);
   const fileLoading = signal(false);
@@ -509,11 +557,71 @@ export function FilesTab(props: FilesTabProps) {
   const hasEditorPane = computed(
     () => fileLoading() || fileError() !== null || openedFile() !== null,
   );
+  const currentPreviewResolution = computed(() => {
+    const file = openedFile();
+    if (file === null) return null;
+    return resolveFilePreview(file.path, { binary: file.binary });
+  });
+  const isPureBinaryPreview = computed(() => {
+    const resolution = currentPreviewResolution();
+    return (
+      resolution !== null &&
+      resolution.modes.length === 1 &&
+      resolution.modes[0] !== "source"
+    );
+  });
+  const hasMultiplePreviewModes = computed(
+    () => (currentPreviewResolution()?.modes.length ?? 0) > 1,
+  );
+  const rawFileUrl = computed<string | null>(() => {
+    const file = openedFile();
+    const env = environmentId();
+    const tid = threadId();
+    if (file === null || env === null || tid === null) return null;
+    return resolveWorkspaceRawFileUrl(props.registry, env, tid, file.path);
+  });
+  const workspaceRoot = computed<string | null>(() => {
+    const store = props.registry.activeStore();
+    const tid = threadId();
+    if (store === null || tid === null) return null;
+    const thread = store.threads().find((entry) => entry.id === tid) ?? null;
+    if (thread === null) return null;
+    if (thread.workspace?.rootPath) return thread.workspace.rootPath;
+    return (
+      store.projects().find((project) => project.id === thread.projectId)?.workspaceRoot ??
+      null
+    );
+  });
+  const imageUnavailable = computed(() => {
+    const url = rawFileUrl();
+    return url === null || imageFailedUrl() === url;
+  });
+  const imageFittedSize = computed(() =>
+    computeFittedImageSize(
+      imageNaturalSize(),
+      imageViewportSize(),
+      mimeTypeForPreviewPath(openedFile()?.path ?? ""),
+    ),
+  );
+  const imageZoomLabel = computed(() => formatPreviewZoomPercent(imageZoom()));
+  const delimitedTable = computed(() => {
+    const file = openedFile();
+    const resolution = currentPreviewResolution();
+    if (file === null || resolution?.category !== "table" || activePreviewMode() !== "table") {
+      return null;
+    }
+    return parseDelimitedRows(
+      editorValue(),
+      delimitedSeparatorForPath(file.path),
+      MAX_FILES_TABLE_ROWS,
+    );
+  });
   const canSave = computed(
     () =>
       draftDirty() &&
       !saving() &&
       !fileLoading() &&
+      !isPureBinaryPreview() &&
       openedFile() !== null &&
       openedFile()?.binary !== true &&
       openedFile()?.truncated !== true,
@@ -560,6 +668,7 @@ export function FilesTab(props: FilesTabProps) {
   let treeRef: TreeRef | null = null;
   let searchInputRef: InputRef | null = null;
   let editorRef: EditorRef | null = null;
+  let imageScrollRef: ScrollRef | undefined;
   let quoteNoteInputRef: InputRef | null = null;
   let conflictReloadCancelRef: ViewRef | null = null;
   let sessionState: FilesContextState = emptyFilesContextState();
@@ -834,6 +943,13 @@ export function FilesTab(props: FilesTabProps) {
     abortFileRequest();
     openedFile.set(null);
     editorValue.set("");
+    activePreviewMode.set("source");
+    imageZoom.set(IMAGE_PREVIEW_MIN_ZOOM);
+    imageFailedUrl.set(null);
+    imageNaturalSize.set(null);
+    markdownPreviewImage.set(null);
+    markdownHtmlPreview.set(null);
+    imageScrollRef?.zoomTo({ scale: IMAGE_PREVIEW_MIN_ZOOM, animated: false });
     draftRestored.set(false);
     draftDirty.set(false);
     fileLoading.set(false);
@@ -1182,6 +1298,50 @@ export function FilesTab(props: FilesTabProps) {
     }
   };
 
+  const resetImagePreviewState = () => {
+    imageZoom.set(IMAGE_PREVIEW_MIN_ZOOM);
+    imageFailedUrl.set(null);
+    imageNaturalSize.set(null);
+    markdownPreviewImage.set(null);
+    markdownHtmlPreview.set(null);
+    imageScrollRef?.zoomTo({ scale: IMAGE_PREVIEW_MIN_ZOOM, animated: false });
+    imageScrollRef?.scrollTo({ x: 0, y: 0, animated: false });
+  };
+
+  const applyImageZoom = (direction: "in" | "out" | "reset") => {
+    if (imageUnavailable()) return;
+    const next = stepPreviewZoom(imageZoom(), direction);
+    imageZoom.set(next);
+    imageScrollRef?.zoomTo({ scale: next, animated: false });
+    if (next === IMAGE_PREVIEW_MIN_ZOOM) {
+      imageScrollRef?.scrollTo({ x: 0, y: 0, animated: false });
+    }
+  };
+
+  const knownFileSizeBytes = (path: string): number => {
+    const parent = fileParentDirectory(path);
+    const siblings = childrenByDir()[parent];
+    const fromTree = siblings?.find((entry) => entry.path === path);
+    if (fromTree !== undefined) return fromTree.sizeBytes;
+    const outcome = searchOutcome();
+    if (outcome?.kind === "ignored") {
+      const fromIgnored = outcome.files.find((entry) => entry.path === path);
+      if (fromIgnored !== undefined) return fromIgnored.byteLength;
+    }
+    return 0;
+  };
+
+  const openOrDownloadRawFile = (path: string) => {
+    const url = rawFileUrl();
+    if (url === null) {
+      toast.error("Raw file URL is unavailable for this connection.");
+      return;
+    }
+    if (!triggerBrowserDownload(url, fileBaseName(path))) {
+      toast.info("Open this file in the web client to download.");
+    }
+  };
+
   const openFile = async (
     path: string,
     targetLine: number | null = null,
@@ -1218,6 +1378,54 @@ export function FilesTab(props: FilesTabProps) {
     currentSelection = null;
     suppressSelectionCapture = true;
     selectedTreeId.set(path);
+    resetImagePreviewState();
+
+    // Pure binary media/documents render via raw URL or binary card without UTF-8 readFile.
+    if (shouldSkipTextRead(path)) {
+      try {
+        await hydrateContext(env, tid, epoch);
+        if (
+          controller.signal.aborted ||
+          mine !== fileGeneration ||
+          !isCurrentContext(env, tid, epoch)
+        ) {
+          return;
+        }
+        const synthetic: FileContent = {
+          path,
+          exists: true,
+          content: "",
+          sha256: "",
+          sizeBytes: knownFileSizeBytes(path),
+          binary: true,
+          truncated: false,
+        };
+        const resolution = resolveFilePreview(path, { binary: true });
+        activePreviewMode.set(resolution.defaultMode);
+        openedFile.set(synthetic);
+        editorValue.set("");
+        draftRestored.set(false);
+        draftDirty.set(false);
+        quoteOpen.set(false);
+        sessionState = upsertStoredFileView(sessionState, {
+          path,
+          updatedAt: Date.now(),
+        });
+        persistCurrentSession();
+        suppressSelectionCapture = false;
+      } finally {
+        if (fileController === controller) fileController = null;
+        if (
+          !controller.signal.aborted &&
+          mine === fileGeneration &&
+          isCurrentContext(env, tid, epoch)
+        ) {
+          fileLoading.set(false);
+        }
+      }
+      return;
+    }
+
     try {
       const [, file] = await Promise.all([
         hydrateContext(env, tid, epoch),
@@ -1259,6 +1467,18 @@ export function FilesTab(props: FilesTabProps) {
           : requestedLine !== null
             ? { startLine: requestedLine, endLine: requestedLine }
             : null;
+      const resolution = resolveFilePreview(path, {
+        binary: file.binary,
+        requestedLine: effectiveRange?.startLine ?? requestedLine,
+      });
+      const currentMode = activePreviewMode();
+      const nextMode =
+        options.discardDraft === true &&
+        previous?.path === path &&
+        resolution.modes.includes(currentMode)
+          ? currentMode
+          : resolution.defaultMode;
+      activePreviewMode.set(nextMode);
       let targetLineError: string | null = null;
       let targetSelection: FileSelectionRange | null = null;
       let targetStartLine: number | null = null;
@@ -1366,7 +1586,9 @@ export function FilesTab(props: FilesTabProps) {
       });
       persistCurrentSession();
       const focusRequested =
-        targetLineError === null && (options.focusEditor ?? options.fromRestore !== true);
+        nextMode === "source" &&
+        targetLineError === null &&
+        (options.focusEditor ?? options.fromRestore !== true);
       const mineSelection = selection;
       const mineLine = targetStartLine;
       queueMicrotask(() => {
@@ -1380,7 +1602,7 @@ export function FilesTab(props: FilesTabProps) {
         const current = openedFile();
         if (current === null || current.path !== path) return;
         const editor = editorRef;
-        if (editor !== null) {
+        if (editor !== null && activePreviewMode() === "source") {
           if (mineSelection !== null) {
             const anchor = offsetToEditorPosition(value, mineSelection.start);
             const head = offsetToEditorPosition(value, mineSelection.end);
@@ -2001,6 +2223,72 @@ export function FilesTab(props: FilesTabProps) {
     () => conflict() !== null && conflictDiffOpen() && conflictDiff() !== null,
   );
 
+  const resolveMarkdownImage = (target: string) => {
+    const file = openedFile();
+    const isDirect =
+      /^(?:https?:|data:|blob:|javascript:|vbscript:)/i.test(target.trim());
+    const resolvedTarget =
+      !isDirect && file !== null
+        ? resolveMarkdownRelativePath(file.path, target) ?? target
+        : target;
+    return resolveMarkdownImageTarget(resolvedTarget, {
+      workspaceRoot: workspaceRoot(),
+      resolveWorkspaceFileUrl: (relativePath) => {
+        const env = environmentId();
+        const tid = threadId();
+        if (env === null || tid === null) return null;
+        return resolveWorkspaceRawFileUrl(props.registry, env, tid, relativePath);
+      },
+    });
+  };
+
+  const openMarkdownImagePreview = (image: { url: string; alt: string; path?: string }) => {
+    markdownPreviewImage.set({
+      id: `files-md-img:${image.path ?? image.url}`,
+      name: image.alt || (image.path ? fileBaseName(image.path) : "Image"),
+      ...(image.path !== undefined ? { mimeType: mimeTypeForPreviewPath(image.path) } : {}),
+      src: image.url,
+      downloadUrl: image.url,
+      ...(image.path !== undefined ? { filePath: image.path } : {}),
+      environmentId: environmentId(),
+      threadId: threadId(),
+    });
+  };
+
+  const handleMarkdownFileLink = (url: string) => {
+    const trimmed = url.trim();
+    if (trimmed === "" || !isSafeMarkdownLinkUrl(trimmed)) return;
+    if (/^https?:\/\//i.test(trimmed)) {
+      const win = (
+        globalThis as { open?: (u: string, target?: string, features?: string) => unknown }
+      ).open;
+      if (typeof win === "function") {
+        win(trimmed, "_blank", "noopener,noreferrer");
+      }
+      return;
+    }
+    if (trimmed.startsWith("#") || /^mailto:/i.test(trimmed)) return;
+    const file = openedFile();
+    const withoutScheme = trimmed.replace(/^file:\/\//i, "");
+    const hashLineMatch = /#L(\d+)$/i.exec(withoutScheme);
+    const cleaned = hashLineMatch ? withoutScheme.slice(0, hashLineMatch.index) : withoutScheme;
+    const reference = parseFileLineReference(cleaned);
+    const rawTarget = reference?.path ?? cleaned;
+    const resolved =
+      file !== null ? resolveMarkdownRelativePath(file.path, rawTarget) : rawTarget;
+    if (resolved === null) return;
+    const line =
+      reference?.startLine ??
+      (hashLineMatch !== null ? Number.parseInt(hashLineMatch[1]!, 10) : null);
+    expandAncestors(resolved);
+    void openFile(resolved, line, {
+      ...(reference !== null
+        ? { targetRange: { startLine: reference.startLine, endLine: reference.endLine } }
+        : {}),
+      focusEditor: true,
+    });
+  };
+
   const renderTreeItem = (entry: TreeEntry) => {
     if (entry.id.startsWith(TREE_NOTE_PREFIX)) {
       const isError = entry.id.startsWith(TREE_NOTE_ERROR);
@@ -2022,7 +2310,6 @@ export function FilesTab(props: FilesTabProps) {
         </View>
       );
     }
-    const isCode = !entry.folder && fileIconName(entry.label) === "fileCode";
     return (
       <View
         testID={`files-entry-${entry.id}`}
@@ -2040,7 +2327,7 @@ export function FilesTab(props: FilesTabProps) {
         <If when={!entry.folder}>
           <View class="size-3 shrink-0" />
           <UiIcon
-            name={isCode ? "fileCode" : "file"}
+            name={previewCategoryIconName(entry.id)}
             class="size-3.5 shrink-0 tint-muted-foreground"
           />
         </If>
@@ -2450,7 +2737,7 @@ export function FilesTab(props: FilesTabProps) {
                         }}
                       >
                         <UiIcon
-                          name={entry().isDir ? "folder" : fileIconName(entry().name)}
+                          name={entry().isDir ? "folder" : previewCategoryIconName(entry().path)}
                           class="size-3.5 shrink-0 tint-muted-foreground"
                         />
                         <Text class="shrink-0 text-xs font-medium text-foreground">
@@ -2517,7 +2804,7 @@ export function FilesTab(props: FilesTabProps) {
                               class="size-3 shrink-0 tint-muted-foreground/70"
                             />
                             <UiIcon
-                              name={fileIconName(group().name)}
+                              name={previewCategoryIconName(group().path)}
                               class="size-3.5 shrink-0 tint-muted-foreground"
                             />
                             <View
@@ -2751,7 +3038,7 @@ export function FilesTab(props: FilesTabProps) {
                         }}
                       >
                         <UiIcon
-                          name={fileIconName(file().path)}
+                          name={previewCategoryIconName(file().path)}
                           class="size-3.5 shrink-0 tint-muted-foreground"
                         />
                         <Text class="flex-1 min-w-0 truncate text-xs font-mono text-foreground">
@@ -2846,16 +3133,59 @@ export function FilesTab(props: FilesTabProps) {
           </If>
 
           <If when={openedFile() !== null}>
-            <View class="flex-row items-center gap-1.5">
+            <View class="flex-row flex-wrap items-center gap-1.5">
               <UiIcon
-                name={fileIconName(openedFile()?.path ?? "")}
+                name={previewCategoryIconName(openedFile()?.path ?? "", openedFile()?.binary)}
                 class="size-3.5 shrink-0 tint-muted-foreground"
               />
               <Text class="flex-1 min-w-0 truncate text-xs font-mono font-medium text-foreground">
                 {openedFile()?.path}
               </Text>
-              <If when={openedFile()?.binary === true}>
-                <Badge variant="secondary" label="binary" class="h-4 shrink-0 px-1.5 text-[10px]" />
+              <If when={hasMultiplePreviewModes() && currentPreviewResolution() !== null}>
+                <Tabs
+                  value={activePreviewMode()}
+                  onValueChange={({ value }) => {
+                    const modes = currentPreviewResolution()?.modes ?? [];
+                    if (
+                      (value === "preview" ||
+                        value === "table" ||
+                        value === "source" ||
+                        value === "binary") &&
+                      modes.includes(value)
+                    ) {
+                      activePreviewMode.set(value);
+                      if (value !== "source") dismissFloatingSelection();
+                    }
+                  }}
+                >
+                  <TabsList
+                    accessibilityLabel="File preview mode"
+                    testID="files-preview-mode-toggle"
+                    class="h-6 shrink-0 p-0.5"
+                  >
+                    <Each
+                      of={currentPreviewResolution()!.modes}
+                      key={(mode) => `mode-${mode}`}
+                    >
+                      {(mode) => (
+                        <TabsTrigger
+                          value={mode()}
+                          label={previewModeLabel(mode())}
+                          accessibilityLabel={`Switch to ${previewModeLabel(mode())} view`}
+                          testID={`files-preview-mode-${mode()}`}
+                          class="h-5 gap-1 px-1.5 text-[11px]"
+                        />
+                      )}
+                    </Each>
+                  </TabsList>
+                </Tabs>
+              </If>
+              <If when={currentPreviewResolution()?.category === "binary"}>
+                <Badge
+                  variant="secondary"
+                  label={previewCategoryLabel("binary", openedFile()?.path)}
+                  class="h-4 shrink-0 px-1.5 font-mono text-[10px]"
+                />
               </If>
               <If when={openedFile()?.truncated === true && !openedFile()?.binary}>
                 <Badge variant="outline" label="read-only" class="h-4 shrink-0 px-1.5 text-[10px]" />
@@ -2877,7 +3207,26 @@ export function FilesTab(props: FilesTabProps) {
               >
                 <TooltipContent text="Copy path" />
               </Tooltip>
-              <If when={openedFile()?.binary !== true}>
+              <If when={rawFileUrl() !== null && currentPreviewResolution()?.category !== "text"}>
+                <Tooltip
+                  trigger={
+                    <Button
+                      variant="ghost"
+                      size="icon-xs"
+                      icon="download"
+                      accessibilityLabel="Open or download raw file"
+                      onPress={() => {
+                        const path = openedFile()?.path;
+                        if (path) openOrDownloadRawFile(path);
+                      }}
+                      testID="files-open-raw"
+                    />
+                  }
+                >
+                  <TooltipContent text="Open / Download raw" />
+                </Tooltip>
+              </If>
+              <If when={openedFile()?.binary !== true && !isPureBinaryPreview()}>
                 <Tooltip
                   trigger={
                     <Button
@@ -2894,14 +3243,16 @@ export function FilesTab(props: FilesTabProps) {
                   <TooltipContent text="Quote to composer" />
                 </Tooltip>
               </If>
-              <Button
-                size="xs"
-                variant={canSave() ? "default" : "outline"}
-                label={saving() ? "Saving…" : "Save"}
-                disabled={!canSave()}
-                onPress={() => void save()}
-                testID="files-save"
-              />
+              <If when={openedFile()?.binary !== true && !isPureBinaryPreview()}>
+                <Button
+                  size="xs"
+                  variant={canSave() ? "default" : "outline"}
+                  label={saving() ? "Saving…" : "Save"}
+                  disabled={!canSave()}
+                  onPress={() => void save()}
+                  testID="files-save"
+                />
+              </If>
             </View>
 
             <If when={draftRestored() || draftDirty()}>
@@ -3186,16 +3537,611 @@ export function FilesTab(props: FilesTabProps) {
               </View>
             </If>
 
-            <If when={openedFile()?.binary === true}>
-              <Empty class="rounded-md border border-border/60 bg-muted/20 py-6">
-                <EmptyHeader>
-                  <EmptyMedia variant="icon" icon="file" />
-                  <EmptyTitle title="Binary file" />
-                  <EmptyDescription
-                    description={`Binary file (${openedFile()?.sizeBytes ?? 0} bytes) cannot be edited as text.`}
+            {/* IMAGE / SVG PREVIEW */}
+            <If
+              when={
+                (currentPreviewResolution()?.category === "image" ||
+                  currentPreviewResolution()?.category === "svg") &&
+                activePreviewMode() === "preview"
+              }
+            >
+              <View
+                testID="files-image-preview"
+                class="flex-1 min-h-0 flex-col gap-1.5 overflow-hidden rounded-md border border-border/60 bg-background"
+              >
+                <View class="shrink-0 flex-row flex-wrap items-center justify-between gap-1.5 border-b border-border/50 bg-muted/30 px-2 py-1">
+                  <ButtonGroup accessibilityLabel="Image zoom controls">
+                    <Button
+                      variant="outline"
+                      size="icon-xs"
+                      icon="minus"
+                      accessibilityLabel="Zoom out"
+                      disabled={imageUnavailable() || imageZoom() <= IMAGE_PREVIEW_MIN_ZOOM}
+                      onPress={() => applyImageZoom("out")}
+                      testID="files-image-zoom-out"
+                    />
+                    <Badge
+                      variant="secondary"
+                      label={imageZoomLabel()}
+                      testID="files-image-zoom-level"
+                      class="h-6 min-w-12 justify-center px-2 font-mono text-[11px] tabular-nums"
+                    />
+                    <Button
+                      variant="outline"
+                      size="icon-xs"
+                      icon="plus"
+                      accessibilityLabel="Zoom in"
+                      disabled={imageUnavailable() || imageZoom() >= IMAGE_PREVIEW_MAX_ZOOM}
+                      onPress={() => applyImageZoom("in")}
+                      testID="files-image-zoom-in"
+                    />
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      label="Reset"
+                      accessibilityLabel="Reset zoom"
+                      disabled={imageUnavailable() || imageZoom() <= IMAGE_PREVIEW_MIN_ZOOM}
+                      onPress={() => applyImageZoom("reset")}
+                      testID="files-image-zoom-reset"
+                      class="h-6 px-1.5 text-[11px]"
+                    />
+                  </ButtonGroup>
+
+                  <View class="flex-row items-center gap-1.5">
+                    <ButtonGroup accessibilityLabel="Image background tone">
+                      <Button
+                        variant={imageBgTone() === "checker" ? "secondary" : "ghost"}
+                        size="xs"
+                        label="Checker"
+                        accessibilityLabel="Checker background"
+                        onPress={() => imageBgTone.set("checker")}
+                        testID="files-image-bg-checker"
+                        class="h-6 px-1.5 text-[11px]"
+                      />
+                      <Button
+                        variant={imageBgTone() === "dark" ? "secondary" : "ghost"}
+                        size="xs"
+                        label="Dark"
+                        accessibilityLabel="Dark background"
+                        onPress={() => imageBgTone.set("dark")}
+                        testID="files-image-bg-dark"
+                        class="h-6 px-1.5 text-[11px]"
+                      />
+                      <Button
+                        variant={imageBgTone() === "light" ? "secondary" : "ghost"}
+                        size="xs"
+                        label="Light"
+                        accessibilityLabel="Light background"
+                        onPress={() => imageBgTone.set("light")}
+                        testID="files-image-bg-light"
+                        class="h-6 px-1.5 text-[11px]"
+                      />
+                    </ButtonGroup>
+                    <If when={rawFileUrl() !== null}>
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        icon="download"
+                        label="Open raw"
+                        onPress={() => {
+                          const path = openedFile()?.path;
+                          if (path) openOrDownloadRawFile(path);
+                        }}
+                        testID="files-image-open-raw"
+                        class="h-6 px-1.5 text-[11px]"
+                      />
+                    </If>
+                  </View>
+                </View>
+
+                <If when={currentPreviewResolution()?.category === "svg" && draftDirty()}>
+                  <View class="shrink-0 border-b border-border/50 bg-amber-500/10 px-2 py-1">
+                    <Text class="text-[11px] text-amber-800 dark:text-amber-200">
+                      Showing saved SVG. Save your edits to refresh the preview.
+                    </Text>
+                  </View>
+                </If>
+
+                <View
+                  class="relative flex-1 min-h-0 w-full items-center justify-center overflow-hidden"
+                  classList={{
+                    "bg-zinc-950": imageBgTone() === "dark",
+                    "bg-white": imageBgTone() === "light",
+                    "bg-zinc-200": imageBgTone() === "checker",
+                  }}
+                  onLayout={({ bounds }) => {
+                    if (!Number.isFinite(bounds.size.width) || bounds.size.width <= 0) return;
+                    const nextW = Math.max(120, Math.round(bounds.size.width - 16));
+                    const nextH = Math.max(
+                      120,
+                      Math.round(bounds.size.height > 16 ? bounds.size.height - 16 : 260),
+                    );
+                    const current = untracked(() => imageViewportSize());
+                    if (current.width !== nextW || current.height !== nextH) {
+                      imageViewportSize.set({ width: nextW, height: nextH });
+                    }
+                  }}
+                >
+                  <If when={imageBgTone() === "checker"}>
+                    <Image
+                      src={CHECKER_BG_SVG}
+                      accessibilityLabel=""
+                      class="pointer-events-none absolute inset-0 h-full w-full object-cover"
+                    />
+                  </If>
+                  <If
+                    when={!imageUnavailable()}
+                    else={
+                      <Alert
+                        variant="destructive"
+                        icon="circle-alert"
+                        testID="files-image-error"
+                        class="m-4 max-w-sm"
+                      >
+                        <AlertDescription
+                          description={
+                            rawFileUrl() === null
+                              ? "Image preview is unavailable for this connection."
+                              : "Unable to load image. The file may be missing or unreadable."
+                          }
+                          class="text-xs"
+                        />
+                      </Alert>
+                    }
+                  >
+                    <Scroll
+                      ref={(el) => {
+                        imageScrollRef = el;
+                      }}
+                      minimumZoomScale={IMAGE_PREVIEW_MIN_ZOOM}
+                      maximumZoomScale={IMAGE_PREVIEW_MAX_ZOOM}
+                      zoomScale={imageZoom()}
+                      onScroll={({ zoomScale }) => {
+                        if (Number.isFinite(zoomScale)) {
+                          imageZoom.set(clampPreviewZoom(zoomScale));
+                        }
+                      }}
+                      zoomable
+                      centerContent
+                      style={{
+                        width: imageViewportSize().width,
+                        height: imageViewportSize().height,
+                      }}
+                      testID="files-image-scroll"
+                    >
+                      <View
+                        style={{
+                          width: imageViewportSize().width,
+                          height: imageViewportSize().height,
+                        }}
+                        class="items-center justify-center p-2"
+                      >
+                        <Image
+                          src={rawFileUrl() ?? ""}
+                          accessibilityLabel={fileBaseName(openedFile()?.path ?? "")}
+                          onLoad={({ size }) => {
+                            if (size.width > 0 && size.height > 0) {
+                              imageNaturalSize.set({ width: size.width, height: size.height });
+                            }
+                          }}
+                          onError={() => imageFailedUrl.set(rawFileUrl())}
+                          style={{
+                            width: imageFittedSize().width,
+                            height: imageFittedSize().height,
+                          }}
+                          class="object-contain"
+                          testID="files-image-img"
+                        />
+                      </View>
+                    </Scroll>
+                  </If>
+                </View>
+              </View>
+            </If>
+
+            {/* AUDIO PREVIEW */}
+            <If when={currentPreviewResolution()?.category === "audio"}>
+              <View
+                testID="files-audio-preview"
+                class="flex-1 min-h-0 flex-col items-center justify-center gap-3 overflow-hidden rounded-md border border-border/60 bg-muted/20 p-4"
+                onLayout={({ bounds }) => {
+                  if (!Number.isFinite(bounds.size.width) || bounds.size.width <= 0) return;
+                  const nextW = Math.max(200, Math.round(bounds.size.width - 32));
+                  const nextH = Math.max(160, Math.round(bounds.size.height > 32 ? bounds.size.height - 32 : 240));
+                  const current = untracked(() => mediaViewportSize());
+                  if (current.width !== nextW || current.height !== nextH) {
+                    mediaViewportSize.set({ width: nextW, height: nextH });
+                  }
+                }}
+              >
+                <If
+                  when={rawFileUrl() !== null}
+                  else={
+                    <Empty class="py-6">
+                      <EmptyHeader>
+                        <EmptyMedia variant="icon">
+                          <UiIcon name="music" class="size-5 tint-muted-foreground" />
+                        </EmptyMedia>
+                        <EmptyTitle title="Audio preview unavailable" />
+                        <EmptyDescription description="Direct audio streaming is unavailable for this connection." />
+                      </EmptyHeader>
+                    </Empty>
+                  }
+                >
+                  <View
+                    class="overflow-hidden rounded-lg border border-border/70 bg-black"
+                    style={{ width: Math.min(mediaViewportSize().width, 620), height: 180 }}
+                  >
+                    <WebView
+                      testID="files-audio-webview"
+                      style={{ width: Math.min(mediaViewportSize().width, 620), height: 180 }}
+                      incognito
+                      src={buildHtmlDataUri(
+                        buildAudioPlayerHtml(
+                          rawFileUrl()!,
+                          fileBaseName(openedFile()?.path ?? ""),
+                          mimeTypeForPreviewPath(openedFile()?.path ?? ""),
+                        ),
+                      )}
+                    />
+                  </View>
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    icon="download"
+                    label="Open / Download raw"
+                    onPress={() => {
+                      const path = openedFile()?.path;
+                      if (path) openOrDownloadRawFile(path);
+                    }}
+                    testID="files-audio-open-raw"
                   />
-                </EmptyHeader>
-              </Empty>
+                </If>
+              </View>
+            </If>
+
+            {/* VIDEO PREVIEW */}
+            <If when={currentPreviewResolution()?.category === "video"}>
+              <View
+                testID="files-video-preview"
+                class="flex-1 min-h-0 flex-col gap-1.5 overflow-hidden rounded-md border border-border/60 bg-background"
+              >
+                <View class="shrink-0 flex-row items-center justify-between border-b border-border/50 bg-muted/30 px-2 py-1">
+                  <Text class="truncate font-mono text-[11px] text-muted-foreground">
+                    {fileBaseName(openedFile()?.path ?? "")}
+                  </Text>
+                  <If when={rawFileUrl() !== null}>
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      icon="download"
+                      label="Open raw"
+                      onPress={() => {
+                        const path = openedFile()?.path;
+                        if (path) openOrDownloadRawFile(path);
+                      }}
+                      testID="files-video-open-raw"
+                      class="h-6 px-1.5 text-[11px]"
+                    />
+                  </If>
+                </View>
+                <View
+                  class="flex-1 min-h-0 items-center justify-center bg-black"
+                  onLayout={({ bounds }) => {
+                    if (!Number.isFinite(bounds.size.width) || bounds.size.width <= 0) return;
+                    const nextW = Math.max(160, Math.round(bounds.size.width));
+                    const nextH = Math.max(120, Math.round(bounds.size.height > 0 ? bounds.size.height : 280));
+                    const current = untracked(() => mediaViewportSize());
+                    if (current.width !== nextW || current.height !== nextH) {
+                      mediaViewportSize.set({ width: nextW, height: nextH });
+                    }
+                  }}
+                >
+                  <If
+                    when={rawFileUrl() !== null}
+                    else={
+                      <Empty class="py-6">
+                        <EmptyHeader>
+                          <EmptyMedia variant="icon">
+                            <UiIcon name="film" class="size-5 tint-muted-foreground" />
+                          </EmptyMedia>
+                          <EmptyTitle title="Video preview unavailable" />
+                          <EmptyDescription description="Direct video streaming is unavailable for this connection." />
+                        </EmptyHeader>
+                      </Empty>
+                    }
+                  >
+                    <WebView
+                      testID="files-video-webview"
+                      style={{
+                        width: mediaViewportSize().width,
+                        height: mediaViewportSize().height,
+                      }}
+                      incognito
+                      src={buildHtmlDataUri(
+                        buildVideoPlayerHtml(
+                          rawFileUrl()!,
+                          fileBaseName(openedFile()?.path ?? ""),
+                          mimeTypeForPreviewPath(openedFile()?.path ?? ""),
+                        ),
+                      )}
+                    />
+                  </If>
+                </View>
+              </View>
+            </If>
+
+            {/* PDF PREVIEW */}
+            <If when={currentPreviewResolution()?.category === "pdf"}>
+              <View
+                testID="files-pdf-preview"
+                class="flex-1 min-h-0 flex-col gap-1.5 overflow-hidden rounded-md border border-border/60 bg-background"
+              >
+                <View class="shrink-0 flex-row items-center justify-between border-b border-border/50 bg-muted/30 px-2 py-1">
+                  <Text class="truncate font-mono text-[11px] text-muted-foreground">
+                    {fileBaseName(openedFile()?.path ?? "")}
+                  </Text>
+                  <If when={rawFileUrl() !== null}>
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      icon="download"
+                      label="Open raw"
+                      onPress={() => {
+                        const path = openedFile()?.path;
+                        if (path) openOrDownloadRawFile(path);
+                      }}
+                      testID="files-pdf-open-raw"
+                      class="h-6 px-1.5 text-[11px]"
+                    />
+                  </If>
+                </View>
+                <View
+                  class="flex-1 min-h-0 items-center justify-center bg-muted/20"
+                  onLayout={({ bounds }) => {
+                    if (!Number.isFinite(bounds.size.width) || bounds.size.width <= 0) return;
+                    const nextW = Math.max(160, Math.round(bounds.size.width));
+                    const nextH = Math.max(120, Math.round(bounds.size.height > 0 ? bounds.size.height : 320));
+                    const current = untracked(() => mediaViewportSize());
+                    if (current.width !== nextW || current.height !== nextH) {
+                      mediaViewportSize.set({ width: nextW, height: nextH });
+                    }
+                  }}
+                >
+                  <If
+                    when={rawFileUrl() !== null}
+                    else={
+                      <Empty class="py-6">
+                        <EmptyHeader>
+                          <EmptyMedia variant="icon" icon="file-text" />
+                          <EmptyTitle title="PDF preview unavailable" />
+                          <EmptyDescription description="Direct PDF viewing is unavailable for this connection." />
+                        </EmptyHeader>
+                      </Empty>
+                    }
+                  >
+                    <WebView
+                      testID="files-pdf-webview"
+                      style={{
+                        width: mediaViewportSize().width,
+                        height: mediaViewportSize().height,
+                      }}
+                      incognito
+                      src={rawFileUrl()!}
+                    />
+                  </If>
+                </View>
+              </View>
+            </If>
+
+            {/* BINARY FILE CARD */}
+            <If when={currentPreviewResolution()?.category === "binary"}>
+              <View
+                testID="files-binary-card"
+                class="flex-1 min-h-0 items-center justify-center rounded-md border border-border/60 bg-muted/20 p-6"
+              >
+                <View class="w-full max-w-sm items-center gap-3 rounded-xl border border-border/70 bg-background p-6">
+                  <View class="size-12 items-center justify-center rounded-xl bg-muted/60">
+                    <UiIcon
+                      name={previewCategoryIconName(openedFile()?.path ?? "", true)}
+                      class="size-6 tint-muted-foreground"
+                    />
+                  </View>
+                  <View class="w-full items-center gap-1">
+                    <Text class="text-center text-sm font-semibold text-foreground">
+                      {fileBaseName(openedFile()?.path ?? "")}
+                    </Text>
+                    <Text class="w-full truncate text-center font-mono text-[11px] text-muted-foreground">
+                      {openedFile()?.path ?? ""}
+                    </Text>
+                    <View class="flex-row items-center gap-1.5 pt-1">
+                      <Badge
+                        variant="secondary"
+                        label={
+                          fileExtension(openedFile()?.path ?? "") !== ""
+                            ? `.${fileExtension(openedFile()?.path ?? "").toUpperCase()}`
+                            : "BINARY"
+                        }
+                        class="font-mono text-[10px]"
+                      />
+                      <If when={(openedFile()?.sizeBytes ?? 0) > 0}>
+                        <Badge
+                          variant="outline"
+                          label={formatByteLength(openedFile()?.sizeBytes ?? 0)}
+                          class="font-mono text-[10px]"
+                        />
+                      </If>
+                    </View>
+                  </View>
+                  <Text class="text-center text-xs text-muted-foreground">
+                    Binary file cannot be edited as text or previewed inline.
+                  </Text>
+                  <If when={rawFileUrl() !== null}>
+                    <Button
+                      variant="default"
+                      size="sm"
+                      icon="download"
+                      label="Open / Download"
+                      onPress={() => {
+                        const path = openedFile()?.path;
+                        if (path) openOrDownloadRawFile(path);
+                      }}
+                      testID="files-binary-download"
+                    />
+                  </If>
+                </View>
+              </View>
+            </If>
+
+            {/* MARKDOWN PREVIEW */}
+            <If
+              when={
+                currentPreviewResolution()?.category === "markdown" &&
+                activePreviewMode() === "preview" &&
+                openedFile()?.binary !== true
+              }
+            >
+              <View
+                testID="files-markdown-preview"
+                class="flex-1 min-h-0 flex-col overflow-hidden rounded-md border border-border/60 bg-background"
+              >
+                <If when={draftDirty()}>
+                  <View class="shrink-0 flex-row items-center gap-1.5 border-b border-border/50 bg-amber-500/10 px-2.5 py-1">
+                    <Text class="text-[11px] text-amber-800 dark:text-amber-200">
+                      Previewing unsaved edits.
+                    </Text>
+                  </View>
+                </If>
+                <Scroll
+                  class="flex-1 min-h-0"
+                  contentClass="p-4"
+                  testID="files-markdown-scroll"
+                >
+                  <View class="mx-auto w-full max-w-3xl">
+                    <TimelineMarkdown
+                      markdown={editorValue()}
+                      streaming={false}
+                      onLinkPress={handleMarkdownFileLink}
+                      onOpenHtmlPreview={(req) => markdownHtmlPreview.set(req)}
+                      onCopyText={copyTextToClipboard}
+                      resolveImageUrl={resolveMarkdownImage}
+                      onPreviewImage={openMarkdownImagePreview}
+                    />
+                  </View>
+                </Scroll>
+              </View>
+            </If>
+
+            {/* CSV / TSV TABLE PREVIEW */}
+            <If
+              when={
+                currentPreviewResolution()?.category === "table" &&
+                activePreviewMode() === "table" &&
+                openedFile()?.binary !== true
+              }
+            >
+              <View
+                testID="files-table-preview"
+                class="flex-1 min-h-0 flex-col overflow-hidden rounded-md border border-border/60 bg-background"
+              >
+                <If when={draftDirty()}>
+                  <View class="shrink-0 flex-row items-center gap-1.5 border-b border-border/50 bg-amber-500/10 px-2.5 py-1">
+                    <Text class="text-[11px] text-amber-800 dark:text-amber-200">
+                      Previewing unsaved edits.
+                    </Text>
+                  </View>
+                </If>
+                <If when={delimitedTable() !== null}>
+                  <If
+                    when={
+                      delimitedTable()!.headers.length > 0 ||
+                      delimitedTable()!.rows.length > 0
+                    }
+                    else={
+                      <Empty class="py-8">
+                        <EmptyHeader>
+                          <EmptyMedia variant="icon">
+                            <UiIcon name="table" class="size-5 tint-muted-foreground" />
+                          </EmptyMedia>
+                          <EmptyTitle title="Empty table" />
+                          <EmptyDescription description="No rows found in this delimited file." />
+                        </EmptyHeader>
+                      </Empty>
+                    }
+                  >
+                    <Scroll
+                      class="flex-1 min-h-0"
+                      contentClass="p-2"
+                      testID="files-table-scroll"
+                    >
+                      <Scroll horizontal contentClass="min-w-full">
+                        <View class="gap-0 rounded-md border border-border/60">
+                          <View class="flex-row border-b border-border/70 bg-muted/60">
+                            <View
+                              class="shrink-0 items-end border-r border-border/40 px-2 py-1.5"
+                              style={{ width: 44 }}
+                            >
+                              <Text class="font-mono text-[11px] font-semibold text-muted-foreground">
+                                #
+                              </Text>
+                            </View>
+                            <Each of={delimitedTable()!.headers} key={(_, i) => `th-${i}`}>
+                              {(header) => (
+                                <View
+                                  class="border-r border-border/40 px-2.5 py-1.5"
+                                  style={{ minWidth: 120 }}
+                                >
+                                  <Text class="truncate font-mono text-xs font-semibold text-foreground">
+                                    {header()}
+                                  </Text>
+                                </View>
+                              )}
+                            </Each>
+                          </View>
+                          <Each of={delimitedTable()!.rows} key={(_, i) => `tr-${i}`}>
+                            {(row, rowIndex) => (
+                              <View
+                                class="flex-row border-b border-border/40"
+                                classList={{ "bg-muted/20": rowIndex() % 2 === 1 }}
+                              >
+                                <View
+                                  class="shrink-0 items-end border-r border-border/40 px-2 py-1"
+                                  style={{ width: 44 }}
+                                >
+                                  <Text class="font-mono text-[11px] tabular-nums text-muted-foreground/70">
+                                    {String(rowIndex() + 1)}
+                                  </Text>
+                                </View>
+                                <Each of={row()} key={(_, ci) => `td-${ci}`}>
+                                  {(cell) => (
+                                    <View
+                                      class="border-r border-border/30 px-2.5 py-1"
+                                      style={{ minWidth: 120 }}
+                                      selectable
+                                    >
+                                      <Text class="font-mono text-xs text-foreground">
+                                        {cell()}
+                                      </Text>
+                                    </View>
+                                  )}
+                                </Each>
+                              </View>
+                            )}
+                          </Each>
+                        </View>
+                      </Scroll>
+                      <If when={delimitedTable()!.truncated}>
+                        <Text
+                          testID="files-table-truncated"
+                          class="px-2 pt-2 text-xs text-muted-foreground"
+                        >
+                          {`Showing first ${MAX_FILES_TABLE_ROWS} rows. Switch to Source to view or edit the full file.`}
+                        </Text>
+                      </If>
+                    </Scroll>
+                  </If>
+                </If>
+              </View>
             </If>
 
             <If when={openedFile()?.truncated === true && !openedFile()?.binary}>
@@ -3204,7 +4150,7 @@ export function FilesTab(props: FilesTabProps) {
               </Alert>
             </If>
 
-            <If when={openedFile()?.binary !== true}>
+            <If when={openedFile()?.binary !== true && activePreviewMode() === "source"}>
               <Editor
                 ref={(el) => {
                   editorRef = el;
@@ -3320,6 +4266,22 @@ export function FilesTab(props: FilesTabProps) {
           </Overlay>
         )}
       </If>
+      <AttachmentPreviewDialog
+        open={markdownPreviewImage() !== null}
+        items={markdownPreviewImage() !== null ? [markdownPreviewImage()!] : []}
+        registry={props.registry}
+        onOpenFile={(path) => {
+          expandAncestors(path);
+          void openFile(path);
+        }}
+        onClose={() => markdownPreviewImage.set(null)}
+      />
+
+      <HtmlPreviewDialog
+        request={markdownHtmlPreview()}
+        onClose={() => markdownHtmlPreview.set(null)}
+        onCopyText={copyTextToClipboard}
+      />
     </View>
   );
 }
