@@ -93,7 +93,8 @@ import {
   requestStatusMeta,
   type NonUserTimelineMessageMeta,
 } from "./logic";
-import { UiBadge, UiErrorBanner } from "./primitives";
+import { UiBadge, UiErrorBanner, UiTooltip } from "./primitives";
+import { formatCompactTurnUsage, formatUsageTooltipLines } from "./tokenUsageFormat";
 import {
   deriveTimelineMinimapItems,
   estimateTimelineVisibleRange,
@@ -205,16 +206,6 @@ type TimelineSegment =
       folded?: boolean;
       spacingClass: string;
     };
-
-function formatTokenCount(count: number): string {
-  if (count >= 1_000_000) {
-    return `${(count / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
-  }
-  if (count >= 1_000) {
-    return `${(count / 1_000).toFixed(1).replace(/\.0$/, "")}k`;
-  }
-  return `${Math.max(0, Math.round(count))}`;
-}
 
 function formatRelativeTimestamp(iso: string): string {
   const date = new Date(iso);
@@ -3974,7 +3965,7 @@ function AssistantMessageRow(props: {
     );
   };
 
-  const usageText = computed(() => {
+  const usageInfo = computed(() => {
     if (props.item().streaming) return null;
     const runId = props.item().runId;
     if (runId === null) return null;
@@ -3982,7 +3973,10 @@ function AssistantMessageRow(props: {
     if (run === undefined || run.status !== "completed" || run.usage === undefined) {
       return null;
     }
-    return `in ${formatTokenCount(run.usage.inputTokens)} · out ${formatTokenCount(run.usage.outputTokens)}`;
+    return {
+      label: formatCompactTurnUsage(run.usage),
+      lines: formatUsageTooltipLines(run.usage),
+    };
   });
 
   const timestampText = computed(() =>
@@ -4179,13 +4173,21 @@ function AssistantMessageRow(props: {
               <If when={timestampText() !== ""}>
                 <Text class="pl-1 text-[11px] font-normal text-muted-foreground">{timestampText()}</Text>
               </If>
-              <If when={usageText()}>
+              <If when={usageInfo()}>
                 {(usage) => (
-                  <Badge
-                    variant="outline"
-                    testID={`assistant-usage-${props.item().runId ?? ""}`}
-                    label={usage()}
-                    class="ml-1 rounded px-1.5 py-0 font-mono text-[10px] font-normal text-muted-foreground"
+                  <UiTooltip
+                    lines={usage().lines}
+                    side="top"
+                    trigger={
+                      <View focusable class="ml-1 rounded">
+                        <Badge
+                          variant="outline"
+                          testID={`assistant-usage-${props.item().runId ?? ""}`}
+                          label={usage().label}
+                          class="rounded px-1.5 py-0 font-mono text-[10px] font-normal text-muted-foreground"
+                        />
+                      </View>
+                    }
                   />
                 )}
               </If>
