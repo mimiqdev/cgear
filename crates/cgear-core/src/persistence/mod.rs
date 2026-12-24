@@ -49,6 +49,8 @@ impl Database {
         conn.execute_batch(SCHEMA_SQL)
             .context("failed to initialize sqlite schema")?;
         Self::ensure_column(&conn, "runs", "queue_order", "INTEGER")?;
+        Self::ensure_column(&conn, "runs", "output_schema_json", "TEXT")?;
+        Self::ensure_column(&conn, "runs", "structured_output_json", "TEXT")?;
         Self::ensure_column(
             &conn,
             "threads",

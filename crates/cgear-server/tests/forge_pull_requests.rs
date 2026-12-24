@@ -308,6 +308,7 @@ exit 1
             worktree_repositories: Vec::new(),
             workspace_mode: Some(WorkspaceMode::Shared),
             link_origin: None,
+            output_schema: None,
         })
         .await
         .expect("thread create");

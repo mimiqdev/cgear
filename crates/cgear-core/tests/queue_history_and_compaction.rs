@@ -238,6 +238,7 @@ async fn setup_project_and_thread(
             worktree_repositories: Vec::new(),
             workspace_mode: None,
             link_origin: None,
+            output_schema: None,
         })
         .await
         .unwrap();
@@ -259,6 +260,7 @@ async fn send_msg(orch: &Orchestrator, thread_id: &ThreadId, text: &str, queue: 
             model_selection: None,
             queue_if_running: queue,
             attachments: Vec::new(),
+            output_schema: None,
         })
         .await
         .unwrap();
@@ -848,6 +850,8 @@ async fn queued_run_edit_reorder_and_promote_to_steer() {
                     usage: None,
                     queue_order: None,
                     follows_thread_selection: false,
+                    output_schema: None,
+                    structured_output: None,
                 },
             )?;
             ProjectionStore::upsert_turn_item(
@@ -1291,6 +1295,7 @@ async fn queue_hold_resume_and_start_specific_queued_run() {
         worktree_repositories: Vec::new(),
         workspace_mode: None,
         link_origin: None,
+        output_schema: None,
     })
     .await
     .unwrap();
@@ -1312,6 +1317,7 @@ async fn queue_hold_resume_and_start_specific_queued_run() {
                 model_selection: None,
                 queue_if_running: true,
                 attachments: Vec::new(),
+                output_schema: None,
             })
             .await
             .unwrap();
@@ -1348,6 +1354,7 @@ async fn queue_hold_resume_and_start_specific_queued_run() {
         model_selection: None,
         queue_if_running: false,
         attachments: Vec::new(),
+        output_schema: None,
     })
     .await
     .unwrap();
@@ -1457,6 +1464,7 @@ async fn list_turn_items_with_policy_enforces_user_turn_and_byte_budgets() {
         worktree_repositories: Vec::new(),
         workspace_mode: None,
         link_origin: None,
+        output_schema: None,
     })
     .await
     .unwrap();
@@ -1544,6 +1552,7 @@ async fn list_turn_items_with_policy_enforces_user_turn_and_byte_budgets() {
         worktree_repositories: Vec::new(),
         workspace_mode: None,
         link_origin: None,
+        output_schema: None,
     })
     .await
     .unwrap();
@@ -2147,6 +2156,8 @@ async fn fork_merge_source_run_excludes_out_of_order_higher_ordinal_runs() {
                         usage: None,
                         queue_order: None,
                         follows_thread_selection: false,
+                        output_schema: None,
+                        structured_output: None,
                     },
                 )?;
             }
@@ -2531,6 +2542,7 @@ async fn queued_run_with_explicit_model_stays_pinned_after_thread_update() {
             model_selection: Some(pinned.clone()),
             queue_if_running: true,
             attachments: Vec::new(),
+            output_schema: None,
         })
         .await
         .unwrap();

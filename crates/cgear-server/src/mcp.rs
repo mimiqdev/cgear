@@ -351,6 +351,30 @@ const TOOL_SPECS: &[ToolSpec] = &[
         search_aliases: &["worktree", "status", "git"],
     },
     ToolSpec {
+        name: "create_threads",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["thread", "batch", "launch", "create"],
+    },
+    ToolSpec {
+        name: "cgear_thread_launch",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["thread", "launch", "worktree", "create"],
+    },
+    ToolSpec {
+        name: "cgear_submit_output",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["output", "schema", "structured", "submit"],
+    },
+    ToolSpec {
         name: "pull_request_create",
         exposure: ToolExposure::Deferred,
         requires_mcp_instance: true,
@@ -596,6 +620,9 @@ pub const DEFERRED_TOOL_NAMES: &[&str] = &[
     "cgear_project_read",
     "cgear_worktree_list",
     "cgear_worktree_status",
+    "create_threads",
+    "cgear_thread_launch",
+    "cgear_submit_output",
     "pull_request_create",
     "pull_request_read",
     "pull_request_list",
@@ -649,6 +676,9 @@ pub const TOOL_NAMES: &[&str] = &[
     "cgear_project_read",
     "cgear_worktree_list",
     "cgear_worktree_status",
+    "create_threads",
+    "cgear_thread_launch",
+    "cgear_submit_output",
     "pull_request_create",
     "pull_request_read",
     "pull_request_list",
@@ -1077,6 +1107,9 @@ impl OrchestratorMcpService {
             "cgear_project_read" => self.cgear_project_read(args),
             "cgear_worktree_list" => self.cgear_worktree_list(args).await,
             "cgear_worktree_status" => self.cgear_worktree_status(args).await,
+            "create_threads" => self.create_threads(args).await,
+            "cgear_thread_launch" => self.cgear_thread_launch(args).await,
+            "cgear_submit_output" => self.cgear_submit_output(args).await,
             "pull_request_create" => self.pull_request_create(args).await,
             "pull_request_read" => self.pull_request_read(args).await,
             "pull_request_list" => self.pull_request_list(args).await,
@@ -2231,6 +2264,7 @@ impl OrchestratorMcpService {
             worktree_repositories: Vec::new(),
             workspace_mode: isolation,
             link_origin: Some(link_origin),
+            output_schema: None,
         };
         let create_receipt = peer_dispatch_command(
             &self.http_client,
@@ -2261,6 +2295,7 @@ impl OrchestratorMcpService {
             model_selection: None,
             queue_if_running: false,
             attachments: Vec::new(),
+            output_schema: None,
         };
         let send_receipt = peer_dispatch_command(
             &self.http_client,
@@ -2839,6 +2874,7 @@ impl OrchestratorMcpService {
                             model_selection: None,
                             queue_if_running: false,
                             attachments: Vec::new(),
+                            output_schema: None,
                         },
                         ceiling,
                     )
@@ -2875,6 +2911,7 @@ impl OrchestratorMcpService {
                             model_selection: None,
                             queue_if_running,
                             attachments: Vec::new(),
+                            output_schema: None,
                         },
                         ceiling,
                     )
@@ -4112,6 +4149,7 @@ pub fn all_tool_definitions() -> Vec<Value> {
     let mut extras = scheduler_tools::definitions();
     extras.extend(orchestration_tools::definitions());
     extras.extend(workspace_tools::definitions());
+    extras.extend(launch_tools::definitions());
     defs.splice(insert_at..insert_at, extras);
     let pr_insert = defs
         .iter()
@@ -4572,6 +4610,9 @@ mod orchestration_tools;
 
 #[path = "mcp/workspace_tools.rs"]
 mod workspace_tools;
+
+#[path = "mcp/launch_tools.rs"]
+mod launch_tools;
 
 #[path = "mcp/pr_tools.rs"]
 mod pr_tools;

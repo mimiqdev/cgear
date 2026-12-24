@@ -340,6 +340,10 @@ pub struct RunRecord {
     pub queue_order: Option<i64>,
     #[serde(default)]
     pub follows_thread_selection: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_output: Option<Value>,
 }
 
 /// Server-authored facts for projecting a provider input as a timeline notification.
@@ -668,6 +672,8 @@ pub enum OrchestrationCommand {
         workspace_mode: Option<WorkspaceMode>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         link_origin: Option<LinkOrigin>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_schema: Option<Value>,
     },
     #[serde(rename_all = "camelCase")]
     ThreadUpdate {
@@ -750,6 +756,15 @@ pub enum OrchestrationCommand {
         queue_if_running: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<ChatAttachment>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_schema: Option<Value>,
+    },
+    #[serde(rename_all = "camelCase")]
+    RunSubmitOutput {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        run_id: RunId,
+        output: Value,
     },
     #[serde(rename_all = "camelCase")]
     RunSteer {
@@ -881,6 +896,11 @@ pub enum OrchestrationCommand {
         task_id: DelegatedTaskId,
     },
     #[serde(rename_all = "camelCase")]
+    DelegatedTaskAcknowledgeCompletion {
+        command_id: CommandId,
+        task_id: DelegatedTaskId,
+    },
+    #[serde(rename_all = "camelCase")]
     CheckpointRollback {
         command_id: CommandId,
         thread_id: ThreadId,
@@ -917,6 +937,7 @@ impl OrchestrationCommand {
             | Self::ThreadUnarchive { command_id, .. }
             | Self::ThreadDelete { command_id, .. }
             | Self::RunSendMessage { command_id, .. }
+            | Self::RunSubmitOutput { command_id, .. }
             | Self::RunSteer { command_id, .. }
             | Self::RunInterrupt { command_id, .. }
             | Self::ThreadForceStop { command_id, .. }
@@ -932,6 +953,7 @@ impl OrchestrationCommand {
             | Self::DelegatedTaskCancel { command_id, .. }
             | Self::DelegatedTaskUpdateWakePolicy { command_id, .. }
             | Self::DelegatedTaskDisposeNotification { command_id, .. }
+            | Self::DelegatedTaskAcknowledgeCompletion { command_id, .. }
             | Self::CheckpointRollback { command_id, .. }
             | Self::ThreadGoalUpdate { command_id, .. }
             | Self::ThreadCompact { command_id, .. } => command_id,
@@ -953,6 +975,7 @@ impl OrchestrationCommand {
             Self::ThreadUnarchive { .. } => "threadUnarchive",
             Self::ThreadDelete { .. } => "threadDelete",
             Self::RunSendMessage { .. } => "runSendMessage",
+            Self::RunSubmitOutput { .. } => "runSubmitOutput",
             Self::RunSteer { .. } => "runSteer",
             Self::RunInterrupt { .. } => "runInterrupt",
             Self::ThreadForceStop { .. } => "threadForceStop",
@@ -968,6 +991,7 @@ impl OrchestrationCommand {
             Self::DelegatedTaskCancel { .. } => "delegatedTaskCancel",
             Self::DelegatedTaskUpdateWakePolicy { .. } => "delegatedTaskUpdateWakePolicy",
             Self::DelegatedTaskDisposeNotification { .. } => "delegatedTaskDisposeNotification",
+            Self::DelegatedTaskAcknowledgeCompletion { .. } => "delegatedTaskAcknowledgeCompletion",
             Self::CheckpointRollback { .. } => "checkpointRollback",
             Self::ThreadGoalUpdate { .. } => "threadGoalUpdate",
             Self::ThreadCompact { .. } => "threadCompact",

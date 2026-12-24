@@ -250,6 +250,7 @@ async fn attachments_upload_download_and_sqlite_offload() {
             worktree_repositories: Vec::new(),
             workspace_mode: None,
             link_origin: None,
+            output_schema: None,
         })
         .await
         .expect("thread create");
@@ -272,6 +273,7 @@ async fn attachments_upload_download_and_sqlite_offload() {
                 file_path: None,
                 size_bytes: None,
             }],
+            output_schema: None,
         })
         .await
         .expect("send message");

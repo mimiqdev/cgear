@@ -211,6 +211,7 @@ async fn workspace_search_and_git_http_routes() {
             worktree_repositories: Vec::new(),
             workspace_mode: None,
             link_origin: None,
+            output_schema: None,
         })
         .await
         .expect("create thread");
@@ -228,6 +229,7 @@ async fn workspace_search_and_git_http_routes() {
             model_selection: None,
             queue_if_running: false,
             attachments: Vec::new(),
+            output_schema: None,
         })
         .await
         .expect("send message");
@@ -435,6 +437,7 @@ async fn workspace_search_and_git_http_routes() {
             worktree_repositories: Vec::new(),
             workspace_mode: None,
             link_origin: None,
+            output_schema: None,
         })
         .await
         .expect("create worktree thread");

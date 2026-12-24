@@ -98,7 +98,7 @@ impl Orchestrator {
                         existing.runtime_mode, narrow_runtime_mode(mode, input.runtime_mode),
                     );
                     let run = append_initial_turn(
-                        existing, prompt, message_id, IsoDateTime::now(),
+                        existing, prompt, message_id, None, IsoDateTime::now(),
                         &mut write.events, &mut write.effects,
                     );
                     tx.execute(
@@ -119,6 +119,7 @@ impl Orchestrator {
                 worktree_branch: None,
                 worktree_pull_request: None,
                 worktree_repositories: Vec::new(), workspace_mode: Some(WorkspaceMode::Shared), link_origin: None,
+                output_schema: None,
             };
             let mut commit = match build_command(tx, create, mode, None, None, &mut None, None)? {
                 CommandDecision::Commit(commit) => commit,
@@ -152,7 +153,7 @@ impl Orchestrator {
             commit.events.extend(history);
             if let Some(prompt) = input.continuation_prompt {
                 result.1 = Some(append_initial_turn(
-                    shell, prompt, message_id, IsoDateTime::now(),
+                    shell, prompt, message_id, None, IsoDateTime::now(),
                     &mut commit.events, &mut commit.effects,
                 ));
             } else {

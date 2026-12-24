@@ -287,6 +287,7 @@ async fn ensure_target_thread(
             worktree_repositories: Vec::new(),
             workspace_mode,
             link_origin: None,
+            output_schema: None,
         })
         .await
         .map_err(|err| SchedulerError::Storage(err.to_string()))?;
@@ -339,6 +340,7 @@ async fn execute_task(
             model_selection: None,
             queue_if_running: true,
             attachments: Vec::new(),
+            output_schema: None,
         })
         .await
     {

@@ -77,6 +77,7 @@ async fn create_thread(orch: &Orchestrator, project_id: &ProjectId, title: &str)
             worktree_repositories: Vec::new(),
             workspace_mode: None,
             link_origin: None,
+            output_schema: None,
         })
         .await
         .expect("dispatch thread create");
@@ -102,6 +103,7 @@ async fn send_message(
             model_selection: None,
             queue_if_running: false,
             attachments: Vec::new(),
+            output_schema: None,
         })
         .await
         .expect("dispatch run send message");
@@ -904,6 +906,7 @@ async fn goal_wait_preserves_user_queue_and_respects_failure_disposal() {
                 model_selection: None,
                 queue_if_running: true,
                 attachments: Vec::new(),
+                output_schema: None,
             })
             .await
             .unwrap();

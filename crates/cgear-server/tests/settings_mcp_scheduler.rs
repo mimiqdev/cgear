@@ -291,6 +291,7 @@ async fn create_thread(orch: &Orchestrator, project_id: &ProjectId, title: &str)
             worktree_repositories: Vec::new(),
             workspace_mode: None,
             link_origin: None,
+            output_schema: None,
         })
         .await
         .expect("dispatch thread create");
@@ -312,6 +313,7 @@ async fn send_message(orch: &Orchestrator, thread_id: &ThreadId, text: &str) -> 
             model_selection: None,
             queue_if_running: false,
             attachments: Vec::new(),
+            output_schema: None,
         })
         .await
         .expect("dispatch send message");

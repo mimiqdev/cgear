@@ -339,6 +339,7 @@ impl TestServer {
                 worktree_repositories: Vec::new(),
                 workspace_mode: None,
                 link_origin: None,
+                output_schema: None,
             })
             .await?;
         Ok((project_id, thread_id))
@@ -488,6 +489,7 @@ async fn live_codex_tool_output_multi_client_reconnect_and_unsubscribe() -> Resu
             model_selection: None,
             queue_if_running: false,
             attachments: vec![],
+            output_schema: None,
         })
         .await?;
 

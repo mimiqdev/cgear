@@ -120,6 +120,8 @@ CREATE TABLE IF NOT EXISTS runs (
     usage_json TEXT,
     queue_order INTEGER,
     follows_thread_selection INTEGER NOT NULL DEFAULT 0,
+    output_schema_json TEXT,
+    structured_output_json TEXT,
     UNIQUE (thread_id, ordinal)
 );
 

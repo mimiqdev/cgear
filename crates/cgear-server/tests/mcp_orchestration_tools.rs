@@ -401,6 +401,7 @@ async fn setup_server(
             worktree_repositories: Vec::new(),
             workspace_mode: None,
             link_origin: None,
+            output_schema: None,
         })
         .await
         .expect("create thread");
@@ -419,6 +420,7 @@ async fn setup_server(
             model_selection: None,
             queue_if_running: true,
             attachments: Vec::new(),
+            output_schema: None,
         })
         .await
         .expect("start run");
@@ -685,6 +687,7 @@ async fn mcp_queue_thread_peer_project_and_worktree_tools() {
             model_selection: None,
             queue_if_running: true,
             attachments: Vec::new(),
+            output_schema: None,
         })
         .await
         .expect("enqueue message");
@@ -831,6 +834,7 @@ async fn mcp_queue_thread_peer_project_and_worktree_tools() {
             worktree_repositories: Vec::new(),
             workspace_mode: None,
             link_origin: None,
+            output_schema: None,
         })
         .await
         .expect("create idle thread");
@@ -962,6 +966,7 @@ async fn mcp_force_stop_thread_wait_and_background_wait_tools() {
             worktree_repositories: Vec::new(),
             workspace_mode: None,
             link_origin: None,
+            output_schema: None,
         })
         .await
         .expect("create target thread")
@@ -982,6 +987,7 @@ async fn mcp_force_stop_thread_wait_and_background_wait_tools() {
             model_selection: None,
             queue_if_running: false,
             attachments: Vec::new(),
+            output_schema: None,
         })
         .await
         .expect("send settled run")
@@ -1036,6 +1042,7 @@ async fn mcp_force_stop_thread_wait_and_background_wait_tools() {
             model_selection: None,
             queue_if_running: false,
             attachments: Vec::new(),
+            output_schema: None,
         })
         .await
         .expect("send active run")
