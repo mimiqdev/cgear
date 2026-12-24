@@ -51,6 +51,7 @@ import {
 } from "./appearanceSettings";
 import { KeybindingsSettings } from "./KeybindingsSettings";
 import type { KeybindingsStore } from "./keybindings";
+import { copyTextToClipboard } from "./commandPalette";
 import { ConnectionDiagnostics } from "./ConnectionDiagnostics";
 import { McpSettingsPanel } from "./McpSettingsPanel";
 import { ProjectProfilePanel } from "./ProjectProfilePanel";
@@ -823,6 +824,16 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const inviteBusy = signal(false);
   const inviteError = signal<string | null>(null);
   const generatedInvite = signal<CreateInviteResponse | null>(null);
+  const inviteCopyStatus = signal<"idle" | "copied" | "failed">("idle");
+  let inviteCopyTimer: ReturnType<typeof setTimeout> | null = null;
+  const resetInviteCopyStatus = () => {
+    if (inviteCopyTimer !== null) {
+      clearTimeout(inviteCopyTimer);
+      inviteCopyTimer = null;
+    }
+    inviteCopyStatus.set("idle");
+  };
+  cleanup(resetInviteCopyStatus);
 
   // Scheduled Tasks state.
   const scheduledTasks = signal<ScheduledTaskRecord[]>([]);
@@ -1004,6 +1015,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
     const isInitialOpenLoad = lastLoadKey === "";
     lastLoadKey = key;
     generatedInvite.set(null);
+    resetInviteCopyStatus();
     editingTaskId.set(null);
     inheritanceExpanded.set(false);
     modelInheritanceError.set(null);
@@ -1495,12 +1507,33 @@ export function SettingsDialog(props: SettingsDialogProps) {
         maxRuntimeMode: inviteMaxMode(),
       });
       generatedInvite.set(invite);
+      resetInviteCopyStatus();
       inviteLabel.set("");
     } catch (error) {
       inviteError.set(describeError(error));
     } finally {
       inviteBusy.set(false);
     }
+  };
+
+  const formatInvitePairingPayload = (invite: CreateInviteResponse): string | null => {
+    const serverPublicKey = invite.serverPublicKey?.trim();
+    if (!serverPublicKey) return null;
+    return JSON.stringify({ code: invite.code, serverPublicKey });
+  };
+
+  const copyInvitePayload = async (payload: string) => {
+    resetInviteCopyStatus();
+    try {
+      const ok = await copyTextToClipboard(payload);
+      inviteCopyStatus.set(ok ? "copied" : "failed");
+    } catch {
+      inviteCopyStatus.set("failed");
+    }
+    inviteCopyTimer = setTimeout(() => {
+      inviteCopyTimer = null;
+      inviteCopyStatus.set("idle");
+    }, 2000);
   };
 
   const revokeSession = async (session: AuthorizedSessionInfo) => {
@@ -3097,6 +3130,45 @@ export function SettingsDialog(props: SettingsDialogProps) {
                               <Text class="rounded-md border border-emerald-500/25 bg-background px-3 py-2 font-mono text-lg font-semibold tracking-wider text-foreground select-text">
                                 {invite().code}
                               </Text>
+                              <If when={formatInvitePairingPayload(invite())}>
+                                {(payload) => (
+                                  <View class="gap-1.5 pt-1">
+                                    <Text class="text-xs font-medium text-emerald-800 dark:text-emerald-300">
+                                      Server public key (E2E)
+                                    </Text>
+                                    <Text
+                                      testID="settings-invite-server-public-key"
+                                      class="rounded-md border border-emerald-500/25 bg-background px-3 py-1.5 font-mono text-xs text-foreground select-text"
+                                    >
+                                      {invite().serverPublicKey?.trim() ?? ""}
+                                    </Text>
+                                    <View class="flex-row items-center justify-between gap-2 pt-0.5">
+                                      <Text class="text-xs font-medium text-emerald-800 dark:text-emerald-300">
+                                        Full JSON payload (paste into pairing code field)
+                                      </Text>
+                                      <UiButton
+                                        size="xs"
+                                        variant="secondary"
+                                        label={
+                                          inviteCopyStatus() === "copied"
+                                            ? "Copied"
+                                            : inviteCopyStatus() === "failed"
+                                              ? "Copy failed"
+                                              : "Copy JSON"
+                                        }
+                                        onPress={() => void copyInvitePayload(payload())}
+                                        testID="settings-invite-copy-json"
+                                      />
+                                    </View>
+                                    <Text
+                                      testID="settings-invite-json-payload"
+                                      class="rounded-md border border-emerald-500/25 bg-background px-3 py-1.5 font-mono text-xs text-foreground select-text"
+                                    >
+                                      {payload()}
+                                    </Text>
+                                  </View>
+                                )}
+                              </If>
                               <Text class="text-xs text-muted-foreground select-text">
                                 {`Expires: ${formatTimestamp(invite().expiresAt)}${
                                   invite().label ? ` · Label: ${invite().label}` : ""

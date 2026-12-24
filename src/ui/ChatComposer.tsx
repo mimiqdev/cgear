@@ -12,6 +12,7 @@ import type {
   ThreadId,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
+import { resolveAttachmentImageUrl } from "./attachmentMedia";
 import { BranchToolbar } from "./BranchToolbar";
 import { selectionForModelSwitch } from "./modelPickerOptions";
 import { ModelPicker } from "./ModelPicker";
@@ -1924,7 +1925,7 @@ export function ChatComposer(props: ChatComposerProps) {
     if (attachment.filePath !== undefined) return null;
     const envId = props.registry.activeEnvironmentId();
     if (envId === null) return null;
-    return props.registry.attachmentUrl(envId, attachment.id);
+    return resolveAttachmentImageUrl(props.registry, envId, attachment.id, attachment.mimeType);
   };
 
   const stashAttachmentImageSrc = (
@@ -1938,7 +1939,7 @@ export function ChatComposer(props: ChatComposerProps) {
     if (!att.uploaded) return null;
     const envId = entry.environmentId ?? props.registry.activeEnvironmentId();
     if (envId === null) return null;
-    return props.registry.attachmentUrl(envId, att.id);
+    return resolveAttachmentImageUrl(props.registry, envId, att.id, att.mimeType);
   };
 
   const resolveAttachmentPreviewSrc = (attachment: ChatAttachment): string | null =>
