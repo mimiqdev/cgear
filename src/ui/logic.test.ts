@@ -6,6 +6,7 @@ import { EnvironmentStore, RpcHttpError } from "../runtime";
 import {
   MAX_HANDOFF_BUNDLE_BYTES,
   buildThreadTreeRows,
+  canForkAsSideChat,
   checkpointStatusMeta,
   classifyDiffLines,
   decodeModelValue,
@@ -14,6 +15,8 @@ import {
   effectiveRuntimeModeCeiling,
   encodeModelValue,
   findModelInfo,
+  formatLimitRecoveryNotice,
+  isThreadUnreadEffective,
   modelsForInstance,
   formatBytes,
   formatPayload,
@@ -22,6 +25,7 @@ import {
   isQuestionRequest,
   modelSelectItems,
   parsePairingPayload,
+  resolveQueuedRunModelDisplay,
   runtimeModeAllowed,
   shortCommit,
   stripAnsi,
@@ -33,6 +37,19 @@ import {
   defaultThinkingForModel,
   currentThinkingLevel,
 } from "./logic";
+import {
+  buildThreadGroupPayload,
+  collectExistingThreadGroups,
+  filterThreadGroups,
+  normalizeThreadGroupName,
+  resolveThreadGroupColorPreset,
+  resolveThreadGroupIcon,
+} from "./ThreadGroupDialog";
+import {
+  buildEffectiveSnoozedKeySet,
+  computeSidebarFilterCounts,
+  resolveEffectiveSnoozedUntil,
+} from "./sidebarSnooze";
 
 const iso = "2026-01-01T10:00:00Z";
 
@@ -289,4 +306,151 @@ test("parsePairingPayload extracts code, serverPublicKey, and endpoint fields fr
     port: 7319,
     useTls: true,
   });
+});
+
+test("thread group helpers normalize, collect, filter, and resolve presets", () => {
+  expect(normalizeThreadGroupName("   ")).toBeNull();
+  expect(normalizeThreadGroupName("  Release Prep  ")).toBe("Release Prep");
+  expect(normalizeThreadGroupName("a".repeat(81))).toBeNull();
+
+  expect(
+    buildThreadGroupPayload({ id: "g1", name: "  API  ", icon: "server", color: "blue" }),
+  ).toEqual({ id: "g1", name: "API", icon: "server", color: "blue" });
+  expect(buildThreadGroupPayload({ id: "", name: "API" })).toBeNull();
+
+  expect(resolveThreadGroupColorPreset("emerald").id).toBe("emerald");
+  expect(resolveThreadGroupColorPreset("unknown").id).toBe("slate");
+  expect(resolveThreadGroupIcon("server")).toBe("server");
+  expect(resolveThreadGroupIcon("missing-icon")).toBeNull();
+
+  const map = new Map<string, ThreadShell[]>([
+    [
+      "env-1",
+      [
+        thread({ id: "t1", title: "A", group: { id: "g1", name: "Backend" } }),
+        thread({
+          id: "t2",
+          title: "B",
+          group: { id: "g1", name: "Backend", icon: "server", color: "blue" },
+        }),
+        thread({ id: "t3", title: "C", group: { id: "g2", name: "Frontend" } }),
+      ],
+    ],
+  ]);
+
+  const groups = collectExistingThreadGroups(map);
+  expect(groups.map((entry) => [entry.group.id, entry.memberCount, entry.group.icon])).toEqual([
+    ["g1", 2, "server"],
+    ["g2", 1, undefined],
+  ]);
+  expect(filterThreadGroups(groups, "front").map((entry) => entry.group.id)).toEqual(["g2"]);
+  expect(filterThreadGroups(groups, "").length).toBe(2);
+});
+
+test("server-backed snooze, unread, side chat, limit recovery, and queued model helpers", () => {
+  const nowMs = Date.parse("2026-12-24T12:00:00Z");
+  const serverSnoozed = thread({
+    id: "t-snz",
+    title: "Snoozed on server",
+    snoozedUntil: "2026-12-24T14:00:00Z",
+  });
+  const expiredSnoozed = thread({
+    id: "t-exp",
+    title: "Expired",
+    snoozedUntil: "2026-12-24T11:00:00Z",
+  });
+  const waiting = thread({
+    id: "t-wait",
+    title: "Waiting approval",
+    status: "waiting_approval",
+    snoozedUntil: "2026-12-24T14:00:00Z",
+  });
+
+  expect(resolveEffectiveSnoozedUntil(serverSnoozed, undefined, nowMs)).toBe(
+    "2026-12-24T14:00:00Z",
+  );
+  expect(resolveEffectiveSnoozedUntil(expiredSnoozed, undefined, nowMs)).toBeNull();
+  expect(resolveEffectiveSnoozedUntil(waiting, undefined, nowMs)).toBeNull();
+
+  const keys = buildEffectiveSnoozedKeySet(
+    new Map([["env-1", [serverSnoozed, expiredSnoozed, waiting]]]),
+    {},
+    nowMs,
+  );
+  expect(keys.size).toBe(1);
+  expect(
+    computeSidebarFilterCounts(
+      [
+        { environmentId: "env-1", thread: serverSnoozed },
+        { environmentId: "env-1", thread: expiredSnoozed },
+      ],
+      {},
+      nowMs,
+    ).snoozed,
+  ).toBe(1);
+
+  expect(isThreadUnreadEffective(thread({ id: "u1", title: "U", unreadOverride: true }), false)).toBe(
+    true,
+  );
+  expect(isThreadUnreadEffective(thread({ id: "u2", title: "U", unreadOverride: false }), true)).toBe(
+    true,
+  );
+  expect(isThreadUnreadEffective(thread({ id: "u3", title: "U", unreadOverride: false }), false)).toBe(
+    false,
+  );
+
+  expect(canForkAsSideChat(thread({ id: "f1", title: "Normal" }))).toBe(true);
+  expect(canForkAsSideChat(thread({ id: "f2", title: "Side", sideChat: true }))).toBe(false);
+  expect(
+    canForkAsSideChat(
+      thread({
+        id: "f3",
+        title: "Subagent",
+        lineage: { parentThreadId: "p", relationshipToParent: "subagent", rootThreadId: "p" },
+      }),
+    ),
+  ).toBe(false);
+
+  const recoveryUpcoming = formatLimitRecoveryNotice(
+    {
+      failedRunId: "r1",
+      resumeAt: "2026-12-24T12:05:30Z",
+      retryCount: 2,
+      reason: "429 rate limit exceeded",
+    },
+    nowMs,
+  );
+  expect(recoveryUpcoming.title).toBe("Usage limit reached");
+  expect(recoveryUpcoming.reason).toBe("429 rate limit exceeded");
+  expect(recoveryUpcoming.countdownLabel).toBe("in 5m 30s");
+  expect(recoveryUpcoming.retryBadge).toBe("Retry #2");
+  expect(recoveryUpcoming.readyToResume).toBe(false);
+
+  const recoveryReady = formatLimitRecoveryNotice(
+    {
+      failedRunId: "r1",
+      resumeAt: "2026-12-24T11:59:00Z",
+      retryCount: 0,
+      reason: "Quota exhausted",
+    },
+    nowMs,
+  );
+  expect(recoveryReady.readyToResume).toBe(true);
+  expect(recoveryReady.resumeLabel).toBe("Waiting to retry");
+  expect(recoveryReady.retryBadge).toBeNull();
+
+  const store = new EnvironmentStore("queue-model-test");
+  store.setModels("pi", [{ id: "claude-4", label: "Claude 4" }]);
+  expect(
+    resolveQueuedRunModelDisplay(
+      { followsThreadSelection: true, modelSelection: { instanceId: "pi", model: "claude-4" } },
+      store,
+    ),
+  ).toEqual({ followsThread: true, label: "Follows thread" });
+  expect(
+    resolveQueuedRunModelDisplay(
+      { followsThreadSelection: false, modelSelection: { instanceId: "pi", model: "claude-4" } },
+      store,
+    ),
+  ).toEqual({ followsThread: false, label: "Claude 4" });
 });

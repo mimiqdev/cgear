@@ -174,8 +174,12 @@ function compareSnoozed(
   b: UnifiedThreadEntry,
   snoozeEntries?: Readonly<Record<string, { readonly snoozedUntil: string }>>,
 ): number {
-  const aWake = Date.parse(snoozeEntries?.[a.key]?.snoozedUntil ?? "");
-  const bWake = Date.parse(snoozeEntries?.[b.key]?.snoozedUntil ?? "");
+  const aWake = Date.parse(
+    a.thread.snoozedUntil ?? snoozeEntries?.[a.key]?.snoozedUntil ?? "",
+  );
+  const bWake = Date.parse(
+    b.thread.snoozedUntil ?? snoozeEntries?.[b.key]?.snoozedUntil ?? "",
+  );
   const aValid = Number.isFinite(aWake) ? aWake : Number.POSITIVE_INFINITY;
   const bValid = Number.isFinite(bWake) ? bWake : Number.POSITIVE_INFINITY;
   if (aValid !== bValid) return aValid - bValid;
