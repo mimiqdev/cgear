@@ -819,6 +819,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
             loading={loading()}
             disabled={busy()}
             placeholder={comboboxPlaceholder()}
+            presentation="popover"
             placement="top"
             align="end"
             offset={6}

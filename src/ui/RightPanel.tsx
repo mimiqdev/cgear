@@ -15,7 +15,7 @@ import {
   type ViewRef,
   type WheelEvent as NshWheelEvent,
 } from "nsh";
-import { ContextMenu, Tabs } from "nsh/base";
+import { ContextMenu, Menu, MenuItem, MenuSeparator, Tabs } from "nsh/base";
 import {
   Alert,
   AlertDescription,
@@ -24,12 +24,6 @@ import {
   Card,
   ContextMenuItem,
   ContextMenuSeparator,
-  DropdownMenu,
-  DropdownMenuCheckboxItem,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
   Empty,
   EmptyDescription,
   EmptyHeader,
@@ -138,6 +132,21 @@ export interface RightPanelProps {
 const DEFAULT_SURFACE: RightPanelSurface = DEFAULT_BUILT_IN_SURFACE;
 const TAB_MENU_POPUP_CLASS =
   "w-56 rounded-lg border border-border bg-popover p-1 shadow-lg";
+const ADD_MENU_POPUP_CLASS =
+  "z-50 w-64 max-w-72 overflow-hidden rounded-lg border border-border bg-popover text-popover-foreground shadow-lg transition duration-150 ease-[cubic-bezier(0.25,0.1,0.25,1)] origin-top";
+const ADD_MENU_STARTING_CLASS = "opacity-0 scale-95 -translate-y-2";
+const ADD_MENU_ENDING_CLASS = "opacity-0 scale-95";
+const ADD_MENU_MAX_HEIGHT = 360;
+const ADD_MENU_ITEM_CLASS =
+  "relative flex h-7 cursor-default flex-row items-center gap-1.5 rounded-sm px-2 py-1 text-xs outline-hidden select-none focus:bg-accent focus:text-accent-foreground disabled:pointer-events-none disabled:opacity-50";
+const ADD_MENU_CHECKBOX_ITEM_CLASS =
+  "relative flex h-7 min-w-0 cursor-default flex-row items-center gap-1.5 overflow-hidden rounded-sm py-1 pr-2 pl-8 text-xs outline-hidden select-none focus:bg-accent focus:text-accent-foreground disabled:pointer-events-none disabled:opacity-50";
+const ADD_MENU_INDICATOR_CLASS =
+  "pointer-events-none absolute left-2 flex size-3.5 items-center justify-center opacity-0 checked:opacity-100";
+const ADD_MENU_SEPARATOR_CLASS = "-mx-1 my-1 h-px bg-border";
+const ADD_MENU_LABEL_CLASS = "px-2 py-1";
+const ADD_MENU_LABEL_TEXT_CLASS =
+  "text-[10px] font-semibold uppercase tracking-wider text-muted-foreground";
 const NARROW_TOUCH_SELECTION_MAX_WIDTH = 460;
 
 function threadSurface(threadId: ThreadId): Extract<RightPanelSurface, { kind: "thread" }> {
@@ -234,6 +243,13 @@ export function RightPanel(props: RightPanelProps) {
   const selection = signal<RightPanelSelection | null>(null);
   const touchSelection = signal<string[] | null>(null);
   const addMenuOpen = signal(false);
+  const addMenuAvailableHeight = signal<number | null>(null);
+  const addMenuMaxHeight = computed(() => {
+    const available = addMenuAvailableHeight();
+    return available !== null && available > 0
+      ? Math.min(ADD_MENU_MAX_HEIGHT, available)
+      : ADD_MENU_MAX_HEIGHT;
+  });
   const tabMenuId = signal<string | null>(null);
   const panelWidth = signal(0);
   const dragState = signal<{
@@ -1008,8 +1024,6 @@ export function RightPanel(props: RightPanelProps) {
   );
   const menuRow =
     "h-7 gap-1.5 rounded-sm px-2 py-1 text-xs";
-  const checkboxMenuRow =
-    "h-7 min-w-0 gap-1.5 overflow-hidden rounded-sm py-1 pr-2 pl-8 text-xs";
 
   return (
     <View
@@ -1310,108 +1324,156 @@ export function RightPanel(props: RightPanelProps) {
                 side="bottom"
                 open={addMenuOpen() ? false : null}
                 trigger={
-                  <DropdownMenu
+                  <Menu
                     open={addMenuOpen()}
-                    onOpenChange={({ open }) => addMenuOpen.set(open)}
+                    onOpenChange={({ open }) => {
+                      addMenuOpen.set(open);
+                      if (!open) addMenuAvailableHeight.set(null);
+                    }}
+                    onPosition={({ available }) => {
+                      addMenuAvailableHeight.set(available.height);
+                    }}
+                    presentation="popover"
+                    placement="bottom"
                     align="end"
-                    sideOffset={4}
-                    contentClass="w-64 max-w-72 rounded-lg border-border bg-popover p-1 text-popover-foreground shadow-lg"
+                    offset={4}
+                    popupClass={ADD_MENU_POPUP_CLASS}
+                    popupStyle={{ maxHeight: addMenuMaxHeight() }}
+                    popupStartingClass={ADD_MENU_STARTING_CLASS}
+                    popupEndingClass={ADD_MENU_ENDING_CLASS}
                     trigger={
-                      <DropdownMenuTrigger
-                        variant="ghost"
-                        size="icon-xs"
-                        icon="plus"
+                      <View
+                        role="button"
+                        focusable
                         accessibilityLabel="Add panel surface"
                         testID="right-panel-add-surface"
-                        class="size-6 rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
-                      />
-                    }
-                  >
-                <If when={props.onAddSideChat !== undefined}>
-                  <DropdownMenuItem
-                    label="New side chat"
-                    icon="message-square"
-                    class={menuRow}
-                    disabled={
-                      props.sideChatAvailable === false ||
-                      Boolean(props.sideChatDisabledReason)
-                    }
-                    accessibilityLabel={
-                      props.sideChatDisabledReason ?? "New side chat"
-                    }
-                    testID="right-panel-add-side-chat"
-                    onSelect={() => props.onAddSideChat?.()}
-                  >
-                    <If when={Boolean(props.sideChatDisabledReason)}>
-                      <Text class="truncate text-[10px] text-muted-foreground">
-                        {props.sideChatDisabledReason}
-                      </Text>
-                    </If>
-                  </DropdownMenuItem>
-                  <DropdownMenuSeparator />
-                </If>
-                <DropdownMenuLabel label="Panels" class="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground" />
-                <Each of={panelAddChoices} key={(choice) => choice.surface.id}>
-                  {(choice) => (
-                    <DropdownMenuCheckboxItem
-                      class={checkboxMenuRow}
-                      checked={surfaces().some((entry) => entry.id === choice().surface.id)}
-                      testID={`right-panel-add-${choice().surface.id}`}
-                      onCheckedChange={() => openOrActivateSurface(choice().surface)}
-                    >
-                      <UiIcon name={choice().icon} class="size-3 shrink-0 tint-muted-foreground" />
-                      <Text class="min-w-0 flex-1 truncate">{choice().label}</Text>
-                    </DropdownMenuCheckboxItem>
-                  )}
-                </Each>
-                <If when={subagentAddChoices().length > 0}>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuLabel
-                    label="Subagents & Chats"
-                    class="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground"
-                  />
-                  <Each of={subagentAddChoices()} key={(choice) => choice.surface.id}>
-                    {(choice) => (
-                      <DropdownMenuCheckboxItem
-                        class={checkboxMenuRow}
-                        checked={surfaces().some((entry) => entry.id === choice().surface.id)}
-                        testID={`right-panel-add-${choice().surface.id}`}
-                        onCheckedChange={() => openOrActivateSurface(choice().surface)}
+                        class="size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition hover:bg-accent hover:text-foreground active:opacity-80"
                       >
-                        <UiIcon name={choice().icon} class="size-3 shrink-0 tint-muted-foreground" />
-                        <Text class="min-w-0 flex-1 truncate">{choice().label}</Text>
-                      </DropdownMenuCheckboxItem>
-                    )}
-                  </Each>
-                </If>
-                <If when={closedSurfaces().length > 0 || props.onResetWidth !== undefined}>
-                  <DropdownMenuSeparator />
-                </If>
-                <If when={closedSurfaces().length > 0}>
-                  <DropdownMenuItem
-                    class={menuRow}
-                    label="Reopen closed tab"
-                    icon="rotate-ccw"
-                    testID="right-panel-reopen-closed"
-                    onSelect={reopenClosedTab}
-                  />
-                  <If when={closedSurfaces().length > 1}>
-                    <DropdownMenuItem
-                      class={menuRow}
-                      label="Reopen all closed tabs"
-                      testID="right-panel-reopen-all"
-                      onSelect={reopenAllClosedTabs}
-                    />
-                  </If>
-                </If>
-                <If when={props.onResetWidth !== undefined}>
-                  <DropdownMenuItem
-                    class={menuRow}
-                    label="Reset panel width"
-                    onSelect={() => props.onResetWidth?.()}
-                  />
-                </If>
-                  </DropdownMenu>
+                        <UiIcon name="plus" class="size-3 shrink-0 tint-muted-foreground" />
+                      </View>
+                    }
+                  >
+                    <View class="p-1">
+                      <If when={props.onAddSideChat !== undefined}>
+                        <MenuItem
+                          class={ADD_MENU_ITEM_CLASS}
+                          disabled={
+                            props.sideChatAvailable === false ||
+                            Boolean(props.sideChatDisabledReason)
+                          }
+                          accessibilityLabel={
+                            props.sideChatDisabledReason ?? "New side chat"
+                          }
+                          testID="right-panel-add-side-chat"
+                          onSelect={() => props.onAddSideChat?.()}
+                        >
+                          <UiIcon
+                            name="messageSquare"
+                            class="size-3 shrink-0 tint-muted-foreground"
+                          />
+                          <Text class="min-w-0 truncate text-xs text-popover-foreground">
+                            New side chat
+                          </Text>
+                          <If when={Boolean(props.sideChatDisabledReason)}>
+                            <Text class="min-w-0 flex-1 truncate text-[10px] text-muted-foreground">
+                              {props.sideChatDisabledReason}
+                            </Text>
+                          </If>
+                        </MenuItem>
+                        <MenuSeparator class={ADD_MENU_SEPARATOR_CLASS} />
+                      </If>
+                      <View class={ADD_MENU_LABEL_CLASS}>
+                        <Text class={ADD_MENU_LABEL_TEXT_CLASS}>Panels</Text>
+                      </View>
+                      <Each of={panelAddChoices} key={(choice) => choice.surface.id}>
+                        {(choice) => (
+                          <MenuItem
+                            class={ADD_MENU_CHECKBOX_ITEM_CLASS}
+                            checked={surfaces().some((entry) => entry.id === choice().surface.id)}
+                            indicatorClass={ADD_MENU_INDICATOR_CLASS}
+                            indicator={
+                              <UiIcon name="check" class="size-3.5 shrink-0 tint-foreground" />
+                            }
+                            testID={`right-panel-add-${choice().surface.id}`}
+                            onSelect={() => openOrActivateSurface(choice().surface)}
+                          >
+                            <UiIcon
+                              name={choice().icon}
+                              class="size-3 shrink-0 tint-muted-foreground"
+                            />
+                            <Text class="min-w-0 flex-1 truncate text-xs text-popover-foreground">
+                              {choice().label}
+                            </Text>
+                          </MenuItem>
+                        )}
+                      </Each>
+                      <If when={subagentAddChoices().length > 0}>
+                        <MenuSeparator class={ADD_MENU_SEPARATOR_CLASS} />
+                        <View class={ADD_MENU_LABEL_CLASS}>
+                          <Text class={ADD_MENU_LABEL_TEXT_CLASS}>Subagents & Chats</Text>
+                        </View>
+                        <Each of={subagentAddChoices()} key={(choice) => choice.surface.id}>
+                          {(choice) => (
+                            <MenuItem
+                              class={ADD_MENU_CHECKBOX_ITEM_CLASS}
+                              checked={surfaces().some((entry) => entry.id === choice().surface.id)}
+                              indicatorClass={ADD_MENU_INDICATOR_CLASS}
+                              indicator={
+                                <UiIcon name="check" class="size-3.5 shrink-0 tint-foreground" />
+                              }
+                              testID={`right-panel-add-${choice().surface.id}`}
+                              onSelect={() => openOrActivateSurface(choice().surface)}
+                            >
+                              <UiIcon
+                                name={choice().icon}
+                                class="size-3 shrink-0 tint-muted-foreground"
+                              />
+                              <Text class="min-w-0 flex-1 truncate text-xs text-popover-foreground">
+                                {choice().label}
+                              </Text>
+                            </MenuItem>
+                          )}
+                        </Each>
+                      </If>
+                      <If when={closedSurfaces().length > 0 || props.onResetWidth !== undefined}>
+                        <MenuSeparator class={ADD_MENU_SEPARATOR_CLASS} />
+                      </If>
+                      <If when={closedSurfaces().length > 0}>
+                        <MenuItem
+                          class={ADD_MENU_ITEM_CLASS}
+                          testID="right-panel-reopen-closed"
+                          onSelect={reopenClosedTab}
+                        >
+                          <UiIcon name="rotateCcw" class="size-3 shrink-0 tint-muted-foreground" />
+                          <Text class="min-w-0 flex-1 truncate text-xs text-popover-foreground">
+                            Reopen closed tab
+                          </Text>
+                        </MenuItem>
+                        <If when={closedSurfaces().length > 1}>
+                          <MenuItem
+                            class={ADD_MENU_ITEM_CLASS}
+                            testID="right-panel-reopen-all"
+                            onSelect={reopenAllClosedTabs}
+                          >
+                            <Text class="min-w-0 flex-1 truncate text-xs text-popover-foreground">
+                              Reopen all closed tabs
+                            </Text>
+                          </MenuItem>
+                        </If>
+                      </If>
+                      <If when={props.onResetWidth !== undefined}>
+                        <MenuItem
+                          class={ADD_MENU_ITEM_CLASS}
+                          testID="right-panel-reset-width"
+                          onSelect={() => props.onResetWidth?.()}
+                        >
+                          <Text class="min-w-0 flex-1 truncate text-xs text-popover-foreground">
+                            Reset panel width
+                          </Text>
+                        </MenuItem>
+                      </If>
+                    </View>
+                  </Menu>
                 }
               />
             </View>

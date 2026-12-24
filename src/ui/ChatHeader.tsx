@@ -1315,6 +1315,13 @@ export function ChatHeader(props: ChatHeaderProps) {
                       onMouseLeave={() => titleHovered.set(false)}
                       class="h-7 min-w-0 shrink flex-row items-center gap-1 rounded-sm px-1.5 hover:bg-accent/60 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                     >
+                      <If when={thread().status === "running"}>
+                        <UiIcon
+                          name="sparkles"
+                          motion="breathe"
+                          class="size-3 shrink-0 tint-sky-500"
+                        />
+                      </If>
                       <Text class="truncate text-xs font-medium text-foreground">
                         {thread().title}
                       </Text>
@@ -1625,7 +1632,15 @@ export function ChatHeader(props: ChatHeaderProps) {
             testID="header-goal-bar"
             class="flex-row items-center gap-2 border-t border-border/50 bg-muted/25 px-3 py-1"
           >
-            <UiIcon name="target" class="size-3 shrink-0 tint-muted-foreground" />
+            <UiIcon
+              name="target"
+              motion={currentGoal().status === "active" ? "breathe" : undefined}
+              class={
+                currentGoal().status === "active"
+                  ? "size-3 shrink-0 tint-sky-500"
+                  : "size-3 shrink-0 tint-muted-foreground"
+              }
+            />
             <Text class="flex-1 min-w-0 truncate text-xs text-foreground">
               {currentGoal().objective}
             </Text>

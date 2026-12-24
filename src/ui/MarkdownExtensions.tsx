@@ -27,6 +27,7 @@ import {
   EmptyMedia,
   EmptyTitle,
   Separator,
+  Spinner,
   Tooltip,
   TooltipContent,
   toast,
@@ -286,61 +287,87 @@ export interface TimelineMarkdownProps {
 
 function InlineMarkdownImage(props: {
   image: TextViewImage;
-  resolved: ResolvedMarkdownImage;
+  resolveImageUrl: (target: string) => ResolvedMarkdownImage;
   onPreviewImage?: (image: { url: string; alt: string; path?: string }) => void;
 }) {
-  const failed = signal(false);
+  const failedUrl = signal<string | null>(null);
   const label = () => (props.image.alt ?? "").trim();
+  const resolved = computed<ResolvedMarkdownImage>(() =>
+    props.resolveImageUrl(props.image.src),
+  );
+  const currentUrl = computed<string | null>(() => {
+    const res = resolved();
+    return res.kind === "external" || res.kind === "data" || res.kind === "workspace"
+      ? res.url
+      : null;
+  });
 
   return (
     <If
-      when={
-        props.resolved.kind !== "blocked" && !failed()
-      }
+      when={resolved().kind !== "loading"}
       else={
-        <View selectable={false} class="my-0.5 flex-row">
-          <Badge
-            variant="outline"
-            testID="markdown-blocked-image"
-            label={formatBlockedImagePlaceholder(props.image.alt, props.image.src)}
-            class="gap-1 rounded border-border/60 bg-muted/40 px-1.5 py-0.5 font-mono text-xs text-muted-foreground"
-          >
-            <UiIcon name="shield" class="size-3 shrink-0 tint-muted-foreground" />
-          </Badge>
+        <View
+          selectable={false}
+          testID="markdown-loading-image"
+          class="my-1.5 flex-row items-center gap-2 rounded-lg border border-border/60 bg-muted/30 px-2.5 py-2"
+        >
+          <Spinner class="size-3.5 text-muted-foreground" />
+          <Text class="text-xs text-muted-foreground">
+            {label() !== "" ? `Loading ${label()}…` : "Loading image…"}
+          </Text>
         </View>
       }
     >
-      <View selectable={false} class="my-1.5 items-start gap-1">
-        <View
-          role={props.onPreviewImage !== undefined ? "button" : undefined}
-          focusable={props.onPreviewImage !== undefined}
-          accessibilityLabel={label() !== "" ? `Preview image ${label()}` : "Preview image"}
-          testID="markdown-inline-image"
-          onPress={() => {
-            if (props.resolved.kind === "blocked") return;
-            props.onPreviewImage?.({
-              url: props.resolved.url,
-              alt:
-                label() ||
-                (props.resolved.kind === "workspace" ? props.resolved.path : "Image"),
-              ...(props.resolved.kind === "workspace" ? { path: props.resolved.path } : {}),
-            });
-          }}
-          class="overflow-hidden rounded-lg border border-border/70 bg-muted/30"
-          classList={{ "cursor-pointer hover:border-ring/60": props.onPreviewImage !== undefined }}
-        >
-          <Image
-            src={props.resolved.kind === "blocked" ? "" : props.resolved.url}
-            accessibilityLabel={label() || "Inline image"}
-            style={{ maxWidth: 520, maxHeight: 360 }}
-            class="rounded-lg object-contain"
-            onError={() => failed.set(true)}
-          />
+      <If
+        when={
+          resolved().kind !== "blocked" &&
+          currentUrl() !== null &&
+          failedUrl() !== currentUrl()
+        }
+        else={
+          <View selectable={false} class="my-0.5 flex-row">
+            <Badge
+              variant="outline"
+              testID="markdown-blocked-image"
+              label={formatBlockedImagePlaceholder(props.image.alt, props.image.src)}
+              class="gap-1 rounded border-border/60 bg-muted/40 px-1.5 py-0.5 font-mono text-xs text-muted-foreground"
+            >
+              <UiIcon name="shield" class="size-3 shrink-0 tint-muted-foreground" />
+            </Badge>
+          </View>
+        }
+      >
+        <View selectable={false} class="my-1.5 items-start gap-1">
+          <View
+            role={props.onPreviewImage !== undefined ? "button" : undefined}
+            focusable={props.onPreviewImage !== undefined}
+            accessibilityLabel={label() !== "" ? `Preview image ${label()}` : "Preview image"}
+            testID="markdown-inline-image"
+            onPress={() => {
+              const res = resolved();
+              if (res.kind === "blocked" || res.kind === "loading") return;
+              props.onPreviewImage?.({
+                url: res.url,
+                alt: label() || (res.kind === "workspace" ? res.path : "Image"),
+                ...(res.kind === "workspace" ? { path: res.path } : {}),
+              });
+            }}
+            class="overflow-hidden rounded-lg border border-border/70 bg-muted/30"
+            classList={{ "cursor-pointer hover:border-ring/60": props.onPreviewImage !== undefined }}
+          >
+            <Image
+              src={currentUrl() ?? ""}
+              accessibilityLabel={label() || "Inline image"}
+              style={{ maxWidth: 520, maxHeight: 360 }}
+              class="rounded-lg object-contain"
+              onError={() => failedUrl.set(currentUrl())}
+            />
+          </View>
+          <If when={label() !== ""}>
+            <Text class="text-xs text-muted-foreground">{label()}</Text>
+          </If>
         </View>
-        <If when={label() !== ""}>
-          <Text class="text-xs text-muted-foreground">{label()}</Text>
-        </If>
-      </View>
+      </If>
     </If>
   );
 }
@@ -422,14 +449,10 @@ export function TimelineMarkdown(props: TimelineMarkdownProps) {
         if (props.resolveImageUrl === undefined) {
           return renderBlockedImage(image);
         }
-        const resolved = props.resolveImageUrl(image.src);
-        if (resolved.kind === "blocked") {
-          return renderBlockedImage(image);
-        }
         return (
           <InlineMarkdownImage
             image={image}
-            resolved={resolved}
+            resolveImageUrl={props.resolveImageUrl}
             onPreviewImage={props.onPreviewImage}
           />
         );

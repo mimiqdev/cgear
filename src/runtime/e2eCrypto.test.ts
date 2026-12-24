@@ -35,6 +35,7 @@ import {
   clearRegisteredServerPublicKey,
   exchangePairingCode,
   fetchAttachmentBytes,
+  fetchWorkspaceRawFileBytes,
   fetchEnvironmentDescriptor,
   fetchProviders,
   fetchVcsStatus,
@@ -1122,6 +1123,82 @@ test("verifyAttachment and fetchAttachmentBytes route through /api/e2e when pinn
     expect(downloaded.contentType).toBe("image/png");
     expect(Array.from(downloaded.bytes)).toEqual(Array.from(rawBytes));
     expect(seenOuterRequests.length).toBe(3);
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearAllRegisteredServerPublicKeys();
+  }
+});
+
+test("fetchWorkspaceRawFileBytes routes through /api/e2e with Authorization header and no query token", async () => {
+  const serverKp = await generateKeyPair();
+  const baseUrl = "http://127.0.0.1:4993";
+  registerServerPublicKey(baseUrl, serverKp.publicKeyB64);
+
+  const originalFetch = globalThis.fetch;
+  const rawBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0xff, 0x10]);
+  const svgText = "<svg xmlns='http://www.w3.org/2000/svg'></svg>";
+  let seenCount = 0;
+
+  globalThis.fetch = async (input, init) => {
+    seenCount += 1;
+    const url = typeof input === "string" ? input : input.toString();
+    const method = init?.method ?? "GET";
+    const headers = init?.headers as Record<string, string> | undefined;
+    const authHeader = headers?.Authorization ?? headers?.authorization ?? null;
+    const body = typeof init?.body === "string" ? init.body : null;
+    expect(url).toBe(`${baseUrl}/api/e2e`);
+    expect(method).toBe("POST");
+    expect(authHeader).toBeNull();
+    expect(body?.includes("tok-raw-secret")).toBe(false);
+    expect(body?.includes("token=")).toBe(false);
+
+    const envelope = JSON.parse(body!) as E2eEnvelope;
+    const handled = await serverHandleEnvelope<E2eHttpRequest, E2eHttpResponse>(
+      serverKp,
+      envelope,
+      E2E_HTTP_REQ_INFO,
+      E2E_HTTP_RESP_INFO,
+      (inner): E2eHttpResponse => {
+        expect(inner.method).toBe("GET");
+        expect(inner.headers.Authorization).toBe("Bearer tok-raw-secret");
+        expect(inner.path.includes("token=")).toBe(false);
+        if (inner.path === "/api/threads/thr-1/files/raw?path=docs%2Fpic.png") {
+          let binary = "";
+          for (const byte of rawBytes) binary += String.fromCharCode(byte);
+          return {
+            status: 200,
+            headers: { "Content-Type": "image/png" },
+            body: btoa(binary),
+            bodyEncoding: "base64",
+          };
+        }
+        if (inner.path === "/api/threads/thr-1/files/raw?path=docs%2Ficon.svg") {
+          return {
+            status: 200,
+            headers: { "Content-Type": "image/svg+xml" },
+            body: svgText,
+            bodyEncoding: "utf8",
+          };
+        }
+        return { status: 404, headers: {}, body: "missing", bodyEncoding: "utf8" };
+      },
+    );
+    return new Response(JSON.stringify(handled.responseEnvelope), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  try {
+    const png = await fetchWorkspaceRawFileBytes(baseUrl, "tok-raw-secret", "thr-1", "docs/pic.png");
+    expect(png.contentType).toBe("image/png");
+    expect(Array.from(png.bytes)).toEqual(Array.from(rawBytes));
+
+    const svg = await fetchWorkspaceRawFileBytes(baseUrl, "tok-raw-secret", "thr-1", "docs/icon.svg");
+    expect(svg.contentType).toBe("image/svg+xml");
+    expect(new TextDecoder().decode(svg.bytes)).toBe(svgText);
+
+    expect(seenCount).toBe(2);
   } finally {
     globalThis.fetch = originalFetch;
     clearAllRegisteredServerPublicKeys();

@@ -1,12 +1,13 @@
 import type { MotionChannel, MotionSpec, MotionSpring } from "nsh";
 
-export type IconMotionPreset = "spin" | "pulse" | "breathe" | "wiggle" | "pop";
+export type IconMotionPreset = "spin" | "pulse" | "breathe" | "wiggle" | "wrench" | "pop";
 
 export const ICON_MOTION_PRESETS: readonly IconMotionPreset[] = [
   "spin",
   "pulse",
   "breathe",
   "wiggle",
+  "wrench",
   "pop",
 ];
 
@@ -24,7 +25,7 @@ export const ICON_MOTION_SPECS: Readonly<Record<IconMotionPreset, MotionSpec>> =
     iterations: "infinite",
   },
   breathe: {
-    keyframes: { opacity: [0.65, 1], scale: [0.94, 1.06] },
+    keyframes: { opacity: [0.5, 1], scale: [0.9, 1.12] },
     duration: 1200,
     easing: "easeInOut",
     direction: "alternate",
@@ -38,7 +39,14 @@ export const ICON_MOTION_SPECS: Readonly<Record<IconMotionPreset, MotionSpec>> =
     iterations: "infinite",
   },
   wiggle: {
-    keyframes: { rotate: [-10, 10] },
+    keyframes: { rotate: [-14, 14] },
+    duration: 650,
+    easing: "easeInOut",
+    direction: "alternate",
+    iterations: "infinite",
+  },
+  wrench: {
+    keyframes: { rotate: [-22, 18] },
     duration: 650,
     easing: "easeInOut",
     direction: "alternate",
@@ -60,6 +68,8 @@ export function resolveActiveToolMotion(icon: string): IconMotionPreset {
       return "breathe";
     case "search":
       return "wiggle";
+    case "wrench":
+      return "wrench";
     case "refresh":
     case "rotateCcw":
       return "spin";

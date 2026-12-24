@@ -688,6 +688,7 @@ export type ResolvedMarkdownImage =
   | { readonly kind: "external"; readonly url: string }
   | { readonly kind: "data"; readonly url: string }
   | { readonly kind: "workspace"; readonly path: string; readonly url: string }
+  | { readonly kind: "loading"; readonly path: string }
   | { readonly kind: "blocked"; readonly reason: string; readonly target: string };
 
 const SAFE_DATA_IMAGE_REGEX =
@@ -861,6 +862,10 @@ function stripFileUrlPrefix(raw: string): { readonly kind: "local"; readonly pat
 export interface ResolveMarkdownImageOptions {
   readonly workspaceRoot?: string | null;
   readonly resolveWorkspaceFileUrl?: (filePath: string) => string | null;
+  readonly resolveWorkspaceFileState?: (filePath: string) => {
+    readonly status: "ready" | "loading" | "error" | "unavailable";
+    readonly url: string | null;
+  };
 }
 
 /**
@@ -913,8 +918,9 @@ export function resolveMarkdownImageTarget(
     return { kind: "blocked", reason: "Blocked network path", target: trimmed };
   }
 
+  const resolveFileState = options.resolveWorkspaceFileState;
   const resolveFileUrl = options.resolveWorkspaceFileUrl;
-  if (resolveFileUrl === undefined) {
+  if (resolveFileState === undefined && resolveFileUrl === undefined) {
     return { kind: "blocked", reason: "Workspace media unavailable", target: trimmed };
   }
 
@@ -946,7 +952,18 @@ export function resolveMarkdownImageTarget(
     resolvedPath = segments.join("/");
   }
 
-  const url = resolveFileUrl(resolvedPath);
+  if (resolveFileState !== undefined) {
+    const state = resolveFileState(resolvedPath);
+    if (state.status === "loading") {
+      return { kind: "loading", path: resolvedPath };
+    }
+    if (state.status === "ready" && state.url !== null && state.url.trim() !== "") {
+      return { kind: "workspace", path: resolvedPath, url: state.url };
+    }
+    return { kind: "blocked", reason: "Workspace media unavailable", target: trimmed };
+  }
+
+  const url = resolveFileUrl!(resolvedPath);
   if (url === null || url.trim() === "") {
     return { kind: "blocked", reason: "Workspace media unavailable", target: trimmed };
   }

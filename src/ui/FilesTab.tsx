@@ -66,7 +66,12 @@ import type {
 } from "../contracts";
 import { onEnvironmentForgotten } from "../runtime/storage";
 import type { ClientRegistry } from "../runtime";
-import { resolveWorkspaceRawFileUrl } from "./attachmentMedia";
+import {
+  bytesToBase64,
+  isEnvironmentPinned,
+  resolveWorkspaceRawFileUrlState,
+  type MediaUrlState,
+} from "./attachmentMedia";
 import {
   AttachmentPreviewDialog,
   DELIMITED_TABLE_CLASSES,
@@ -578,12 +583,40 @@ export function FilesTab(props: FilesTabProps) {
   const hasMultiplePreviewModes = computed(
     () => (currentPreviewResolution()?.modes.length ?? 0) > 1,
   );
-  const rawFileUrl = computed<string | null>(() => {
+  const rawFileState = computed<MediaUrlState>(() => {
     const file = openedFile();
     const env = environmentId();
     const tid = threadId();
-    if (file === null || env === null || tid === null) return null;
-    return resolveWorkspaceRawFileUrl(props.registry, env, tid, file.path);
+    const category = currentPreviewResolution()?.category;
+    if (file === null || env === null || tid === null || category === undefined || category === "text") {
+      return { status: "unavailable", url: null };
+    }
+    const pinned = isEnvironmentPinned(props.registry, env);
+    const needsInlinePreview =
+      category === "image" ||
+      category === "svg" ||
+      category === "audio" ||
+      category === "video" ||
+      category === "pdf";
+    // Avoid eagerly tunneling full raw bytes for binary/markdown/table files until downloaded.
+    if (pinned && !needsInlinePreview) {
+      return { status: "unavailable", url: null };
+    }
+    return resolveWorkspaceRawFileUrlState(props.registry, env, tid, file.path);
+  });
+  const rawFileUrl = computed<string | null>(() => rawFileState().url);
+  const rawFileLoading = computed<boolean>(() => rawFileState().status === "loading");
+  const canDownloadRawFile = computed<boolean>(() => {
+    if (rawFileUrl() !== null) return true;
+    const env = environmentId();
+    const tid = threadId();
+    const file = openedFile();
+    return (
+      env !== null &&
+      tid !== null &&
+      file !== null &&
+      isEnvironmentPinned(props.registry, env)
+    );
   });
   const workspaceRoot = computed<string | null>(() => {
     const store = props.registry.activeStore();
@@ -1342,8 +1375,25 @@ export function FilesTab(props: FilesTabProps) {
     return 0;
   };
 
-  const openOrDownloadRawFile = (path: string) => {
-    const url = rawFileUrl();
+  const openOrDownloadRawFile = async (path: string) => {
+    let url = rawFileUrl();
+    if (url === null) {
+      const env = environmentId();
+      const tid = threadId();
+      if (env !== null && tid !== null && isEnvironmentPinned(props.registry, env)) {
+        try {
+          const res = await props.registry.fetchWorkspaceRawFileBytes(env, tid, path);
+          const mime =
+            res.contentType.split(";", 1)[0]?.trim() ||
+            mimeTypeForPreviewPath(path) ||
+            "application/octet-stream";
+          url = `data:${mime};base64,${bytesToBase64(res.bytes)}`;
+        } catch {
+          toast.error("Could not load file for download.");
+          return;
+        }
+      }
+    }
     if (url === null) {
       toast.error("Raw file URL is unavailable for this connection.");
       return;
@@ -2247,11 +2297,11 @@ export function FilesTab(props: FilesTabProps) {
         : target;
     return resolveMarkdownImageTarget(resolvedTarget, {
       workspaceRoot: workspaceRoot(),
-      resolveWorkspaceFileUrl: (relativePath) => {
+      resolveWorkspaceFileState: (relativePath) => {
         const env = environmentId();
         const tid = threadId();
-        if (env === null || tid === null) return null;
-        return resolveWorkspaceRawFileUrl(props.registry, env, tid, relativePath);
+        if (env === null || tid === null) return { status: "unavailable", url: null };
+        return resolveWorkspaceRawFileUrlState(props.registry, env, tid, relativePath);
       },
     });
   };
@@ -3221,7 +3271,7 @@ export function FilesTab(props: FilesTabProps) {
               >
                 <TooltipContent text="Copy path" />
               </Tooltip>
-              <If when={rawFileUrl() !== null && currentPreviewResolution()?.category !== "text"}>
+              <If when={canDownloadRawFile() && currentPreviewResolution()?.category !== "text"}>
                 <Tooltip
                   trigger={
                     <Button
@@ -3231,7 +3281,7 @@ export function FilesTab(props: FilesTabProps) {
                       accessibilityLabel="Open or download raw file"
                       onPress={() => {
                         const path = openedFile()?.path;
-                        if (path) openOrDownloadRawFile(path);
+                        if (path) void openOrDownloadRawFile(path);
                       }}
                       testID="files-open-raw"
                     />
@@ -3631,7 +3681,7 @@ export function FilesTab(props: FilesTabProps) {
                         class="h-6 px-1.5 text-[11px]"
                       />
                     </ButtonGroup>
-                    <If when={rawFileUrl() !== null}>
+                    <If when={canDownloadRawFile()}>
                       <Button
                         variant="outline"
                         size="xs"
@@ -3639,7 +3689,7 @@ export function FilesTab(props: FilesTabProps) {
                         label="Open raw"
                         onPress={() => {
                           const path = openedFile()?.path;
-                          if (path) openOrDownloadRawFile(path);
+                          if (path) void openOrDownloadRawFile(path);
                         }}
                         testID="files-image-open-raw"
                         class="h-6 px-1.5 text-[11px]"
@@ -3684,70 +3734,83 @@ export function FilesTab(props: FilesTabProps) {
                     />
                   </If>
                   <If
-                    when={!imageUnavailable()}
+                    when={!rawFileLoading()}
                     else={
-                      <Alert
-                        variant="destructive"
-                        icon="circle-alert"
-                        testID="files-image-error"
-                        class="m-4 max-w-sm"
+                      <View
+                        testID="files-image-loading"
+                        class="flex-row items-center gap-2 p-6"
                       >
-                        <AlertDescription
-                          description={
-                            rawFileUrl() === null
-                              ? "Image preview is unavailable for this connection."
-                              : "Unable to load image. The file may be missing or unreadable."
-                          }
-                          class="text-xs"
-                        />
-                      </Alert>
+                        <Spinner class="size-4 text-muted-foreground" />
+                        <Text class="text-xs text-muted-foreground">Loading image…</Text>
+                      </View>
                     }
                   >
-                    <Scroll
-                      ref={(el) => {
-                        imageScrollRef = el;
-                      }}
-                      minimumZoomScale={IMAGE_PREVIEW_MIN_ZOOM}
-                      maximumZoomScale={IMAGE_PREVIEW_MAX_ZOOM}
-                      zoomScale={imageZoom()}
-                      onScroll={({ zoomScale }) => {
-                        if (Number.isFinite(zoomScale)) {
-                          imageZoom.set(clampPreviewZoom(zoomScale));
-                        }
-                      }}
-                      zoomable
-                      centerContent
-                      style={{
-                        width: imageViewportSize().width,
-                        height: imageViewportSize().height,
-                      }}
-                      testID="files-image-scroll"
+                    <If
+                      when={!imageUnavailable()}
+                      else={
+                        <Alert
+                          variant="destructive"
+                          icon="circle-alert"
+                          testID="files-image-error"
+                          class="m-4 max-w-sm"
+                        >
+                          <AlertDescription
+                            description={
+                              rawFileUrl() === null
+                                ? "Image preview is unavailable for this connection."
+                                : "Unable to load image. The file may be missing or unreadable."
+                            }
+                            class="text-xs"
+                          />
+                        </Alert>
+                      }
                     >
-                      <View
+                      <Scroll
+                        ref={(el) => {
+                          imageScrollRef = el;
+                        }}
+                        minimumZoomScale={IMAGE_PREVIEW_MIN_ZOOM}
+                        maximumZoomScale={IMAGE_PREVIEW_MAX_ZOOM}
+                        zoomScale={imageZoom()}
+                        onScroll={({ zoomScale }) => {
+                          if (Number.isFinite(zoomScale)) {
+                            imageZoom.set(clampPreviewZoom(zoomScale));
+                          }
+                        }}
+                        zoomable
+                        centerContent
                         style={{
                           width: imageViewportSize().width,
                           height: imageViewportSize().height,
                         }}
-                        class="items-center justify-center p-2"
+                        testID="files-image-scroll"
                       >
-                        <Image
-                          src={rawFileUrl() ?? ""}
-                          accessibilityLabel={fileBaseName(openedFile()?.path ?? "")}
-                          onLoad={({ size }) => {
-                            if (size.width > 0 && size.height > 0) {
-                              imageNaturalSize.set({ width: size.width, height: size.height });
-                            }
-                          }}
-                          onError={() => imageFailedUrl.set(rawFileUrl())}
+                        <View
                           style={{
-                            width: imageFittedSize().width,
-                            height: imageFittedSize().height,
+                            width: imageViewportSize().width,
+                            height: imageViewportSize().height,
                           }}
-                          class="object-contain"
-                          testID="files-image-img"
-                        />
-                      </View>
-                    </Scroll>
+                          class="items-center justify-center p-2"
+                        >
+                          <Image
+                            src={rawFileUrl() ?? ""}
+                            accessibilityLabel={fileBaseName(openedFile()?.path ?? "")}
+                            onLoad={({ size }) => {
+                              if (size.width > 0 && size.height > 0) {
+                                imageNaturalSize.set({ width: size.width, height: size.height });
+                              }
+                            }}
+                            onError={() => imageFailedUrl.set(rawFileUrl())}
+                            style={{
+                              width: imageFittedSize().width,
+                              height: imageFittedSize().height,
+                            }}
+                            class="object-contain"
+                            testID="files-image-img"
+                          />
+                        </View>
+                      </Scroll>
+                    </If>
                   </If>
                 </View>
               </View>
@@ -3769,47 +3832,60 @@ export function FilesTab(props: FilesTabProps) {
                 }}
               >
                 <If
-                  when={rawFileUrl() !== null}
+                  when={!rawFileLoading()}
                   else={
-                    <Empty class="py-6">
-                      <EmptyHeader>
-                        <EmptyMedia variant="icon">
-                          <UiIcon name="music" class="size-5 tint-muted-foreground" />
-                        </EmptyMedia>
-                        <EmptyTitle title="Audio preview unavailable" />
-                        <EmptyDescription description="Direct audio streaming is unavailable for this connection." />
-                      </EmptyHeader>
-                    </Empty>
+                    <View
+                      testID="files-audio-loading"
+                      class="flex-row items-center gap-2 p-6"
+                    >
+                      <Spinner class="size-4 text-muted-foreground" />
+                      <Text class="text-xs text-muted-foreground">Loading audio…</Text>
+                    </View>
                   }
                 >
-                  <View
-                    class="overflow-hidden rounded-lg border border-border/70 bg-black"
-                    style={{ width: Math.min(mediaViewportSize().width, 620), height: 180 }}
+                  <If
+                    when={rawFileUrl() !== null}
+                    else={
+                      <Empty class="py-6">
+                        <EmptyHeader>
+                          <EmptyMedia variant="icon">
+                            <UiIcon name="music" class="size-5 tint-muted-foreground" />
+                          </EmptyMedia>
+                          <EmptyTitle title="Audio preview unavailable" />
+                          <EmptyDescription description="Direct audio streaming is unavailable for this connection." />
+                        </EmptyHeader>
+                      </Empty>
+                    }
                   >
-                    <WebView
-                      testID="files-audio-webview"
+                    <View
+                      class="overflow-hidden rounded-lg border border-border/70 bg-black"
                       style={{ width: Math.min(mediaViewportSize().width, 620), height: 180 }}
-                      incognito
-                      src={buildHtmlDataUri(
-                        buildAudioPlayerHtml(
-                          rawFileUrl()!,
-                          fileBaseName(openedFile()?.path ?? ""),
-                          mimeTypeForPreviewPath(openedFile()?.path ?? ""),
-                        ),
-                      )}
+                    >
+                      <WebView
+                        testID="files-audio-webview"
+                        style={{ width: Math.min(mediaViewportSize().width, 620), height: 180 }}
+                        incognito
+                        src={buildHtmlDataUri(
+                          buildAudioPlayerHtml(
+                            rawFileUrl()!,
+                            fileBaseName(openedFile()?.path ?? ""),
+                            mimeTypeForPreviewPath(openedFile()?.path ?? ""),
+                          ),
+                        )}
+                      />
+                    </View>
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      icon="download"
+                      label="Open / Download raw"
+                      onPress={() => {
+                        const path = openedFile()?.path;
+                        if (path) void openOrDownloadRawFile(path);
+                      }}
+                      testID="files-audio-open-raw"
                     />
-                  </View>
-                  <Button
-                    variant="outline"
-                    size="xs"
-                    icon="download"
-                    label="Open / Download raw"
-                    onPress={() => {
-                      const path = openedFile()?.path;
-                      if (path) openOrDownloadRawFile(path);
-                    }}
-                    testID="files-audio-open-raw"
-                  />
+                  </If>
                 </If>
               </View>
             </If>
@@ -3824,7 +3900,7 @@ export function FilesTab(props: FilesTabProps) {
                   <Text class="truncate font-mono text-[11px] text-muted-foreground">
                     {fileBaseName(openedFile()?.path ?? "")}
                   </Text>
-                  <If when={rawFileUrl() !== null}>
+                  <If when={canDownloadRawFile()}>
                     <Button
                       variant="outline"
                       size="xs"
@@ -3832,7 +3908,7 @@ export function FilesTab(props: FilesTabProps) {
                       label="Open raw"
                       onPress={() => {
                         const path = openedFile()?.path;
-                        if (path) openOrDownloadRawFile(path);
+                        if (path) void openOrDownloadRawFile(path);
                       }}
                       testID="files-video-open-raw"
                       class="h-6 px-1.5 text-[11px]"
@@ -3852,34 +3928,47 @@ export function FilesTab(props: FilesTabProps) {
                   }}
                 >
                   <If
-                    when={rawFileUrl() !== null}
+                    when={!rawFileLoading()}
                     else={
-                      <Empty class="py-6">
-                        <EmptyHeader>
-                          <EmptyMedia variant="icon">
-                            <UiIcon name="film" class="size-5 tint-muted-foreground" />
-                          </EmptyMedia>
-                          <EmptyTitle title="Video preview unavailable" />
-                          <EmptyDescription description="Direct video streaming is unavailable for this connection." />
-                        </EmptyHeader>
-                      </Empty>
+                      <View
+                        testID="files-video-loading"
+                        class="flex-row items-center gap-2 p-6"
+                      >
+                        <Spinner class="size-4 text-muted-foreground" />
+                        <Text class="text-xs text-muted-foreground">Loading video…</Text>
+                      </View>
                     }
                   >
-                    <WebView
-                      testID="files-video-webview"
-                      style={{
-                        width: mediaViewportSize().width,
-                        height: mediaViewportSize().height,
-                      }}
-                      incognito
-                      src={buildHtmlDataUri(
-                        buildVideoPlayerHtml(
-                          rawFileUrl()!,
-                          fileBaseName(openedFile()?.path ?? ""),
-                          mimeTypeForPreviewPath(openedFile()?.path ?? ""),
-                        ),
-                      )}
-                    />
+                    <If
+                      when={rawFileUrl() !== null}
+                      else={
+                        <Empty class="py-6">
+                          <EmptyHeader>
+                            <EmptyMedia variant="icon">
+                              <UiIcon name="film" class="size-5 tint-muted-foreground" />
+                            </EmptyMedia>
+                            <EmptyTitle title="Video preview unavailable" />
+                            <EmptyDescription description="Direct video streaming is unavailable for this connection." />
+                          </EmptyHeader>
+                        </Empty>
+                      }
+                    >
+                      <WebView
+                        testID="files-video-webview"
+                        style={{
+                          width: mediaViewportSize().width,
+                          height: mediaViewportSize().height,
+                        }}
+                        incognito
+                        src={buildHtmlDataUri(
+                          buildVideoPlayerHtml(
+                            rawFileUrl()!,
+                            fileBaseName(openedFile()?.path ?? ""),
+                            mimeTypeForPreviewPath(openedFile()?.path ?? ""),
+                          ),
+                        )}
+                      />
+                    </If>
                   </If>
                 </View>
               </View>
@@ -3895,7 +3984,7 @@ export function FilesTab(props: FilesTabProps) {
                   <Text class="truncate font-mono text-[11px] text-muted-foreground">
                     {fileBaseName(openedFile()?.path ?? "")}
                   </Text>
-                  <If when={rawFileUrl() !== null}>
+                  <If when={canDownloadRawFile()}>
                     <Button
                       variant="outline"
                       size="xs"
@@ -3903,7 +3992,7 @@ export function FilesTab(props: FilesTabProps) {
                       label="Open raw"
                       onPress={() => {
                         const path = openedFile()?.path;
-                        if (path) openOrDownloadRawFile(path);
+                        if (path) void openOrDownloadRawFile(path);
                       }}
                       testID="files-pdf-open-raw"
                       class="h-6 px-1.5 text-[11px]"
@@ -3923,26 +4012,39 @@ export function FilesTab(props: FilesTabProps) {
                   }}
                 >
                   <If
-                    when={rawFileUrl() !== null}
+                    when={!rawFileLoading()}
                     else={
-                      <Empty class="py-6">
-                        <EmptyHeader>
-                          <EmptyMedia variant="icon" icon="file-text" />
-                          <EmptyTitle title="PDF preview unavailable" />
-                          <EmptyDescription description="Direct PDF viewing is unavailable for this connection." />
-                        </EmptyHeader>
-                      </Empty>
+                      <View
+                        testID="files-pdf-loading"
+                        class="flex-row items-center gap-2 p-6"
+                      >
+                        <Spinner class="size-4 text-muted-foreground" />
+                        <Text class="text-xs text-muted-foreground">Loading PDF…</Text>
+                      </View>
                     }
                   >
-                    <WebView
-                      testID="files-pdf-webview"
-                      style={{
-                        width: mediaViewportSize().width,
-                        height: mediaViewportSize().height,
-                      }}
-                      incognito
-                      src={rawFileUrl()!}
-                    />
+                    <If
+                      when={rawFileUrl() !== null}
+                      else={
+                        <Empty class="py-6">
+                          <EmptyHeader>
+                            <EmptyMedia variant="icon" icon="file-text" />
+                            <EmptyTitle title="PDF preview unavailable" />
+                            <EmptyDescription description="Direct PDF viewing is unavailable for this connection." />
+                          </EmptyHeader>
+                        </Empty>
+                      }
+                    >
+                      <WebView
+                        testID="files-pdf-webview"
+                        style={{
+                          width: mediaViewportSize().width,
+                          height: mediaViewportSize().height,
+                        }}
+                        incognito
+                        src={rawFileUrl()!}
+                      />
+                    </If>
                   </If>
                 </View>
               </View>
@@ -3990,7 +4092,7 @@ export function FilesTab(props: FilesTabProps) {
                   <Text class="text-center text-xs text-muted-foreground">
                     Binary file cannot be edited as text or previewed inline.
                   </Text>
-                  <If when={rawFileUrl() !== null}>
+                  <If when={canDownloadRawFile()}>
                     <Button
                       variant="default"
                       size="sm"
@@ -3998,7 +4100,7 @@ export function FilesTab(props: FilesTabProps) {
                       label="Open / Download"
                       onPress={() => {
                         const path = openedFile()?.path;
-                        if (path) openOrDownloadRawFile(path);
+                        if (path) void openOrDownloadRawFile(path);
                       }}
                       testID="files-binary-download"
                     />
