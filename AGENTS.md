@@ -35,7 +35,7 @@ Choose the smallest relevant checks per change. For documentation, check the dif
 - Live user-perspective verification: see `.agents/skills/verify/SKILL.md`
 
 ## Implementation notes
-- **UI follows T3 Code 1:1**: Before editing `src/ui/`, read the corresponding component under `/tmp/t3code/apps/web/src/components/` and use `src/ui/icons.tsx` + `src/ui/primitives.tsx` (borderless canvas, centered 780px chat column, icon-first toolbars).
+- **UI stack & density**: `src/ui/` matches T3 Code layout and flows while using native `nsh-shadcn` 0.1.5 components (installed in `nsh.json`/`nsh.lock`, root `<Toaster />` in `src/App.tsx`) plus `nsh/base` native workbench views (`DiffView` in `ChangesTab`/`PullRequestCodeTab`, `Tree` + `Editor` in `FilesTab`, `Input` where `InputRef`/`onKeyDown`/IME is needed). Follow hybrid density: compact desktop IDE density (`h-6`/`h-7`, `text-xs`, `h-11` pane headers, 780px chat column) in the workbench, and standard shadcn/ui density (`h-9`, `text-sm`, `p-6`, `gap-4`) in standalone modal dialogs and `SettingsDialog`. Packaging the Web UI (`nsh package . --target web`) compiles the `nsh-shadcn` wasm32 runtime and requires `rustup target add wasm32-unknown-unknown` plus LLVM `clang` on `PATH`.
 - **Local dev DB sync**: When adding columns to `schema.sql`, keep `~/.local/share/cgear/cgear.db` in sync if preserving active browser pairings.
 
 ## Enforced Rule Table

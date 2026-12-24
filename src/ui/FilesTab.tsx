@@ -13,7 +13,42 @@ import {
   type ScrollEvent,
   type ViewRef,
 } from "nsh";
-import { Button, Input, Select } from "nsh/base";
+import {
+  Button as BaseButton,
+  DiffView,
+  Editor,
+  Input as BaseInput,
+  Tree,
+  type EditorPosition,
+  type EditorRef,
+  type EditorSelection,
+  type SelectItem,
+  type TreeEntry,
+  type TreeItem,
+  type TreeRef,
+} from "nsh/base";
+import {
+  Alert,
+  AlertDescription,
+  AlertTitle,
+  Badge,
+  Button,
+  Empty,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+  Input,
+  Select,
+  Separator,
+  Spinner,
+  Tabs,
+  TabsList,
+  TabsTrigger,
+  Tooltip,
+  TooltipContent,
+  toast,
+} from "nsh-shadcn";
 
 import type {
   FileContent,
@@ -23,6 +58,7 @@ import type {
 } from "../contracts";
 import { onEnvironmentForgotten } from "../runtime/storage";
 import type { ClientRegistry } from "../runtime";
+import { copyTextToClipboard } from "./commandPaletteLogic";
 import {
   buildFilesSearchRequest,
   contentLineNumberColumnWidth,
@@ -41,9 +77,9 @@ import {
   shouldLoadMoreContentMatches,
   visibleMatchWindowForSelection,
   VISIBLE_MATCH_WINDOW,
+  type EntryFilterMode,
   type FilesSearchMode,
   type FilesSearchOutcome,
-  type EntryFilterMode,
   type FilesSearchRequest,
 } from "./filesSearch";
 import {
@@ -70,9 +106,8 @@ import {
   computeFileConflictDiff,
   formatFileConflictDiffSummary,
 } from "./filesConflict";
-import { UiIcon, UiIconButton } from "./icons";
+import { UiIcon } from "./icons";
 import { describeError } from "./logic";
-import { SelectTrigger, UiButton, UiErrorBanner } from "./primitives";
 
 export interface FilesTabProps {
   registry: ClientRegistry;
@@ -101,7 +136,18 @@ const CODE_FILE_EXTENSIONS = new Set([
   "toml",
 ]);
 
+const ENTRY_MODE_ITEMS: SelectItem[] = [
+  { value: "all", title: "All" },
+  { value: "file", title: "Files only" },
+  { value: "directory", title: "Folders" },
+  { value: "image", title: "Images" },
+];
+
 const NARROW_CONTENT_GROUP_WIDTH = 300;
+const TREE_NOTE_PREFIX = "note:";
+const TREE_NOTE_LOADING = `${TREE_NOTE_PREFIX}loading:`;
+const TREE_NOTE_ERROR = `${TREE_NOTE_PREFIX}error:`;
+const TREE_NOTE_EMPTY = `${TREE_NOTE_PREFIX}empty:`;
 
 function fileIconName(name: string): "fileCode" | "file" {
   const dot = name.lastIndexOf(".");
@@ -117,6 +163,35 @@ function sortEntries(entries: readonly FileEntry[]): FileEntry[] {
     return a.name.localeCompare(b.name);
   });
   return next;
+}
+
+function offsetToEditorPosition(text: string, rawOffset: number): EditorPosition {
+  const offset = Math.max(0, Math.min(text.length, Math.trunc(rawOffset)));
+  let line = 0;
+  let lineStart = 0;
+  for (let i = 0; i < offset; i += 1) {
+    if (text.charCodeAt(i) === 10) {
+      line += 1;
+      lineStart = i + 1;
+    }
+  }
+  return { line, column: offset - lineStart };
+}
+
+function editorPositionToOffset(text: string, position: EditorPosition): number {
+  const targetLine = Math.max(0, Math.trunc(position.line));
+  let line = 0;
+  let lineStart = 0;
+  while (line < targetLine && lineStart < text.length) {
+    const nl = text.indexOf("\n", lineStart);
+    if (nl === -1) return text.length;
+    lineStart = nl + 1;
+    line += 1;
+  }
+  const nextNl = text.indexOf("\n", lineStart);
+  const lineEnd = nextNl === -1 ? text.length : nextNl;
+  const column = Math.max(0, Math.trunc(position.column));
+  return Math.min(lineEnd, lineStart + column);
 }
 
 function formatFileQuoteSnippet(
@@ -139,35 +214,6 @@ function formatFileQuoteSnippet(
     return `${header}\n${fence}\n${excerpt}\n${fence}`;
   }
   return `${header}\n${fence}\n${excerpt}\n${fence}\n${trimmedNote}`;
-}
-
-function locateExcerptLineRange(
-  content: string,
-  selected: string,
-): { startLine: number; endLine: number } | null {
-  if (selected === "") return null;
-  const index = content.indexOf(selected);
-  if (index === -1) return null;
-  const before = content.slice(0, index);
-  const startLine = before.split("\n").length;
-  const endLine = startLine + selected.split("\n").length - 1;
-  return { startLine, endLine };
-}
-
-interface FilesBrowserSelectionLike {
-  toString?: () => string;
-}
-
-interface FilesActiveElementLike {
-  tagName?: string;
-  value?: unknown;
-  selectionStart?: unknown;
-  selectionEnd?: unknown;
-}
-
-interface FilesBrowserGlobal {
-  document?: { activeElement?: FilesActiveElementLike | null } | null;
-  getSelection?: () => FilesBrowserSelectionLike | string | null | undefined;
 }
 
 interface FloatingFileSelection {
@@ -201,11 +247,7 @@ function selectionSnapshotFromOffsets(
   startOffset: number,
   endOffset: number,
 ): FileSelectionSnapshot | null {
-  if (
-    !Number.isFinite(startOffset) ||
-    !Number.isFinite(endOffset) ||
-    endOffset <= startOffset
-  ) {
+  if (!Number.isFinite(startOffset) || !Number.isFinite(endOffset) || endOffset <= startOffset) {
     return null;
   }
   const start = Math.max(0, Math.min(content.length, Math.trunc(startOffset)));
@@ -218,64 +260,6 @@ function selectionSnapshotFromOffsets(
   return { text, ...lines, startOffset: start, endOffset: end };
 }
 
-function readFileSelection(content: string): FileSelectionSnapshot | null {
-  try {
-    const host = globalThis as unknown as FilesBrowserGlobal;
-    const active = host.document?.activeElement ?? null;
-    const tag = active?.tagName?.toUpperCase() ?? "";
-    if (
-      (tag === "TEXTAREA" || tag === "INPUT") &&
-      typeof active?.value === "string" &&
-      active.value === content &&
-      typeof active.selectionStart === "number" &&
-      typeof active.selectionEnd === "number" &&
-      active.selectionEnd > active.selectionStart
-    ) {
-      const snapshot = selectionSnapshotFromOffsets(
-        content,
-        active.selectionStart,
-        active.selectionEnd,
-      );
-      if (snapshot !== null) return snapshot;
-    }
-    if (tag === "INPUT" || tag === "TEXTAREA") return null;
-    const selection = host.getSelection?.();
-    if (selection === null || selection === undefined) return null;
-    const raw =
-      typeof selection === "string"
-        ? selection
-        : typeof selection.toString === "function"
-          ? selection.toString()
-          : "";
-    if (typeof raw !== "string" || raw.trim() === "") return null;
-    const range = locateExcerptLineRange(content, raw);
-    if (range === null) return null;
-    const startOffset = content.indexOf(raw);
-    if (startOffset === -1) return null;
-    return {
-      text: raw,
-      startLine: range.startLine,
-      endLine: range.endLine,
-      startOffset,
-      endOffset: startOffset + raw.length,
-    };
-  } catch {
-    return null;
-  }
-}
-
-interface TreeRow {
-  readonly key: string;
-  readonly kind: "entry" | "note";
-  readonly name: string;
-  readonly path: string;
-  readonly depth: number;
-  readonly isDir: boolean;
-  readonly expanded: boolean;
-  readonly isError: boolean;
-  readonly isCode: boolean;
-}
-
 function searchOutcomeRowKey(outcome: FilesSearchOutcome, index: number): string | null {
   if (outcome.kind === "files") {
     const entry = outcome.matches[index];
@@ -283,24 +267,80 @@ function searchOutcomeRowKey(outcome: FilesSearchOutcome, index: number): string
   }
   if (outcome.kind === "content") {
     const match = outcome.matches[index];
-    return match === undefined
-      ? null
-      : `content:${match.path}:${match.line}:${index}`;
+    return match === undefined ? null : `content:${match.path}:${match.line}:${index}`;
   }
   const file = outcome.files[index];
   return file === undefined ? null : `ignored:${file.path}`;
+}
+
+function buildTreeItems(
+  cache: Record<string, FileEntry[]>,
+  loading: Record<string, boolean>,
+  errors: Record<string, string>,
+  dirKey: string,
+): TreeItem[] {
+  const entries = cache[dirKey];
+  if (entries === undefined) {
+    if (dirKey === "") return [];
+    if (loading[dirKey] === true) {
+      return [
+        { id: `${TREE_NOTE_LOADING}${dirKey}`, label: "Loading…", disabled: true },
+      ];
+    }
+    if (errors[dirKey] !== undefined) {
+      return [
+        {
+          id: `${TREE_NOTE_ERROR}${dirKey}`,
+          label: errors[dirKey] ?? "Could not list folder.",
+          disabled: true,
+        },
+      ];
+    }
+    return [];
+  }
+  if (entries.length === 0) {
+    if (dirKey === "") return [];
+    return [
+      { id: `${TREE_NOTE_EMPTY}${dirKey}`, label: "Empty folder", disabled: true },
+    ];
+  }
+  return entries.map((entry): TreeItem => {
+    if (entry.isDir) {
+      return {
+        id: entry.path,
+        label: entry.name,
+        expandable: true,
+        children: buildTreeItems(cache, loading, errors, entry.path),
+      };
+    }
+    return {
+      id: entry.path,
+      label: entry.name,
+    };
+  });
+}
+
+function isTreeDirectoryId(
+  cache: Record<string, FileEntry[]>,
+  id: string,
+): boolean {
+  if (id.startsWith(TREE_NOTE_PREFIX)) return false;
+  const slash = id.lastIndexOf("/");
+  const parent = slash === -1 ? "" : id.slice(0, slash);
+  const siblings = cache[parent];
+  const found = siblings?.find((entry) => entry.path === id);
+  return found?.isDir === true;
 }
 
 export function FilesTab(props: FilesTabProps) {
   const environmentId = computed(() => props.registry.activeEnvironmentId());
   const threadId = computed(() => props.registry.activeThreadId());
 
-  // Directory contents are cached per workspace-relative directory path.
-  // The workspace root uses the empty string as its key.
   const childrenByDir = signal<Record<string, FileEntry[]>>({});
   const expandedDirs = signal<Record<string, boolean>>({});
   const loadingDirs = signal<Record<string, boolean>>({});
   const dirErrors = signal<Record<string, string>>({});
+  const selectedTreeId = signal<string | null>(null);
 
   const rootEntries = computed(() => childrenByDir()[""] ?? null);
   const rootError = computed(() => dirErrors()[""] ?? null);
@@ -308,14 +348,16 @@ export function FilesTab(props: FilesTabProps) {
   const treeLoading = computed(() =>
     Object.values(loadingDirs()).some((loading) => loading === true),
   );
+  const expandedDirList = computed(() =>
+    Object.keys(expandedDirs()).filter((dir) => expandedDirs()[dir] === true),
+  );
+  const treeItems = computed(() =>
+    buildTreeItems(childrenByDir(), loadingDirs(), dirErrors(), ""),
+  );
 
   const searchQuery = signal("");
   const searchMode = signal<FilesSearchMode>("files");
   const entryMode = signal<EntryFilterMode>("all");
-  const entryModes: Array<{ value: EntryFilterMode; title: string }> = [
-    { value: "all", title: "All" }, { value: "file", title: "Files only" },
-    { value: "directory", title: "Folders" }, { value: "image", title: "Images" },
-  ];
   const searchCaseSensitive = signal(false);
   const searchWholeWord = signal(false);
   const searchRegex = signal(false);
@@ -381,19 +423,16 @@ export function FilesTab(props: FilesTabProps) {
     const outcome = contentOutcome();
     return outcome === null
       ? MIN_LINE_NUMBER_COLUMN_WIDTH
-      : contentLineNumberColumnWidth(
-          outcome.matches.slice(0, visibleMatchCount()),
-        );
+      : contentLineNumberColumnWidth(outcome.matches.slice(0, visibleMatchCount()));
   });
   const compactContentGroupHeader = computed(
-    () =>
-      contentResultsWidth() > 0 &&
-      contentResultsWidth() < NARROW_CONTENT_GROUP_WIDTH,
+    () => contentResultsWidth() > 0 && contentResultsWidth() < NARROW_CONTENT_GROUP_WIDTH,
   );
   const regexWarning = computed(() => {
     const result = searchOutcome();
     return result?.kind === "content" && hasCurrentSearchOutcome() && !searchError()
-      ? result.regexFallbackError : undefined;
+      ? result.regexFallbackError
+      : undefined;
   });
   const ignoredOutcome = computed(() => {
     const outcome = searchOutcome();
@@ -502,8 +541,9 @@ export function FilesTab(props: FilesTabProps) {
   let searchController: AbortController | null = null;
   let fileController: AbortController | null = null;
   let pendingResultReveal: { readonly key: string; readonly focus: boolean } | null = null;
+  let treeRef: TreeRef | null = null;
   let searchInputRef: InputRef | null = null;
-  let editorInputRef: InputRef | null = null;
+  let editorRef: EditorRef | null = null;
   let quoteNoteInputRef: InputRef | null = null;
   let conflictReloadCancelRef: ViewRef | null = null;
   let sessionState: FilesContextState = emptyFilesContextState();
@@ -516,8 +556,14 @@ export function FilesTab(props: FilesTabProps) {
   let suppressSelectionCapture = false;
   let editorFocused = false;
   let lastEditorCaretPageBounds: Bounds | null = null;
+  let selectionBoundsRequest = 0;
   let fileToolbarPointerInside = false;
   let fileToolbarClearTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const treeControllers = new Map<string, AbortController>();
+  const resultRowRefs = new Map<string, ViewRef>();
+  const groupHeaderRefs = new Map<string, ViewRef>();
+
   const clearFileToolbarTimer = () => {
     if (fileToolbarClearTimer !== null) {
       clearTimeout(fileToolbarClearTimer);
@@ -541,9 +587,7 @@ export function FilesTab(props: FilesTabProps) {
   };
   const syncFloatingSelection = (boundsOverride?: Bounds | null) => {
     const file = openedFile();
-    if (file === null || file.binary === true || currentSelection === null) {
-      return;
-    }
+    if (file === null || file.binary === true || currentSelection === null) return;
     if (currentSelection.end <= currentSelection.start) {
       scheduleFloatingSelectionClear();
       return;
@@ -561,15 +605,30 @@ export function FilesTab(props: FilesTabProps) {
       return;
     }
     clearFileToolbarTimer();
-    floatingSelection.set({
-      path: file.path,
-      ...snap,
-      pageBounds,
-    });
+    floatingSelection.set({ path: file.path, ...snap, pageBounds });
   };
-  const treeControllers = new Map<string, AbortController>();
-  const resultRowRefs = new Map<string, ViewRef>();
-  const groupHeaderRefs = new Map<string, ViewRef>();
+
+  const refreshEditorSelectionBounds = (selection: FileSelectionRange) => {
+    const editor = editorRef;
+    if (editor === null || selection.end <= selection.start) return;
+    const mineFile = fileGeneration;
+    const mineReq = ++selectionBoundsRequest;
+    void editor.caretBounds().then((caret) => {
+      if (
+        !mounted ||
+        mineFile !== fileGeneration ||
+        mineReq !== selectionBoundsRequest ||
+        currentSelection === null ||
+        currentSelection.end <= currentSelection.start
+      ) {
+        return;
+      }
+      if (caret !== null) {
+        lastEditorCaretPageBounds = caret.pageBounds;
+        syncFloatingSelection(caret.pageBounds);
+      }
+    }).catch(() => {});
+  };
 
   const isCurrentContext = (env: string, tid: string, epoch: number) =>
     mounted && epoch === contextEpoch && environmentId() === env && threadId() === tid;
@@ -587,7 +646,7 @@ export function FilesTab(props: FilesTabProps) {
   };
 
   let hydrated = false;
-  cleanup(onEnvironmentForgotten(env => {
+  cleanup(onEnvironmentForgotten((env) => {
     if (sessionEnv !== env) return;
     sessionEnv = "";
     sessionState = emptyFilesContextState();
@@ -610,15 +669,11 @@ export function FilesTab(props: FilesTabProps) {
     let selection = existing?.selection;
     if (editable) {
       const value = editorValue();
-      draft =
-        value !== file.content
-          ? { content: value, baseSha256: file.sha256 }
+      draft = value !== file.content ? { content: value, baseSha256: file.sha256 } : undefined;
+      selection =
+        currentSelection !== null
+          ? clampFileSelection(currentSelection, value.length) ?? undefined
           : undefined;
-      if (currentSelection !== null) {
-        selection = clampFileSelection(currentSelection, value.length) ?? undefined;
-      } else {
-        selection = undefined;
-      }
     } else if (file.binary !== true && currentSelection !== null) {
       selection = clampFileSelection(currentSelection, editorValue().length) ?? undefined;
     }
@@ -647,31 +702,31 @@ export function FilesTab(props: FilesTabProps) {
     persistCurrentSession();
   };
 
-  const handleEditorSelectionChange = (start: number, end: number) => {
+  const handleEditorSelections = (selections: EditorSelection[]) => {
     if (suppressSelectionCapture) return;
     const file = openedFile();
     if (file === null) return;
-    const normalized =
-      start <= end ? { start, end } : { start: end, end: start };
-    const clamped = clampFileSelection(normalized, editorValue().length);
+    const primary = selections[selections.length - 1];
+    if (primary === undefined) return;
+    const text = editorValue();
+    const a = editorPositionToOffset(text, primary.anchor);
+    const b = editorPositionToOffset(text, primary.head);
+    const normalized = a <= b ? { start: a, end: b } : { start: b, end: a };
+    const clamped = clampFileSelection(normalized, text.length);
     if (clamped === null) {
-      if (normalized.start === normalized.end) {
-        scheduleFloatingSelectionClear();
-      }
+      if (normalized.start === normalized.end) scheduleFloatingSelectionClear();
       return;
     }
     currentSelection = clamped;
     if (clamped.end <= clamped.start) {
       scheduleFloatingSelectionClear();
-    } else {
-      syncFloatingSelection();
+    } else if (editorFocused) {
+      refreshEditorSelectionBounds(clamped);
     }
-    const lines = selectionLineRange(editorValue(), clamped);
+    const lines = selectionLineRange(text, clamped);
     if (lines !== null) {
       revealLine.set(lines.startLine);
-      revealEndLine.set(
-        lines.endLine !== lines.startLine ? lines.endLine : null,
-      );
+      revealEndLine.set(lines.endLine !== lines.startLine ? lines.endLine : null);
     }
     recordEditorState();
   };
@@ -702,9 +757,7 @@ export function FilesTab(props: FilesTabProps) {
     epoch: number,
   ): Promise<FilesContextState> => {
     const key = JSON.stringify([env, tid]);
-    if (hydrationKey === key) {
-      return hydrationPromise ?? Promise.resolve(sessionState);
-    }
+    if (hydrationKey === key) return hydrationPromise ?? Promise.resolve(sessionState);
     hydrationKey = key;
     const promise = loadFilesContextState(env, tid).then((loaded) => {
       if (hydrationKey === key && isCurrentContext(env, tid, epoch)) {
@@ -724,23 +777,20 @@ export function FilesTab(props: FilesTabProps) {
     const generation = fileGeneration;
     const selection = currentSelection;
     queueMicrotask(() => {
-      if (
-        !mounted ||
-        generation !== fileGeneration ||
-        openedFile()?.path !== file.path
-      ) {
-        return;
-      }
-      const input = editorInputRef;
-      if (input === null) return;
+      if (!mounted || generation !== fileGeneration || openedFile()?.path !== file.path) return;
+      const editor = editorRef;
+      if (editor === null) return;
+      const text = editorValue();
       if (selection !== null) {
-        const clamped = clampFileSelection(selection, editorValue().length);
+        const clamped = clampFileSelection(selection, text.length);
         if (clamped !== null) {
-          input.setSelection(clamped.start, clamped.end);
+          const anchor = offsetToEditorPosition(text, clamped.start);
+          const head = offsetToEditorPosition(text, clamped.end);
+          editor.setSelections([{ anchor, head }]);
+          editor.revealPosition(anchor, false);
         }
       }
-      input.focus();
-      input.reveal({ vertical: "nearest", animated: false });
+      editor.focus();
     });
   };
 
@@ -754,8 +804,9 @@ export function FilesTab(props: FilesTabProps) {
     resultRowRefs.clear();
     groupHeaderRefs.clear();
     clearFileToolbarTimer();
+    treeRef = null;
     searchInputRef = null;
-    editorInputRef = null;
+    editorRef = null;
     quoteNoteInputRef = null;
     conflictReloadCancelRef = null;
   });
@@ -849,9 +900,7 @@ export function FilesTab(props: FilesTabProps) {
         childrenByDir.update((cache) => ({ ...cache, [key]: [] }));
       }
     } finally {
-      if (treeControllers.get(key) === controller) {
-        treeControllers.delete(key);
-      }
+      if (treeControllers.get(key) === controller) treeControllers.delete(key);
       if (
         !controller.signal.aborted &&
         generation === treeGeneration &&
@@ -862,34 +911,33 @@ export function FilesTab(props: FilesTabProps) {
     }
   };
 
-  const toggleDirectory = (dir: string) => {
-    const wasExpanded = expandedDirs()[dir] === true;
-    expandedDirs.update((current) => ({ ...current, [dir]: !wasExpanded }));
-    if (wasExpanded) return;
-    if (childrenByDir()[dir] !== undefined) return;
-    if (loadingDirs()[dir] === true) return;
+  const ensureDirectoryLoaded = (dir: string) => {
+    if (childrenByDir()[dir] !== undefined || loadingDirs()[dir] === true) return;
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null) return;
     void loadDirectory(env, tid, dir);
   };
 
+  const handleTreeExpandedChange = (nextExpanded: string[]) => {
+    const prev = expandedDirs();
+    const next: Record<string, boolean> = {};
+    for (const id of nextExpanded) {
+      next[id] = true;
+      if (prev[id] !== true) ensureDirectoryLoaded(id);
+    }
+    expandedDirs.set(next);
+  };
+
   const expandAncestors = (path: string) => {
     const segments = path.split("/").filter((segment) => segment !== "");
     if (segments.length <= 1) return;
-    const env = environmentId();
-    const tid = threadId();
-    if (env === null || tid === null) return;
     const nextExpanded = { ...expandedDirs() };
-    const cache = childrenByDir();
-    const loading = loadingDirs();
     let ancestor = "";
     for (const segment of segments.slice(0, -1)) {
       ancestor = ancestor === "" ? segment : `${ancestor}/${segment}`;
       nextExpanded[ancestor] = true;
-      if (cache[ancestor] === undefined && loading[ancestor] !== true) {
-        void loadDirectory(env, tid, ancestor);
-      }
+      ensureDirectoryLoaded(ancestor);
     }
     expandedDirs.set(nextExpanded);
   };
@@ -1104,21 +1152,6 @@ export function FilesTab(props: FilesTabProps) {
     }
   };
 
-  const toggleCaseSensitive = () => {
-    searchCaseSensitive.update((current) => !current);
-    rerunContentSearch();
-  };
-
-  const toggleWholeWord = () => {
-    searchWholeWord.update((current) => !current);
-    rerunContentSearch();
-  };
-
-  const toggleRegex = () => {
-    searchRegex.update((current) => !current);
-    rerunContentSearch();
-  };
-
   const clearSearch = () => {
     searchQuery.set("");
     clearSearchResults();
@@ -1128,11 +1161,8 @@ export function FilesTab(props: FilesTabProps) {
     searchQuery.set(value);
     searchHighlight.set(null);
     if (value.trim() === "") {
-      if (searchMode() === "ignored") {
-        void runSearch();
-      } else {
-        clearSearchResults();
-      }
+      if (searchMode() === "ignored") void runSearch();
+      else clearSearchResults();
     }
   };
 
@@ -1147,10 +1177,7 @@ export function FilesTab(props: FilesTabProps) {
     const epoch = contextEpoch;
     if (options.fromRestore !== true) hasExplicitFileActivity = true;
     const previous = openedFile();
-    if (
-      previous !== null &&
-      (previous.path !== path || options.discardDraft !== true)
-    ) {
+    if (previous !== null && (previous.path !== path || options.discardDraft !== true)) {
       captureCurrentFileState();
       persistCurrentSession();
     }
@@ -1174,6 +1201,7 @@ export function FilesTab(props: FilesTabProps) {
     quoteNote.set("");
     currentSelection = null;
     suppressSelectionCapture = true;
+    selectedTreeId.set(path);
     try {
       const [, file] = await Promise.all([
         hydrateContext(env, tid, epoch),
@@ -1196,11 +1224,7 @@ export function FilesTab(props: FilesTabProps) {
       let value = file.content;
       let baseSha = file.sha256;
       let restoredDraft = false;
-      if (
-        editable &&
-        options.discardDraft !== true &&
-        stored?.draft !== undefined
-      ) {
+      if (editable && options.discardDraft !== true && stored?.draft !== undefined) {
         if (stored.draft.content !== file.content) {
           value = stored.draft.content;
           baseSha = stored.draft.baseSha256 || file.sha256;
@@ -1212,9 +1236,7 @@ export function FilesTab(props: FilesTabProps) {
         }
       }
       const requestedLine =
-        targetLine !== null && Number.isFinite(targetLine)
-          ? Math.trunc(targetLine)
-          : null;
+        targetLine !== null && Number.isFinite(targetLine) ? Math.trunc(targetLine) : null;
       const effectiveRange =
         options.targetRange !== undefined && options.targetRange !== null
           ? options.targetRange
@@ -1267,10 +1289,7 @@ export function FilesTab(props: FilesTabProps) {
       if (targetLineError === null) {
         if (targetSelection !== null) {
           selection = targetSelection;
-        } else if (
-          options.clampSelection !== undefined &&
-          options.clampSelection !== null
-        ) {
+        } else if (options.clampSelection !== undefined && options.clampSelection !== null) {
           selection = clampFileSelection(options.clampSelection, value.length);
         } else if (stored?.selection !== undefined) {
           selection = clampFileSelection(stored.selection, value.length);
@@ -1286,22 +1305,19 @@ export function FilesTab(props: FilesTabProps) {
         }
       }
       const totalLines = countTextLines(value);
-      const defaultQuote = {
-        open: false,
-        startLine: "1",
-        endLine: String(Math.min(totalLines, 20)),
-        note: "",
-      };
-      const storedQuote = file.binary !== true ? stored?.quote : undefined;
-      const quoteState = storedQuote ?? defaultQuote;
+      const quoteState =
+        (file.binary !== true ? stored?.quote : undefined) ?? {
+          open: false,
+          startLine: "1",
+          endLine: String(Math.min(totalLines, 20)),
+          note: "",
+        };
       openedFile.set({ ...file, sha256: baseSha });
       editorValue.set(value);
       currentSelection = selection;
       revealLine.set(labelStart);
       revealEndLine.set(
-        labelStart !== null && labelEnd !== null && labelEnd !== labelStart
-          ? labelEnd
-          : null,
+        labelStart !== null && labelEnd !== null && labelEnd !== labelStart ? labelEnd : null,
       );
       draftRestored.set(restoredDraft);
       draftDirty.set(editable && value !== file.content);
@@ -1311,12 +1327,11 @@ export function FilesTab(props: FilesTabProps) {
       quoteNote.set(quoteState.note);
       fileError.set(targetLineError);
       const existingAfter = sessionState.files[path];
-      let nextDraft = existingAfter?.draft;
-      if (editable) {
-        nextDraft = restoredDraft
+      const nextDraft = editable
+        ? restoredDraft
           ? { content: value, baseSha256: baseSha }
-          : undefined;
-      }
+          : undefined
+        : existingAfter?.draft;
       const nextQuote =
         file.binary === true
           ? existingAfter?.quote
@@ -1326,19 +1341,18 @@ export function FilesTab(props: FilesTabProps) {
               endLine: quoteEndLine(),
               note: quoteNote(),
             };
-      const nextView: StoredFileView = {
+      sessionState = upsertStoredFileView(sessionState, {
         path,
         updatedAt: Date.now(),
         ...(nextDraft !== undefined ? { draft: nextDraft } : {}),
         ...(selection !== null ? { selection } : {}),
         ...(nextQuote !== undefined ? { quote: nextQuote } : {}),
-      };
-      sessionState = upsertStoredFileView(sessionState, nextView);
+      });
       persistCurrentSession();
       const focusRequested =
-        targetLineError === null &&
-        (options.focusEditor ?? options.fromRestore !== true);
+        targetLineError === null && (options.focusEditor ?? options.fromRestore !== true);
       const mineSelection = selection;
+      const mineLine = targetStartLine;
       queueMicrotask(() => {
         if (
           controller.signal.aborted ||
@@ -1349,20 +1363,19 @@ export function FilesTab(props: FilesTabProps) {
         }
         const current = openedFile();
         if (current === null || current.path !== path) return;
-        const input = editorInputRef;
-        if (input !== null) {
+        const editor = editorRef;
+        if (editor !== null) {
           if (mineSelection !== null) {
-            input.setSelection(mineSelection.start, mineSelection.end);
+            const anchor = offsetToEditorPosition(value, mineSelection.start);
+            const head = offsetToEditorPosition(value, mineSelection.end);
+            editor.setSelections([{ anchor, head }]);
+            if (mineLine !== null) {
+              editor.revealPosition(anchor, true);
+            } else if (mineSelection.end > mineSelection.start) {
+              editor.revealPosition(anchor, false);
+            }
           }
-          if (focusRequested) {
-            input.focus();
-            input.reveal({ vertical: "nearest", animated: false });
-          } else if (
-            mineSelection !== null &&
-            mineSelection.end > mineSelection.start
-          ) {
-            input.reveal({ vertical: "nearest", animated: false });
-          }
+          if (focusRequested) editor.focus();
         }
         queueMicrotask(() => {
           if (mine === fileGeneration) suppressSelectionCapture = false;
@@ -1379,11 +1392,7 @@ export function FilesTab(props: FilesTabProps) {
       suppressSelectionCapture = false;
       if (options.fromRestore === true) {
         if (sessionState.lastPath === path) {
-          sessionState = {
-            version: 1,
-            lastPath: null,
-            files: sessionState.files,
-          };
+          sessionState = { version: 1, lastPath: null, files: sessionState.files };
           persistCurrentSession();
         }
         return;
@@ -1399,6 +1408,12 @@ export function FilesTab(props: FilesTabProps) {
         fileLoading.set(false);
       }
     }
+  };
+
+  const handleTreeActivate = (id: string) => {
+    if (id.startsWith(TREE_NOTE_PREFIX)) return;
+    if (isTreeDirectoryId(childrenByDir(), id)) return;
+    void openFile(id);
   };
 
   const activateSearchResultAt = (index: number | null) => {
@@ -1421,11 +1436,7 @@ export function FilesTab(props: FilesTabProps) {
     if (file !== undefined) void openFile(file.path);
   };
 
-  const revealResultRow = (
-    key: string,
-    focus: boolean,
-    attempts = 0,
-  ) => {
+  const revealResultRow = (key: string, focus: boolean, attempts = 0) => {
     queueMicrotask(() => {
       if (!hasCurrentSearchOutcome()) return;
       const row = resultRowRefs.get(key);
@@ -1442,8 +1453,7 @@ export function FilesTab(props: FilesTabProps) {
   };
 
   const moveResultHighlight = (delta: number, focusRow = false) => {
-    if (searchImeComposing()) return;
-    if (!hasCurrentSearchOutcome()) return;
+    if (searchImeComposing() || !hasCurrentSearchOutcome()) return;
     const count = searchResultCount();
     if (count <= 0) return;
     const next = moveSearchHighlight(resolvedSearchHighlight(), delta, count);
@@ -1451,9 +1461,7 @@ export function FilesTab(props: FilesTabProps) {
     const outcome = searchOutcome();
     const key = outcome === null ? null : searchOutcomeRowKey(outcome, next);
     if (outcome?.kind === "content") {
-      visibleMatchCount.set(
-        visibleMatchWindowForSelection(visibleMatchCount(), next),
-      );
+      visibleMatchCount.set(visibleMatchWindowForSelection(visibleMatchCount(), next));
       const target = outcome.matches[next];
       if (target !== undefined) expandSearchGroup(target.path);
     }
@@ -1463,14 +1471,21 @@ export function FilesTab(props: FilesTabProps) {
     revealResultRow(key, focusRow);
   };
 
+  const handleSearchEscape = () => {
+    if (searchImeComposing()) return;
+    searchQuery.set("");
+    clearSearchResults();
+    searchImeComposing.set(false);
+    searchInputRef?.blur();
+  };
+
   const handleSearchResultKeyDown = (event: {
     readonly key?: string;
     readonly isComposing?: boolean;
     readonly keyCode?: number;
     readonly preventDefault?: () => void;
   }) => {
-    if (event.isComposing === true || event.keyCode === 229) return;
-    if (searchImeComposing()) return;
+    if (event.isComposing === true || event.keyCode === 229 || searchImeComposing()) return;
     if (event.key === "ArrowDown") {
       event.preventDefault?.();
       moveResultHighlight(1, true);
@@ -1497,20 +1512,16 @@ export function FilesTab(props: FilesTabProps) {
     void runSearch();
   };
 
-  const handleSearchEscape = () => {
-    if (searchImeComposing()) return;
-    searchQuery.set("");
-    clearSearchResults();
-    searchImeComposing.set(false);
-    searchInputRef?.blur();
-  };
-
   const revealDirectory = (dirPath: string) => {
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null) return;
     clearSearch();
     expandAncestors(`${dirPath}/_`);
+    selectedTreeId.set(dirPath);
+    queueMicrotask(() => {
+      treeRef?.revealItem(dirPath);
+    });
   };
 
   const refreshCurrent = () => {
@@ -1526,23 +1537,27 @@ export function FilesTab(props: FilesTabProps) {
     }
     treeGeneration += 1;
     abortTreeRequests();
-    const expanded = Object.keys(expandedDirs()).filter(
-      (dir) => expandedDirs()[dir] === true,
-    );
+    const expanded = expandedDirList();
     childrenByDir.set({});
     loadingDirs.set({});
     dirErrors.set({});
     void loadDirectory(env, tid, null);
-    for (const dir of expanded) {
-      void loadDirectory(env, tid, dir);
-    }
+    for (const dir of expanded) void loadDirectory(env, tid, dir);
   };
 
   const save = async (intent: "save" | "overwrite" | "recreate" = "save") => {
     const env = environmentId();
     const tid = threadId();
     const file = openedFile();
-    if (env === null || tid === null || file === null || file.binary || file.truncated || saving() || fileLoading()) {
+    if (
+      env === null ||
+      tid === null ||
+      file === null ||
+      file.binary ||
+      file.truncated ||
+      saving() ||
+      fileLoading()
+    ) {
       return;
     }
     const epoch = contextEpoch;
@@ -1553,16 +1568,16 @@ export function FilesTab(props: FilesTabProps) {
     saveError.set(null);
     saveStatus.set(null);
     try {
-      // Confirmation only covers the disk snapshot shown in this editor.
       const reviewed = conflict();
       if (intent !== "save" && reviewed?.path !== file.path) return;
       if (intent === "overwrite" && (reviewed?.missing || reviewed?.diskContent == null)) return;
       if (intent === "recreate" && !reviewed?.missing) return;
       const revision = intent === "overwrite" ? reviewed?.sha256 : file.sha256;
       if (!revision) throw new Error("Reload the file before saving. Disk revision missing.");
-      const request: FileWriteRequest = intent === "recreate"
-        ? { path: file.path, content, createOnly: true }
-        : { path: file.path, content, ifRevisions: [revision] };
+      const request: FileWriteRequest =
+        intent === "recreate"
+          ? { path: file.path, content, createOnly: true }
+          : { path: file.path, content, ifRevisions: [revision] };
       const result = await props.registry.writeFile(env, tid, request);
       if (
         mineSave !== saveGeneration ||
@@ -1592,7 +1607,7 @@ export function FilesTab(props: FilesTabProps) {
         currentSelection !== null
           ? clampFileSelection(currentSelection, currentValue.length)
           : existing?.selection ?? null;
-      const nextView: StoredFileView = {
+      sessionState = upsertStoredFileView(sessionState, {
         path: file.path,
         updatedAt: Date.now(),
         ...(stillDirty
@@ -1609,12 +1624,13 @@ export function FilesTab(props: FilesTabProps) {
                 note: quoteNote(),
               },
             }),
-      };
-      sessionState = upsertStoredFileView(sessionState, nextView);
+      });
       persistCurrentSession();
-      saveStatus.set(
-        stillDirty ? "Newer edits are still unsaved." : `Saved ${result.path}`,
-      );
+      const statusText = stillDirty
+        ? "Newer edits are still unsaved."
+        : `Saved ${result.path}`;
+      saveStatus.set(statusText);
+      toast.success(statusText);
       restoreEditorFocusAndSelection(file.path);
     } catch (writeError) {
       if (
@@ -1624,7 +1640,9 @@ export function FilesTab(props: FilesTabProps) {
       ) {
         return;
       }
-      saveError.set(describeError(writeError));
+      const message = describeError(writeError);
+      saveError.set(message);
+      toast.error(message);
     } finally {
       if (
         mineSave === saveGeneration &&
@@ -1637,8 +1655,7 @@ export function FilesTab(props: FilesTabProps) {
   };
 
   const requestConflictDiscard = () => {
-    const file = openedFile();
-    if (file === null || conflict() === null) return;
+    if (openedFile() === null || conflict() === null) return;
     conflictDiscardConfirm.set(true);
     const generation = fileGeneration;
     queueMicrotask(() => {
@@ -1697,6 +1714,14 @@ export function FilesTab(props: FilesTabProps) {
     });
   };
 
+  const copyOpenedFilePath = async () => {
+    const file = openedFile();
+    if (file === null) return;
+    const ok = await copyTextToClipboard(file.path);
+    if (ok) toast.success("Path copied");
+    else toast.error("Clipboard unavailable");
+  };
+
   const openFileLineReference = (reference: FileLineReference) => {
     expandAncestors(reference.path);
     void openFile(reference.path, null, {
@@ -1731,19 +1756,18 @@ export function FilesTab(props: FilesTabProps) {
     saveError.set(null);
     try {
       await props.registry.setDraft(env, tid, nextDraft);
-      if (mineQuote !== quoteGeneration || !isCurrentContext(env, tid, epoch)) {
-        return;
-      }
+      if (mineQuote !== quoteGeneration || !isCurrentContext(env, tid, epoch)) return;
       saveStatus.set("Quoted to composer");
+      toast.success("Quoted to composer");
       quoteOpen.set(false);
       quoteNote.set("");
       recordQuoteState();
       restoreEditorFocusAndSelection();
     } catch (quoteError) {
-      if (mineQuote !== quoteGeneration || !isCurrentContext(env, tid, epoch)) {
-        return;
-      }
-      saveError.set(describeError(quoteError));
+      if (mineQuote !== quoteGeneration || !isCurrentContext(env, tid, epoch)) return;
+      const message = describeError(quoteError);
+      saveError.set(message);
+      toast.error(message);
     } finally {
       if (mineQuote === quoteGeneration && isCurrentContext(env, tid, epoch)) {
         quoting.set(false);
@@ -1755,21 +1779,7 @@ export function FilesTab(props: FilesTabProps) {
     const file = openedFile();
     if (file === null || file.binary) return;
     const content = editorValue();
-    const selected = currentSelection === null ? readFileSelection(content) : null;
-    if (selected !== null) {
-      void appendQuoteToDraft(
-        file.path,
-        selected.startLine,
-        selected.endLine,
-        selected.text,
-        "",
-      );
-      return;
-    }
-    if (
-      currentSelection !== null &&
-      currentSelection.end > currentSelection.start
-    ) {
+    if (currentSelection !== null && currentSelection.end > currentSelection.start) {
       const tracked = selectionSnapshotFromOffsets(
         content,
         currentSelection.start,
@@ -1839,6 +1849,7 @@ export function FilesTab(props: FilesTabProps) {
     expandedDirs.set({});
     loadingDirs.set({});
     dirErrors.set({});
+    selectedTreeId.set(null);
     searchQuery.set("");
     searchMode.set("files");
     entryMode.set("all");
@@ -1894,7 +1905,8 @@ export function FilesTab(props: FilesTabProps) {
     if (target === lastRequestedPath) return;
     lastRequestedPath = target;
     const epoch = contextEpoch;
-    const reference = props.requestedFileLine === undefined ? parseFileLineReference(requested) : null;
+    const reference =
+      props.requestedFileLine === undefined ? parseFileLineReference(requested) : null;
     const path = reference?.path ?? requested;
     expandAncestors(path);
     void openFile(path, props.requestedFileLine ?? null, {
@@ -1959,100 +1971,81 @@ export function FilesTab(props: FilesTabProps) {
     });
   });
 
-  const treeRows = computed<TreeRow[]>(() => {
-    const cache = childrenByDir();
-    const expanded = expandedDirs();
-    const loading = loadingDirs();
-    const errors = dirErrors();
-    const rows: TreeRow[] = [];
-
-    const appendDirectory = (dirKey: string, depth: number) => {
-      const entries = cache[dirKey];
-      if (entries === undefined) {
-        if (loading[dirKey] === true) {
-          if (depth > 0) {
-            rows.push({
-              key: `note:loading:${dirKey}`,
-              kind: "note",
-              name: "Loading…",
-              path: dirKey,
-              depth,
-              isDir: false,
-              expanded: false,
-              isError: false,
-              isCode: false,
-            });
-          }
-        } else if (errors[dirKey] !== undefined) {
-          rows.push({
-            key: `note:error:${dirKey}`,
-            kind: "note",
-            name: errors[dirKey] ?? "Could not list folder.",
-            path: dirKey,
-            depth,
-            isDir: false,
-            expanded: false,
-            isError: true,
-            isCode: false,
-          });
-        }
-        return;
-      }
-      if (entries.length === 0) {
-        if (dirKey !== "") {
-          rows.push({
-            key: `note:empty:${dirKey}`,
-            kind: "note",
-            name: "Empty folder",
-            path: dirKey,
-            depth,
-            isDir: false,
-            expanded: false,
-            isError: false,
-            isCode: false,
-          });
-        }
-        return;
-      }
-      for (const entry of entries) {
-        const isExpanded = entry.isDir && expanded[entry.path] === true;
-        rows.push({
-          key: `${entry.isDir ? "d" : "f"}:${entry.path}`,
-          kind: "entry",
-          name: entry.name,
-          path: entry.path,
-          depth,
-          isDir: entry.isDir,
-          expanded: isExpanded,
-          isError: false,
-          isCode: !entry.isDir && fileIconName(entry.name) === "fileCode",
-        });
-        if (isExpanded) appendDirectory(entry.path, depth + 1);
-      }
-    };
-
-    appendDirectory("", 0);
-    return rows;
-  });
-
   const openConflictContent = computed(() => conflict()?.diskContent ?? null);
   const conflictDiff = computed(() => {
     const disk = openConflictContent();
     if (disk === null) return null;
     return computeFileConflictDiff(editorValue(), disk);
   });
-  const conflictDiffRows = computed(() => conflictDiff()?.rows ?? []);
   const conflictDiffSummary = computed(() => {
     const diff = conflictDiff();
     return diff === null ? "" : formatFileConflictDiffSummary(diff);
   });
 
+  const renderTreeItem = (entry: TreeEntry) => {
+    if (entry.id.startsWith(TREE_NOTE_PREFIX)) {
+      const isError = entry.id.startsWith(TREE_NOTE_ERROR);
+      return (
+        <View
+          testID={`files-tree-note-${entry.id}`}
+          class="h-6 w-full flex-row items-center"
+          style={{ paddingLeft: 8 + entry.depth * 12, paddingRight: 8 }}
+        >
+          <Text
+            class="flex-1 min-w-0 truncate text-xs"
+            classList={{
+              "text-destructive select-text": isError,
+              "text-muted-foreground/70": !isError,
+            }}
+          >
+            {entry.label}
+          </Text>
+        </View>
+      );
+    }
+    const isCode = !entry.folder && fileIconName(entry.label) === "fileCode";
+    return (
+      <View
+        testID={`files-entry-${entry.id}`}
+        accessibilityLabel={entry.folder ? `Folder ${entry.label}` : `Open file ${entry.id}`}
+        class="h-6 w-full flex-row items-center gap-1.5"
+        style={{ paddingLeft: 6 + entry.depth * 12, paddingRight: 8 }}
+      >
+        <If when={entry.folder}>
+          <UiIcon
+            name="chevronRight"
+            class="size-3 shrink-0 tint-muted-foreground/70 transition-transform group-aria-expanded:rotate-90"
+          />
+          <UiIcon name="folder" class="size-3.5 shrink-0 tint-muted-foreground" />
+        </If>
+        <If when={!entry.folder}>
+          <View class="size-3 shrink-0" />
+          <UiIcon
+            name={isCode ? "fileCode" : "file"}
+            class="size-3.5 shrink-0 tint-muted-foreground"
+          />
+        </If>
+        <Text
+          class="flex-1 min-w-0 truncate text-xs text-foreground"
+          classList={{
+            "font-medium": entry.folder,
+          }}
+        >
+          {entry.label}
+        </Text>
+        <If when={entry.folder && loadingDirs()[entry.id] === true}>
+          <Spinner class="size-3 shrink-0 text-muted-foreground" />
+        </If>
+      </View>
+    );
+  };
+
   return (
     <View class="h-full min-h-0 flex-col">
-      <View class="shrink-0 border-b border-border/60 px-2 py-1.5 gap-1">
-        <View class="flex-row items-center gap-1.5">
+      <View class="shrink-0 gap-1 border-b border-border/60 px-2 py-1.5">
+        <View class="flex-row items-center gap-1">
           <UiIcon name="search" class="size-3.5 shrink-0 tint-muted-foreground" />
-          <Input
+          <BaseInput
             ref={(el) => {
               searchInputRef = el;
             }}
@@ -2071,295 +2064,293 @@ export function FilesTab(props: FilesTabProps) {
             autoCorrect={false}
             submitBehavior="submit"
             testID="files-search-input"
-            class="h-7 flex-1 min-w-0 bg-transparent px-0 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none"
+            class="h-6 flex-1 min-w-0 bg-transparent px-0 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none"
           />
           <If when={searchActive() || searchQuery() !== ""}>
-            <UiIconButton
-              icon="x"
-              size="xs"
-              accessibilityLabel="Clear search"
-              onPress={clearSearch}
-              testID="files-search-clear"
-            />
+            <Tooltip
+              trigger={
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  icon="x"
+                  accessibilityLabel="Clear search"
+                  onPress={clearSearch}
+                  testID="files-search-clear"
+                />
+              }
+            >
+              <TooltipContent text="Clear search" />
+            </Tooltip>
           </If>
-          <UiIconButton
-            icon="search"
-            size="xs"
-            accessibilityLabel={
-              searching()
-                ? "Searching files"
-                : searchMode() === "ignored"
-                  ? "List ignored files"
-                  : "Search files"
+          <Tooltip
+            trigger={
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                icon="search"
+                accessibilityLabel={
+                  searching()
+                    ? "Searching files"
+                    : searchMode() === "ignored"
+                      ? "List ignored files"
+                      : "Search files"
+                }
+                disabled={
+                  searching() ||
+                  (searchQuery().trim() === "" && searchMode() !== "ignored")
+                }
+                onPress={() => void runSearch()}
+                testID="files-search-submit"
+              />
             }
-            disabled={
-              searching() ||
-              (searchQuery().trim() === "" && searchMode() !== "ignored")
+          >
+            <TooltipContent text={searchMode() === "ignored" ? "List ignored" : "Search"} />
+          </Tooltip>
+          <Tooltip
+            trigger={
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                icon="refresh-cw"
+                accessibilityLabel={
+                  treeLoading() || searching() ? "Refreshing files" : "Refresh files"
+                }
+                disabled={treeLoading() || searching()}
+                onPress={refreshCurrent}
+                testID="files-refresh"
+              />
             }
-            onPress={() => void runSearch()}
-            testID="files-search-submit"
-          />
-          <UiIconButton
-            icon="refresh"
-            size="xs"
-            accessibilityLabel={
-              treeLoading() || searching() ? "Refreshing files" : "Refresh files"
-            }
-            disabled={treeLoading() || searching()}
-            onPress={refreshCurrent}
-            testID="files-refresh"
-          />
+          >
+            <TooltipContent text="Refresh files" />
+          </Tooltip>
         </View>
+
         <View class="flex-row items-center gap-1">
-          <Button
-            onPress={() => setSearchMode("files")}
-            selected={searchMode() === "files"}
-            accessibilityLabel="Search filenames"
-            testID="files-search-mode-files"
-            class="h-5 rounded px-1.5 items-center justify-center transition active:opacity-80"
-            classList={{
-              "bg-accent text-foreground": searchMode() === "files",
-              "text-muted-foreground hover:bg-accent/50": searchMode() !== "files",
+          <Tabs
+            value={searchMode()}
+            onValueChange={({ value }) => {
+              if (value === "files" || value === "content" || value === "ignored") {
+                setSearchMode(value);
+              }
             }}
           >
-            <Text
-              class="text-[11px] font-medium"
-              classList={{
-                "text-foreground": searchMode() === "files",
-                "text-muted-foreground": searchMode() !== "files",
-              }}
-            >
-              Files
-            </Text>
-          </Button>
-          <Button
-            onPress={() => setSearchMode("content")}
-            selected={searchMode() === "content"}
-            accessibilityLabel="Search file contents"
-            testID="files-search-mode-content"
-            class="h-5 rounded px-1.5 items-center justify-center transition active:opacity-80"
-            classList={{
-              "bg-accent text-foreground": searchMode() === "content",
-              "text-muted-foreground hover:bg-accent/50": searchMode() !== "content",
-            }}
-          >
-            <Text
-              class="text-[11px] font-medium"
-              classList={{
-                "text-foreground": searchMode() === "content",
-                "text-muted-foreground": searchMode() !== "content",
-              }}
-            >
-              Content
-            </Text>
-          </Button>
-          <Button
-            onPress={() => setSearchMode("ignored")}
-            selected={searchMode() === "ignored"}
-            accessibilityLabel="List git-ignored files"
-            testID="files-search-mode-ignored"
-            class="h-5 rounded px-1.5 items-center justify-center transition active:opacity-80"
-            classList={{
-              "bg-accent text-foreground": searchMode() === "ignored",
-              "text-muted-foreground hover:bg-accent/50": searchMode() !== "ignored",
-            }}
-          >
-            <Text
-              class="text-[11px] font-medium"
-              classList={{
-                "text-foreground": searchMode() === "ignored",
-                "text-muted-foreground": searchMode() !== "ignored",
-              }}
-            >
-              Ignored
-            </Text>
-          </Button>
+            <TabsList accessibilityLabel="Search mode" class="h-6 p-0.5">
+              <TabsTrigger
+                value="files"
+                label="Files"
+                accessibilityLabel="Search filenames"
+                testID="files-search-mode-files"
+                class="h-5 px-1.5 text-[11px]"
+              />
+              <TabsTrigger
+                value="content"
+                label="Content"
+                accessibilityLabel="Search file contents"
+                testID="files-search-mode-content"
+                class="h-5 px-1.5 text-[11px]"
+              />
+              <TabsTrigger
+                value="ignored"
+                label="Ignored"
+                accessibilityLabel="List git-ignored files"
+                testID="files-search-mode-ignored"
+                class="h-5 px-1.5 text-[11px]"
+              />
+            </TabsList>
+          </Tabs>
           <View class="flex-1" />
           <If when={searchMode() === "files"}>
             <Select
               testID="files-entry-filter"
               accessibilityLabel="Filter names by type"
-              items={entryModes}
+              items={ENTRY_MODE_ITEMS}
               value={entryMode()}
-              trigger={<SelectTrigger label={entryModes.find(item => item.value === entryMode())!.title}
-                minWidth={56} maxWidth={80} />}
-              popupClass="rounded-lg border border-border/80 bg-popover p-1 text-popover-foreground shadow-md"
-              itemClass="h-7 flex-row items-center rounded-md px-2 text-xs focus:bg-accent"
-              onChange={({ value }) => {
-                const next = entryModes.find(item => item.value === value);
-                if (!next || next.value === entryMode()) return;
-                entryMode.set(next.value);
+              size="sm"
+              onValueChange={({ value }) => {
+                if (
+                  value !== "all" &&
+                  value !== "file" &&
+                  value !== "directory" &&
+                  value !== "image"
+                ) {
+                  return;
+                }
+                if (value === entryMode()) return;
+                entryMode.set(value);
                 clearSearchResults();
                 void runSearch();
               }}
+              class="h-6 min-w-[64px] max-w-[100px] text-xs"
             />
           </If>
           <If when={searchMode() === "content"}>
-            <View class="flex-row items-center gap-1">
-              <Button
-                onPress={toggleCaseSensitive}
-                selected={searchCaseSensitive()}
-                accessibilityLabel="Case sensitive"
-                testID="files-search-case"
-                class="h-5 min-w-6 rounded px-1.5 items-center justify-center border transition active:opacity-80"
-                classList={{
-                  "border-ring bg-accent": searchCaseSensitive(),
-                  "border-border/60 bg-transparent hover:bg-accent/50": !searchCaseSensitive(),
-                }}
+            <View class="flex-row items-center gap-0.5">
+              <Tooltip
+                trigger={
+                  <Button
+                    variant={searchCaseSensitive() ? "secondary" : "ghost"}
+                    size="xs"
+                    label="Aa"
+                    accessibilityLabel="Case sensitive"
+                    onPress={() => {
+                      searchCaseSensitive.update((c) => !c);
+                      rerunContentSearch();
+                    }}
+                    testID="files-search-case"
+                    class="h-5 min-w-6 px-1 font-mono text-[11px]"
+                  />
+                }
               >
-                <Text
-                  class="text-[11px] font-mono font-medium"
-                  classList={{
-                    "text-foreground": searchCaseSensitive(),
-                    "text-muted-foreground": !searchCaseSensitive(),
-                  }}
-                >
-                  Aa
-                </Text>
-              </Button>
-              <Button
-                onPress={toggleWholeWord}
-                selected={searchWholeWord()}
-                accessibilityLabel="Whole word"
-                testID="files-search-word"
-                class="h-5 min-w-6 rounded px-1.5 items-center justify-center border transition active:opacity-80"
-                classList={{
-                  "border-ring bg-accent": searchWholeWord(),
-                  "border-border/60 bg-transparent hover:bg-accent/50": !searchWholeWord(),
-                }}
+                <TooltipContent text="Case sensitive" />
+              </Tooltip>
+              <Tooltip
+                trigger={
+                  <Button
+                    variant={searchWholeWord() ? "secondary" : "ghost"}
+                    size="xs"
+                    label="W"
+                    accessibilityLabel="Whole word"
+                    onPress={() => {
+                      searchWholeWord.update((c) => !c);
+                      rerunContentSearch();
+                    }}
+                    testID="files-search-word"
+                    class="h-5 min-w-6 px-1 font-mono text-[11px]"
+                  />
+                }
               >
-                <Text
-                  class="text-[11px] font-mono font-medium"
-                  classList={{
-                    "text-foreground": searchWholeWord(),
-                    "text-muted-foreground": !searchWholeWord(),
-                  }}
-                >
-                  W
-                </Text>
-              </Button>
-              <Button
-                onPress={toggleRegex}
-                selected={searchRegex()}
-                accessibilityLabel="Use regular expression"
-                testID="files-search-regex"
-                class="h-5 min-w-6 rounded px-1.5 items-center justify-center border transition active:opacity-80"
-                classList={{
-                  "border-ring bg-accent": searchRegex(),
-                  "border-border/60 bg-transparent hover:bg-accent/50": !searchRegex(),
-                }}
+                <TooltipContent text="Whole word" />
+              </Tooltip>
+              <Tooltip
+                trigger={
+                  <Button
+                    variant={searchRegex() ? "secondary" : "ghost"}
+                    size="xs"
+                    label=".*"
+                    accessibilityLabel="Use regular expression"
+                    onPress={() => {
+                      searchRegex.update((c) => !c);
+                      rerunContentSearch();
+                    }}
+                    testID="files-search-regex"
+                    class="h-5 min-w-6 px-1 font-mono text-[11px]"
+                  />
+                }
               >
-                <Text
-                  class="text-[11px] font-mono font-medium"
-                  classList={{
-                    "text-foreground": searchRegex(),
-                    "text-muted-foreground": !searchRegex(),
-                  }}
-                >
-                  .*
-                </Text>
-              </Button>
+                <TooltipContent text="Regular expression" />
+              </Tooltip>
             </View>
           </If>
         </View>
       </View>
 
-      <Scroll
-        class="flex-1 min-h-0"
-        contentClass="gap-0.5 p-1.5"
-        onScroll={handleFilesScroll}
-        scrollEventThrottle={80}
-        testID="files-scroll"
-      >
-        <UiErrorBanner message={rootError()} />
-
-        <If when={draftReferences().length > 0}>
-          <View
-            testID="files-draft-references"
-            class="mx-0.5 mb-1 gap-0.5 rounded-md border border-border/60 bg-muted/30 p-1.5"
+      <If when={draftReferences().length > 0}>
+        <View
+          testID="files-draft-references"
+          class="shrink-0 gap-0.5 border-b border-border/60 bg-muted/30 px-2 py-1.5"
+        >
+          <Text class="px-1 text-[11px] font-medium text-muted-foreground">
+            Draft references
+          </Text>
+          <Each
+            of={draftReferences()}
+            key={(reference) =>
+              `${reference.path}:${reference.startLine}-${reference.endLine}`
+            }
           >
-            <Text class="px-1 text-[11px] font-medium text-muted-foreground">
-              Draft references
-            </Text>
-            <Each
-              of={draftReferences()}
-              key={(reference) =>
-                `${reference.path}:${reference.startLine}-${reference.endLine}`
-              }
-            >
-              {(reference) => {
-                const ref = reference();
-                const range =
-                  ref.startLine === ref.endLine
-                    ? `L${ref.startLine}`
-                    : `L${ref.startLine}-L${ref.endLine}`;
-                return (
-                  <Button
-                    onPress={() => openFileLineReference(ref)}
-                    accessibilityLabel={`Open ${ref.path} ${range} from draft`}
-                    testID={`files-draft-reference-${ref.path}:${ref.startLine}-${ref.endLine}`}
-                    class="h-6 flex-row items-center gap-1.5 rounded px-1 transition hover:bg-accent/60 active:opacity-80"
-                  >
-                    <UiIcon
-                      name="quote"
-                      class="size-3 shrink-0 tint-muted-foreground"
-                    />
-                    <Text class="flex-1 min-w-0 truncate text-xs font-mono text-foreground">
-                      {`${ref.path}:${range}`}
-                    </Text>
-                  </Button>
-                );
-              }}
-            </Each>
-          </View>
-        </If>
+            {(reference) => {
+              const ref = reference();
+              const range =
+                ref.startLine === ref.endLine
+                  ? `L${ref.startLine}`
+                  : `L${ref.startLine}-L${ref.endLine}`;
+              return (
+                <BaseButton
+                  onPress={() => openFileLineReference(ref)}
+                  accessibilityLabel={`Open ${ref.path} ${range} from draft`}
+                  testID={`files-draft-reference-${ref.path}:${ref.startLine}-${ref.endLine}`}
+                  class="h-6 flex-row items-center gap-1.5 rounded px-1 transition hover:bg-accent/60 active:opacity-80"
+                >
+                  <UiIcon name="quote" class="size-3 shrink-0 tint-muted-foreground" />
+                  <Text class="flex-1 min-w-0 truncate text-xs font-mono text-foreground">
+                    {`${ref.path}:${range}`}
+                  </Text>
+                </BaseButton>
+              );
+            }}
+          </Each>
+        </View>
+      </If>
 
-        <If when={searchActive()}>
+      <If when={!searchActive() && rootError() !== null}>
+        <View class="shrink-0 px-2 pt-2">
+          <Alert variant="destructive" icon="circle-alert" class="py-1.5">
+            <AlertDescription description={rootError()} />
+          </Alert>
+        </View>
+      </If>
+
+      <If when={searchActive()}>
+        <Scroll
+          class="flex-1 min-h-0"
+          contentClass="gap-0.5 p-1.5"
+          onScroll={handleFilesScroll}
+          scrollEventThrottle={80}
+          testID="files-scroll"
+        >
           <View class="gap-0.5">
-            <View class="flex-row items-center justify-between gap-2 px-2 pb-0.5 pt-1">
+            <View class="flex-row items-center justify-between gap-2 px-1.5 pb-0.5 pt-0.5">
               <Text class="flex-1 min-w-0 truncate text-xs font-medium text-muted-foreground">
                 {searchHeaderLabel()}
               </Text>
               <If when={searchCountLabel() !== ""}>
-                <Text
+                <Badge
+                  variant="secondary"
+                  label={searchCountLabel()}
                   testID="files-search-count"
-                  class="shrink-0 text-[11px] font-mono text-muted-foreground/60"
-                >
-                  {searchCountLabel()}
-                </Text>
+                  class="h-4 shrink-0 px-1.5 font-mono text-[10px]"
+                />
               </If>
             </View>
 
             <If when={!!regexWarning()}>
-              <Text testID="files-search-regex-warning" role="status" class="text-xs text-destructive">
-                {`Searching as literal text. ${regexWarning()}`}
-              </Text>
-            </If>
-            <If when={searchError() !== null}>
-              <View
-                testID="files-search-error"
-                role="alert"
-                class="mx-0.5 flex-row items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-2 py-1.5 text-red-700 dark:border-red-400/30 dark:text-red-300"
-              >
-                <Text class="flex-1 text-xs leading-relaxed">{searchError() ?? ""}</Text>
-                <UiButton
-                  size="xs"
-                  variant="secondary"
-                  label="Retry"
-                  disabled={searching()}
-                  onPress={() => void runSearch()}
-                  testID="files-search-retry"
+              <Alert icon="triangle-alert" class="my-0.5 py-1.5">
+                <AlertDescription
+                  description={`Searching as literal text. ${regexWarning()}`}
+                  testID="files-search-regex-warning"
                 />
-              </View>
+              </Alert>
+            </If>
+
+            <If when={searchError() !== null}>
+              <Alert
+                variant="destructive"
+                icon="circle-alert"
+                testID="files-search-error"
+                class="my-0.5 py-1.5"
+              >
+                <AlertDescription description={searchError() ?? ""} />
+                <View class="pt-1">
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    label="Retry"
+                    disabled={searching()}
+                    onPress={() => void runSearch()}
+                    testID="files-search-retry"
+                  />
+                </View>
+              </Alert>
             </If>
 
             <If when={searching() && searchOutcome() === null}>
-              <Text
+              <View
                 testID="files-search-loading"
-                class="px-2 py-1 text-xs text-muted-foreground"
+                class="flex-row items-center gap-1.5 px-2 py-2"
               >
-                Searching…
-              </Text>
+                <Spinner class="size-3.5 text-muted-foreground" />
+                <Text class="text-xs text-muted-foreground">Searching…</Text>
+              </View>
             </If>
 
             <If
@@ -2370,12 +2361,13 @@ export function FilesTab(props: FilesTabProps) {
                 searchError() === null
               }
             >
-              <Text
-                testID="files-search-empty"
-                class="px-2 py-1 text-xs text-muted-foreground"
-              >
-                {searchEmptyLabel()}
-              </Text>
+              <Empty testID="files-search-empty" class="py-6">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon" icon="search" />
+                  <EmptyTitle title={searchEmptyLabel()} />
+                  <EmptyDescription description="Try a different query or search mode." />
+                </EmptyHeader>
+              </Empty>
             </If>
 
             <If when={fileOutcome()}>
@@ -2384,16 +2376,12 @@ export function FilesTab(props: FilesTabProps) {
                   {(entry, index) => {
                     const rowKey = () => `files:${entry().path}`;
                     const highlighted = () =>
-                      hasCurrentSearchOutcome() &&
-                      resolvedSearchHighlight() === index();
+                      hasCurrentSearchOutcome() && resolvedSearchHighlight() === index();
                     return (
-                      <Button
+                      <BaseButton
                         ref={(el) => {
-                          if (el === null || el === undefined) {
-                            resultRowRefs.delete(rowKey());
-                          } else {
-                            resultRowRefs.set(rowKey(), el);
-                          }
+                          if (el === null || el === undefined) resultRowRefs.delete(rowKey());
+                          else resultRowRefs.set(rowKey(), el);
                         }}
                         selected={highlighted()}
                         onPress={() => {
@@ -2431,7 +2419,7 @@ export function FilesTab(props: FilesTabProps) {
                             {entry().path}
                           </Text>
                         </If>
-                      </Button>
+                      </BaseButton>
                     );
                   }}
                 </Each>
@@ -2439,284 +2427,254 @@ export function FilesTab(props: FilesTabProps) {
             </If>
 
             <If when={contentOutcome()}>
-              {(outcome) => {
-                return (
-                  <View
-                    class="gap-0.5"
-                    onLayout={({ bounds }) => {
-                      const width = bounds.size.width;
-                      if (Math.abs(width - contentResultsWidth()) > 0.5) {
-                        contentResultsWidth.set(width);
-                      }
-                    }}
-                    onKeyDown={(event) => handleSearchResultKeyDown(event)}
+              {(outcome) => (
+                <View
+                  class="gap-0.5"
+                  onLayout={({ bounds }) => {
+                    const width = bounds.size.width;
+                    if (Math.abs(width - contentResultsWidth()) > 0.5) {
+                      contentResultsWidth.set(width);
+                    }
+                  }}
+                  onKeyDown={(event) => handleSearchResultKeyDown(event)}
+                >
+                  <Each
+                    of={visibleContentMatchGroups()}
+                    key={(group) => `content-group:${group.path}`}
                   >
-                    <Each
-                      of={visibleContentMatchGroups()}
-                      key={(group) => `content-group:${group.path}`}
-                    >
-                      {(group) => {
-                        const collapsed = () =>
-                          collapsedSearchGroups()[group().path] === true;
-                        const matchCount = () =>
-                          contentMatchCounts().get(group().path) ??
-                          group().matches.length;
-                        return (
-                          <View class="gap-0.5">
-                            <Button
-                              ref={(el) => {
-                                if (el === null || el === undefined) {
-                                  groupHeaderRefs.delete(group().path);
-                                } else {
-                                  groupHeaderRefs.set(group().path, el);
-                                }
-                              }}
-                              accessibilityLabel={`${
-                                collapsed() ? "Expand" : "Collapse"
-                              } ${group().path}, ${matchCount()} ${
-                                matchCount() === 1 ? "match" : "matches"
-                              }`}
-                              accessibilityState={{ expanded: !collapsed() }}
-                              onPress={() =>
-                                toggleSearchGroup(group().path, true)
+                    {(group) => {
+                      const collapsed = () => collapsedSearchGroups()[group().path] === true;
+                      const matchCount = () =>
+                        contentMatchCounts().get(group().path) ?? group().matches.length;
+                      return (
+                        <View class="gap-0.5">
+                          <BaseButton
+                            ref={(el) => {
+                              if (el === null || el === undefined) {
+                                groupHeaderRefs.delete(group().path);
+                              } else {
+                                groupHeaderRefs.set(group().path, el);
                               }
-                              testID={`files-search-group-${group().path}`}
-                              class="sticky top-0 z-10 shrink-0 min-h-7 w-full min-w-0 flex-row items-center gap-1.5 rounded-md px-1.5 py-0.5 backdrop-blur-sm transition focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring active:opacity-80"
+                            }}
+                            accessibilityLabel={`${
+                              collapsed() ? "Expand" : "Collapse"
+                            } ${group().path}, ${matchCount()} ${
+                              matchCount() === 1 ? "match" : "matches"
+                            }`}
+                            accessibilityState={{ expanded: !collapsed() }}
+                            onPress={() => toggleSearchGroup(group().path, true)}
+                            testID={`files-search-group-${group().path}`}
+                            class="sticky top-0 z-10 min-h-7 w-full min-w-0 shrink-0 flex-row items-center gap-1.5 rounded-md px-1.5 py-0.5 backdrop-blur-sm transition focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring active:opacity-80"
+                            classList={{
+                              "bg-muted/95 hover:bg-accent/95": !collapsed(),
+                              "bg-popover/95 hover:bg-accent/95": collapsed(),
+                            }}
+                          >
+                            <UiIcon
+                              name={collapsed() ? "chevronRight" : "chevronDown"}
+                              class="size-3 shrink-0 tint-muted-foreground/70"
+                            />
+                            <UiIcon
+                              name={fileIconName(group().name)}
+                              class="size-3.5 shrink-0 tint-muted-foreground"
+                            />
+                            <View
+                              testID={`files-search-group-path-${group().path}`}
+                              class="min-w-0 flex-1"
                               classList={{
-                                "bg-muted/95 hover:bg-accent/95": !collapsed(),
-                                "bg-popover/95 hover:bg-accent/95": collapsed(),
+                                "flex-row items-center gap-1.5": !compactContentGroupHeader(),
+                                "flex-col gap-0": compactContentGroupHeader(),
                               }}
+                              style={{ direction: "ltr" }}
                             >
-                              <UiIcon
-                                name={collapsed() ? "chevronRight" : "chevronDown"}
-                                class="size-3 shrink-0 tint-muted-foreground/70"
-                              />
-                              <UiIcon
-                                name={fileIconName(group().name)}
-                                class="size-3.5 shrink-0 tint-muted-foreground"
-                              />
-                              <View
-                                testID={`files-search-group-path-${group().path}`}
-                                class="min-w-0 flex-1"
+                              <Text
+                                testID={`files-search-group-name-${group().path}`}
+                                class="min-w-0 truncate text-xs font-medium text-foreground"
                                 classList={{
-                                  "flex-row items-center gap-1.5":
-                                    !compactContentGroupHeader(),
-                                  "flex-col gap-0": compactContentGroupHeader(),
+                                  "w-full": compactContentGroupHeader(),
+                                  shrink: !compactContentGroupHeader(),
                                 }}
-                                style={{ direction: "ltr" }}
+                                style={
+                                  compactContentGroupHeader()
+                                    ? { width: "100%" }
+                                    : { maxWidth: "55%" }
+                                }
                               >
+                                {group().name}
+                              </Text>
+                              <If when={group().directory !== ""}>
                                 <Text
-                                  testID={`files-search-group-name-${group().path}`}
-                                  class="min-w-0 truncate text-xs font-medium text-foreground"
+                                  testID={`files-search-group-directory-${group().path}`}
+                                  class="min-w-0 truncate text-[11px] font-mono text-muted-foreground/70"
                                   classList={{
                                     "w-full": compactContentGroupHeader(),
-                                    shrink: !compactContentGroupHeader(),
+                                    "flex-1": !compactContentGroupHeader(),
                                   }}
                                   style={
                                     compactContentGroupHeader()
-                                      ? { width: "100%" }
-                                      : { maxWidth: "55%" }
+                                      ? { writingDirection: "ltr", textOverflow: "ellipsis-middle" }
+                                      : { writingDirection: "ltr", textOverflow: "ellipsis" }
                                   }
                                 >
-                                  {group().name}
+                                  {group().directory}
                                 </Text>
-                                <If when={group().directory !== ""}>
-                                  <Text
-                                    testID={`files-search-group-directory-${group().path}`}
-                                    class="min-w-0 truncate text-[11px] font-mono text-muted-foreground/70"
-                                    classList={{
-                                      "w-full": compactContentGroupHeader(),
-                                      "flex-1": !compactContentGroupHeader(),
-                                    }}
-                                    style={
-                                      compactContentGroupHeader()
-                                        ? {
-                                            writingDirection: "ltr",
-                                            textOverflow: "ellipsis-middle",
-                                          }
-                                        : {
-                                            writingDirection: "ltr",
-                                            textOverflow: "ellipsis",
-                                          }
-                                    }
-                                  >
-                                    {group().directory}
-                                  </Text>
-                                </If>
-                                <If
-                                  when={
-                                    group().directory === "" &&
-                                    !compactContentGroupHeader()
-                                  }
-                                >
-                                  <View class="flex-1" />
-                                </If>
-                              </View>
-                              <Text
-                                testID={`files-search-group-count-${group().path}`}
-                                class="shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-[11px] font-mono tabular-nums text-muted-foreground"
-                              >
-                                {`${matchCount()}`}
-                              </Text>
-                            </Button>
-                            <If when={!collapsed()}>
-                              <Each
-                                of={group().matches}
-                                key={(entry) =>
-                                  `${entry.match.path}:${entry.match.line}:${entry.resultIndex}`
-                                }
-                              >
-                                {(entry) => {
-                                  const match = () => entry().match;
-                                  const resultIndex = () => entry().resultIndex;
-                                  const rowKey = () =>
-                                    `content:${match().path}:${match().line}:${resultIndex()}`;
-                                  const highlighted = () =>
-                                    hasCurrentSearchOutcome() &&
-                                    resolvedSearchHighlight() === resultIndex();
-                                  const highlightLine = computed(() =>
-                                    buildSearchLineHighlight(
-                                      match().preview,
-                                      match().matchRanges,
-                                      match().path,
-                                    ),
-                                  );
-                                  return (
-                                    <Button
-                                      ref={(el) => {
-                                        if (el === null || el === undefined) {
-                                          resultRowRefs.delete(rowKey());
-                                        } else {
-                                          resultRowRefs.set(rowKey(), el);
-                                          if (pendingResultReveal?.key === rowKey()) {
-                                            const focus =
-                                              pendingResultReveal.focus;
-                                            pendingResultReveal = null;
-                                            queueMicrotask(() => {
-                                              if (!hasCurrentSearchOutcome()) return;
-                                              const row = resultRowRefs.get(rowKey());
-                                              row?.reveal({
-                                                vertical: "nearest",
-                                                animated: false,
-                                              });
-                                              if (focus) row?.focus();
-                                            });
-                                          }
+                              </If>
+                              <If when={group().directory === "" && !compactContentGroupHeader()}>
+                                <View class="flex-1" />
+                              </If>
+                            </View>
+                            <Badge
+                              variant="secondary"
+                              label={`${matchCount()}`}
+                              testID={`files-search-group-count-${group().path}`}
+                              class="h-4 shrink-0 px-1.5 font-mono text-[10px] tabular-nums"
+                            />
+                          </BaseButton>
+                          <If when={!collapsed()}>
+                            <Each
+                              of={group().matches}
+                              key={(entry) =>
+                                `${entry.match.path}:${entry.match.line}:${entry.resultIndex}`
+                              }
+                            >
+                              {(entry) => {
+                                const match = () => entry().match;
+                                const resultIndex = () => entry().resultIndex;
+                                const rowKey = () =>
+                                  `content:${match().path}:${match().line}:${resultIndex()}`;
+                                const highlighted = () =>
+                                  hasCurrentSearchOutcome() &&
+                                  resolvedSearchHighlight() === resultIndex();
+                                const highlightLine = computed(() =>
+                                  buildSearchLineHighlight(
+                                    match().preview,
+                                    match().matchRanges,
+                                    match().path,
+                                  ),
+                                );
+                                return (
+                                  <BaseButton
+                                    ref={(el) => {
+                                      if (el === null || el === undefined) {
+                                        resultRowRefs.delete(rowKey());
+                                      } else {
+                                        resultRowRefs.set(rowKey(), el);
+                                        if (pendingResultReveal?.key === rowKey()) {
+                                          const focus = pendingResultReveal.focus;
+                                          pendingResultReveal = null;
+                                          queueMicrotask(() => {
+                                            if (!hasCurrentSearchOutcome()) return;
+                                            const row = resultRowRefs.get(rowKey());
+                                            row?.reveal({ vertical: "nearest", animated: false });
+                                            if (focus) row?.focus();
+                                          });
                                         }
-                                      }}
-                                      selected={highlighted()}
-                                      onPress={() =>
-                                        void openFile(match().path, match().line)
                                       }
-                                      onMouseEnter={() => {
-                                        if (hasCurrentSearchOutcome())
-                                          searchHighlight.set(resultIndex());
-                                      }}
-                                      onFocusIn={() => {
-                                        if (hasCurrentSearchOutcome())
-                                          searchHighlight.set(resultIndex());
-                                      }}
-                                      accessibilityLabel={`Open ${match().path}, line ${match().line}`}
-                                      accessibilityDescription={
-                                        match().preview.trim() === ""
-                                          ? undefined
-                                          : match().preview
+                                    }}
+                                    selected={highlighted()}
+                                    onPress={() => void openFile(match().path, match().line)}
+                                    onMouseEnter={() => {
+                                      if (hasCurrentSearchOutcome()) {
+                                        searchHighlight.set(resultIndex());
                                       }
-                                      testID={`files-search-result-${match().path}:${match().line}`}
-                                      class="h-7 w-full min-w-0 flex-row items-center gap-2 rounded-md px-1.5 transition active:opacity-80"
-                                      classList={{
-                                        "bg-accent/80 ring-1 ring-inset ring-ring":
-                                          highlighted(),
-                                        "hover:bg-accent/60": !highlighted(),
-                                      }}
+                                    }}
+                                    onFocusIn={() => {
+                                      if (hasCurrentSearchOutcome()) {
+                                        searchHighlight.set(resultIndex());
+                                      }
+                                    }}
+                                    accessibilityLabel={`Open ${match().path}, line ${match().line}`}
+                                    accessibilityDescription={
+                                      match().preview.trim() === ""
+                                        ? undefined
+                                        : match().preview
+                                    }
+                                    testID={`files-search-result-${match().path}:${match().line}`}
+                                    class="h-7 w-full min-w-0 flex-row items-center gap-2 rounded-md px-1.5 transition active:opacity-80"
+                                    classList={{
+                                      "bg-accent/80 ring-1 ring-inset ring-ring": highlighted(),
+                                      "hover:bg-accent/60": !highlighted(),
+                                    }}
+                                  >
+                                    <Text
+                                      testID={`files-search-line-${resultIndex()}`}
+                                      class="shrink-0 text-right text-[11px] font-mono tabular-nums text-muted-foreground/70"
+                                      style={{ width: contentLineNumberWidth() }}
                                     >
-                                      <Text
-                                        testID={`files-search-line-${resultIndex()}`}
-                                        class="shrink-0 text-right text-[11px] font-mono tabular-nums text-muted-foreground/70"
-                                        style={{
-                                          width: contentLineNumberWidth(),
-                                        }}
+                                      {String(match().line)}
+                                    </Text>
+                                    <Text
+                                      testID={`files-search-preview-${resultIndex()}`}
+                                      class="flex-1 min-w-0 truncate text-xs font-mono text-muted-foreground"
+                                      style={{ writingDirection: "ltr" }}
+                                    >
+                                      <Each
+                                        of={highlightLine().segments}
+                                        key={(segment, partIndex) =>
+                                          `${segment.start}:${segment.end}:${partIndex}`
+                                        }
                                       >
-                                        {String(match().line)}
-                                      </Text>
-                                      <Text
-                                        testID={`files-search-preview-${resultIndex()}`}
-                                        class="flex-1 min-w-0 truncate text-xs font-mono text-muted-foreground"
-                                        style={{ writingDirection: "ltr" }}
-                                      >
-                                        <Each
-                                          of={highlightLine().segments}
-                                          key={(segment, partIndex) =>
-                                            `${segment.start}:${segment.end}:${partIndex}`
-                                          }
-                                        >
-                                          {(segment, partIndex) => (
-                                            <Text
-                                              testID={
-                                                segment().highlighted
-                                                  ? `files-search-highlight-${resultIndex()}-${partIndex()}`
-                                                  : undefined
-                                              }
-                                              class={
-                                                segment().highlighted
-                                                  ? "rounded-xs bg-primary/20"
-                                                  : ""
-                                              }
-                                            >
-                                              <If when={highlightLine().syntaxEnabled}>
-                                                <Each
-                                                  of={segment().runs}
-                                                  key={(run, runIndex) =>
-                                                    `${run.start}:${run.end}:${run.kind}:${runIndex}`
-                                                  }
-                                                >
-                                                  {(run) => (
-                                                    <Text
-                                                      testID={`files-search-token-${resultIndex()}-${run().start}`}
-                                                      class={syntaxTokenClass(run().kind)}
-                                                    >
-                                                      {run().text}
-                                                    </Text>
-                                                  )}
-                                                </Each>
-                                              </If>
-                                              <If when={!highlightLine().syntaxEnabled}>
-                                                {segment().text}
-                                              </If>
-                                            </Text>
-                                          )}
-                                        </Each>
-                                      </Text>
-                                    </Button>
-                                  );
-                                }}
-                              </Each>
-                            </If>
-                          </View>
-                        );
-                      }}
-                    </Each>
-                    <If when={outcome().matches.length > visibleMatchCount()}>
-                      <Button
-                        onPress={showMoreContentMatches}
-                        accessibilityLabel={`Show more matches, ${Math.min(
-                          visibleMatchCount(),
-                          outcome().matches.length,
-                        )} of ${outcome().matches.length} shown`}
-                        testID="files-search-load-more"
-                        class="h-7 w-full flex-row items-center justify-center rounded-md border border-border/60 bg-muted/20 px-2 transition hover:bg-accent/60 active:opacity-80"
-                      >
-                        <Text class="text-xs text-muted-foreground">
-                          {`Show more matches (${Math.min(
-                            visibleMatchCount(),
-                            outcome().matches.length,
-                          )} of ${outcome().matches.length})`}
-                        </Text>
-                      </Button>
-                    </If>
-                  </View>
-                );
-              }}
+                                        {(segment, partIndex) => (
+                                          <Text
+                                            testID={
+                                              segment().highlighted
+                                                ? `files-search-highlight-${resultIndex()}-${partIndex()}`
+                                                : undefined
+                                            }
+                                            class={
+                                              segment().highlighted
+                                                ? "rounded-xs bg-primary/20"
+                                                : ""
+                                            }
+                                          >
+                                            <If when={highlightLine().syntaxEnabled}>
+                                              <Each
+                                                of={segment().runs}
+                                                key={(run, runIndex) =>
+                                                  `${run.start}:${run.end}:${run.kind}:${runIndex}`
+                                                }
+                                              >
+                                                {(run) => (
+                                                  <Text
+                                                    testID={`files-search-token-${resultIndex()}-${run().start}`}
+                                                    class={syntaxTokenClass(run().kind)}
+                                                  >
+                                                    {run().text}
+                                                  </Text>
+                                                )}
+                                              </Each>
+                                            </If>
+                                            <If when={!highlightLine().syntaxEnabled}>
+                                              {segment().text}
+                                            </If>
+                                          </Text>
+                                        )}
+                                      </Each>
+                                    </Text>
+                                  </BaseButton>
+                                );
+                              }}
+                            </Each>
+                          </If>
+                        </View>
+                      );
+                    }}
+                  </Each>
+                  <If when={outcome().matches.length > visibleMatchCount()}>
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      label={`Show more matches (${Math.min(
+                        visibleMatchCount(),
+                        outcome().matches.length,
+                      )} of ${outcome().matches.length})`}
+                      onPress={showMoreContentMatches}
+                      testID="files-search-load-more"
+                      class="w-full"
+                    />
+                  </If>
+                </View>
+              )}
             </If>
 
             <If when={ignoredOutcome()}>
@@ -2725,16 +2683,12 @@ export function FilesTab(props: FilesTabProps) {
                   {(file, index) => {
                     const rowKey = () => `ignored:${file().path}`;
                     const highlighted = () =>
-                      hasCurrentSearchOutcome() &&
-                      resolvedSearchHighlight() === index();
+                      hasCurrentSearchOutcome() && resolvedSearchHighlight() === index();
                     return (
-                      <Button
+                      <BaseButton
                         ref={(el) => {
-                          if (el === null || el === undefined) {
-                            resultRowRefs.delete(rowKey());
-                          } else {
-                            resultRowRefs.set(rowKey(), el);
-                          }
+                          if (el === null || el === undefined) resultRowRefs.delete(rowKey());
+                          else resultRowRefs.set(rowKey(), el);
                         }}
                         selected={highlighted()}
                         onPress={() => void openFile(file().path)}
@@ -2761,10 +2715,12 @@ export function FilesTab(props: FilesTabProps) {
                         <Text class="flex-1 min-w-0 truncate text-xs font-mono text-foreground">
                           {file().path}
                         </Text>
-                        <Text class="shrink-0 text-[11px] font-mono text-muted-foreground/60">
-                          {formatByteLength(file().byteLength)}
-                        </Text>
-                      </Button>
+                        <Badge
+                          variant="outline"
+                          label={formatByteLength(file().byteLength)}
+                          class="h-4 shrink-0 px-1 font-mono text-[10px]"
+                        />
+                      </BaseButton>
                     );
                   }}
                 </Each>
@@ -2780,112 +2736,70 @@ export function FilesTab(props: FilesTabProps) {
               </Text>
             </If>
           </View>
-        </If>
+        </Scroll>
+      </If>
 
-        <If when={!searchActive()}>
-          <View class="gap-0.5">
-            <If
-              when={
-                rootEntries() !== null &&
-                rootEntries()?.length === 0 &&
-                rootError() === null
-              }
-            >
-              <Text class="px-2 py-1 text-xs text-muted-foreground">
-                This folder is empty.
-              </Text>
-            </If>
-            <If when={rootLoading() && rootEntries() === null && rootError() === null}>
-              <Text class="px-2 py-1 text-xs text-muted-foreground">Loading files…</Text>
-            </If>
-            <Each of={treeRows()} key={(row) => row.key}>
-              {(row) => (
-                <View class="flex-col">
-                  <If when={row().kind === "entry"}>
-                    <Button
-                      onPress={() => {
-                        if (row().isDir) toggleDirectory(row().path);
-                        else void openFile(row().path);
-                      }}
-                      accessibilityLabel={
-                        row().isDir
-                          ? `${row().expanded ? "Collapse" : "Expand"} folder ${row().name}`
-                          : `Open file ${row().path}`
-                      }
-                      testID={`files-entry-${row().path}`}
-                      class="h-7 w-full flex-row items-center gap-1.5 rounded-md transition hover:bg-accent/60 active:opacity-80"
-                      classList={{
-                        "bg-accent/70": openedFile()?.path === row().path,
-                      }}
-                      style={{ paddingLeft: 8 + row().depth * 12, paddingRight: 8 }}
-                    >
-                      <If when={row().isDir}>
-                        <UiIcon
-                          name={row().expanded ? "chevronDown" : "chevronRight"}
-                          class="size-3 shrink-0 tint-muted-foreground/70"
-                        />
-                        <UiIcon
-                          name={row().expanded ? "folderOpen" : "folder"}
-                          class="size-3.5 shrink-0 tint-muted-foreground"
-                        />
-                      </If>
-                      <If when={!row().isDir}>
-                        <View class="size-3 shrink-0" />
-                        <UiIcon
-                          name={row().isCode ? "fileCode" : "file"}
-                          class="size-3.5 shrink-0 tint-muted-foreground"
-                        />
-                      </If>
-                      <Text
-                        class="flex-1 min-w-0 truncate text-xs text-foreground"
-                        classList={{
-                          "font-medium": row().isDir || openedFile()?.path === row().path,
-                        }}
-                      >
-                        {row().name}
-                      </Text>
-                      <If when={row().isDir && loadingDirs()[row().path] === true}>
-                        <Text class="shrink-0 text-xs text-muted-foreground/60">…</Text>
-                      </If>
-                    </Button>
-                  </If>
-                  <If when={row().kind === "note"}>
-                    <View
-                      class="h-6 flex-row items-center"
-                      style={{ paddingLeft: 8 + row().depth * 12, paddingRight: 8 }}
-                    >
-                      <Text
-                        class="flex-1 min-w-0 truncate text-xs"
-                        classList={{
-                          "text-red-700 dark:text-red-300 select-text": row().isError,
-                          "text-muted-foreground/70": !row().isError,
-                        }}
-                        testID={`files-tree-note-${row().key}`}
-                      >
-                        {row().name}
-                      </Text>
-                    </View>
-                  </If>
+      <If when={!searchActive()}>
+        <Tree
+          ref={(el) => {
+            treeRef = el;
+          }}
+          items={treeItems()}
+          expanded={expandedDirList()}
+          selected={selectedTreeId()}
+          onExpandedChange={({ expanded }) => handleTreeExpandedChange(expanded)}
+          onSelectedChange={({ selected }) => selectedTreeId.set(selected)}
+          onItemPress={({ id, clicks }) => {
+            if (clicks < 2) handleTreeActivate(id);
+          }}
+          onAction={({ id }) => handleTreeActivate(id)}
+          accessibilityLabel="Workspace files"
+          testID="files-scroll"
+          class="flex-1 min-h-0"
+          listClass="p-1.5"
+          itemClass="group rounded-md transition hover:bg-accent/60 selected:bg-accent/80 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-100"
+          renderItem={renderTreeItem}
+          empty={
+            <View class="w-full">
+              <If when={rootLoading() && rootEntries() === null && rootError() === null}>
+                <View class="flex-row items-center justify-center gap-2 py-8">
+                  <Spinner class="size-3.5 text-muted-foreground" />
+                  <Text class="text-xs text-muted-foreground">Loading files…</Text>
                 </View>
-              )}
-            </Each>
-          </View>
-        </If>
-      </Scroll>
+              </If>
+              <If when={rootEntries() !== null && rootEntries()?.length === 0 && rootError() === null}>
+                <Empty class="py-8">
+                  <EmptyHeader>
+                    <EmptyMedia variant="icon" icon="folder" />
+                    <EmptyTitle title="This folder is empty." />
+                    <EmptyDescription description="No files found in the workspace root." />
+                  </EmptyHeader>
+                </Empty>
+              </If>
+            </View>
+          }
+        />
+      </If>
 
       <If when={fileLoading() || fileError() !== null || openedFile() !== null}>
+        <Separator />
         <View
-          class="shrink-0 gap-1.5 border-t border-border/60 bg-background p-2"
-          style={{ maxHeight: 380 }}
+          class="shrink-0 gap-1.5 bg-background p-2"
+          style={{
+            maxHeight: conflictDiffOpen() ? 600 : conflict() !== null ? 480 : 400,
+          }}
         >
           <If when={fileError() !== null}>
-            <View testID="files-file-error" role="alert">
-              <UiErrorBanner message={fileError()} />
-            </View>
+            <Alert variant="destructive" icon="circle-alert" testID="files-file-error" class="py-1.5">
+              <AlertDescription description={fileError()} />
+            </Alert>
           </If>
 
           <If when={fileLoading() && openedFile() === null}>
-            <Text class="text-xs text-muted-foreground">Opening file…</Text>
+            <View class="flex-row items-center gap-1.5 py-1">
+              <Spinner class="size-3.5 text-muted-foreground" />
+              <Text class="text-xs text-muted-foreground">Opening file…</Text>
+            </View>
           </If>
 
           <If when={openedFile() !== null}>
@@ -2898,25 +2812,55 @@ export function FilesTab(props: FilesTabProps) {
                 {openedFile()?.path}
               </Text>
               <If when={openedFile()?.binary === true}>
-                <Text class="shrink-0 text-xs text-muted-foreground">binary</Text>
+                <Badge variant="secondary" label="binary" class="h-4 shrink-0 px-1.5 text-[10px]" />
               </If>
+              <If when={openedFile()?.truncated === true && !openedFile()?.binary}>
+                <Badge variant="outline" label="read-only" class="h-4 shrink-0 px-1.5 text-[10px]" />
+              </If>
+              <If when={draftDirty()}>
+                <Badge variant="outline" label="modified" class="h-4 shrink-0 px-1.5 text-[10px]" />
+              </If>
+              <Tooltip
+                trigger={
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    icon="copy"
+                    accessibilityLabel="Copy file path"
+                    onPress={() => void copyOpenedFilePath()}
+                    testID="files-copy-path"
+                  />
+                }
+              >
+                <TooltipContent text="Copy path" />
+              </Tooltip>
               <If when={openedFile()?.binary !== true}>
-                <UiIconButton
-                  icon="quote"
-                  size="xs"
-                  active={quoteOpen()}
-                  disabled={quoting()}
-                  accessibilityLabel="Quote file excerpt to chat"
-                  onPress={handleQuoteButton}
-                  testID="files-quote-to-chat"
-                />
+                <Tooltip
+                  trigger={
+                    <Button
+                      variant={quoteOpen() ? "secondary" : "ghost"}
+                      size="icon-xs"
+                      icon="message-square"
+                      disabled={quoting()}
+                      accessibilityLabel="Quote file excerpt to chat"
+                      onPress={handleQuoteButton}
+                      testID="files-quote-to-chat"
+                    />
+                  }
+                >
+                  <TooltipContent text="Quote to composer" />
+                </Tooltip>
               </If>
-              <UiButton
+              <Button
                 size="xs"
-                variant="primary"
+                variant="default"
                 label={saving() ? "Saving…" : "Save"}
-                busy={saving()}
-                disabled={saving() || fileLoading() || openedFile()?.binary === true || openedFile()?.truncated === true}
+                disabled={
+                  saving() ||
+                  fileLoading() ||
+                  openedFile()?.binary === true ||
+                  openedFile()?.truncated === true
+                }
                 onPress={() => void save()}
                 testID="files-save"
               />
@@ -2933,9 +2877,9 @@ export function FilesTab(props: FilesTabProps) {
                 >
                   {draftRestored() ? "Restored unsaved draft" : "Unsaved draft"}
                 </Text>
-                <UiButton
+                <Button
                   size="xs"
-                  variant="secondary"
+                  variant="outline"
                   label="Discard draft"
                   onPress={discardDraft}
                   testID="files-discard-draft"
@@ -2959,7 +2903,7 @@ export function FilesTab(props: FilesTabProps) {
                     placeholder="Start"
                     accessibilityLabel="Start line"
                     testID="files-quote-start"
-                    class="h-6 w-14 rounded border border-input bg-background px-1.5 text-xs font-mono text-foreground focus:border-ring focus:ring-1 focus:ring-ring"
+                    class="h-6 w-14 px-1.5 font-mono text-xs"
                   />
                   <Text class="text-[11px] text-muted-foreground">–</Text>
                   <Input
@@ -2971,12 +2915,13 @@ export function FilesTab(props: FilesTabProps) {
                     placeholder="End"
                     accessibilityLabel="End line"
                     testID="files-quote-end"
-                    class="h-6 w-14 rounded border border-input bg-background px-1.5 text-xs font-mono text-foreground focus:border-ring focus:ring-1 focus:ring-ring"
+                    class="h-6 w-14 px-1.5 font-mono text-xs"
                   />
                   <View class="flex-1" />
-                  <UiIconButton
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
                     icon="x"
-                    size="xs"
                     accessibilityLabel="Close quote strip"
                     onPress={() => {
                       quoteOpen.set(false);
@@ -2986,7 +2931,7 @@ export function FilesTab(props: FilesTabProps) {
                   />
                 </View>
                 <View class="flex-row items-center gap-1.5">
-                  <Input
+                  <BaseInput
                     ref={(el) => {
                       quoteNoteInputRef = el;
                     }}
@@ -3002,11 +2947,10 @@ export function FilesTab(props: FilesTabProps) {
                     submitBehavior="submit"
                     class="h-6 flex-1 min-w-0 rounded border border-input bg-background px-1.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-1 focus:ring-ring"
                   />
-                  <UiButton
+                  <Button
                     size="xs"
                     variant="secondary"
                     label={quoting() ? "Inserting…" : "Insert into composer"}
-                    busy={quoting()}
                     disabled={quoting()}
                     onPress={insertQuoteRange}
                     testID="files-quote-insert"
@@ -3015,7 +2959,12 @@ export function FilesTab(props: FilesTabProps) {
               </View>
             </If>
 
-            <UiErrorBanner message={saveError()} />
+            <If when={saveError() !== null}>
+              <Alert variant="destructive" icon="circle-alert" class="py-1.5">
+                <AlertDescription description={saveError()} />
+              </Alert>
+            </If>
+
             <If when={saveStatus() !== null}>
               <Text class="text-xs text-emerald-700 dark:text-emerald-300">
                 {saveStatus()}
@@ -3023,27 +2972,27 @@ export function FilesTab(props: FilesTabProps) {
             </If>
 
             <If when={conflict() !== null}>
-              <View
+              <Alert
+                icon="triangle-alert"
                 testID="files-conflict"
-                class="gap-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 p-2"
+                class="gap-1.5 border-amber-500/30 bg-amber-500/10 py-2"
               >
-                <View class="flex-row items-center gap-1.5">
-                  <Text class="shrink-0 text-xs font-medium text-amber-800 dark:text-amber-200">
-                    External edit conflict
-                  </Text>
-                  <Text class="flex-1 text-xs text-amber-800/90 dark:text-amber-200/90">
-                    {conflict()?.missing
+                <AlertTitle title="External edit conflict" class="text-xs text-amber-800 dark:text-amber-200" />
+                <AlertDescription
+                  description={
+                    conflict()?.missing
                       ? "File deleted on disk. Your draft is still here."
-                      : "This file changed on disk after it was opened. Your save was not written."}
-                  </Text>
-                </View>
-                <View class="gap-1">
-                  <Text class="text-xs font-medium text-amber-800 dark:text-amber-200">
+                      : "This file changed on disk after it was opened. Your save was not written."
+                  }
+                  class="text-xs text-amber-800/90 dark:text-amber-200/90"
+                />
+                <View class="gap-1 pt-1">
+                  <Text class="text-[11px] font-medium text-amber-800 dark:text-amber-200">
                     Disk content
                   </Text>
                   <Scroll
-                    style={{ maxHeight: 120 }}
-                    contentClass="rounded-md border border-border/60 bg-background p-2"
+                    style={{ maxHeight: 72 }}
+                    contentClass="rounded-md border border-border/60 bg-background p-1.5"
                   >
                     <Text class="text-xs font-mono select-text text-foreground">
                       {openConflictContent() ?? "(disk content unavailable)"}
@@ -3051,10 +3000,10 @@ export function FilesTab(props: FilesTabProps) {
                   </Scroll>
                 </View>
                 <If when={!conflictDiscardConfirm()}>
-                  <View class="flex-row flex-wrap items-center gap-1.5">
-                    <UiButton
+                  <View class="flex-row flex-wrap items-center gap-1.5 pt-1">
+                    <Button
                       size="xs"
-                      variant="secondary"
+                      variant="outline"
                       label={
                         openConflictContent() === null
                           ? "Differences unavailable"
@@ -3070,30 +3019,29 @@ export function FilesTab(props: FilesTabProps) {
                             : "Show differences between draft and disk"
                       }
                       disabled={openConflictContent() === null}
-                      onPress={() =>
-                        conflictDiffOpen.update((open) => !open)
-                      }
+                      onPress={() => conflictDiffOpen.update((open) => !open)}
                       testID="files-conflict-diff-toggle"
                     />
-                    <UiButton
+                    <Button
                       size="xs"
-                      variant="secondary"
+                      variant="outline"
                       label="Reload disk version"
                       disabled={conflict()?.missing === true || saving()}
                       onPress={requestConflictDiscard}
                       testID="files-conflict-reload"
                     />
-                    <UiButton
+                    <Button
                       size="xs"
-                      variant="danger"
+                      variant="destructive"
                       label="Overwrite disk"
                       disabled={saving() || openConflictContent() === null}
                       onPress={() => void save("overwrite")}
                       testID="files-conflict-overwrite"
                     />
                     <If when={conflict()?.missing === true}>
-                      <UiButton
+                      <Button
                         size="xs"
+                        variant="default"
                         label="Recreate file"
                         disabled={saving() || fileLoading()}
                         onPress={() => void save("recreate")}
@@ -3107,11 +3055,9 @@ export function FilesTab(props: FilesTabProps) {
                     testID="files-conflict-discard-confirm"
                     role="alert"
                     onKeyDown={(event) => {
-                      if (event.key === "Escape") {
-                        cancelConflictDiscard();
-                      }
+                      if (event.key === "Escape") cancelConflictDiscard();
                     }}
-                    class="gap-1.5 rounded-md border border-red-500/30 bg-red-500/10 p-2"
+                    class="mt-1 gap-1.5 rounded-md border border-red-500/30 bg-red-500/10 p-2"
                   >
                     <Text
                       testID="files-conflict-discard-message"
@@ -3121,15 +3067,15 @@ export function FilesTab(props: FilesTabProps) {
                       Discard your local draft and load the disk version? This cannot be undone.
                     </Text>
                     <View class="flex-row flex-wrap items-center gap-1.5">
-                      <UiButton
+                      <Button
                         size="xs"
-                        variant="danger"
+                        variant="destructive"
                         label="Discard draft and load disk"
                         disabled={saving() || fileLoading()}
                         onPress={confirmConflictDiscard}
                         testID="files-conflict-reload-confirm"
                       />
-                      <Button
+                      <BaseButton
                         ref={(el) => {
                           conflictReloadCancelRef = el ?? null;
                         }}
@@ -3139,7 +3085,7 @@ export function FilesTab(props: FilesTabProps) {
                         class="h-6 flex-row items-center justify-center rounded-md border border-border/70 bg-background px-2 text-xs font-medium text-foreground transition hover:bg-accent/80 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                       >
                         <Text class="text-xs">Keep draft</Text>
-                      </Button>
+                      </BaseButton>
                     </View>
                   </View>
                 </If>
@@ -3148,11 +3094,11 @@ export function FilesTab(props: FilesTabProps) {
                     testID="files-conflict-diff"
                     role="region"
                     accessibilityLabel="Draft and disk differences"
-                    class="gap-1 rounded-md border border-border/60 bg-background/70 p-2"
+                    class="mt-1 gap-1 rounded-md border border-border/60 bg-background p-1.5"
                   >
-                    <View class="flex-row items-center justify-between gap-2">
+                    <View class="flex-row items-center justify-between gap-2 px-1">
                       <Text class="text-[11px] font-medium text-foreground">
-                        Draft vs disk
+                        Disk vs draft
                       </Text>
                       <Text
                         testID="files-conflict-diff-summary"
@@ -3161,82 +3107,20 @@ export function FilesTab(props: FilesTabProps) {
                         {conflictDiffSummary()}
                       </Text>
                     </View>
-                    <View class="flex-row gap-2 rounded bg-muted/50 px-1 py-0.5">
-                      <Text class="flex-1 text-[10px] font-medium uppercase text-muted-foreground">
-                        Draft
-                      </Text>
-                      <Text class="flex-1 text-[10px] font-medium uppercase text-muted-foreground">
-                        Disk
-                      </Text>
-                    </View>
-                    <Scroll style={{ maxHeight: 140 }} contentClass="gap-0.5">
-                      <Each
-                        of={conflictDiffRows()}
-                        key={(row, index) =>
-                          `${row.kind}:${row.draftLine ?? "x"}:${
-                            row.diskLine ?? "x"
-                          }:${row.skippedRows ?? 0}:${index}`
-                        }
-                      >
-                        {(row, index) => (
-                          <View class="flex-col">
-                            <If when={row().kind === "gap"}>
-                              <Text
-                                testID={`files-conflict-diff-gap-${index()}`}
-                                class="px-1 py-0.5 text-[10px] text-muted-foreground/70"
-                              >
-                                {`… ${row().skippedRows ?? 1} unchanged ${
-                                  row().skippedRows === 1 ? "line" : "lines"
-                                }`}
-                              </Text>
-                            </If>
-                            <If when={row().kind !== "gap"}>
-                              <View
-                                testID={`files-conflict-diff-row-${index()}`}
-                                class="flex-row gap-2 rounded px-1 py-0.5"
-                                classList={{
-                                  "bg-amber-500/10":
-                                    row().kind === "changed" ||
-                                    row().kind === "draft-only",
-                                  "bg-sky-500/10": row().kind === "disk-only",
-                                }}
-                              >
-                                <View class="flex-1 min-w-0 flex-row gap-1">
-                                  <Text class="w-5 shrink-0 text-right text-[10px] font-mono text-muted-foreground/70">
-                                    {row().draftLine === null
-                                      ? ""
-                                      : String(row().draftLine)}
-                                  </Text>
-                                  <Text
-                                    testID={`files-conflict-diff-draft-${index()}`}
-                                    class="flex-1 min-w-0 text-[11px] font-mono text-foreground select-text"
-                                  >
-                                    {row().draftText ?? ""}
-                                  </Text>
-                                </View>
-                                <View class="flex-1 min-w-0 flex-row gap-1">
-                                  <Text class="w-5 shrink-0 text-right text-[10px] font-mono text-muted-foreground/70">
-                                    {row().diskLine === null
-                                      ? ""
-                                      : String(row().diskLine)}
-                                  </Text>
-                                  <Text
-                                    testID={`files-conflict-diff-disk-${index()}`}
-                                    class="flex-1 min-w-0 text-[11px] font-mono text-foreground select-text"
-                                  >
-                                    {row().diskText ?? ""}
-                                  </Text>
-                                </View>
-                              </View>
-                            </If>
-                          </View>
-                        )}
-                      </Each>
-                    </Scroll>
+                    <DiffView
+                      oldValue={openConflictContent() ?? ""}
+                      newValue={editorValue()}
+                      language={openedFile()?.path ?? null}
+                      layout="unified"
+                      fontSize={11}
+                      lineHeight={18}
+                      style={{ height: 132 }}
+                      class="w-full rounded border border-border/50"
+                    />
                     <If when={conflictDiff()?.truncated === true}>
                       <Text
                         testID="files-conflict-diff-truncated"
-                        class="text-[10px] text-muted-foreground/70"
+                        class="px-1 text-[10px] text-muted-foreground/70"
                       >
                         {conflictDiff()?.tooLarge === true
                           ? "Line comparison is limited for this file. Use the disk content above or reload to inspect it."
@@ -3245,27 +3129,41 @@ export function FilesTab(props: FilesTabProps) {
                     </If>
                   </View>
                 </If>
-              </View>
+              </Alert>
             </If>
 
             <If when={openedFile()?.binary === true}>
-              <Text class="text-xs text-muted-foreground">
-                {`Binary file (${openedFile()?.sizeBytes ?? 0} bytes) cannot be edited as text.`}
-              </Text>
+              <Empty class="rounded-md border border-border/60 bg-muted/20 py-6">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon" icon="file" />
+                  <EmptyTitle title="Binary file" />
+                  <EmptyDescription
+                    description={`Binary file (${openedFile()?.sizeBytes ?? 0} bytes) cannot be edited as text.`}
+                  />
+                </EmptyHeader>
+              </Empty>
             </If>
 
             <If when={openedFile()?.truncated === true && !openedFile()?.binary}>
-              <Text role="status" testID="files-preview-truncated" class="text-xs text-muted-foreground">
-                First 1 MiB only. This preview is read-only.
-              </Text>
+              <Alert icon="info" testID="files-preview-truncated" class="py-1.5">
+                <AlertDescription description="First 1 MiB only. This preview is read-only." />
+              </Alert>
             </If>
+
             <If when={openedFile()?.binary !== true}>
-              <Input
+              <Editor
                 ref={(el) => {
-                  editorInputRef = el;
+                  editorRef = el;
                 }}
-                readonly={fileLoading() || openedFile()?.truncated === true}
                 value={editorValue()}
+                language={openedFile()?.path ?? null}
+                readOnly={fileLoading() || openedFile()?.truncated === true}
+                lineNumbers
+                folding
+                activeLine
+                indentGuides
+                fontSize={12}
+                lineHeight={18}
                 onChange={({ value }) => {
                   dismissFloatingSelection();
                   editorValue.set(value);
@@ -3281,19 +3179,7 @@ export function FilesTab(props: FilesTabProps) {
                   );
                   recordEditorState();
                 }}
-                onSelectionChange={({ start, end }) =>
-                  handleEditorSelectionChange(start, end)
-                }
-                onCaretMove={({ pageBounds }) => {
-                  lastEditorCaretPageBounds = pageBounds;
-                  if (
-                    editorFocused &&
-                    currentSelection !== null &&
-                    currentSelection.end > currentSelection.start
-                  ) {
-                    syncFloatingSelection(pageBounds);
-                  }
-                }}
+                onSelectionChange={({ selections }) => handleEditorSelections(selections)}
                 onFocus={() => {
                   editorFocused = true;
                 }}
@@ -3302,13 +3188,9 @@ export function FilesTab(props: FilesTabProps) {
                   scheduleFloatingSelectionClear();
                 }}
                 accessibilityLabel={editorLabel()}
-                multiline
-                submitBehavior="newline"
-                autoCapitalize="none"
-                autoCorrect={false}
                 testID="files-editor"
-                class="w-full rounded-md bg-muted/30 px-2.5 py-2 text-xs font-mono text-foreground placeholder:text-muted-foreground focus:ring-2 focus:ring-ring"
-                style={{ minHeight: 160, maxHeight: 240 }}
+                class="w-full rounded-md border border-border/60 bg-background"
+                style={{ height: conflictDiffOpen() ? 140 : 228 }}
               />
             </If>
           </If>
@@ -3338,9 +3220,11 @@ export function FilesTab(props: FilesTabProps) {
               }}
               class="flex-row items-center gap-0.5 rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg"
             >
-              <UiButton
+              <Button
                 size="xs"
                 variant="ghost"
+                icon="message-square"
+                label="Quote"
                 accessibilityLabel="Quote selection in composer"
                 disabled={quoting()}
                 onPress={() => {
@@ -3355,13 +3239,12 @@ export function FilesTab(props: FilesTabProps) {
                   );
                 }}
                 testID="file-selection-quote"
-              >
-                <UiIcon name="quote" class="size-3 shrink-0 tint-foreground" />
-                <Text class="text-xs font-medium text-foreground">Quote</Text>
-              </UiButton>
-              <UiButton
+              />
+              <Button
                 size="xs"
                 variant="ghost"
+                icon="message-square"
+                label="Comment"
                 accessibilityLabel="Comment on selection"
                 disabled={quoting()}
                 onPress={() => {
@@ -3377,10 +3260,7 @@ export function FilesTab(props: FilesTabProps) {
                   });
                 }}
                 testID="file-selection-comment"
-              >
-                <UiIcon name="messageSquare" class="size-3 shrink-0 tint-foreground" />
-                <Text class="text-xs font-medium text-foreground">Comment</Text>
-              </UiButton>
+              />
             </View>
           </Overlay>
         )}

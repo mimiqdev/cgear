@@ -4,8 +4,6 @@ import { fileReadExcerpt } from "./fileReadExcerpt";
 import type { Accessor, Bounds, ScrollEvent, ScrollRef, ViewRef } from "nsh";
 import { cleanup, computed, effect, Image, keymap, Scroll, signal, Text, View } from "nsh";
 import {
-  Button,
-  Collapsible,
   Dialog,
   Input,
   TextView,
@@ -13,6 +11,43 @@ import {
   type TextViewRef,
   type TextViewSelectionEvent,
 } from "nsh/base";
+import {
+  Alert,
+  AlertDescription,
+  AlertTitle,
+  Attachment,
+  AttachmentContent,
+  AttachmentDescription,
+  AttachmentGroup,
+  AttachmentMedia,
+  AttachmentTitle,
+  AttachmentTrigger,
+  Badge,
+  Bubble,
+  BubbleContent,
+  Button,
+  Card,
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+  Empty,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+  Kbd,
+  Marker,
+  MarkerContent,
+  MarkerIcon,
+  Message,
+  MessageContent,
+  MessageFooter,
+  Separator,
+  Spinner,
+  toast,
+  Tooltip,
+  TooltipContent,
+} from "nsh-shadcn";
 
 import type {
   ChatAttachment,
@@ -30,7 +65,7 @@ import type {
 import type { OutputFrame } from "../runtime/commandOutput";
 import type { ClientRegistry } from "../runtime";
 import { resolveAttachmentImageUrl } from "./attachmentMedia";
-import { UiIcon, UiIconButton, type IconName } from "./icons";
+import { UiIcon, type IconName } from "./icons";
 import {
   classifyNonUserTimelineMessage,
   describeError,
@@ -42,7 +77,7 @@ import {
   requestStatusMeta,
   type NonUserTimelineMessageMeta,
 } from "./logic";
-import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
+import { UiBadge, UiErrorBanner } from "./primitives";
 import {
   deriveTimelineMinimapItems,
   estimateTimelineVisibleRange,
@@ -2027,33 +2062,61 @@ export function Timeline(props: TimelineProps) {
             />
             <Text
               testID="timeline-search-count"
-              class="shrink-0 px-1 text-xs font-mono text-muted-foreground"
+              class="shrink-0 px-1 text-xs font-mono tabular-nums text-muted-foreground"
             >
               {searchMatchCount() === 0
                 ? "0 / 0"
                 : `${activeSearchMatchIndex() + 1} / ${searchMatchCount()}`}
             </Text>
-            <UiIconButton
-              icon="chevronUp"
-              size="xs"
-              accessibilityLabel="Previous match"
-              onPress={goToPreviousMatch}
-              testID="timeline-search-prev"
-            />
-            <UiIconButton
-              icon="chevronDown"
-              size="xs"
-              accessibilityLabel="Next match"
-              onPress={goToNextMatch}
-              testID="timeline-search-next"
-            />
-            <UiIconButton
-              icon="x"
-              size="xs"
-              accessibilityLabel="Close thread search"
-              onPress={closeSearch}
-              testID="timeline-search-close"
-            />
+            <Tooltip
+              side="bottom"
+              delayDuration={400}
+              trigger={
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  icon="chevron-up"
+                  accessibilityLabel="Previous match"
+                  onPress={goToPreviousMatch}
+                  testID="timeline-search-prev"
+                />
+              }
+            >
+              <TooltipContent text="Previous match" />
+            </Tooltip>
+            <Tooltip
+              side="bottom"
+              delayDuration={400}
+              trigger={
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  icon="chevron-down"
+                  accessibilityLabel="Next match"
+                  onPress={goToNextMatch}
+                  testID="timeline-search-next"
+                />
+              }
+            >
+              <TooltipContent text="Next match" />
+            </Tooltip>
+            <Kbd key="Esc" accessibilityLabel="Escape" class="text-[10px]" />
+            <Tooltip
+              side="bottom"
+              delayDuration={400}
+              trigger={
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  icon="x"
+                  accessibilityLabel="Close thread search"
+                  onPress={closeSearch}
+                  testID="timeline-search-close"
+                />
+              }
+            >
+              <TooltipContent text="Close search" />
+            </Tooltip>
           </View>
         </View>
       </If>
@@ -2096,19 +2159,21 @@ export function Timeline(props: TimelineProps) {
           <If when={hasEarlierItems() || loadEarlierError() !== null}>
             <View class="mb-4 gap-1.5">
               <If when={hasEarlierItems()}>
-                <View class="flex-row items-center gap-3">
-                  <View class="h-px flex-1 bg-border/70" />
-                  <Button
-                    disabled={loadingEarlier()}
-                    accessibilityLabel={loadEarlierLabel()}
-                    onPress={() => void loadEarlier()}
-                    testID="timeline-load-earlier"
-                    class="shrink-0 flex-row items-center gap-1.5 rounded-full border border-border/70 bg-muted/30 px-3 py-1 text-xs text-muted-foreground transition hover:bg-accent/60 hover:text-foreground active:opacity-80 disabled:opacity-50"
-                  >
-                    <Text class="text-xs font-medium">{loadEarlierLabel()}</Text>
-                  </Button>
-                  <View class="h-px flex-1 bg-border/70" />
-                </View>
+                <Marker variant="separator">
+                  <MarkerContent>
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      disabled={loadingEarlier()}
+                      accessibilityLabel={loadEarlierLabel()}
+                      label={loadEarlierLabel()}
+                      leading={loadingEarlier() ? <Spinner class="size-3 shrink-0" /> : undefined}
+                      onPress={() => void loadEarlier()}
+                      testID="timeline-load-earlier"
+                      class="h-6 rounded-full bg-muted/30 px-2.5 text-xs text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                    />
+                  </MarkerContent>
+                </Marker>
               </If>
               <If when={loadEarlierError() !== null}>
                 <UiErrorBanner message={loadEarlierError()} />
@@ -2137,28 +2202,26 @@ export function Timeline(props: TimelineProps) {
 
           <If when={limitRecoveryNotice()}>
             {(notice) => (
-              <View
+              <Alert
                 role="status"
                 testID="timeline-limit-recovery-banner"
-                class="mb-4 flex-row items-start gap-2.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2.5"
+                icon="clock"
+                class="mb-4 border-amber-500/35 bg-amber-500/10 py-2.5 text-amber-900 dark:text-amber-200"
               >
-                <UiIcon
-                  name="clock"
-                  class="mt-0.5 size-3.5 shrink-0 tint-amber-700 dark:tint-amber-300"
-                />
-                <View class="flex-1 min-w-0 gap-0.5">
-                  <View class="flex-row flex-wrap items-center gap-1.5">
-                    <Text class="text-xs font-semibold text-amber-900 dark:text-amber-200">
-                      {notice().title}
-                    </Text>
-                    <If when={notice().retryBadge !== null}>
-                      <View class="rounded-full bg-amber-500/20 px-1.5 py-0.5">
-                        <Text class="text-[10px] font-medium tabular-nums text-amber-900 dark:text-amber-200">
-                          {notice().retryBadge!}
-                        </Text>
-                      </View>
-                    </If>
-                  </View>
+                <View class="col-start-2 flex-row flex-wrap items-center gap-1.5">
+                  <AlertTitle
+                    title={notice().title}
+                    class="text-xs font-semibold text-amber-900 dark:text-amber-200"
+                  />
+                  <If when={notice().retryBadge !== null}>
+                    <Badge
+                      variant="secondary"
+                      label={notice().retryBadge!}
+                      class="rounded-full bg-amber-500/20 px-1.5 py-0 text-[10px] font-medium tabular-nums text-amber-900 dark:text-amber-200"
+                    />
+                  </If>
+                </View>
+                <AlertDescription class="gap-1 text-xs text-amber-900/85 dark:text-amber-200/85">
                   <Text class="text-xs text-amber-900/85 dark:text-amber-200/85 select-text">
                     {notice().reason}
                   </Text>
@@ -2170,31 +2233,30 @@ export function Timeline(props: TimelineProps) {
                       {notice().resumeLabel}
                     </Text>
                     <If when={notice().countdownLabel !== "" && !notice().readyToResume}>
-                      <Text
+                      <Badge
+                        variant="secondary"
                         testID="timeline-limit-recovery-countdown"
-                        class="rounded bg-amber-500/20 px-1.5 py-0.5 text-[11px] font-mono tabular-nums text-amber-950 dark:text-amber-100"
-                      >
-                        {notice().countdownLabel}
-                      </Text>
+                        label={notice().countdownLabel}
+                        class="rounded bg-amber-500/20 px-1.5 py-0 text-[11px] font-mono tabular-nums text-amber-950 dark:text-amber-100"
+                      />
                     </If>
                   </View>
-                </View>
-              </View>
+                </AlertDescription>
+              </Alert>
             )}
           </If>
 
           <If when={thread()?.status === "interrupted"}>
-            <View class="mb-4 flex-row items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2">
-              <View class="mt-1.5 size-1.5 shrink-0 rounded-full bg-amber-500" />
-              <View class="flex-1 gap-0.5">
-                <Text class="text-xs font-medium text-foreground">
-                  Run interrupted
-                </Text>
-                <Text class="text-xs text-muted-foreground">
-                  The previous response stopped before completion. Send a message below to continue.
-                </Text>
-              </View>
-            </View>
+            <Alert
+              icon="triangle-alert"
+              class="mb-4 border-amber-500/25 bg-amber-500/10 py-2"
+            >
+              <AlertTitle title="Run interrupted" class="text-xs font-medium text-foreground" />
+              <AlertDescription
+                description="The previous response stopped before completion. Send a message below to continue."
+                class="text-xs text-muted-foreground"
+              />
+            </Alert>
           </If>
 
           <If
@@ -2204,22 +2266,27 @@ export function Timeline(props: TimelineProps) {
               (thread()?.lastError ?? "") !== ""
             }
           >
-            <View class="mb-4 flex-row items-start gap-2 rounded-lg border border-red-500/25 bg-red-500/10 px-3 py-2">
-              <View class="mt-1.5 size-1.5 shrink-0 rounded-full bg-red-500" />
-              <Text class="flex-1 text-xs text-red-800 dark:text-red-200 select-text">
-                {thread()?.lastError}
-              </Text>
-            </View>
+            <Alert
+              variant="destructive"
+              icon="circle-alert"
+              class="mb-4 border-red-500/25 bg-red-500/10 py-2"
+            >
+              <AlertDescription class="text-xs text-red-800 dark:text-red-200">
+                <Text class="text-xs text-red-800 dark:text-red-200 select-text">
+                  {thread()?.lastError}
+                </Text>
+              </AlertDescription>
+            </Alert>
           </If>
 
           <If when={segments().length === 0}>
-            <View class="items-center gap-1.5 px-4 py-16">
-              <UiIcon name="sparkles" class="size-5 shrink-0 tint-muted-foreground opacity-60" />
-              <Text class="text-sm font-medium text-foreground">No messages yet</Text>
-              <Text class="text-xs text-muted-foreground">
-                Send a message below to begin. Use @ to reference workspace files.
-              </Text>
-            </View>
+            <Empty class="py-16">
+              <EmptyHeader>
+                <EmptyMedia variant="icon" icon="sparkles" />
+                <EmptyTitle title="No messages yet" />
+                <EmptyDescription description="Send a message below to begin. Use @ to reference workspace files." />
+              </EmptyHeader>
+            </Empty>
           </If>
 
           <Each of={segments()} key={(seg) => seg.key}>
@@ -2303,16 +2370,28 @@ export function Timeline(props: TimelineProps) {
                         }}
                       >
                         <If when={isImportContinuation(item())}>
-                          <View testID="timeline-import-divider" class="flex-row items-center gap-2 py-2">
-                            <View class="h-px flex-1 bg-border" />
-                            <Text class="shrink truncate text-xs text-muted-foreground">{importLabel()}</Text>
-                            <If when={originalThread() !== null}>
-                              <Button testID="timeline-import-open" class="rounded px-2 py-1 hover:bg-muted focus-visible:ring-2" onPress={openOriginalThread}>
-                                <Text class="text-xs">Open original thread</Text>
-                              </Button>
-                            </If>
-                            <View class="h-px flex-1 bg-border" />
-                          </View>
+                          <Marker
+                            variant="separator"
+                            testID="timeline-import-divider"
+                            class="py-1.5 text-xs"
+                          >
+                            <MarkerIcon>
+                              <UiIcon name="gitBranch" class="size-3.5 shrink-0 tint-muted-foreground" />
+                            </MarkerIcon>
+                            <MarkerContent class="flex-row items-center gap-1.5">
+                              <Text class="shrink truncate text-xs text-muted-foreground">{importLabel()}</Text>
+                              <If when={originalThread() !== null}>
+                                <Button
+                                  variant="ghost"
+                                  size="xs"
+                                  label="Open original thread"
+                                  testID="timeline-import-open"
+                                  onPress={openOriginalThread}
+                                  class="h-5 px-1.5 text-xs"
+                                />
+                              </If>
+                            </MarkerContent>
+                          </Marker>
                         </If>
                         <If when={!isImportContinuation(item())}>
                           <NonWorkTimelineItem
@@ -2384,42 +2463,68 @@ export function Timeline(props: TimelineProps) {
       </If>
 
       <If when={selectionQuote() !== null && toolbarSelection() === null}>
-        <View class="absolute bottom-14 self-center flex-row items-center gap-1.5 rounded-full border border-border/80 bg-background/95 py-1 pl-1.5 pr-1 shadow-sm">
+        <View class="absolute bottom-14 self-center flex-row items-center gap-1 rounded-full border border-border/80 bg-background/95 py-0.5 pl-1 pr-1 shadow-sm">
           <Button
+            variant="ghost"
+            size="xs"
             onPress={quoteSelection}
             accessibilityLabel="Quote selection"
             testID="timeline-quote-selection"
-            class="flex-row items-center gap-1.5 rounded-full px-1.5 py-0.5 hover:bg-accent active:opacity-80"
+            leading={<UiIcon name="quote" class="size-3 shrink-0 tint-muted-foreground" />}
+            class="h-6 rounded-full px-1.5"
           >
-            <UiIcon name="quote" class="size-3 shrink-0 tint-muted-foreground" />
             <Text class="shrink-0 text-xs font-medium text-foreground">Quote selection</Text>
             <If when={selectionQuote()?.citation !== null}>
-              <UiBadge label="Assistant" tone="accent" testID="timeline-quote-source-badge" />
+              <Badge
+                variant="secondary"
+                label="Assistant"
+                testID="timeline-quote-source-badge"
+                class="rounded-full px-1.5 py-0 text-[10px]"
+              />
             </If>
             <Text class="max-w-64 truncate text-xs text-muted-foreground">
               {selectionPreview()}
             </Text>
           </Button>
-          <UiIconButton
-            icon="x"
-            size="xs"
-            accessibilityLabel="Dismiss quote selection"
-            onPress={dismissSelectionQuote}
-            testID="timeline-quote-dismiss"
-          />
+          <Tooltip
+            side="top"
+            delayDuration={400}
+            trigger={
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                icon="x"
+                accessibilityLabel="Dismiss quote selection"
+                onPress={dismissSelectionQuote}
+                testID="timeline-quote-dismiss"
+                class="rounded-full"
+              />
+            }
+          >
+            <TooltipContent text="Dismiss" />
+          </Tooltip>
         </View>
       </If>
 
       <If when={!stickToBottom() && items().length > 0}>
         <View class="absolute bottom-3 self-center">
-          <Button
-            onPress={jumpToLatest}
-            accessibilityLabel="Jump to latest message"
-            testID="timeline-jump-latest"
-            class="size-8 items-center justify-center rounded-full border border-border/80 bg-background/95 shadow-sm hover:bg-accent active:opacity-80"
+          <Tooltip
+            side="top"
+            delayDuration={350}
+            trigger={
+              <Button
+                variant="outline"
+                size="icon-sm"
+                icon="arrow-down"
+                onPress={jumpToLatest}
+                accessibilityLabel="Jump to latest message"
+                testID="timeline-jump-latest"
+                class="size-8 rounded-full border-border/80 bg-background/95 shadow-sm"
+              />
+            }
           >
-            <UiIcon name="arrowDown" class="size-4 shrink-0 tint-foreground" />
-          </Button>
+            <TooltipContent text="Jump to latest" />
+          </Tooltip>
         </View>
       </If>
 
@@ -2438,7 +2543,7 @@ export function Timeline(props: TimelineProps) {
         <If when={previewImage()}>
           {(preview) => (
             <View class="gap-3 p-4">
-              <View class="flex-row items-center justify-between gap-2 border-b border-border/60 pb-2.5">
+              <View class="flex-row items-center justify-between gap-2">
                 <View class="min-w-0 flex-1 gap-0.5">
                   <Text class="truncate text-sm font-medium text-foreground">
                     {preview().attachment.name}
@@ -2449,14 +2554,24 @@ export function Timeline(props: TimelineProps) {
                       : preview().attachment.mimeType}
                   </Text>
                 </View>
-                <UiIconButton
-                  icon="x"
-                  size="sm"
-                  accessibilityLabel="Close image preview"
-                  onPress={() => previewImage.set(null)}
-                  testID="timeline-image-preview-close"
-                />
+                <Tooltip
+                  side="left"
+                  delayDuration={400}
+                  trigger={
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      icon="x"
+                      accessibilityLabel="Close image preview"
+                      onPress={() => previewImage.set(null)}
+                      testID="timeline-image-preview-close"
+                    />
+                  }
+                >
+                  <TooltipContent text="Close" />
+                </Tooltip>
               </View>
+              <Separator />
               <View class="items-center justify-center rounded-lg bg-muted/30 p-2">
                 <Image
                   src={preview().src}
@@ -2504,9 +2619,9 @@ function DelegationNotificationGroup(props: {
   });
   const visibleRows = computed(() => !compact() || showRows() ? props.notifications() : []);
   return (
-    <View
+    <Card
       testID={`timeline-delegation-group-${firstId()}`}
-      class="gap-0.5 rounded-lg border border-border/50 bg-muted/15 p-1"
+      class="gap-0.5 rounded-lg border-border/50 bg-muted/15 p-1 shadow-none"
     >
       <If when={props.folded || props.notifications().length > 1}>
         <View class="flex-row items-center gap-1.5 px-1">
@@ -2519,12 +2634,13 @@ function DelegationNotificationGroup(props: {
               ? props.notifications()[0]?.preview : `${props.notifications().length} agent updates`}
           </Text>
           <If when={compact()}>
-            <UiButton
+            <Button
               variant="ghost"
               size="xs"
               testID={`timeline-delegation-group-toggle-${firstId()}`}
               label={showRows() ? "Collapse" : "Show results"}
               onPress={() => showRows.update(value => !value)}
+              class="h-5 px-1.5 text-[11px]"
             />
           </If>
         </View>
@@ -2546,7 +2662,7 @@ function DelegationNotificationGroup(props: {
           />
         )}
       </Each>
-    </View>
+    </Card>
   );
 }
 
@@ -2578,53 +2694,13 @@ function DelegationNotificationRow(props: {
     >
       <Collapsible
         open={props.expanded()}
-        reveal
-        content={
-          <View
-            testID={`timeline-delegation-body-${id()}`}
-            class="ml-5 mb-1 mt-0.5 gap-1.5 rounded-lg border border-border/50 bg-background/70 px-3 py-2"
-          >
-            <View
-              testID={`timeline-delegation-full-${id()}`}
-              class="gap-0.5"
-            >
-              <Each of={lines()} key={(line, index) => `${index}`}>
-                {(line) => (
-                  <Text class="text-xs leading-relaxed text-foreground select-text">
-                    {line()}
-                  </Text>
-                )}
-              </Each>
-            </View>
-            <If when={props.notification().attachments.length > 0}>
-              <View class="flex-row flex-wrap items-center gap-1.5">
-                <Each
-                  of={props.notification().attachments}
-                  key={(attachment) => attachment.id}
-                >
-                  {(attachment) => (
-                    <View class="flex-row items-center gap-1 rounded-full bg-muted/60 px-2 py-0.5">
-                      <UiIcon
-                        name="paperclip"
-                        class="size-3 shrink-0 tint-muted-foreground"
-                      />
-                      <Text class="max-w-48 truncate text-xs font-mono text-foreground">
-                        {attachment().name}
-                      </Text>
-                    </View>
-                  )}
-                </Each>
-              </View>
-            </If>
-          </View>
-        }
+        onOpenChange={({ open }) => {
+          if (open !== props.expanded()) props.onToggle();
+        }}
       >
         <View class="min-h-6 flex-row items-center gap-1 px-1 py-0.5">
-          <View
-            role="button"
+          <CollapsibleTrigger
             accessibilityLabel={`${props.expanded() ? "Collapse" : "Expand"} agent update`}
-            accessibilityState={{ expanded: props.expanded() }}
-            onPress={props.onToggle}
             testID={`timeline-delegation-toggle-${id()}`}
             class="flex-1 min-w-0 flex-row items-center gap-2 rounded-md py-0.5 hover:bg-accent/35 active:opacity-70"
           >
@@ -2646,18 +2722,66 @@ function DelegationNotificationRow(props: {
               name={props.expanded() ? "chevronDown" : "chevronRight"}
               class="size-3 shrink-0 tint-muted-foreground"
             />
-          </View>
+          </CollapsibleTrigger>
           <If when={props.canOpen}>
-            <UiIconButton
-              icon="externalLink"
-              size="xs"
-              accessibilityLabel={props.notification().childThreadId === null
-                ? "Open subagents" : `Open subagent thread ${props.notification().childThreadId}`}
-              onPress={props.onOpenThread}
-              testID={`timeline-delegation-open-${id()}`}
-            />
+            <Tooltip
+              side="top"
+              delayDuration={400}
+              trigger={
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  icon="external-link"
+                  accessibilityLabel={props.notification().childThreadId === null
+                    ? "Open subagents" : `Open subagent thread ${props.notification().childThreadId}`}
+                  onPress={props.onOpenThread}
+                  testID={`timeline-delegation-open-${id()}`}
+                />
+              }
+            >
+              <TooltipContent
+                text={props.notification().childThreadId === null
+                  ? "Open subagents" : "Open subagent thread"}
+              />
+            </Tooltip>
           </If>
         </View>
+        <CollapsibleContent contentClass="ml-5 mb-1 mt-0.5">
+          <Card
+            testID={`timeline-delegation-body-${id()}`}
+            class="gap-1.5 rounded-lg border-border/50 bg-background/70 px-3 py-2 shadow-none"
+          >
+            <View
+              testID={`timeline-delegation-full-${id()}`}
+              class="gap-0.5"
+            >
+              <Each of={lines()} key={(line, index) => `${index}`}>
+                {(line) => (
+                  <Text class="text-xs leading-relaxed text-foreground select-text">
+                    {line()}
+                  </Text>
+                )}
+              </Each>
+            </View>
+            <If when={props.notification().attachments.length > 0}>
+              <AttachmentGroup>
+                <Each
+                  of={props.notification().attachments}
+                  key={(attachment) => attachment.id}
+                >
+                  {(attachment) => (
+                    <Attachment size="xs" state="done" class="min-w-0">
+                      <AttachmentMedia variant="icon" icon="paperclip" />
+                      <AttachmentContent>
+                        <AttachmentTitle text={attachment().name} />
+                      </AttachmentContent>
+                    </Attachment>
+                  )}
+                </Each>
+              </AttachmentGroup>
+            </If>
+          </Card>
+        </CollapsibleContent>
       </Collapsible>
     </View>
   );
@@ -2696,53 +2820,23 @@ function WorkGroupView(props: {
     >
       <Collapsible
         open={props.expanded()}
-        reveal
-        content={
-          <View class="ml-5 mt-1 gap-0">
-            <Each of={props.group().items} key={(entry) => entry.id}>
-              {(entry) => (
-                <View
-                  ref={(node) => {
-                    props.onItemRef(entry().id, node);
-                  }}
-                  classList={{
-                    "ring-2 ring-primary/60 bg-primary/5 rounded-xl":
-                      props.highlightedItemId() === entry().id,
-                  }}
-                >
-                  <If when={entry().type === "reasoning"}>
-                    <ReasoningRow
-                      item={entry as Accessor<ReasoningItem>}
-                      onOpenFile={props.onOpenFile}
-                      onOpenHtmlPreview={props.onOpenHtmlPreview}
-                    />
-                  </If>
-                  <If when={entry().type === "tool_call"}>
-                    <ToolCallRow
-                      root={props.root}
-                      registry={props.registry}
-                      expanded={props.expanded}
-                      item={entry as Accessor<ToolCallItem>}
-                      onOpenFile={props.onOpenFile}
-                    />
-                  </If>
-                </View>
-              )}
-            </Each>
-          </View>
-        }
+        onOpenChange={({ open }) => {
+          if (open !== props.expanded()) props.onToggle();
+        }}
       >
-        <View
-          role="button"
-          accessibilityState={{ expanded: props.expanded() }}
+        <CollapsibleTrigger
           accessibilityLabel={
             props.group().hasFailure ? `${label()}, tool call failed` : label()
           }
-          onPress={props.onToggle}
           testID={`work-group-${props.group().key}`}
-          class="min-h-6 flex-row items-center gap-2 rounded-md px-1 py-0.5 hover:bg-accent/40 active:opacity-70"
+          class="min-h-6 w-full flex-row items-center gap-2 rounded-md px-1 py-0.5 hover:bg-accent/40 active:opacity-70"
         >
-          <UiIcon name={icon()} class="size-3.5 shrink-0 tint-muted-foreground" />
+          <If when={props.group().running}>
+            <Spinner class="size-3 shrink-0 text-sky-500" />
+          </If>
+          <If when={!props.group().running}>
+            <UiIcon name={icon()} class="size-3.5 shrink-0 tint-muted-foreground" />
+          </If>
           <Text
             class="min-w-0 truncate text-xs text-muted-foreground"
             classList={{
@@ -2751,17 +2845,50 @@ function WorkGroupView(props: {
           >
             {label()}
           </Text>
-          <If when={props.group().running}>
-            <View class="size-1.5 shrink-0 rounded-full bg-sky-500" />
-          </If>
           <If when={!props.group().running && props.group().hasFailure}>
-            <View class="size-1.5 shrink-0 rounded-full bg-red-500" />
+            <Badge
+              variant="destructive"
+              label="Failed"
+              class="shrink-0 rounded-full px-1.5 py-0 text-[10px]"
+            />
           </If>
           <UiIcon
             name={props.expanded() ? "chevronDown" : "chevronRight"}
             class="size-3 shrink-0 tint-muted-foreground"
           />
-        </View>
+        </CollapsibleTrigger>
+        <CollapsibleContent contentClass="ml-5 mt-1 gap-0.5">
+          <Each of={props.group().items} key={(entry) => entry.id}>
+            {(entry) => (
+              <View
+                ref={(node) => {
+                  props.onItemRef(entry().id, node);
+                }}
+                classList={{
+                  "ring-2 ring-primary/60 bg-primary/5 rounded-xl":
+                    props.highlightedItemId() === entry().id,
+                }}
+              >
+                <If when={entry().type === "reasoning"}>
+                  <ReasoningRow
+                    item={entry as Accessor<ReasoningItem>}
+                    onOpenFile={props.onOpenFile}
+                    onOpenHtmlPreview={props.onOpenHtmlPreview}
+                  />
+                </If>
+                <If when={entry().type === "tool_call"}>
+                  <ToolCallRow
+                    root={props.root}
+                    registry={props.registry}
+                    expanded={props.expanded}
+                    item={entry as Accessor<ToolCallItem>}
+                    onOpenFile={props.onOpenFile}
+                  />
+                </If>
+              </View>
+            )}
+          </Each>
+        </CollapsibleContent>
       </Collapsible>
     </View>
   );
@@ -2898,78 +3025,74 @@ function MessageAttachments(props: {
   return (
     <>
       <If when={imageAttachments().length > 0}>
-        <View class="flex-row flex-wrap items-start gap-2" testID="timeline-image-attachments">
+        <AttachmentGroup testID="timeline-image-attachments" class="max-w-full">
           <Each of={imageAttachments()} key={(entry) => entry.attachment.id}>
             {(entry) => (
-              <Button
-                onPress={() => props.onPreviewImage(entry().attachment, entry().src)}
-                accessibilityLabel={`Preview ${entry().attachment.name}`}
-                testID={`timeline-image-thumb-${entry().attachment.id}`}
-                class="overflow-hidden rounded-lg border border-border/70 bg-background/85 hover:border-border active:opacity-85"
+              <Attachment
+                orientation="vertical"
+                size="sm"
+                state="done"
+                class="w-32 rounded-lg border-border/70 bg-background/85"
               >
-                <View class="gap-1 p-1">
-                  <Image
-                    src={entry().src}
-                    style={{ width: 136, height: 92 }}
-                    class="rounded-md bg-muted/40 object-cover"
-                  />
-                  <View class="flex-row items-center justify-between gap-1.5 px-1">
-                    <Text class="max-w-24 truncate text-xs font-mono text-foreground">
-                      {entry().attachment.name}
-                    </Text>
-                    <If when={entry().attachment.sizeBytes !== undefined}>
-                      <Text class="text-xs font-mono text-muted-foreground">
-                        {formatBytes(entry().attachment.sizeBytes ?? 0)}
-                      </Text>
-                    </If>
-                  </View>
-                </View>
-              </Button>
+                <AttachmentMedia
+                  variant="image"
+                  src={entry().src}
+                  alt={entry().attachment.name}
+                  class="rounded-md bg-muted/40"
+                />
+                <AttachmentContent>
+                  <AttachmentTitle text={entry().attachment.name} />
+                  <If when={entry().attachment.sizeBytes !== undefined}>
+                    <AttachmentDescription
+                      text={formatBytes(entry().attachment.sizeBytes ?? 0)}
+                    />
+                  </If>
+                </AttachmentContent>
+                <AttachmentTrigger
+                  accessibilityLabel={`Preview ${entry().attachment.name}`}
+                  testID={`timeline-image-thumb-${entry().attachment.id}`}
+                  onPress={() => props.onPreviewImage(entry().attachment, entry().src)}
+                />
+              </Attachment>
             )}
           </Each>
-        </View>
+        </AttachmentGroup>
       </If>
       <If when={nonImageAttachments().length > 0}>
-        <View class="flex-row flex-wrap items-center gap-1.5">
+        <AttachmentGroup class="max-w-full">
           <Each of={nonImageAttachments()} key={(att) => att.id}>
             {(att) => (
-              <If when={att().filePath !== undefined && props.onOpenFile !== undefined}>
-                <Button
-                  onPress={() => {
-                    const path = att().filePath;
-                    if (path !== undefined) props.onOpenFile?.(path);
-                  }}
-                  class="flex-row items-center gap-1.5 rounded-full bg-background/75 px-2.5 py-1 hover:bg-background"
-                >
-                  <UiIcon name="fileCode" class="size-3 shrink-0 tint-muted-foreground" />
-                  <Text class="max-w-48 truncate text-xs font-mono text-foreground">
-                    {att().name}
-                  </Text>
-                </Button>
-              </If>
-            )}
-          </Each>
-          <Each of={nonImageAttachments()} key={(att) => `static:${att.id}`}>
-            {(att) => (
-              <If when={att().filePath === undefined || props.onOpenFile === undefined}>
-                <View class="flex-row items-center gap-1.5 rounded-full bg-background/75 px-2.5 py-1">
-                  <UiIcon
-                    name={att().filePath !== undefined ? "fileCode" : "paperclip"}
-                    class="size-3 shrink-0 tint-muted-foreground"
-                  />
-                  <Text class="max-w-48 truncate text-xs font-mono text-foreground">
-                    {att().name}
-                  </Text>
+              <Attachment
+                orientation="horizontal"
+                size="xs"
+                state="done"
+                class="min-w-0 max-w-56 rounded-lg border-border/70 bg-background/80"
+              >
+                <AttachmentMedia
+                  variant="icon"
+                  icon={att().filePath !== undefined ? "file-code" : "paperclip"}
+                />
+                <AttachmentContent>
+                  <AttachmentTitle text={att().name} />
                   <If when={att().sizeBytes !== undefined}>
-                    <Text class="text-xs font-mono text-muted-foreground">
-                      {formatBytes(att().sizeBytes ?? 0)}
-                    </Text>
+                    <AttachmentDescription
+                      text={formatBytes(att().sizeBytes ?? 0)}
+                    />
                   </If>
-                </View>
-              </If>
+                </AttachmentContent>
+                <If when={att().filePath !== undefined && props.onOpenFile !== undefined}>
+                  <AttachmentTrigger
+                    accessibilityLabel={`Open ${att().name}`}
+                    onPress={() => {
+                      const path = att().filePath;
+                      if (path !== undefined) props.onOpenFile?.(path);
+                    }}
+                  />
+                </If>
+              </Attachment>
             )}
           </Each>
-        </View>
+        </AttachmentGroup>
       </If>
     </>
   );
@@ -2990,42 +3113,19 @@ function NonUserPromptRow(props: {
     <View testID={`timeline-system-prompt-${props.item().id}`} class="rounded-md">
       <Collapsible
         open={expanded()}
-        reveal
-        content={
-          <View
-            testID={`timeline-system-prompt-body-${props.item().id}`}
-            class="pl-6 pt-1 pb-0.5 gap-2"
-          >
-            <If when={props.item().text !== ""}>
-              <Text class="text-xs leading-relaxed font-mono text-muted-foreground select-text">
-                {props.item().text}
-              </Text>
-            </If>
-            <If when={attachments().length > 0}>
-              <MessageAttachments
-                attachments={attachments}
-                onOpenFile={props.onOpenFile}
-                resolveImageSrc={props.resolveImageSrc}
-                onPreviewImage={props.onPreviewImage}
-              />
-            </If>
-          </View>
-        }
+        onOpenChange={({ open }) => expanded.set(open)}
       >
-        <View
-          role="button"
+        <CollapsibleTrigger
           accessibilityLabel={`${expanded() ? "Collapse" : "Expand"} ${props.meta().title}`}
-          accessibilityState={{ expanded: expanded() }}
-          onPress={() => expanded.update((value) => !value)}
           testID={`timeline-system-prompt-toggle-${props.item().id}`}
           class="min-h-6 w-full flex-row items-center gap-2 rounded-md px-1 py-0.5 hover:bg-accent/35 active:opacity-70"
         >
           <If when={props.meta().badge !== null}>
-            <View class="shrink-0 rounded border border-border/70 bg-muted/40 px-1 py-0">
-              <Text class="text-[10px] font-mono font-semibold tracking-tight text-muted-foreground">
-                {props.meta().badge!}
-              </Text>
-            </View>
+            <Badge
+              variant="outline"
+              label={props.meta().badge!}
+              class="shrink-0 rounded px-1.5 py-0 font-mono text-[10px] font-semibold tracking-tight text-muted-foreground"
+            />
           </If>
           <If when={props.meta().badge === null && props.meta().icon !== null}>
             <UiIcon
@@ -3045,7 +3145,27 @@ function NonUserPromptRow(props: {
             name={expanded() ? "chevronDown" : "chevronRight"}
             class="size-3 shrink-0 tint-muted-foreground"
           />
-        </View>
+        </CollapsibleTrigger>
+        <CollapsibleContent contentClass="pl-6 pt-1 pb-0.5">
+          <Card
+            testID={`timeline-system-prompt-body-${props.item().id}`}
+            class="gap-2 rounded-lg border-border/60 bg-muted/25 px-3 py-2 shadow-none"
+          >
+            <If when={props.item().text !== ""}>
+              <Text class="text-xs leading-relaxed font-mono text-muted-foreground select-text">
+                {props.item().text}
+              </Text>
+            </If>
+            <If when={attachments().length > 0}>
+              <MessageAttachments
+                attachments={attachments}
+                onOpenFile={props.onOpenFile}
+                resolveImageSrc={props.resolveImageSrc}
+                onPreviewImage={props.onPreviewImage}
+              />
+            </If>
+          </Card>
+        </CollapsibleContent>
       </Collapsible>
     </View>
   );
@@ -3064,6 +3184,7 @@ function UserMessageRow(props: {
   const hovered = signal(false);
   const attachments = computed(() => props.item().attachments ?? []);
   const author = computed(() => userMessageAuthor(props.item()));
+  const timestampText = computed(() => formatRelativeTimestamp(props.item().createdAt));
   const textSegments = computed(() => splitTextWithAssistantCitations(props.item().text));
   const hasCitations = computed(() =>
     textSegments().some((seg) => seg.kind === "citation"),
@@ -3072,103 +3193,150 @@ function UserMessageRow(props: {
   return (
     <View
       testID={`timeline-user-message-${props.item().id}`}
-      class="gap-1"
       onMouseEnter={() => hovered.set(true)}
       onMouseLeave={() => hovered.set(false)}
     >
-      <View class="flex-row items-center justify-end gap-1.5">
-        <If when={props.onQuoteText !== undefined}>
-          <View
+      <Message align="end">
+        <MessageContent class="gap-1">
+          <If when={props.item().text !== ""}>
+            <Bubble variant="default" align="end">
+              <BubbleContent
+                class="rounded-xl border-transparent bg-message-surface px-3 py-2 text-sm text-message-foreground"
+                classList={{
+                  "rounded-tr-md": props.groupedWithPrevious(),
+                  "rounded-br-md": props.groupedWithNext(),
+                }}
+              >
+                <View class="min-w-0 gap-1.5" selectable>
+                  <FileQuoteLinks
+                    text={props.item().text}
+                    testPrefix={`timeline-file-quote-${props.item().id}`}
+                    onOpenFile={props.onOpenFile}
+                  />
+                  <If when={!hasCitations()}>
+                    <Text class="text-sm leading-relaxed text-message-foreground">
+                      {props.item().text}
+                    </Text>
+                  </If>
+                  <If when={hasCitations()}>
+                    <View class="min-w-0">
+                      <Each of={textSegments()} key={(_, idx) => `seg:${idx}`}>
+                        {(seg, idx) => (
+                          <>
+                            <If when={seg().kind === "citation"}>
+                              {() => {
+                                const citSeg = computed(
+                                  () =>
+                                    seg() as Extract<
+                                      ReturnType<typeof splitTextWithAssistantCitations>[number],
+                                      { kind: "citation" }
+                                    >,
+                                );
+                                return (
+                                  <AssistantCitationEmbed
+                                    citation={citSeg().citation}
+                                    leading={citSeg().leading}
+                                    trailing={citSeg().trailing}
+                                    onJumpToCitation={props.onJumpToCitation}
+                                    testID={`timeline-citation-embed-${props.item().id}-${idx()}`}
+                                  />
+                                );
+                              }}
+                            </If>
+                            <If when={seg().kind === "text"}>
+                              {() => {
+                                const txtSeg = computed(
+                                  () =>
+                                    seg() as Extract<
+                                      ReturnType<typeof splitTextWithAssistantCitations>[number],
+                                      { kind: "text" }
+                                    >,
+                                );
+                                return (
+                                  <Text class="text-sm leading-relaxed text-message-foreground">
+                                    {txtSeg().text}
+                                  </Text>
+                                );
+                              }}
+                            </If>
+                          </>
+                        )}
+                      </Each>
+                    </View>
+                  </If>
+                </View>
+              </BubbleContent>
+            </Bubble>
+          </If>
+          <If when={attachments().length > 0}>
+            <MessageAttachments
+              attachments={attachments}
+              onOpenFile={props.onOpenFile}
+              resolveImageSrc={props.resolveImageSrc}
+              onPreviewImage={props.onPreviewImage}
+            />
+          </If>
+          <MessageFooter
             class={
               hovered()
-                ? "shrink-0 opacity-100 transition-opacity"
-                : "shrink-0 opacity-0 transition-opacity"
+                ? "gap-1 px-0.5 opacity-100 transition-opacity"
+                : "gap-1 px-0.5 opacity-0 transition-opacity"
             }
           >
-            <UiIconButton
-              icon="quote"
-              size="xs"
-              accessibilityLabel="Quote message"
-              onPress={() =>
-                props.onQuoteText?.({
-                  text: props.item().text.slice(0, 400),
-                  author: author(),
-                })
+            <If when={timestampText() !== ""}>
+              <Text class="pr-0.5 text-[11px] font-normal text-muted-foreground">
+                {timestampText()}
+              </Text>
+            </If>
+            <If when={props.onQuoteText !== undefined}>
+              <Tooltip
+                side="top"
+                delayDuration={400}
+                trigger={
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    accessibilityLabel="Quote message"
+                    leading={<UiIcon name="quote" class="size-3 shrink-0 tint-muted-foreground" />}
+                    onPress={() =>
+                      props.onQuoteText?.({
+                        text: props.item().text.slice(0, 400),
+                        author: author(),
+                      })
+                    }
+                    testID={`quote-user-${props.item().id}`}
+                  />
+                }
+              >
+                <TooltipContent text="Quote message" />
+              </Tooltip>
+            </If>
+            <Tooltip
+              side="top"
+              delayDuration={400}
+              trigger={
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  icon="copy"
+                  accessibilityLabel="Copy message"
+                  onPress={() => {
+                    const write = writeTextToBrowserClipboard(props.item().text);
+                    if (write !== null) {
+                      void write.then(
+                        () => toast.success("Copied to clipboard"),
+                        () => undefined,
+                      );
+                    }
+                  }}
+                />
               }
-              testID={`quote-user-${props.item().id}`}
-            />
-          </View>
-        </If>
-        <View
-          class="min-w-0 gap-2 rounded-2xl bg-message-surface px-3.5 py-2.5 text-message-foreground"
-          classList={{
-            "rounded-tr-md": props.groupedWithPrevious(),
-            "rounded-br-md": props.groupedWithNext(),
-          }}
-          style={{ maxWidth: "80%" }}
-          selectable
-        >
-          <FileQuoteLinks text={props.item().text} testPrefix={`timeline-file-quote-${props.item().id}`}
-            onOpenFile={props.onOpenFile} />
-          <If when={props.item().text !== "" && !hasCitations()}>
-            <Text class="text-sm leading-relaxed text-message-foreground">
-              {props.item().text}
-            </Text>
-          </If>
-          <If when={hasCitations()}>
-            <View class="min-w-0">
-              <Each of={textSegments()} key={(_, idx) => `seg:${idx}`}>
-                {(seg, idx) => (
-                  <>
-                    <If when={seg().kind === "citation"}>
-                      {() => {
-                        const citSeg = computed(
-                          () =>
-                            seg() as Extract<
-                              ReturnType<typeof splitTextWithAssistantCitations>[number],
-                              { kind: "citation" }
-                            >,
-                        );
-                        return (
-                          <AssistantCitationEmbed
-                            citation={citSeg().citation}
-                            leading={citSeg().leading}
-                            trailing={citSeg().trailing}
-                            onJumpToCitation={props.onJumpToCitation}
-                            testID={`timeline-citation-embed-${props.item().id}-${idx()}`}
-                          />
-                        );
-                      }}
-                    </If>
-                    <If when={seg().kind === "text"}>
-                      {() => {
-                        const txtSeg = computed(
-                          () =>
-                            seg() as Extract<
-                              ReturnType<typeof splitTextWithAssistantCitations>[number],
-                              { kind: "text" }
-                            >,
-                        );
-                        return (
-                          <Text class="text-sm leading-relaxed text-message-foreground">
-                            {txtSeg().text}
-                          </Text>
-                        );
-                      }}
-                    </If>
-                  </>
-                )}
-              </Each>
-            </View>
-          </If>
-          <MessageAttachments
-            attachments={attachments}
-            onOpenFile={props.onOpenFile}
-            resolveImageSrc={props.resolveImageSrc}
-            onPreviewImage={props.onPreviewImage}
-          />
-        </View>
-      </View>
+            >
+              <TooltipContent text="Copy message" />
+            </Tooltip>
+          </MessageFooter>
+        </MessageContent>
+      </Message>
     </View>
   );
 }
@@ -3295,6 +3463,7 @@ function AssistantMessageRow(props: {
         if (disposed || generation !== copyGeneration) return;
         clearCopyResetTimer();
         copied.set(true);
+        toast.success("Copied to clipboard");
         copyResetTimer = setTimeout(() => {
           copyResetTimer = null;
           if (!disposed) copied.set(false);
@@ -3321,151 +3490,184 @@ function AssistantMessageRow(props: {
 
   return (
     <View
-      class="min-w-0 gap-1 px-1 py-0.5"
+      class="min-w-0 px-1 py-0.5"
       onMouseEnter={() => hovered.set(true)}
       onMouseLeave={() => hovered.set(false)}
     >
-      <View class="min-w-0 gap-1" testID={sourceTestId()}>
-        <Each
-          of={planSegments()}
-          key={(seg, idx) =>
-            seg.kind === "proposed_plan" ? `plan:${seg.planIndex}` : `md:${idx}`
-          }
-        >
-          {(seg, idx) => (
-            <>
-              <If when={seg().kind === "markdown"}>
-                {() => {
-                  const mdSeg = computed(
-                    () => seg() as Extract<typeof planSegments extends Accessor<Array<infer T>> ? T : never, { kind: "markdown" }>,
-                  );
-                  const isLast = computed(() => idx() === planSegments().length - 1);
-                  return (
-                    <If when={mdSeg().text.trim().length > 0 || planSegments().length === 1}>
+      <Message align="start">
+        <MessageContent class="gap-1">
+          <Bubble variant="ghost" align="start">
+            <BubbleContent class="w-full min-w-0 gap-1" testID={sourceTestId()}>
+              <Each
+                of={planSegments()}
+                key={(seg, idx) =>
+                  seg.kind === "proposed_plan" ? `plan:${seg.planIndex}` : `md:${idx}`
+                }
+              >
+                {(seg, idx) => (
+                  <>
+                    <If when={seg().kind === "markdown"}>
                       {() => {
-                        const activeRanges = computed<TextViewRange[]>(() => {
-                          const hl = props.citationHighlight();
-                          if (
-                            hl !== null &&
-                            hl.messageId === props.item().id &&
-                            hl.segmentIndex === idx()
-                          ) {
-                            return [hl.range];
-                          }
-                          return [];
-                        });
+                        const mdSeg = computed(
+                          () => seg() as Extract<typeof planSegments extends Accessor<Array<infer T>> ? T : never, { kind: "markdown" }>,
+                        );
+                        const isLast = computed(() => idx() === planSegments().length - 1);
                         return (
-                          <TimelineMarkdown
-                            markdown={mdSeg().text}
-                            streaming={streaming() && isLast()}
-                            streamingCaret={
-                              streaming() && isLast() ? (
-                                <View class="ml-0.5 h-4 w-1.5 rounded-sm bg-primary" />
-                              ) : undefined
-                            }
+                          <If when={mdSeg().text.trim().length > 0 || planSegments().length === 1}>
+                            {() => {
+                              const activeRanges = computed<TextViewRange[]>(() => {
+                                const hl = props.citationHighlight();
+                                if (
+                                  hl !== null &&
+                                  hl.messageId === props.item().id &&
+                                  hl.segmentIndex === idx()
+                                ) {
+                                  return [hl.range];
+                                }
+                                return [];
+                              });
+                              return (
+                                <TimelineMarkdown
+                                  markdown={mdSeg().text}
+                                  streaming={streaming() && isLast()}
+                                  streamingCaret={
+                                    streaming() && isLast() ? (
+                                      <View class="ml-0.5 h-4 w-1.5 rounded-sm bg-primary" />
+                                    ) : undefined
+                                  }
+                                  onLinkPress={(url) => handleMarkdownLink(url, props.onOpenFile)}
+                                  onOpenHtmlPreview={props.onOpenHtmlPreview}
+                                  onCopyText={writeTextToBrowserClipboard}
+                                  textViewRef={(ref) =>
+                                    props.onRegisterTextView(props.item().id, idx(), ref)
+                                  }
+                                  onSelectionChange={(event) =>
+                                    props.onAssistantSelectionChange(
+                                      props.item().id,
+                                      mdSeg().text,
+                                      streaming() && isLast(),
+                                      idx(),
+                                      event,
+                                    )
+                                  }
+                                  searchMatches={activeRanges().length > 0 ? activeRanges() : undefined}
+                                  currentSearchMatch={activeRanges().length > 0 ? 0 : null}
+                                  highlightClasses={CITATION_SEARCH_HIGHLIGHT_CLASSES}
+                                />
+                              );
+                            }}
+                          </If>
+                        );
+                      }}
+                    </If>
+                    <If when={seg().kind === "proposed_plan"}>
+                      {() => {
+                        const planSeg = computed(
+                          () => seg() as Extract<typeof planSegments extends Accessor<Array<infer T>> ? T : never, { kind: "proposed_plan" }>,
+                        );
+                        return (
+                          <ProposedPlanCard
+                            planMarkdown={planSeg().planMarkdown}
+                            status={planSeg().status}
+                            streaming={planSeg().streaming}
+                            closed={planSeg().closed}
+                            testIdPrefix={`proposed-plan-${props.item().id}-${planSeg().planIndex}`}
+                            workspaceRoot={props.workspaceRoot()}
+                            citationJumpKey={props.citationJumpKey()}
                             onLinkPress={(url) => handleMarkdownLink(url, props.onOpenFile)}
                             onOpenHtmlPreview={props.onOpenHtmlPreview}
                             onCopyText={writeTextToBrowserClipboard}
-                            textViewRef={(ref) =>
-                              props.onRegisterTextView(props.item().id, idx(), ref)
-                            }
-                            onSelectionChange={(event) =>
-                              props.onAssistantSelectionChange(
-                                props.item().id,
-                                mdSeg().text,
-                                streaming() && isLast(),
-                                idx(),
-                                event,
-                              )
-                            }
-                            searchMatches={activeRanges().length > 0 ? activeRanges() : undefined}
-                            currentSearchMatch={activeRanges().length > 0 ? 0 : null}
-                            highlightClasses={CITATION_SEARCH_HIGHLIGHT_CLASSES}
+                            onQuotePlan={quotePlan}
+                            onReadFile={props.onReadFile}
+                            onWriteFile={props.onWriteFile}
+                            onSaveDialogOpenChange={props.onPlanSaveDialogOpenChange}
                           />
                         );
                       }}
                     </If>
-                  );
-                }}
-              </If>
-              <If when={seg().kind === "proposed_plan"}>
-                {() => {
-                  const planSeg = computed(
-                    () => seg() as Extract<typeof planSegments extends Accessor<Array<infer T>> ? T : never, { kind: "proposed_plan" }>,
-                  );
-                  return (
-                    <ProposedPlanCard
-                      planMarkdown={planSeg().planMarkdown}
-                      status={planSeg().status}
-                      streaming={planSeg().streaming}
-                      closed={planSeg().closed}
-                      testIdPrefix={`proposed-plan-${props.item().id}-${planSeg().planIndex}`}
-                      workspaceRoot={props.workspaceRoot()}
-                      citationJumpKey={props.citationJumpKey()}
-                      onLinkPress={(url) => handleMarkdownLink(url, props.onOpenFile)}
-                      onOpenHtmlPreview={props.onOpenHtmlPreview}
-                      onCopyText={writeTextToBrowserClipboard}
-                      onQuotePlan={quotePlan}
-                      onReadFile={props.onReadFile}
-                      onWriteFile={props.onWriteFile}
-                      onSaveDialogOpenChange={props.onPlanSaveDialogOpenChange}
-                    />
-                  );
-                }}
-              </If>
-            </>
-          )}
-        </Each>
-      </View>
-      <If when={!streaming()}>
-        <View
-          class={
-            props.isLatest() || hovered()
-              ? "flex-row items-center gap-1 pt-0.5 opacity-100 transition-opacity"
-              : "flex-row items-center gap-1 pt-0.5 opacity-0 transition-opacity"
-          }
-        >
-          <UiIconButton
-            icon={copied() ? "check" : "copy"}
-            size="xs"
-            accessibilityLabel={copied() ? "Copied" : "Copy response"}
-            onPress={copyResponse}
-            testID={`copy-assistant-${props.item().id}`}
-          />
-          <If when={props.onQuoteCitation !== undefined || props.onQuoteText !== undefined}>
-            <UiIconButton
-              icon="quote"
-              size="xs"
-              accessibilityLabel="Quote response"
-              onPress={quoteResponse}
-              testID={`quote-assistant-${props.item().id}`}
-            />
-          </If>
-          <If when={props.showFork}>
-            <UiIconButton
-              icon="gitFork"
-              size="xs"
-              accessibilityLabel="Fork from here"
-              disabled={props.forking}
-              onPress={props.onFork}
-              testID={`fork-from-run-${props.item().runId ?? ""}`}
-            />
-          </If>
-          <If when={timestampText() !== ""}>
-            <Text class="pl-1 text-xs text-muted-foreground">{timestampText()}</Text>
-          </If>
-          <If when={usageText()}>
-            {(usage) => (
-              <Text
-                testID={`assistant-usage-${props.item().runId ?? ""}`}
-                class="pl-1 text-xs font-mono text-muted-foreground"
+                  </>
+                )}
+              </Each>
+            </BubbleContent>
+          </Bubble>
+          <If when={!streaming()}>
+            <MessageFooter
+              class={
+                props.isLatest() || hovered()
+                  ? "gap-1 pt-0.5 opacity-100 transition-opacity"
+                  : "gap-1 pt-0.5 opacity-0 transition-opacity"
+              }
+            >
+              <Tooltip
+                side="top"
+                delayDuration={400}
+                trigger={
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    icon={copied() ? "check" : "copy"}
+                    accessibilityLabel={copied() ? "Copied" : "Copy response"}
+                    onPress={copyResponse}
+                    testID={`copy-assistant-${props.item().id}`}
+                  />
+                }
               >
-                {timestampText() !== "" ? `· ${usage()}` : usage()}
-              </Text>
-            )}
+                <TooltipContent text={copied() ? "Copied" : "Copy response"} />
+              </Tooltip>
+              <If when={props.onQuoteCitation !== undefined || props.onQuoteText !== undefined}>
+                <Tooltip
+                  side="top"
+                  delayDuration={400}
+                  trigger={
+                    <Button
+                      variant="ghost"
+                      size="icon-xs"
+                      accessibilityLabel="Quote response"
+                      leading={<UiIcon name="quote" class="size-3 shrink-0 tint-muted-foreground" />}
+                      onPress={quoteResponse}
+                      testID={`quote-assistant-${props.item().id}`}
+                    />
+                  }
+                >
+                  <TooltipContent text="Quote response" />
+                </Tooltip>
+              </If>
+              <If when={props.showFork}>
+                <Tooltip
+                  side="top"
+                  delayDuration={400}
+                  trigger={
+                    <Button
+                      variant="ghost"
+                      size="icon-xs"
+                      accessibilityLabel="Fork from here"
+                      disabled={props.forking}
+                      leading={<UiIcon name="gitFork" class="size-3 shrink-0 tint-muted-foreground" />}
+                      onPress={props.onFork}
+                      testID={`fork-from-run-${props.item().runId ?? ""}`}
+                    />
+                  }
+                >
+                  <TooltipContent text="Fork from here" />
+                </Tooltip>
+              </If>
+              <If when={timestampText() !== ""}>
+                <Text class="pl-1 text-[11px] font-normal text-muted-foreground">{timestampText()}</Text>
+              </If>
+              <If when={usageText()}>
+                {(usage) => (
+                  <Badge
+                    variant="outline"
+                    testID={`assistant-usage-${props.item().runId ?? ""}`}
+                    label={usage()}
+                    class="ml-1 rounded px-1.5 py-0 font-mono text-[10px] font-normal text-muted-foreground"
+                  />
+                )}
+              </If>
+            </MessageFooter>
           </If>
-        </View>
-      </If>
+        </MessageContent>
+      </Message>
     </View>
   );
 }
@@ -3483,9 +3685,30 @@ function ReasoningRow(props: {
     <View class="mb-0">
       <Collapsible
         open={open()}
-        reveal
-        content={
-          <View class="ml-5 mb-1 mt-0.5 rounded-lg bg-muted/40 px-3 py-2">
+        onOpenChange={({ open: next }) => open.set(next)}
+      >
+        <CollapsibleTrigger
+          class="min-h-6 w-full flex-row items-center gap-2 rounded-md px-1 hover:bg-accent/35 active:opacity-70"
+        >
+          <If when={streaming()}>
+            <Spinner class="size-3 shrink-0 text-sky-500" />
+          </If>
+          <If when={!streaming()}>
+            <UiIcon name="sparkles" class="size-3.5 shrink-0 tint-muted-foreground" />
+          </If>
+          <Text class="shrink-0 text-xs font-medium text-muted-foreground">
+            {streaming() ? "Thinking…" : "Thought"}
+          </Text>
+          <Text class="flex-1 min-w-0 truncate text-xs text-muted-foreground opacity-80">
+            {preview() !== "" ? preview() : "Reasoning"}
+          </Text>
+          <UiIcon
+            name={open() ? "chevronDown" : "chevronRight"}
+            class="size-3 shrink-0 tint-muted-foreground"
+          />
+        </CollapsibleTrigger>
+        <CollapsibleContent contentClass="ml-5 mb-1 mt-0.5">
+          <Card class="rounded-lg border-border/50 bg-muted/35 px-3 py-2 shadow-none">
             <TimelineMarkdown
               markdown={props.item().text}
               streaming={streaming()}
@@ -3494,31 +3717,8 @@ function ReasoningRow(props: {
               onOpenHtmlPreview={props.onOpenHtmlPreview}
               onCopyText={writeTextToBrowserClipboard}
             />
-          </View>
-        }
-      >
-        <View
-          role="button"
-          accessibilityState={{ expanded: open() }}
-          onPress={() => open.update((value) => !value)}
-          class="min-h-6 flex-row items-center gap-2 rounded-md px-1 hover:bg-accent/35 active:opacity-70"
-        >
-          <UiIcon name="sparkles" class="size-3.5 shrink-0 tint-muted-foreground" />
-          <Text class="shrink-0 text-xs font-medium text-muted-foreground">
-            {streaming() ? "Thinking…" : "Thought"}
-          </Text>
-          <Text class="flex-1 min-w-0 truncate text-xs text-muted-foreground opacity-80">
-            {preview() !== "" ? preview() : "Reasoning"}
-          </Text>
-          <View
-            class="size-1.5 shrink-0 rounded-full bg-muted-foreground/40"
-            classList={{ "bg-sky-500": streaming() }}
-          />
-          <UiIcon
-            name={open() ? "chevronDown" : "chevronRight"}
-            class="size-3 shrink-0 tint-muted-foreground"
-          />
-        </View>
+          </Card>
+        </CollapsibleContent>
       </Collapsible>
     </View>
   );
@@ -3570,9 +3770,44 @@ function ToolCallRow(props: {
     <View class="mb-0">
       <Collapsible
         open={open()}
-        reveal
-        content={
-          <View class="ml-5 mb-1 mt-0.5 gap-2 rounded-lg bg-muted/40 px-3 py-2">
+        onOpenChange={({ open: next }) => open.set(next)}
+      >
+        <CollapsibleTrigger
+          testID={`tool-call-toggle-${itemId()}`}
+          class="min-h-6 w-full flex-row items-center gap-2 rounded-md px-1 hover:bg-accent/35 active:opacity-70"
+        >
+          <If when={props.item().status === "inProgress"}>
+            <Spinner class="size-3 shrink-0 text-sky-500" />
+          </If>
+          <If when={props.item().status !== "inProgress"}>
+            <UiIcon name={icon()} class="size-3.5 shrink-0 tint-muted-foreground" />
+          </If>
+          <Text class="shrink-0 text-xs font-medium text-muted-foreground">
+            {props.item().toolName}
+          </Text>
+          <Text class="flex-1 min-w-0 truncate text-xs font-mono text-muted-foreground opacity-80">
+            {inlineSummary()}
+          </Text>
+          <If when={props.item().exitCode !== undefined && props.item().exitCode !== 0}>
+            <Badge
+              variant="destructive"
+              label={`exit ${props.item().exitCode}`}
+              class="shrink-0 rounded px-1.5 py-0 font-mono text-[10px]"
+            />
+          </If>
+          <If when={props.item().status !== "inProgress"}>
+            <View
+              class="size-1.5 shrink-0 rounded-full"
+              classList={toolStatusDotClass(props.item().status)}
+            />
+          </If>
+          <UiIcon
+            name={open() ? "chevronDown" : "chevronRight"}
+            class="size-3 shrink-0 tint-muted-foreground"
+          />
+        </CollapsibleTrigger>
+        <CollapsibleContent contentClass="ml-5 mb-1 mt-0.5">
+          <Card class="gap-2 rounded-lg border-border/50 bg-muted/35 px-3 py-2 shadow-none">
             <If when={excerpt() !== null}>
               <FileReadResult excerpt={excerpt()!} root={props.root()} onOpenFile={props.onOpenFile} />
             </If>
@@ -3582,22 +3817,25 @@ function ToolCallRow(props: {
                   {(path) => (
                     <If when={props.onOpenFile !== undefined}>
                       <Button
+                        variant="outline"
+                        size="xs"
+                        icon="file-code"
+                        label={path()}
                         onPress={() => props.onOpenFile?.(path())}
-                        class="flex-row items-center gap-1 rounded-md bg-background/70 px-2 py-0.5 hover:bg-accent"
-                      >
-                        <UiIcon name="fileCode" class="size-3 shrink-0 tint-muted-foreground" />
-                        <Text class="text-xs font-mono text-foreground">{path()}</Text>
-                      </Button>
+                        class="h-6 rounded-md bg-background/70 px-2 font-mono text-xs"
+                      />
                     </If>
                   )}
                 </Each>
                 <Each of={detectedPaths()} key={(path) => `plain:${path}`}>
                   {(path) => (
                     <If when={props.onOpenFile === undefined}>
-                      <View class="flex-row items-center gap-1 rounded-md bg-background/70 px-2 py-0.5">
-                        <UiIcon name="fileCode" class="size-3 shrink-0 tint-muted-foreground" />
-                        <Text class="text-xs font-mono text-foreground">{path()}</Text>
-                      </View>
+                      <Badge
+                        variant="secondary"
+                        icon="file-code"
+                        label={path()}
+                        class="rounded-md px-2 py-0.5 font-mono text-xs"
+                      />
                     </If>
                   )}
                 </Each>
@@ -3632,37 +3870,8 @@ function ToolCallRow(props: {
                 No arguments or output recorded.
               </Text>
             </If>
-          </View>
-        }
-      >
-        <View
-          role="button"
-          accessibilityState={{ expanded: open() }}
-          testID={`tool-call-toggle-${itemId()}`}
-          onPress={() => open.update((value) => !value)}
-          class="min-h-6 flex-row items-center gap-2 rounded-md px-1 hover:bg-accent/35 active:opacity-70"
-        >
-          <UiIcon name={icon()} class="size-3.5 shrink-0 tint-muted-foreground" />
-          <Text class="shrink-0 text-xs font-medium text-muted-foreground">
-            {props.item().toolName}
-          </Text>
-          <Text class="flex-1 min-w-0 truncate text-xs font-mono text-muted-foreground opacity-80">
-            {inlineSummary()}
-          </Text>
-          <If when={props.item().exitCode !== undefined && props.item().exitCode !== 0}>
-            <Text class="shrink-0 text-xs font-mono text-red-600 dark:text-red-400">
-              {`exit ${props.item().exitCode}`}
-            </Text>
-          </If>
-          <View
-            class="size-1.5 shrink-0 rounded-full"
-            classList={toolStatusDotClass(props.item().status)}
-          />
-          <UiIcon
-            name={open() ? "chevronDown" : "chevronRight"}
-            class="size-3 shrink-0 tint-muted-foreground"
-          />
-        </View>
+          </Card>
+        </CollapsibleContent>
       </Collapsible>
     </View>
   );
@@ -3673,8 +3882,8 @@ function RuntimeRequestRow(props: { item: Accessor<RuntimeRequestItem> }) {
   const questions = computed(() => props.item().questions ?? []);
 
   return (
-    <View
-      class="gap-2 rounded-lg border px-3 py-2.5"
+    <Card
+      class="gap-2 rounded-lg px-3 py-2.5 shadow-none"
       classList={{
         "border-amber-500/35 bg-amber-500/10": props.item().status === "pending",
         "border-emerald-500/25 bg-emerald-500/10":
@@ -3700,7 +3909,7 @@ function RuntimeRequestRow(props: { item: Accessor<RuntimeRequestItem> }) {
       </If>
       <Each of={questions()} key={(question) => question.id}>
         {(question) => (
-          <View class="gap-1 rounded-md border border-border/60 bg-background/70 px-2.5 py-2">
+          <Card class="gap-1 rounded-md border-border/60 bg-background/70 px-2.5 py-2 shadow-none">
             <Text class="text-xs font-medium text-muted-foreground">
               {question().header}
             </Text>
@@ -3718,7 +3927,7 @@ function RuntimeRequestRow(props: { item: Accessor<RuntimeRequestItem> }) {
                 </Each>
               </View>
             </If>
-          </View>
+          </Card>
         )}
       </Each>
       <If when={props.item().decision !== undefined}>
@@ -3728,63 +3937,103 @@ function RuntimeRequestRow(props: { item: Accessor<RuntimeRequestItem> }) {
       </If>
       <If when={props.item().answers !== undefined}>
         <View class="gap-1">
+          <Separator />
           <Text class="text-xs font-medium text-muted-foreground">Answer</Text>
           <Text class="text-xs font-mono text-foreground select-text">
             {formatPayload(props.item().answers)}
           </Text>
         </View>
       </If>
-    </View>
+    </Card>
   );
 }
 
 function ErrorRow(props: { item: Accessor<ErrorItem> }) {
   return (
-    <View
-      class="gap-1 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2.5"
-      role="alert"
+    <Alert
+      variant="destructive"
+      icon="circle-alert"
+      class="border-red-500/30 bg-red-500/10 py-2.5"
     >
-      <View class="flex-row items-center gap-2">
-        <View class="size-1.5 shrink-0 rounded-full bg-red-500" />
-        <Text class="text-xs font-medium text-red-700 dark:text-red-300">Error</Text>
+      <View class="col-start-2 flex-row items-center gap-2">
+        <AlertTitle
+          title="Error"
+          class="text-xs font-medium text-red-700 dark:text-red-300"
+        />
         <If when={props.item().code}>
-          {(code) => <Text class="text-xs font-mono text-muted-foreground">{code()}</Text>}
+          {(code) => (
+            <Badge
+              variant="outline"
+              label={code()}
+              class="rounded px-1.5 py-0 font-mono text-[10px] text-muted-foreground"
+            />
+          )}
         </If>
-        <Text class="flex-1 text-xs font-mono text-muted-foreground">
+        <Text class="flex-1 text-xs font-mono font-normal text-muted-foreground">
           {formatClock(props.item().createdAt)}
         </Text>
       </View>
-      <Text class="text-sm text-red-800 dark:text-red-200 select-text">
-        {props.item().message}
-      </Text>
-      <If when={props.item().retryable}>
-        <Text class="text-xs text-muted-foreground">This failure may be retryable.</Text>
-      </If>
-    </View>
+      <AlertDescription class="gap-1 text-red-800 dark:text-red-200">
+        <Text class="text-sm text-red-800 dark:text-red-200 select-text">
+          {props.item().message}
+        </Text>
+        <If when={props.item().retryable}>
+          <Text class="text-xs text-muted-foreground">This failure may be retryable.</Text>
+        </If>
+      </AlertDescription>
+    </Alert>
   );
 }
 
 function SystemNoteRow(props: { item: Accessor<SystemNoteItem> }) {
   return (
-    <View
-      class="rounded-lg border px-3 py-1.5"
-      classList={{
-        "border-border/60 bg-muted/25": props.item().level === "info",
-        "border-amber-500/25 bg-amber-500/10": props.item().level === "warning",
-        "border-red-500/25 bg-red-500/10": props.item().level === "error",
-      }}
-    >
-      <Text class="text-xs font-medium text-muted-foreground">
-        {props.item().level === "info"
-          ? "Note"
-          : props.item().level === "warning"
-            ? "Warning"
-            : "System error"}
-        {` · ${formatClock(props.item().createdAt)}`}
-      </Text>
-      <Text class="text-xs leading-relaxed text-foreground select-text">
-        {props.item().message}
-      </Text>
-    </View>
+    <>
+      <If when={props.item().level === "info"}>
+        <Marker variant="default" class="rounded-md bg-muted/25 px-2.5 py-1.5 text-xs">
+          <MarkerIcon icon="info" class="size-3.5" />
+          <MarkerContent class="flex-1 gap-0.5">
+            <Text class="text-xs leading-relaxed text-foreground select-text">
+              {props.item().message}
+            </Text>
+            <Text class="text-[11px] font-mono text-muted-foreground">
+              {`Note · ${formatClock(props.item().createdAt)}`}
+            </Text>
+          </MarkerContent>
+        </Marker>
+      </If>
+      <If when={props.item().level === "warning"}>
+        <Alert
+          icon="triangle-alert"
+          class="border-amber-500/25 bg-amber-500/10 py-2"
+        >
+          <AlertTitle
+            title={`Warning · ${formatClock(props.item().createdAt)}`}
+            class="text-xs font-medium text-muted-foreground"
+          />
+          <AlertDescription class="text-xs leading-relaxed text-foreground">
+            <Text class="text-xs leading-relaxed text-foreground select-text">
+              {props.item().message}
+            </Text>
+          </AlertDescription>
+        </Alert>
+      </If>
+      <If when={props.item().level === "error"}>
+        <Alert
+          variant="destructive"
+          icon="circle-alert"
+          class="border-red-500/25 bg-red-500/10 py-2"
+        >
+          <AlertTitle
+            title={`System error · ${formatClock(props.item().createdAt)}`}
+            class="text-xs font-medium text-red-700 dark:text-red-300"
+          />
+          <AlertDescription class="text-xs leading-relaxed text-foreground">
+            <Text class="text-xs leading-relaxed text-foreground select-text">
+              {props.item().message}
+            </Text>
+          </AlertDescription>
+        </Alert>
+      </If>
+    </>
   );
 }
