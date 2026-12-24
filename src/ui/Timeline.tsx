@@ -1,8 +1,8 @@
 import { FileQuoteLinks } from "./FileQuoteLinks";
 import { FileReadResult } from "./FileReadResult";
 import { fileReadExcerpt } from "./fileReadExcerpt";
-import type { Accessor, Bounds, ScrollEvent, ScrollRef, ViewRef } from "nsh";
-import { cleanup, computed, effect, Image, keymap, Scroll, signal, Text, View } from "nsh";
+import type { Accessor, Bounds, ListRef, ScrollEvent, ScrollRef, ViewRef, ViewToken } from "nsh";
+import { cleanup, computed, effect, Image, keymap, List, Scroll, signal, Text, View } from "nsh";
 import {
   Dialog,
   Input,
@@ -100,6 +100,12 @@ import {
   type TimelineDelegationNotification,
 } from "./timelineNotifications";
 import { TimelineMinimap } from "./TimelineMinimap";
+import {
+  buildTimelineItemIndexMap,
+  findTimelineRowIndexForItem,
+  resolveVisibleTurnItemRange,
+  verticalToViewPosition,
+} from "./timelineListRows";
 import {
   isSafeMarkdownLinkUrl,
   resolveMarkdownImageTarget,
@@ -645,8 +651,32 @@ export function Timeline(props: TimelineProps) {
     }
     return mountedAssistantTextViews;
   };
-  let bottomAnchor: ViewRef | undefined;
+  const registerItemRef = (id: string, node: ViewRef) => {
+    itemRefs().set(id, node);
+  };
+  const unregisterItemRef = (id: string, node: ViewRef) => {
+    const map = itemRefs();
+    if (map.get(id) === node) map.delete(id);
+  };
+  const registerAssistantTextView = (
+    messageId: TurnItemId,
+    segmentIndex: number,
+    ref: TextViewRef,
+  ) => {
+    assistantTextViews().set(`${messageId}:${segmentIndex}`, ref);
+  };
+  const unregisterAssistantTextView = (
+    messageId: TurnItemId,
+    segmentIndex: number,
+    ref: TextViewRef,
+  ) => {
+    const key = `${messageId}:${segmentIndex}`;
+    const map = assistantTextViews();
+    if (map.get(key) === ref) map.delete(key);
+  };
+  let listRef: ListRef | undefined;
   let lastContext: string | null = null;
+  let lastScrolledListContext: string | null = null;
   const readyContext = signal<string | null>(null);
   let ignoreSubmitFromShiftEnter = false;
   let ignoreSubmitTimer: ReturnType<typeof setTimeout> | null = null;
@@ -945,6 +975,7 @@ export function Timeline(props: TimelineProps) {
   });
 
   const minimapItems = computed(() => deriveTimelineMinimapItems(items()));
+  const itemIndexById = computed(() => buildTimelineItemIndexMap(items()));
 
   const wakeFolds = computed(() =>
     planWakeFolds(items(), runsById(), detail()?.delegatedTasks ?? []),
@@ -999,10 +1030,10 @@ export function Timeline(props: TimelineProps) {
         const hasSearchMatch = entry.items.some((it) => matches.has(it.id));
         const hasActiveSearchMatch = entry.items.some((it) => activeMatch === it.id);
         const spacingClass = isLast
-          ? "mb-0"
+          ? "pb-0"
           : next?.kind === "item" && next.item.type === "assistant_message"
-            ? "mb-2"
-            : "mb-4";
+            ? "pb-2"
+            : "pb-4";
         return {
           kind: "work_group",
           key: `wg:${first.id}`,
@@ -1021,10 +1052,10 @@ export function Timeline(props: TimelineProps) {
       if (entry.kind === "delegation_notifications") {
         const first = entry.notifications[0]!;
         const spacingClass = isLast
-          ? "mb-0"
+          ? "pb-0"
           : next?.kind === "item" && next.item.type === "assistant_message"
-            ? "mb-2"
-            : "mb-4";
+            ? "pb-2"
+            : "pb-4";
         return {
           kind: "delegation_notifications",
           key: entry.folded ? `wake:${first.id}` : `dg:${first.id}`,
@@ -1053,7 +1084,7 @@ export function Timeline(props: TimelineProps) {
       const continuation = next?.kind === "item" && next.item.type === "assistant_message" &&
         next.item.runId && entry.item.runId && folds.targetByRunId.has(next.item.runId) &&
         folds.targetByRunId.get(next.item.runId) === (folds.targetByRunId.get(entry.item.runId) ?? entry.item.runId);
-      const spacingClass = isLast ? "mb-0" : groupedWithNext || continuation ? "mb-1" : "mb-4";
+      const spacingClass = isLast ? "pb-0" : groupedWithNext || continuation ? "pb-1" : "pb-4";
 
       return {
         kind: "item",
@@ -1129,10 +1160,14 @@ export function Timeline(props: TimelineProps) {
     clearSearchScrollTimer();
     searchScrollTimer = setTimeout(() => {
       searchScrollTimer = null;
-      const targetRef =
-        itemRefs().get(itemId) ??
-        (owningGroup !== undefined ? itemRefs().get(owningGroup.key) : undefined);
-      targetRef?.reveal({ vertical: options.vertical, animated: options.animated });
+      const rowIndex = findTimelineRowIndexForItem(segments(), itemId);
+      if (rowIndex >= 0 && listRef !== undefined) {
+        listRef.scrollToIndex({
+          index: rowIndex,
+          viewPosition: verticalToViewPosition(options.vertical),
+          animated: options.animated,
+        });
+      }
     }, 0);
   };
 
@@ -1692,6 +1727,7 @@ export function Timeline(props: TimelineProps) {
     const context = timelineContext();
     if (context !== lastContext) {
       lastContext = context;
+      lastScrolledListContext = null;
       stickToBottom.set(true);
       loadingEarlier.set(false);
       loadEarlierError.set(null);
@@ -1796,22 +1832,64 @@ export function Timeline(props: TimelineProps) {
       clearAnchorScrollTimer();
       anchorScrollTimer = setTimeout(() => {
         anchorScrollTimer = null;
-        itemRefs().get(anchorId)?.reveal({ vertical: "start", animated: false });
+        const rowIndex = findTimelineRowIndexForItem(segments(), anchorId);
+        if (rowIndex >= 0 && listRef !== undefined) {
+          listRef.scrollToIndex({ index: rowIndex, viewPosition: 0, animated: false });
+        }
       }, 0);
     }
   });
 
   effect(() => {
-    const list = items();
+    const context = readyContext();
+    const segs = segments();
     if (
-      (props.requestedItemId ?? null) === null &&
-      pendingPaginationAnchor === null &&
-      list.length > 0 &&
-      stickToBottom()
+      context === null ||
+      (props.requestedItemId ?? null) !== null ||
+      (props.requestedCitation ?? null) !== null ||
+      pendingPaginationAnchor !== null ||
+      segs.length === 0 ||
+      !stickToBottom()
     ) {
-      bottomAnchor?.reveal({ vertical: "end", animated: false });
+      return;
     }
+    if (context !== lastScrolledListContext) {
+      lastScrolledListContext = context;
+      clearAnchorScrollTimer();
+      anchorScrollTimer = setTimeout(() => {
+        anchorScrollTimer = null;
+        if (
+          readyContext() === context &&
+          (props.requestedItemId ?? null) === null &&
+          (props.requestedCitation ?? null) === null &&
+          stickToBottom()
+        ) {
+          listRef?.scrollToEnd({ animated: false });
+        }
+      }, 0);
+      return;
+    }
+    listRef?.scrollToEnd({ animated: false });
   });
+
+  const handleViewableItemsChange = (info: {
+    viewableItems: ViewToken<TimelineSegment>[];
+    changed: ViewToken<TimelineSegment>[];
+  }) => {
+    const indices = info.viewableItems.map((token) => token.index);
+    const range = resolveVisibleTurnItemRange(segments(), indices, itemIndexById());
+    if (range === null) return;
+    minimapVisibleStart.set(range.start);
+    minimapVisibleEnd.set(range.end);
+    const nextCurrent = resolveTimelineMinimapCurrentIndex({
+      items: minimapItems(),
+      visibleStartIndex: range.start,
+      visibleEndIndex: range.end,
+    });
+    if (nextCurrent !== null) {
+      minimapCurrentIndex.set(nextCurrent);
+    }
+  };
 
   const handleScroll = (event: ScrollEvent) => {
     if (toolbarSelection() !== null) {
@@ -1931,20 +2009,21 @@ export function Timeline(props: TimelineProps) {
       }, 2500);
       clearRequestedScrollTimer();
       requestedScrollTimer = setTimeout(() => {
-        const targetRef =
-          itemRefs().get(reqId) ??
-          (owningGroup !== undefined ? itemRefs().get(owningGroup.key) : undefined);
         // Let the initial layout and focus restoration finish before jumping.
         stickToBottom.set(false);
-        targetRef?.reveal({ vertical: "center", animated: false });
-        // The opening scroll can arrive after the first reveal. Keep bottom
-        // following disabled for two scroll ticks and correct only clipped rows.
+        const rowIndex = findTimelineRowIndexForItem(segments(), reqId);
+        if (rowIndex >= 0 && listRef !== undefined) {
+          listRef.scrollToIndex({ index: rowIndex, viewPosition: 0.5, animated: false });
+        }
+        // The opening scroll can arrive after the first jump. Keep bottom
+        // following disabled for two ticks and confirm the row is centered.
         requestedScrollTimer = setTimeout(() => {
           requestedScrollTimer = null;
           if (highlightedItemId() !== reqId || targetThreadId() !== threadId) return;
-          const row = itemRefs().get(reqId) ??
-            (owningGroup !== undefined ? itemRefs().get(owningGroup.key) : undefined);
-          row?.reveal({ vertical: "nearest", animated: false });
+          const retryIndex = findTimelineRowIndexForItem(segments(), reqId);
+          if (retryIndex >= 0 && listRef !== undefined) {
+            listRef.scrollToIndex({ index: retryIndex, viewPosition: 0.5, animated: false });
+          }
         }, 120);
       }, 32);
       props.onClearRequestedItem?.();
@@ -2061,15 +2140,22 @@ export function Timeline(props: TimelineProps) {
     }
     clearRequestedScrollTimer();
     requestedScrollTimer = setTimeout(() => {
-      requestedScrollTimer = null;
-      if (exactMatch !== null) {
-        const tv = assistantTextViews().get(`${exactMatch.messageId}:${exactMatch.segmentIndex}`);
-        if (tv !== undefined && typeof tv.revealRange === "function") {
-          tv.revealRange(exactMatch.range);
-          return;
-        }
+      const rowIndex = findTimelineRowIndexForItem(segments(), matched.id);
+      if (rowIndex >= 0 && listRef !== undefined) {
+        listRef.scrollToIndex({ index: rowIndex, viewPosition: 0.5, animated: true });
       }
-      itemRefs().get(matched.id)?.reveal({ vertical: "center", animated: true });
+      if (exactMatch !== null) {
+        const targetMatch = exactMatch;
+        requestedScrollTimer = setTimeout(() => {
+          requestedScrollTimer = null;
+          const tv = assistantTextViews().get(`${targetMatch.messageId}:${targetMatch.segmentIndex}`);
+          if (tv !== undefined && typeof tv.revealRange === "function") {
+            tv.revealRange(targetMatch.range);
+          }
+        }, 64);
+        return;
+      }
+      requestedScrollTimer = null;
     }, 16);
   };
 
@@ -2176,7 +2262,7 @@ export function Timeline(props: TimelineProps) {
     if (turns.length > 0) {
       minimapCurrentIndex.set(turns.length - 1);
     }
-    bottomAnchor?.reveal({ vertical: "end", animated: true });
+    listRef?.scrollToEnd({ animated: true });
   };
 
   const handleMinimapSelect = (item: { id: TurnItemId; itemIndex: number }, position: number) => {
@@ -2384,141 +2470,159 @@ export function Timeline(props: TimelineProps) {
         </If>
       </View>
 
-      <Scroll
+      <List
+        ref={(node) => {
+          listRef = node;
+        }}
         class="flex-1 min-h-0"
-        contentClass="grow"
+        contentStyle={{ alignItems: "stretch" }}
+        each={segments()}
+        keyExtractor={(seg) => seg.key}
+        estimatedItemSize={120}
+        initialScrollAtEnd={
+          (props.requestedItemId ?? null) === null &&
+          (props.requestedCitation ?? null) === null
+        }
+        maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 48, animated: false }}
         onScroll={handleScroll}
+        onViewableItemsChange={handleViewableItemsChange}
+        viewabilityConfig={{ minimumViewTime: 0 }}
         scrollEventThrottle={60}
         testID="timeline-scroll"
-      >
-        <View
-          class={props.embedded === true ? "w-full px-3.5 py-3" : "w-full self-center px-5 py-5"}
-          style={props.embedded === true ? undefined : { maxWidth: 736 }}
-        >
-          <If when={hasEarlierItems() || loadEarlierError() !== null}>
-            <View class="mb-4 gap-1.5">
-              <If when={hasEarlierItems()}>
-                <Marker variant="separator">
-                  <MarkerContent>
-                    <Button
-                      variant="outline"
-                      size="xs"
-                      disabled={loadingEarlier()}
-                      accessibilityLabel={loadEarlierLabel()}
-                      label={loadEarlierLabel()}
-                      leading={loadingEarlier() ? <Spinner class="size-3 shrink-0" /> : undefined}
-                      onPress={() => void loadEarlier()}
-                      testID="timeline-load-earlier"
-                      class="h-6 rounded-full bg-muted/30 px-2.5 text-xs text-muted-foreground hover:bg-accent/60 hover:text-foreground"
-                    />
-                  </MarkerContent>
-                </Marker>
-              </If>
-              <If when={loadEarlierError() !== null}>
-                <UiErrorBanner message={loadEarlierError()} />
-              </If>
-            </View>
-          </If>
-
-          <If when={forkError() !== null}>
-            <View class="mb-4">
-              <UiErrorBanner message={forkError()} />
-            </View>
-          </If>
-
-          <If when={citationNotice()}>
-            {(notice) => (
-              <View class="mb-4" testID="timeline-citation-notice">
-                <UiErrorBanner
-                  tone={notice().tone}
-                  message={notice().message}
-                  actionLabel="Dismiss"
-                  onAction={() => citationNotice.set(null)}
-                />
+        header={() => (
+          <View
+            class={props.embedded === true ? "w-full px-3.5 pt-3" : "w-full self-center px-5 pt-5"}
+            style={props.embedded === true ? undefined : { maxWidth: 736 }}
+          >
+            <If when={hasEarlierItems() || loadEarlierError() !== null}>
+              <View class="mb-4 gap-1.5">
+                <If when={hasEarlierItems()}>
+                  <Marker variant="separator">
+                    <MarkerContent>
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        disabled={loadingEarlier()}
+                        accessibilityLabel={loadEarlierLabel()}
+                        label={loadEarlierLabel()}
+                        leading={loadingEarlier() ? <Spinner class="size-3 shrink-0" /> : undefined}
+                        onPress={() => void loadEarlier()}
+                        testID="timeline-load-earlier"
+                        class="h-6 rounded-full bg-muted/30 px-2.5 text-xs text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                      />
+                    </MarkerContent>
+                  </Marker>
+                </If>
+                <If when={loadEarlierError() !== null}>
+                  <UiErrorBanner message={loadEarlierError()} />
+                </If>
               </View>
-            )}
-          </If>
+            </If>
 
-          <If when={limitRecoveryNotice()}>
-            {(notice) => (
-              <Alert
-                role="status"
-                testID="timeline-limit-recovery-banner"
-                icon="clock"
-                class="mb-4 border-amber-500/35 bg-amber-500/10 py-2.5 text-amber-900 dark:text-amber-200"
-              >
-                <View class="col-start-2 flex-row flex-wrap items-center gap-1.5">
-                  <AlertTitle
-                    title={notice().title}
-                    class="text-xs font-semibold text-amber-900 dark:text-amber-200"
+            <If when={forkError() !== null}>
+              <View class="mb-4">
+                <UiErrorBanner message={forkError()} />
+              </View>
+            </If>
+
+            <If when={citationNotice()}>
+              {(notice) => (
+                <View class="mb-4" testID="timeline-citation-notice">
+                  <UiErrorBanner
+                    tone={notice().tone}
+                    message={notice().message}
+                    actionLabel="Dismiss"
+                    onAction={() => citationNotice.set(null)}
                   />
-                  <If when={notice().retryBadge !== null}>
-                    <Badge
-                      variant="secondary"
-                      label={notice().retryBadge!}
-                      class="rounded-full bg-amber-500/20 px-1.5 py-0 text-[10px] font-medium tabular-nums text-amber-900 dark:text-amber-200"
-                    />
-                  </If>
                 </View>
-                <AlertDescription class="gap-1 text-xs text-amber-900/85 dark:text-amber-200/85">
-                  <Text class="text-xs text-amber-900/85 dark:text-amber-200/85 select-text">
-                    {notice().reason}
-                  </Text>
-                  <View class="flex-row flex-wrap items-center gap-1.5 pt-0.5">
-                    <Text
-                      testID="timeline-limit-recovery-resume"
-                      class="text-xs font-medium text-amber-950 dark:text-amber-100"
-                    >
-                      {notice().resumeLabel}
-                    </Text>
-                    <If when={notice().countdownLabel !== "" && !notice().readyToResume}>
+              )}
+            </If>
+
+            <If when={limitRecoveryNotice()}>
+              {(notice) => (
+                <Alert
+                  role="status"
+                  testID="timeline-limit-recovery-banner"
+                  icon="clock"
+                  class="mb-4 border-amber-500/35 bg-amber-500/10 py-2.5 text-amber-900 dark:text-amber-200"
+                >
+                  <View class="col-start-2 flex-row flex-wrap items-center gap-1.5">
+                    <AlertTitle
+                      title={notice().title}
+                      class="text-xs font-semibold text-amber-900 dark:text-amber-200"
+                    />
+                    <If when={notice().retryBadge !== null}>
                       <Badge
                         variant="secondary"
-                        testID="timeline-limit-recovery-countdown"
-                        label={notice().countdownLabel}
-                        class="rounded bg-amber-500/20 px-1.5 py-0 text-[11px] font-mono tabular-nums text-amber-950 dark:text-amber-100"
+                        label={notice().retryBadge!}
+                        class="rounded-full bg-amber-500/20 px-1.5 py-0 text-[10px] font-medium tabular-nums text-amber-900 dark:text-amber-200"
                       />
                     </If>
                   </View>
+                  <AlertDescription class="gap-1 text-xs text-amber-900/85 dark:text-amber-200/85">
+                    <Text class="text-xs text-amber-900/85 dark:text-amber-200/85 select-text">
+                      {notice().reason}
+                    </Text>
+                    <View class="flex-row flex-wrap items-center gap-1.5 pt-0.5">
+                      <Text
+                        testID="timeline-limit-recovery-resume"
+                        class="text-xs font-medium text-amber-950 dark:text-amber-100"
+                      >
+                        {notice().resumeLabel}
+                      </Text>
+                      <If when={notice().countdownLabel !== "" && !notice().readyToResume}>
+                        <Badge
+                          variant="secondary"
+                          testID="timeline-limit-recovery-countdown"
+                          label={notice().countdownLabel}
+                          class="rounded bg-amber-500/20 px-1.5 py-0 text-[11px] font-mono tabular-nums text-amber-950 dark:text-amber-100"
+                        />
+                      </If>
+                    </View>
+                  </AlertDescription>
+                </Alert>
+              )}
+            </If>
+
+            <If when={thread()?.status === "interrupted"}>
+              <Alert
+                icon="triangle-alert"
+                class="mb-4 border-amber-500/25 bg-amber-500/10 py-2"
+              >
+                <AlertTitle title="Run interrupted" class="text-xs font-medium text-foreground" />
+                <AlertDescription
+                  description="The previous response stopped before completion. Send a message below to continue."
+                  class="text-xs text-muted-foreground"
+                />
+              </Alert>
+            </If>
+
+            <If
+              when={
+                thread()?.status === "error" &&
+                thread()?.lastError !== null &&
+                (thread()?.lastError ?? "") !== ""
+              }
+            >
+              <Alert
+                variant="destructive"
+                icon="circle-alert"
+                class="mb-4 border-red-500/25 bg-red-500/10 py-2"
+              >
+                <AlertDescription class="text-xs text-red-800 dark:text-red-200">
+                  <Text class="text-xs text-red-800 dark:text-red-200 select-text">
+                    {thread()?.lastError}
+                  </Text>
                 </AlertDescription>
               </Alert>
-            )}
-          </If>
-
-          <If when={thread()?.status === "interrupted"}>
-            <Alert
-              icon="triangle-alert"
-              class="mb-4 border-amber-500/25 bg-amber-500/10 py-2"
-            >
-              <AlertTitle title="Run interrupted" class="text-xs font-medium text-foreground" />
-              <AlertDescription
-                description="The previous response stopped before completion. Send a message below to continue."
-                class="text-xs text-muted-foreground"
-              />
-            </Alert>
-          </If>
-
-          <If
-            when={
-              thread()?.status === "error" &&
-              thread()?.lastError !== null &&
-              (thread()?.lastError ?? "") !== ""
-            }
+            </If>
+          </View>
+        )}
+        empty={() => (
+          <View
+            class={props.embedded === true ? "w-full px-3.5" : "w-full self-center px-5"}
+            style={props.embedded === true ? undefined : { maxWidth: 736 }}
           >
-            <Alert
-              variant="destructive"
-              icon="circle-alert"
-              class="mb-4 border-red-500/25 bg-red-500/10 py-2"
-            >
-              <AlertDescription class="text-xs text-red-800 dark:text-red-200">
-                <Text class="text-xs text-red-800 dark:text-red-200 select-text">
-                  {thread()?.lastError}
-                </Text>
-              </AlertDescription>
-            </Alert>
-          </If>
-
-          <If when={segments().length === 0}>
             <Empty class="py-16">
               <EmptyHeader>
                 <EmptyMedia variant="icon" icon="sparkles" />
@@ -2526,165 +2630,184 @@ export function Timeline(props: TimelineProps) {
                 <EmptyDescription description="Send a message below to begin. Use @ to reference workspace files." />
               </EmptyHeader>
             </Empty>
-          </If>
-
-          <Each of={segments()} key={(seg) => seg.key}>
-            {(seg) => (
-              <View class={seg().spacingClass}>
-                <If when={seg().kind === "work_group"}>
-                  {() => {
-                    const group = computed(
-                      () => seg() as Extract<TimelineSegment, { kind: "work_group" }>,
-                    );
-                    return (
-                      <View
-                        ref={(node) => {
-                          itemRefs().set(group().key, node);
-                        }}
-                        class="gap-2"
-                      >
-                        <WorkGroupView
-                          root={workspaceRoot}
-                          registry={props.registry}
-                          group={group}
-                          expanded={computed(() => expandedWorkGroups()[group().key] === true)}
-                          highlightedItemId={highlightedItemId}
-                          onItemRef={(id, node) => {
-                            itemRefs().set(id, node);
-                          }}
-                          onToggle={() => toggleWorkGroup(group().key)}
+          </View>
+        )}
+        footer={() => (
+          <View style={{ height: props.embedded === true ? 12 : 20 }} />
+        )}
+      >
+        {(seg) => (
+          <View
+            class={props.embedded === true ? "w-full px-3.5" : "w-full self-center px-5"}
+            style={props.embedded === true ? undefined : { maxWidth: 736 }}
+          >
+            <View class={seg().spacingClass}>
+              <If when={seg().kind === "work_group"}>
+                {() => {
+                  const group = computed(
+                    () => seg() as Extract<TimelineSegment, { kind: "work_group" }>,
+                  );
+                  let groupNode: ViewRef | undefined;
+                  effect(() => {
+                    const key = group().key;
+                    const node = groupNode;
+                    if (node === undefined) return;
+                    registerItemRef(key, node);
+                    return () => unregisterItemRef(key, node);
+                  });
+                  return (
+                    <View
+                      ref={(node) => {
+                        groupNode = node;
+                        registerItemRef(group().key, node);
+                      }}
+                      class="gap-2"
+                    >
+                      <WorkGroupView
+                        root={workspaceRoot}
+                        registry={props.registry}
+                        group={group}
+                        expanded={computed(() => expandedWorkGroups()[group().key] === true)}
+                        highlightedItemId={highlightedItemId}
+                        onItemRef={registerItemRef}
+                        onItemUnref={unregisterItemRef}
+                        onToggle={() => toggleWorkGroup(group().key)}
+                        onOpenFile={props.onOpenFile}
+                        onOpenHtmlPreview={(req) => htmlPreview.set(req)}
+                      />
+                    </View>
+                  );
+                }}
+              </If>
+              <If when={seg().kind === "delegation_notifications"}>
+                {() => {
+                  const group = computed(
+                    () =>
+                      seg() as Extract<TimelineSegment, { kind: "delegation_notifications" }>,
+                  );
+                  return (
+                    <DelegationNotificationGroup
+                      folded={computed(() => group().folded === true)}
+                      notifications={computed(() => group().notifications)}
+                      expandedIds={expandedDelegationNotifications}
+                      highlightedItemId={highlightedItemId}
+                      searchMatchSet={searchMatchSet}
+                      activeSearchMatchId={activeSearchMatchId}
+                      onToggle={toggleDelegationNotification}
+                      onOpenThread={openDelegationThread}
+                      canOpenGroup={props.onOpenThread !== undefined}
+                      onItemRef={registerItemRef}
+                      onItemUnref={unregisterItemRef}
+                    />
+                  );
+                }}
+              </If>
+              <If when={seg().kind === "item"}>
+                {() => {
+                  const entry = computed(
+                    () => seg() as Extract<TimelineSegment, { kind: "item" }>,
+                  );
+                  const item = computed(() => entry().item);
+                  let itemNode: ViewRef | undefined;
+                  effect(() => {
+                    const id = item().id;
+                    const node = itemNode;
+                    if (node === undefined) return;
+                    registerItemRef(id, node);
+                    return () => unregisterItemRef(id, node);
+                  });
+                  return (
+                    <View
+                      ref={(node) => {
+                        itemNode = node;
+                        registerItemRef(item().id, node);
+                      }}
+                      class="gap-2 rounded-lg"
+                      classList={{
+                        "ring-1 ring-amber-500/50 bg-amber-500/5":
+                          highlightedItemId() !== item().id &&
+                          searchMatchSet().has(item().id) &&
+                          activeSearchMatchId() !== item().id,
+                        "ring-2 ring-primary/60 bg-amber-500/5":
+                          highlightedItemId() !== item().id &&
+                          activeSearchMatchId() === item().id,
+                        "ring-2 ring-primary/60 bg-primary/5 rounded-xl":
+                          highlightedItemId() === item().id,
+                      }}
+                    >
+                      <If when={isImportContinuation(item())}>
+                        <Marker
+                          variant="separator"
+                          testID="timeline-import-divider"
+                          class="py-1.5 text-xs"
+                        >
+                          <MarkerIcon>
+                            <UiIcon name="gitBranch" class="size-3.5 shrink-0 tint-muted-foreground" />
+                          </MarkerIcon>
+                          <MarkerContent class="flex-row items-center gap-1.5">
+                            <Text class="shrink truncate text-xs text-muted-foreground">{importLabel()}</Text>
+                            <If when={originalThread() !== null}>
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                label="Open original thread"
+                                testID="timeline-import-open"
+                                onPress={openOriginalThread}
+                                class="h-5 px-1.5 text-xs"
+                              />
+                            </If>
+                          </MarkerContent>
+                        </Marker>
+                      </If>
+                      <If when={!isImportContinuation(item())}>
+                        <NonWorkTimelineItem
+                          item={item}
+                          environmentId={computed(() => props.registry.activeEnvironmentId())}
+                          threadId={targetThreadId}
+                          threadInteractionMode={computed(() => thread()?.interactionMode ?? null)}
+                          workspaceRoot={workspaceRoot}
+                          citationJumpKey={computed(() => {
+                            const active = activeCitationExpand();
+                            return active !== null && active.messageId === item().id
+                              ? active.key
+                              : null;
+                          })}
+                          groupedWithPrevious={computed(() => entry().groupedWithPrevious)}
+                          groupedWithNext={computed(() => entry().groupedWithNext)}
+                          isLatestAssistant={computed(() => entry().isLatestAssistant)}
                           onOpenFile={props.onOpenFile}
                           onOpenHtmlPreview={(req) => htmlPreview.set(req)}
+                          onQuoteText={props.onQuoteText}
+                          onQuoteCitation={props.onQuoteCitation}
+                          onJumpToCitation={handleJumpToCitation}
+                          onAssistantSelectionChange={handleAssistantSelectionChange}
+                          onRegisterTextView={registerAssistantTextView}
+                          onUnregisterTextView={unregisterAssistantTextView}
+                          citationHighlight={citationHighlight}
+                          onReadFile={readWorkspaceFile}
+                          onWriteFile={writeWorkspaceFile}
+                          onPlanSaveDialogOpenChange={onPlanSaveDialogOpenChange}
+                          resolveImageSrc={resolveAttachmentImageSrc}
+                          onPreviewAttachment={openAttachmentPreview}
+                          resolveMarkdownImage={resolveMarkdownImage}
+                          onPreviewMarkdownImage={openMarkdownImagePreview}
+                          runsById={runsById}
+                          showFork={canForkItem(item())}
+                          forking={item().runId !== null && forkingRunId() === item().runId}
+                          onFork={() => {
+                            const runId = item().runId;
+                            if (runId !== null) void forkFromRun(runId);
+                          }}
                         />
-                      </View>
-                    );
-                  }}
-                </If>
-                <If when={seg().kind === "delegation_notifications"}>
-                  {() => {
-                    const group = computed(
-                      () =>
-                        seg() as Extract<TimelineSegment, { kind: "delegation_notifications" }>,
-                    );
-                    return (
-                      <DelegationNotificationGroup
-                        folded={group().folded === true}
-                        notifications={computed(() => group().notifications)}
-                        expandedIds={expandedDelegationNotifications}
-                        highlightedItemId={highlightedItemId}
-                        searchMatchSet={searchMatchSet}
-                        activeSearchMatchId={activeSearchMatchId}
-                        onToggle={toggleDelegationNotification}
-                        onOpenThread={openDelegationThread}
-                        canOpenGroup={props.onOpenThread !== undefined}
-                        onItemRef={(id, node) => {
-                          itemRefs().set(id, node);
-                        }}
-                      />
-                    );
-                  }}
-                </If>
-                <If when={seg().kind === "item"}>
-                  {() => {
-                    const entry = computed(
-                      () => seg() as Extract<TimelineSegment, { kind: "item" }>,
-                    );
-                    const item = computed(() => entry().item);
-                    return (
-                      <View
-                        ref={(node) => {
-                          itemRefs().set(item().id, node);
-                        }}
-                        class="gap-2 rounded-lg"
-                        classList={{
-                          "ring-1 ring-amber-500/50 bg-amber-500/5":
-                            highlightedItemId() !== item().id &&
-                            searchMatchSet().has(item().id) &&
-                            activeSearchMatchId() !== item().id,
-                          "ring-2 ring-primary/60 bg-amber-500/5":
-                            highlightedItemId() !== item().id &&
-                            activeSearchMatchId() === item().id,
-                          "ring-2 ring-primary/60 bg-primary/5 rounded-xl":
-                            highlightedItemId() === item().id,
-                        }}
-                      >
-                        <If when={isImportContinuation(item())}>
-                          <Marker
-                            variant="separator"
-                            testID="timeline-import-divider"
-                            class="py-1.5 text-xs"
-                          >
-                            <MarkerIcon>
-                              <UiIcon name="gitBranch" class="size-3.5 shrink-0 tint-muted-foreground" />
-                            </MarkerIcon>
-                            <MarkerContent class="flex-row items-center gap-1.5">
-                              <Text class="shrink truncate text-xs text-muted-foreground">{importLabel()}</Text>
-                              <If when={originalThread() !== null}>
-                                <Button
-                                  variant="ghost"
-                                  size="xs"
-                                  label="Open original thread"
-                                  testID="timeline-import-open"
-                                  onPress={openOriginalThread}
-                                  class="h-5 px-1.5 text-xs"
-                                />
-                              </If>
-                            </MarkerContent>
-                          </Marker>
-                        </If>
-                        <If when={!isImportContinuation(item())}>
-                          <NonWorkTimelineItem
-                            item={item}
-                            environmentId={computed(() => props.registry.activeEnvironmentId())}
-                            threadId={targetThreadId}
-                            threadInteractionMode={computed(() => thread()?.interactionMode ?? null)}
-                            workspaceRoot={workspaceRoot}
-                            citationJumpKey={computed(() => {
-                              const active = activeCitationExpand();
-                              return active !== null && active.messageId === item().id
-                                ? active.key
-                                : null;
-                            })}
-                            groupedWithPrevious={computed(() => entry().groupedWithPrevious)}
-                            groupedWithNext={computed(() => entry().groupedWithNext)}
-                            isLatestAssistant={computed(() => entry().isLatestAssistant)}
-                            onOpenFile={props.onOpenFile}
-                            onOpenHtmlPreview={(req) => htmlPreview.set(req)}
-                            onQuoteText={props.onQuoteText}
-                            onQuoteCitation={props.onQuoteCitation}
-                            onJumpToCitation={handleJumpToCitation}
-                            onAssistantSelectionChange={handleAssistantSelectionChange}
-                            onRegisterTextView={(messageId, segmentIndex, ref) => {
-                              assistantTextViews().set(`${messageId}:${segmentIndex}`, ref);
-                            }}
-                            citationHighlight={citationHighlight}
-                            onReadFile={readWorkspaceFile}
-                            onWriteFile={writeWorkspaceFile}
-                            onPlanSaveDialogOpenChange={onPlanSaveDialogOpenChange}
-                            resolveImageSrc={resolveAttachmentImageSrc}
-                            onPreviewAttachment={openAttachmentPreview}
-                            resolveMarkdownImage={resolveMarkdownImage}
-                            onPreviewMarkdownImage={openMarkdownImagePreview}
-                            runsById={runsById}
-                            showFork={canForkItem(item())}
-                            forking={item().runId !== null && forkingRunId() === item().runId}
-                            onFork={() => {
-                              const runId = item().runId;
-                              if (runId !== null) void forkFromRun(runId);
-                            }}
-                          />
-                        </If>
-                      </View>
-                    );
-                  }}
-                </If>
-              </View>
-            )}
-          </Each>
-
-          <View ref={bottomAnchor} style={{ height: 1 }} />
-        </View>
-      </Scroll>
+                      </If>
+                    </View>
+                  );
+                }}
+              </If>
+            </View>
+          </View>
+        )}
+      </List>
 
       <If when={toolbarSelection()}>
         {(snap) => (
@@ -2789,7 +2912,7 @@ export function Timeline(props: TimelineProps) {
 }
 
 function DelegationNotificationGroup(props: {
-  folded: boolean;
+  folded: Accessor<boolean>;
   notifications: Accessor<readonly TimelineDelegationNotification[]>;
   expandedIds: Accessor<Record<TurnItemId, boolean>>;
   highlightedItemId: Accessor<TurnItemId | null>;
@@ -2799,14 +2922,19 @@ function DelegationNotificationGroup(props: {
   canOpenGroup: boolean;
   onOpenThread: (childThreadId: ThreadId | null) => void;
   onItemRef: (itemId: TurnItemId, node: ViewRef) => void;
+  onItemUnref: (itemId: TurnItemId, node: ViewRef) => void;
 }) {
   const firstId = computed(() => props.notifications()[0]?.id ?? "");
   const compact = computed(() => {
     const rows = props.notifications();
     const parent = rows[0]?.completedParentRunId;
-    return props.folded || (rows.length > 1 && !!parent && rows.every(row => row.completedParentRunId === parent));
+    return props.folded() || (rows.length > 1 && !!parent && rows.every(row => row.completedParentRunId === parent));
   });
   const showRows = signal(false);
+  effect(() => {
+    firstId();
+    showRows.set(false);
+  });
   effect(() => {
     const target = props.activeSearchMatchId() ?? props.highlightedItemId();
     if (target && props.notifications().some(row => row.id === target)) showRows.set(true);
@@ -2817,14 +2945,14 @@ function DelegationNotificationGroup(props: {
       testID={`timeline-delegation-group-${firstId()}`}
       class="gap-0.5 rounded-lg border-border/50 bg-muted/15 p-1 shadow-none"
     >
-      <If when={props.folded || props.notifications().length > 1}>
+      <If when={props.folded() || props.notifications().length > 1}>
         <View class="flex-row items-center gap-1.5 px-1">
           <UiIcon name="bot" class="size-3 shrink-0 tint-muted-foreground" />
           <Text
             testID={`timeline-delegation-group-count-${firstId()}`}
             class="text-[11px] font-medium text-muted-foreground"
           >
-            {props.folded && props.notifications().length === 1
+            {props.folded() && props.notifications().length === 1
               ? props.notifications()[0]?.preview : `${props.notifications().length} agent updates`}
           </Text>
           <If when={compact()}>
@@ -2840,21 +2968,34 @@ function DelegationNotificationGroup(props: {
         </View>
       </If>
       <Each of={visibleRows()} key={(notification) => notification.id}>
-        {(notification) => (
-          <DelegationNotificationRow
-            notification={notification}
-            expanded={computed(() => props.expandedIds()[notification().id] === true)}
-            highlighted={computed(() => props.highlightedItemId() === notification().id)}
-            searchMatch={computed(() => props.searchMatchSet().has(notification().id))}
-            activeSearchMatch={computed(
-              () => props.activeSearchMatchId() === notification().id,
-            )}
-            onToggle={() => props.onToggle(notification().id)}
-            canOpen={props.canOpenGroup || notification().childThreadId !== null}
-            onOpenThread={() => props.onOpenThread(notification().childThreadId)}
-            onRef={(node) => props.onItemRef(notification().id, node)}
-          />
-        )}
+        {(notification) => {
+          let rowNode: ViewRef | undefined;
+          effect(() => {
+            const id = notification().id;
+            const node = rowNode;
+            if (node === undefined) return;
+            props.onItemRef(id, node);
+            return () => props.onItemUnref(id, node);
+          });
+          return (
+            <DelegationNotificationRow
+              notification={notification}
+              expanded={computed(() => props.expandedIds()[notification().id] === true)}
+              highlighted={computed(() => props.highlightedItemId() === notification().id)}
+              searchMatch={computed(() => props.searchMatchSet().has(notification().id))}
+              activeSearchMatch={computed(
+                () => props.activeSearchMatchId() === notification().id,
+              )}
+              onToggle={() => props.onToggle(notification().id)}
+              canOpen={props.canOpenGroup || notification().childThreadId !== null}
+              onOpenThread={() => props.onOpenThread(notification().childThreadId)}
+              onRef={(node) => {
+                rowNode = node;
+                props.onItemRef(notification().id, node);
+              }}
+            />
+          );
+        }}
       </Each>
     </Card>
   );
@@ -2988,6 +3129,7 @@ function WorkGroupView(props: {
   expanded: Accessor<boolean>;
   highlightedItemId: Accessor<TurnItemId | null>;
   onItemRef: (id: TurnItemId, node: ViewRef) => void;
+  onItemUnref: (id: TurnItemId, node: ViewRef) => void;
   onToggle: () => void;
   onOpenFile: ((path: string, line?: number) => void) | undefined;
   onOpenHtmlPreview: (request: HtmlPreviewRequest) => void;
@@ -3046,16 +3188,26 @@ function WorkGroupView(props: {
         </CollapsibleTrigger>
         <CollapsibleContent contentClass="ml-5 mt-1 gap-0.5">
           <Each of={props.group().items} key={(entry) => entry.id}>
-            {(entry) => (
-              <View
-                ref={(node) => {
-                  props.onItemRef(entry().id, node);
-                }}
-                classList={{
-                  "ring-2 ring-primary/60 bg-primary/5 rounded-xl":
-                    props.highlightedItemId() === entry().id,
-                }}
-              >
+            {(entry) => {
+              let entryNode: ViewRef | undefined;
+              effect(() => {
+                const id = entry().id;
+                const node = entryNode;
+                if (node === undefined) return;
+                props.onItemRef(id, node);
+                return () => props.onItemUnref(id, node);
+              });
+              return (
+                <View
+                  ref={(node) => {
+                    entryNode = node;
+                    props.onItemRef(entry().id, node);
+                  }}
+                  classList={{
+                    "ring-2 ring-primary/60 bg-primary/5 rounded-xl":
+                      props.highlightedItemId() === entry().id,
+                  }}
+                >
                 <If when={entry().type === "reasoning"}>
                   <ReasoningRow
                     item={entry as Accessor<ReasoningItem>}
@@ -3073,7 +3225,8 @@ function WorkGroupView(props: {
                   />
                 </If>
               </View>
-            )}
+              );
+            }}
           </Each>
         </CollapsibleContent>
       </Collapsible>
@@ -3106,6 +3259,7 @@ function NonWorkTimelineItem(props: {
     event: TextViewSelectionEvent,
   ) => void;
   onRegisterTextView: (messageId: TurnItemId, segmentIndex: number, ref: TextViewRef) => void;
+  onUnregisterTextView: (messageId: TurnItemId, segmentIndex: number, ref: TextViewRef) => void;
   citationHighlight: Accessor<CitationTextHighlight | null>;
   onReadFile: (path: string) => Promise<FileContent>;
   onWriteFile: (request: FileWriteRequest) => Promise<FileWriteResult>;
@@ -3170,6 +3324,7 @@ function NonWorkTimelineItem(props: {
           onQuoteCitation={props.onQuoteCitation}
           onAssistantSelectionChange={props.onAssistantSelectionChange}
           onRegisterTextView={props.onRegisterTextView}
+          onUnregisterTextView={props.onUnregisterTextView}
           citationHighlight={props.citationHighlight}
           onReadFile={props.onReadFile}
           onWriteFile={props.onWriteFile}
@@ -3297,6 +3452,10 @@ function NonUserPromptRow(props: {
   onPreviewAttachment: (attachment: ChatAttachment, src?: string | null) => void;
 }) {
   const expanded = signal(false);
+  effect(() => {
+    props.item().id;
+    expanded.set(false);
+  });
   const attachments = computed(() => props.item().attachments ?? []);
   const timestampText = computed(() => formatRelativeTimestamp(props.item().createdAt));
 
@@ -3373,6 +3532,10 @@ function UserMessageRow(props: {
   onPreviewAttachment: (attachment: ChatAttachment, src?: string | null) => void;
 }) {
   const hovered = signal(false);
+  effect(() => {
+    props.item().id;
+    hovered.set(false);
+  });
   const attachments = computed(() => props.item().attachments ?? []);
   const author = computed(() => userMessageAuthor(props.item()));
   const timestampText = computed(() => formatRelativeTimestamp(props.item().createdAt));
@@ -3555,6 +3718,7 @@ function AssistantMessageRow(props: {
     event: TextViewSelectionEvent,
   ) => void;
   onRegisterTextView: (messageId: TurnItemId, segmentIndex: number, ref: TextViewRef) => void;
+  onUnregisterTextView: (messageId: TurnItemId, segmentIndex: number, ref: TextViewRef) => void;
   citationHighlight: Accessor<CitationTextHighlight | null>;
   onReadFile: (path: string) => Promise<FileContent>;
   onWriteFile: (request: FileWriteRequest) => Promise<FileWriteResult>;
@@ -3639,6 +3803,14 @@ function AssistantMessageRow(props: {
     }
   };
 
+  effect(() => {
+    props.item().id;
+    hovered.set(false);
+    copied.set(false);
+    copyGeneration += 1;
+    clearCopyResetTimer();
+  });
+
   cleanup(() => {
     disposed = true;
     copyGeneration += 1;
@@ -3719,6 +3891,15 @@ function AssistantMessageRow(props: {
                                 }
                                 return [];
                               });
+                              let currentTv: TextViewRef | undefined;
+                              effect(() => {
+                                const msgId = props.item().id;
+                                const segIdx = idx();
+                                const tv = currentTv;
+                                if (tv === undefined) return;
+                                props.onRegisterTextView(msgId, segIdx, tv);
+                                return () => props.onUnregisterTextView(msgId, segIdx, tv);
+                              });
                               return (
                                 <TimelineMarkdown
                                   markdown={mdSeg().text}
@@ -3733,9 +3914,10 @@ function AssistantMessageRow(props: {
                                   onCopyText={writeTextToBrowserClipboard}
                                   resolveImageUrl={props.resolveMarkdownImage}
                                   onPreviewImage={props.onPreviewMarkdownImage}
-                                  textViewRef={(ref) =>
-                                    props.onRegisterTextView(props.item().id, idx(), ref)
-                                  }
+                                  textViewRef={(ref) => {
+                                    currentTv = ref;
+                                    props.onRegisterTextView(props.item().id, idx(), ref);
+                                  }}
                                   onSelectionChange={(event) =>
                                     props.onAssistantSelectionChange(
                                       props.item().id,
@@ -3873,6 +4055,10 @@ function ReasoningRow(props: {
   onOpenHtmlPreview: (request: HtmlPreviewRequest) => void;
 }) {
   const open = signal(props.item().streaming);
+  effect(() => {
+    props.item().id;
+    open.set(props.item().streaming);
+  });
   const streaming = computed(() => props.item().streaming);
   const preview = computed(() => firstLinePreview(props.item().text, 92));
 
@@ -3927,6 +4113,10 @@ function ToolCallRow(props: {
   onOpenFile: ((path: string, line?: number) => void) | undefined;
 }) {
   const open = signal(false);
+  effect(() => {
+    props.item().id;
+    open.set(false);
+  });
   const excerpt = computed(() => open() && props.expanded() ? fileReadExcerpt(props.item()) : null);
   const inputText = computed(() => formatPayload(props.item().input));
   let outputScroll: ScrollRef | undefined;
