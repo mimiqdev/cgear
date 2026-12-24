@@ -494,6 +494,8 @@ async fn run_peer_pair(data_dir: PathBuf, args: PeerPairArgs) -> anyhow::Result<
         args.label,
         args.max_permission,
         local_label,
+        &[],
+        None,
     )
     .await?;
     if args.json {

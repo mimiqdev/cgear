@@ -35,7 +35,7 @@ use crate::auth::{random_hex, runtime_mode_from_str, runtime_mode_to_str, sha256
 use crate::http_ws::{AppState, extract_bearer_token};
 use crate::peer::{
     PeerForwardHeaders, find_active_peer_by_id_or_env, peer_dispatch_command, peer_get_projects,
-    peer_get_thread_detail,
+    peer_get_thread_detail, record_peer_call_error, record_peer_health,
 };
 
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
@@ -2217,9 +2217,18 @@ impl OrchestratorMcpService {
             .map_err(|e| McpToolError::internal(e.to_string()))?
             .environment_id;
 
-        let projects = peer_get_projects(&self.http_client, &peer_link.peer_base_url, &peer_token)
-            .await
-            .map_err(|err| McpToolError::new("peer_unreachable", err.to_string()))?;
+        let projects =
+            match peer_get_projects(&self.http_client, &peer_link.peer_base_url, &peer_token).await
+            {
+                Ok(projects) => {
+                    let _ = record_peer_health(self.orchestrator.db(), &peer_link.id, true, None);
+                    projects
+                }
+                Err(err) => {
+                    record_peer_call_error(self.orchestrator.db(), &peer_link.id, &err);
+                    return Err(McpToolError::new("peer_unreachable", err.to_string()));
+                }
+            };
         let project = match target_project_id {
             Some(ref requested_pid) => projects
                 .iter()
@@ -2288,7 +2297,7 @@ impl OrchestratorMcpService {
             link_origin: Some(link_origin),
             output_schema: None,
         };
-        let create_receipt = peer_dispatch_command(
+        let create_receipt = match peer_dispatch_command(
             &self.http_client,
             &peer_link.peer_base_url,
             &peer_token,
@@ -2296,7 +2305,16 @@ impl OrchestratorMcpService {
             Some(&forward_headers),
         )
         .await
-        .map_err(|err| McpToolError::new("peer_dispatch_failed", err.to_string()))?;
+        {
+            Ok(receipt) => {
+                let _ = record_peer_health(self.orchestrator.db(), &peer_link.id, true, None);
+                receipt
+            }
+            Err(err) => {
+                record_peer_call_error(self.orchestrator.db(), &peer_link.id, &err);
+                return Err(McpToolError::new("peer_dispatch_failed", err.to_string()));
+            }
+        };
         if create_receipt.status == CommandReceiptStatus::Rejected {
             return Err(McpToolError::new(
                 "orchestration_error",
@@ -2321,7 +2339,7 @@ impl OrchestratorMcpService {
             attachments: Vec::new(),
             output_schema: None,
         };
-        let send_receipt = peer_dispatch_command(
+        let send_receipt = match peer_dispatch_command(
             &self.http_client,
             &peer_link.peer_base_url,
             &peer_token,
@@ -2329,7 +2347,16 @@ impl OrchestratorMcpService {
             Some(&forward_headers),
         )
         .await
-        .map_err(|err| McpToolError::new("peer_dispatch_failed", err.to_string()))?;
+        {
+            Ok(receipt) => {
+                let _ = record_peer_health(self.orchestrator.db(), &peer_link.id, true, None);
+                receipt
+            }
+            Err(err) => {
+                record_peer_call_error(self.orchestrator.db(), &peer_link.id, &err);
+                return Err(McpToolError::new("peer_dispatch_failed", err.to_string()));
+            }
+        };
         if send_receipt.status == CommandReceiptStatus::Rejected {
             return Err(McpToolError::new(
                 "orchestration_error",
@@ -2419,14 +2446,23 @@ impl OrchestratorMcpService {
             find_active_peer_by_id_or_env(&db, remote.target_environment_id.as_str())
                 .map_err(|err| McpToolError::new("peer_unavailable", err.to_string()))?
         };
-        let detail = peer_get_thread_detail(
+        let detail = match peer_get_thread_detail(
             &self.http_client,
             &peer_link.peer_base_url,
             &peer_token,
             remote_thread_id,
         )
         .await
-        .map_err(|err| McpToolError::new("peer_unreachable", err.to_string()))?;
+        {
+            Ok(detail) => {
+                let _ = record_peer_health(self.orchestrator.db(), &peer_link.id, true, None);
+                detail
+            }
+            Err(err) => {
+                record_peer_call_error(self.orchestrator.db(), &peer_link.id, &err);
+                return Err(McpToolError::new("peer_unreachable", err.to_string()));
+            }
+        };
 
         let status = remote
             .remote_run_id
@@ -2661,7 +2697,7 @@ impl OrchestratorMcpService {
             reason,
             hold_queue: None,
         };
-        let receipt = peer_dispatch_command(
+        let receipt = match peer_dispatch_command(
             &self.http_client,
             &peer_link.peer_base_url,
             &peer_token,
@@ -2669,7 +2705,16 @@ impl OrchestratorMcpService {
             Some(&forward_headers),
         )
         .await
-        .map_err(|err| McpToolError::new("peer_dispatch_failed", err.to_string()))?;
+        {
+            Ok(receipt) => {
+                let _ = record_peer_health(self.orchestrator.db(), &peer_link.id, true, None);
+                receipt
+            }
+            Err(err) => {
+                record_peer_call_error(self.orchestrator.db(), &peer_link.id, &err);
+                return Err(McpToolError::new("peer_dispatch_failed", err.to_string()));
+            }
+        };
         if receipt.status == CommandReceiptStatus::Rejected {
             return Err(McpToolError::new(
                 "orchestration_error",

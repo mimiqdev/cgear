@@ -884,6 +884,9 @@ async fn mcp_queue_thread_peer_project_and_worktree_tools() {
             access_token_hint: "tok_hint".to_owned(),
             created_at: IsoDateTime::now(),
             revoked_at: None,
+            last_checked_at: None,
+            last_reachable_at: None,
+            last_error: None,
         };
         PeerStore::insert_peer_link(db.connection(), &link, "secret-raw-token")
             .expect("insert peer link");

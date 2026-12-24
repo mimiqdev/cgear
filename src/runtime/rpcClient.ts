@@ -62,6 +62,7 @@ import type {
   OrchestrationCommand,
   PairingExchangeRequest,
   PairingExchangeResponse,
+  PairPeerLinkRequest,
   PeerLinkId,
   PeerLinkRecord,
   PeerLinkRemoveResult,
@@ -958,14 +959,7 @@ export interface OkResponse {
   ok: true;
 }
 
-export interface PairPeerLinkRequest {
-  host: string;
-  port: number;
-  useTls?: boolean;
-  code: string;
-  label?: string;
-  maxRuntimeMode?: RuntimeMode;
-}
+export type { PairPeerLinkRequest };
 
 export interface HandoffPreviewRequest {
   linkId: PeerLinkId;
@@ -2106,6 +2100,18 @@ export async function pairPeerLink(
     postJsonInit(token, request),
   );
   return expectRecord<PeerLinkRecord>(payload, "peer link pair");
+}
+
+export async function probePeerLink(
+  baseUrl: string,
+  token: string,
+  linkId: PeerLinkId,
+): Promise<PeerLinkRecord> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, `/api/peer-links/${encodeURIComponent(linkId)}/probe`),
+    postJsonInit(token, {}),
+  );
+  return expectRecord<PeerLinkRecord>(payload, "peer link probe");
 }
 
 export async function revokePeerLink(

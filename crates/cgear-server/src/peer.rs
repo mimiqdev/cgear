@@ -10,13 +10,13 @@ use axum::http::{HeaderMap, StatusCode};
 use futures_util::{SinkExt, StreamExt};
 use cgear_contracts::{
     AuthScope, CommandReceipt, EnvironmentDescriptor, EnvironmentId, IsoDateTime,
-    OrchestrationCommand, PROTOCOL_VERSION, PairingExchangeRequest, PairingExchangeResponse,
-    PeerLinkId, PeerLinkRecord, PeerLinkRemoveResult, ProjectShell, RpcError, RuntimeMode, ThreadDetail, ThreadId,
-    WsClientFrame, WsServerFrame, narrow_runtime_mode,
+    OrchestrationCommand, PROTOCOL_VERSION, PairingExchangeRequest,
+    PairingExchangeResponse, PeerLinkId, PeerLinkRecord, PeerLinkRemoveResult, ProjectShell,
+    RpcError, RuntimeMode, ThreadDetail, ThreadId, WsClientFrame, WsServerFrame,
+    narrow_runtime_mode,
 };
 use cgear_core::{Database, PeerStore};
 use rusqlite::OptionalExtension;
-use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -51,19 +51,7 @@ pub struct PeerForwardHeaders {
     pub peer_link_id: String,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PairPeerLinkRequest {
-    pub host: String,
-    pub port: u16,
-    #[serde(default)]
-    pub use_tls: bool,
-    pub code: String,
-    #[serde(default)]
-    pub label: Option<String>,
-    #[serde(default)]
-    pub max_runtime_mode: Option<RuntimeMode>,
-}
+pub use cgear_contracts::PairPeerLinkRequest;
 
 pub fn format_host_for_url(host: &str) -> String {
     let trimmed = host.trim();
@@ -130,6 +118,95 @@ fn is_valid_peer_host(host: &str) -> bool {
     !host.is_empty()
         && !host.chars().any(char::is_whitespace)
         && !host.contains(['/', '?', '#', '@'])
+}
+
+fn normalize_candidate_base_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https", r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        ("http", r)
+    } else {
+        return None;
+    };
+    if rest.is_empty()
+        || rest.chars().any(char::is_whitespace)
+        || rest.contains(['/', '?', '#', '@'])
+    {
+        return None;
+    }
+    Some(format!("{scheme}://{rest}"))
+}
+
+/// Builds a deduplicated candidate base URL list starting with `primary`,
+/// followed by any valid `http://` or `https://` origin entries from `alternate_urls`.
+pub fn build_candidate_base_urls(primary: &str, alternate_urls: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(1 + alternate_urls.len());
+    let mut seen = std::collections::HashSet::new();
+    let push_unique = |raw: &str, out: &mut Vec<String>, seen: &mut std::collections::HashSet<String>| {
+        if let Some(normalized) = normalize_candidate_base_url(raw)
+            && seen.insert(normalized.to_ascii_lowercase())
+        {
+            out.push(normalized);
+        }
+    };
+    push_unique(primary, &mut out, &mut seen);
+    for alt in alternate_urls {
+        push_unique(alt, &mut out, &mut seen);
+    }
+    out
+}
+
+/// Persists reachability health for an active peer link without failing the caller.
+pub fn record_peer_health(
+    db: &std::sync::Mutex<Database>,
+    link_id: &PeerLinkId,
+    reachable: bool,
+    error: Option<&str>,
+) -> Option<PeerLinkRecord> {
+    let now = IsoDateTime::now();
+    let guard = db.lock().ok()?;
+    match PeerStore::record_peer_link_health(guard.connection(), link_id, &now, reachable, error) {
+        Ok(record) => record,
+        Err(err) => {
+            tracing::warn!(link_id = %link_id, ?err, "failed to persist peer link health");
+            None
+        }
+    }
+}
+
+/// Records the outcome of an outbound peer HTTP call on `link_id`.
+///
+/// Transport failures leave `last_reachable_at` unchanged (`reachable = false`),
+/// whereas HTTP rejections prove the peer answered (`reachable = true`) while still
+/// recording `last_error` so the UI surfaces the failure reason.
+pub fn record_peer_call_error(
+    db: &std::sync::Mutex<Database>,
+    link_id: &PeerLinkId,
+    err: &anyhow::Error,
+) {
+    let msg = format!("{err:#}");
+    let peer_answered = msg.contains(" rejected GET /")
+        || msg.contains(" rejected POST /")
+        || msg.contains(" rejected handoff receive");
+    let _ = record_peer_health(db, link_id, peer_answered, Some(&msg));
+}
+
+async fn probe_candidate_environment(
+    client: &PeerHttpClient,
+    candidates: &[String],
+) -> Result<(String, EnvironmentDescriptor)> {
+    let mut errors = Vec::new();
+    for candidate in candidates {
+        match peer_get_environment(client, candidate).await {
+            Ok(descriptor) => return Ok((candidate.clone(), descriptor)),
+            Err(err) => errors.push(format!("{candidate}: {err}")),
+        }
+    }
+    if errors.is_empty() {
+        bail!("no valid peer candidate URLs provided");
+    }
+    bail!("could not reach peer at any candidate URL ({})", errors.join("; "))
 }
 
 fn is_safe_session_id(session_id: &str) -> bool {
@@ -369,8 +446,11 @@ pub fn find_active_peer_by_id_or_env(
     bail!("no active peer link found for environment or link `{target}`")
 }
 
-/// Probes the remote peer's identity, exchanges a single-use pairing code with it,
-/// and atomically stores the resulting `PeerLinkRecord`, raw token, and remote session ID.
+/// Probes the remote peer's identity across `host:port` and any valid `alternate_urls`,
+/// validates `expected_environment_id` before consuming the single-use pairing code,
+/// exchanges the code against the winning URL, and atomically stores the resulting
+/// `PeerLinkRecord`, raw token, remote session ID, and initial reachability health.
+#[allow(clippy::too_many_arguments)]
 pub async fn pair_with_remote(
     client: &PeerHttpClient,
     db: &std::sync::Mutex<Database>,
@@ -381,6 +461,8 @@ pub async fn pair_with_remote(
     label: Option<String>,
     max_runtime_mode: Option<RuntimeMode>,
     local_device_label: String,
+    alternate_urls: &[String],
+    expected_environment_id: Option<&EnvironmentId>,
 ) -> Result<PeerLinkRecord> {
     let host = host.trim();
     if !is_valid_peer_host(host) {
@@ -390,10 +472,19 @@ pub async fn pair_with_remote(
     if code.is_empty() {
         bail!("pairing invite code must not be empty");
     }
-    let base_url = build_base_url(host, port, use_tls);
+    let primary_base_url = build_base_url(host, port, use_tls);
+    let candidates = build_candidate_base_urls(&primary_base_url, alternate_urls);
 
     // Probe peer identity without sending any credentials or consuming the single-use invite code.
-    let probed = peer_get_environment(client, &base_url).await?;
+    let (base_url, probed) = probe_candidate_environment(client, &candidates).await?;
+    if let Some(expected_id) = expected_environment_id.filter(|id| !id.as_str().trim().is_empty())
+        && probed.environment_id != *expected_id
+    {
+        bail!(
+            "peer {base_url} answered as environment `{}` instead of expected `{expected_id}`; pairing code was not exchanged",
+            probed.environment_id
+        );
+    }
     if probed.protocol_version != PROTOCOL_VERSION {
         bail!(
             "peer {base_url} uses protocol version {}, expected {PROTOCOL_VERSION}",
@@ -493,6 +584,7 @@ pub async fn pair_with_remote(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| exchange.environment.name.clone());
 
+    let now = IsoDateTime::now();
     let record = PeerLinkRecord {
         id: PeerLinkId::generate(),
         peer_environment_id: exchange.environment.environment_id,
@@ -500,8 +592,11 @@ pub async fn pair_with_remote(
         peer_base_url: base_url.clone(),
         max_runtime_mode: effective_mode,
         access_token_hint: token_hint(&exchange.access_token),
-        created_at: IsoDateTime::now(),
+        created_at: now.clone(),
         revoked_at: None,
+        last_checked_at: Some(now.clone()),
+        last_reachable_at: Some(now),
+        last_error: None,
     };
 
     let insert_result = {
@@ -707,6 +802,8 @@ pub(crate) async fn post_peer_link_pair(
         req.label,
         req.max_runtime_mode,
         local_label,
+        &req.alternate_urls,
+        req.expected_environment_id.as_ref(),
     )
     .await
     .map_err(|err| {
@@ -718,6 +815,57 @@ pub(crate) async fn post_peer_link_pair(
         )
     })?;
     Ok(Json(record))
+}
+
+pub(crate) async fn post_peer_link_probe(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(link_id): Path<String>,
+) -> ApiResult<PeerLinkRecord> {
+    authenticate_with_scope(&state, &headers, AuthScope::AccessRead)?;
+    let id = PeerLinkId::new(link_id);
+    let record = {
+        let db = state
+            .orchestrator
+            .db()
+            .lock()
+            .expect("database mutex poisoned");
+        let Some(record) = PeerStore::get_peer_link(db.connection(), &id)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+        else {
+            return Err(ApiError::not_found(format!("Peer link {id} not found.")));
+        };
+        if record.revoked_at.is_some() {
+            return Err(ApiError::new(
+                StatusCode::GONE,
+                "peer_link_revoked",
+                format!("Peer link {id} has been revoked."),
+                false,
+            ));
+        }
+        record
+    };
+
+    let (reachable, err_msg) = match peer_get_environment(&state.http_client, &record.peer_base_url).await {
+        Ok(probed) if probed.environment_id == record.peer_environment_id => (true, None),
+        Ok(probed) => (
+            false,
+            Some(format!(
+                "Environment ID mismatch: expected `{}`, got `{}`.",
+                record.peer_environment_id, probed.environment_id
+            )),
+        ),
+        Err(err) => (false, Some(err.to_string())),
+    };
+
+    let updated = record_peer_health(
+        state.orchestrator.db(),
+        &id,
+        reachable,
+        err_msg.as_deref(),
+    )
+    .ok_or_else(|| ApiError::not_found(format!("Peer link {id} not found.")))?;
+    Ok(Json(updated))
 }
 
 enum UnlinkClaim {

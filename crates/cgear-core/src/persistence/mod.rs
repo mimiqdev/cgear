@@ -209,6 +209,9 @@ impl Database {
         Self::ensure_column(&conn, "scheduled_tasks", "workspace_mode", "TEXT")?;
         Self::ensure_column(&conn, "provider_sessions", "model_selection_json", "TEXT")?;
         Self::ensure_column(&conn, "provider_sessions", "cwd", "TEXT")?;
+        Self::ensure_column(&conn, "peer_links", "last_checked_at", "TEXT")?;
+        Self::ensure_column(&conn, "peer_links", "last_reachable_at", "TEXT")?;
+        Self::ensure_column(&conn, "peer_links", "last_error", "TEXT")?;
         Ok(Self { conn })
     }
 

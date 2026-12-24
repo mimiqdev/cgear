@@ -34,8 +34,8 @@ impl PeerStore {
             "INSERT INTO peer_links (
                 id, peer_environment_id, peer_name, peer_base_url,
                 max_runtime_mode, access_token_hint, peer_access_token,
-                created_at, revoked_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                created_at, revoked_at, last_checked_at, last_reachable_at, last_error
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 link.id.as_str(),
                 link.peer_environment_id.as_str(),
@@ -46,6 +46,9 @@ impl PeerStore {
                 peer_access_token,
                 link.created_at.as_str(),
                 link.revoked_at.as_ref().map(IsoDateTime::as_str),
+                link.last_checked_at.as_ref().map(IsoDateTime::as_str),
+                link.last_reachable_at.as_ref().map(IsoDateTime::as_str),
+                link.last_error.as_deref(),
             ],
         )
         .context("failed to insert peer link")?;
@@ -110,7 +113,8 @@ impl PeerStore {
     ) -> Result<Option<PeerLinkRecord>> {
         conn.query_row(
             "SELECT id, peer_environment_id, peer_name, peer_base_url,
-                    max_runtime_mode, access_token_hint, created_at, revoked_at
+                    max_runtime_mode, access_token_hint, created_at, revoked_at,
+                    last_checked_at, last_reachable_at, last_error
              FROM peer_links
              WHERE peer_environment_id = ?1 AND revoked_at IS NULL",
             [peer_environment_id.as_str()],
@@ -126,12 +130,14 @@ impl PeerStore {
     ) -> Result<Vec<PeerLinkRecord>> {
         let sql = if include_revoked {
             "SELECT id, peer_environment_id, peer_name, peer_base_url,
-                    max_runtime_mode, access_token_hint, created_at, revoked_at
+                    max_runtime_mode, access_token_hint, created_at, revoked_at,
+                    last_checked_at, last_reachable_at, last_error
              FROM peer_links
              ORDER BY created_at DESC"
         } else {
             "SELECT id, peer_environment_id, peer_name, peer_base_url,
-                    max_runtime_mode, access_token_hint, created_at, revoked_at
+                    max_runtime_mode, access_token_hint, created_at, revoked_at,
+                    last_checked_at, last_reachable_at, last_error
              FROM peer_links
              WHERE revoked_at IS NULL
              ORDER BY created_at DESC"
@@ -148,7 +154,8 @@ impl PeerStore {
     pub fn get_peer_link(conn: &Connection, id: &PeerLinkId) -> Result<Option<PeerLinkRecord>> {
         conn.query_row(
             "SELECT id, peer_environment_id, peer_name, peer_base_url,
-                    max_runtime_mode, access_token_hint, created_at, revoked_at
+                    max_runtime_mode, access_token_hint, created_at, revoked_at,
+                    last_checked_at, last_reachable_at, last_error
              FROM peer_links
              WHERE id = ?1",
             [id.as_str()],
@@ -165,18 +172,42 @@ impl PeerStore {
         conn.query_row(
             "SELECT id, peer_environment_id, peer_name, peer_base_url,
                     max_runtime_mode, access_token_hint, created_at, revoked_at,
+                    last_checked_at, last_reachable_at, last_error,
                     peer_access_token
              FROM peer_links
              WHERE id = ?1",
             [id.as_str()],
             |row| {
                 let record = map_peer_link_row(row)?;
-                let token: String = row.get(8)?;
+                let token: String = row.get(11)?;
                 Ok((record, token))
             },
         )
         .optional()
         .context("failed to query peer link with token")
+    }
+
+    pub fn record_peer_link_health(
+        conn: &Connection,
+        id: &PeerLinkId,
+        checked_at: &IsoDateTime,
+        reachable: bool,
+        error: Option<&str>,
+    ) -> Result<Option<PeerLinkRecord>> {
+        let updated = conn
+            .execute(
+                "UPDATE peer_links
+                 SET last_checked_at = ?1,
+                     last_reachable_at = CASE WHEN ?2 THEN ?1 ELSE last_reachable_at END,
+                     last_error = ?3
+                 WHERE id = ?4 AND revoked_at IS NULL",
+                params![checked_at.as_str(), reachable, error, id.as_str()],
+            )
+            .context("failed to update peer link health")?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        Self::get_peer_link(conn, id)
     }
 
     pub fn revoke_peer_link(
@@ -406,6 +437,9 @@ fn map_peer_link_row(row: &Row<'_>) -> rusqlite::Result<PeerLinkRecord> {
     let max_runtime_mode: RuntimeMode =
         enum_from_str(&row.get::<_, String>(4)?).map_err(from_sql_err)?;
     let revoked_at: Option<String> = row.get(7)?;
+    let last_checked_at: Option<String> = row.get(8)?;
+    let last_reachable_at: Option<String> = row.get(9)?;
+    let last_error: Option<String> = row.get(10)?;
     Ok(PeerLinkRecord {
         id: PeerLinkId::new(row.get::<_, String>(0)?),
         peer_environment_id: EnvironmentId::new(row.get::<_, String>(1)?),
@@ -415,6 +449,9 @@ fn map_peer_link_row(row: &Row<'_>) -> rusqlite::Result<PeerLinkRecord> {
         access_token_hint: row.get(5)?,
         created_at: IsoDateTime::new(row.get::<_, String>(6)?),
         revoked_at: revoked_at.map(IsoDateTime::new),
+        last_checked_at: last_checked_at.map(IsoDateTime::new),
+        last_reachable_at: last_reachable_at.map(IsoDateTime::new),
+        last_error,
     })
 }
 

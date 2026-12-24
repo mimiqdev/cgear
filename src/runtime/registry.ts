@@ -184,6 +184,7 @@ import {
   gitStackedAction as gitStackedActionHttp,
   listVcsCommits as listVcsCommitsHttp,
   pairPeerLink as pairPeerLinkHttp,
+  probePeerLink as probePeerLinkHttp,
   fetchThreadShell as fetchThreadShellHttp,
   previewThreadHandoff as previewThreadHandoffHttp,
   readRemoteFile as readRemoteFileHttp,
@@ -2819,6 +2820,22 @@ export class ClientRegistry {
       if (record.revokedAt !== undefined && record.revokedAt !== null) {
         connection.supervisor.unsubscribePeerLink(record.id);
       }
+    }
+    return record;
+  }
+
+  async probePeerLink(
+    environmentId: EnvironmentId,
+    linkId: PeerLinkId,
+  ): Promise<PeerLinkRecord> {
+    const connection = this.requireConnection(environmentId);
+    const record = await probePeerLinkHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      linkId,
+    );
+    if (this.connections.get(environmentId) === connection) {
+      connection.store.upsertPeerLink(record);
     }
     return record;
   }
