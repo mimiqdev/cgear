@@ -219,9 +219,12 @@ import {
   type VcsDiffOptions,
 } from "./rpcClient";
 import {
+  createDefaultCredentialStore,
+  migratePlaintextCredentialsToKeychain,
+} from "./keychainCredentialStore";
+import {
   clearDraft as clearPersistedDraft,
   dedupeSavedEnvironments,
-  plaintextCredentialStore,
   draftKey,
   draftPrefix,
   loadDrafts,
@@ -266,7 +269,7 @@ export type OrchestrationCommandInput = WithoutCommandId<OrchestrationCommand> &
 export interface ClientRegistryOptions {
   /** WebSocket path on the target server; defaults to `DEFAULT_WS_PATH`. */
   wsPath?: string;
-  /** Override the default plaintext NSH store. */
+  /** Override the default credential store. */
   credentialStore?: CredentialStore;
 }
 
@@ -530,7 +533,7 @@ export class ClientRegistry {
 
   constructor(options?: ClientRegistryOptions) {
     this.wsPath = options?.wsPath;
-    this.credentialStore = options?.credentialStore ?? plaintextCredentialStore;
+    this.credentialStore = options?.credentialStore ?? createDefaultCredentialStore();
     this.credentialStorageCapability = this.credentialStore.capability;
     this.activeStore = computed(() => {
       this.connectionsRevision();
@@ -551,6 +554,13 @@ export class ClientRegistry {
   }
 
   private async doInit(): Promise<void> {
+    if (this.credentialStore.capability.protection === "os-protected") {
+      try {
+        await migratePlaintextCredentialsToKeychain(this.credentialStore);
+      } catch (error) {
+        console.warn("Failed to migrate plaintext credentials to OS keychain:", error);
+      }
+    }
     const [loadedEnvironments, savedDrafts, savedSelection, savedTheme] = await Promise.all([
       loadEnvironmentRecordsWithCredential(this.credentialStore),
       loadDrafts(),
