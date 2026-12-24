@@ -2058,7 +2058,7 @@ async fn dual_loopback_workspace_handoff_and_failure_boundaries() -> Result<()> 
     let origin = tmp.path().join("origin.git");
     run_git(
         tmp.path(),
-        &["init", "--bare", "-q", &origin.to_string_lossy()],
+        &["init", "--bare", "-q", "-b", "main", &origin.to_string_lossy()],
     );
     let repo_a = tmp.path().join("repo-a");
     let base_sha = init_git_repo(&repo_a);

@@ -1588,6 +1588,7 @@ for line in sys.stdin:
 }
 
 #[tokio::test]
+#[ignore = "requires local agy CLI on PATH"]
 async fn real_agy_version_probe_succeeds() {
     let status = probe_status("agy", &BTreeMap::new()).await;
     assert_eq!(status, ProviderStatus::Ready);
