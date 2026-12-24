@@ -2,17 +2,13 @@ import {
   cleanup,
   computed,
   effect,
-  keymap,
   lifecycle,
-  Scroll,
   signal,
   untracked,
   Text,
   View,
-  type InputRef,
-  type ViewRef,
 } from "nsh";
-import { Input } from "nsh/base";
+import { Combobox, Input, type ComboboxRef } from "nsh/base";
 import {
   Alert,
   AlertDescription,
@@ -20,8 +16,6 @@ import {
   Empty,
   EmptyDescription,
   EmptyHeader,
-  Popover,
-  PopoverContent,
   Separator,
   Spinner,
   Tooltip,
@@ -37,11 +31,12 @@ import type {
 } from "../contracts";
 import { CommandRejectedError, type ClientRegistry } from "../runtime";
 import {
+  BRANCH_COMBOBOX_GROUP,
   branchListQueryKey,
-  branchRefAccessibilityLabel,
   branchRefBadge,
   branchRefKey,
   branchRefUpstreamLabel,
+  buildBranchComboboxItems,
   buildBranchListRequestOptions,
   canRequestBranchLoadMore,
   canSwitchThreadToWorktree,
@@ -49,9 +44,9 @@ import {
   formatBranchLoadError,
   isCurrentLocalBranch,
   mergeBranchSnapshot,
-  moveBranchHighlightIndex,
-  resolveBranchHighlightIndex,
   resolveCurrentBranchName,
+  resolveSelectedBranchKeys,
+  shouldKeepBranchComboboxOpenOnSelect,
   shouldRestoreBranchTriggerFocus,
   sortBranchesForDisplay,
 } from "./branchToolbarLogic";
@@ -80,6 +75,18 @@ const REF_KIND_OPTIONS: ReadonlyArray<{ value: GitRefKind; label: string; testID
   { value: "remote", label: "Remote", testID: "branch-filter-remote" },
 ];
 
+const COMBOBOX_ROOT_CLASS =
+  "h-6 min-w-0 flex-row items-center gap-1 rounded-md px-1.5 text-xs text-muted-foreground transition hover:bg-accent/70 hover:text-foreground focus-within:bg-accent/50 focus-within:text-foreground focus-within:ring-1 focus-within:ring-inset focus-within:ring-ring";
+const COMBOBOX_INPUT_CLASS =
+  "h-6 w-full min-w-0 flex-1 shrink bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground disabled:opacity-50";
+const COMBOBOX_POPUP_CLASS =
+  "w-72 overflow-hidden rounded-lg border border-border/80 bg-popover text-popover-foreground shadow-lg";
+const COMBOBOX_LIST_CLASS = "max-h-[220px] p-1";
+const COMBOBOX_ITEM_CLASS =
+  "group relative flex w-full cursor-default flex-col items-stretch rounded-md px-2 py-1 text-left text-xs font-normal outline-hidden select-none transition hover:bg-accent/60 focus:bg-accent focus:text-foreground selected:bg-accent/60 selected:text-foreground disabled:pointer-events-none disabled:opacity-50";
+const COMBOBOX_GROUP_CLASS = "px-1.5 pb-1 pt-0.5 text-xs font-medium text-muted-foreground";
+const COMBOBOX_FOOTER_CLASS = "flex-col gap-1.5 border-t border-border/60 p-1.5";
+
 export function BranchToolbar(props: BranchToolbarProps) {
   const open = signal(false);
   const branches = signal<GitBranchesSnapshot | null>(null);
@@ -101,8 +108,6 @@ export function BranchToolbar(props: BranchToolbarProps) {
   const failedLoad = signal<FailedBranchLoad | null>(null);
   const searchQuery = signal("");
   const refKind = signal<GitRefKind>("local");
-  const highlightedIndex = signal<number | null>(null);
-  const imeComposing = signal(false);
   const newBranchOpen = signal(false);
   const newBranchName = signal("");
   const worktreeTargets = signal<BranchWorktreeTarget[]>([]);
@@ -112,9 +117,8 @@ export function BranchToolbar(props: BranchToolbarProps) {
   let actionGeneration = 0;
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
   let focusRestoreTimer: ReturnType<typeof setTimeout> | null = null;
-  let triggerRef: ViewRef | null = null;
-  let searchInputRef: InputRef | null = null;
-  const branchRowRefs = new Map<string, ViewRef>();
+  let comboboxRef: ComboboxRef | null = null;
+  let keepOpenForPendingSelect = false;
 
   const clearSearchTimer = () => {
     if (searchTimer !== null) {
@@ -134,10 +138,8 @@ export function BranchToolbar(props: BranchToolbarProps) {
     targetGeneration++;
     clearSearchTimer();
     clearFocusRestoreTimer();
-    branchRowRefs.clear();
     worktreeTargets.set([]);
-    triggerRef = null;
-    searchInputRef = null;
+    comboboxRef = null;
   });
 
   const store = computed(() => props.registry.activeStore());
@@ -218,12 +220,12 @@ export function BranchToolbar(props: BranchToolbarProps) {
     return sortBranchesForDisplay(filtered, currentBranch());
   });
 
-  const activeHighlightIndex = computed(() =>
-    resolveBranchHighlightIndex({
-      requested: highlightedIndex(),
-      branches: branchList(),
-      currentBranch: currentBranch(),
-    }),
+  const comboboxData = computed(() =>
+    buildBranchComboboxItems(branchList(), BRANCH_COMBOBOX_GROUP),
+  );
+
+  const selectedBranchKeys = computed(() =>
+    resolveSelectedBranchKeys(branchList(), currentBranch()),
   );
 
   const hasMoreBranches = computed(
@@ -251,6 +253,11 @@ export function BranchToolbar(props: BranchToolbarProps) {
   const showBranchSwitcher = computed(
     () => activeThread() !== null && hasBranchContext(),
   );
+
+  const comboboxPlaceholder = computed(() => {
+    if (open()) return "Filter branches…";
+    return currentBranch() ?? (loadError() !== null ? "Retry branches" : "Select branch");
+  });
 
   const isCurrentContext = (env: EnvironmentId, tid: ThreadId, epoch: number) =>
     epoch === contextEpoch && environmentId() === env && threadId() === tid;
@@ -289,9 +296,11 @@ export function BranchToolbar(props: BranchToolbarProps) {
         ...buildBranchListRequestOptions({ refKind: kind, query, cursor }),
       });
       if (mine !== generation || !isCurrentContext(env, tid, epoch)) return;
-      if (append && snap.isRepo &&
-          (branches()?.current !== snap.current || branches()?.refsRevision !== snap.refsRevision)) {
-        // A changed ref set or checkout invalidates positional cursors.
+      if (
+        append &&
+        snap.isRepo &&
+        (branches()?.current !== snap.current || branches()?.refsRevision !== snap.refsRevision)
+      ) {
         loadingMore.set(false);
         await loadBranches(env, tid, { refKind: kind, query, showSpinner: true });
         return;
@@ -319,12 +328,11 @@ export function BranchToolbar(props: BranchToolbarProps) {
     contextEpoch += 1;
     actionGeneration += 1;
     generation += 1;
+    keepOpenForPendingSelect = false;
     clearSearchTimer();
     open.set(false);
     searchQuery.set("");
     refKind.set("local");
-    highlightedIndex.set(null);
-    imeComposing.set(false);
     loadingMore.set(false);
     loading.set(false);
     newBranchOpen.set(false);
@@ -337,7 +345,6 @@ export function BranchToolbar(props: BranchToolbarProps) {
     branches.set(null);
     hasGitRepo.set(false);
     busy.set(false);
-    branchRowRefs.clear();
     if (env === null || tid === null) {
       return;
     }
@@ -354,12 +361,19 @@ export function BranchToolbar(props: BranchToolbarProps) {
     const current = store();
     if (!env || !tid || !current || !open() || busy() || newBranchOpen()) return;
     const epoch = contextEpoch;
-    return current.vcsStatusStreams.observeRefs(tid, revision => {
-      if (!isCurrentContext(env, tid, epoch) || current !== store() || !open() ||
-          busy() || newBranchOpen() || imeComposing() || branches()?.refsRevision === revision) return;
+    return current.vcsStatusStreams.observeRefs(tid, (revision) => {
+      if (
+        !isCurrentContext(env, tid, epoch) ||
+        current !== store() ||
+        !open() ||
+        busy() ||
+        newBranchOpen() ||
+        branches()?.refsRevision === revision
+      ) {
+        return;
+      }
       clearSearchTimer();
       loadingMore.set(false);
-      highlightedIndex.set(null);
       void loadBranches(env, tid, { showSpinner: loading() });
     });
   });
@@ -371,67 +385,32 @@ export function BranchToolbar(props: BranchToolbarProps) {
     const env = environmentId();
     const tid = threadId();
     const current = store();
-    if (!env || !tid || !current || !initialized() || busy() || lifecycle() === "background") return;
-    const epoch = contextEpoch;
-    return untracked(() => current.vcsBranchStreams.watch(tid, snapshot => {
-      if (!snapshot || !isCurrentContext(env, tid, epoch) || current !== store() || busy()) return;
-      if (branches()?.isRepo === snapshot.isRepo && currentBranch() === snapshot.current) return;
-      clearSearchTimer();
-      loadingMore.set(false);
-      void loadBranches(env, tid, { showSpinner: loading() });
-    }));
-  });
-
-  effect(() => {
-    if (!open()) return;
-    const timer = setTimeout(() => {
-      if (open()) searchInputRef?.focus();
-    }, 0);
-    cleanup(() => clearTimeout(timer));
-  });
-
-  effect(() => {
-    if (!open()) return;
-    const unbinders = [
-      keymap.bind(
-        "escape",
-        () => handleOpenChange(false, "escape"),
-        { when: "always", overFocused: true, repeat: false },
-      ),
-    ];
-    if (!newBranchOpen()) {
-      unbinders.push(
-        keymap.bind(
-          "down",
-          () => {
-            if (imeComposing()) return;
-            moveHighlight(1);
-          },
-          { when: "always", overFocused: true },
-        ),
-        keymap.bind(
-          "up",
-          () => {
-            if (imeComposing()) return;
-            moveHighlight(-1);
-          },
-          { when: "always", overFocused: true },
-        ),
-      );
+    if (!env || !tid || !current || !initialized() || busy() || lifecycle() === "background") {
+      return;
     }
-    cleanup(() => {
-      for (const unbind of unbinders) unbind();
-    });
+    const epoch = contextEpoch;
+    return untracked(() =>
+      current.vcsBranchStreams.watch(tid, (snapshot) => {
+        if (!snapshot || !isCurrentContext(env, tid, epoch) || current !== store() || busy()) {
+          return;
+        }
+        if (branches()?.isRepo === snapshot.isRepo && currentBranch() === snapshot.current) {
+          return;
+        }
+        clearSearchTimer();
+        loadingMore.set(false);
+        void loadBranches(env, tid, { showSpinner: loading() });
+      }),
+    );
   });
 
   const handleSearchChange = (value: string) => {
-    if (busy()) return;
+    if (busy() || value === searchQuery()) return;
     if (occupied()) {
       clearTarget();
       actionError.set(null);
     }
     searchQuery.set(value);
-    highlightedIndex.set(null);
     loadError.set(null);
     failedLoad.set(null);
     clearSearchTimer();
@@ -450,37 +429,9 @@ export function BranchToolbar(props: BranchToolbarProps) {
     }, 150);
   };
 
-  const moveHighlight = (delta: number) => {
-    const list = branchList();
-    if (list.length === 0) return;
-    const next = moveBranchHighlightIndex(
-      activeHighlightIndex(),
-      delta,
-      list.length,
-    );
-    if (next < 0) return;
-    highlightedIndex.set(next);
-    const branch = list[next];
-    if (branch === undefined) return;
-    const key = branchRefKey(branch);
-    queueMicrotask(() => {
-      if (!open()) return;
-      branchRowRefs.get(key)?.reveal({ vertical: "nearest", animated: false });
-    });
-  };
-
-  const selectHighlightedBranch = () => {
-    if (imeComposing() || busy() || loading() || loadingMore()) return;
-    const list = branchList();
-    const index = activeHighlightIndex();
-    const branch = index >= 0 ? list[index] : undefined;
-    if (branch !== undefined) void switchBranch(branch);
-  };
-
   const handleSelectRefKind = (next: GitRefKind) => {
     if (refKind() === next || busy()) return;
     refKind.set(next);
-    highlightedIndex.set(null);
     clearTarget();
     actionError.set(null);
     loadError.set(null);
@@ -569,6 +520,11 @@ export function BranchToolbar(props: BranchToolbarProps) {
   };
 
   const handleOpenChange = (nextOpen: boolean, reason?: string) => {
+    if (!nextOpen && reason === "select" && keepOpenForPendingSelect) {
+      keepOpenForPendingSelect = false;
+      return;
+    }
+    keepOpenForPendingSelect = false;
     clearSearchTimer();
     if (nextOpen) {
       open.set(true);
@@ -576,8 +532,6 @@ export function BranchToolbar(props: BranchToolbarProps) {
       actionError.set(null);
       loadError.set(null);
       failedLoad.set(null);
-      highlightedIndex.set(null);
-      imeComposing.set(false);
       const env = environmentId();
       const tid = threadId();
       if (env !== null && tid !== null) {
@@ -596,23 +550,17 @@ export function BranchToolbar(props: BranchToolbarProps) {
     newBranchOpen.set(false);
     newBranchName.set("");
     searchQuery.set("");
-    highlightedIndex.set(null);
-    imeComposing.set(false);
     clearTarget();
     actionError.set(null);
     loadError.set(null);
     failedLoad.set(null);
     if (wasOpen && shouldRestoreBranchTriggerFocus(reason)) {
-      const trigger = triggerRef;
+      const ref = comboboxRef;
       clearFocusRestoreTimer();
       focusRestoreTimer = setTimeout(() => {
         focusRestoreTimer = null;
-        if (
-          !open() &&
-          environmentId() === focusEnv &&
-          threadId() === focusTid
-        ) {
-          trigger?.focus();
+        if (!open() && environmentId() === focusEnv && threadId() === focusTid) {
+          ref?.focus();
         }
       }, 0);
     }
@@ -624,9 +572,12 @@ export function BranchToolbar(props: BranchToolbarProps) {
     const path = occupied()?.worktreePath;
     const source = activeThread();
     if (!source || !path || source.workspace?.rootPath === path) return null;
-    const owners = threads().filter(t =>
-      t.id !== source.id && t.projectId === source.projectId && t.archivedAt === null &&
-      t.workspace?.rootPath === path,
+    const owners = threads().filter(
+      (t) =>
+        t.id !== source.id &&
+        t.projectId === source.projectId &&
+        t.archivedAt === null &&
+        t.workspace?.rootPath === path,
     );
     return owners.length === 1 ? owners[0]! : null;
   });
@@ -640,13 +591,21 @@ export function BranchToolbar(props: BranchToolbarProps) {
     const epoch = contextEpoch;
     const token = ++targetGeneration;
     checkingTarget.set(true);
-    const current = () => token === targetGeneration && open() && isCurrentContext(env, tid, epoch);
+    const current = () =>
+      token === targetGeneration && open() && isCurrentContext(env, tid, epoch);
     try {
       const snapshot = await props.registry.listVcsBranches(env, target.id, undefined, {
-        refKind: "local", query: branch.name, cursor: 0, limit: 1,
+        refKind: "local",
+        query: branch.name,
+        cursor: 0,
+        limit: 1,
       });
       if (!current()) return;
-      if (occupiedThread()?.id !== target.id || !snapshot.isRepo || snapshot.current !== branch.name) {
+      if (
+        occupiedThread()?.id !== target.id ||
+        !snapshot.isRepo ||
+        snapshot.current !== branch.name
+      ) {
         clearTarget();
         actionError.set("Worktree changed. Refresh the branch list before opening it.");
         return;
@@ -672,7 +631,9 @@ export function BranchToolbar(props: BranchToolbarProps) {
     if (!branch.isRemote && branch.worktreePath) {
       clearTarget();
       occupied.set(branch);
-      actionError.set(`Already checked out at ${branch.worktreePath}. Refresh if the worktree has moved.`);
+      actionError.set(
+        `Already checked out at ${branch.worktreePath}. Refresh if the worktree has moved.`,
+      );
       return;
     }
     const actionToken = ++actionGeneration;
@@ -700,6 +661,16 @@ export function BranchToolbar(props: BranchToolbarProps) {
         busy.set(false);
       }
     }
+  };
+
+  const handleComboboxChange = (value: string[]) => {
+    if (busy() || loading() || loadingMore()) return;
+    const pickedKey = value[0];
+    if (pickedKey === undefined) return;
+    const branch = comboboxData().byKey.get(pickedKey);
+    if (!branch) return;
+    keepOpenForPendingSelect = shouldKeepBranchComboboxOpenOnSelect(branch, currentBranch());
+    void switchBranch(branch);
   };
 
   const createBranch = async () => {
@@ -739,6 +710,43 @@ export function BranchToolbar(props: BranchToolbarProps) {
         busy.set(false);
       }
     }
+  };
+
+  const renderBranchOption = (key: string) => {
+    const branch = untracked(() => comboboxData().byKey.get(key));
+    if (!branch) return <View class="h-0" />;
+    const badge = () => branchRefBadge(branch, currentBranch());
+    const upstream = () => branchRefUpstreamLabel(branch);
+    const badgeTestID = () =>
+      badge().kind === "current"
+        ? `branch-current-badge-${branch.name}`
+        : `branch-source-badge-${badge().kind}-${branch.name}`;
+    return (
+      <View
+        testID={`branch-toolbar-option-${branch.name}`}
+        class="w-full min-w-0 flex-row items-center gap-1.5"
+      >
+        <UiIcon name="gitBranch" class="size-3 shrink-0 tint-muted-foreground" />
+        <View class="min-w-0 flex-1 flex-col">
+          <Text class="min-w-0 truncate text-xs font-medium text-foreground">
+            {branch.name}
+          </Text>
+          <If when={upstream()}>
+            {(value) => (
+              <Text class="truncate text-[10px] leading-tight text-muted-foreground">
+                {`tracks ${value()}`}
+              </Text>
+            )}
+          </If>
+        </View>
+        <UiBadge
+          label={badge().label}
+          tone={badge().tone}
+          mono={branch.isRemote === true}
+          testID={badgeTestID()}
+        />
+      </View>
+    );
   };
 
   return (
@@ -799,52 +807,153 @@ export function BranchToolbar(props: BranchToolbarProps) {
         </View>
 
         <If when={showBranchSwitcher()}>
-          <Popover
+          <Combobox
+            ref={(el) => {
+              comboboxRef = el;
+            }}
+            items={comboboxData().items}
+            value={selectedBranchKeys()}
             open={open()}
-            onOpenChange={({ open: nextOpen }) =>
-              handleOpenChange(nextOpen, nextOpen ? undefined : "pressOutside")
-            }
-            side="top"
+            query={searchQuery()}
+            filterable={false}
+            loading={loading()}
+            disabled={busy()}
+            placeholder={comboboxPlaceholder()}
+            placement="top"
             align="end"
-            sideOffset={6}
-            trigger={
-              <View
-                ref={(el) => {
-                  triggerRef = el;
-                }}
-                role="button"
-                focusable
-                accessibilityState={{ expanded: open() }}
-                accessibilityLabel={
-                  currentBranch() !== null
-                    ? `Current branch ${currentBranch()}, switch branch`
-                    : "Select branch"
-                }
-                testID="branch-toolbar-trigger"
-                class="h-6 min-w-0 flex-row items-center gap-1 rounded-md px-1.5 text-xs text-muted-foreground transition hover:bg-accent/70 hover:text-foreground active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                style={{ maxWidth: 240 }}
-              >
-                <UiIcon name="gitBranch" class="size-3 shrink-0 tint-muted-foreground" />
-                <Text class="min-w-0 truncate text-xs text-muted-foreground">
-                  {currentBranch() ??
-                    (loadError() !== null ? "Retry branches" : "Select branch")}
-                </Text>
+            offset={6}
+            testID="branch-toolbar-trigger"
+            inputTestID="branch-search"
+            accessibilityLabel={
+              currentBranch() !== null
+                ? `Current branch ${currentBranch()}, switch branch`
+                : "Select branch"
+            }
+            onChange={({ value }) => handleComboboxChange(value)}
+            onQueryChange={({ query }) => handleSearchChange(query)}
+            onOpenChange={({ open: nextOpen, reason }) => handleOpenChange(nextOpen, reason)}
+            class={COMBOBOX_ROOT_CLASS}
+            style={{ maxWidth: 240, minWidth: 112 }}
+            inputClass={COMBOBOX_INPUT_CLASS}
+            popupClass={COMBOBOX_POPUP_CLASS}
+            listClass={COMBOBOX_LIST_CLASS}
+            itemClass={COMBOBOX_ITEM_CLASS}
+            groupClass={COMBOBOX_GROUP_CLASS}
+            footerClass={COMBOBOX_FOOTER_CLASS}
+            prefix={
+              <UiIcon
+                name={open() ? "search" : "gitBranch"}
+                class="size-3 shrink-0 tint-muted-foreground"
+              />
+            }
+            suffix={
+              <If when={open() && searchQuery().trim() !== ""}>
+                <View
+                  role="button"
+                  focusable
+                  accessibilityLabel="Clear branch filter"
+                  onPress={() => handleSearchChange("")}
+                  class="size-4 shrink-0 items-center justify-center rounded-sm transition hover:bg-accent/80 active:opacity-80"
+                >
+                  <UiIcon name="x" class="size-3 shrink-0 tint-muted-foreground" />
+                </View>
+              </If>
+            }
+            triggerButton={
+              <View class="size-4 shrink-0 items-center justify-center rounded-sm">
                 <UiIcon name="chevronDown" class="size-3 shrink-0 tint-muted-foreground" />
               </View>
             }
-          >
-            <PopoverContent class="w-72 overflow-hidden rounded-lg border-border/80 bg-popover p-1.5 text-popover-foreground shadow-lg">
-            <View class="gap-1.5">
-              <View class="flex-row items-center justify-between gap-2 px-1.5 pt-0.5">
-                <View class="flex-row items-center gap-1.5">
-                  <Text class="text-xs font-medium text-muted-foreground">
-                    {loading() ? "Branches · Loading…" : "Branches"}
-                  </Text>
-                  <If when={loading()}>
-                    <Spinner class="size-3 text-muted-foreground" />
-                  </If>
-                </View>
-                <View class="flex-row items-center gap-1">
+            renderGroup={({ title }) => (
+              <View class="flex-row items-center gap-1.5">
+                <Text class="text-xs font-medium text-muted-foreground">
+                  {loading() ? `${title} · Loading…` : title}
+                </Text>
+                <If when={loading()}>
+                  <Spinner class="size-3 text-muted-foreground" />
+                </If>
+              </View>
+            )}
+            renderItem={(entry) => renderBranchOption(entry.value)}
+            empty={
+              <If when={loadError() === null}>
+                <Empty class="gap-1 border-0 py-3">
+                  <EmptyHeader class="gap-0.5">
+                    <EmptyDescription
+                      description={
+                        loading() || branches() === null
+                          ? "Loading branches…"
+                          : "No matching branches."
+                      }
+                      class="text-xs"
+                    />
+                  </EmptyHeader>
+                </Empty>
+              </If>
+            }
+            footer={
+              <View class="flex-col gap-1.5">
+                <If when={loadError() !== null}>
+                  <Alert
+                    variant="destructive"
+                    testID="branch-list-error"
+                    class="flex flex-row items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-2 py-1.5"
+                  >
+                    <AlertDescription
+                      description={loadError() ?? ""}
+                      class="flex flex-1 min-w-0 text-xs leading-relaxed text-red-700 dark:text-red-300"
+                    />
+                    <UiButton
+                      size="xs"
+                      variant="secondary"
+                      label="Retry"
+                      disabled={busy() || loading() || loadingMore()}
+                      onPress={handleRetryLoad}
+                      testID="branch-list-retry"
+                    />
+                  </Alert>
+                </If>
+
+                <If when={hasMoreBranches()}>
+                  <View class="flex-row items-center justify-between gap-2 px-1 py-0.5">
+                    <Text class="text-xs text-muted-foreground">
+                      {`Showing ${branchList().length} of ${Math.max(
+                        branchList().length,
+                        branches()?.totalCount ?? branchList().length,
+                      )}`}
+                    </Text>
+                    <UiButton
+                      size="xs"
+                      variant="ghost"
+                      label={loadingMore() ? "Loading…" : "Load more"}
+                      disabled={!canLoadMoreNow()}
+                      onPress={handleLoadMore}
+                      testID="branch-load-more"
+                    />
+                  </View>
+                </If>
+
+                <If when={actionError() !== null}>
+                  <View testID="branch-action-error">
+                    <UiErrorBanner message={actionError()} />
+                    <If when={occupiedThread() !== null}>
+                      <UiButton
+                        size="xs"
+                        variant="ghost"
+                        label={
+                          checkingTarget()
+                            ? "Checking worktree…"
+                            : `Open thread · ${occupiedThread()?.title ?? ""}`
+                        }
+                        disabled={checkingTarget() || busy() || loading() || loadingMore()}
+                        onPress={() => void openOccupiedThread()}
+                        testID="branch-open-owner"
+                      />
+                    </If>
+                  </View>
+                </If>
+
+                <View class="flex-row items-center justify-between gap-2 px-0.5">
                   <View class="flex-row items-center rounded border border-border/70 p-0.5">
                     <Each of={REF_KIND_OPTIONS} key={(item) => item.value}>
                       {(item) => {
@@ -878,254 +987,67 @@ export function BranchToolbar(props: BranchToolbarProps) {
                     testID="branch-refresh"
                   />
                 </View>
-              </View>
 
-              <View class="flex-row items-center gap-1.5 rounded-md border border-input bg-background px-2">
-                <UiIcon name="search" class="size-3 shrink-0 tint-muted-foreground" />
-                <Input
-                  ref={(el) => {
-                    searchInputRef = el;
-                  }}
-                  value={searchQuery()}
-                  disabled={busy()}
-                  onChange={({ value }) => handleSearchChange(value)}
-                  onCompositionChange={({ composing }) =>
-                    imeComposing.set(composing)
-                  }
-                  onSubmit={() => selectHighlightedBranch()}
-                  placeholder="Filter branches…"
-                  autoFocus
-                  submitBehavior="submit"
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  testID="branch-search"
-                  class="h-7 flex-1 min-w-0 bg-transparent text-xs text-foreground placeholder:text-muted-foreground"
-                />
-                <If when={searchQuery().trim() !== ""}>
-                  <UiIconButton
-                    icon="x"
-                    size="xs"
-                    disabled={busy()}
-                    accessibilityLabel="Clear branch filter"
-                    onPress={() => handleSearchChange("")}
-                  />
-                </If>
-              </View>
+                <Separator class="bg-border/60" />
 
-              <If when={loadError() !== null}>
-                <Alert
-                  variant="destructive"
-                  testID="branch-list-error"
-                  class="flex flex-row items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-2 py-1.5"
-                >
-                  <AlertDescription
-                    description={loadError() ?? ""}
-                    class="flex flex-1 min-w-0 text-xs leading-relaxed text-red-700 dark:text-red-300"
-                  />
-                  <UiButton
-                    size="xs"
-                    variant="secondary"
-                    label="Retry"
-                    disabled={busy() || loading() || loadingMore()}
-                    onPress={handleRetryLoad}
-                    testID="branch-list-retry"
-                  />
-                </Alert>
-              </If>
-
-              <If when={branchList().length === 0 && loadError() === null}>
-                <Empty class="gap-1 border-0 py-3">
-                  <EmptyHeader class="gap-0.5">
-                    <EmptyDescription
-                      description={
-                        loading() || branches() === null
-                          ? "Loading branches…"
-                          : "No matching branches."
-                      }
-                      class="text-xs"
-                    />
-                  </EmptyHeader>
-                </Empty>
-              </If>
-
-              <If when={branchList().length > 0}>
-                <Scroll style={{ maxHeight: 220 }} contentClass="gap-0.5">
-                  <Each
-                    of={branchList()}
-                    key={(branch) => branchRefKey(branch)}
-                  >
-                    {(branch, index) => {
-                      const itemKey = branchRefKey(branch());
-                      const isCurrent = () =>
-                        isCurrentLocalBranch(branch(), currentBranch());
-                      const isHighlighted = () =>
-                        activeHighlightIndex() === index();
-                      const badge = () => branchRefBadge(branch(), currentBranch());
-                      const upstream = () => branchRefUpstreamLabel(branch());
-                      const badgeTestID = () =>
-                        badge().kind === "current"
-                          ? `branch-current-badge-${branch().name}`
-                          : `branch-source-badge-${badge().kind}-${branch().name}`;
-                      return (
-                        <Button
-                          ref={(el) => {
-                            if (el === null || el === undefined) {
-                              branchRowRefs.delete(itemKey);
-                            } else {
-                              branchRowRefs.set(itemKey, el);
-                            }
-                          }}
-                          variant="ghost"
-                          size="sm"
-                          disabled={busy() || loading() || loadingMore()}
-                          accessibilityState={{
-                            selected: isCurrent(),
-                            disabled: busy() || loading() || loadingMore(),
-                          }}
-                          accessibilityLabel={branchRefAccessibilityLabel(
-                            branch(),
-                            currentBranch(),
-                          )}
-                          onPress={() => void switchBranch(branch())}
-                          onMouseEnter={() => highlightedIndex.set(index())}
-                          onFocusIn={() => highlightedIndex.set(index())}
-                          testID={`branch-toolbar-option-${branch().name}`}
-                          class="h-auto min-h-7 w-full flex-row items-center justify-start gap-2 rounded-md px-2 py-1 text-left text-xs font-normal"
-                          classList={{
-                            "bg-accent text-foreground ring-1 ring-inset ring-ring":
-                              isHighlighted(),
-                            "bg-accent/60 text-foreground":
-                              !isHighlighted() && isCurrent(),
-                            "text-foreground/90":
-                              !isHighlighted() && !isCurrent(),
-                          }}
-                        >
-                          <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
-                            <UiIcon
-                              name="gitBranch"
-                              class="size-3 shrink-0 tint-muted-foreground"
-                            />
-                            <View class="min-w-0 flex-1 flex-col">
-                              <Text class="min-w-0 truncate text-xs font-medium">
-                                {branch().name}
-                              </Text>
-                              <If when={upstream()}>
-                                {(value) => (
-                                  <Text class="truncate text-[10px] leading-tight text-muted-foreground">
-                                    {`tracks ${value()}`}
-                                  </Text>
-                                )}
-                              </If>
-                            </View>
-                            <UiBadge
-                              label={badge().label}
-                              tone={badge().tone}
-                              mono={branch().isRemote === true}
-                              testID={badgeTestID()}
-                            />
-                          </View>
-                        </Button>
-                      );
-                    }}
-                  </Each>
-                </Scroll>
-              </If>
-
-              <If when={hasMoreBranches()}>
-                <View class="flex-row items-center justify-between gap-2 px-1.5 py-0.5">
-                  <Text class="text-xs text-muted-foreground">
-                    {`Showing ${branchList().length} of ${Math.max(
-                      branchList().length,
-                      branches()?.totalCount ?? branchList().length,
-                    )}`}
-                  </Text>
-                  <UiButton
-                    size="xs"
+                <If when={!newBranchOpen()}>
+                  <Button
                     variant="ghost"
-                    label={loadingMore() ? "Loading…" : "Load more"}
-                    disabled={!canLoadMoreNow()}
-                    onPress={handleLoadMore}
-                    testID="branch-load-more"
-                  />
-                </View>
-              </If>
-
-              <If when={actionError() !== null}>
-                <View testID="branch-action-error">
-                  <UiErrorBanner message={actionError()} />
-                  <If when={occupiedThread() !== null}>
-                    <UiButton
-                      size="xs"
-                      variant="ghost"
-                      label={checkingTarget() ? "Checking worktree…" : `Open thread · ${occupiedThread()?.title ?? ""}`}
-                      disabled={checkingTarget() || busy() || loading() || loadingMore()}
-                      onPress={() => void openOccupiedThread()}
-                      testID="branch-open-owner"
-                    />
-                  </If>
-                </View>
-              </If>
-
-              <Separator class="my-0.5 bg-border/60" />
-
-              <If when={!newBranchOpen()}>
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  label="New branch"
-                  disabled={busy()}
-                  onPress={() => {
-                    clearTarget();
-                    actionError.set(null);
-                    newBranchOpen.set(true);
-                  }}
-                  leading={
-                    <UiIcon name="plus" class="size-3 shrink-0 tint-muted-foreground" />
-                  }
-                  testID="branch-toolbar-new-toggle"
-                  class="h-7 w-full justify-start gap-1.5 rounded-md px-2 text-xs font-medium text-muted-foreground hover:text-foreground"
-                />
-              </If>
-
-              <If when={newBranchOpen()}>
-                <View class="flex-row items-center gap-1 px-1 py-0.5">
-                  <Input
-                    value={newBranchName()}
-                    disabled={busy()}
-                    onChange={({ value }) => newBranchName.set(value)}
-                    onSubmit={() => void createBranch()}
-                    placeholder="feature/my-branch"
-                    autoFocus
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                    submitBehavior="submit"
-                    testID="branch-toolbar-new-input"
-                    class="h-7 flex-1 min-w-0 rounded-md border border-input bg-background px-2 text-xs font-mono text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-1 focus:ring-ring"
-                  />
-                  <UiButton
                     size="xs"
-                    variant="primary"
-                    label={busy() ? "…" : "Create"}
+                    label="New branch"
                     disabled={busy()}
-                    onPress={() => void createBranch()}
-                    testID="branch-toolbar-new-submit"
-                  />
-                  <UiIconButton
-                    icon="x"
-                    size="xs"
-                    accessibilityLabel="Cancel new branch"
                     onPress={() => {
-                      newBranchOpen.set(false);
-                      newBranchName.set("");
                       clearTarget();
                       actionError.set(null);
+                      newBranchOpen.set(true);
                     }}
+                    leading={
+                      <UiIcon name="plus" class="size-3 shrink-0 tint-muted-foreground" />
+                    }
+                    testID="branch-toolbar-new-toggle"
+                    class="h-7 w-full justify-start gap-1.5 rounded-md px-2 text-xs font-medium text-muted-foreground hover:text-foreground"
                   />
-                </View>
-              </If>
-            </View>
-            </PopoverContent>
-          </Popover>
+                </If>
+
+                <If when={newBranchOpen()}>
+                  <View class="flex-row items-center gap-1 px-0.5 py-0.5">
+                    <Input
+                      value={newBranchName()}
+                      disabled={busy()}
+                      onChange={({ value }) => newBranchName.set(value)}
+                      onSubmit={() => void createBranch()}
+                      placeholder="feature/my-branch"
+                      autoFocus
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      submitBehavior="submit"
+                      testID="branch-toolbar-new-input"
+                      class="h-7 flex-1 min-w-0 rounded-md border border-input bg-background px-2 text-xs font-mono text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-1 focus:ring-ring"
+                    />
+                    <UiButton
+                      size="xs"
+                      variant="primary"
+                      label={busy() ? "…" : "Create"}
+                      disabled={busy()}
+                      onPress={() => void createBranch()}
+                      testID="branch-toolbar-new-submit"
+                    />
+                    <UiIconButton
+                      icon="x"
+                      size="xs"
+                      accessibilityLabel="Cancel new branch"
+                      onPress={() => {
+                        newBranchOpen.set(false);
+                        newBranchName.set("");
+                        clearTarget();
+                        actionError.set(null);
+                      }}
+                    />
+                  </View>
+                </If>
+              </View>
+            }
+          />
         </If>
       </View>
       <Each

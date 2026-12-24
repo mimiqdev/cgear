@@ -1,3 +1,5 @@
+import type { SelectItem } from "nsh/base";
+
 import type { GitBranchInfo, GitBranchesSnapshot, GitRefKind } from "../contracts";
 
 export const BRANCH_PAGE_LIMIT = 50;
@@ -310,4 +312,47 @@ export function canSwitchThreadToWorktree(input: {
     return false;
   }
   return true;
+}
+
+// --- Native NSH Combobox adapter ---
+
+export const BRANCH_COMBOBOX_GROUP = "Branches";
+
+export interface BranchComboboxMappedList {
+  readonly items: SelectItem[];
+  readonly byKey: Map<string, GitBranchInfo>;
+}
+
+export function buildBranchComboboxItems(
+  branches: readonly GitBranchInfo[],
+  group: string | null = BRANCH_COMBOBOX_GROUP,
+): BranchComboboxMappedList {
+  const items: SelectItem[] = [];
+  const byKey = new Map<string, GitBranchInfo>();
+  for (const branch of branches) {
+    const key = branchRefKey(branch);
+    if (byKey.has(key)) continue;
+    byKey.set(key, branch);
+    items.push({
+      value: key,
+      title: branch.name,
+      ...(group !== null ? { group } : {}),
+    });
+  }
+  return { items, byKey };
+}
+
+export function resolveSelectedBranchKeys(
+  branches: readonly GitBranchInfo[],
+  currentBranch: string | null,
+): string[] {
+  const match = branches.find((branch) => isCurrentLocalBranch(branch, currentBranch));
+  return match !== undefined ? [branchRefKey(match)] : [];
+}
+
+export function shouldKeepBranchComboboxOpenOnSelect(
+  branch: Pick<GitBranchInfo, "name" | "isRemote" | "current">,
+  currentBranch: string | null,
+): boolean {
+  return !isCurrentLocalBranch(branch, currentBranch);
 }
