@@ -1187,6 +1187,72 @@ impl PrWatcher {
         })
     }
 
+    /// Suppresses an active watch when the calling thread itself merges or closes the PR,
+    /// preserving `ended_watch` so the background poller does not send a redundant wake.
+    pub fn suppress_watch_on_self_end(
+        &self,
+        orchestrator: &Orchestrator,
+        thread_id: &ThreadId,
+        host: &str,
+        repository: &str,
+        number: u64,
+        updated_info: Option<&PullRequestInfo>,
+    ) -> anyhow::Result<bool> {
+        let now = IsoDateTime::now();
+        let suppressed = {
+            let db = orchestrator
+                .db()
+                .lock()
+                .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
+            let conn = db.connection();
+            let Some(link) =
+                ProjectionStore::get_thread_pull_request(conn, thread_id, host, repository, number)?
+            else {
+                return Ok(false);
+            };
+            if let Some(mut watch) = link.watch {
+                watch.stopped_at = Some(now);
+                watch.checks_pending = Some(false);
+                ProjectionStore::update_thread_pull_request_watch(
+                    conn,
+                    thread_id,
+                    &link.host,
+                    &link.repository,
+                    number,
+                    None,
+                    Some(Some(&watch)),
+                    updated_info,
+                )?;
+                true
+            } else {
+                if let Some(info) = updated_info {
+                    let _ = ProjectionStore::update_thread_pull_request_snapshot(
+                        conn,
+                        thread_id,
+                        &link.host,
+                        &link.repository,
+                        number,
+                        info,
+                    );
+                }
+                false
+            }
+        };
+
+        if suppressed {
+            let key = WatchKey {
+                thread_id: thread_id.as_str().to_owned(),
+                host: host.to_ascii_lowercase(),
+                repository: repository.to_ascii_lowercase(),
+                number,
+            };
+            let mut guard = self.state.lock().expect("pr_watcher mutex poisoned");
+            guard.next_poll_at.remove(&key);
+        }
+
+        Ok(suppressed)
+    }
+
     /// Polls all due SQLite-persisted watches (or all active watches when `force` is true).
     pub async fn poll_once(&self, orchestrator: &Orchestrator, force: bool) -> usize {
         let active = {

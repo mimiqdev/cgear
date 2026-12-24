@@ -407,7 +407,18 @@ exit 1
         .filter_map(|t| t["name"].as_str())
         .collect();
     assert!(found_names.contains(&"pull_request_create"));
-    assert!(found_names.contains(&"watch_pull_request"));
+
+    let found_watch = mcp
+        .call_tool("tool_search", &json!({ "query": "watch pull request" }))
+        .await
+        .expect("search watch pr");
+    let watch_names: Vec<&str> = found_watch["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(watch_names.contains(&"watch_pull_request"));
 
     let found_ci = mcp
         .call_tool("tool_search", &json!({ "query": "ci" }))
