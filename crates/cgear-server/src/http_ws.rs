@@ -61,6 +61,7 @@ pub struct AppState {
     pub(crate) review_previews: crate::workspace_api::ReviewPreviews,
     vcs_streams: crate::vcs_stream::Streams,
     pub web_dir: Option<PathBuf>,
+    pub(crate) web_asset_cache: Arc<std::sync::RwLock<std::collections::HashMap<PathBuf, axum::body::Bytes>>>,
     pub http_client: crate::peer_http::PeerHttpClient,
     pub listen_addr: String,
     pub version: String,
@@ -157,6 +158,7 @@ impl AppState {
             review_previews: Default::default(),
             vcs_streams: Default::default(),
             web_dir: None,
+            web_asset_cache: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
             http_client: build_http_client(),
             listen_addr: listen_addr.to_string(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -1525,11 +1527,35 @@ async fn serve_web_asset(
             }
         }
     };
-    let Ok(bytes) = tokio::fs::read(&resolved).await else {
-        return StatusCode::NOT_FOUND.into_response();
+    let is_html = resolved.extension().and_then(|e| e.to_str()) == Some("html");
+    let bytes: axum::body::Bytes = if !is_html {
+        if let Some(cached) = state
+            .web_asset_cache
+            .read()
+            .ok()
+            .and_then(|cache| cache.get(&resolved).cloned())
+        {
+            cached
+        } else {
+            let Ok(raw) = tokio::fs::read(&resolved).await else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            let shared = axum::body::Bytes::from(raw);
+            if let Ok(mut cache) = state.web_asset_cache.write() {
+                if cache.len() < 256 {
+                    cache.insert(resolved.clone(), shared.clone());
+                }
+            }
+            shared
+        }
+    } else {
+        let Ok(raw) = tokio::fs::read(&resolved).await else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        axum::body::Bytes::from(raw)
     };
     let mime = content_type_for_path(&resolved);
-    let cache_control = if resolved.extension().and_then(|e| e.to_str()) == Some("html") {
+    let cache_control = if is_html {
         "no-cache, no-store, must-revalidate"
     } else {
         "public, max-age=31536000, immutable"

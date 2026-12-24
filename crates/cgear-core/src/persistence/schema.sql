@@ -152,6 +152,12 @@ CREATE INDEX IF NOT EXISTS idx_turn_items_thread_ordinal
 CREATE INDEX IF NOT EXISTS idx_turn_items_run
     ON turn_items(run_id, ordinal ASC);
 
+CREATE INDEX IF NOT EXISTS idx_turn_items_type_thread_ordinal
+    ON turn_items(item_type, thread_id, ordinal DESC);
+
+CREATE INDEX IF NOT EXISTS idx_turn_items_thread_type_ordinal
+    ON turn_items(thread_id, item_type, ordinal DESC);
+
 CREATE TABLE IF NOT EXISTS runtime_requests (
     id TEXT PRIMARY KEY,
     thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,

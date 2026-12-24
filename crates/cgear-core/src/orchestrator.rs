@@ -3689,9 +3689,14 @@ impl Orchestrator {
         delta: String,
         is_reasoning: bool,
     ) -> Result<()> {
-        let thread_exists = {
+        // Fast path: if this thread already has an active streaming buffer, we already verified
+        // it exists (and ThreadDelete clears streaming_buffers), so skip the global SQLite lock
+        // and full ThreadShell JSON deserialization on every streaming token delta.
+        let thread_exists = if self.has_streaming_buffer(&thread_id) {
+            true
+        } else {
             let db = self.db.lock().expect("database mutex poisoned");
-            ProjectionStore::get_thread_shell(db.connection(), &thread_id)?.is_some()
+            ProjectionStore::thread_exists(db.connection(), &thread_id)?
         };
         if !thread_exists {
             self.clear_streaming_buffers(&thread_id);
@@ -3731,6 +3736,14 @@ impl Orchestrator {
         }
         self.record_delta(&thread_id, run_id, item_id, delta, is_reasoning);
         Ok(())
+    }
+
+    fn has_streaming_buffer(&self, thread_id: &ThreadId) -> bool {
+        let buffers = self
+            .streaming_buffers
+            .lock()
+            .expect("streaming_buffers mutex poisoned");
+        buffers.keys().any(|(tid, _)| tid == thread_id)
     }
 
     fn clear_streaming_buffers(&self, thread_id: &ThreadId) {

@@ -403,6 +403,18 @@ impl ProjectionStore {
         Ok(out)
     }
 
+    pub fn thread_exists(conn: &Connection, thread_id: &ThreadId) -> Result<bool> {
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM threads WHERE id = ?1 LIMIT 1",
+                [thread_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("failed to check thread existence")?;
+        Ok(found.is_some())
+    }
+
     pub fn get_thread_shell(
         conn: &Connection,
         thread_id: &ThreadId,
