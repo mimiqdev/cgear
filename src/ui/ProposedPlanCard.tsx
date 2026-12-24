@@ -1,12 +1,30 @@
 import { cleanup, computed, effect, Scroll, signal, Text, View } from "nsh";
-import { Button, Dialog, Input } from "nsh/base";
+import { Dialog, Input } from "nsh/base";
+import {
+  Alert,
+  AlertDescription,
+  AlertTitle,
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+  Field,
+  FieldDescription,
+  FieldLabel,
+  Separator,
+  Spinner,
+  toast,
+} from "nsh-shadcn";
 
 import type { FileContent, FileWriteRequest, FileWriteResult } from "../contracts";
-import { UiIcon, UiIconButton } from "./icons";
+import { UiIconButton } from "./icons";
 import { describeError, formatBytes } from "./logic";
 import type { HtmlPreviewRequest } from "./markdownExtensionsLogic";
 import { TimelineMarkdown, type CopyTextFn } from "./MarkdownExtensions";
-import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
+import { UiBadge } from "./primitives";
 import {
   buildCollapsedProposedPlanPreviewMarkdown,
   buildProposedPlanMarkdownFilename,
@@ -47,6 +65,9 @@ export interface ProposedPlanCardProps {
 }
 
 const MAX_CONFLICT_PREVIEW_CHARS = 1_200;
+
+const SHADCN_INPUT_CLASS =
+  "h-8 w-full min-w-0 rounded-md border border-input bg-transparent px-2.5 py-1 font-mono text-xs text-foreground shadow-xs outline-none transition placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30";
 
 function formatConflictPreview(content: string | null, binary?: boolean): string {
   if (binary === true) return "[Binary file — contents hidden]";
@@ -152,6 +173,7 @@ export function ProposedPlanCard(props: ProposedPlanCardProps) {
         if (disposed || generation !== copyGeneration) return;
         clearCopyTimer();
         copied.set(true);
+        toast.success("Plan copied");
         copyResetTimer = setTimeout(() => {
           copyResetTimer = null;
           if (!disposed) copied.set(false);
@@ -230,6 +252,7 @@ export function ProposedPlanCard(props: ProposedPlanCardProps) {
         return;
       }
       lastSavedPath.set(result.path);
+      toast.success(`Saved plan to ${result.path}`);
       setDialogOpen(false);
     } catch (err) {
       if (!disposed) saveError.set(describeError(err));
@@ -266,6 +289,7 @@ export function ProposedPlanCard(props: ProposedPlanCardProps) {
       }
       saveConflict.set(null);
       lastSavedPath.set(result.path);
+      toast.success(`Overwrote ${result.path}`);
       setDialogOpen(false);
     } catch (err) {
       if (!disposed) saveError.set(describeError(err));
@@ -275,12 +299,12 @@ export function ProposedPlanCard(props: ProposedPlanCardProps) {
   };
 
   return (
-    <View
+    <Card
       testID={`${prefix()}-card`}
-      class="my-1 overflow-hidden rounded-2xl border border-border/80 bg-card/70"
+      class="my-1 gap-0 overflow-hidden rounded-xl border border-border/80 bg-card/70 py-0 shadow-xs"
     >
-      <View class="flex-row flex-wrap items-center justify-between gap-2 border-b border-border/50 bg-muted/25 px-3.5 py-2.5">
-        <View class="min-w-0 flex-1 flex-row items-center gap-2">
+      <View class="flex-row flex-wrap items-center justify-between gap-2 bg-muted/25 px-3 py-2">
+        <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
           <UiBadge label="Plan" tone="accent" testID={`${prefix()}-badge`} />
           <UiBadge
             label={statusMeta().label}
@@ -288,22 +312,31 @@ export function ProposedPlanCard(props: ProposedPlanCardProps) {
             testID={`${prefix()}-status`}
           />
           <If when={isStreaming()}>
-            <UiBadge label="Streaming" tone="info" testID={`${prefix()}-streaming`} />
+            <Badge
+              variant="outline"
+              label="Streaming"
+              testID={`${prefix()}-streaming`}
+              class="gap-1 border-sky-500/25 bg-sky-500/12 px-1.5 py-0.5 text-[11px] font-medium leading-none text-sky-700 dark:border-sky-400/30 dark:text-sky-300"
+            >
+              <Spinner class="size-2.5 text-sky-700 dark:text-sky-300" />
+            </Badge>
           </If>
           <Text
             testID={`${prefix()}-title`}
-            class="min-w-0 flex-1 truncate text-sm font-medium text-foreground select-text"
+            class="min-w-0 flex-1 truncate text-xs font-semibold text-foreground select-text"
           >
             {title()}
           </Text>
         </View>
         <View class="shrink-0 flex-row items-center gap-1">
-          <UiIconButton
+          <Button
+            variant="ghost"
+            size="icon-xs"
             icon={copied() ? "check" : "copy"}
-            size="xs"
             accessibilityLabel={copied() ? "Plan copied" : "Copy plan"}
             onPress={copyPlan}
             testID={`${prefix()}-copy`}
+            class="size-6"
           />
           <If when={props.onQuotePlan !== undefined && props.planMarkdown.trim().length > 0}>
             <UiIconButton
@@ -315,20 +348,23 @@ export function ProposedPlanCard(props: ProposedPlanCardProps) {
             />
           </If>
           <If when={props.onReadFile !== undefined && props.onWriteFile !== undefined}>
-            <UiButton
+            <Button
               size="xs"
-              variant="secondary"
+              variant="outline"
               label="Save"
               accessibilityLabel={saveDisabledReason() ?? "Save plan to workspace"}
               disabled={!canSaveToWorkspace()}
               onPress={openSaveDialog}
               testID={`${prefix()}-save`}
+              class="h-6 px-2 text-xs"
             />
           </If>
         </View>
       </View>
 
-      <View class="px-3.5 py-3">
+      <Separator />
+
+      <CardContent class="gap-2 px-3 py-2.5">
         <If when={props.planMarkdown.trim().length === 0}>
           <Text
             testID={`${prefix()}-empty`}
@@ -337,19 +373,8 @@ export function ProposedPlanCard(props: ProposedPlanCardProps) {
             {isStreaming() ? "Drafting plan…" : "No plan content provided."}
           </Text>
         </If>
-        <If when={props.planMarkdown.trim().length > 0 && isCollapsed()}>
-          <View testID={`${prefix()}-collapsed-body`}>
-            <TimelineMarkdown
-              markdown={collapsedPreview()}
-              streaming={false}
-              compact={props.compact}
-              onLinkPress={props.onLinkPress ?? (() => undefined)}
-              onOpenHtmlPreview={props.onOpenHtmlPreview}
-              onCopyText={props.onCopyText}
-            />
-          </View>
-        </If>
-        <If when={props.planMarkdown.trim().length > 0 && !isCollapsed()}>
+
+        <If when={props.planMarkdown.trim().length > 0 && !canCollapse()}>
           <View testID={`${prefix()}-body`}>
             <TimelineMarkdown
               markdown={displayedBody() !== "" ? displayedBody() : props.planMarkdown}
@@ -362,31 +387,64 @@ export function ProposedPlanCard(props: ProposedPlanCardProps) {
           </View>
         </If>
 
-        <If when={canCollapse()}>
-          <View class="mt-3 flex-row justify-center">
-            <UiButton
-              size="xs"
-              variant="secondary"
-              label={expanded() ? "Collapse plan" : "Expand plan"}
-              accessibilityLabel={expanded() ? "Collapse plan" : "Expand plan"}
-              onPress={() => expanded.update((value) => !value)}
-              testID={`${prefix()}-toggle`}
-            />
-          </View>
+        <If when={props.planMarkdown.trim().length > 0 && canCollapse()}>
+          <Collapsible
+            open={expanded()}
+            onOpenChange={({ open }) => expanded.set(open)}
+            class="gap-2"
+          >
+            <If when={isCollapsed()}>
+              <View testID={`${prefix()}-collapsed-body`}>
+                <TimelineMarkdown
+                  markdown={collapsedPreview()}
+                  streaming={false}
+                  compact={props.compact}
+                  onLinkPress={props.onLinkPress ?? (() => undefined)}
+                  onOpenHtmlPreview={props.onOpenHtmlPreview}
+                  onCopyText={props.onCopyText}
+                />
+              </View>
+            </If>
+            <CollapsibleContent>
+              <View testID={`${prefix()}-body`}>
+                <TimelineMarkdown
+                  markdown={displayedBody() !== "" ? displayedBody() : props.planMarkdown}
+                  streaming={isStreaming()}
+                  compact={props.compact}
+                  onLinkPress={props.onLinkPress ?? (() => undefined)}
+                  onOpenHtmlPreview={props.onOpenHtmlPreview}
+                  onCopyText={props.onCopyText}
+                />
+              </View>
+            </CollapsibleContent>
+            <View class="flex-row justify-center pt-0.5">
+              <CollapsibleTrigger
+                variant="outline"
+                size="xs"
+                icon={expanded() ? "chevron-up" : "chevron-down"}
+                label={expanded() ? "Collapse plan" : "Expand plan"}
+                accessibilityLabel={expanded() ? "Collapse plan" : "Expand plan"}
+                testID={`${prefix()}-toggle`}
+                class="h-6 px-2.5 text-xs"
+              />
+            </View>
+          </Collapsible>
         </If>
 
         <If when={lastSavedPath() !== null}>
-          <View
+          <Alert
+            variant="default"
+            icon="circle-check"
             testID={`${prefix()}-saved-banner`}
-            class="mt-2.5 flex-row items-center gap-1.5 rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-1.5"
+            class="flex-row items-center gap-1.5 border-emerald-500/25 bg-emerald-500/10 px-2.5 py-1.5"
           >
-            <UiIcon name="check" class="size-3 shrink-0 tint-emerald-600 dark:tint-emerald-400" />
-            <Text class="min-w-0 flex-1 truncate font-mono text-xs text-emerald-800 dark:text-emerald-200">
-              {`Saved to ${lastSavedPath()}`}
-            </Text>
-          </View>
+            <AlertDescription
+              description={`Saved to ${lastSavedPath()}`}
+              class="min-w-0 flex-1 truncate font-mono text-xs text-emerald-800 dark:text-emerald-200"
+            />
+          </Alert>
         </If>
-      </View>
+      </CardContent>
 
       <Dialog
         open={saveDialogOpen()}
@@ -403,9 +461,9 @@ export function ProposedPlanCard(props: ProposedPlanCardProps) {
         class="m-auto w-full max-w-xl overflow-hidden rounded-xl border border-border/80 bg-popover text-popover-foreground shadow-2xl"
       >
         <View class="gap-3 p-4">
-          <View class="flex-row items-start justify-between gap-2 border-b border-border/60 pb-2.5">
+          <View class="flex-row items-start justify-between gap-2">
             <View class="min-w-0 flex-1 gap-0.5">
-              <Text class="text-sm font-medium text-foreground">Save plan to workspace</Text>
+              <Text class="text-sm font-semibold text-foreground">Save plan to workspace</Text>
               <Text class="truncate font-mono text-xs text-muted-foreground">
                 {props.workspaceRoot !== null &&
                 props.workspaceRoot !== undefined &&
@@ -414,18 +472,22 @@ export function ProposedPlanCard(props: ProposedPlanCardProps) {
                   : "Enter a path relative to the thread workspace root"}
               </Text>
             </View>
-            <UiIconButton
+            <Button
+              variant="ghost"
+              size="icon-xs"
               icon="x"
-              size="sm"
               accessibilityLabel="Close save plan dialog"
               disabled={saving()}
               onPress={closeSaveDialog}
               testID={`${prefix()}-save-close`}
+              class="size-7"
             />
           </View>
 
-          <View class="gap-1.5">
-            <Text class="text-xs font-medium text-foreground">Workspace path</Text>
+          <Separator />
+
+          <Field class="gap-1.5">
+            <FieldLabel label="Workspace path" class="text-xs font-medium text-foreground" />
             <Input
               value={savePath()}
               onChange={({ value }) => {
@@ -442,92 +504,115 @@ export function ProposedPlanCard(props: ProposedPlanCardProps) {
               disabled={saving()}
               submitBehavior="submit"
               testID={`${prefix()}-save-path-input`}
-              class="h-8 rounded-md border border-border/80 bg-background px-2.5 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-1 focus:ring-ring"
+              class={SHADCN_INPUT_CLASS}
             />
-          </View>
+            <FieldDescription
+              label="Markdown export will be written relative to the workspace root."
+              class="text-xs text-muted-foreground"
+            />
+          </Field>
 
           <If when={saveError() !== null}>
-            <View testID={`${prefix()}-save-error`}>
-              <UiErrorBanner message={saveError()} tone="error" />
-            </View>
+            <Alert variant="destructive" icon="circle-alert" testID={`${prefix()}-save-error`}>
+              <AlertDescription description={saveError() ?? ""} class="text-xs" />
+            </Alert>
           </If>
 
           <If when={saveConflict()}>
             {(conflict) => (
-              <View
+              <Alert
+                variant="default"
+                icon="triangle-alert"
                 testID={`${prefix()}-save-conflict`}
-                class="gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 p-3"
+                class="gap-2 border-amber-500/35 bg-amber-500/10 p-3"
               >
-                <View class="flex-row items-center gap-2">
-                  <UiIcon name="alertCircle" class="size-3.5 shrink-0 tint-amber-700 dark:tint-amber-300" />
-                  <Text class="flex-1 text-xs font-medium text-amber-900 dark:text-amber-200">
-                    {conflict().diskContent === null
-                      ? "Cannot review the current file. Choose another path or reopen Save."
+                <AlertTitle
+                  title={
+                    conflict().diskContent === null
+                      ? "Cannot review current file"
                       : conflict().reason === "changed"
-                      ? `File changed on disk: ${conflict().path}. Review before overwriting.`
-                      : `File already exists: ${conflict().path}. Confirm to overwrite it.`}
-                  </Text>
-                </View>
-                <Text class="font-mono text-xs text-muted-foreground">
-                  {conflict().sizeBytes !== undefined
-                    ? `Current size: ${formatBytes(conflict().sizeBytes ?? 0)} · sha256 ${conflict().sha256.slice(0, 12)}`
-                    : `sha256 ${conflict().sha256.slice(0, 12)}`}
-                </Text>
-                <If
-                  when={
-                    conflict().binary === true || conflict().diskContent !== null
+                        ? "File changed on disk"
+                        : "File already exists"
                   }
-                >
-                  <Scroll
-                    class="max-h-40 rounded-md border border-border/60 bg-background/80 p-2"
-                    style={{ height: 112 }}
+                  class="text-xs font-semibold text-amber-900 dark:text-amber-200"
+                />
+                <AlertDescription
+                  description={
+                    conflict().diskContent === null
+                      ? "Choose another path or reopen Save."
+                      : conflict().reason === "changed"
+                        ? `${conflict().path} changed on disk. Review before overwriting.`
+                        : `${conflict().path} already exists. Confirm to overwrite it.`
+                  }
+                  class="text-xs text-amber-900/90 dark:text-amber-200/90"
+                />
+                <View class="mt-2 gap-1.5">
+                  <Text class="font-mono text-[11px] text-muted-foreground">
+                    {conflict().sizeBytes !== undefined
+                      ? `Current size: ${formatBytes(conflict().sizeBytes ?? 0)} · sha256 ${conflict().sha256.slice(0, 12)}`
+                      : `sha256 ${conflict().sha256.slice(0, 12)}`}
+                  </Text>
+                  <If
+                    when={
+                      conflict().binary === true || conflict().diskContent !== null
+                    }
                   >
-                    <Text
-                      testID={`${prefix()}-save-conflict-preview`}
-                      class="font-mono text-xs leading-relaxed text-foreground select-text"
+                    <Scroll
+                      class="max-h-40 rounded-md border border-border/60 bg-background/80 p-2"
+                      style={{ height: 112 }}
                     >
-                      {formatConflictPreview(conflict().diskContent, conflict().binary)}
-                    </Text>
-                  </Scroll>
-                </If>
-              </View>
+                      <Text
+                        testID={`${prefix()}-save-conflict-preview`}
+                        class="font-mono text-xs leading-relaxed text-foreground select-text"
+                      >
+                        {formatConflictPreview(conflict().diskContent, conflict().binary)}
+                      </Text>
+                    </Scroll>
+                  </If>
+                </View>
+              </Alert>
             )}
           </If>
 
-          <View class="flex-row items-center justify-end gap-2 border-t border-border/60 pt-2.5">
+          <Separator />
+
+          <View class="flex-row items-center justify-end gap-2">
             <Button
+              variant="outline"
+              size="sm"
+              label="Cancel"
               disabled={saving()}
               onPress={closeSaveDialog}
               testID={`${prefix()}-save-cancel`}
-              class="h-7 items-center justify-center rounded-md border border-border/70 bg-background px-2.5 text-xs font-medium text-foreground hover:bg-accent/80 disabled:opacity-40"
-            >
-              <Text class="text-xs font-medium text-foreground">Cancel</Text>
-            </Button>
+              class="h-7 px-2.5 text-xs"
+            />
             <If when={saveConflict() !== null}>
-              <UiButton
+              <Button
                 size="sm"
-                variant="danger"
+                variant="destructive"
                 label={saving() ? "Overwriting…" : "Overwrite file"}
-                busy={saving()}
                 disabled={saving() || saveConflict()?.diskContent == null}
                 onPress={() => void confirmOverwrite()}
                 testID={`${prefix()}-save-overwrite`}
+                class="h-7 gap-1.5 px-2.5 text-xs"
+                leading={saving() ? <Spinner class="size-3" /> : undefined}
               />
             </If>
             <If when={saveConflict() === null}>
-              <UiButton
+              <Button
                 size="sm"
-                variant="primary"
+                variant="default"
                 label={saving() ? "Saving…" : "Save"}
-                busy={saving()}
                 disabled={saving() || !canSaveToWorkspace()}
                 onPress={() => void handleSave()}
                 testID={`${prefix()}-save-submit`}
+                class="h-7 gap-1.5 px-2.5 text-xs"
+                leading={saving() ? <Spinner class="size-3" /> : undefined}
               />
             </If>
           </View>
         </View>
       </Dialog>
-    </View>
+    </Card>
   );
 }
