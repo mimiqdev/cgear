@@ -200,6 +200,7 @@ export function MarkdownCodeBlock(props: MarkdownCodeBlockProps) {
             trigger={
               <UiIconButton
                 icon={copied() ? "check" : "copy"}
+                iconMotion={copied() ? "pop" : undefined}
                 size="xs"
                 accessibilityLabel={copied() ? "Copied code" : "Copy code"}
                 onPress={() => copy(meta().codeForCopy)}
@@ -546,6 +547,7 @@ export function HtmlPreviewDialog(props: HtmlPreviewDialogProps) {
                     trigger={
                       <UiIconButton
                         icon={copied() ? "check" : "copy"}
+                        iconMotion={copied() ? "pop" : undefined}
                         size="sm"
                         accessibilityLabel={copied() ? "Copied HTML source" : "Copy HTML source"}
                         onPress={() => copy(req().code)}
