@@ -1,15 +1,12 @@
 import { WorktreeBaseDialog, type WorktreeTarget } from "./WorktreeBaseDialog";
 import { onEnvironmentForgotten } from "../runtime/storage";
 import type { Accessor, ViewRef, PressEvent } from "nsh";
-import { cleanup, computed, effect, keymap, Scroll, setColorScheme, signal, Text, View } from "nsh";
+import { cleanup, computed, effect, keymap, List, Scroll, setColorScheme, signal, Text, View } from "nsh";
 import { ContextMenu, Input, Popover } from "nsh/base";
 import {
   Badge,
   Button,
   Card,
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
   Dialog,
   DialogContent,
   DialogDescription,
@@ -87,7 +84,6 @@ import {
   buildCrossGroupSameTitleHints,
   buildGroupedThreadRows,
   buildSidebarProjectGroups,
-  buildSidebarThreadRows,
   ensureManualOrderSeeded,
   isPinnedThread,
   loadSidebarOrganizationPreferences,
@@ -108,6 +104,11 @@ import {
   type SidebarThreadListMode,
   type WebStorageLike,
 } from "./sidebarOrganization";
+import {
+  buildSidebarListRows,
+  type SidebarListEnvironmentInput,
+  type SidebarListRow,
+} from "./sidebarListRows";
 import {
   getVisibleUnifiedEntries,
   loadSettledShelfExpanded,
@@ -1969,32 +1970,54 @@ export function Sidebar(props: SidebarProps) {
     return () => unbind();
   });
 
-  const renderUnifiedRow = (item: Accessor<UnifiedThreadEntry>) => {
-    const row = computed<ThreadTreeRow>(() => ({
-      thread: item().thread,
-      depth: 0,
-      childCount: 0,
-    }));
-    return (
-      <ThreadRow
-        registry={props.registry}
-        environmentId={item().environmentId}
-        environmentName={item().environmentName}
-        environmentLabel={entries().length > 1 ? item().environmentName : undefined}
-        projectLabel={computed(() =>
-          showProjectBadge() && item().projectTitle !== ""
-            ? item().projectTitle
-            : undefined,
-        )}
-        inset="unified"
-        scopeKey={item().scopeKey}
-        row={row}
-        runningSubagentCount={item().runningSubagentCount}
-        selection={selectionContext}
-        snooze={snoozeContext}
-        onOpenSideChat={props.onOpenSideChat}
-      />
-    );
+  const sidebarListRows = computed<SidebarListRow[]>(() => {
+    const activeEnvId = props.registry.activeEnvironmentId();
+    const mapEnv = (entry: ReturnType<typeof entries>[number]): SidebarListEnvironmentInput => ({
+      environmentId: entry.environmentId,
+      displayName: entry.saved.displayName,
+      hostPort: formatHostPort(entry.saved),
+      connectionState: entry.store.connectionState(),
+      isActiveEnvironment: activeEnvId === entry.environmentId,
+      projects: entry.store.projects(),
+    });
+    const scoped = effectiveScopedProject();
+    return buildSidebarListRows({
+      environments: entries().map(mapEnv),
+      visibleEnvironments: visibleEntries().map(mapEnv),
+      allProjectCount: allProjectEntries().length,
+      isUnifiedMode: isUnifiedMode(),
+      orgPrefs: orgPrefs(),
+      searchQuery: searchQuery(),
+      threadFilter: threadFilter(),
+      scopedProject:
+        scoped !== null
+          ? { environmentId: scoped.environmentId, projectId: scoped.project.id }
+          : null,
+      showProjectBadge: showProjectBadge(),
+      hasNewThreadTarget: newThreadTarget() !== null,
+      defaultEnvId: defaultEnvId(),
+      unifiedSections: unifiedSections(),
+      unifiedSnoozedExpanded: unifiedSnoozedExpanded(),
+      unifiedSettledExpanded: unifiedSettledExpanded(),
+      visibleProjectGroups: visibleProjectGroups(),
+      visibleGroupKeyRows: visibleGroupKeyRows(),
+      threadsByEnv: listedThreadsByEnv(),
+      collapsedProjects: collapsedProjects(),
+      snoozedKeys: effectiveSnoozedKeys(),
+      showBottomSnoozedShelf: showSnoozedShelf(),
+      bottomSnoozedExpanded: snoozeState().shelfExpanded,
+      snoozedShelfEntries: snoozedShelfEntries(),
+    });
+  });
+
+  const openEnvAddProject = (environmentId: EnvironmentId, triggerRef?: ViewRef | null) => {
+    if (addProjectEnvId() === environmentId) {
+      addProjectEnvId.set(null);
+      return;
+    }
+    lastAddProjectTrigger = triggerRef ?? headerAddProjectRef;
+    addProjectInitialMode.set("path");
+    addProjectEnvId.set(environmentId);
   };
 
   return (
@@ -2871,355 +2894,460 @@ export function Sidebar(props: SidebarProps) {
         )}
       </If>
 
-      <Scroll class="flex-1 min-h-0" contentClass="px-2 py-1 gap-2">
-        <UiErrorBanner message={sidebarError()} />
+      <If when={sidebarError() !== null}>
+        <View class="shrink-0 px-2 pt-1">
+          <UiErrorBanner message={sidebarError()} />
+        </View>
+      </If>
 
-        <If when={entries().length === 0}>
-          <Empty class="border-0 px-2 py-6">
-            <EmptyHeader>
-              <EmptyMedia variant="icon">
-                <UiIcon name="server" class="size-5 shrink-0 tint-muted-foreground" />
-              </EmptyMedia>
-              <EmptyTitle title="No server paired" class="text-xs font-medium" />
-              <EmptyDescription
-                description="Pair a direct-IP cgear-server to load projects and threads."
-                class="text-xs"
-              />
-            </EmptyHeader>
-            <EmptyContent>
-              <UiButton
-                size="xs"
-                variant="secondary"
-                label="Pair server"
-                onPress={props.onOpenPairing}
-              />
-            </EmptyContent>
-          </Empty>
-        </If>
+      <List
+        class="flex-1 min-h-0"
+        contentStyle={{ paddingHorizontal: 8, paddingVertical: 4, alignItems: "stretch" }}
+        each={sidebarListRows()}
+        keyExtractor={(row) => row.key}
+        estimatedItemSize={38}
+        testID="sidebar-list"
+      >
+        {(row) => (
+          <View class="w-full pb-0.5">
+            <If when={row().kind === "empty_no_server"}>
+              <Empty class="border-0 px-2 py-6">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon">
+                    <UiIcon name="server" class="size-5 shrink-0 tint-muted-foreground" />
+                  </EmptyMedia>
+                  <EmptyTitle title="No server paired" class="text-xs font-medium" />
+                  <EmptyDescription
+                    description="Pair a direct-IP cgear-server to load projects and threads."
+                    class="text-xs"
+                  />
+                </EmptyHeader>
+                <EmptyContent>
+                  <UiButton
+                    size="xs"
+                    variant="secondary"
+                    label="Pair server"
+                    onPress={props.onOpenPairing}
+                  />
+                </EmptyContent>
+              </Empty>
+            </If>
 
-        <If when={isUnifiedMode() && entries().length > 0}>
-          <If when={allProjectEntries().length === 0}>
-            <View class="gap-2 px-2 py-2" testID="sidebar-empty-projects">
-              <Each of={entries()} key={(entry) => entry.environmentId}>
-                {(entry) => (
-                  <View class="gap-0.5 rounded-md px-1 py-1">
-                    <View class="flex-row items-center gap-1.5 min-w-0">
-                      <View
-                        class="size-2 shrink-0 rounded-full"
-                        classList={connectionDotClass(entry().store.connectionState())}
-                      />
-                      <Text class="flex-1 min-w-0 truncate text-xs font-medium text-sidebar-foreground">
-                        {entry().saved.displayName}
+            <If when={row().kind === "empty_projects"}>
+              {() => {
+                const emptyRow = computed(
+                  () => row() as Extract<SidebarListRow, { kind: "empty_projects" }>,
+                );
+                return (
+                  <View class="gap-2 px-2 py-2" testID="sidebar-empty-projects">
+                    <Each of={emptyRow().environments} key={(env) => env.environmentId}>
+                      {(env) => (
+                        <View class="gap-0.5 rounded-md px-1 py-1">
+                          <View class="flex-row items-center gap-1.5 min-w-0">
+                            <View
+                              class="size-2 shrink-0 rounded-full"
+                              classList={connectionDotClass(env().connectionState)}
+                            />
+                            <Text class="flex-1 min-w-0 truncate text-xs font-medium text-sidebar-foreground">
+                              {env().displayName}
+                            </Text>
+                          </View>
+                          <Text class="truncate pl-3.5 text-[11px] font-mono text-muted-foreground/75">
+                            {env().hostPort}
+                          </Text>
+                        </View>
+                      )}
+                    </Each>
+                    <View class="gap-0.5 px-1">
+                      <Text class="text-xs font-medium text-sidebar-foreground">No projects yet</Text>
+                      <Text class="text-xs text-muted-foreground">
+                        Add a workspace directory to start a thread.
                       </Text>
                     </View>
-                    <Text class="truncate pl-3.5 text-[11px] font-mono text-muted-foreground/75">
-                      {formatHostPort(entry().saved)}
+                    <View class="flex-row items-center gap-1.5 px-1">
+                      <UiButton
+                        size="xs"
+                        variant="secondary"
+                        label="Add project"
+                        accessibilityLabel="Add project"
+                        disabled={!emptyRow().canAddProject}
+                        onPress={() => openAddProjectDialog(undefined, "path", headerAddProjectRef)}
+                        testID="sidebar-empty-add-project"
+                      />
+                    </View>
+                  </View>
+                );
+              }}
+            </If>
+
+            <If when={row().kind === "section_header"}>
+              {() => {
+                const header = computed(
+                  () => row() as Extract<SidebarListRow, { kind: "section_header" }>,
+                );
+                return (
+                  <View
+                    testID={header().testID}
+                    class="h-6 flex-row items-center gap-1.5 px-2"
+                    classList={{ "pt-1.5": header().topPadding }}
+                  >
+                    <If when={header().icon === "pin"}>
+                      <UiIcon name="pin" class="size-3 shrink-0 tint-muted-foreground" />
+                    </If>
+                    <Text class="text-[11px] font-medium text-muted-foreground">
+                      {header().label}
                     </Text>
                   </View>
-                )}
-              </Each>
-              <View class="gap-0.5 px-1">
-                <Text class="text-xs font-medium text-sidebar-foreground">No projects yet</Text>
-                <Text class="text-xs text-muted-foreground">
-                  Add a workspace directory to start a thread.
-                </Text>
-              </View>
-              <View class="flex-row items-center gap-1.5 px-1">
-                <UiButton
-                  size="xs"
-                  variant="secondary"
-                  label="Add project"
-                  accessibilityLabel="Add project"
-                  disabled={defaultEnvId() === null}
-                  onPress={() => openAddProjectDialog(undefined, "path", headerAddProjectRef)}
-                  testID="sidebar-empty-add-project"
-                />
-              </View>
-            </View>
-          </If>
+                );
+              }}
+            </If>
 
-          <If when={allProjectEntries().length > 0 && threadFilter() === "all"}>
-            <View class="gap-2">
-              <If when={unifiedSections().pinned.length > 0}>
-                <View class="gap-0.5" testID="sidebar-pinned-section">
-                  <View class="h-6 flex-row items-center gap-1.5 px-2">
-                    <UiIcon name="pin" class="size-3 shrink-0 tint-muted-foreground" />
-                    <Text class="text-[11px] font-medium text-muted-foreground">Pinned</Text>
-                  </View>
-                  <Each of={unifiedSections().pinned} key={(item) => item.key}>
-                    {renderUnifiedRow}
-                  </Each>
-                </View>
-              </If>
-
-              <View class="gap-0.5" testID="sidebar-active-section">
-                <If when={unifiedSections().pinned.length > 0 && unifiedSections().active.length > 0}>
-                  <View class="h-6 flex-row items-center gap-1.5 px-2 pt-0.5">
-                    <Text class="text-[11px] font-medium text-muted-foreground">Active</Text>
-                  </View>
-                </If>
-                <If
-                  when={
-                    unifiedSections().pinned.length === 0 &&
-                    unifiedSections().active.length === 0 &&
-                    searchQuery().trim() === ""
-                  }
-                >
-                  <Empty class="border-0 px-2 py-4" testID="sidebar-empty-active">
-                    <EmptyHeader>
-                      <EmptyTitle title="No active threads" class="text-xs font-medium text-muted-foreground" />
-                    </EmptyHeader>
-                    <EmptyContent>
-                      <View class="flex-row flex-wrap items-center justify-center gap-1.5">
-                        <UiButton
-                          size="xs"
-                          variant="secondary"
-                          label="New thread"
-                          accessibilityLabel="New thread"
-                          disabled={newThreadTarget() === null}
-                          onPress={createGlobalThread}
-                          testID="sidebar-empty-new-thread"
-                        />
-                        <Button
-                          variant="outline"
-                          size="xs"
-                          leading={
-                            <UiIcon
-                              name="gitBranch"
-                              class="size-3 shrink-0 tint-foreground"
+            <If when={row().kind === "empty_state"}>
+              {() => {
+                const empty = computed(
+                  () => row() as Extract<SidebarListRow, { kind: "empty_state" }>,
+                );
+                let emptyAddRef: ViewRef | null = null;
+                return (
+                  <>
+                    <If when={empty().variant === "active"}>
+                      <Empty class="border-0 px-2 py-4" testID={empty().testID}>
+                        <EmptyHeader>
+                          <EmptyTitle
+                            title={empty().title}
+                            class="text-xs font-medium text-muted-foreground"
+                          />
+                        </EmptyHeader>
+                        <EmptyContent>
+                          <View class="flex-row flex-wrap items-center justify-center gap-1.5">
+                            <UiButton
+                              size="xs"
+                              variant="secondary"
+                              label="New thread"
+                              accessibilityLabel="New thread"
+                              disabled={newThreadTarget() === null}
+                              onPress={createGlobalThread}
+                              testID="sidebar-empty-new-thread"
                             />
+                            <Button
+                              variant="outline"
+                              size="xs"
+                              leading={
+                                <UiIcon
+                                  name="gitBranch"
+                                  class="size-3 shrink-0 tint-foreground"
+                                />
+                              }
+                              label="New worktree thread"
+                              accessibilityLabel="New worktree thread"
+                              disabled={newThreadTarget() === null}
+                              onPress={createGlobalWorktreeThread}
+                              testID="sidebar-empty-new-worktree-thread"
+                              class="h-6 gap-1 rounded-md border border-border/70 px-2 text-xs font-medium"
+                            />
+                          </View>
+                        </EmptyContent>
+                      </Empty>
+                    </If>
+                    <If when={empty().variant === "search"}>
+                      <Empty class="border-0 px-2 py-4">
+                        <EmptyHeader>
+                          <EmptyMedia variant="icon" icon="search" />
+                          <EmptyTitle
+                            title={empty().title}
+                            class="text-xs font-medium text-muted-foreground"
+                          />
+                        </EmptyHeader>
+                      </Empty>
+                    </If>
+                    <If
+                      when={
+                        empty().variant === "filtered" ||
+                        empty().variant === "env_no_matches" ||
+                        empty().variant === "grouped_no_matches"
+                      }
+                    >
+                      <Text
+                        testID={empty().testID}
+                        class="px-2.5 py-1 text-xs text-muted-foreground/70"
+                      >
+                        {empty().title}
+                      </Text>
+                    </If>
+                    <If when={empty().variant === "project_empty"}>
+                      <Text class="pl-8 pr-2.5 py-0.5 text-xs text-muted-foreground/60">
+                        {empty().title}
+                      </Text>
+                    </If>
+                    <If
+                      when={
+                        empty().variant === "grouped_no_projects" ||
+                        empty().variant === "env_no_projects"
+                      }
+                    >
+                      <View class="gap-1 px-2 py-1">
+                        <Text class="text-xs text-muted-foreground">{empty().title}</Text>
+                        <If when={empty().description !== undefined}>
+                          <Text class="text-xs text-muted-foreground/60">
+                            {empty().description}
+                          </Text>
+                        </If>
+                        <If
+                          when={
+                            empty().showSingleEnvAddProject === true &&
+                            empty().environmentId !== undefined
                           }
-                          label="New worktree thread"
-                          accessibilityLabel="New worktree thread"
-                          disabled={newThreadTarget() === null}
-                          onPress={createGlobalWorktreeThread}
-                          testID="sidebar-empty-new-worktree-thread"
-                          class="h-6 gap-1 rounded-md border border-border/70 px-2 text-xs font-medium"
+                        >
+                          <View class="pt-1 flex-row">
+                            <Button
+                              ref={(el) => {
+                                emptyAddRef = el;
+                              }}
+                              variant="outline"
+                              size="xs"
+                              label="Add project"
+                              onPress={() => {
+                                const envId = empty().environmentId;
+                                if (envId !== undefined) openEnvAddProject(envId, emptyAddRef);
+                              }}
+                              testID="empty-add-project"
+                              class="h-6 rounded-md border-border/70 bg-background px-2 text-xs font-medium"
+                            />
+                          </View>
+                        </If>
+                      </View>
+                    </If>
+                  </>
+                );
+              }}
+            </If>
+
+            <If when={row().kind === "collapsible_section_header"}>
+              {() => {
+                const header = computed(
+                  () => row() as Extract<SidebarListRow, { kind: "collapsible_section_header" }>,
+                );
+                let headerNode: ViewRef | null = null;
+                effect(() => {
+                  const section = header().section;
+                  const node = headerNode;
+                  if (node === null) return;
+                  if (section === "snoozed" || section === "bottom_snoozed") {
+                    snoozedShelfHeaderRef = node;
+                    return () => {
+                      if (snoozedShelfHeaderRef === node) snoozedShelfHeaderRef = null;
+                    };
+                  }
+                });
+                return (
+                  <View
+                    classList={{
+                      "mt-2 border-t border-sidebar-border/70 pt-2": header().topBorder,
+                      "pt-1.5": !header().topBorder,
+                    }}
+                  >
+                    <Button
+                      ref={(el) => {
+                        headerNode = el;
+                        const section = header().section;
+                        if (section === "snoozed" || section === "bottom_snoozed") {
+                          snoozedShelfHeaderRef = el;
+                        }
+                      }}
+                      variant="ghost"
+                      size="sm"
+                      onPress={() => {
+                        if (header().section === "settled") toggleSettledShelf();
+                        else toggleSnoozedShelf();
+                      }}
+                      accessibilityLabel={header().accessibilityLabel}
+                      accessibilityState={{ expanded: header().expanded }}
+                      testID={header().headerTestID}
+                      class="h-7 w-full flex-row items-center gap-1.5 rounded-md px-2 font-normal transition hover:bg-sidebar-accent/60 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                    >
+                      <UiIcon
+                        name={header().section === "settled" ? "check" : "clock"}
+                        class="size-3 shrink-0 tint-muted-foreground"
+                      />
+                      <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
+                        <Text class="truncate text-xs font-medium text-muted-foreground">
+                          {header().label}
+                        </Text>
+                        <Badge
+                          variant="secondary"
+                          label={String(header().count)}
+                          testID={header().countTestID}
+                          class="h-4 shrink-0 px-1 py-0 text-[10px] font-medium tabular-nums text-muted-foreground"
                         />
                       </View>
-                    </EmptyContent>
-                  </Empty>
-                </If>
-                <If
-                  when={
-                    searchQuery().trim() !== "" &&
-                    unifiedSections().pinned.length === 0 &&
-                    unifiedSections().active.length === 0 &&
-                    unifiedSections().snoozed.length === 0 &&
-                    unifiedSections().settled.length === 0
-                  }
-                >
-                  <Empty class="border-0 px-2 py-4">
-                    <EmptyHeader>
-                      <EmptyMedia variant="icon" icon="search" />
-                      <EmptyTitle title="No matching threads" class="text-xs font-medium text-muted-foreground" />
-                    </EmptyHeader>
-                  </Empty>
-                </If>
-                <Each of={unifiedSections().active} key={(item) => item.key}>
-                  {renderUnifiedRow}
-                </Each>
-              </View>
-
-              <If when={unifiedSections().snoozed.length > 0}>
-                <Collapsible
-                  open={unifiedSnoozedExpanded()}
-                  onOpenChange={() => toggleSnoozedShelf()}
-                  class="gap-0.5 pt-1"
-                  testID="sidebar-snoozed-section"
-                >
-                  <CollapsibleTrigger
-                    ref={(el) => {
-                      snoozedShelfHeaderRef = el;
-                    }}
-                    accessibilityLabel={
-                      unifiedSnoozedExpanded()
-                        ? `Collapse snoozed threads (${unifiedSections().snoozed.length})`
-                        : `Expand snoozed threads (${unifiedSections().snoozed.length})`
-                    }
-                    testID="sidebar-snoozed-header"
-                    class="h-7 w-full flex-row items-center gap-1.5 rounded-md px-2 transition hover:bg-sidebar-accent/60 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                  >
-                    <UiIcon name="clock" class="size-3 shrink-0 tint-muted-foreground" />
-                    <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
-                      <Text class="truncate text-xs font-medium text-muted-foreground">
-                        Snoozed
-                      </Text>
-                      <Badge
-                        variant="secondary"
-                        label={String(unifiedSections().snoozed.length)}
-                        testID="sidebar-snoozed-count"
-                        class="h-4 shrink-0 px-1 py-0 text-[10px] font-medium tabular-nums text-muted-foreground"
+                      <UiIcon
+                        name={header().expanded ? "chevronDown" : "chevronRight"}
+                        class="size-3 shrink-0 tint-muted-foreground"
                       />
-                    </View>
-                    <UiIcon
-                      name={unifiedSnoozedExpanded() ? "chevronDown" : "chevronRight"}
-                      class="size-3 shrink-0 tint-muted-foreground"
-                    />
-                  </CollapsibleTrigger>
-                  <CollapsibleContent contentClass="gap-0.5" testID="sidebar-snoozed-list">
-                    <Each of={unifiedSections().snoozed} key={(item) => item.key}>
-                      {renderUnifiedRow}
-                    </Each>
-                  </CollapsibleContent>
-                </Collapsible>
-              </If>
+                    </Button>
+                  </View>
+                );
+              }}
+            </If>
 
-              <If when={unifiedSections().settled.length > 0}>
-                <Collapsible
-                  open={unifiedSettledExpanded()}
-                  onOpenChange={() => toggleSettledShelf()}
-                  class="gap-0.5 pt-1"
-                  testID="sidebar-settled-section"
-                >
-                  <CollapsibleTrigger
-                    accessibilityLabel={
-                      unifiedSettledExpanded()
-                        ? `Collapse settled threads (${unifiedSections().settled.length})`
-                        : `Expand settled threads (${unifiedSections().settled.length})`
-                    }
-                    testID="sidebar-settled-header"
-                    class="h-7 w-full flex-row items-center gap-1.5 rounded-md px-2 transition hover:bg-sidebar-accent/60 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                  >
-                    <UiIcon name="check" class="size-3 shrink-0 tint-muted-foreground" />
-                    <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
-                      <Text class="truncate text-xs font-medium text-muted-foreground">
-                        Settled
-                      </Text>
-                      <Badge
-                        variant="secondary"
-                        label={String(unifiedSections().settled.length)}
-                        testID="sidebar-settled-count"
-                        class="h-4 shrink-0 px-1 py-0 text-[10px] font-medium tabular-nums text-muted-foreground"
-                      />
-                    </View>
-                    <UiIcon
-                      name={unifiedSettledExpanded() ? "chevronDown" : "chevronRight"}
-                      class="size-3 shrink-0 tint-muted-foreground"
-                    />
-                  </CollapsibleTrigger>
-                  <CollapsibleContent contentClass="gap-0.5" testID="sidebar-settled-list">
-                    <Each of={unifiedSections().visibleSettled} key={(item) => item.key}>
-                      {renderUnifiedRow}
-                    </Each>
-                    <If when={unifiedSections().remainingSettledCount > 0}>
-                      <Button
-                        variant="ghost"
-                        size="xs"
-                        icon="chevron-down"
-                        label={`Show ${Math.min(unifiedSections().remainingSettledCount, SETTLED_SHELF_PAGE_SIZE)} more`}
-                        testID="sidebar-settled-show-more"
-                        accessibilityLabel={`Show ${Math.min(unifiedSections().remainingSettledCount, SETTLED_SHELF_PAGE_SIZE)} more settled threads`}
-                        onPress={showMoreSettled}
-                        class="h-7 w-full justify-start gap-2 rounded-md px-3 text-xs font-medium text-muted-foreground"
-                      />
-                    </If>
-                  </CollapsibleContent>
-                </Collapsible>
-              </If>
-            </View>
-          </If>
+            <If when={row().kind === "settled_show_more"}>
+              {() => {
+                const more = computed(
+                  () => row() as Extract<SidebarListRow, { kind: "settled_show_more" }>,
+                );
+                return (
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    icon="chevron-down"
+                    label={`Show ${more().nextBatchCount} more`}
+                    testID="sidebar-settled-show-more"
+                    accessibilityLabel={`Show ${more().nextBatchCount} more settled threads`}
+                    onPress={showMoreSettled}
+                    class="h-7 w-full justify-start gap-2 rounded-md px-3 text-xs font-medium text-muted-foreground"
+                  />
+                );
+              }}
+            </If>
 
-          <If when={allProjectEntries().length > 0 && threadFilter() !== "all"}>
-            <View class="gap-0.5" testID="sidebar-filtered-section">
-              <If when={unifiedSections().filtered.length === 0}>
-                <Text class="px-2.5 py-1 text-xs text-muted-foreground/70">
-                  No matching threads.
-                </Text>
-              </If>
-              <Each of={unifiedSections().filtered} key={(item) => item.key}>
-                {renderUnifiedRow}
-              </Each>
-            </View>
-          </If>
-        </If>
-
-        <If when={!isUnifiedMode() && orgPrefs().projectGroupingMode === "separate"}>
-          <Each of={visibleEntries()} key={(entry) => entry.environmentId}>
-            {(entry) => (
-              <EnvironmentSection
-                registry={props.registry}
-                environmentId={entry().environmentId}
-                isSingleEnvironment={entries().length === 1}
-                searchQuery={searchQuery}
-                threadFilter={threadFilter}
-                scopedProjectId={computed(() =>
-                  effectiveScopedProject()?.environmentId === entry().environmentId
-                    ? effectiveScopedProject()!.project.id
-                    : null,
-                )}
-                orgPrefs={orgPrefs}
-                threadsByEnv={listedThreadsByEnv}
-                addProjectOpen={computed(() => addProjectEnvId() === entry().environmentId)}
-                onToggleAddProject={(triggerRef) => {
-                  if (addProjectEnvId() === entry().environmentId) {
-                    addProjectEnvId.set(null);
-                    return;
-                  }
-                  lastAddProjectTrigger = triggerRef ?? headerAddProjectRef;
-                  addProjectInitialMode.set("path");
-                  addProjectEnvId.set(entry().environmentId);
-                }}
-                onCloseAddProject={() => addProjectEnvId.set(null)}
-                onCreateThread={(environmentId, projectId, mode) =>
-                  void createThread(environmentId, projectId, mode)
-                }
-                onOpenProjectSettings={openProjectSettingsFor}
-                onRequestDeleteProject={(environmentId, project, threadCount) =>
-                  deleteProjectTarget.set({ environmentId, project, threadCount })
-                }
-                collapsedProjects={collapsedProjects}
-                onToggleProjectCollapsed={toggleProjectCollapsed}
-                onMoveProject={moveProjectRows}
-                onSetProjectGroupingOverride={setProjectGroupingOverride}
-                selection={selectionContext}
-                snooze={snoozeContext}
-                onOpenSideChat={props.onOpenSideChat}
-              />
-            )}
-          </Each>
-        </If>
-
-        <If when={!isUnifiedMode() && orgPrefs().projectGroupingMode !== "separate" && entries().length > 0}>
-          <If when={allProjectEntries().length === 0}>
-            <View class="gap-1 px-2 py-1">
-              <Text class="text-xs text-muted-foreground">No projects yet</Text>
-              <Text class="text-xs text-muted-foreground/60">
-                Add a workspace directory to start a thread.
-              </Text>
-            </View>
-          </If>
-          <If
-            when={
-              allProjectEntries().length > 0 &&
-              searchQuery().trim() !== "" &&
-              visibleProjectGroups().length === 0
-            }
-          >
-            <Text class="px-2.5 py-1 text-xs text-muted-foreground/70">No matching threads.</Text>
-          </If>
-          <If when={visibleProjectGroups().length > 0}>
-            <View class="gap-1.5" testID="sidebar-grouped-projects">
-              <Each of={visibleProjectGroups()} key={(group) => group.groupKey}>
-                {(group, index) => (
-                  <GroupedProjectSection
+            <If when={row().kind === "unified_thread"}>
+              {() => {
+                const uRow = computed(
+                  () => row() as Extract<SidebarListRow, { kind: "unified_thread" }>,
+                );
+                const treeRow = computed<ThreadTreeRow>(() => ({
+                  thread: uRow().entry.thread,
+                  depth: 0,
+                  childCount: 0,
+                }));
+                return (
+                  <ThreadRow
                     registry={props.registry}
-                    group={group}
+                    environmentId={computed(() => uRow().entry.environmentId)}
+                    environmentName={computed(() => uRow().entry.environmentName)}
+                    environmentLabel={computed(() =>
+                      uRow().showEnvironmentLabel ? uRow().entry.environmentName : undefined,
+                    )}
+                    projectLabel={computed(() =>
+                      uRow().showProjectBadge && uRow().entry.projectTitle !== ""
+                        ? uRow().entry.projectTitle
+                        : undefined,
+                    )}
+                    inset={computed(() => "unified" as const)}
+                    scopeKey={computed(() => uRow().entry.scopeKey)}
+                    row={treeRow}
+                    runningSubagentCount={computed(() => uRow().entry.runningSubagentCount)}
+                    selection={selectionContext}
+                    snooze={snoozeContext}
+                    onOpenSideChat={props.onOpenSideChat}
+                  />
+                );
+              }}
+            </If>
+
+            <If when={row().kind === "environment_header"}>
+              {() => {
+                const env = computed(
+                  () => row() as Extract<SidebarListRow, { kind: "environment_header" }>,
+                );
+                let envAddRef: ViewRef | null = null;
+                return (
+                  <View
+                    testID={`environment-${env().environmentId}`}
+                    class="h-7 px-2 pt-1 flex-row items-center gap-1.5"
+                  >
+                    <View
+                      class="size-1.5 shrink-0 rounded-full"
+                      classList={connectionDotClass(env().connectionState)}
+                      testID={`environment-dot-${env().environmentId}`}
+                    />
+                    <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
+                      <Text
+                        class="flex-1 min-w-0 truncate text-xs font-medium"
+                        classList={{
+                          "text-sidebar-foreground": env().isActiveEnvironment,
+                          "text-muted-foreground": !env().isActiveEnvironment,
+                        }}
+                      >
+                        {env().displayName}
+                      </Text>
+                      <Text
+                        class="shrink-0 truncate text-xs text-muted-foreground/60"
+                        style={{ maxWidth: 120 }}
+                      >
+                        {env().hostPort}
+                      </Text>
+                    </View>
+                    <Button
+                      ref={(el) => {
+                        envAddRef = el;
+                      }}
+                      variant={addProjectEnvId() === env().environmentId ? "secondary" : "ghost"}
+                      size="icon-xs"
+                      icon="plus"
+                      accessibilityLabel={`Add project on ${env().displayName}`}
+                      onPress={() => openEnvAddProject(env().environmentId, envAddRef)}
+                      testID={
+                        env().isActiveEnvironment
+                          ? "toggle-add-project"
+                          : `add-project-${env().environmentId}`
+                      }
+                      class="size-6 rounded-md focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                    />
+                  </View>
+                );
+              }}
+            </If>
+
+            <If when={row().kind === "project_header"}>
+              {() => {
+                const pRow = computed(
+                  () => row() as Extract<SidebarListRow, { kind: "project_header" }>,
+                );
+                return (
+                  <SidebarProjectHeaderRow
+                    row={pRow}
+                    onToggleCollapsed={() =>
+                      toggleProjectCollapsed(pRow().environmentId, pRow().project.id)
+                    }
+                    onCreateThread={(projectId, mode) =>
+                      void createThread(pRow().environmentId, projectId, mode)
+                    }
+                    onOpenProjectSettings={(projectId) =>
+                      openProjectSettingsFor(pRow().environmentId, projectId)
+                    }
+                    onRequestDeleteProject={(project, threadCount) =>
+                      deleteProjectTarget.set({
+                        environmentId: pRow().environmentId,
+                        project,
+                        threadCount,
+                      })
+                    }
+                    onMove={(direction) =>
+                      moveProjectRows(pRow().visibleKeyRows, pRow().index, direction)
+                    }
+                    onSetGroupingOverride={(selection) =>
+                      setProjectGroupingOverride(
+                        projectIdentityKey(pRow().environmentId, pRow().project.id),
+                        selection,
+                      )
+                    }
+                    onRecordUserInput={selectionContext.onRecordUserInput}
+                  />
+                );
+              }}
+            </If>
+
+            <If when={row().kind === "group_header"}>
+              {() => {
+                const gRow = computed(
+                  () => row() as Extract<SidebarListRow, { kind: "group_header" }>,
+                );
+                return (
+                  <SidebarGroupHeaderRow
+                    row={gRow}
                     threadsByEnv={listedThreadsByEnv}
-                    searchQuery={searchQuery}
-                    threadFilter={threadFilter}
-                    showEnvironmentLabels={computed(() => entries().length > 1)}
-                    collapsed={computed(
-                      () =>
-                        searchQuery().trim() === "" &&
-                        orgPrefs().collapsedGroups[group().groupKey] === true,
-                    )}
-                    orgPrefs={orgPrefs}
-                    canMoveUp={computed(() => index() > 0)}
-                    canMoveDown={computed(
-                      () => index() < visibleProjectGroups().length - 1,
-                    )}
-                    onToggleCollapsed={() => toggleGroupCollapsed(group().groupKey)}
+                    onToggleCollapsed={() => toggleGroupCollapsed(gRow().group.groupKey)}
                     onCreateThread={(environmentId, projectId, mode) =>
                       void createThread(environmentId, projectId, mode)
                     }
@@ -3228,151 +3356,100 @@ export function Sidebar(props: SidebarProps) {
                       deleteProjectTarget.set({ environmentId, project, threadCount })
                     }
                     onMove={(direction) =>
-                      moveProjectRows(visibleGroupKeyRows(), index(), direction)
+                      moveProjectRows(gRow().visibleKeyRows, gRow().index, direction)
                     }
                     onSetGroupingOverride={setProjectGroupingOverride}
+                    onRecordUserInput={selectionContext.onRecordUserInput}
+                  />
+                );
+              }}
+            </If>
+
+            <If when={row().kind === "group_member_chips"}>
+              {() => {
+                const chipsRow = computed(
+                  () => row() as Extract<SidebarListRow, { kind: "group_member_chips" }>,
+                );
+                return (
+                  <View class="pl-8 pr-2 pb-0.5 flex-row flex-wrap items-center gap-1">
+                    <Each of={chipsRow().chips} key={(chip) => chip.member.identityKey}>
+                      {(chip) => (
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          label={chip().label}
+                          testID={`project-group-member-${chip().domId}`}
+                          accessibilityLabel={`Select ${chip().member.project.title} on ${chip().label}`}
+                          onPress={() =>
+                            props.registry.selectEnvironmentProjectThread(
+                              chip().member.environmentId,
+                              chip().member.project.id,
+                              null,
+                            )
+                          }
+                          leading={
+                            <View
+                              class="size-1.5 shrink-0 rounded-full"
+                              classList={connectionDotClass(chip().member.connectionState)}
+                            />
+                          }
+                          class="h-5 gap-1 rounded bg-muted/60 px-1.5 text-[10px] text-muted-foreground hover:bg-sidebar-accent"
+                        />
+                      )}
+                    </Each>
+                  </View>
+                );
+              }}
+            </If>
+
+            <If when={row().kind === "tree_thread"}>
+              {() => {
+                const tRow = computed(
+                  () => row() as Extract<SidebarListRow, { kind: "tree_thread" }>,
+                );
+                return (
+                  <ThreadRow
+                    registry={props.registry}
+                    environmentId={computed(() => tRow().environmentId)}
+                    environmentName={computed(() => tRow().environmentName)}
+                    environmentLabel={computed(() => tRow().environmentLabel)}
+                    inset={computed(() => "folder" as const)}
+                    scopeKey={computed(() => tRow().scopeKey)}
+                    row={computed(() => tRow().row)}
+                    runningSubagentCount={computed(() => tRow().runningSubagentCount)}
                     selection={selectionContext}
                     snooze={snoozeContext}
                     onOpenSideChat={props.onOpenSideChat}
                   />
-                )}
-              </Each>
-            </View>
-          </If>
-        </If>
-
-        <If when={showSnoozedShelf()}>
-          <Collapsible
-            open={snoozeState().shelfExpanded}
-            onOpenChange={() => toggleSnoozedShelf()}
-            class="mt-2 gap-1 border-t border-sidebar-border/70 pt-2"
-            testID="sidebar-snoozed-section"
-          >
-            <CollapsibleTrigger
-              ref={(el) => {
-                snoozedShelfHeaderRef = el;
+                );
               }}
-              accessibilityLabel={
-                snoozeState().shelfExpanded
-                  ? `Collapse snoozed threads on this device (${snoozedShelfEntries().length})`
-                  : `Expand snoozed threads on this device (${snoozedShelfEntries().length})`
-              }
-              testID="sidebar-snoozed-header"
-              class="h-7 w-full flex-row items-center gap-1.5 rounded-md px-2 transition hover:bg-sidebar-accent/60 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-            >
-              <UiIcon name="clock" class="size-3.5 shrink-0 tint-muted-foreground" />
-              <Text class="flex-1 min-w-0 truncate text-xs font-medium text-muted-foreground">
-                Snoozed
-              </Text>
-              <Badge
-                variant="secondary"
-                label={String(snoozedShelfEntries().length)}
-                testID="sidebar-snoozed-count"
-                class="h-4 shrink-0 px-1.5 py-0 text-[10px] font-medium tabular-nums text-muted-foreground"
-              />
-              <UiIcon
-                name={snoozeState().shelfExpanded ? "chevronDown" : "chevronRight"}
-                class="size-3 shrink-0 tint-muted-foreground"
-              />
-            </CollapsibleTrigger>
-            <CollapsibleContent contentClass="gap-0.5" testID="sidebar-snoozed-list">
-                <Each of={snoozedShelfEntries()} key={(item) => item.key}>
-                  {(item) => {
-                    let editRef: ViewRef | null = null;
-                    const wakeText = computed(() => {
-                      const rec = resolveSnoozeRecordForKey(item().key);
-                      return rec !== undefined
-                        ? snoozeWakeLabel(rec.snoozedUntil, snoozeNowMs())
-                        : "";
-                    });
-                    const selected = computed(() =>
-                      selectionState().selectedKeys.has(item().key),
-                    );
-                    const inSelection = computed(() => selectionMode());
-                    return (
-                      <View
-                        testID={`snoozed-row-${item().domId}`}
-                        class="h-9 flex-row items-center gap-1.5 rounded-lg pl-2 pr-1.5 transition hover:bg-sidebar-accent/60"
-                        classList={{
-                          "bg-primary/12 ring-1 ring-inset ring-primary/50": selected(),
-                        }}
-                      >
-                        <If when={inSelection()}>
-                          <Button
-                            variant="ghost"
-                            size="icon-xs"
-                            testID={`thread-select-${item().domId}`}
-                            accessibilityLabel={
-                              selected()
-                                ? `Deselect snoozed thread ${item().thread.title}`
-                                : `Select snoozed thread ${item().thread.title}`
-                            }
-                            accessibilityState={{ checked: selected() }}
-                            onPress={() => handleThreadToggleSelect(item())}
-                            class="size-6 shrink-0 rounded-md"
-                          >
-                            <View
-                              class="size-4 items-center justify-center rounded border"
-                              classList={{
-                                "border-primary bg-primary": selected(),
-                                "border-muted-foreground/50 bg-background/60": !selected(),
-                              }}
-                            >
-                              <If when={selected()}>
-                                <UiIcon name="check" class="size-2.5 shrink-0 tint-primary-foreground" />
-                              </If>
-                            </View>
-                          </Button>
-                        </If>
-                        <View
-                          role="button"
-                          onPress={(event) => handleThreadPress(item(), event)}
-                          accessibilityLabel={`Open snoozed thread ${item().thread.title}`}
-                          testID={`snoozed-open-${item().domId}`}
-                          class="flex-1 min-w-0 h-8 justify-center rounded-md focus-visible:ring-2 focus-visible:ring-ring"
-                        >
-                          <Text class="truncate text-xs text-muted-foreground">
-                            {item().thread.title}
-                          </Text>
-                          <If when={entries().length > 1}>
-                            <Text class="truncate text-[10px] text-muted-foreground/70">
-                              {item().environmentName}
-                            </Text>
-                          </If>
-                        </View>
-                        <Text
-                          testID={`snoozed-wake-${item().domId}`}
-                          class="shrink-0 text-[11px] font-medium tabular-nums text-muted-foreground"
-                        >
-                          {wakeText()}
-                        </Text>
-                        <Button
-                          ref={(el) => {
-                            editRef = el;
-                          }}
-                          variant="ghost"
-                          size="icon-xs"
-                          icon="clock"
-                          accessibilityLabel={`Change snooze time for ${item().thread.title}`}
-                          onPress={() => openSnoozeDialog([item()], "custom", editRef)}
-                          testID={`snooze-edit-${item().domId}`}
-                          class="size-6 rounded-md text-muted-foreground"
-                        />
-                        <UiIconButton
-                          icon="rotateCcw"
-                          size="xs"
-                          accessibilityLabel={`Unsnooze ${item().thread.title} on this device`}
-                          onPress={() => unsnoozeLocalKeys([item().key])}
-                          testID={`unsnooze-thread-${item().domId}`}
-                        />
-                      </View>
-                    );
-                  }}
-                </Each>
-            </CollapsibleContent>
-          </Collapsible>
-        </If>
-      </Scroll>
+            </If>
+
+            <If when={row().kind === "snoozed_shelf_thread"}>
+              {() => {
+                const sRow = computed(
+                  () => row() as Extract<SidebarListRow, { kind: "snoozed_shelf_thread" }>,
+                );
+                return (
+                  <SidebarSnoozedShelfRow
+                    row={sRow}
+                    selectionState={selectionState}
+                    selectionMode={selectionMode}
+                    resolveSnoozeRecord={resolveSnoozeRecordForKey}
+                    snoozeNowMs={snoozeNowMs}
+                    onToggleSelect={handleThreadToggleSelect}
+                    onPress={handleThreadPress}
+                    onOpenSnooze={(entry, triggerRef) =>
+                      openSnoozeDialog([entry], "custom", triggerRef)
+                    }
+                    onUnsnooze={(key) => unsnoozeLocalKeys([key])}
+                  />
+                );
+              }}
+            </If>
+          </View>
+        )}
+      </List>
 
       <ThreadNotificationToasts
         items={notificationCoordinator.toasts()}
@@ -3586,532 +3663,188 @@ interface SidebarSelectionContext {
   readonly onRecordUserInput: () => void;
 }
 
-interface EnvironmentSectionProps {
-  registry: ClientRegistry;
-  environmentId: EnvironmentId;
-  isSingleEnvironment: boolean;
-  searchQuery: Accessor<string>;
-  threadFilter: Accessor<SidebarThreadFilter>;
-  scopedProjectId: Accessor<ProjectId | null>;
-  orgPrefs: Accessor<SidebarOrganizationPreferences>;
-  threadsByEnv: Accessor<ReadonlyMap<EnvironmentId, readonly ThreadShell[]>>;
-  addProjectOpen: Accessor<boolean>;
-  onToggleAddProject: (triggerRef?: ViewRef | null) => void;
-  onCloseAddProject: () => void;
-  onCreateThread: (
-    environmentId: EnvironmentId,
-    projectId: ProjectId,
-    mode: WorkspaceMode,
-  ) => void;
-  onOpenProjectSettings: (environmentId: EnvironmentId, projectId: ProjectId) => void;
-  onRequestDeleteProject: (
-    environmentId: EnvironmentId,
-    project: ProjectShell,
-    threadCount: number,
-  ) => void;
-  collapsedProjects: Accessor<Record<string, boolean>>;
-  onToggleProjectCollapsed: (environmentId: EnvironmentId, projectId: ProjectId) => void;
-  onMoveProject: (
-    visibleKeyRows: ReadonlyArray<readonly string[]>,
-    fromIndex: number,
-    direction: "up" | "down",
-  ) => void;
-  onSetProjectGroupingOverride: (
-    overrideKey: string,
-    selection: SidebarProjectGroupingMode | "inherit",
-  ) => void;
-  selection: SidebarSelectionContext;
-  snooze: SidebarSnoozeContext;
-  onOpenSideChat?: SidebarProps["onOpenSideChat"];
+interface SidebarProjectHeaderRowProps {
+  row: Accessor<Extract<SidebarListRow, { kind: "project_header" }>>;
+  onToggleCollapsed: () => void;
+  onCreateThread: (projectId: ProjectId, mode: WorkspaceMode) => void;
+  onOpenProjectSettings: (projectId: ProjectId) => void;
+  onRequestDeleteProject: (project: ProjectShell, threadCount: number) => void;
+  onMove: (direction: "up" | "down") => void;
+  onSetGroupingOverride: (selection: SidebarProjectGroupingMode | "inherit") => void;
+  onRecordUserInput: () => void;
 }
 
-function EnvironmentSection(props: EnvironmentSectionProps) {
-  let envAddProjectRef: ViewRef | null = null;
-  let emptyAddProjectRef: ViewRef | null = null;
-  const entry = computed(
-    () =>
-      props.registry
-        .allEnvironmentEntries()
-        .find((item) => item.environmentId === props.environmentId) ?? null,
-  );
-  const store = computed(() => entry()?.store ?? null);
-  const saved = computed(() => entry()?.saved ?? null);
-  const projects = computed(() => store()?.projects() ?? []);
-  const sameTitleHints = computed(() => buildSameTitleProjectMap(projects()));
-  const connectionState = computed(() => store()?.connectionState() ?? "disconnected");
-  const displayName = computed(() => saved()?.displayName ?? props.environmentId);
-  const host = computed(() => {
-    const current = saved();
-    return current !== null ? formatHostPort(current) : "";
+function SidebarProjectHeaderRow(props: SidebarProjectHeaderRowProps) {
+  const hovered = signal(false);
+  const menuOpen = signal(false);
+  effect(() => {
+    props.row().key;
+    hovered.set(false);
+    menuOpen.set(false);
   });
-  const isActiveEnvironment = computed(
-    () => props.registry.activeEnvironmentId() === props.environmentId,
-  );
-  const searching = computed(() => props.searchQuery().trim() !== "");
-  const visibleProjects = computed(() => {
-    const scopedId = props.scopedProjectId();
-    const base =
-      scopedId !== null ? projects().filter((project) => project.id === scopedId) : projects();
-    const threadsMap = props.threadsByEnv();
-    const prefs = props.orgPrefs();
-    const filtered = !searching()
-      ? base
-      : (() => {
-          const threads = threadsMap.get(props.environmentId) ?? [];
-          return base.filter(
-            (project) =>
-              buildSidebarThreadRows(
-                threads.filter((thread) => thread.projectId === project.id),
-                props.searchQuery(),
-                props.threadFilter(),
-                project.title,
-                (thread) =>
-                  props.snooze.snoozedKeys().has(
-                    threadIdentityKey(props.environmentId, thread.id),
-                  ),
-              ).length > 0,
-          );
-        })();
-    const wrapped = filtered.map((project) =>
-      makeSidebarProjectEntry(
-        props.environmentId,
-        displayName(),
-        connectionState(),
-        project,
-      ),
-    );
-    return sortSidebarProjectEntries(
-      wrapped,
-      threadsMap,
-      prefs.projectSortOrder,
-      prefs.manualProjectOrder,
-    ).map((item) => item.project);
-  });
-  const visibleKeyRows = computed(() =>
-    visibleProjects().map((project) => [projectIdentityKey(props.environmentId, project.id)]),
-  );
-
-  const showMachineHeader = computed(
-    () => !props.isSingleEnvironment || projects().length === 0,
+  const collapsed = computed(() => props.row().collapsed);
+  const project = computed(() => props.row().project);
+  const pathHint = computed(() => props.row().pathHint);
+  const showCollapsedCount = computed(
+    () => collapsed() && !hovered() && props.row().rowCount > 0,
   );
 
   return (
-    <View class="gap-1" testID={`environment-${props.environmentId}`}>
-      <If when={showMachineHeader()}>
-        <View class="h-7 px-2 flex-row items-center gap-1.5">
-          <View
-            class="size-1.5 shrink-0 rounded-full"
-            classList={connectionDotClass(connectionState())}
-            testID={`environment-dot-${props.environmentId}`}
-          />
-          <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
-            <Text
-              class="flex-1 min-w-0 truncate text-xs font-medium"
-              classList={{
-                "text-sidebar-foreground": isActiveEnvironment(),
-                "text-muted-foreground": !isActiveEnvironment(),
-              }}
-            >
-              {displayName()}
-            </Text>
-            <Text
-              class="shrink-0 truncate text-xs text-muted-foreground/60"
-              style={{ maxWidth: 120 }}
-            >
-              {host()}
-            </Text>
-          </View>
+    <View
+      class="relative h-8 flex-row items-center rounded-lg transition hover:bg-sidebar-accent/60"
+      onMouseEnter={() => hovered.set(true)}
+      onMouseLeave={() => hovered.set(false)}
+      onFocusIn={() => hovered.set(true)}
+      onFocusOut={() => hovered.set(false)}
+      onContextMenu={() => {
+        if (menuOpen()) return;
+        props.onRecordUserInput();
+        menuOpen.set(true);
+      }}
+    >
+      <ContextMenu
+        open={menuOpen()}
+        onOpenChange={(event) => {
+          const open = resolveSidebarContextMenuOpen(event);
+          if (open) props.onRecordUserInput();
+          menuOpen.set(open);
+        }}
+        presentation="popover"
+        popupClass={SIDEBAR_MENU_POPUP_CLASS}
+        class="flex-1 min-w-0 flex-row"
+        trigger={
           <Button
-            ref={(el) => {
-              envAddProjectRef = el;
-            }}
-            variant={props.addProjectOpen() ? "secondary" : "ghost"}
-            size="icon-xs"
-            icon="plus"
-            accessibilityLabel={`Add project on ${displayName()}`}
-            onPress={() => props.onToggleAddProject(envAddProjectRef)}
-            testID={
-              isActiveEnvironment()
-                ? "toggle-add-project"
-                : `add-project-${props.environmentId}`
+            variant="ghost"
+            size="sm"
+            onPress={props.onToggleCollapsed}
+            accessibilityLabel={
+              pathHint() !== null
+                ? collapsed()
+                  ? `Expand project ${project().title} (${pathHint()})`
+                  : `Collapse project ${project().title} (${pathHint()})`
+                : collapsed()
+                  ? `Expand project ${project().title}`
+                  : `Collapse project ${project().title}`
             }
-            class="size-6 rounded-md focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-          />
-        </View>
-      </If>
-
-      <If when={projects().length === 0}>
-        <View class="gap-1 px-2 py-0.5">
-          <Text class="text-xs text-muted-foreground">
-            {connectionState() === "connected" ? "No projects yet" : "Waiting for server…"}
-          </Text>
-          <Text class="text-xs text-muted-foreground/60">
-            {connectionState() === "connected"
-              ? "Add a workspace directory to start a thread."
-              : "Projects load once this environment connects."}
-          </Text>
-          <If when={props.isSingleEnvironment && connectionState() === "connected"}>
-            <View class="pt-1 flex-row">
-              <Button
-                ref={(el) => {
-                  emptyAddProjectRef = el;
-                }}
-                variant="outline"
-                size="xs"
-                label="Add project"
-                onPress={() => props.onToggleAddProject(emptyAddProjectRef)}
-                testID="empty-add-project"
-                class="h-6 rounded-md border-border/70 bg-background px-2 text-xs font-medium"
+            testID={`project-${project().id}`}
+            class="flex-1 min-w-0 h-8 justify-start gap-2 rounded-lg px-2.5 font-normal hover:bg-transparent active:opacity-80"
+          >
+            <UiIcon
+              name={collapsed() ? "folder" : "folderOpen"}
+              class="size-4 shrink-0 tint-muted-foreground"
+            />
+            <View
+              class="flex-1 min-w-0 flex-row items-center gap-1.5"
+              classList={{ "pr-14": hovered() }}
+            >
+              <Text class="min-w-0 shrink truncate text-sm font-medium text-sidebar-foreground/90">
+                {project().title}
+              </Text>
+              <If when={pathHint() !== null}>
+                <Text
+                  class="shrink-0 truncate font-mono text-[10px] text-muted-foreground/75"
+                  style={{ maxWidth: 92 }}
+                >
+                  {pathHint()!}
+                </Text>
+              </If>
+            </View>
+            <If when={showCollapsedCount()}>
+              <Text class="shrink-0 text-xs tabular-nums text-muted-foreground">
+                {String(props.row().rowCount)}
+              </Text>
+            </If>
+            <View testID={`project-collapse-${project().id}`} class="shrink-0">
+              <UiIcon
+                name={collapsed() ? "chevronRight" : "chevronDown"}
+                class="size-3 shrink-0 tint-muted-foreground"
               />
             </View>
-          </If>
+          </Button>
+        }
+      >
+        <SidebarMenuItems
+          entries={() => {
+            const p = project();
+            const r = props.row();
+            return buildProjectMenuEntries({
+              groupingOverride: r.groupingOverride,
+              canMoveUp: r.canMoveUp,
+              canMoveDown: r.canMoveDown,
+              onNewThread: () => props.onCreateThread(p.id, "shared"),
+              onNewWorktreeThread: () => props.onCreateThread(p.id, "worktree"),
+              onCopyPath: () => {
+                const pending = copyTextToClipboard(p.workspaceRoot);
+                if (pending !== null) {
+                  void pending
+                    .then(() => toast.success("Project path copied"))
+                    .catch(() => undefined);
+                }
+              },
+              onMoveUp: () => props.onMove("up"),
+              onMoveDown: () => props.onMove("down"),
+              onSetGroupingOverride: props.onSetGroupingOverride,
+              onOpenSettings: () => props.onOpenProjectSettings(p.id),
+              onDelete: () => props.onRequestDeleteProject(p, r.threadCount),
+            });
+          }}
+        />
+      </ContextMenu>
+
+      <If when={props.row().projectSortOrder === "manual"}>
+        <View class="shrink-0 flex-row items-center gap-0.5 pr-1">
+          <UiIconButton
+            icon="chevronUp"
+            size="xs"
+            disabled={!props.row().canMoveUp}
+            accessibilityLabel={`Move project ${project().title} up`}
+            onPress={() => props.onMove("up")}
+            testID={`project-move-up-${project().id}`}
+          />
+          <UiIconButton
+            icon="chevronDown"
+            size="xs"
+            disabled={!props.row().canMoveDown}
+            accessibilityLabel={`Move project ${project().title} down`}
+            onPress={() => props.onMove("down")}
+            testID={`project-move-down-${project().id}`}
+          />
         </View>
       </If>
 
-      <If when={projects().length > 0 && searching() && visibleProjects().length === 0}>
-        <Text class="px-2.5 py-1 text-xs text-muted-foreground/70">No matching threads.</Text>
-      </If>
-
-      <If when={visibleProjects().length > 0}>
-        <View class="gap-1.5">
-          <Each of={visibleProjects()} key={(project) => project.id}>
-            {(project, index) => (
-              <ProjectSection
-                registry={props.registry}
-                environmentId={props.environmentId}
-                project={project}
-                pathHint={computed(() => sameTitleHints().get(project().id) ?? null)}
-                searchQuery={props.searchQuery}
-                threadFilter={props.threadFilter}
-                projectSortOrder={computed(() => props.orgPrefs().projectSortOrder)}
-                groupingOverride={computed(
-                  () =>
-                    props.orgPrefs().projectGroupingOverrides[
-                      projectIdentityKey(props.environmentId, project().id)
-                    ],
-                )}
-                canMoveUp={computed(() => index() > 0)}
-                canMoveDown={computed(() => index() < visibleProjects().length - 1)}
-                onCreateThread={(projectId, mode) =>
-                  props.onCreateThread(props.environmentId, projectId, mode)
-                }
-                onOpenProjectSettings={(projectId) =>
-                  props.onOpenProjectSettings(props.environmentId, projectId)
-                }
-                onRequestDeleteProject={(project, threadCount) =>
-                  props.onRequestDeleteProject(props.environmentId, project, threadCount)
-                }
-                collapsedProjects={props.collapsedProjects}
-                onToggleCollapsed={() =>
-                  props.onToggleProjectCollapsed(props.environmentId, project().id)
-                }
-                onMove={(direction) =>
-                  props.onMoveProject(visibleKeyRows(), index(), direction)
-                }
-                onSetGroupingOverride={(selection) =>
-                  props.onSetProjectGroupingOverride(
-                    projectIdentityKey(props.environmentId, project().id),
-                    selection,
-                  )
-                }
-                selection={props.selection}
-                snooze={props.snooze}
-                onOpenSideChat={props.onOpenSideChat}
-              />
-            )}
-          </Each>
-        </View>
-      </If>
+      <View
+        class="absolute inset-y-0 flex-row items-center gap-0.5 transition-opacity"
+        classList={{
+          "opacity-100": hovered(),
+          "opacity-0": !hovered(),
+        }}
+        style={{
+          right: props.row().projectSortOrder === "manual" ? 84 : 28,
+          pointerEvents: hovered() ? "auto" : "none",
+        }}
+      >
+        <UiIconButton
+          icon="plus"
+          size="xs"
+          accessibilityLabel={`New thread in ${project().title}`}
+          onPress={() => props.onCreateThread(project().id, "shared")}
+          testID={`new-thread-${project().id}`}
+        />
+        <UiIconButton
+          icon="gitBranch"
+          size="xs"
+          accessibilityLabel={`New worktree thread in ${project().title}`}
+          onPress={() => props.onCreateThread(project().id, "worktree")}
+          testID={`new-worktree-thread-${project().id}`}
+        />
+      </View>
     </View>
   );
 }
 
-interface ProjectSectionProps {
-  registry: ClientRegistry;
-  environmentId: EnvironmentId;
-  project: Accessor<ProjectShell>;
-  pathHint: Accessor<string | null>;
-  searchQuery: Accessor<string>;
-  threadFilter: Accessor<SidebarThreadFilter>;
-  projectSortOrder: Accessor<SidebarProjectSortOrder>;
-  groupingOverride: Accessor<SidebarProjectGroupingMode | undefined>;
-  canMoveUp: Accessor<boolean>;
-  canMoveDown: Accessor<boolean>;
-  onCreateThread: (projectId: ProjectId, mode: WorkspaceMode) => void;
-  onOpenProjectSettings: (projectId: ProjectId) => void;
-  onRequestDeleteProject: (project: ProjectShell, threadCount: number) => void;
-  collapsedProjects: Accessor<Record<string, boolean>>;
-  onToggleCollapsed: () => void;
-  onMove: (direction: "up" | "down") => void;
-  onSetGroupingOverride: (selection: SidebarProjectGroupingMode | "inherit") => void;
-  selection: SidebarSelectionContext;
-  snooze: SidebarSnoozeContext;
-  onOpenSideChat?: SidebarProps["onOpenSideChat"];
-}
-
-function ProjectSection(props: ProjectSectionProps) {
-  const hovered = signal(false);
-  const menuOpen = signal(false);
-  const store = computed(
-    () =>
-      props.registry
-        .allEnvironmentEntries()
-        .find((entry) => entry.environmentId === props.environmentId)?.store ?? null,
-  );
-  const projectThreads = computed(() => {
-    const currentStore = store();
-    if (currentStore === null) return [];
-    const projectId = props.project().id;
-    return currentStore
-      .threads()
-      .filter((thread) => thread.projectId === projectId && isListedSidebarThread(thread));
-  });
-  const rows = computed(() =>
-    buildSidebarThreadRows(
-      projectThreads(),
-      props.searchQuery(),
-      props.threadFilter(),
-      props.project().title,
-      (thread) =>
-        props.snooze.snoozedKeys().has(
-          threadIdentityKey(props.environmentId, thread.id),
-        ),
-    ),
-  );
-  const runningSubagentsByParent = computed(() => {
-    const counts = new Map<string, number>();
-    for (const thread of projectThreads()) {
-      const parentId = thread.lineage.parentThreadId;
-      if (
-        parentId !== null &&
-        thread.lineage.relationshipToParent === "subagent" &&
-        thread.status === "running"
-      ) {
-        counts.set(parentId, (counts.get(parentId) ?? 0) + 1);
-      }
-    }
-    return counts;
-  });
-  const emptyText = computed(() => {
-    const hasTopLevelThreads = projectThreads().some(
-      (thread) => thread.lineage.relationshipToParent !== "subagent",
-    );
-    if (!hasTopLevelThreads) return "No threads yet.";
-    if (props.threadFilter() === "running") return "No running threads.";
-    if (props.threadFilter() === "pinned") return "No pinned threads.";
-    if (props.threadFilter() === "settled") return "No settled threads.";
-    if (props.threadFilter() === "snoozed") return "No snoozed threads on this device.";
-    if (props.threadFilter() === "archived") return "No archived threads.";
-    return "No threads yet.";
-  });
-  const collapsed = computed(
-    () =>
-      props.searchQuery().trim() === "" &&
-      props.collapsedProjects()[`${props.environmentId}:${props.project().id}`] === true,
-  );
-  const showCollapsedCount = computed(
-    () => collapsed() && !hovered() && rows().length > 0,
-  );
-
-  return (
-    <Collapsible open={!collapsed()} class="gap-0.5">
-      <View
-        class="relative h-8 flex-row items-center rounded-lg transition hover:bg-sidebar-accent/60"
-        onMouseEnter={() => hovered.set(true)}
-        onMouseLeave={() => hovered.set(false)}
-        onFocusIn={() => hovered.set(true)}
-        onFocusOut={() => hovered.set(false)}
-        onContextMenu={() => {
-          if (menuOpen()) return;
-          props.selection.onRecordUserInput();
-          menuOpen.set(true);
-        }}
-      >
-        <ContextMenu
-          open={menuOpen()}
-          onOpenChange={(event) => {
-            const open = resolveSidebarContextMenuOpen(event);
-            if (open) props.selection.onRecordUserInput();
-            menuOpen.set(open);
-          }}
-          presentation="popover"
-          popupClass={SIDEBAR_MENU_POPUP_CLASS}
-          class="flex-1 min-w-0 flex-row"
-          trigger={
-            <Button
-              variant="ghost"
-              size="sm"
-              onPress={props.onToggleCollapsed}
-              accessibilityLabel={
-                props.pathHint() !== null
-                  ? collapsed()
-                    ? `Expand project ${props.project().title} (${props.pathHint()})`
-                    : `Collapse project ${props.project().title} (${props.pathHint()})`
-                  : collapsed()
-                    ? `Expand project ${props.project().title}`
-                    : `Collapse project ${props.project().title}`
-              }
-              testID={`project-${props.project().id}`}
-              class="flex-1 min-w-0 h-8 justify-start gap-2 rounded-lg px-2.5 font-normal hover:bg-transparent active:opacity-80"
-            >
-              <UiIcon
-                name={collapsed() ? "folder" : "folderOpen"}
-                class="size-4 shrink-0 tint-muted-foreground"
-              />
-              <View
-                class="flex-1 min-w-0 flex-row items-center gap-1.5"
-                classList={{ "pr-14": hovered() }}
-              >
-                <Text class="min-w-0 shrink truncate text-sm font-medium text-sidebar-foreground/90">
-                  {props.project().title}
-                </Text>
-                <If when={props.pathHint() !== null}>
-                  <Text
-                    class="shrink-0 truncate font-mono text-[10px] text-muted-foreground/75"
-                    style={{ maxWidth: 92 }}
-                  >
-                    {props.pathHint()!}
-                  </Text>
-                </If>
-              </View>
-              <If when={showCollapsedCount()}>
-                <Text class="shrink-0 text-xs tabular-nums text-muted-foreground">
-                  {String(rows().length)}
-                </Text>
-              </If>
-              <View testID={`project-collapse-${props.project().id}`} class="shrink-0">
-                <UiIcon
-                  name={collapsed() ? "chevronRight" : "chevronDown"}
-                  class="size-3 shrink-0 tint-muted-foreground"
-                />
-              </View>
-            </Button>
-          }
-        >
-          <SidebarMenuItems
-            entries={() => {
-              const project = props.project();
-              const threadCount = projectThreads().length;
-              return buildProjectMenuEntries({
-                groupingOverride: props.groupingOverride(),
-                canMoveUp: props.canMoveUp(),
-                canMoveDown: props.canMoveDown(),
-                onNewThread: () => props.onCreateThread(project.id, "shared"),
-                onNewWorktreeThread: () => props.onCreateThread(project.id, "worktree"),
-                onCopyPath: () => {
-                  const pending = copyTextToClipboard(project.workspaceRoot);
-                  if (pending !== null) {
-                    void pending
-                      .then(() => toast.success("Project path copied"))
-                      .catch(() => undefined);
-                  }
-                },
-                onMoveUp: () => props.onMove("up"),
-                onMoveDown: () => props.onMove("down"),
-                onSetGroupingOverride: props.onSetGroupingOverride,
-                onOpenSettings: () => props.onOpenProjectSettings(project.id),
-                onDelete: () => props.onRequestDeleteProject(project, threadCount),
-              });
-            }}
-          />
-        </ContextMenu>
-
-        <If when={props.projectSortOrder() === "manual"}>
-          <View class="shrink-0 flex-row items-center gap-0.5 pr-1">
-            <UiIconButton
-              icon="chevronUp"
-              size="xs"
-              disabled={!props.canMoveUp()}
-              accessibilityLabel={`Move project ${props.project().title} up`}
-              onPress={() => props.onMove("up")}
-              testID={`project-move-up-${props.project().id}`}
-            />
-            <UiIconButton
-              icon="chevronDown"
-              size="xs"
-              disabled={!props.canMoveDown()}
-              accessibilityLabel={`Move project ${props.project().title} down`}
-              onPress={() => props.onMove("down")}
-              testID={`project-move-down-${props.project().id}`}
-            />
-          </View>
-        </If>
-
-        <View
-          class="absolute inset-y-0 flex-row items-center gap-0.5 transition-opacity"
-          classList={{
-            "opacity-100": hovered(),
-            "opacity-0": !hovered(),
-          }}
-          style={{
-            right: props.projectSortOrder() === "manual" ? 84 : 28,
-            pointerEvents: hovered() ? "auto" : "none",
-          }}
-        >
-          <UiIconButton
-            icon="plus"
-            size="xs"
-            accessibilityLabel={`New thread in ${props.project().title}`}
-            onPress={() => props.onCreateThread(props.project().id, "shared")}
-            testID={`new-thread-${props.project().id}`}
-          />
-          <UiIconButton
-            icon="gitBranch"
-            size="xs"
-            accessibilityLabel={`New worktree thread in ${props.project().title}`}
-            onPress={() => props.onCreateThread(props.project().id, "worktree")}
-            testID={`new-worktree-thread-${props.project().id}`}
-          />
-        </View>
-      </View>
-
-      <CollapsibleContent contentClass="gap-0.5">
-        <If when={rows().length === 0}>
-          <Text class="pl-8 pr-2.5 py-0.5 text-xs text-muted-foreground/60">{emptyText()}</Text>
-        </If>
-
-        <If when={rows().length > 0}>
-          <View class="gap-0.5">
-            <Each of={rows()} key={(row) => row.thread.id}>
-              {(row) => {
-                const envEntry = computed(() =>
-                  props.registry
-                    .allEnvironmentEntries()
-                    .find((e) => e.environmentId === props.environmentId),
-                );
-                return (
-                  <ThreadRow
-                    registry={props.registry}
-                    environmentId={props.environmentId}
-                    environmentName={envEntry()?.saved.displayName ?? props.environmentId}
-                    scopeKey={projectIdentityKey(props.environmentId, props.project().id)}
-                    row={row}
-                    runningSubagentCount={runningSubagentsByParent().get(row().thread.id) ?? 0}
-                    selection={props.selection}
-                    snooze={props.snooze}
-                    onOpenSideChat={props.onOpenSideChat}
-                  />
-                );
-              }}
-            </Each>
-          </View>
-        </If>
-      </CollapsibleContent>
-    </Collapsible>
-  );
-}
-
-interface GroupedProjectSectionProps {
-  registry: ClientRegistry;
-  group: Accessor<SidebarProjectGroup>;
+interface SidebarGroupHeaderRowProps {
+  row: Accessor<Extract<SidebarListRow, { kind: "group_header" }>>;
   threadsByEnv: Accessor<ReadonlyMap<EnvironmentId, readonly ThreadShell[]>>;
-  searchQuery: Accessor<string>;
-  threadFilter: Accessor<SidebarThreadFilter>;
-  showEnvironmentLabels: Accessor<boolean>;
-  collapsed: Accessor<boolean>;
-  orgPrefs: Accessor<SidebarOrganizationPreferences>;
-  canMoveUp: Accessor<boolean>;
-  canMoveDown: Accessor<boolean>;
   onToggleCollapsed: () => void;
   onCreateThread: (
     environmentId: EnvironmentId,
@@ -4129,368 +3862,343 @@ interface GroupedProjectSectionProps {
     overrideKey: string,
     selection: SidebarProjectGroupingMode | "inherit",
   ) => void;
-  selection: SidebarSelectionContext;
-  snooze: SidebarSnoozeContext;
-  onOpenSideChat?: SidebarProps["onOpenSideChat"];
+  onRecordUserInput: () => void;
 }
 
-function GroupedProjectSection(props: GroupedProjectSectionProps) {
+function SidebarGroupHeaderRow(props: SidebarGroupHeaderRowProps) {
   const hovered = signal(false);
   const menuOpen = signal(false);
-  const rows = computed(() =>
-    buildGroupedThreadRows(
-      props.group().members,
-      props.threadsByEnv(),
-      props.searchQuery(),
-      props.threadFilter(),
-      props.group().displayName,
-      props.snooze.snoozedKeys(),
-    ),
-  );
-  const runningSubagentsByThreadKey = computed(() => {
-    const counts = new Map<string, number>();
-    const envThreads = props.threadsByEnv();
-    for (const member of props.group().members) {
-      const threads = envThreads.get(member.environmentId) ?? [];
-      for (const thread of threads) {
-        const parentId = thread.lineage.parentThreadId;
-        if (
-          thread.projectId === member.project.id &&
-          parentId !== null &&
-          thread.lineage.relationshipToParent === "subagent" &&
-          thread.status === "running"
-        ) {
-          const parentKey = threadIdentityKey(member.environmentId, parentId);
-          counts.set(parentKey, (counts.get(parentKey) ?? 0) + 1);
-        }
-      }
-    }
-    return counts;
+  effect(() => {
+    props.row().key;
+    hovered.set(false);
+    menuOpen.set(false);
   });
-  const totalThreadCount = computed(() => {
-    let count = 0;
-    const envThreads = props.threadsByEnv();
-    for (const member of props.group().members) {
-      const threads = envThreads.get(member.environmentId) ?? [];
-      for (const thread of threads) {
-        if (thread.projectId === member.project.id) count += 1;
-      }
-    }
-    return count;
-  });
-  const emptyText = computed(() => {
-    if (props.threadFilter() === "running") return "No running threads.";
-    if (props.threadFilter() === "pinned") return "No pinned threads.";
-    if (props.threadFilter() === "settled") return "No settled threads.";
-    if (props.threadFilter() === "snoozed") return "No snoozed threads on this device.";
-    if (props.threadFilter() === "archived") return "No archived threads.";
-    return "No threads yet.";
-  });
+  const group = computed(() => props.row().group);
+  const collapsed = computed(() => props.row().collapsed);
   const showCollapsedCount = computed(
-    () => props.collapsed() && !hovered() && rows().length > 0,
+    () => collapsed() && !hovered() && props.row().rowCount > 0,
   );
-  const singleEnvBadge = computed(() => {
-    const group = props.group();
-    if (!props.showEnvironmentLabels() || group.members.length !== 1) return null;
-    return group.representative.environmentName;
-  });
-  const memberChips = computed(() => {
-    const group = props.group();
-    if (group.members.length <= 1) return [];
-    const envCounts = new Map<EnvironmentId, number>();
-    for (const member of group.members) {
-      envCounts.set(member.environmentId, (envCounts.get(member.environmentId) ?? 0) + 1);
-    }
-    return group.members.map((member) => {
-      const dupInEnv = (envCounts.get(member.environmentId) ?? 0) > 1;
-      const label = dupInEnv
-        ? `${member.environmentName} #${member.project.id.slice(0, 6)}`
-        : member.environmentName;
-      return {
-        member,
-        label,
-        domId: safeDomToken(member.identityKey),
-      };
-    });
-  });
+  const singleEnvBadge = computed(() => props.row().singleEnvBadge);
 
   return (
-    <Collapsible open={!props.collapsed()} class="gap-0.5" testID={`project-group-wrapper-${props.group().domId}`}>
-      <View
-        class="relative h-8 flex-row items-center rounded-lg transition hover:bg-sidebar-accent/60"
-        onMouseEnter={() => hovered.set(true)}
-        onMouseLeave={() => hovered.set(false)}
-        onFocusIn={() => hovered.set(true)}
-        onFocusOut={() => hovered.set(false)}
-        onContextMenu={() => {
-          if (menuOpen()) return;
-          props.selection.onRecordUserInput();
-          menuOpen.set(true);
+    <View
+      testID={`project-group-wrapper-${group().domId}`}
+      class="relative h-8 flex-row items-center rounded-lg transition hover:bg-sidebar-accent/60"
+      onMouseEnter={() => hovered.set(true)}
+      onMouseLeave={() => hovered.set(false)}
+      onFocusIn={() => hovered.set(true)}
+      onFocusOut={() => hovered.set(false)}
+      onContextMenu={() => {
+        if (menuOpen()) return;
+        props.onRecordUserInput();
+        menuOpen.set(true);
+      }}
+    >
+      <ContextMenu
+        open={menuOpen()}
+        onOpenChange={(event) => {
+          const open = resolveSidebarContextMenuOpen(event);
+          if (open) props.onRecordUserInput();
+          menuOpen.set(open);
         }}
-      >
-        <ContextMenu
-          open={menuOpen()}
-          onOpenChange={(event) => {
-            const open = resolveSidebarContextMenuOpen(event);
-            if (open) props.selection.onRecordUserInput();
-            menuOpen.set(open);
-          }}
-          presentation="popover"
-          popupClass={SIDEBAR_MENU_POPUP_CLASS}
-          class="flex-1 min-w-0 flex-row"
-          trigger={
-            <Button
-              variant="ghost"
-              size="sm"
-              onPress={props.onToggleCollapsed}
-              accessibilityLabel={
-                props.group().pathHint !== null
-                  ? props.collapsed()
-                    ? `Expand project group ${props.group().displayName} (${props.group().pathHint})`
-                    : `Collapse project group ${props.group().displayName} (${props.group().pathHint})`
-                  : props.collapsed()
-                    ? `Expand project group ${props.group().displayName}`
-                    : `Collapse project group ${props.group().displayName}`
-              }
-              testID={`project-group-${props.group().domId}`}
-              class="flex-1 min-w-0 h-8 justify-start gap-2 rounded-lg px-2.5 font-normal hover:bg-transparent active:opacity-80"
+        presentation="popover"
+        popupClass={SIDEBAR_MENU_POPUP_CLASS}
+        class="flex-1 min-w-0 flex-row"
+        trigger={
+          <Button
+            variant="ghost"
+            size="sm"
+            onPress={props.onToggleCollapsed}
+            accessibilityLabel={
+              group().pathHint !== null
+                ? collapsed()
+                  ? `Expand project group ${group().displayName} (${group().pathHint})`
+                  : `Collapse project group ${group().displayName} (${group().pathHint})`
+                : collapsed()
+                  ? `Expand project group ${group().displayName}`
+                  : `Collapse project group ${group().displayName}`
+            }
+            testID={`project-group-${group().domId}`}
+            class="flex-1 min-w-0 h-8 justify-start gap-2 rounded-lg px-2.5 font-normal hover:bg-transparent active:opacity-80"
+          >
+            <UiIcon
+              name={collapsed() ? "folder" : "folderOpen"}
+              class="size-4 shrink-0 tint-muted-foreground"
+            />
+            <View
+              class="flex-1 min-w-0 flex-row items-center gap-1.5"
+              classList={{ "pr-14": hovered() }}
             >
-              <UiIcon
-                name={props.collapsed() ? "folder" : "folderOpen"}
-                class="size-4 shrink-0 tint-muted-foreground"
-              />
-              <View
-                class="flex-1 min-w-0 flex-row items-center gap-1.5"
-                classList={{ "pr-14": hovered() }}
-              >
-                <Text class="min-w-0 shrink truncate text-sm font-medium text-sidebar-foreground/90">
-                  {props.group().displayName}
-                </Text>
-                <If when={props.group().pathHint !== null}>
-                  <Text
-                    class="shrink-0 truncate font-mono text-[10px] text-muted-foreground/75"
-                    style={{ maxWidth: 88 }}
-                  >
-                    {props.group().pathHint!}
-                  </Text>
-                </If>
-                <If when={props.group().members.length > 1}>
-                  <Badge
-                    variant="secondary"
-                    label={String(props.group().members.length)}
-                    testID={`project-group-count-${props.group().domId}`}
-                    class="h-4 shrink-0 px-1 py-0 text-[10px] font-medium tabular-nums text-muted-foreground"
-                  />
-                </If>
-                <If when={singleEnvBadge() !== null && !hovered()}>
-                  <Text
-                    class="shrink-0 truncate text-[10px] text-muted-foreground/70"
-                    style={{ maxWidth: 64 }}
-                  >
-                    {singleEnvBadge()!}
-                  </Text>
-                </If>
-              </View>
-              <If when={showCollapsedCount()}>
-                <Text class="shrink-0 text-xs tabular-nums text-muted-foreground">
-                  {String(rows().length)}
+              <Text class="min-w-0 shrink truncate text-sm font-medium text-sidebar-foreground/90">
+                {group().displayName}
+              </Text>
+              <If when={group().pathHint !== null}>
+                <Text
+                  class="shrink-0 truncate font-mono text-[10px] text-muted-foreground/75"
+                  style={{ maxWidth: 88 }}
+                >
+                  {group().pathHint!}
                 </Text>
               </If>
-              <View class="shrink-0">
-                <UiIcon
-                  name={props.collapsed() ? "chevronRight" : "chevronDown"}
-                  class="size-3 shrink-0 tint-muted-foreground"
+              <If when={group().members.length > 1}>
+                <Badge
+                  variant="secondary"
+                  label={String(group().members.length)}
+                  testID={`project-group-count-${group().domId}`}
+                  class="h-4 shrink-0 px-1 py-0 text-[10px] font-medium tabular-nums text-muted-foreground"
                 />
-              </View>
-            </Button>
-          }
-        >
-          <SidebarMenuItems
-            entries={() => {
-              const group = props.group();
-              const rep = group.representative;
-              const repThreadCount = (props.threadsByEnv().get(rep.environmentId) ?? []).filter(
-                (t) => t.projectId === rep.project.id,
-              ).length;
-              return buildGroupMenuEntries({
-                members: group.members.map((member) => ({
-                  identityKey: member.identityKey,
-                  environmentName: member.environmentName,
-                  projectId: member.project.id,
-                })),
-                hasOverride: group.hasOverride,
-                repEnvironmentName: rep.environmentName,
-                canMoveUp: props.canMoveUp(),
-                canMoveDown: props.canMoveDown(),
-                onNewThread: () =>
-                  props.onCreateThread(rep.environmentId, rep.project.id, "shared"),
-                onNewWorktreeThread: () =>
-                  props.onCreateThread(rep.environmentId, rep.project.id, "worktree"),
-                onCopyPath: () => {
-                  const pending = copyTextToClipboard(rep.project.workspaceRoot);
-                  if (pending !== null) {
-                    void pending
-                      .then(() => toast.success("Project path copied"))
-                      .catch(() => undefined);
-                  }
-                },
-                onMoveUp: () => props.onMove("up"),
-                onMoveDown: () => props.onMove("down"),
-                onKeepSeparate: (identityKey) =>
-                  props.onSetGroupingOverride(identityKey, "separate"),
-                onUseDefaultGrouping: () => {
-                  for (const member of group.members) {
-                    props.onSetGroupingOverride(member.identityKey, "inherit");
-                  }
-                },
-                onOpenSettings: () =>
-                  props.onOpenProjectSettings(rep.environmentId, rep.project.id),
-                onDelete: () =>
-                  props.onRequestDeleteProject(
-                    rep.environmentId,
-                    rep.project,
-                    group.members.length > 1 ? repThreadCount : totalThreadCount(),
-                  ),
-              });
-            }}
-          />
-        </ContextMenu>
-
-        <If when={props.orgPrefs().projectSortOrder === "manual"}>
-          <View class="shrink-0 flex-row items-center gap-0.5 pr-1">
-            <UiIconButton
-              icon="chevronUp"
-              size="xs"
-              disabled={!props.canMoveUp()}
-              accessibilityLabel={`Move project group ${props.group().displayName} up`}
-              onPress={() => props.onMove("up")}
-              testID={`project-group-move-up-${props.group().domId}`}
-            />
-            <UiIconButton
-              icon="chevronDown"
-              size="xs"
-              disabled={!props.canMoveDown()}
-              accessibilityLabel={`Move project group ${props.group().displayName} down`}
-              onPress={() => props.onMove("down")}
-              testID={`project-group-move-down-${props.group().domId}`}
-            />
-          </View>
-        </If>
-
-        <View
-          class="absolute inset-y-0 flex-row items-center gap-0.5 transition-opacity"
-          classList={{
-            "opacity-100": hovered(),
-            "opacity-0": !hovered(),
+              </If>
+              <If when={singleEnvBadge() !== null && !hovered()}>
+                <Text
+                  class="shrink-0 truncate text-[10px] text-muted-foreground/70"
+                  style={{ maxWidth: 64 }}
+                >
+                  {singleEnvBadge()!}
+                </Text>
+              </If>
+            </View>
+            <If when={showCollapsedCount()}>
+              <Text class="shrink-0 text-xs tabular-nums text-muted-foreground">
+                {String(props.row().rowCount)}
+              </Text>
+            </If>
+            <View class="shrink-0">
+              <UiIcon
+                name={collapsed() ? "chevronRight" : "chevronDown"}
+                class="size-3 shrink-0 tint-muted-foreground"
+              />
+            </View>
+          </Button>
+        }
+      >
+        <SidebarMenuItems
+          entries={() => {
+            const g = group();
+            const r = props.row();
+            const rep = g.representative;
+            const repThreadCount = (props.threadsByEnv().get(rep.environmentId) ?? []).filter(
+              (t) => t.projectId === rep.project.id,
+            ).length;
+            return buildGroupMenuEntries({
+              members: g.members.map((member) => ({
+                identityKey: member.identityKey,
+                environmentName: member.environmentName,
+                projectId: member.project.id,
+              })),
+              hasOverride: g.hasOverride,
+              repEnvironmentName: rep.environmentName,
+              canMoveUp: r.canMoveUp,
+              canMoveDown: r.canMoveDown,
+              onNewThread: () =>
+                props.onCreateThread(rep.environmentId, rep.project.id, "shared"),
+              onNewWorktreeThread: () =>
+                props.onCreateThread(rep.environmentId, rep.project.id, "worktree"),
+              onCopyPath: () => {
+                const pending = copyTextToClipboard(rep.project.workspaceRoot);
+                if (pending !== null) {
+                  void pending
+                    .then(() => toast.success("Project path copied"))
+                    .catch(() => undefined);
+                }
+              },
+              onMoveUp: () => props.onMove("up"),
+              onMoveDown: () => props.onMove("down"),
+              onKeepSeparate: (identityKey) =>
+                props.onSetGroupingOverride(identityKey, "separate"),
+              onUseDefaultGrouping: () => {
+                for (const member of g.members) {
+                  props.onSetGroupingOverride(member.identityKey, "inherit");
+                }
+              },
+              onOpenSettings: () =>
+                props.onOpenProjectSettings(rep.environmentId, rep.project.id),
+              onDelete: () =>
+                props.onRequestDeleteProject(
+                  rep.environmentId,
+                  rep.project,
+                  g.members.length > 1 ? repThreadCount : r.totalThreadCount,
+                ),
+            });
           }}
-          style={{
-            right: props.orgPrefs().projectSortOrder === "manual" ? 84 : 28,
-            pointerEvents: hovered() ? "auto" : "none",
-          }}
-        >
+        />
+      </ContextMenu>
+
+      <If when={props.row().projectSortOrder === "manual"}>
+        <View class="shrink-0 flex-row items-center gap-0.5 pr-1">
           <UiIconButton
-            icon="plus"
+            icon="chevronUp"
             size="xs"
-            accessibilityLabel={`New thread in ${props.group().displayName}`}
-            onPress={() =>
-              props.onCreateThread(
-                props.group().representative.environmentId,
-                props.group().representative.project.id,
-                "shared",
-              )
-            }
-            testID={`project-group-new-thread-${props.group().domId}`}
+            disabled={!props.row().canMoveUp}
+            accessibilityLabel={`Move project group ${group().displayName} up`}
+            onPress={() => props.onMove("up")}
+            testID={`project-group-move-up-${group().domId}`}
           />
           <UiIconButton
-            icon="gitBranch"
+            icon="chevronDown"
             size="xs"
-            accessibilityLabel={`New worktree thread in ${props.group().displayName}`}
-            onPress={() =>
-              props.onCreateThread(
-                props.group().representative.environmentId,
-                props.group().representative.project.id,
-                "worktree",
-              )
-            }
-            testID={`project-group-new-worktree-${props.group().domId}`}
+            disabled={!props.row().canMoveDown}
+            accessibilityLabel={`Move project group ${group().displayName} down`}
+            onPress={() => props.onMove("down")}
+            testID={`project-group-move-down-${group().domId}`}
           />
         </View>
+      </If>
+
+      <View
+        class="absolute inset-y-0 flex-row items-center gap-0.5 transition-opacity"
+        classList={{
+          "opacity-100": hovered(),
+          "opacity-0": !hovered(),
+        }}
+        style={{
+          right: props.row().projectSortOrder === "manual" ? 84 : 28,
+          pointerEvents: hovered() ? "auto" : "none",
+        }}
+      >
+        <UiIconButton
+          icon="plus"
+          size="xs"
+          accessibilityLabel={`New thread in ${group().displayName}`}
+          onPress={() =>
+            props.onCreateThread(
+              group().representative.environmentId,
+              group().representative.project.id,
+              "shared",
+            )
+          }
+          testID={`project-group-new-thread-${group().domId}`}
+        />
+        <UiIconButton
+          icon="gitBranch"
+          size="xs"
+          accessibilityLabel={`New worktree thread in ${group().displayName}`}
+          onPress={() =>
+            props.onCreateThread(
+              group().representative.environmentId,
+              group().representative.project.id,
+              "worktree",
+            )
+          }
+          testID={`project-group-new-worktree-${group().domId}`}
+        />
       </View>
+    </View>
+  );
+}
 
-      <CollapsibleContent contentClass="gap-0.5">
-        <If when={memberChips().length > 1}>
-          <View class="pl-8 pr-2 pb-0.5 flex-row flex-wrap items-center gap-1">
-            <Each of={memberChips()} key={(chip) => chip.member.identityKey}>
-              {(chip) => (
-                <Button
-                  variant="secondary"
-                  size="xs"
-                  label={chip().label}
-                  testID={`project-group-member-${chip().domId}`}
-                  accessibilityLabel={`Select ${chip().member.project.title} on ${chip().label}`}
-                  onPress={() =>
-                    props.registry.selectEnvironmentProjectThread(
-                      chip().member.environmentId,
-                      chip().member.project.id,
-                      null,
-                    )
-                  }
-                  leading={
-                    <View
-                      class="size-1.5 shrink-0 rounded-full"
-                      classList={connectionDotClass(chip().member.connectionState)}
-                    />
-                  }
-                  class="h-5 gap-1 rounded bg-muted/60 px-1.5 text-[10px] text-muted-foreground hover:bg-sidebar-accent"
-                />
-              )}
-            </Each>
+interface SidebarSnoozedShelfRowProps {
+  row: Accessor<Extract<SidebarListRow, { kind: "snoozed_shelf_thread" }>>;
+  selectionState: Accessor<ThreadSelectionState>;
+  selectionMode: Accessor<boolean>;
+  resolveSnoozeRecord: (key: string) => ThreadSnoozeRecord | undefined;
+  snoozeNowMs: Accessor<number>;
+  onToggleSelect: (entry: SidebarVisibleThreadEntry) => void;
+  onPress: (entry: SidebarVisibleThreadEntry, event?: PressEvent) => void;
+  onOpenSnooze: (entry: SidebarVisibleThreadEntry, triggerRef?: ViewRef | null) => void;
+  onUnsnooze: (key: string) => void;
+}
+
+function SidebarSnoozedShelfRow(props: SidebarSnoozedShelfRowProps) {
+  let editRef: ViewRef | null = null;
+  const item = computed(() => props.row().entry);
+  const wakeText = computed(() => {
+    const rec = props.resolveSnoozeRecord(item().key);
+    return rec !== undefined
+      ? snoozeWakeLabel(rec.snoozedUntil, props.snoozeNowMs())
+      : "";
+  });
+  const selected = computed(() => props.selectionState().selectedKeys.has(item().key));
+  const inSelection = computed(() => props.selectionMode());
+  return (
+    <View
+      testID={`snoozed-row-${item().domId}`}
+      class="h-9 flex-row items-center gap-1.5 rounded-lg pl-2 pr-1.5 transition hover:bg-sidebar-accent/60"
+      classList={{
+        "bg-primary/12 ring-1 ring-inset ring-primary/50": selected(),
+      }}
+    >
+      <If when={inSelection()}>
+        <Button
+          variant="ghost"
+          size="icon-xs"
+          testID={`thread-select-${item().domId}`}
+          accessibilityLabel={
+            selected()
+              ? `Deselect snoozed thread ${item().thread.title}`
+              : `Select snoozed thread ${item().thread.title}`
+          }
+          accessibilityState={{ checked: selected() }}
+          onPress={() => props.onToggleSelect(item())}
+          class="size-6 shrink-0 rounded-md"
+        >
+          <View
+            class="size-4 items-center justify-center rounded border"
+            classList={{
+              "border-primary bg-primary": selected(),
+              "border-muted-foreground/50 bg-background/60": !selected(),
+            }}
+          >
+            <If when={selected()}>
+              <UiIcon name="check" class="size-2.5 shrink-0 tint-primary-foreground" />
+            </If>
           </View>
+        </Button>
+      </If>
+      <View
+        role="button"
+        onPress={(event) => props.onPress(item(), event)}
+        accessibilityLabel={`Open snoozed thread ${item().thread.title}`}
+        testID={`snoozed-open-${item().domId}`}
+        class="flex-1 min-w-0 h-8 justify-center rounded-md focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <Text class="truncate text-xs text-muted-foreground">
+          {item().thread.title}
+        </Text>
+        <If when={props.row().showEnvironmentLabel}>
+          <Text class="truncate text-[10px] text-muted-foreground/70">
+            {item().environmentName}
+          </Text>
         </If>
-
-        <If when={rows().length === 0}>
-          <Text class="pl-8 pr-2.5 py-0.5 text-xs text-muted-foreground/60">{emptyText()}</Text>
-        </If>
-
-        <If when={rows().length > 0}>
-          <View class="gap-0.5">
-            <Each of={rows()} key={(row) => row.threadKey}>
-              {(row) => (
-                <ThreadRow
-                  registry={props.registry}
-                  environmentId={row().environmentId}
-                  environmentName={row().environmentName}
-                  environmentLabel={
-                    props.group().spansEnvironments ? row().environmentName : undefined
-                  }
-                  scopeKey={props.group().groupKey}
-                  row={row}
-                  runningSubagentCount={
-                    runningSubagentsByThreadKey().get(row().threadKey) ?? 0
-                  }
-                  selection={props.selection}
-                  snooze={props.snooze}
-                  onOpenSideChat={props.onOpenSideChat}
-                />
-              )}
-            </Each>
-          </View>
-        </If>
-      </CollapsibleContent>
-    </Collapsible>
+      </View>
+      <Text
+        testID={`snoozed-wake-${item().domId}`}
+        class="shrink-0 text-[11px] font-medium tabular-nums text-muted-foreground"
+      >
+        {wakeText()}
+      </Text>
+      <Button
+        ref={(el) => {
+          editRef = el;
+        }}
+        variant="ghost"
+        size="icon-xs"
+        icon="clock"
+        accessibilityLabel={`Change snooze time for ${item().thread.title}`}
+        onPress={() => props.onOpenSnooze(item(), editRef)}
+        testID={`snooze-edit-${item().domId}`}
+        class="size-6 rounded-md text-muted-foreground"
+      />
+      <UiIconButton
+        icon="rotateCcw"
+        size="xs"
+        accessibilityLabel={`Unsnooze ${item().thread.title} on this device`}
+        onPress={() => props.onUnsnooze(item().key)}
+        testID={`unsnooze-thread-${item().domId}`}
+      />
+    </View>
   );
 }
 
 interface ThreadRowProps {
   registry: ClientRegistry;
-  environmentId: EnvironmentId;
-  environmentName: string;
-  environmentLabel?: string;
+  environmentId: Accessor<EnvironmentId>;
+  environmentName: Accessor<string>;
+  environmentLabel?: Accessor<string | undefined>;
   projectLabel?: Accessor<string | undefined>;
-  inset?: "folder" | "unified";
-  scopeKey: string;
+  inset?: Accessor<"folder" | "unified">;
+  scopeKey: Accessor<string>;
   row: Accessor<ThreadTreeRow>;
-  runningSubagentCount: number;
+  runningSubagentCount: Accessor<number>;
   selection: SidebarSelectionContext;
   snooze: SidebarSnoozeContext;
   onOpenSideChat?: SidebarProps["onOpenSideChat"];
@@ -4508,16 +4216,26 @@ function ThreadRow(props: ThreadRowProps) {
   const thread = computed(() => props.row().thread);
   const depth = computed(() => props.row().depth);
   const projectBadge = computed(() => props.projectLabel?.() ?? null);
-  const isUnifiedInset = computed(() => props.inset === "unified");
-  const threadKey = computed(() => threadIdentityKey(props.environmentId, thread().id));
+  const environmentLabel = computed(() => props.environmentLabel?.() ?? null);
+  const isUnifiedInset = computed(() => props.inset?.() === "unified");
+  const threadKey = computed(() => threadIdentityKey(props.environmentId(), thread().id));
   const threadDomId = computed(() => safeDomToken(threadKey()));
+  effect(() => {
+    threadKey();
+    busy.set(false);
+    hovered.set(false);
+    menuOpen.set(false);
+    snoozeMenuOpen.set(false);
+    snoozePresets.set([]);
+    rowError.set(null);
+  });
   const selectionEntry = computed<SidebarVisibleThreadEntry>(() => ({
     key: threadKey(),
     domId: threadDomId(),
-    environmentId: props.environmentId,
-    environmentName: props.environmentName,
+    environmentId: props.environmentId(),
+    environmentName: props.environmentName(),
     projectId: thread().projectId,
-    scopeKey: props.scopeKey,
+    scopeKey: props.scopeKey(),
     thread: thread(),
   }));
   const inSelectionMode = computed(() => props.selection.selectionMode());
@@ -4535,7 +4253,7 @@ function ThreadRow(props: ThreadRowProps) {
   const wokeAt = computed(() => props.snooze.wokeAtForKey(threadKey()));
   const active = computed(
     () =>
-      props.registry.activeEnvironmentId() === props.environmentId &&
+      props.registry.activeEnvironmentId() === props.environmentId() &&
       props.registry.activeThreadId() === thread().id,
   );
   const archived = computed(() => thread().archivedAt !== null);
@@ -4543,7 +4261,7 @@ function ThreadRow(props: ThreadRowProps) {
   const unread = computed(() =>
     isThreadUnreadEffective(
       thread(),
-      props.registry.isThreadUnread(props.environmentId, thread().id),
+      props.registry.isThreadUnread(props.environmentId(), thread().id),
     ),
   );
   const groupPreset = computed(() => {
@@ -4554,7 +4272,7 @@ function ThreadRow(props: ThreadRowProps) {
   const forkSideChatAllowed = computed(() => canForkAsSideChat(thread()));
   const pullRequest = computed(
     () =>
-      props.registry.getThreadPullRequest(props.environmentId, thread().id)?.pullRequest ?? null,
+      props.registry.getThreadPullRequest(props.environmentId(), thread().id)?.pullRequest ?? null,
   );
   const statusBadge = computed(() => threadStatusBadge(thread().status));
   const branchLabel = computed(() => visibleBranchLabel(thread()));
@@ -4565,104 +4283,109 @@ function ThreadRow(props: ThreadRowProps) {
 
   const togglePin = async () => {
     if (busy()) return;
+    const envId = props.environmentId();
+    const id = thread().id;
+    const key = threadKey();
+    const nextPinned = !pinned();
     busy.set(true);
     rowError.set(null);
     try {
-      const receipt = await props.registry.togglePinThread(
-        props.environmentId,
-        thread().id,
-        !pinned(),
-      );
+      const receipt = await props.registry.togglePinThread(envId, id, nextPinned);
       if (receipt.status !== "accepted") {
         throw new Error(receipt.error ?? "The server rejected the pin update.");
       }
     } catch (error) {
-      rowError.set(describeError(error));
+      if (threadKey() === key) rowError.set(describeError(error));
     } finally {
-      busy.set(false);
+      if (threadKey() === key) busy.set(false);
     }
   };
 
   const forkThread = async (sideChat = false) => {
     if (busy()) return;
+    const envId = props.environmentId();
+    const id = thread().id;
+    const key = threadKey();
     busy.set(true);
     rowError.set(null);
     try {
       if (sideChat && props.onOpenSideChat !== undefined) {
         const newThreadId = crypto.randomUUID();
-        await dispatchChecked(props.registry, props.environmentId, {
+        await dispatchChecked(props.registry, envId, {
           type: "threadFork",
-          sourceThreadId: thread().id,
+          sourceThreadId: id,
           newThreadId,
           title: "Side chat",
           sideChat: true,
         });
         props.onOpenSideChat({
-          environmentId: props.environmentId,
-          parentThreadId: thread().id,
+          environmentId: envId,
+          parentThreadId: id,
           threadId: newThreadId,
         });
         return;
       }
       await props.registry.forkThread(
-        props.environmentId,
-        thread().id,
+        envId,
+        id,
         sideChat ? { sideChat: true } : undefined,
       );
     } catch (error) {
-      rowError.set(describeError(error));
+      if (threadKey() === key) rowError.set(describeError(error));
     } finally {
-      busy.set(false);
+      if (threadKey() === key) busy.set(false);
     }
   };
 
   const markUnread = async () => {
     if (busy()) return;
+    const envId = props.environmentId();
+    const id = thread().id;
+    const key = threadKey();
     busy.set(true);
     rowError.set(null);
     try {
-      const receipt = await props.registry.markThreadUnread(props.environmentId, thread().id);
+      const receipt = await props.registry.markThreadUnread(envId, id);
       if (receipt.status !== "accepted") {
         throw new Error(receipt.error ?? "The server rejected marking the thread unread.");
       }
     } catch (error) {
-      rowError.set(describeError(error));
+      if (threadKey() === key) rowError.set(describeError(error));
     } finally {
-      busy.set(false);
+      if (threadKey() === key) busy.set(false);
     }
   };
 
   const ungroupThread = async () => {
     const currentGroup = thread().group;
     if (busy() || currentGroup === undefined) return;
+    const envId = props.environmentId();
+    const id = thread().id;
+    const key = threadKey();
     busy.set(true);
     rowError.set(null);
     try {
-      const receipt = await props.registry.setThreadGroup(
-        props.environmentId,
-        thread().id,
-        null,
-        currentGroup.id,
-      );
+      const receipt = await props.registry.setThreadGroup(envId, id, null, currentGroup.id);
       if (receipt.status !== "accepted") {
         throw new Error(receipt.error ?? "The server rejected removing the thread group.");
       }
     } catch (error) {
-      rowError.set(describeError(error));
+      if (threadKey() === key) rowError.set(describeError(error));
     } finally {
-      busy.set(false);
+      if (threadKey() === key) busy.set(false);
     }
   };
 
   const toggleSettlement = async () => {
     if (busy() || archived()) return;
+    const envId = props.environmentId();
     const id = thread().id;
     const key = threadKey();
     const settling = thread().settledOverride !== "settled";
     busy.set(true);
     rowError.set(null);
     try {
-      await dispatchChecked(props.registry, props.environmentId, {
+      await dispatchChecked(props.registry, envId, {
         type: settling ? "threadSettle" : "threadUnsettle",
         threadId: id,
       });
@@ -4670,34 +4393,39 @@ function ThreadRow(props: ThreadRowProps) {
     } catch (error) {
       if (key === threadKey()) rowError.set(describeError(error));
     } finally {
-      busy.set(false);
+      if (threadKey() === key) busy.set(false);
     }
   };
 
   const toggleArchive = async () => {
     if (busy()) return;
+    const envId = props.environmentId();
+    const id = thread().id;
+    const key = threadKey();
+    const isArchived = thread().archivedAt !== null;
     busy.set(true);
     rowError.set(null);
     try {
-      if (thread().archivedAt !== null) {
-        await dispatchChecked(props.registry, props.environmentId, {
+      if (isArchived) {
+        await dispatchChecked(props.registry, envId, {
           type: "threadUnarchive",
-          threadId: thread().id,
+          threadId: id,
         });
       } else {
-        await dispatchChecked(props.registry, props.environmentId, {
+        await dispatchChecked(props.registry, envId, {
           type: "threadArchive",
-          threadId: thread().id,
+          threadId: id,
         });
       }
     } catch (error) {
-      rowError.set(describeError(error));
+      if (threadKey() === key) rowError.set(describeError(error));
     } finally {
-      busy.set(false);
+      if (threadKey() === key) busy.set(false);
     }
   };
 
   const copyThreadId = async () => {
+    const key = threadKey();
     try {
       const pending = copyTextToClipboard(thread().id);
       if (pending !== null) {
@@ -4705,7 +4433,7 @@ function ThreadRow(props: ThreadRowProps) {
         toast.success("Thread ID copied");
       }
     } catch (error) {
-      rowError.set(describeError(error));
+      if (threadKey() === key) rowError.set(describeError(error));
       toast.error(`Failed to copy thread ID: ${describeError(error)}`);
     }
   };
@@ -4715,6 +4443,7 @@ function ThreadRow(props: ThreadRowProps) {
     if (state.selectedKeys.size > 0 && state.selectedKeys.has(threadKey())) {
       return props.selection.bulkMenuEntries();
     }
+    const envId = props.environmentId();
     return buildThreadMenuEntries({
       pinned: pinned(),
       archived: archived(),
@@ -4731,7 +4460,7 @@ function ThreadRow(props: ThreadRowProps) {
       onOpenGroup: () =>
         props.snooze.onOpenGroupDialog({
           kind: "add",
-          threads: [{ environmentId: props.environmentId, thread: thread() }],
+          threads: [{ environmentId: envId, thread: thread() }],
         }),
       onRenameGroup: () => {
         const group = thread().group;
@@ -4739,7 +4468,7 @@ function ThreadRow(props: ThreadRowProps) {
         props.snooze.onOpenGroupDialog({
           kind: "rename",
           group,
-          threads: [{ environmentId: props.environmentId, thread: thread() }],
+          threads: [{ environmentId: envId, thread: thread() }],
         });
       },
       onUngroup: () => void ungroupThread(),
@@ -4943,8 +4672,8 @@ function ThreadRow(props: ThreadRowProps) {
                   when={
                     projectBadge() !== null ||
                     branchLabel() !== null ||
-                    props.runningSubagentCount > 0 ||
-                    props.environmentLabel !== undefined
+                    props.runningSubagentCount() > 0 ||
+                    environmentLabel() !== null
                   }
                 >
                   <View class="flex-row items-center gap-2 min-w-0">
@@ -4959,13 +4688,15 @@ function ThreadRow(props: ThreadRowProps) {
                         </Text>
                       )}
                     </If>
-                    <If when={props.environmentLabel !== undefined}>
-                      <Text
-                        class="shrink-0 truncate text-[10px] text-muted-foreground/75"
-                        style={{ maxWidth: 72 }}
-                      >
-                        {props.environmentLabel!}
-                      </Text>
+                    <If when={environmentLabel()}>
+                      {(envLabel) => (
+                        <Text
+                          class="shrink-0 truncate text-[10px] text-muted-foreground/75"
+                          style={{ maxWidth: 72 }}
+                        >
+                          {envLabel()}
+                        </Text>
+                      )}
                     </If>
                     <If when={branchLabel()}>
                       {(branch) => (
@@ -4977,11 +4708,11 @@ function ThreadRow(props: ThreadRowProps) {
                         </View>
                       )}
                     </If>
-                    <If when={props.runningSubagentCount > 0}>
+                    <If when={props.runningSubagentCount() > 0}>
                       <View class="shrink-0 flex-row items-center gap-0.5">
                         <UiIcon name="bot" class="size-2.5 shrink-0 tint-muted-foreground" />
                         <Text class="text-[11px] tabular-nums text-muted-foreground">
-                          {String(props.runningSubagentCount)}
+                          {String(props.runningSubagentCount())}
                         </Text>
                       </View>
                     </If>
