@@ -45,7 +45,16 @@ import type {
   ThreadId,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import { resolveAttachmentImageUrl } from "./attachmentMedia";
+import {
+  classifyMediaKind,
+  mediaKindIconName,
+  resolveAttachmentImageUrl,
+} from "./attachmentMedia";
+import {
+  AttachmentPreviewDialog,
+  buildMediaPreviewItemFromAttachment,
+  type MediaPreviewItem,
+} from "./AttachmentPreviewDialog";
 import { BranchToolbar } from "./BranchToolbar";
 import { selectionForModelSwitch } from "./modelPickerOptions";
 import { ModelPicker } from "./ModelPicker";
@@ -238,6 +247,7 @@ function parseImageAttachmentInput(
 }
 
 interface WebClipboardItemLike {
+  kind?: string;
   type?: string;
   getAsFile?: () => WebFileLike | null;
 }
@@ -311,12 +321,11 @@ function toAttachmentState(status: AttachmentUploadStatus | undefined): Attachme
   }
 }
 
-function extractClipboardImageFiles(event: WebPasteEventLike): WebFileLike[] {
+function extractClipboardFiles(event: WebPasteEventLike): WebFileLike[] {
   const files: WebFileLike[] = [];
   const seen = new Set<WebFileLike>();
   const push = (file: WebFileLike | null | undefined) => {
     if (file === null || file === undefined) return;
-    if (classifyAttachmentFile(file) !== "image") return;
     if (seen.has(file)) return;
     seen.add(file);
     files.push(file);
@@ -327,7 +336,7 @@ function extractClipboardImageFiles(event: WebPasteEventLike): WebFileLike[] {
     for (let index = 0; index < items.length; index += 1) {
       const item = items[index];
       if (item === null || item === undefined) continue;
-      if (classifyAttachmentFile({ type: item.type }) !== "image") continue;
+      if (item.kind !== undefined && item.kind !== "file") continue;
       push(item.getAsFile?.());
     }
   }
@@ -2047,27 +2056,42 @@ export function ChatComposer(props: ChatComposerProps) {
       ? `data:${attachment.mimeType};base64,${attachment.dataBase64 ?? ""}`
       : null);
 
-  const previewItems = computed<ImagePreviewItem[]>(() => {
+  const previewItems = computed<MediaPreviewItem[]>(() => {
     const state = imagePreviewState();
     const key = activeContextKey();
+    const envId = props.registry.activeEnvironmentId();
+    const tid = props.threadId !== undefined ? props.threadId : props.registry.activeThreadId();
     if (state !== null && key !== null && state.contextKey === key && state.source === "queued") {
       const entry = queuedEntries().find((candidate) => candidate.run.id === state.runId);
       if (entry === undefined) return [];
-      return buildQueuedImagePreviewItems(entry.attachments, resolveAttachmentPreviewSrc);
+      return entry.attachments.map((att) =>
+        buildMediaPreviewItemFromAttachment(att, {
+          registry: props.registry,
+          environmentId: envId,
+          threadId: tid,
+        }),
+      );
     }
-    const items: ImagePreviewItem[] = [];
-    for (const attachment of attachments()) {
-      const src = resolveAttachmentPreviewSrc(attachment);
-      if (src === null) continue;
-      items.push({
-        id: attachment.id,
-        src,
-        name: attachment.name,
-        mimeType: attachment.mimeType,
-        ...(attachment.sizeBytes !== undefined ? { sizeBytes: attachment.sizeBytes } : {}),
+    return attachments().map((attachment) => {
+      const item = buildMediaPreviewItemFromAttachment(attachment, {
+        registry: props.registry,
+        environmentId: envId,
+        threadId: tid,
       });
-    }
-    return items;
+      const pendingSource =
+        key !== null
+          ? getComposerSnapshot(props.registry, key).pendingUploadSources.get(attachment.id)
+          : undefined;
+      if (!item.dataBase64 && pendingSource?.dataBase64) {
+        const mime = attachment.mimeType.trim() || "application/octet-stream";
+        item.dataBase64 = pendingSource.dataBase64;
+        if (!item.src) {
+          item.src = `data:${mime};base64,${pendingSource.dataBase64}`;
+          item.downloadUrl = item.src;
+        }
+      }
+      return item;
+    });
   });
 
   const activeImagePreview = computed<{ contextKey: string; index: number } | null>(() => {
@@ -2082,10 +2106,7 @@ export function ChatComposer(props: ChatComposerProps) {
   const openImagePreview = (attachmentId: string) => {
     const key = currentComposerKey();
     if (key === null) return;
-    const composerImages = untracked(() => attachments()).filter(
-      (attachment) => resolveAttachmentPreviewSrc(attachment) !== null,
-    );
-    const idx = composerImages.findIndex((entry) => entry.id === attachmentId);
+    const idx = untracked(() => attachments()).findIndex((entry) => entry.id === attachmentId);
     if (idx < 0) return;
     imagePreviewState.set({ contextKey: key, source: "composer", index: idx });
   };
@@ -2097,8 +2118,7 @@ export function ChatComposer(props: ChatComposerProps) {
       (candidate) => candidate.run.id === runId,
     );
     if (entry === undefined) return;
-    const items = buildQueuedImagePreviewItems(entry.attachments, resolveAttachmentPreviewSrc);
-    const idx = items.findIndex((item) => item.id === attachmentId);
+    const idx = entry.attachments.findIndex((item) => item.id === attachmentId);
     if (idx < 0) return;
     imagePreviewState.set({ contextKey: key, source: "queued", runId, index: idx });
   };
@@ -2599,13 +2619,13 @@ export function ChatComposer(props: ChatComposerProps) {
   ) {
     const onPaste = (raw: unknown) => {
       const event = raw as WebPasteEventLike;
-      const files = extractClipboardImageFiles(event);
+      const files = extractClipboardFiles(event);
       if (files.length === 0) return;
       const originKey = currentComposerKey();
       const envId = props.registry.activeEnvironmentId();
       if (originKey === null) return;
       event.preventDefault?.();
-      void addImageFiles(originKey, envId, files);
+      void addPickedFiles(originKey, envId, files);
     };
     webHost.addEventListener("paste", onPaste);
     cleanup(() => webHost.removeEventListener?.("paste", onPaste));
@@ -4288,10 +4308,24 @@ export function ChatComposer(props: ChatComposerProps) {
                               </If>
                               <If when={!isImageAttachment(att())}>
                                 <Attachment size="xs" state="done" class="max-w-48">
-                                  <AttachmentMedia variant="icon" icon="paperclip" />
+                                  <AttachmentMedia variant="icon" icon={null}>
+                                    <UiIcon
+                                      name={mediaKindIconName(
+                                        classifyMediaKind(att().mimeType, att().name),
+                                      )}
+                                      class="size-3.5 shrink-0 tint-muted-foreground"
+                                    />
+                                  </AttachmentMedia>
                                   <AttachmentContent>
                                     <AttachmentTitle text={att().name} />
                                   </AttachmentContent>
+                                  <AttachmentTrigger
+                                    accessibilityLabel={`Preview ${att().name}`}
+                                    testID={`queued-preview-file-${entry().run.id}-${att().id}`}
+                                    onPress={() =>
+                                      openQueuedImagePreview(entry().run.id, att().id)
+                                    }
+                                  />
                                 </Attachment>
                               </If>
                             </>
@@ -4660,17 +4694,26 @@ export function ChatComposer(props: ChatComposerProps) {
                               <AttachmentMedia
                                 variant="icon"
                                 icon={
-                                  attachmentStatuses()[item().id]?.status === "uploading"
-                                    ? null
-                                    : attachmentStatuses()[item().id]?.status === "failed"
-                                      ? "circle-alert"
-                                      : item().filePath !== undefined
-                                        ? "file-code"
-                                        : "file"
+                                  attachmentStatuses()[item().id]?.status === "failed"
+                                    ? "circle-alert"
+                                    : null
                                 }
                               >
                                 <If when={attachmentStatuses()[item().id]?.status === "uploading"}>
                                   <Spinner class="size-3.5 text-muted-foreground" />
+                                </If>
+                                <If
+                                  when={
+                                    attachmentStatuses()[item().id]?.status !== "uploading" &&
+                                    attachmentStatuses()[item().id]?.status !== "failed"
+                                  }
+                                >
+                                  <UiIcon
+                                    name={mediaKindIconName(
+                                      classifyMediaKind(item().mimeType, item().name),
+                                    )}
+                                    class="size-3.5 shrink-0 tint-muted-foreground"
+                                  />
                                 </If>
                               </AttachmentMedia>
                               <AttachmentContent>
@@ -4699,6 +4742,11 @@ export function ChatComposer(props: ChatComposerProps) {
                                   onPress={() => removeAttachment(item().id)}
                                 />
                               </AttachmentActions>
+                              <AttachmentTrigger
+                                accessibilityLabel={`Preview ${item().name}`}
+                                testID={`composer-preview-attachment-${item().id}`}
+                                onPress={() => openImagePreview(item().id)}
+                              />
                             </Attachment>
                           </If>
                         </>
@@ -5221,10 +5269,12 @@ export function ChatComposer(props: ChatComposerProps) {
         </If>
       </View>
 
-      <ImagePreviewDialog
+      <AttachmentPreviewDialog
         open={activeImagePreview() !== null}
         items={previewItems()}
         initialIndex={activeImagePreview()?.index ?? 0}
+        registry={props.registry}
+        onOpenFile={props.onOpenFile}
         onClose={() => imagePreviewState.set(null)}
       />
     </View>

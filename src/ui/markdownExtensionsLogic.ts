@@ -677,3 +677,246 @@ export function resolveHtmlPreviewLayout(zoom: number): {
     lineHeight: Math.round(fontSize * 1.55),
   };
 }
+
+export interface MarkdownImageEmbed {
+  readonly alt: string;
+  readonly target: string;
+  readonly title?: string;
+}
+
+export type ResolvedMarkdownImage =
+  | { readonly kind: "external"; readonly url: string }
+  | { readonly kind: "data"; readonly url: string }
+  | { readonly kind: "workspace"; readonly path: string; readonly url: string }
+  | { readonly kind: "blocked"; readonly reason: string; readonly target: string };
+
+const SAFE_DATA_IMAGE_REGEX =
+  /^data:image\/(?:png|jpeg|jpg|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z0-9+/=\s]+$/i;
+
+/**
+ * Extracts inline Markdown image embeds `![alt](target "optional title")`,
+ * skipping fenced code blocks (`` ``` `` / `~~~`) and inline code spans.
+ */
+export function extractMarkdownImages(markdown: string): MarkdownImageEmbed[] {
+  const results: MarkdownImageEmbed[] = [];
+  const lines = markdown.split(/\r?\n/);
+  let inFence: { marker: "`" | "~"; len: number } | null = null;
+
+  for (const line of lines) {
+    const fenceMatch = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(line);
+    if (fenceMatch !== null) {
+      const seq = fenceMatch[1]!;
+      const marker = seq[0] as "`" | "~";
+      if (inFence === null) {
+        inFence = { marker, len: seq.length };
+        continue;
+      }
+      if (inFence.marker === marker && seq.length >= inFence.len && /^[ \t]*$/.test(line.slice(fenceMatch[0].length))) {
+        inFence = null;
+        continue;
+      }
+    }
+    if (inFence !== null) continue;
+
+    // Scan line outside inline code spans.
+    let i = 0;
+    while (i < line.length) {
+      if (line[i] === "`") {
+        let tickLen = 1;
+        while (i + tickLen < line.length && line[i + tickLen] === "`") tickLen += 1;
+        const closeIdx = line.indexOf("`".repeat(tickLen), i + tickLen);
+        i = closeIdx === -1 ? i + tickLen : closeIdx + tickLen;
+        continue;
+      }
+      if (line[i] === "!" && line[i + 1] === "[") {
+        // Parse [alt]
+        let altEnd = i + 2;
+        let depth = 1;
+        while (altEnd < line.length && depth > 0) {
+          if (line[altEnd] === "\\") {
+            altEnd += 2;
+            continue;
+          }
+          if (line[altEnd] === "[") depth += 1;
+          else if (line[altEnd] === "]") depth -= 1;
+          if (depth > 0) altEnd += 1;
+        }
+        if (depth === 0 && line[altEnd + 1] === "(") {
+          const alt = line.slice(i + 2, altEnd);
+          let cursor = altEnd + 2;
+          while (cursor < line.length && line[cursor] === " ") cursor += 1;
+          let target = "";
+          let title: string | undefined;
+          let valid = false;
+
+          if (line[cursor] === "<") {
+            const closeAngle = line.indexOf(">", cursor + 1);
+            if (closeAngle !== -1) {
+              target = line.slice(cursor + 1, closeAngle).trim();
+              cursor = closeAngle + 1;
+              valid = true;
+            }
+          } else {
+            let parenDepth = 0;
+            const start = cursor;
+            while (cursor < line.length) {
+              const ch = line[cursor]!;
+              if (ch === "\\") {
+                cursor += 2;
+                continue;
+              }
+              if (ch === "(") parenDepth += 1;
+              else if (ch === ")") {
+                if (parenDepth === 0) break;
+                parenDepth -= 1;
+              } else if (/\s/.test(ch) && parenDepth === 0) {
+                break;
+              }
+              cursor += 1;
+            }
+            target = line.slice(start, cursor).trim();
+            valid = target.length > 0;
+          }
+
+          if (valid) {
+            while (cursor < line.length && line[cursor] === " ") cursor += 1;
+            if (line[cursor] === '"' || line[cursor] === "'") {
+              const quote = line[cursor]!;
+              const closeQuote = line.indexOf(quote, cursor + 1);
+              if (closeQuote !== -1) {
+                title = line.slice(cursor + 1, closeQuote);
+                cursor = closeQuote + 1;
+                while (cursor < line.length && line[cursor] === " ") cursor += 1;
+              }
+            }
+            if (line[cursor] === ")" && target.length > 0) {
+              results.push(title !== undefined ? { alt, target, title } : { alt, target });
+              i = cursor + 1;
+              continue;
+            }
+          }
+        }
+      }
+      i += 1;
+    }
+  }
+
+  return results;
+}
+
+function normalizePosixPathSegments(raw: string): string[] | null {
+  const normalized = raw.replace(/\\/g, "/");
+  const out: string[] = [];
+  for (const seg of normalized.split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") {
+      if (out.length === 0) return null;
+      out.pop();
+      continue;
+    }
+    out.push(seg);
+  }
+  return out;
+}
+
+function stripFileUrlPrefix(raw: string): string | null {
+  if (!/^file:\/\//i.test(raw)) return null;
+  let rest = raw.slice("file://".length);
+  if (/^localhost\//i.test(rest)) {
+    rest = rest.slice("localhost".length);
+  }
+  // Windows file:///C:/... -> C:/...
+  if (/^\/[A-Za-z]:\//.test(rest)) {
+    rest = rest.slice(1);
+  }
+  try {
+    return decodeURIComponent(rest);
+  } catch {
+    return rest;
+  }
+}
+
+export interface ResolveMarkdownImageOptions {
+  readonly workspaceRoot?: string | null;
+  readonly resolveWorkspaceFileUrl?: (relativePath: string) => string | null;
+}
+
+/**
+ * Resolves a Markdown image `target` into a safe displayable URL or a blocked reason.
+ * - `https://` / `http://`: allowed directly.
+ * - safe raster `data:image/...;base64,...`: allowed directly.
+ * - `file:///...`, absolute path inside `workspaceRoot`, or workspace-relative path:
+ *   verified strictly inside `workspaceRoot` and passed to `resolveWorkspaceFileUrl`.
+ */
+export function resolveMarkdownImageTarget(
+  target: string,
+  options: ResolveMarkdownImageOptions = {},
+): ResolvedMarkdownImage {
+  const trimmed = target.trim();
+  if (trimmed === "") {
+    return { kind: "blocked", reason: "Empty image source", target };
+  }
+
+  // Strip fragment/query only when handling local paths; preserve verbatim for http(s).
+  const scheme = extractUrlScheme(trimmed);
+  if (scheme === "https:" || scheme === "http:") {
+    return { kind: "external", url: trimmed };
+  }
+  if (scheme === "data:") {
+    if (SAFE_DATA_IMAGE_REGEX.test(trimmed)) {
+      return { kind: "data", url: trimmed };
+    }
+    return { kind: "blocked", reason: "Unsupported data URI image", target: trimmed };
+  }
+
+  let candidate = trimmed;
+  const fromFileUrl = stripFileUrlPrefix(trimmed);
+  if (fromFileUrl !== null) {
+    candidate = fromFileUrl;
+  } else if (scheme !== null && !/^[a-z]:$/i.test(scheme)) {
+    return { kind: "blocked", reason: `Blocked scheme ${scheme}`, target: trimmed };
+  }
+
+  // Drop query/hash on local file paths if present.
+  const localPath = candidate.split(/[?#]/, 1)[0] ?? "";
+  if (localPath === "" || localPath.includes("\0")) {
+    return { kind: "blocked", reason: "Invalid local image path", target: trimmed };
+  }
+
+  const resolveRelative = options.resolveWorkspaceFileUrl;
+  if (resolveRelative === undefined) {
+    return { kind: "blocked", reason: "Workspace media unavailable", target: trimmed };
+  }
+
+  const isAbsolute = localPath.startsWith("/") || /^[A-Za-z]:[\\/]/.test(localPath);
+  let relativePath: string;
+
+  if (isAbsolute) {
+    const rootRaw = (options.workspaceRoot ?? "").trim();
+    if (rootRaw === "") {
+      return { kind: "blocked", reason: "Outside workspace", target: trimmed };
+    }
+    const rootNorm = rootRaw.replace(/\\/g, "/").replace(/\/+$/, "");
+    const absNorm = localPath.replace(/\\/g, "/");
+    if (absNorm === rootNorm || !absNorm.startsWith(`${rootNorm}/`)) {
+      return { kind: "blocked", reason: "Outside workspace", target: trimmed };
+    }
+    const segments = normalizePosixPathSegments(absNorm.slice(rootNorm.length + 1));
+    if (segments === null || segments.length === 0) {
+      return { kind: "blocked", reason: "Outside workspace", target: trimmed };
+    }
+    relativePath = segments.join("/");
+  } else {
+    const segments = normalizePosixPathSegments(localPath);
+    if (segments === null || segments.length === 0) {
+      return { kind: "blocked", reason: "Path escapes workspace", target: trimmed };
+    }
+    relativePath = segments.join("/");
+  }
+
+  const url = resolveRelative(relativePath);
+  if (url === null || url.trim() === "") {
+    return { kind: "blocked", reason: "Workspace media unavailable", target: trimmed };
+  }
+  return { kind: "workspace", path: relativePath, url };
+}

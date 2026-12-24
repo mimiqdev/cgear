@@ -114,6 +114,7 @@ import {
   adoptThreadHandoff as adoptThreadHandoffHttp,
   browseFilesystem as browseFilesystemHttp,
   buildAttachmentUrl,
+  buildWorkspaceRawFileUrl,
   buildHttpBaseUrl,
   canonicalizeOrigin,
   cancelThreadHandoff as cancelThreadHandoffHttp,
@@ -3838,6 +3839,21 @@ export class ClientRegistry {
       buildHttpBaseUrl(targetOf(connection.saved)),
       connection.saved.token,
       attachmentId,
+    );
+  }
+
+  workspaceRawFileUrl(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    filePath: string,
+  ): string | null {
+    const connection = this.connections.get(environmentId);
+    if (connection === undefined || threadId.trim() === "" || filePath.trim() === "") return null;
+    return buildWorkspaceRawFileUrl(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      filePath,
     );
   }
 

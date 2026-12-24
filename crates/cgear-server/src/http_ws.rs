@@ -335,6 +335,166 @@ pub(crate) fn authenticate_with_scope(
     Ok(session)
 }
 
+pub(crate) fn authenticate_bearer_or_query_token(
+    state: &AppState,
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+    scope: AuthScope,
+) -> Result<AuthenticatedSession, ApiError> {
+    let token = if headers.contains_key(header::AUTHORIZATION) {
+        extract_bearer_token(headers)
+    } else {
+        query_token
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(ToOwned::to_owned)
+    }
+    .ok_or_else(|| ApiError::from_auth(AuthError::InvalidToken))?;
+    let session = {
+        let db = state.db();
+        authenticate_bearer(&db, &token).map_err(ApiError::from_auth)?
+    };
+    require_scope(&session, scope).map_err(ApiError::from_auth)?;
+    Ok(session)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ByteRangeDecision {
+    Full,
+    Partial { start: u64, end: u64 },
+    Unsatisfiable,
+}
+
+/// Parse a single HTTP `Range: bytes=...` header against a known entity length.
+///
+/// Supports `bytes=start-end`, `bytes=start-`, and `bytes=-suffix`.
+/// Multi-range, malformed, or out-of-bounds ranges return `Unsatisfiable`.
+pub(crate) fn parse_byte_range(headers: &HeaderMap, total: u64) -> ByteRangeDecision {
+    let Some(raw) = headers.get(header::RANGE) else {
+        return ByteRangeDecision::Full;
+    };
+    let Ok(text) = raw.to_str() else {
+        return ByteRangeDecision::Unsatisfiable;
+    };
+    let trimmed = text.trim();
+    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes=") {
+        return ByteRangeDecision::Unsatisfiable;
+    }
+    let spec = trimmed[6..].trim();
+    if spec.is_empty() || spec.contains(',') || total == 0 {
+        return ByteRangeDecision::Unsatisfiable;
+    }
+    let Some((start_raw, end_raw)) = spec.split_once('-') else {
+        return ByteRangeDecision::Unsatisfiable;
+    };
+    let start_str = start_raw.trim();
+    let end_str = end_raw.trim();
+
+    if start_str.is_empty() {
+        // Suffix byte-range-spec: `bytes=-N`.
+        let Ok(suffix) = end_str.parse::<u64>() else {
+            return ByteRangeDecision::Unsatisfiable;
+        };
+        if suffix == 0 {
+            return ByteRangeDecision::Unsatisfiable;
+        }
+        let start = total.saturating_sub(suffix);
+        return ByteRangeDecision::Partial {
+            start,
+            end: total - 1,
+        };
+    }
+
+    let Ok(start) = start_str.parse::<u64>() else {
+        return ByteRangeDecision::Unsatisfiable;
+    };
+    if start >= total {
+        return ByteRangeDecision::Unsatisfiable;
+    }
+    if end_str.is_empty() {
+        // Open-ended byte-range-spec: `bytes=N-`.
+        return ByteRangeDecision::Partial {
+            start,
+            end: total - 1,
+        };
+    }
+    let Ok(end) = end_str.parse::<u64>() else {
+        return ByteRangeDecision::Unsatisfiable;
+    };
+    if start > end {
+        return ByteRangeDecision::Unsatisfiable;
+    }
+    let clamped_end = end.min(total - 1);
+    ByteRangeDecision::Partial {
+        start,
+        end: clamped_end,
+    }
+}
+
+pub(crate) fn range_not_satisfiable_response(total: u64) -> Response {
+    (
+        StatusCode::RANGE_NOT_SATISFIABLE,
+        [
+            (header::CONTENT_RANGE, format!("bytes */{total}")),
+            (header::ACCEPT_RANGES, "bytes".to_owned()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+        ],
+    )
+        .into_response()
+}
+
+pub(crate) fn build_byte_range_response(
+    body: Vec<u8>,
+    total: u64,
+    mime: String,
+    cache_control: String,
+    range: ByteRangeDecision,
+    extra_csp: Option<&'static str>,
+) -> Response {
+    let mut headers = axum::http::HeaderMap::new();
+    if let Ok(v) = axum::http::HeaderValue::from_str(&mime) {
+        headers.insert(header::CONTENT_TYPE, v);
+    }
+    headers.insert(
+        header::ACCEPT_RANGES,
+        axum::http::HeaderValue::from_static("bytes"),
+    );
+    if let Ok(v) = axum::http::HeaderValue::from_str(&cache_control) {
+        headers.insert(header::CACHE_CONTROL, v);
+    }
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    if let Some(csp) = extra_csp {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            axum::http::HeaderValue::from_static(csp),
+        );
+    }
+
+    match range {
+        ByteRangeDecision::Full => {
+            if let Ok(v) = axum::http::HeaderValue::from_str(&total.to_string()) {
+                headers.insert(header::CONTENT_LENGTH, v);
+            }
+            (StatusCode::OK, headers, body).into_response()
+        }
+        ByteRangeDecision::Partial { start, end } => {
+            let content_len = end.saturating_sub(start) + 1;
+            if let Ok(v) = axum::http::HeaderValue::from_str(&format!("bytes {start}-{end}/{total}"))
+            {
+                headers.insert(header::CONTENT_RANGE, v);
+            }
+            if let Ok(v) = axum::http::HeaderValue::from_str(&content_len.to_string()) {
+                headers.insert(header::CONTENT_LENGTH, v);
+            }
+            (StatusCode::PARTIAL_CONTENT, headers, body).into_response()
+        }
+        ByteRangeDecision::Unsatisfiable => range_not_satisfiable_response(total),
+    }
+}
+
 fn header_str(headers: &HeaderMap, name: &str) -> Result<Option<String>, ApiError> {
     let Some(value) = headers.get(name) else {
         return Ok(None);
@@ -1409,20 +1569,12 @@ async fn get_attachment(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let token = if headers.contains_key(header::AUTHORIZATION) {
-        extract_bearer_token(&headers)
-    } else {
-        query
-            .token
-            .map(|t| t.trim().to_owned())
-            .filter(|t| !t.is_empty())
-    }
-    .ok_or_else(|| ApiError::from_auth(AuthError::InvalidToken))?;
-    let session = {
-        let db = state.db();
-        authenticate_bearer(&db, &token).map_err(ApiError::from_auth)?
-    };
-    require_scope(&session, AuthScope::OrchestrationRead).map_err(ApiError::from_auth)?;
+    authenticate_bearer_or_query_token(
+        &state,
+        &headers,
+        query.token.as_deref(),
+        AuthScope::OrchestrationRead,
+    )?;
 
     if !is_valid_attachment_id(&id) {
         return Err(ApiError::bad_request(format!("Invalid attachment id `{id}`.")));
@@ -1430,39 +1582,66 @@ async fn get_attachment(
     let store = state.attachment_store.clone();
     let id_clone = id.clone();
     let head = method == axum::http::Method::HEAD;
-    let found = tokio::task::spawn_blocking(move || {
-        if head {
-            store.metadata(&id_clone).map(|item| item.map(|(len, mime)| (Vec::new(), mime, len)))
-        } else {
-            store.read(&id_clone).map(|item| item.map(|(bytes, mime)| {
-                let len = bytes.len() as u64;
-                (bytes, mime, len)
-            }))
-        }
+    let has_range = headers.contains_key(header::RANGE);
+
+    // Fetch metadata first so HEAD and unsatisfiable Range requests never read the file body.
+    let meta = tokio::task::spawn_blocking({
+        let store = store.clone();
+        let id = id_clone.clone();
+        move || store.metadata(&id)
     })
-        .await
-        .map_err(|err| ApiError::internal(format!("attachment worker panicked: {err}")))?
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    let Some((bytes, mime, len)) = found else {
+    .await
+    .map_err(|err| ApiError::internal(format!("attachment worker panicked: {err}")))?
+    .map_err(|err| ApiError::internal(err.to_string()))?;
+    let Some((total, mime)) = meta else {
         return Err(ApiError::not_found(format!("Attachment `{id}` not found.")));
     };
-    Ok((
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, mime),
-            (header::CONTENT_LENGTH, len.to_string()),
-            (
-                header::CACHE_CONTROL,
-                if head { "no-store" } else { "private, max-age=31536000, immutable" }.to_owned(),
-            ),
-            (
-                header::X_CONTENT_TYPE_OPTIONS,
-                "nosniff".to_owned(),
-            ),
-        ],
-        bytes,
-    )
-        .into_response())
+
+    let range = if has_range {
+        parse_byte_range(&headers, total)
+    } else {
+        ByteRangeDecision::Full
+    };
+    if matches!(range, ByteRangeDecision::Unsatisfiable) {
+        return Ok(range_not_satisfiable_response(total));
+    }
+
+    let body = if head {
+        Vec::new()
+    } else {
+        let found = tokio::task::spawn_blocking(move || store.read(&id_clone))
+            .await
+            .map_err(|err| ApiError::internal(format!("attachment worker panicked: {err}")))?
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        let Some((bytes, _)) = found else {
+            return Err(ApiError::not_found(format!("Attachment `{id}` not found.")));
+        };
+        match range {
+            ByteRangeDecision::Full => bytes,
+            ByteRangeDecision::Partial { start, end } => {
+                let s = start as usize;
+                let e = (end as usize).saturating_add(1).min(bytes.len());
+                if s >= bytes.len() || s >= e {
+                    return Ok(range_not_satisfiable_response(bytes.len() as u64));
+                }
+                bytes[s..e].to_vec()
+            }
+            ByteRangeDecision::Unsatisfiable => return Ok(range_not_satisfiable_response(total)),
+        }
+    };
+
+    let cache_control = if head {
+        "no-store"
+    } else {
+        "private, max-age=31536000, immutable"
+    }
+    .to_owned();
+    let csp = if mime.starts_with("text/html") || mime == "image/svg+xml" {
+        Some("sandbox")
+    } else {
+        None
+    };
+    Ok(build_byte_range_response(body, total, mime, cache_control, range, csp))
 }
 
 async fn post_mcp(State(state): State<AppState>, headers: HeaderMap, body: String) -> Response {
@@ -1661,6 +1840,10 @@ fn build_inner_router(state: AppState) -> Router {
         .route(
             "/api/threads/{thread_id}/files/read",
             get(workspace_api::get_file_read),
+        )
+        .route(
+            "/api/threads/{thread_id}/files/raw",
+            get(workspace_api::get_file_raw),
         )
         .route(
             "/api/threads/{thread_id}/files/write",

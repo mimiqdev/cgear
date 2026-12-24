@@ -1,0 +1,1327 @@
+// Unified multi-format attachment and inline media preview dialog.
+// Upstream reference: /tmp/t3code @ 739704f1
+// - apps/web/src/components/media/AttachmentImage.tsx
+// - apps/web/src/components/media/MediaVideoPlayer.tsx
+// - apps/web/src/components/media/MediaActions.tsx
+// - apps/web/src/components/files/AttachmentFilePreview.tsx
+// - apps/web/src/components/files/AudioPreview.tsx
+
+import type { ScrollRef } from "nsh";
+import {
+  Clipboard,
+  cleanup,
+  computed,
+  effect,
+  Image,
+  keymap,
+  Scroll,
+  signal,
+  Text,
+  untracked,
+  View,
+  WebView,
+} from "nsh";
+import { Dialog } from "nsh/base";
+import {
+  Alert,
+  AlertDescription,
+  Badge,
+  Button,
+  ButtonGroup,
+  Separator,
+  Spinner,
+  Tooltip,
+  TooltipContent,
+  toast,
+} from "nsh-shadcn";
+
+import type { ChatAttachment, EnvironmentId, FileContent, ThreadId } from "../contracts";
+import {
+  bytesToBase64,
+  classifyMediaKind,
+  mediaKindIconName,
+  resolveAttachmentImageUrl,
+  resolveAttachmentUrl,
+  resolveWorkspaceRawFileUrl,
+  type AttachmentMediaRegistry,
+  type MediaKind,
+} from "./attachmentMedia";
+import {
+  IMAGE_PREVIEW_MAX_ZOOM,
+  IMAGE_PREVIEW_MIN_ZOOM,
+  clampPreviewZoom,
+  computeFittedImageSize,
+  formatPreviewZoomPercent,
+  navigatePreviewIndex,
+  stepPreviewZoom,
+} from "./ImagePreviewDialog";
+import { UiIcon } from "./icons";
+import { formatBytes } from "./logic";
+
+const DEFAULT_DIALOG_WIDTH = 760;
+const DEFAULT_IMAGE_HEIGHT = 460;
+const MIN_VIEWPORT_SIZE = 120;
+const MAX_TEXT_PREVIEW_CHARS = 512 * 1024;
+const MAX_TABLE_PREVIEW_ROWS = 200;
+
+export interface MediaPreviewItem {
+  id: string;
+  name: string;
+  mimeType?: string;
+  sizeBytes?: number;
+  src?: string | null;
+  downloadUrl?: string | null;
+  dataBase64?: string | null;
+  filePath?: string | null;
+  environmentId?: EnvironmentId | null;
+  attachmentId?: string | null;
+  threadId?: ThreadId | null;
+}
+
+export interface AttachmentPreviewDialogProps {
+  open: boolean;
+  items: readonly MediaPreviewItem[];
+  initialIndex?: number;
+  registry?: AttachmentMediaRegistry;
+  onReadFile?: (path: string) => Promise<FileContent>;
+  onOpenFile?: (path: string) => void;
+  onClose: () => void;
+}
+
+export function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+export function mediaKindLabel(kind: MediaKind): string {
+  switch (kind) {
+    case "image":
+      return "Image";
+    case "video":
+      return "Video";
+    case "audio":
+      return "Audio";
+    case "pdf":
+      return "PDF";
+    case "markdown":
+      return "Markdown";
+    case "code":
+      return "Code";
+    case "table":
+      return "Table";
+    case "text":
+      return "Text";
+    case "binary":
+      return "File";
+  }
+}
+
+export function buildAudioPlayerHtml(src: string, title: string, mimeType?: string): string {
+  const safeSrc = escapeHtml(src);
+  const safeTitle = escapeHtml(title);
+  const safeType = mimeType ? ` type="${escapeHtml(mimeType.split(";", 1)[0]!.trim())}"` : "";
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>${safeTitle}</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: #111113; color: #e4e4e7;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .card {
+    width: min(560px, calc(100% - 32px));
+    padding: 24px;
+    border-radius: 12px;
+    border: 1px solid rgba(255,255,255,0.12);
+    background: #18181b;
+    display: flex; flex-direction: column; gap: 14px;
+    box-sizing: border-box;
+  }
+  .title {
+    font-size: 13px; font-weight: 500;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  audio { width: 100%; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="title">${safeTitle}</div>
+    <audio controls preload="metadata" src="${safeSrc}" aria-label="${safeTitle}">
+      <source src="${safeSrc}"${safeType} />
+    </audio>
+  </div>
+</body>
+</html>`;
+}
+
+export function buildVideoPlayerHtml(src: string, title: string, mimeType?: string): string {
+  const safeSrc = escapeHtml(src);
+  const safeTitle = escapeHtml(title);
+  const safeType = mimeType ? ` type="${escapeHtml(mimeType.split(";", 1)[0]!.trim())}"` : "";
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>${safeTitle}</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: #000000;
+    display: flex; align-items: center; justify-content: center;
+    overflow: hidden;
+  }
+  video {
+    max-width: 100%; max-height: 100%;
+    width: 100%; height: 100%;
+    object-fit: contain;
+    background: #000000;
+  }
+</style>
+</head>
+<body>
+  <video controls playsinline preload="metadata" src="${safeSrc}" aria-label="${safeTitle}">
+    <source src="${safeSrc}"${safeType} />
+  </video>
+</body>
+</html>`;
+}
+
+export function buildHtmlDataUri(html: string): string {
+  return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
+}
+
+export function decodeBase64ToUtf8(rawBase64: string): string {
+  const cleaned = rawBase64.replace(/\s+/g, "");
+  if (cleaned === "") return "";
+  const binary = atob(cleaned);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+}
+
+function decodeBytesToUtf8(bytes: Uint8Array): string {
+  return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+}
+
+export interface ParsedDelimitedTable {
+  readonly headers: string[];
+  readonly rows: string[][];
+  readonly truncated: boolean;
+}
+
+export function parseDelimitedRows(
+  text: string,
+  delimiter: "," | "\t",
+  maxRows = MAX_TABLE_PREVIEW_ROWS,
+): ParsedDelimitedTable {
+  const parsed: string[][] = [];
+  let row: string[] = [];
+  let field = "";
+  let inQuotes = false;
+  let truncated = false;
+
+  const pushRow = () => {
+    if (row.length === 1 && row[0] === "" && field === "") {
+      row = [];
+      return;
+    }
+    row.push(field);
+    field = "";
+    parsed.push(row);
+    row = [];
+  };
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          field += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === delimiter) {
+      row.push(field);
+      field = "";
+    } else if (ch === "\r") {
+      if (text[i + 1] === "\n") i += 1;
+      pushRow();
+      if (parsed.length > maxRows) {
+        truncated = true;
+        break;
+      }
+    } else if (ch === "\n") {
+      pushRow();
+      if (parsed.length > maxRows) {
+        truncated = true;
+        break;
+      }
+    } else {
+      field += ch;
+    }
+  }
+
+  if (!truncated && (field !== "" || row.length > 0)) {
+    row.push(field);
+    parsed.push(row);
+    if (parsed.length > maxRows + 1) {
+      parsed.pop();
+      truncated = true;
+    }
+  }
+
+  const headers = parsed[0] ?? [];
+  const rows = parsed.slice(1, maxRows + 1);
+  if (parsed.length > maxRows + 1) truncated = true;
+  return { headers, rows, truncated };
+}
+
+export function buildMediaPreviewItemFromAttachment(
+  attachment: ChatAttachment,
+  options: {
+    registry?: AttachmentMediaRegistry;
+    environmentId?: EnvironmentId | null;
+    threadId?: ThreadId | null;
+  },
+): MediaPreviewItem {
+  const kind = classifyMediaKind(attachment.mimeType, attachment.name);
+  const envId = options.environmentId ?? null;
+  const hasInline =
+    attachment.dataBase64 !== undefined && attachment.dataBase64.trim() !== "";
+  const isWorkspaceFile =
+    attachment.filePath !== undefined && attachment.filePath.trim() !== "";
+
+  let src: string | null = null;
+  let downloadUrl: string | null = null;
+
+  if (hasInline) {
+    const mime = attachment.mimeType.trim() || "application/octet-stream";
+    src = `data:${mime};base64,${attachment.dataBase64!.trim()}`;
+    downloadUrl = src;
+  } else if (isWorkspaceFile && options.registry && envId && options.threadId) {
+    src = resolveWorkspaceRawFileUrl(
+      options.registry,
+      envId,
+      options.threadId,
+      attachment.filePath!,
+    );
+    downloadUrl = src;
+  } else if (options.registry && envId && attachment.id.trim() !== "") {
+    if (kind === "image") {
+      src = resolveAttachmentImageUrl(
+        options.registry,
+        envId,
+        attachment.id,
+        attachment.mimeType,
+      );
+    } else {
+      src = resolveAttachmentUrl(options.registry, envId, attachment.id);
+    }
+    downloadUrl = resolveAttachmentUrl(options.registry, envId, attachment.id);
+  }
+
+  return {
+    id: attachment.id,
+    name: attachment.name,
+    mimeType: attachment.mimeType,
+    ...(attachment.sizeBytes !== undefined ? { sizeBytes: attachment.sizeBytes } : {}),
+    src,
+    downloadUrl,
+    ...(hasInline ? { dataBase64: attachment.dataBase64 } : {}),
+    ...(isWorkspaceFile ? { filePath: attachment.filePath } : {}),
+    ...(envId !== null ? { environmentId: envId } : {}),
+    ...(!isWorkspaceFile && !hasInline ? { attachmentId: attachment.id } : {}),
+    ...(options.threadId ? { threadId: options.threadId } : {}),
+  };
+}
+
+function triggerBrowserDownload(url: string, fileName: string): boolean {
+  const g = globalThis as {
+    document?: {
+      createElement?: (tag: string) => {
+        href: string;
+        download: string;
+        target: string;
+        rel: string;
+        click: () => void;
+      };
+      body?: { appendChild?: (el: unknown) => void; removeChild?: (el: unknown) => void } | null;
+    };
+  };
+  const doc = g.document;
+  if (typeof doc?.createElement !== "function") return false;
+  const anchor = doc.createElement("a");
+  anchor.href = url;
+  anchor.download = fileName;
+  anchor.target = "_blank";
+  anchor.rel = "noopener noreferrer";
+  doc.body?.appendChild?.(anchor);
+  anchor.click();
+  doc.body?.removeChild?.(anchor);
+  return true;
+}
+
+export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
+  const activeIndex = signal(0);
+  const zoom = signal(IMAGE_PREVIEW_MIN_ZOOM);
+  const failedSrc = signal<string | null>(null);
+  const naturalSize = signal<{ width: number; height: number } | null>(null);
+  const viewportSize = signal({ width: DEFAULT_DIALOG_WIDTH, height: DEFAULT_IMAGE_HEIGHT });
+  const copyState = signal<"idle" | "copied" | "failed">("idle");
+  const textState = signal<{
+    key: string;
+    loading: boolean;
+    text: string;
+    truncated: boolean;
+    error: string | null;
+  } | null>(null);
+  const tableMode = signal<"table" | "raw">("table");
+  const mediaDataUri = signal<{ key: string; url: string } | null>(null);
+
+  let scrollRef: ScrollRef | undefined;
+  let wasOpen = false;
+  let closing = false;
+  let copyTimer: ReturnType<typeof setTimeout> | undefined;
+  let loadSeq = 0;
+
+  const clearCopyTimer = () => {
+    if (copyTimer !== undefined) {
+      clearTimeout(copyTimer);
+      copyTimer = undefined;
+    }
+  };
+
+  cleanup(clearCopyTimer);
+
+  const resetViewState = () => {
+    zoom.set(IMAGE_PREVIEW_MIN_ZOOM);
+    failedSrc.set(null);
+    naturalSize.set(null);
+    copyState.set("idle");
+    tableMode.set("table");
+    clearCopyTimer();
+    scrollRef?.zoomTo({ scale: IMAGE_PREVIEW_MIN_ZOOM, animated: false });
+    scrollRef?.scrollTo({ x: 0, y: 0, animated: false });
+  };
+
+  effect(() => {
+    const isOpen = props.open;
+    const count = props.items.length;
+    const initial = props.initialIndex ?? 0;
+    if (isOpen && !wasOpen) {
+      closing = false;
+      activeIndex.set(count > 0 ? Math.max(0, Math.min(count - 1, initial)) : 0);
+      resetViewState();
+    } else if (isOpen && count > 0) {
+      const current = untracked(() => activeIndex());
+      if (current >= count) {
+        activeIndex.set(count - 1);
+        resetViewState();
+      }
+    } else if (!isOpen && wasOpen) {
+      clearCopyTimer();
+    }
+    wasOpen = isOpen;
+  });
+
+  const currentItem = computed<MediaPreviewItem | null>(() => {
+    const list = props.items;
+    if (list.length === 0) return null;
+    const idx = Math.max(0, Math.min(list.length - 1, activeIndex()));
+    return list[idx] ?? null;
+  });
+
+  const currentDisplayIndex = computed(() => {
+    const list = props.items;
+    if (list.length === 0) return 0;
+    return Math.max(0, Math.min(list.length - 1, activeIndex()));
+  });
+
+  const currentKind = computed<MediaKind>(() => {
+    const item = currentItem();
+    if (item === null) return "binary";
+    return classifyMediaKind(item.mimeType, item.name);
+  });
+
+  const effectiveMediaSrc = computed<string | null>(() => {
+    const item = currentItem();
+    if (item === null) return null;
+    if (item.src !== undefined && item.src !== null && item.src !== "") return item.src;
+    if (item.dataBase64 !== undefined && item.dataBase64 !== null && item.dataBase64.trim() !== "") {
+      const mime = item.mimeType?.trim() || "application/octet-stream";
+      return `data:${mime};base64,${item.dataBase64.trim()}`;
+    }
+    const fetched = mediaDataUri();
+    if (fetched !== null && fetched.key === item.id) return fetched.url;
+    return null;
+  });
+
+  // Load text content for code/markdown/text/table items, and fallback bytes for pinned media.
+  effect(() => {
+    if (!props.open) return;
+    const item = currentItem();
+    if (item === null) return;
+    const kind = currentKind();
+    const key = `${item.id}:${item.name}:${item.src ?? ""}:${item.filePath ?? ""}`;
+    const currentSeq = ++loadSeq;
+
+    if (kind === "markdown" || kind === "code" || kind === "table" || kind === "text") {
+      if (item.dataBase64 !== undefined && item.dataBase64 !== null && item.dataBase64.trim() !== "") {
+        try {
+          const decoded = decodeBase64ToUtf8(item.dataBase64);
+          const truncated = decoded.length > MAX_TEXT_PREVIEW_CHARS;
+          textState.set({
+            key,
+            loading: false,
+            text: truncated ? decoded.slice(0, MAX_TEXT_PREVIEW_CHARS) : decoded,
+            truncated,
+            error: null,
+          });
+        } catch {
+          textState.set({
+            key,
+            loading: false,
+            text: "",
+            truncated: false,
+            error: "Could not decode attachment text.",
+          });
+        }
+        return;
+      }
+
+      textState.set({ key, loading: true, text: "", truncated: false, error: null });
+
+      void (async () => {
+        try {
+          let rawText: string;
+          if (item.filePath && props.onReadFile) {
+            const file = await props.onReadFile(item.filePath);
+            rawText = file.content;
+          } else if (
+            item.attachmentId &&
+            item.environmentId &&
+            props.registry
+          ) {
+            const res = await props.registry.fetchAttachmentBytes(
+              item.environmentId,
+              item.attachmentId,
+            );
+            rawText = decodeBytesToUtf8(res.bytes);
+          } else if (item.src) {
+            const res = await fetch(item.src);
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            rawText = await res.text();
+          } else {
+            throw new Error("File content unavailable.");
+          }
+          if (loadSeq !== currentSeq) return;
+          const truncated = rawText.length > MAX_TEXT_PREVIEW_CHARS;
+          textState.set({
+            key,
+            loading: false,
+            text: truncated ? rawText.slice(0, MAX_TEXT_PREVIEW_CHARS) : rawText,
+            truncated,
+            error: null,
+          });
+        } catch (err) {
+          if (loadSeq !== currentSeq) return;
+          textState.set({
+            key,
+            loading: false,
+            text: "",
+            truncated: false,
+            error: err instanceof Error ? err.message : "Could not load file contents.",
+          });
+        }
+      })();
+      return;
+    }
+
+    // For pinned E2E environments where direct query-token URLs are null, fetch bytes as data URI.
+    if (
+      (kind === "audio" || kind === "video" || kind === "pdf") &&
+      !item.src &&
+      !item.dataBase64 &&
+      item.attachmentId &&
+      item.environmentId &&
+      props.registry
+    ) {
+      void props.registry
+        .fetchAttachmentBytes(item.environmentId, item.attachmentId)
+        .then((res) => {
+          if (loadSeq !== currentSeq) return;
+          const mime =
+            res.contentType.split(";", 1)[0]?.trim() ||
+            item.mimeType ||
+            "application/octet-stream";
+          mediaDataUri.set({
+            key: item.id,
+            url: `data:${mime};base64,${bytesToBase64(res.bytes)}`,
+          });
+        })
+        .catch(() => undefined);
+    }
+  });
+
+  const activeTextState = computed(() => {
+    const item = currentItem();
+    const state = textState();
+    if (item === null || state === null) return null;
+    const key = `${item.id}:${item.name}:${item.src ?? ""}:${item.filePath ?? ""}`;
+    return state.key === key ? state : null;
+  });
+
+  const delimitedTable = computed(() => {
+    const kind = currentKind();
+    const item = currentItem();
+    const text = activeTextState();
+    if (kind !== "table" || item === null || text === null || text.loading || text.error !== null) {
+      return null;
+    }
+    const isTsv =
+      item.name.toLowerCase().endsWith(".tsv") ||
+      (item.mimeType ?? "").toLowerCase().includes("tab-separated-values");
+    return parseDelimitedRows(text.text, isTsv ? "\t" : ",");
+  });
+
+  const imageUnavailable = computed(() => {
+    const src = effectiveMediaSrc();
+    return src === null || failedSrc() === src;
+  });
+
+  const fittedSize = computed(() =>
+    computeFittedImageSize(naturalSize(), viewportSize(), currentItem()?.mimeType),
+  );
+
+  const zoomPercentLabel = computed(() => formatPreviewZoomPercent(zoom()));
+
+  const metaLine = computed(() => {
+    const item = currentItem();
+    if (item === null) return "";
+    const parts: string[] = [mediaKindLabel(currentKind())];
+    if (item.mimeType) parts.push(item.mimeType);
+    if (item.sizeBytes !== undefined) parts.push(formatBytes(item.sizeBytes));
+    return parts.join(" · ");
+  });
+
+  const downloadUrl = computed<string | null>(() => {
+    const item = currentItem();
+    if (item === null) return null;
+    return item.downloadUrl ?? effectiveMediaSrc() ?? null;
+  });
+
+  const requestClose = () => {
+    if (!props.open || closing) return;
+    closing = true;
+    clearCopyTimer();
+    props.onClose();
+  };
+
+  const applyZoom = (direction: "in" | "out" | "reset") => {
+    if (currentKind() !== "image" || imageUnavailable()) return;
+    const next = stepPreviewZoom(zoom(), direction);
+    zoom.set(next);
+    scrollRef?.zoomTo({ scale: next, animated: false });
+    if (next === IMAGE_PREVIEW_MIN_ZOOM) {
+      scrollRef?.scrollTo({ x: 0, y: 0, animated: false });
+    }
+  };
+
+  const navigate = (delta: -1 | 1) => {
+    const total = props.items.length;
+    if (total <= 1) return;
+    activeIndex.set(navigatePreviewIndex(currentDisplayIndex(), total, delta));
+    resetViewState();
+  };
+
+  const copyContent = async () => {
+    const item = currentItem();
+    if (item === null) return;
+    const kind = currentKind();
+    clearCopyTimer();
+    try {
+      if (kind === "image") {
+        const src = effectiveMediaSrc();
+        if (src === null || failedSrc() === src) return;
+        await Clipboard.writeImage(src);
+        toast.success("Image copied");
+      } else {
+        const state = activeTextState();
+        if (state === null || state.loading || state.error !== null) return;
+        await Clipboard.writeText(state.text);
+        toast.success("Copied to clipboard");
+      }
+      copyState.set("copied");
+    } catch {
+      copyState.set("failed");
+      toast.error(kind === "image" ? "Could not copy image" : "Could not copy text");
+    }
+    copyTimer = setTimeout(() => {
+      copyState.set("idle");
+      copyTimer = undefined;
+    }, 2000);
+  };
+
+  const handleDownloadOrOpen = async () => {
+    const item = currentItem();
+    if (item === null) return;
+    let url = downloadUrl();
+    if (!url && item.attachmentId && item.environmentId && props.registry) {
+      try {
+        const res = await props.registry.fetchAttachmentBytes(
+          item.environmentId,
+          item.attachmentId,
+        );
+        const mime =
+          res.contentType.split(";", 1)[0]?.trim() ||
+          item.mimeType ||
+          "application/octet-stream";
+        url = `data:${mime};base64,${bytesToBase64(res.bytes)}`;
+      } catch {
+        toast.error("Could not load file for download.");
+        return;
+      }
+    }
+    if (!url) {
+      if (item.filePath && props.onOpenFile) {
+        props.onOpenFile(item.filePath);
+        requestClose();
+        return;
+      }
+      toast.error("File URL is unavailable.");
+      return;
+    }
+    if (!triggerBrowserDownload(url, item.name)) {
+      toast.info("Open this file in the web client to download.");
+    }
+  };
+
+  effect(() => {
+    if (!props.open) return;
+    cleanup(
+      keymap.bind(
+        {
+          escape: () => requestClose(),
+          plus: () => applyZoom("in"),
+          "shift+plus": () => applyZoom("in"),
+          minus: () => applyZoom("out"),
+          "0": () => applyZoom("reset"),
+          left: () => navigate(-1),
+          right: () => navigate(1),
+        },
+        { when: "always", overFocused: true, repeat: false },
+      ),
+    );
+  });
+
+  const canCopy = computed(() => {
+    const kind = currentKind();
+    if (kind === "image") return !imageUnavailable();
+    if (kind === "markdown" || kind === "code" || kind === "table" || kind === "text") {
+      const state = activeTextState();
+      return state !== null && !state.loading && state.error === null;
+    }
+    return false;
+  });
+
+  return (
+    <Dialog
+      open={props.open}
+      animation="fade"
+      role="dialog"
+      closeOnEscape
+      closeOnBackdropPress
+      autoFocus
+      accessibilityLabel="Attachment preview"
+      onCancel={requestClose}
+      onOpenChange={({ open }) => {
+        if (!open) requestClose();
+      }}
+      backdropClass="bg-black/70"
+      backdropTestID="attachment-preview-backdrop"
+      testID="attachment-preview-dialog"
+      class="m-auto w-full max-w-4xl overflow-hidden rounded-xl border border-border/80 bg-popover text-popover-foreground shadow-2xl"
+    >
+      <If when={currentItem()}>
+        {(item) => (
+          <View class="flex-col" style={{ height: 580 }}>
+            <View class="shrink-0 flex-row flex-wrap items-center gap-2 px-4 py-3">
+              <UiIcon
+                name={mediaKindIconName(currentKind())}
+                class="size-4 shrink-0 tint-muted-foreground"
+              />
+              <View class="min-w-0 flex-1 gap-0.5">
+                <View class="min-w-0 flex-row items-center gap-2">
+                  <Text
+                    testID="attachment-preview-title"
+                    class="truncate text-sm font-semibold text-foreground"
+                  >
+                    {props.items.length > 1
+                      ? `${item().name} (${currentDisplayIndex() + 1}/${props.items.length})`
+                      : item().name}
+                  </Text>
+                  <If when={props.items.length > 1}>
+                    <Badge
+                      variant="secondary"
+                      label={`${currentDisplayIndex() + 1} / ${props.items.length}`}
+                      class="shrink-0 font-mono text-[10px] tabular-nums"
+                    />
+                  </If>
+                </View>
+                <Text class="truncate font-mono text-xs text-muted-foreground">
+                  {metaLine()}
+                </Text>
+              </View>
+
+              <View class="shrink-0 flex-row items-center gap-1">
+                <If when={props.items.length > 1}>
+                  <Tooltip
+                    trigger={
+                      <Button
+                        variant="outline"
+                        size="icon-sm"
+                        icon="chevron-left"
+                        accessibilityLabel="Previous attachment"
+                        testID="attachment-preview-prev"
+                        onPress={() => navigate(-1)}
+                        class="size-7"
+                      />
+                    }
+                  >
+                    <TooltipContent text="Previous (←)" />
+                  </Tooltip>
+                  <Tooltip
+                    trigger={
+                      <Button
+                        variant="outline"
+                        size="icon-sm"
+                        icon="chevron-right"
+                        accessibilityLabel="Next attachment"
+                        testID="attachment-preview-next"
+                        onPress={() => navigate(1)}
+                        class="size-7"
+                      />
+                    }
+                  >
+                    <TooltipContent text="Next (→)" />
+                  </Tooltip>
+                  <Separator orientation="vertical" class="mx-0.5 h-4" />
+                </If>
+
+                <If when={currentKind() === "image"}>
+                  <Tooltip
+                    trigger={
+                      <Button
+                        variant="outline"
+                        size="icon-sm"
+                        icon="minus"
+                        accessibilityLabel="Zoom out"
+                        disabled={imageUnavailable() || zoom() <= IMAGE_PREVIEW_MIN_ZOOM}
+                        testID="attachment-preview-zoom-out"
+                        onPress={() => applyZoom("out")}
+                        class="size-7"
+                      />
+                    }
+                  >
+                    <TooltipContent text="Zoom out (-)" />
+                  </Tooltip>
+                  <Badge
+                    variant="secondary"
+                    label={zoomPercentLabel()}
+                    testID="attachment-preview-zoom-level"
+                    class="min-w-12 justify-center px-2 py-0.5 font-mono text-[11px] tabular-nums"
+                  />
+                  <Tooltip
+                    trigger={
+                      <Button
+                        variant="outline"
+                        size="icon-sm"
+                        icon="plus"
+                        accessibilityLabel="Zoom in"
+                        disabled={imageUnavailable() || zoom() >= IMAGE_PREVIEW_MAX_ZOOM}
+                        testID="attachment-preview-zoom-in"
+                        onPress={() => applyZoom("in")}
+                        class="size-7"
+                      />
+                    }
+                  >
+                    <TooltipContent text="Zoom in (+)" />
+                  </Tooltip>
+                  <Tooltip
+                    trigger={
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        icon="rotate-ccw"
+                        accessibilityLabel="Reset zoom"
+                        disabled={imageUnavailable() || zoom() <= IMAGE_PREVIEW_MIN_ZOOM}
+                        testID="attachment-preview-zoom-reset"
+                        onPress={() => applyZoom("reset")}
+                        class="size-7"
+                      />
+                    }
+                  >
+                    <TooltipContent text="Reset zoom (0)" />
+                  </Tooltip>
+                  <Separator orientation="vertical" class="mx-0.5 h-4" />
+                </If>
+
+                <If when={currentKind() === "table" && delimitedTable() !== null}>
+                  <ButtonGroup accessibilityLabel="Table view mode">
+                    <Button
+                      variant={tableMode() === "table" ? "default" : "ghost"}
+                      size="xs"
+                      label="Table"
+                      onPress={() => tableMode.set("table")}
+                      testID="attachment-preview-table-mode"
+                      class="h-7 px-2 text-xs"
+                    />
+                    <Button
+                      variant={tableMode() === "raw" ? "default" : "ghost"}
+                      size="xs"
+                      label="Raw"
+                      onPress={() => tableMode.set("raw")}
+                      testID="attachment-preview-raw-mode"
+                      class="h-7 px-2 text-xs"
+                    />
+                  </ButtonGroup>
+                  <Separator orientation="vertical" class="mx-0.5 h-4" />
+                </If>
+
+                <If when={canCopy()}>
+                  <Tooltip
+                    trigger={
+                      <Button
+                        variant={copyState() === "copied" ? "secondary" : "ghost"}
+                        size="icon-sm"
+                        icon={copyState() === "copied" ? "check" : "copy"}
+                        accessibilityLabel={
+                          copyState() === "copied" ? "Copied" : "Copy"
+                        }
+                        onPress={() => void copyContent()}
+                        testID="attachment-preview-copy"
+                        class="size-7"
+                      />
+                    }
+                  >
+                    <TooltipContent text={copyState() === "copied" ? "Copied" : "Copy"} />
+                  </Tooltip>
+                </If>
+
+                <If when={item().filePath && props.onOpenFile}>
+                  <Tooltip
+                    trigger={
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        icon="external-link"
+                        accessibilityLabel="Open in file viewer"
+                        onPress={() => {
+                          const p = item().filePath;
+                          if (p) {
+                            props.onOpenFile?.(p);
+                            requestClose();
+                          }
+                        }}
+                        testID="attachment-preview-open-file"
+                        class="size-7"
+                      />
+                    }
+                  >
+                    <TooltipContent text="Open in file viewer" />
+                  </Tooltip>
+                </If>
+
+                <If when={downloadUrl() !== null || (item().attachmentId && item().environmentId && props.registry)}>
+                  <Tooltip
+                    trigger={
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        icon="download"
+                        accessibilityLabel="Open or download"
+                        onPress={() => void handleDownloadOrOpen()}
+                        testID="attachment-preview-download"
+                        class="size-7"
+                      />
+                    }
+                  >
+                    <TooltipContent text="Open / Download" />
+                  </Tooltip>
+                </If>
+
+                <Tooltip
+                  trigger={
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      icon="x"
+                      accessibilityLabel="Close preview"
+                      onPress={requestClose}
+                      testID="attachment-preview-close"
+                      class="size-7"
+                    />
+                  }
+                >
+                  <TooltipContent text="Close (Esc)" />
+                </Tooltip>
+              </View>
+            </View>
+
+            <Separator />
+
+            <View
+              class="flex-1 min-h-0 w-full items-center justify-center bg-muted/25 p-3"
+              onLayout={({ bounds }) => {
+                if (!Number.isFinite(bounds.size.width) || bounds.size.width <= 0) return;
+                const nextW = Math.max(
+                  MIN_VIEWPORT_SIZE,
+                  Math.min(860, Math.round(bounds.size.width - 24)),
+                );
+                const nextH = Math.max(
+                  MIN_VIEWPORT_SIZE,
+                  Math.min(500, Math.round(bounds.size.height > 24 ? bounds.size.height - 24 : 470)),
+                );
+                const current = untracked(() => viewportSize());
+                if (current.width !== nextW || current.height !== nextH) {
+                  viewportSize.set({ width: nextW, height: nextH });
+                }
+              }}
+            >
+              {/* IMAGE */}
+              <If when={currentKind() === "image"}>
+                <If
+                  when={!imageUnavailable()}
+                  else={
+                    <Alert
+                      variant="destructive"
+                      icon="circle-alert"
+                      testID="attachment-preview-image-error"
+                      class="max-w-md"
+                    >
+                      <AlertDescription
+                        description="Image unavailable. The file could not be loaded or may have been removed."
+                        class="text-sm"
+                      />
+                    </Alert>
+                  }
+                >
+                  <Scroll
+                    ref={(el) => {
+                      scrollRef = el;
+                    }}
+                    minimumZoomScale={IMAGE_PREVIEW_MIN_ZOOM}
+                    maximumZoomScale={IMAGE_PREVIEW_MAX_ZOOM}
+                    zoomScale={zoom()}
+                    onScroll={({ zoomScale }) => {
+                      if (props.open && Number.isFinite(zoomScale)) {
+                        zoom.set(clampPreviewZoom(zoomScale));
+                      }
+                    }}
+                    zoomable
+                    centerContent
+                    style={{ width: viewportSize().width, height: viewportSize().height }}
+                    testID="attachment-preview-image-scroll"
+                  >
+                    <View
+                      style={{ width: viewportSize().width, height: viewportSize().height }}
+                      class="items-center justify-center"
+                    >
+                      <Image
+                        src={effectiveMediaSrc() ?? ""}
+                        accessibilityLabel={item().name}
+                        onLoad={({ size }) => {
+                          if (size.width > 0 && size.height > 0) {
+                            naturalSize.set({ width: size.width, height: size.height });
+                          }
+                        }}
+                        onError={() => failedSrc.set(effectiveMediaSrc())}
+                        style={{ width: fittedSize().width, height: fittedSize().height }}
+                        class="rounded-md object-contain"
+                        testID="attachment-preview-img"
+                      />
+                    </View>
+                  </Scroll>
+                </If>
+              </If>
+
+              {/* AUDIO */}
+              <If when={currentKind() === "audio"}>
+                <If
+                  when={effectiveMediaSrc() !== null}
+                  else={
+                    <View class="items-center gap-2 p-6">
+                      <UiIcon name="music" class="size-8 tint-muted-foreground" />
+                      <Text class="text-sm text-muted-foreground">
+                        Audio preview unavailable for this connection.
+                      </Text>
+                    </View>
+                  }
+                >
+                  <View
+                    class="overflow-hidden rounded-lg border border-border/70 bg-black"
+                    style={{ width: viewportSize().width, height: 220 }}
+                  >
+                    <WebView
+                      testID="attachment-preview-audio"
+                      style={{ width: viewportSize().width, height: 220 }}
+                      incognito
+                      src={buildHtmlDataUri(
+                        buildAudioPlayerHtml(
+                          effectiveMediaSrc()!,
+                          item().name,
+                          item().mimeType,
+                        ),
+                      )}
+                    />
+                  </View>
+                </If>
+              </If>
+
+              {/* VIDEO */}
+              <If when={currentKind() === "video"}>
+                <If
+                  when={effectiveMediaSrc() !== null}
+                  else={
+                    <View class="items-center gap-2 p-6">
+                      <UiIcon name="film" class="size-8 tint-muted-foreground" />
+                      <Text class="text-sm text-muted-foreground">
+                        Video preview unavailable for this connection.
+                      </Text>
+                    </View>
+                  }
+                >
+                  <View
+                    class="overflow-hidden rounded-lg border border-border/70 bg-black"
+                    style={{ width: viewportSize().width, height: viewportSize().height }}
+                  >
+                    <WebView
+                      testID="attachment-preview-video"
+                      style={{ width: viewportSize().width, height: viewportSize().height }}
+                      incognito
+                      src={buildHtmlDataUri(
+                        buildVideoPlayerHtml(
+                          effectiveMediaSrc()!,
+                          item().name,
+                          item().mimeType,
+                        ),
+                      )}
+                    />
+                  </View>
+                </If>
+              </If>
+
+              {/* PDF */}
+              <If when={currentKind() === "pdf"}>
+                <If
+                  when={effectiveMediaSrc() !== null}
+                  else={
+                    <View class="items-center gap-3 p-6">
+                      <UiIcon name="fileText" class="size-8 tint-muted-foreground" />
+                      <Text class="text-sm text-muted-foreground">
+                        PDF preview unavailable. Download or open the file to view it.
+                      </Text>
+                    </View>
+                  }
+                >
+                  <View
+                    class="overflow-hidden rounded-lg border border-border/70 bg-background"
+                    style={{ width: viewportSize().width, height: viewportSize().height }}
+                  >
+                    <WebView
+                      testID="attachment-preview-pdf"
+                      style={{ width: viewportSize().width, height: viewportSize().height }}
+                      incognito
+                      src={effectiveMediaSrc()!}
+                    />
+                  </View>
+                </If>
+              </If>
+
+              {/* TEXT / CODE / MARKDOWN / TABLE */}
+              <If
+                when={
+                  currentKind() === "markdown" ||
+                  currentKind() === "code" ||
+                  currentKind() === "table" ||
+                  currentKind() === "text"
+                }
+              >
+                <If when={activeTextState()?.loading === true}>
+                  <View class="flex-row items-center gap-2 p-6">
+                    <Spinner class="size-4 text-muted-foreground" />
+                    <Text class="text-sm text-muted-foreground">Loading file…</Text>
+                  </View>
+                </If>
+                <If when={activeTextState()?.error !== null && activeTextState()?.error !== undefined}>
+                  <Alert variant="destructive" icon="circle-alert" class="max-w-md">
+                    <AlertDescription
+                      description={activeTextState()?.error ?? "Could not load file."}
+                      class="text-sm"
+                    />
+                  </Alert>
+                </If>
+                <If
+                  when={
+                    activeTextState() !== null &&
+                    !activeTextState()!.loading &&
+                    activeTextState()!.error === null
+                  }
+                >
+                  <View
+                    class="overflow-hidden rounded-lg border border-border/70 bg-background"
+                    style={{ width: viewportSize().width, height: viewportSize().height }}
+                  >
+                    <If when={activeTextState()?.truncated === true}>
+                      <View class="shrink-0 border-b border-border/60 bg-amber-500/10 px-3 py-1">
+                        <Text class="text-xs text-amber-800 dark:text-amber-200">
+                          Preview truncated to the first 512 KB. Download to view the full file.
+                        </Text>
+                      </View>
+                    </If>
+
+                    <If
+                      when={
+                        currentKind() === "table" &&
+                        tableMode() === "table" &&
+                        delimitedTable() !== null
+                      }
+                      else={
+                        <Scroll
+                          style={{
+                            width: viewportSize().width,
+                            height: viewportSize().height - (activeTextState()?.truncated ? 28 : 0),
+                          }}
+                          contentClass="p-3"
+                          testID="attachment-preview-text-scroll"
+                        >
+                          <View selectable>
+                            <Text class="font-mono text-xs leading-relaxed text-foreground">
+                              {activeTextState()?.text ?? ""}
+                            </Text>
+                          </View>
+                        </Scroll>
+                      }
+                    >
+                      <Scroll
+                        style={{
+                          width: viewportSize().width,
+                          height: viewportSize().height - (activeTextState()?.truncated ? 28 : 0),
+                        }}
+                        contentClass="p-2"
+                        testID="attachment-preview-table-scroll"
+                      >
+                        <View class="min-w-full gap-0 rounded-md border border-border/60">
+                          <View class="flex-row border-b border-border/70 bg-muted/60">
+                            <Each of={delimitedTable()!.headers} key={(_, i) => `h-${i}`}>
+                              {(header) => (
+                                <View
+                                  class="border-r border-border/40 px-2.5 py-1.5"
+                                  style={{ minWidth: 120 }}
+                                >
+                                  <Text class="truncate font-mono text-xs font-semibold text-foreground">
+                                    {header()}
+                                  </Text>
+                                </View>
+                              )}
+                            </Each>
+                          </View>
+                          <Each of={delimitedTable()!.rows} key={(_, i) => `r-${i}`}>
+                            {(row, rowIndex) => (
+                              <View
+                                class="flex-row border-b border-border/40"
+                                classList={{ "bg-muted/20": rowIndex() % 2 === 1 }}
+                              >
+                                <Each of={row()} key={(_, ci) => `c-${ci}`}>
+                                  {(cell) => (
+                                    <View
+                                      class="border-r border-border/30 px-2.5 py-1"
+                                      style={{ minWidth: 120 }}
+                                      selectable
+                                    >
+                                      <Text class="font-mono text-xs text-foreground">
+                                        {cell()}
+                                      </Text>
+                                    </View>
+                                  )}
+                                </Each>
+                              </View>
+                            )}
+                          </Each>
+                        </View>
+                        <If when={delimitedTable()!.truncated}>
+                          <Text class="px-2 pt-2 text-xs text-muted-foreground">
+                            {`Showing first ${MAX_TABLE_PREVIEW_ROWS} rows. Switch to Raw or download to view all data.`}
+                          </Text>
+                        </If>
+                      </Scroll>
+                    </If>
+                  </View>
+                </If>
+              </If>
+
+              {/* BINARY / UNKNOWN */}
+              <If when={currentKind() === "binary"}>
+                <View
+                  testID="attachment-preview-binary"
+                  class="w-full max-w-md items-center gap-3 rounded-xl border border-border/70 bg-background p-6"
+                >
+                  <View class="size-12 items-center justify-center rounded-xl bg-muted/60">
+                    <UiIcon name="file" class="size-6 tint-muted-foreground" />
+                  </View>
+                  <View class="items-center gap-1">
+                    <Text class="text-center text-sm font-semibold text-foreground">
+                      {item().name}
+                    </Text>
+                    <Text class="text-center font-mono text-xs text-muted-foreground">
+                      {metaLine()}
+                    </Text>
+                  </View>
+                  <Text class="text-center text-xs text-muted-foreground">
+                    No inline preview is available for this file type.
+                  </Text>
+                  <If
+                    when={
+                      downloadUrl() !== null ||
+                      (item().attachmentId && item().environmentId && props.registry)
+                    }
+                  >
+                    <Button
+                      variant="default"
+                      size="sm"
+                      icon="download"
+                      label="Open / Download"
+                      onPress={() => void handleDownloadOrOpen()}
+                      testID="attachment-preview-binary-download"
+                    />
+                  </If>
+                </View>
+              </If>
+            </View>
+          </View>
+        )}
+      </If>
+    </Dialog>
+  );
+}
