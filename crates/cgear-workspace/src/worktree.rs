@@ -918,55 +918,6 @@ fn is_linked_worktree(root: &Path, toplevel: &Path) -> bool {
     }
 }
 
-/// Extension point for the optional LayerFS backend. Always reports `Unsupported` on hosts
-/// where LayerFS is not mounted, while keeping existing workspace bindings inspectable.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct LayerFsStubBackend;
-
-impl LayerFsStubBackend {
-    pub fn new() -> Self {
-        Self
-    }
-}
-
-fn layerfs_unsupported(operation: &str) -> WorkspaceBackendError {
-    WorkspaceBackendError::Unsupported {
-        backend: WorkspaceBackendKind::Layerfs,
-        operation: format!("{operation}: LayerFS is not mounted on this host"),
-    }
-}
-
-#[async_trait]
-impl WorkspaceBackend for LayerFsStubBackend {
-    fn kind(&self) -> WorkspaceBackendKind {
-        WorkspaceBackendKind::Layerfs
-    }
-
-    async fn prepare_worktree(
-        &self,
-        _repo_root: &str,
-        _thread_id: &ThreadId,
-        _base_ref: Option<&str>,
-        _new_branch: Option<&str>,
-    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
-        Err(layerfs_unsupported("prepare_worktree"))
-    }
-
-    async fn remove_worktree(
-        &self,
-        _binding: &WorkspaceBinding,
-    ) -> Result<(), WorkspaceBackendError> {
-        Err(layerfs_unsupported("remove_worktree"))
-    }
-
-    async fn inspect_workspace(
-        &self,
-        _path: &str,
-    ) -> Result<WorkspaceBinding, WorkspaceBackendError> {
-        Err(layerfs_unsupported("inspect_workspace"))
-    }
-}
-
 /// Validate a server-managed lifecycle command's working directory before launch.
 pub fn validate_script_worktree(
     worktrees: &Path,

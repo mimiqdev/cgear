@@ -59,5 +59,5 @@ pub use vcs::{
     git_unstage_file, summarize_handoff_workspace,
 };
 pub use worktree::{
-    GitWorktreeBackend, LayerFsStubBackend, branch_name_for_thread, worktree_path_for_thread,
+    GitWorktreeBackend, branch_name_for_thread, worktree_path_for_thread,
 };

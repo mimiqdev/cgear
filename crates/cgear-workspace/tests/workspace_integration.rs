@@ -5,11 +5,10 @@ use std::time::{Duration, Instant};
 
 use cgear_contracts::{
     FileWriteRequest, GitActionErrorKind, GitDiffScope, GitRefKind, HandoffWorkspaceBundle, RunId,
-    TerminalCreateRequest, ThreadId, WorkspaceBackend, WorkspaceBackendError,
-    WorkspaceBackendKind, WorkspaceMode,
+    TerminalCreateRequest, ThreadId, WorkspaceBackend, WorkspaceBackendKind, WorkspaceMode,
 };
 use cgear_workspace::{
-    GitWorktreeBackend, LayerFsStubBackend, PtyEvent, PtyManager, apply_handoff_bundle,
+    GitWorktreeBackend, PtyEvent, PtyManager, apply_handoff_bundle,
     branch_name_for_thread, browse_directory, capture_baseline_checkpoint, capture_checkpoint,
     check_rollback_safety, checkpoint_base_ref, classify_git_error, diff_checkpoint_refs,
     diff_thread_repositories, discover_project_scripts,
@@ -128,20 +127,6 @@ async fn worktree_backend_creates_and_removes_isolated_worktree() {
     assert!(!worktree_dir.exists());
     assert_eq!(git(&repo, &["status", "--porcelain"]), "");
     assert_eq!(git(&repo, &["rev-parse", "HEAD"]), head);
-
-    let stub = LayerFsStubBackend::new();
-    assert_eq!(stub.kind(), WorkspaceBackendKind::Layerfs);
-    let error = stub
-        .prepare_worktree(&repo.to_string_lossy(), &thread_id, None, None)
-        .await
-        .expect_err("LayerFS stub must reject");
-    match error {
-        WorkspaceBackendError::Unsupported { backend, operation } => {
-            assert_eq!(backend, WorkspaceBackendKind::Layerfs);
-            assert!(operation.contains("LayerFS is not mounted"));
-        }
-        other => panic!("unexpected LayerFS stub error: {other:?}"),
-    }
 }
 
 #[test]

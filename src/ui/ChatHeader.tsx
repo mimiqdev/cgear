@@ -1,4 +1,3 @@
-import { readTerminalLayout, resolveTerminalStorage } from "./terminalPanes";
 import { scriptPreviewRequest, type ScriptPreviewRequest } from "./previewTarget";
 import { PullRequestDiscussions } from "./PullRequestDiscussions";
 import { PullRequestActivityList } from "./PullRequestActivityList";
@@ -889,10 +888,8 @@ export function ChatHeader(props: ChatHeaderProps) {
         showScriptNotice(false, "Project scripts changed. Review the updated menu before running.");
         return;
       }
-      const active = readTerminalLayout(resolveTerminalStorage(), env, tid).activeTerminalId;
       const terminal = await props.registry.runProjectScript(env, tid, {
         script: fresh,
-        ...(active && !fresh.stopOnSettle ? { preferredTerminalId: active } : {}),
       });
       // The server may have reused a shell. Leaving this thread must never close it.
       if (!current()) return;
