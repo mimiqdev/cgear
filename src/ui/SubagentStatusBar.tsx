@@ -1,5 +1,5 @@
 import { computed, Text, View } from "nsh";
-import { Button } from "nsh/base";
+import { Badge, Button, Tooltip, TooltipContent } from "nsh-shadcn";
 
 import { UiIcon } from "./icons";
 import { UiBadge } from "./primitives";
@@ -59,7 +59,7 @@ export function SubagentStatusBar(props: SubagentStatusBarProps) {
     <View
       testID="subagent-status-bar"
       accessibilityLabel={announcement()}
-      class="shrink-0 flex-row flex-wrap items-center justify-between gap-2 border-t border-border/60 bg-muted/20 px-2.5 py-1.5"
+      class="shrink-0 flex-row flex-wrap items-center justify-between gap-2 border-t border-border/60 bg-muted/20 px-2.5 py-1"
     >
       <View class="min-w-0 flex-1 flex-row flex-wrap items-center gap-1.5">
         <UiIcon
@@ -81,7 +81,7 @@ export function SubagentStatusBar(props: SubagentStatusBarProps) {
         <If when={props.effortLabel !== null}>
           <Text
             testID="subagent-status-effort"
-            class="shrink-0 text-xs text-muted-foreground"
+            class="shrink-0 text-[11px] text-muted-foreground"
           >
             {props.effortLabel}
           </Text>
@@ -99,13 +99,17 @@ export function SubagentStatusBar(props: SubagentStatusBarProps) {
         <If when={props.elapsed !== null}>
           <Text
             testID="subagent-status-elapsed"
-            class="shrink-0 text-[11px] font-mono text-muted-foreground"
+            class="shrink-0 text-[11px] font-mono tabular-nums text-muted-foreground"
           >
             {props.elapsed}
           </Text>
         </If>
         <If when={props.wakePolicyLabel !== null && props.wakePolicyLabel !== undefined}>
-          <UiBadge label={props.wakePolicyLabel!} tone="neutral" />
+          <Badge
+            variant="secondary"
+            label={props.wakePolicyLabel!}
+            class="h-4 px-1.5 py-0 text-[10px] font-medium"
+          />
         </If>
         <If when={props.deliveryNote !== null && props.deliveryNote !== undefined}>
           <Text class="shrink-0 text-[11px] text-muted-foreground">
@@ -115,20 +119,28 @@ export function SubagentStatusBar(props: SubagentStatusBarProps) {
       </View>
 
       <If when={props.openParentAction !== null}>
-        <Button
-          disabled={openParentDisabled()}
-          accessibilityLabel={openParentA11yLabel()}
-          onPress={() => {
-            if (!openParentDisabled()) {
-              props.onOpenParent?.();
-            }
-          }}
-          testID="subagent-open-parent"
-          class="h-6 shrink-0 flex-row items-center gap-1 rounded-md border border-border/70 bg-background px-2 text-xs font-medium text-foreground transition hover:bg-accent/80 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-50"
+        <Tooltip
+          side="top"
+          trigger={
+            <Button
+              variant="outline"
+              size="xs"
+              label={openParentLabel()}
+              disabled={openParentDisabled()}
+              accessibilityLabel={openParentA11yLabel()}
+              leading={<Text class="text-xs leading-none text-muted-foreground">↖</Text>}
+              onPress={() => {
+                if (!openParentDisabled()) {
+                  props.onOpenParent?.();
+                }
+              }}
+              testID="subagent-open-parent"
+              class="h-6 shrink-0 gap-1 rounded-md border-border/70 bg-background px-2 text-xs font-medium"
+            />
+          }
         >
-          <Text class="text-xs leading-none text-muted-foreground">↖</Text>
-          <Text class="text-xs font-medium leading-none">{openParentLabel()}</Text>
-        </Button>
+          <TooltipContent text={openParentA11yLabel()} />
+        </Tooltip>
       </If>
     </View>
   );

@@ -1,6 +1,24 @@
 import type { ViewRef } from "nsh";
 import { computed, effect, keymap, Scroll, signal, Text, View } from "nsh";
-import { Button, Dialog } from "nsh/base";
+import {
+  Badge,
+  Button,
+  Card,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  Empty,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+  Spinner,
+  Tooltip,
+  TooltipContent,
+} from "nsh-shadcn";
 
 import type {
   RunId,
@@ -127,26 +145,35 @@ function FocusableIconButton(props: {
   testID?: string;
 }) {
   return (
-    <Button
-      disabled={props.disabled}
-      accessibilityLabel={props.accessibilityLabel}
-      onPress={props.onPress}
-      testID={props.testID}
-      class={`size-6 shrink-0 items-center justify-center rounded-md transition active:opacity-80 disabled:opacity-35 ${FOCUS_RING_CLASS}`}
-      classList={{
-        "hover:bg-red-500/10": props.tone === "danger",
-        "hover:bg-accent/80": props.tone !== "danger",
-      }}
+    <Tooltip
+      side="bottom"
+      trigger={
+        <Button
+          variant="ghost"
+          size="icon-xs"
+          disabled={props.disabled}
+          accessibilityLabel={props.accessibilityLabel}
+          onPress={props.onPress}
+          testID={props.testID}
+          class={`size-6 shrink-0 rounded-md active:opacity-80 disabled:opacity-35 ${FOCUS_RING_CLASS}`}
+          classList={{
+            "hover:bg-red-500/10": props.tone === "danger",
+            "hover:bg-accent/80": props.tone !== "danger",
+          }}
+        >
+          <UiIcon
+            name={props.icon}
+            class={
+              props.tone === "danger"
+                ? "size-3 shrink-0 tint-red-600 dark:tint-red-400"
+                : "size-3 shrink-0 tint-muted-foreground"
+            }
+          />
+        </Button>
+      }
     >
-      <UiIcon
-        name={props.icon}
-        class={
-          props.tone === "danger"
-            ? "size-3 shrink-0 tint-red-600 dark:tint-red-400"
-            : "size-3 shrink-0 tint-muted-foreground"
-        }
-      />
-    </Button>
+      <TooltipContent text={props.accessibilityLabel} />
+    </Tooltip>
   );
 }
 
@@ -367,7 +394,7 @@ function SubagentsListView(props: {
 
   return (
     <View class="h-full min-h-0 flex-col">
-      <View class="h-10 shrink-0 border-b border-border/60 px-2 flex-row items-center justify-between gap-2">
+      <View class="h-9 shrink-0 border-b border-border/60 px-2 flex-row items-center justify-between gap-2">
         <View class="flex-row items-center gap-1.5 min-w-0">
           <UiIcon name="bot" class="size-3.5 shrink-0 tint-muted-foreground" />
           <Text class="text-xs font-medium text-muted-foreground">
@@ -391,14 +418,15 @@ function SubagentsListView(props: {
           </If>
           <If when={headerParentAction() !== null && headerParentAction()!.mode !== "already-active"}>
             <Button
+              variant="outline"
+              size="xs"
+              label="Parent"
+              leading={<Text class="text-xs leading-none text-muted-foreground">↖</Text>}
               onPress={openHeaderParent}
               accessibilityLabel="Open parent thread in main view"
               testID="subagents-list-open-parent"
-              class={`h-6 shrink-0 flex-row items-center gap-1 rounded-md border border-border/70 bg-background px-1.5 text-xs font-medium text-foreground hover:bg-accent/80 active:opacity-80 ${FOCUS_RING_CLASS}`}
-            >
-              <Text class="text-xs leading-none text-muted-foreground">↖</Text>
-              <Text class="text-[11px] font-medium leading-none">Parent</Text>
-            </Button>
+              class={`h-6 shrink-0 gap-1 rounded-md border-border/70 bg-background px-1.5 text-[11px] font-medium ${FOCUS_RING_CLASS}`}
+            />
           </If>
         </View>
       </View>
@@ -415,13 +443,16 @@ function SubagentsListView(props: {
         </If>
 
         <If when={entries().length === 0}>
-          <View class="items-center justify-center gap-1.5 px-4 py-12">
-            <UiIcon name="bot" class="size-5 shrink-0 tint-muted-foreground opacity-60" />
-            <Text class="text-xs font-medium text-foreground">No subagents yet</Text>
-            <Text class="text-center text-xs text-muted-foreground">
-              Delegated tasks and subagent threads for this conversation appear here.
-            </Text>
-          </View>
+          <Empty class="py-10 px-4 border-0">
+            <EmptyHeader>
+              <EmptyMedia variant="icon" icon="bot" />
+              <EmptyTitle title="No subagents yet" class="text-xs font-medium" />
+              <EmptyDescription
+                description="Delegated tasks and subagent threads for this conversation appear here."
+                class="text-xs"
+              />
+            </EmptyHeader>
+          </Empty>
         </If>
 
         <Each of={entries()} key={(entry) => entry.id}>
@@ -503,12 +534,14 @@ function SubagentsListView(props: {
                     class="w-1.5 h-6 shrink-0 rounded-bl-sm border-b border-l border-border/70"
                   />
                 </If>
-                <View class="flex-1 min-w-0 flex-row items-center gap-1 rounded-md border border-border/50 bg-muted/15 px-1.5 py-1.5 hover:bg-accent/40">
+                <Card class="flex-1 min-w-0 flex-row items-center gap-1 rounded-md border border-border/50 bg-muted/15 px-1.5 py-1 shadow-none hover:bg-accent/40">
                   <Button
                     ref={(el) => {
                       if (el) rowRefs.set(entry().id, el);
                       else rowRefs.delete(entry().id);
                     }}
+                    variant="ghost"
+                    size="sm"
                     onPress={() => openSubagent(entry().id)}
                     onFocusIn={() => focusedRowId.set(entry().id)}
                     onFocusOut={() => {
@@ -518,33 +551,36 @@ function SubagentsListView(props: {
                     }}
                     accessibilityLabel={rowA11yLabel()}
                     testID={`subagent-row-${entry().id}`}
-                    class={`flex-1 min-w-0 flex-row items-start gap-2 rounded px-1 py-0.5 active:opacity-80 ${FOCUS_RING_CLASS}`}
+                    class={`h-auto flex-1 min-w-0 flex-row items-start justify-start gap-2 rounded px-1 py-0.5 font-normal hover:bg-transparent active:opacity-80 ${FOCUS_RING_CLASS}`}
                   >
                     <View class="pt-0.5">
-                      <UiIcon
-                        name={entry().attentionKind !== null ? "alertCircle" : "bot"}
-                        class={
-                          entry().attentionKind !== null
-                            ? "size-3.5 shrink-0 tint-amber-600 dark:tint-amber-400"
-                            : "size-3.5 shrink-0 tint-muted-foreground"
-                        }
-                      />
+                      <If when={active() && entry().attentionKind === null}>
+                        <Spinner class="size-3.5 shrink-0 text-sky-500" accessibilityLabel="Running" />
+                      </If>
+                      <If when={!active() || entry().attentionKind !== null}>
+                        <UiIcon
+                          name={entry().attentionKind !== null ? "alertCircle" : "bot"}
+                          class={
+                            entry().attentionKind !== null
+                              ? "size-3.5 shrink-0 tint-amber-600 dark:tint-amber-400"
+                              : "size-3.5 shrink-0 tint-muted-foreground"
+                          }
+                        />
+                      </If>
                     </View>
-                    <View class="flex-1 min-w-0 gap-1">
+                    <View class="flex-1 min-w-0 gap-0.5">
                       <View class="flex-row items-center gap-1.5 min-w-0">
                         <Text class="flex-1 min-w-0 truncate text-xs font-medium text-foreground">
                           {entry().title}
                         </Text>
                         <If when={entry().childCount > 0}>
-                          <View
-                            class="shrink-0 flex-row items-center gap-0.5 rounded bg-muted px-1 py-0.5"
+                          <Badge
+                            variant="secondary"
+                            label={String(entry().childCount)}
+                            icon="git-branch"
                             testID={`subagent-row-children-${entry().id}`}
-                          >
-                            <UiIcon name="gitFork" class="size-2.5 shrink-0 tint-muted-foreground" />
-                            <Text class="text-[10px] font-mono leading-none text-muted-foreground">
-                              {String(entry().childCount)}
-                            </Text>
-                          </View>
+                            class="h-4 shrink-0 gap-0.5 px-1 py-0 font-mono text-[10px]"
+                          />
                         </If>
                         <UiBadge
                           label={pill().label}
@@ -553,7 +589,7 @@ function SubagentsListView(props: {
                         />
                         <If when={elapsed() !== null}>
                           <Text
-                            class="shrink-0 text-[10px] font-mono text-muted-foreground"
+                            class="shrink-0 text-[10px] font-mono tabular-nums text-muted-foreground"
                             testID={`subagent-row-elapsed-${entry().id}`}
                           >
                             {elapsed()}
@@ -632,7 +668,7 @@ function SubagentsListView(props: {
                       />
                     </If>
                   </View>
-                </View>
+                </Card>
               </View>
             );
           }}
@@ -1077,6 +1113,9 @@ export function SideThreadPane(props: SideThreadPaneProps) {
             {sideChatTitle()}
           </Text>
           <Button
+            variant="outline"
+            size="xs"
+            label="Add to chat"
             disabled={!canAddToChat() || props.onAddToParentChat === undefined}
             accessibilityLabel={
               canAddToChat()
@@ -1085,10 +1124,8 @@ export function SideThreadPane(props: SideThreadPaneProps) {
             }
             onPress={handleAddToParentChat}
             testID="side-chat-add-to-chat"
-            class={`h-6 shrink-0 items-center justify-center rounded-md px-2 text-xs font-medium text-foreground hover:bg-accent/80 active:opacity-80 disabled:opacity-40 ${FOCUS_RING_CLASS}`}
-          >
-            <Text class="text-xs font-medium text-foreground">Add to chat</Text>
-          </Button>
+            class={`h-6 shrink-0 rounded-md border-border/70 px-2 text-xs font-medium ${FOCUS_RING_CLASS}`}
+          />
           <FocusableIconButton
             icon="trash"
             tone="danger"
@@ -1114,14 +1151,22 @@ export function SideThreadPane(props: SideThreadPaneProps) {
         {/* SubagentPaneHeader (matching T3 Code SideThreadPane.tsx) */}
         <View class="h-9 shrink-0 border-b border-border/60 pr-1.5 pl-2 flex-row items-center gap-1.5">
           <If when={props.onBackToSubagents !== undefined}>
-            <Button
-              onPress={() => props.onBackToSubagents?.()}
-              accessibilityLabel="Back to subagents"
-              testID="subagent-pane-back"
-              class={`size-6 shrink-0 items-center justify-center rounded-md hover:bg-accent/80 active:opacity-80 ${FOCUS_RING_CLASS}`}
+            <Tooltip
+              side="bottom"
+              trigger={
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  icon="arrow-left"
+                  onPress={() => props.onBackToSubagents?.()}
+                  accessibilityLabel="Back to subagents"
+                  testID="subagent-pane-back"
+                  class={`size-6 shrink-0 rounded-md ${FOCUS_RING_CLASS}`}
+                />
+              }
             >
-              <Text class="text-xs leading-none text-muted-foreground">←</Text>
-            </Button>
+              <TooltipContent text="Back to subagents" />
+            </Tooltip>
           </If>
           <UiIcon
             name={attentionKind() !== null ? "alertCircle" : "bot"}
@@ -1267,24 +1312,22 @@ export function SideThreadPane(props: SideThreadPaneProps) {
 
       <Dialog
         open={deleteConfirmOpen()}
-        onClose={() => {
-          if (!deleting()) deleteConfirmOpen.set(false);
+        onOpenChange={(event) => {
+          if (!event.open && !deleting()) deleteConfirmOpen.set(false);
         }}
-        accessibilityLabel="Delete side chat"
-        backdropClass="bg-black/40"
-        class="w-full max-w-sm overflow-hidden rounded-xl border border-border/80 bg-popover p-4 shadow-xl"
       >
-        <View class="gap-3" testID="side-chat-delete-dialog">
-          <View class="gap-1">
-            <Text class="text-sm font-semibold text-foreground">
-              {`Delete side chat “${sideChatTitle()}”?`}
-            </Text>
-            <Text class="text-xs text-muted-foreground">
-              This permanently clears its conversation history.
-            </Text>
-          </View>
+        <DialogContent
+          showCloseButton={!deleting()}
+          accessibilityLabel="Delete side chat"
+          testID="side-chat-delete-dialog"
+          class="max-w-sm"
+        >
+          <DialogHeader>
+            <DialogTitle text={`Delete side chat “${sideChatTitle()}”?`} />
+            <DialogDescription text="This permanently clears its conversation history." />
+          </DialogHeader>
           <UiErrorBanner message={sideChatError()} />
-          <View class="flex-row items-center justify-end gap-2 pt-1">
+          <DialogFooter>
             <UiButton
               size="sm"
               variant="ghost"
@@ -1301,8 +1344,8 @@ export function SideThreadPane(props: SideThreadPaneProps) {
               onPress={() => void confirmDeleteSideChat()}
               testID="side-chat-delete-confirm"
             />
-          </View>
-        </View>
+          </DialogFooter>
+        </DialogContent>
       </Dialog>
     </View>
   );
