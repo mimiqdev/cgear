@@ -2094,50 +2094,52 @@ export function SettingsDialog(props: SettingsDialogProps) {
                   orientation="vertical"
                   value={section()}
                   onValueChange={({ value }) => section.set(value as SettingsSection)}
-                  class="w-full gap-4"
+                  class="w-full flex-col gap-4"
                 >
-                  <Each of={navGroups()} key={(group) => group.id}>
-                    {(group) => (
-                      <View class="gap-1">
-                        <If when={!group().headingHidden}>
-                          <Text class="px-2 pb-0.5 text-[11px] font-medium text-muted-foreground/80">
-                            {group().heading}
-                          </Text>
-                        </If>
-                        <TabsList
-                          variant="default"
-                          accessibilityLabel={group().heading}
-                          class="h-auto w-full flex-col items-stretch gap-0.5 bg-transparent p-0"
-                        >
-                          <Each of={group().entries} key={(item) => item.id}>
-                            {(item) => (
-                              <TabsTrigger
-                                value={item().id}
-                                label={item().label}
-                                icon={shadcnNavIcon(item().id)}
-                                testID={
-                                  item().id === "projects"
-                                    ? "settings-tab-projects"
-                                    : `settings-nav-${item().id}`
-                                }
-                                class="h-9 w-full justify-start rounded-md px-2.5 text-sm font-medium"
-                              >
-                                <If when={navBadgeFor(item().id)}>
-                                  {(count) => (
-                                    <Badge
-                                      label={count()}
-                                      variant="secondary"
-                                      class="ml-auto font-mono text-[10px]"
-                                    />
-                                  )}
-                                </If>
-                              </TabsTrigger>
-                            )}
-                          </Each>
-                        </TabsList>
-                      </View>
-                    )}
-                  </Each>
+                  <View class="w-full flex-col gap-4">
+                    <Each of={navGroups()} key={(group) => group.id}>
+                      {(group) => (
+                        <View class="w-full gap-1">
+                          <If when={!group().headingHidden}>
+                            <Text class="px-2 pb-0.5 text-[11px] font-medium text-muted-foreground/80">
+                              {group().heading}
+                            </Text>
+                          </If>
+                          <TabsList
+                            variant="default"
+                            accessibilityLabel={group().heading}
+                            class="h-auto w-full flex-col items-stretch gap-0.5 bg-transparent p-0"
+                          >
+                            <Each of={group().entries} key={(item) => item.id}>
+                              {(item) => (
+                                <TabsTrigger
+                                  value={item().id}
+                                  label={item().label}
+                                  icon={shadcnNavIcon(item().id)}
+                                  testID={
+                                    item().id === "projects"
+                                      ? "settings-tab-projects"
+                                      : `settings-nav-${item().id}`
+                                  }
+                                  class="h-9 w-full justify-start rounded-md px-2.5 text-sm font-medium"
+                                >
+                                  <If when={navBadgeFor(item().id)}>
+                                    {(count) => (
+                                      <Badge
+                                        label={count()}
+                                        variant="secondary"
+                                        class="ml-auto font-mono text-[10px]"
+                                      />
+                                    )}
+                                  </If>
+                                </TabsTrigger>
+                              )}
+                            </Each>
+                          </TabsList>
+                        </View>
+                      )}
+                    </Each>
+                  </View>
                 </Tabs>
               }
             >
