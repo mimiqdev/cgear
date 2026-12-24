@@ -20,7 +20,6 @@ import {
   encryptHttpTunnel,
   encryptPairingExchange,
   isE2eCryptoAvailable,
-  type E2eCryptoKey,
   type E2eEnvelope,
   type E2eHttpRequest,
   type E2eHttpResponse,
@@ -77,8 +76,10 @@ function concatBytes(...parts: readonly Uint8Array[]): Uint8Array {
   return out;
 }
 
+type TestCryptoKey = Awaited<ReturnType<typeof globalThis.crypto.subtle.importKey>>;
+
 interface X25519KeyPairRaw {
-  privateKey: E2eCryptoKey;
+  privateKey: TestCryptoKey;
   publicKeyRaw: Uint8Array;
   publicKeyB64: string;
 }
@@ -88,12 +89,12 @@ async function generateKeyPair(): Promise<X25519KeyPairRaw> {
     { name: "X25519" },
     true,
     ["deriveBits"],
-  )) as { publicKey: E2eCryptoKey; privateKey: E2eCryptoKey };
+  )) as { publicKey: TestCryptoKey; privateKey: TestCryptoKey };
   const raw = new Uint8Array(await globalThis.crypto.subtle.exportKey("raw", kp.publicKey));
   return { privateKey: kp.privateKey, publicKeyRaw: raw, publicKeyB64: base64UrlEncode(raw) };
 }
 
-async function x25519(privateKey: E2eCryptoKey, peerPubRaw: Uint8Array): Promise<Uint8Array> {
+async function x25519(privateKey: TestCryptoKey, peerPubRaw: Uint8Array): Promise<Uint8Array> {
   const peerKey = await globalThis.crypto.subtle.importKey(
     "raw",
     toBuf(peerPubRaw),
@@ -106,7 +107,7 @@ async function x25519(privateKey: E2eCryptoKey, peerPubRaw: Uint8Array): Promise
   );
 }
 
-async function hkdfAesKey(ikm: Uint8Array, salt: Uint8Array, info: string): Promise<E2eCryptoKey> {
+async function hkdfAesKey(ikm: Uint8Array, salt: Uint8Array, info: string): Promise<TestCryptoKey> {
   const baseKey = await globalThis.crypto.subtle.importKey("raw", toBuf(ikm), "HKDF", false, [
     "deriveKey",
   ]);
@@ -120,7 +121,7 @@ async function hkdfAesKey(ikm: Uint8Array, salt: Uint8Array, info: string): Prom
 }
 
 async function gcmEncrypt(
-  key: E2eCryptoKey,
+  key: TestCryptoKey,
   nonce: Uint8Array,
   plaintext: Uint8Array,
   aad: string,
@@ -135,7 +136,7 @@ async function gcmEncrypt(
 }
 
 async function gcmDecrypt(
-  key: E2eCryptoKey,
+  key: TestCryptoKey,
   nonce: Uint8Array,
   ciphertext: Uint8Array,
   aad: string,
@@ -348,10 +349,10 @@ test("pairing encryption round-trips and rejects tampered data or wrong key", as
     serverKp.publicKeyRaw,
   );
   const nonce = randomNonce();
-  const ct = await gcmEncrypt(keys.reqKey, nonce, encoder.encode("hi"), E2E_PAIRING_REQ_INFO);
+  const ct = await gcmEncrypt(keys.reqKey as TestCryptoKey, nonce, encoder.encode("hi"), E2E_PAIRING_REQ_INFO);
   let wrongAadFailed = false;
   try {
-    await gcmDecrypt(keys.reqKey, nonce, ct, E2E_PAIRING_RESP_INFO);
+    await gcmDecrypt(keys.reqKey as TestCryptoKey, nonce, ct, E2E_PAIRING_RESP_INFO);
   } catch {
     wrongAadFailed = true;
   }

@@ -2,9 +2,25 @@
  * Application-layer End-to-End Encrypted Transport (X25519 + HKDF-SHA256 + AES-256-GCM)
  * matching `crates/cgear-server/src/e2e.rs` byte-for-byte.
  *
- * Uses built-in WebCrypto (`crypto.subtle`) with zero external dependencies.
- * All keys, nonces, and ciphertexts are encoded as base64url WITHOUT padding.
+ * Uses built-in WebCrypto (`crypto.subtle`) when available with X25519 support,
+ * and falls back transparently to pure-TS `e2eCryptoFallback.ts` when
+ * `crypto.subtle` is missing (e.g. plain-HTTP LAN URLs in browsers) or lacks
+ * specific algorithms (X25519, HKDF, or AES-GCM). Only `crypto.getRandomValues`
+ * is strictly required. All keys, nonces, and ciphertexts are encoded as
+ * base64url WITHOUT padding.
+ *
+ * Threat model: plain-HTTP browser delivery protects API/WS traffic against
+ * passive eavesdropping only; use HTTPS / Tailscale Serve or the native app
+ * when active MitM defense of the delivered client bundle is required.
  */
+
+import {
+  aes256GcmDecrypt,
+  aes256GcmEncrypt,
+  hkdfSha256,
+  x25519PublicKey,
+  x25519SharedSecret,
+} from "./e2eCryptoFallback";
 
 export const E2E_VERSION = 1;
 
@@ -81,11 +97,14 @@ export interface E2eWsDataFrame {
   ciphertext: string;
 }
 
-export type E2eCryptoKey = Awaited<ReturnType<typeof globalThis.crypto.subtle.importKey>>;
+type NativeCryptoKey = Awaited<ReturnType<typeof globalThis.crypto.subtle.importKey>>;
+type NativeSubtleCrypto = typeof globalThis.crypto.subtle;
+
+export type E2eCryptoKey = NativeCryptoKey | Uint8Array;
 
 interface E2eCryptoKeyPair {
-  publicKey: E2eCryptoKey;
-  privateKey: E2eCryptoKey;
+  publicKey: NativeCryptoKey;
+  privateKey: NativeCryptoKey;
 }
 
 export interface E2eDerivedKeys {
@@ -98,22 +117,102 @@ export interface E2eEncryptedExchange<TResp> {
   decryptResponse(respEnvelope: unknown): Promise<TResp>;
 }
 
-/** Raised when a pinned `serverPublicKey` requires E2E transport but WebCrypto is unavailable. */
+/** Raised when a pinned `serverPublicKey` requires E2E transport but `crypto.getRandomValues` is unavailable. */
 export class E2eCryptoUnavailableError extends Error {
   constructor(
-    message = "End-to-end encryption is unavailable because WebCrypto (crypto.subtle) is missing.",
+    message = "End-to-end encryption is unavailable because crypto.getRandomValues is missing.",
   ) {
     super(message);
     this.name = "E2eCryptoUnavailableError";
   }
 }
 
-/** Returns true when WebCrypto (`crypto.subtle` + `getRandomValues`) is available. */
+const unsupportedX25519Subtle = new WeakSet<object>();
+const unsupportedHkdfSubtle = new WeakSet<object>();
+const unsupportedAesGcmSubtle = new WeakSet<object>();
+
+function getRandomValuesFn(): ((buf: Uint8Array) => Uint8Array) | null {
+  const cryptoObj = (globalThis as { crypto?: { getRandomValues?: unknown } }).crypto;
+  if (!cryptoObj || typeof cryptoObj.getRandomValues !== "function") {
+    return null;
+  }
+  return (buf: Uint8Array) =>
+    (cryptoObj as { getRandomValues: (array: Uint8Array) => Uint8Array }).getRandomValues(buf);
+}
+
+function getSubtle(): NativeSubtleCrypto | null {
+  const cryptoObj = (globalThis as { crypto?: { subtle?: unknown } }).crypto;
+  if (!cryptoObj || !cryptoObj.subtle) {
+    return null;
+  }
+  return cryptoObj.subtle as NativeSubtleCrypto;
+}
+
+function canUseSubtleX25519(): NativeSubtleCrypto | null {
+  const subtle = getSubtle();
+  if (subtle === null || unsupportedX25519Subtle.has(subtle)) {
+    return null;
+  }
+  return subtle;
+}
+
+function canUseSubtleHkdf(): NativeSubtleCrypto | null {
+  const subtle = getSubtle();
+  if (subtle === null || unsupportedHkdfSubtle.has(subtle)) {
+    return null;
+  }
+  return subtle;
+}
+
+function canUseSubtleAesGcm(): NativeSubtleCrypto | null {
+  const subtle = getSubtle();
+  if (subtle === null || unsupportedAesGcmSubtle.has(subtle)) {
+    return null;
+  }
+  return subtle;
+}
+
+function isAlgorithmUnsupportedError(error: unknown, pattern: RegExp): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const err = error as { name?: unknown; message?: unknown };
+  if (err.name === "NotSupportedError") return true;
+  if (err.name === "TypeError" && typeof err.message === "string" && pattern.test(err.message)) {
+    return true;
+  }
+  return false;
+}
+
+function isX25519UnsupportedError(error: unknown): boolean {
+  return isAlgorithmUnsupportedError(error, /x25519|algorithm|not supported|unsupported/i);
+}
+
+function isHkdfUnsupportedError(error: unknown): boolean {
+  return isAlgorithmUnsupportedError(error, /hkdf|aes-gcm|algorithm|not supported|unsupported/i);
+}
+
+function isAesGcmUnsupportedError(error: unknown): boolean {
+  return isAlgorithmUnsupportedError(error, /aes-gcm|algorithm|not supported|unsupported/i);
+}
+
+function isRawKeyBytes(value: unknown): value is Uint8Array {
+  return (
+    value instanceof Uint8Array ||
+    (ArrayBuffer.isView(value) &&
+      Object.prototype.toString.call(value) === "[object Uint8Array]")
+  );
+}
+
+function isNativeCryptoKey(key: E2eCryptoKey): key is NativeCryptoKey {
+  return !isRawKeyBytes(key);
+}
+
+/**
+ * Returns true when CSPRNG (`crypto.getRandomValues`) is available.
+ * When `crypto.subtle` is missing or lacks X25519 (e.g. plain-HTTP LAN IPs),
+ * operations transparently use the pure-TS `e2eCryptoFallback` implementation.
+ */
 export function isE2eCryptoAvailable(): boolean {
-  const cryptoObj = (
-    globalThis as { crypto?: { subtle?: unknown; getRandomValues?: unknown } }
-  ).crypto;
-  return Boolean(cryptoObj && cryptoObj.subtle && typeof cryptoObj.getRandomValues === "function");
+  return getRandomValuesFn() !== null;
 }
 
 /** Encodes raw bytes as unpadded base64url (`-` and `_`, no `=`). */
@@ -265,10 +364,18 @@ function decodeX25519PublicKey(b64: string, label: string): Uint8Array {
   return raw;
 }
 
+function randomBytes(length: number): Uint8Array {
+  const getRandom = getRandomValuesFn();
+  if (getRandom === null) {
+    throw new E2eCryptoUnavailableError();
+  }
+  const buf = new Uint8Array(length);
+  getRandom(buf);
+  return buf;
+}
+
 function randomNonce12(): Uint8Array {
-  const nonce = new Uint8Array(AES_GCM_NONCE_BYTES);
-  globalThis.crypto.getRandomValues(nonce);
-  return nonce;
+  return randomBytes(AES_GCM_NONCE_BYTES);
 }
 
 /** Builds a 12-byte deterministic nonce: 4 zero bytes + 8-byte big-endian uint64 `seq`. */
@@ -285,18 +392,38 @@ export function buildWsSeqNonce(seq: number): Uint8Array {
   return nonce;
 }
 
-async function generateX25519KeyPair(): Promise<{ privateKey: E2eCryptoKey; publicKeyRaw: Uint8Array }> {
-  const keyPair = (await globalThis.crypto.subtle.generateKey(
-    { name: "X25519" },
-    false,
-    ["deriveBits"],
-  )) as E2eCryptoKeyPair;
-  const pubRawBuf = await globalThis.crypto.subtle.exportKey("raw", keyPair.publicKey);
-  const publicKeyRaw = new Uint8Array(pubRawBuf);
-  if (publicKeyRaw.byteLength !== X25519_KEY_BYTES) {
-    throw new Error(`Unexpected X25519 public key length: ${publicKeyRaw.byteLength}.`);
+function generateFallbackX25519KeyPair(): { privateKey: Uint8Array; publicKeyRaw: Uint8Array } {
+  const privateKey = randomBytes(X25519_KEY_BYTES);
+  const publicKeyRaw = x25519PublicKey(privateKey);
+  return { privateKey, publicKeyRaw };
+}
+
+async function generateX25519KeyPair(
+  forceFallback = false,
+): Promise<{ privateKey: E2eCryptoKey; publicKeyRaw: Uint8Array; subtleUsed: NativeSubtleCrypto | null }> {
+  const subtle = forceFallback ? null : canUseSubtleX25519();
+  if (subtle !== null) {
+    try {
+      const keyPair = (await subtle.generateKey(
+        { name: "X25519" },
+        false,
+        ["deriveBits"],
+      )) as E2eCryptoKeyPair;
+      const pubRawBuf = await subtle.exportKey("raw", keyPair.publicKey);
+      const publicKeyRaw = new Uint8Array(pubRawBuf);
+      if (publicKeyRaw.byteLength !== X25519_KEY_BYTES) {
+        throw new Error(`Unexpected X25519 public key length: ${publicKeyRaw.byteLength}.`);
+      }
+      return { privateKey: keyPair.privateKey, publicKeyRaw, subtleUsed: subtle };
+    } catch (error) {
+      if (!isX25519UnsupportedError(error)) {
+        throw error;
+      }
+      unsupportedX25519Subtle.add(subtle);
+    }
   }
-  return { privateKey: keyPair.privateKey, publicKeyRaw };
+  const fallback = generateFallbackX25519KeyPair();
+  return { privateKey: fallback.privateKey, publicKeyRaw: fallback.publicKeyRaw, subtleUsed: null };
 }
 
 async function deriveSharedSecret(
@@ -309,14 +436,23 @@ async function deriveSharedSecret(
   if (isAllZero(peerPublicKeyRaw)) {
     throw new Error("All-zero X25519 peer public key rejected.");
   }
-  const peerKey = await globalThis.crypto.subtle.importKey(
+  if (!isNativeCryptoKey(privateKey)) {
+    return x25519SharedSecret(privateKey, peerPublicKeyRaw);
+  }
+  const subtle = getSubtle();
+  if (subtle === null) {
+    throw new E2eCryptoUnavailableError(
+      "End-to-end encryption key requires WebCrypto (crypto.subtle), which is unavailable.",
+    );
+  }
+  const peerKey = await subtle.importKey(
     "raw",
     toArrayBuffer(peerPublicKeyRaw),
     { name: "X25519" },
     false,
     [],
   );
-  const sharedBuf = await globalThis.crypto.subtle.deriveBits(
+  const sharedBuf = await subtle.deriveBits(
     { name: "X25519", public: peerKey },
     privateKey,
     X25519_KEY_BYTES * 8,
@@ -333,25 +469,60 @@ async function deriveAesGcmKey(
   salt: Uint8Array,
   info: string,
 ): Promise<E2eCryptoKey> {
-  const baseKey = await globalThis.crypto.subtle.importKey(
-    "raw",
-    toArrayBuffer(ikm),
-    "HKDF",
-    false,
-    ["deriveKey"],
-  );
-  return globalThis.crypto.subtle.deriveKey(
-    {
-      name: "HKDF",
-      hash: "SHA-256",
-      salt: toArrayBuffer(salt),
-      info: toArrayBuffer(textEncoder.encode(info)),
-    },
-    baseKey,
-    { name: "AES-GCM", length: 256 },
-    false,
-    ["encrypt", "decrypt"],
-  );
+  // Prefer native WebCrypto HKDF + AES-GCM whenever available, independently of X25519 support.
+  const hkdfSubtle = canUseSubtleHkdf();
+  if (hkdfSubtle !== null && canUseSubtleAesGcm() === hkdfSubtle) {
+    try {
+      const baseKey = await hkdfSubtle.importKey(
+        "raw",
+        toArrayBuffer(ikm),
+        "HKDF",
+        false,
+        ["deriveKey"],
+      );
+      return await hkdfSubtle.deriveKey(
+        {
+          name: "HKDF",
+          hash: "SHA-256",
+          salt: toArrayBuffer(salt),
+          info: toArrayBuffer(textEncoder.encode(info)),
+        },
+        baseKey,
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["encrypt", "decrypt"],
+      );
+    } catch (error) {
+      if (!isHkdfUnsupportedError(error)) {
+        throw error;
+      }
+      unsupportedHkdfSubtle.add(hkdfSubtle);
+    }
+  }
+
+  const rawKey = hkdfSha256(ikm, salt, info, 32);
+  // If WebCrypto lacks HKDF but still supports AES-GCM, import into a native CryptoKey.
+  const aesSubtle = canUseSubtleAesGcm();
+  if (aesSubtle !== null) {
+    try {
+      const nativeKey = await aesSubtle.importKey(
+        "raw",
+        toArrayBuffer(rawKey),
+        { name: "AES-GCM" },
+        false,
+        ["encrypt", "decrypt"],
+      );
+      rawKey.fill(0);
+      return nativeKey;
+    } catch (error) {
+      if (!isAesGcmUnsupportedError(error)) {
+        rawKey.fill(0);
+        throw error;
+      }
+      unsupportedAesGcmSubtle.add(aesSubtle);
+    }
+  }
+  return rawKey;
 }
 
 async function aesGcmEncrypt(
@@ -363,7 +534,16 @@ async function aesGcmEncrypt(
   if (nonce.byteLength !== AES_GCM_NONCE_BYTES) {
     throw new Error(`Invalid AES-GCM nonce length: ${nonce.byteLength}.`);
   }
-  const buf = await globalThis.crypto.subtle.encrypt(
+  if (!isNativeCryptoKey(key)) {
+    return aes256GcmEncrypt(key, nonce, plaintext, textEncoder.encode(aad));
+  }
+  const subtle = getSubtle();
+  if (subtle === null) {
+    throw new E2eCryptoUnavailableError(
+      "End-to-end encryption key requires WebCrypto (crypto.subtle), which is unavailable.",
+    );
+  }
+  const buf = await subtle.encrypt(
     {
       name: "AES-GCM",
       iv: toArrayBuffer(nonce),
@@ -384,7 +564,16 @@ async function aesGcmDecrypt(
   if (nonce.byteLength !== AES_GCM_NONCE_BYTES) {
     throw new Error(`Invalid AES-GCM nonce length: ${nonce.byteLength}.`);
   }
-  const buf = await globalThis.crypto.subtle.decrypt(
+  if (!isNativeCryptoKey(key)) {
+    return aes256GcmDecrypt(key, nonce, ciphertext, textEncoder.encode(aad));
+  }
+  const subtle = getSubtle();
+  if (subtle === null) {
+    throw new E2eCryptoUnavailableError(
+      "End-to-end encryption key requires WebCrypto (crypto.subtle), which is unavailable.",
+    );
+  }
+  const buf = await subtle.decrypt(
     {
       name: "AES-GCM",
       iv: toArrayBuffer(nonce),
@@ -458,20 +647,42 @@ async function encryptOneShotExchange<TResp>(
   respInfo: string,
 ): Promise<E2eEncryptedExchange<TResp>> {
   const serverPubRaw = decodeX25519PublicKey(serverPubKeyB64, "server public key");
-  const { privateKey, publicKeyRaw } = await generateX25519KeyPair();
-  const { reqKey, respKey } = await deriveDirectionalKeys(
-    privateKey,
-    publicKeyRaw,
-    serverPubRaw,
-    reqInfo,
-    respInfo,
-  );
+  let kp = await generateX25519KeyPair();
+  let derived: E2eDerivedKeys;
+  try {
+    derived = await deriveDirectionalKeys(
+      kp.privateKey,
+      kp.publicKeyRaw,
+      serverPubRaw,
+      reqInfo,
+      respInfo,
+    );
+  } catch (error) {
+    if (kp.subtleUsed !== null && isX25519UnsupportedError(error)) {
+      unsupportedX25519Subtle.add(kp.subtleUsed);
+      kp = await generateX25519KeyPair(true);
+      derived = await deriveDirectionalKeys(
+        kp.privateKey,
+        kp.publicKeyRaw,
+        serverPubRaw,
+        reqInfo,
+        respInfo,
+      );
+    } else {
+      throw error;
+    }
+  } finally {
+    if (!isNativeCryptoKey(kp.privateKey)) {
+      kp.privateKey.fill(0);
+    }
+  }
+  const { reqKey, respKey } = derived;
   const nonce = randomNonce12();
   const plaintext = textEncoder.encode(JSON.stringify(payload));
   const ciphertext = await aesGcmEncrypt(reqKey, nonce, plaintext, reqInfo);
   const envelope: E2eEnvelope = {
     e2e: E2E_VERSION,
-    clientPubKey: base64UrlEncode(publicKeyRaw),
+    clientPubKey: base64UrlEncode(kp.publicKeyRaw),
     nonce: base64UrlEncode(nonce),
     ciphertext: base64UrlEncode(ciphertext),
   };
@@ -545,17 +756,28 @@ export class WsE2eClientSession {
     ticket: string,
   ): Promise<{ session: WsE2eClientSession; helloFrame: E2eWsHelloFrame }> {
     const serverPubRaw = decodeX25519PublicKey(serverPubKeyB64, "server public key");
-    const { privateKey, publicKeyRaw } = await generateX25519KeyPair();
-    const sharedStatic = await deriveSharedSecret(privateKey, serverPubRaw);
-    const saltHello = concatBytes(publicKeyRaw, serverPubRaw);
+    let kp = await generateX25519KeyPair();
+    let sharedStatic: Uint8Array;
+    try {
+      sharedStatic = await deriveSharedSecret(kp.privateKey, serverPubRaw);
+    } catch (error) {
+      if (kp.subtleUsed !== null && isX25519UnsupportedError(error)) {
+        unsupportedX25519Subtle.add(kp.subtleUsed);
+        kp = await generateX25519KeyPair(true);
+        sharedStatic = await deriveSharedSecret(kp.privateKey, serverPubRaw);
+      } else {
+        throw error;
+      }
+    }
+    const saltHello = concatBytes(kp.publicKeyRaw, serverPubRaw);
     const helloKey = await deriveAesGcmKey(sharedStatic, saltHello, E2E_WS_HELLO_INFO);
     const nonce = randomNonce12();
     const plaintext = textEncoder.encode(JSON.stringify({ ticket }));
     const ciphertext = await aesGcmEncrypt(helloKey, nonce, plaintext, E2E_WS_HELLO_INFO);
-    const session = new WsE2eClientSession(privateKey, publicKeyRaw, serverPubRaw, sharedStatic);
+    const session = new WsE2eClientSession(kp.privateKey, kp.publicKeyRaw, serverPubRaw, sharedStatic);
     const helloFrame: E2eWsHelloFrame = {
       type: "e2eHello",
-      clientPubKey: base64UrlEncode(publicKeyRaw),
+      clientPubKey: base64UrlEncode(kp.publicKeyRaw),
       nonce: base64UrlEncode(nonce),
       ciphertext: base64UrlEncode(ciphertext),
     };
@@ -591,6 +813,9 @@ export class WsE2eClientSession {
       this.s2cKey = s2cKey;
       sharedStatic.fill(0);
       this.sharedStatic = null;
+      if (!isNativeCryptoKey(privateKey)) {
+        privateKey.fill(0);
+      }
       this.clientPrivateKey = null;
     } finally {
       sharedFs.fill(0);
