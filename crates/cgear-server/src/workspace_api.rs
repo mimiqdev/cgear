@@ -50,6 +50,13 @@ impl WorkspaceGates {
         gate
     }
 
+    // Serialize the last authority check and PTY registration with handoff.
+    // Once registered, a running terminal independently blocks handoff.
+    pub(crate) fn script_launch(&self, id: &ThreadId) -> tokio::sync::OwnedRwLockReadGuard<()> {
+        // Only called on a blocking worker, never while holding the DB or PTY lock.
+        self.gate(id).blocking_read_owned()
+    }
+
     pub(crate) fn exclusive(
         &self,
         id: &ThreadId,
@@ -114,6 +121,29 @@ fn writable_thread(
         ));
     }
     Ok((WorkspaceWrite(permit), thread))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn handoff_excludes_lifecycle_script_registration() {
+    let gates = WorkspaceGates::default();
+    let id = ThreadId::new("setup");
+    let transfer = gates.exclusive(&id).ok().unwrap();
+    let worker = gates.clone();
+    let owner = id.clone();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let launch = tokio::task::spawn_blocking(move || {
+        started.send(()).unwrap();
+        worker.script_launch(&owner)
+    });
+    ready.await.unwrap();
+    assert!(!launch.is_finished());
+    drop(transfer);
+    let permit = launch.await.unwrap();
+    assert!(gates.exclusive(&id).is_err());
+    assert!(gates.exclusive(&ThreadId::new("other")).is_ok());
+    drop(permit);
+    assert!(gates.exclusive(&id).is_ok());
 }
 
 #[cfg(test)]
@@ -1470,6 +1500,40 @@ pub(crate) async fn get_project_scripts(
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
     let snapshot =
         project_scripts::load_project_scripts(&state, &ThreadId::new(thread_id)).await?;
+    Ok(Json(snapshot))
+}
+
+pub(crate) async fn get_worktree_setup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+) -> ApiResult<Option<cgear_contracts::WorktreeSetupSnapshot>> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    crate::worktree_setup::snapshot(state.db().connection(), &ThreadId::new(thread_id))
+        .map(Json).map_err(|err| ApiError::internal(err.to_string()))
+}
+
+pub(crate) async fn retry_worktree_setup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    Json(request): Json<cgear_contracts::RetryWorktreeSetup>,
+) -> ApiResult<cgear_contracts::WorktreeSetupSnapshot> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let id = ThreadId::new(thread_id);
+    let (_permit, _) = writable_thread(&state, &id)?;
+    let setup = state.orchestrator.worktree_setup()
+        .ok_or_else(|| ApiError::internal("Worktree setup unavailable."))?;
+    let snapshot = crate::worktree_setup::retry(
+        state.db().connection(), &id, request, state.orchestrator.config().host_max_runtime_mode,
+    ).map_err(|error| ApiError::internal(error.to_string()))?
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "setup_changed",
+            "Setup or project settings changed. Reload before retrying.", false))?;
+    tokio::spawn(async move {
+        if let Err(error) = setup.prepare(&id).await {
+            tracing::warn!(%error, "worktree setup retry failed");
+        }
+    });
     Ok(Json(snapshot))
 }
 

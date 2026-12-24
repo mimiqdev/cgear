@@ -55,6 +55,8 @@ import type {
   PeerLinkRemoveResult,
   ProjectId,
   ProjectScriptsSnapshot,
+  WorktreeSetupSnapshot,
+  RetryWorktreeSetup,
   ProjectScriptSettings,
   SaveProjectScriptsRequest,
   ProjectShell,
@@ -1412,6 +1414,20 @@ export async function fetchProjectScripts(
     getInit(token, signal),
   );
   return expectRecord<ProjectScriptsSnapshot>(payload, "project scripts");
+}
+
+export async function fetchWorktreeSetup(
+  baseUrl: string, token: string, threadId: ThreadId, signal?: AbortSignal,
+): Promise<WorktreeSetupSnapshot | null> {
+  const data = await requestJson<unknown>(threadApiUrl(baseUrl, threadId, "/scripts/setup"), getInit(token, signal));
+  return data === null ? null : expectRecord<WorktreeSetupSnapshot>(data, "worktree setup");
+}
+
+export async function retryWorktreeSetup(
+  baseUrl: string, token: string, threadId: ThreadId, request: RetryWorktreeSetup,
+): Promise<WorktreeSetupSnapshot> {
+  const data = await requestJson<unknown>(threadApiUrl(baseUrl, threadId, "/scripts/retry-setup"), postJsonInit(token, request));
+  return expectRecord<WorktreeSetupSnapshot>(data, "worktree setup");
 }
 
 export async function saveProjectScripts(

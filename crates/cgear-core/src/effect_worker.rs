@@ -2218,115 +2218,122 @@ async fn execute_effect(
             run_id,
             prompt,
         } => {
-            let (thread, run, project, prior_runs, custom_instructions, extra_mcp_servers, (sender_thread_id, notification)) = {
+            let (sender_thread_id, notification) = {
                 let db = orchestrator.db().lock().expect("database mutex poisoned");
-                let conn = db.connection();
-                let Some(thread) = ProjectionStore::get_thread_shell(conn, thread_id)? else {
-                    return Ok(EffectOutcome::StartSkipped);
-                };
-                let Some(run) = ProjectionStore::get_run(conn, run_id)? else {
-                    return Ok(EffectOutcome::StartSkipped);
-                };
-                let project = ProjectionStore::get_project_shell(conn, &thread.project_id)?;
-                let prior_runs = ProjectionStore::list_runs(conn, thread_id)?;
-                let custom_instructions = SettingsStore::get_server_settings(conn)
-                    .ok()
-                    .and_then(|s| s.custom_instructions);
-                let extra_mcp_servers = SettingsStore::list_mcp_servers(conn)
-                    .map(|servers| {
-                        servers
-                            .into_iter()
-                            .filter(|server| server.enabled)
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                (
-                    thread,
-                    run,
-                    project,
-                    prior_runs,
-                    custom_instructions,
-                    extra_mcp_servers,
-                    ProjectionStore::run_input_origin(conn, thread_id, run_id)?,
-                )
+                ProjectionStore::run_input_origin(db.connection(), thread_id, run_id)?
             };
-
-            if thread.archived_at.is_some() || thread.active_run_id.as_ref() != Some(run_id)
-                || &run.thread_id != thread_id || run.status.is_terminal()
-            {
-                return Ok(EffectOutcome::StartSkipped);
-            }
-
-            // Capture the target registry snapshot once so decision, open_session, and
-            // start_turn cannot observe conflicting provider refreshes.
-            let target_registered = registry.get(&run.provider_instance_id);
-            let target_enabled = target_registered.as_ref().is_some_and(|reg| reg.enabled);
-
-            let mut env = BTreeMap::new();
-            if target_enabled
-                && let Some(factory) = registry.mcp_session_factory()
-            {
-                match factory.prepare_run(thread_id, run_id).await {
-                    Ok(injection) => {
-                        env.extend(injection.env);
-                    }
-                    Err(err) => {
-                        warn!(run_id = %run_id, error = %err, "mcp prepare_run failed");
-                    }
-                }
-            }
-
-            let cwd = thread
-                .workspace
-                .as_ref()
-                .map(|ws| ws.root_path.clone())
-                .filter(|p| !p.trim().is_empty())
-                .or_else(|| project.map(|p| p.workspace_root));
-
-            let policy = ProviderRuntimePolicy {
-                runtime_mode: run.runtime_mode,
-                interaction_mode: run.interaction_mode,
-                cwd,
-                max_runtime_mode: Some(orchestrator.config().host_max_runtime_mode),
-                env,
-            };
-
-            let is_child_thread = thread.lineage.parent_thread_id.is_some()
-                && thread.lineage.relationship_to_parent != Some(ThreadRelationship::Fork);
-            let developer_instructions = Some(build_orchestration_instructions(
-                is_child_thread,
-                custom_instructions.as_deref(),
-            ));
-
-            if target_enabled
-                && let Some(ref root_path) = policy.cwd
-                && let Some(engine) = registry
-                    .checkpoint_engine()
-                    .or_else(|| orchestrator.checkpoint_engine())
-            {
-                let has_existing_checkpoints = {
-                    let db = orchestrator.db().lock().expect("database mutex poisoned");
-                    ProjectionStore::list_checkpoints(db.connection(), thread_id)
-                        .map(|cps| !cps.is_empty())
-                        .unwrap_or(false)
-                };
-                if !has_existing_checkpoints {
-                    let _ = engine.capture_baseline(root_path, thread_id).await;
-                }
-            }
-
-            let open_input = ProviderOpenSessionInput {
-                session_id: SessionId::generate(),
-                thread_id: thread_id.clone(),
-                model_selection: run.model_selection.clone(),
-                runtime_policy: policy.clone(),
-                native_thread_id: None,
-                extra_mcp_servers,
-                developer_instructions,
-            };
-
             let delegated_wake = matches!(&notification, Some(cgear_contracts::DelegatedNotification::DelegatedTask { .. }));
             let start_result = async {
+                if let Some(setup) = orchestrator.worktree_setup() {
+                    setup.prepare(thread_id).await?;
+                }
+                // Read fresh state after setup. A waiting run may have been cancelled or archived.
+                let (thread, run, project, prior_runs, custom_instructions, extra_mcp_servers) = {
+                    let db = orchestrator.db().lock().expect("database mutex poisoned");
+                    let conn = db.connection();
+                    let Some(thread) = ProjectionStore::get_thread_shell(conn, thread_id)? else {
+                        return Ok(EffectOutcome::StartSkipped);
+                    };
+                    let Some(run) = ProjectionStore::get_run(conn, run_id)? else {
+                        return Ok(EffectOutcome::StartSkipped);
+                    };
+                    let project = ProjectionStore::get_project_shell(conn, &thread.project_id)?;
+                    let prior_runs = ProjectionStore::list_runs(conn, thread_id)?;
+                    let custom_instructions = SettingsStore::get_server_settings(conn)
+                        .ok()
+                        .and_then(|s| s.custom_instructions);
+                    let extra_mcp_servers = SettingsStore::list_mcp_servers(conn)
+                        .map(|servers| {
+                            servers
+                                .into_iter()
+                                .filter(|server| server.enabled)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    (
+                        thread,
+                        run,
+                        project,
+                        prior_runs,
+                        custom_instructions,
+                        extra_mcp_servers,
+                    )
+                };
+
+                if thread.archived_at.is_some() || thread.active_run_id.as_ref() != Some(run_id)
+                    || &run.thread_id != thread_id || run.status.is_terminal()
+                {
+                    return Ok(EffectOutcome::StartSkipped);
+                }
+
+                // Capture the target registry snapshot once so decision, open_session, and
+                // start_turn cannot observe conflicting provider refreshes.
+                let target_registered = registry.get(&run.provider_instance_id);
+                let target_enabled = target_registered.as_ref().is_some_and(|reg| reg.enabled);
+
+                let mut env = BTreeMap::new();
+                if target_enabled
+                    && let Some(factory) = registry.mcp_session_factory()
+                {
+                    match factory.prepare_run(thread_id, run_id).await {
+                        Ok(injection) => {
+                            env.extend(injection.env);
+                        }
+                        Err(err) => {
+                            warn!(run_id = %run_id, error = %err, "mcp prepare_run failed");
+                        }
+                    }
+                }
+
+                let cwd = thread
+                    .workspace
+                    .as_ref()
+                    .map(|ws| ws.root_path.clone())
+                    .filter(|p| !p.trim().is_empty())
+                    .or_else(|| project.map(|p| p.workspace_root));
+
+                let policy = ProviderRuntimePolicy {
+                    runtime_mode: run.runtime_mode,
+                    interaction_mode: run.interaction_mode,
+                    cwd,
+                    max_runtime_mode: Some(orchestrator.config().host_max_runtime_mode),
+                    env,
+                };
+
+                let is_child_thread = thread.lineage.parent_thread_id.is_some()
+                    && thread.lineage.relationship_to_parent != Some(ThreadRelationship::Fork);
+                let developer_instructions = Some(build_orchestration_instructions(
+                    is_child_thread,
+                    custom_instructions.as_deref(),
+                ));
+
+                if target_enabled
+                    && let Some(ref root_path) = policy.cwd
+                    && let Some(engine) = registry
+                        .checkpoint_engine()
+                        .or_else(|| orchestrator.checkpoint_engine())
+                {
+                    let has_existing_checkpoints = {
+                        let db = orchestrator.db().lock().expect("database mutex poisoned");
+                        ProjectionStore::list_checkpoints(db.connection(), thread_id)
+                            .map(|cps| !cps.is_empty())
+                            .unwrap_or(false)
+                    };
+                    if !has_existing_checkpoints {
+                        let _ = engine.capture_baseline(root_path, thread_id).await;
+                    }
+                }
+
+                let open_input = ProviderOpenSessionInput {
+                    session_id: SessionId::generate(),
+                    thread_id: thread_id.clone(),
+                    model_selection: run.model_selection.clone(),
+                    runtime_policy: policy.clone(),
+                    native_thread_id: None,
+                    extra_mcp_servers,
+                    developer_instructions,
+                };
+
                 let attachments = crate::attachments::AttachmentStore::hydrate_attachments(
                     orchestrator.attachment_store().as_deref(),
                     policy.cwd.as_deref(),

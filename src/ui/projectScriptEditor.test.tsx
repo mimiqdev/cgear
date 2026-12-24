@@ -3,6 +3,7 @@ import { expect, open, test } from "nsh/test";
 import type { ProjectScript } from "../contracts";
 
 interface ScriptState {
+  setup?: import("../contracts").WorktreeSetupSnapshot;
   revision: string;
   settings: ProjectScript[];
   repos: ProjectScript[];
@@ -64,6 +65,7 @@ function makeNetwork() {
   function snapshot(state: ScriptState) {
     return {
       revision: state.revision,
+      setup: state.setup,
       warnings: state.warnings,
       scripts: merged(state),
     };
@@ -631,6 +633,42 @@ test("import waits for review before transferring roles and respects deselection
     await app.waitUntil(() => mock.saves.length === 1);
     expect(mock.stateB.settings[0]).toEqual({ ...holder, runOnWorktreeCreate: false });
     expect(mock.stateB.settings[1]?.runOnWorktreeCreate).toBe(true);
+    expect(mock.terminals).toEqual([]);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("failed worktree setup opens its terminal and retries the observed attempt only", async () => {
+  const mock = makeNetwork();
+  mock.stateA.setup = {
+    attempt: "old", status: "failed", terminalId: "setup-log", error: "Setup exited with code 17",
+  };
+  const retries: Record<string, unknown>[] = [];
+  const app = await open("./projectScriptEditor.fixture.tsx", {
+    platform: "linux", width: 390, height: 700, network: {
+      ...mock.network,
+      "POST http://127.0.0.1:7340/api/threads/t-a/scripts/retry-setup": (req: { body?: string | null }) => {
+        retries.push(parseBody(req.body));
+        return { status: 200, body: { attempt: "new", status: "pending", terminalId: null, error: null } };
+      },
+      "GET http://127.0.0.1:7340/api/threads/t-a/scripts/setup": () => ({
+        status: 200, body: { attempt: "new", status: "background_failed", terminalId: "new-log", error: "Late failure" },
+      }),
+    },
+  });
+  try {
+    await app.waitFor("id:worktree-setup-retry");
+    expect(app.texts()).toContain("Setup exited with code 17");
+    await app.press("id:worktree-setup-terminal");
+    expect(app.texts().some(text => text.includes("terminal:setup-log"))).toBe(true);
+    await app.press("id:worktree-setup-retry");
+    await app.waitUntil(() => app.texts().includes("Setting up worktree…"));
+    expect(retries).toEqual([{ attempt: "old", expectedRevision: "rev-a-0" }]);
+    await app.waitUntil(() => app.texts().includes("Worktree ready, setup script failed"));
+    expect(app.texts()).toContain("Late failure");
+    await app.press("id:fixture-switch-b");
+    await app.waitFor("id:worktree-setup", { state: "gone" });
     expect(mock.terminals).toEqual([]);
   } finally {
     app.dispose();

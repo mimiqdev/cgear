@@ -33,3 +33,9 @@ pub trait CheckpointEngine: Send + Sync {
     /// Restores `root_path` to the tree referenced by `git_ref`.
     async fn rollback(&self, root_path: &str, git_ref: &str) -> Result<()>;
 }
+
+/// Launches pending setup once. Concurrent calls wait for the same preparation.
+#[async_trait]
+pub trait WorktreeSetup: Send + Sync {
+    async fn prepare(&self, owner: &ThreadId) -> Result<()>;
+}

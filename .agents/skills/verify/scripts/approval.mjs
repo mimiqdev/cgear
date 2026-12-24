@@ -111,6 +111,50 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
       runtimeMode: "approval-required", interactionMode: "default",
     });
     await Promise.all(pages.map(page => page.getByTestId("thread-" + threadId).click()));
+    if (process.argv.includes("--script-lifecycle")) {
+      const client = pages[0];
+      const settings = await fetch(baseUrl + "/api/threads/" + threadId + "/scripts", {
+        method: "POST", headers, body: JSON.stringify({ expectedRevision: "", scripts: [
+          { id: "settings:init", source: "settings", name: "Init", runOnWorktreeCreate: true,
+            async: false, command: "echo init >> attempts; if test ! -f attempted; then touch attempted; exit 17; fi; touch ready" },
+          { id: "settings:done", source: "settings", name: "Done", runOnSettle: true,
+            command: "test -f ready && echo done >> settled" },
+        ] }),
+      });
+      if (!settings.ok) throw new Error("Could not save isolated script settings");
+      const id = "thr_" + crypto.randomUUID();
+      await request("rpc/dispatch", {
+        ...command, type: "threadCreate", commandId: crypto.randomUUID(), projectId, threadId: id,
+        title: "Worktree lifecycle", workspaceMode: "worktree",
+        modelSelection: { instanceId: "pi", model: "default", options: [] },
+        runtimeMode: "approval-required", interactionMode: "default",
+      });
+      const root = (await request("threads/" + id)).thread.workspace.rootPath;
+      const row = client.getByTestId("thread-" + id);
+      await row.click();
+      const card = client.getByTestId("worktree-setup");
+      await card.filter({hasText: "exit code 17"}).waitFor({timeout: 10000});
+      record("setup-failure", await client.getByTestId("worktree-setup-terminal").isVisible() &&
+        fs.existsSync(path.join(root, "attempted")) && !fs.existsSync(path.join(projectDir, "attempted")),
+        "failed setup retains terminal access and writes only in the linked checkout");
+      await client.screenshot({path: path.join(evidenceDir, "setup-failed.png")});
+      const failed = await request("threads/" + id + "/scripts/setup");
+      await client.getByTestId("worktree-setup-terminal").click();
+      await client.getByTestId("terminal-exited-" + failed.terminalId).waitFor({timeout: 10000});
+      record("setup-terminal", !!failed.terminalId, "Open terminal selects the failed setup session");
+      await client.getByTestId("worktree-setup-retry").click();
+      await card.waitFor({state: "detached", timeout: 10000});
+      record("setup-retry", fs.readFileSync(path.join(root, "attempts"), "utf8") === "init\ninit\n" &&
+        fs.existsSync(path.join(root, "ready")), "explicit retry succeeds once and clears the setup card");
+      await row.click({button: "right"});
+      await client.getByTestId("sidebar-menu-thread-settle").click();
+      await client.getByTestId("thread-settled-" + id).waitFor();
+      const marker = path.join(root, "settled");
+      for (let i = 0; i < 100 && !fs.existsSync(marker); i++) await client.waitForTimeout(50);
+      record("settle-script", fs.readFileSync(marker, "utf8") === "done\n" &&
+        !fs.existsSync(path.join(projectDir, "settled")), "explicit settlement triggers the project command in the prepared checkout");
+      return;
+    }
     if (process.argv.includes("--pr-worktree")) {
       const client = pages[0];
       const git = (...args) => execFileSync("git", args, { cwd: projectDir, stdio: "ignore" });

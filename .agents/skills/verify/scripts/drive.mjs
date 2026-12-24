@@ -186,7 +186,7 @@ try {
   if (verifyClaude) {
     const { checkComposer } = await import("./composer.mjs");
     await checkComposer({ baseUrl, code: invite.code, evidenceDir, record, claudeProject: projectDir });
-  } else if (process.argv.includes("--pr-worktree")) {
+  } else if (process.argv.includes("--pr-worktree") || process.argv.includes("--script-lifecycle")) {
     const { checkApproval } = await import("./approval.mjs");
     await checkApproval({ projectDir, baseUrl, codes: [invite.code], evidenceDir, record });
   } else if (process.argv.includes("--approval")) {

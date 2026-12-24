@@ -10,6 +10,7 @@ import type {
   EnvironmentId,
   ProjectScript,
   ProjectScriptsSnapshot,
+  WorktreeSetupSnapshot,
   PullRequestCheck,
   PullRequestInfo,
   PullRequestActivityKind,
@@ -35,7 +36,6 @@ import {
   ProjectScriptEditorDialog,
   ScriptIcon,
   appendSettingsProjectScript,
-  scriptRoleChanges,
   buildSaveProjectScriptsPayload,
   buildSettingsProjectScript,
   importRepositoryProjectScript,
@@ -256,6 +256,8 @@ export function ChatHeader(props: ChatHeaderProps) {
 
   const projectScripts = signal<ProjectScript[]>([]);
   const scriptsRevision = signal("");
+  const worktreeSetup = signal<WorktreeSetupSnapshot | null>(null);
+  const retryingSetup = signal(false);
   const scriptsLoading = signal(false);
   const scriptsBusy = signal(false);
   const scriptsSaving = signal(false);
@@ -759,6 +761,7 @@ export function ChatHeader(props: ChatHeaderProps) {
   const applyScriptsSnapshot = (snapshot: ProjectScriptsSnapshot) => {
     projectScripts.set(snapshot.scripts ?? []);
     scriptWarnings.set(snapshot.warnings ?? []);
+    worktreeSetup.set(snapshot.setup ?? null);
     scriptsRevision.set(snapshot.revision);
     scriptsLoading.set(false);
   };
@@ -797,6 +800,8 @@ export function ChatHeader(props: ChatHeaderProps) {
     projectScripts.set([]);
     scriptWarnings.set([]);
     scriptsRevision.set("");
+    worktreeSetup.set(null);
+    retryingSetup.set(false);
     scriptsLoading.set(true);
     scriptsBusy.set(false);
     if (envId === null || threadId === null) {
@@ -814,6 +819,51 @@ export function ChatHeader(props: ChatHeaderProps) {
       }
     });
   });
+
+  const setupFailed = computed(() =>
+    worktreeSetup()?.status === "failed" || worktreeSetup()?.status === "background_failed",
+  );
+
+  effect(() => {
+    const setup = worktreeSetup();
+    const env = props.registry.activeEnvironmentId();
+    const tid = props.registry.activeThreadId();
+    if (!setup || setupFailed() || env === null || tid === null) return;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      void props.registry.getWorktreeSetup(env, tid, controller.signal).then(next => {
+        if (!controller.signal.aborted && worktreeSetup() === setup) worktreeSetup.set(next);
+      }).catch(() => {
+        if (!controller.signal.aborted && worktreeSetup() === setup) worktreeSetup.set({ ...setup });
+      });
+    }, 1000);
+    cleanup(() => {
+      clearTimeout(timer);
+      controller.abort();
+    });
+  });
+
+  const retrySetup = async () => {
+    const env = props.registry.activeEnvironmentId();
+    const tid = props.registry.activeThreadId();
+    const setup = worktreeSetup();
+    if (!setup || !setupFailed() || retryingSetup() || env === null || tid === null) return;
+    const generation = scriptsGeneration;
+    retryingSetup.set(true);
+    try {
+      const next = await props.registry.retryWorktreeSetup(env, tid, {
+        attempt: setup.attempt, expectedRevision: scriptsRevision(),
+      });
+      if (generation === scriptsGeneration) worktreeSetup.set(next);
+    } catch (error) {
+      if (generation === scriptsGeneration) {
+        showScriptNotice(false, describeError(error));
+        scriptsRefresh.update(n => n + 1);
+      }
+    } finally {
+      if (generation === scriptsGeneration) retryingSetup.set(false);
+    }
+  };
 
   const runProjectScript = async (script: ProjectScript) => {
     const env = props.registry.activeEnvironmentId();
@@ -1101,7 +1151,7 @@ export function ChatHeader(props: ChatHeaderProps) {
       settingsScripts(),
       repositoryScript,
     );
-    if (!imported.ok || initial.runOnSettle || scriptRoleChanges(settingsScripts(), initial, imported.script.id).length > 0) {
+    if (!imported.ok || initial.runOnSettle || initial.runOnWorktreeCreate) {
       openScriptEditor({
         mode: "add",
         scriptId: null,
@@ -1831,6 +1881,32 @@ export function ChatHeader(props: ChatHeaderProps) {
             </View>
           </If>
         </View>
+      </If>
+
+      <If when={worktreeSetup()}>
+        {setup => (
+          <View class="border-t border-border/50 px-4 py-1.5 gap-1" testID="worktree-setup">
+            <Text role={setupFailed() ? "alert" : "status"} class="text-xs text-foreground">
+              {setup().status === "background_failed" ? "Worktree ready, setup script failed"
+                : setupFailed() ? "Worktree setup failed"
+                : setup().status === "background" ? "Setup running in background" : "Setting up worktree…"}
+            </Text>
+            <If when={setup().error}>
+              <Text class="text-xs text-destructive">{setup().error}</Text>
+            </If>
+            <View class="flex-row flex-wrap gap-1">
+              <If when={!!setup().terminalId && !!props.onOpenTerminal}>
+                <UiButton label="Open terminal" size="xs" variant="secondary" testID="worktree-setup-terminal"
+                  onPress={() => props.onOpenTerminal?.(setup().terminalId!)} />
+              </If>
+              <If when={setupFailed() && !isArchived() && !activeThread()?.settledAt}>
+                <UiButton label="Retry setup" size="xs" variant="secondary" testID="worktree-setup-retry"
+                  disabled={retryingSetup() || scriptsSaving() || !!activeThread()?.activeRunId}
+                  onPress={() => void retrySetup()} />
+              </If>
+            </View>
+          </View>
+        )}
       </If>
 
       <If when={scriptNotice()}>

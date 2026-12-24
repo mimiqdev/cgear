@@ -791,7 +791,7 @@ export function ProjectScriptEditorDialog(props: ProjectScriptEditorDialogProps)
 
           <View class="gap-2">
             <Text class="text-[11px] leading-snug text-muted-foreground">
-              Setup still requires manual launch. Settling a thread closes scripts marked to stop.
+              Only enable automatic scripts for trusted checkouts. They run as the server account.
             </Text>
             <If when={roleChanges().length > 0}>
               <Text testID="project-script-role-changes" role="status" class="text-xs leading-snug text-foreground">
@@ -820,7 +820,7 @@ export function ProjectScriptEditorDialog(props: ProjectScriptEditorDialogProps)
             />
             <ScriptOptionToggle
               label="Run in the thread's worktree when the thread settles"
-              hint="Saving enables automatic execution in managed worktrees. Review the command and trust the checkout before enabling it."
+              hint="Saving enables automatic execution in managed worktrees."
               testID="project-script-run-on-settle"
               checked={runOnSettle()}
               disabled={busy()}

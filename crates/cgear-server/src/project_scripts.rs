@@ -133,6 +133,8 @@ pub(crate) async fn load_project_scripts(
             .map_err(|err| ApiError::internal(err.to_string()))?
             .map_err(|err| map_workspace_err("fs_error", err))?;
     let mut snapshot = merge_project_scripts(discovered, settings);
+    snapshot.setup = crate::worktree_setup::snapshot(state.db().connection(), thread_id)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
     let roles = resolve_project_script_roles(&snapshot.scripts);
     snapshot.warnings.extend(roles.duplicate_role_warnings());
     Ok(snapshot)
@@ -204,6 +206,7 @@ mod tests {
     #[test]
     fn merge_keeps_settings_first_and_replaces_repository_names_case_insensitively() {
         let discovered = ProjectScriptsSnapshot {
+            setup: None,
             revision: "repo-revision-ignored".to_owned(),
             warnings: vec![".cgear.json: invalid script at index 3.".to_owned()],
             scripts: vec![

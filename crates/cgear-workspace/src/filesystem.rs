@@ -2449,5 +2449,5 @@ pub fn discover_project_scripts(root_path: impl AsRef<Path>) -> Result<ProjectSc
                 title, command, source, options);
         }
     }
-    Ok(ProjectScriptsSnapshot { revision: String::new(), scripts, warnings })
+    Ok(ProjectScriptsSnapshot { setup: None, revision: String::new(), scripts, warnings })
 }

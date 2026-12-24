@@ -2656,3 +2656,5 @@ async fn explicit_settlement_closes_marked_terminal_once_and_reopens() -> Result
 
 #[path = "support/settlement_scripts.rs"]
 mod settlement_scripts;
+#[path = "support/worktree_setup.rs"]
+mod worktree_setup;

@@ -32,7 +32,7 @@ use crate::projection::{
 use crate::settings_store::SettingsStore;
 use crate::streams::{ShellStream, ShellSubscription, ThreadStream, ThreadSubscription};
 use crate::thread_title;
-use crate::workspace_hooks::CheckpointEngine;
+use crate::workspace_hooks::{CheckpointEngine, WorktreeSetup};
 
 const MAX_PORTABLE_ITEMS: usize = 100;
 const MAX_PORTABLE_BYTES: usize = 32_000;
@@ -113,6 +113,7 @@ pub struct Orchestrator {
     checkpoint_engine: Arc<RwLock<Option<Arc<dyn CheckpointEngine>>>>,
     attachment_store: Arc<RwLock<Option<Arc<crate::attachments::AttachmentStore>>>>,
     mcp_sessions: Arc<RwLock<Option<std::sync::Weak<dyn crate::McpSessionFactory>>>>,
+    worktree_setup: Arc<RwLock<Option<Arc<dyn WorktreeSetup>>>>,
     terminal_settlement: Arc<RwLock<Option<Arc<TerminalSettlement>>>>,
     terminal_cleanup: Arc<RwLock<Option<Arc<TerminalCleanup>>>>,
     session_closer: Arc<RwLock<Option<crate::effect_worker::ThreadSessionCloser>>>,
@@ -139,6 +140,7 @@ impl Orchestrator {
             checkpoint_engine: Arc::new(RwLock::new(None)),
             attachment_store: Arc::new(RwLock::new(None)),
             mcp_sessions: Arc::new(RwLock::new(None)),
+            worktree_setup: Arc::new(RwLock::new(None)),
             terminal_settlement: Arc::new(RwLock::new(None)),
             terminal_cleanup: Arc::new(RwLock::new(None)),
             session_closer: Arc::new(RwLock::new(None)),
@@ -148,6 +150,14 @@ impl Orchestrator {
     /// Called after commit under command serialization. Detach immediately, reap asynchronously.
     pub fn set_terminal_cleanup(&self, cleanup: impl Fn(&[ThreadId]) + Send + Sync + 'static) {
         *self.terminal_cleanup.write().expect("terminal cleanup poisoned") = Some(Arc::new(cleanup));
+    }
+
+    pub fn set_worktree_setup(&self, setup: Arc<dyn WorktreeSetup>) {
+        *self.worktree_setup.write().expect("worktree setup poisoned") = Some(setup);
+    }
+
+    pub fn worktree_setup(&self) -> Option<Arc<dyn WorktreeSetup>> {
+        self.worktree_setup.read().expect("worktree setup poisoned").clone()
     }
 
     pub fn set_terminal_settlement(&self, settle: impl Fn(&ThreadId, &CommandId) + Send + Sync + 'static) {
@@ -568,6 +578,8 @@ impl Orchestrator {
             }
         };
 
+        let prepared = prepared_workspace.is_some() && fencing_origin.is_none();
+        let mut setup_owner = None;
         let settlement_owner = match &command {
             OrchestrationCommand::ThreadSettle { thread_id, .. } => Some(thread_id.clone()),
             _ => None,
@@ -599,7 +611,7 @@ impl Orchestrator {
                         });
                     }
                 }
-                build_command(
+                let decision = build_command(
                     tx,
                     command,
                     max_mode,
@@ -607,7 +619,27 @@ impl Orchestrator {
                     prepared_workspace,
                     &mut lifecycle_cleanup,
                     notification,
-                )
+                )?;
+                if prepared && let CommandDecision::Commit(commit) = &decision {
+                    for event in &commit.events {
+                        if let OrchestrationEvent::ThreadCreated { thread } = &event.event
+                            && let Some(ws) = &thread.workspace
+                            && ws.mode == WorkspaceMode::Worktree
+                            && setup_authorized(tx, thread, max_mode)?
+                        {
+                            let settings = SettingsStore::get_project_scripts(tx, &thread.project_id)?;
+                            if settings.scripts.iter().any(|s| s.source == "settings" && s.options.run_on_worktree_create) {
+                                tx.execute(
+                                    "INSERT INTO worktree_setup(thread_id,attempt,settings_revision,worktree_path,status)
+                                     VALUES (?1,?2,?3,?4,'pending')",
+                                    [thread.id.as_str(), command_id.as_str(), &settings.revision, &ws.root_path],
+                                )?;
+                                setup_owner = Some(thread.id.clone());
+                            }
+                        }
+                    }
+                }
+                Ok(decision)
             },
         )?;
         let cleanup = if !outcome.already_applied
@@ -644,6 +676,13 @@ impl Orchestrator {
         // Release command_lock before awaiting provider interrupt/close so slow CLIs
         // never stall unrelated threads.
         drop(_guard);
+        if let (Some(owner), Some(setup)) = (setup_owner, self.worktree_setup()) {
+            tokio::spawn(async move {
+                if let Err(error) = setup.prepare(&owner).await {
+                    tracing::warn!(%owner, %error, "worktree setup failed");
+                }
+            });
+        }
         if let Some(cleanup) = cleanup
             && let Some(closer) = self.session_closer()
         {
@@ -5860,6 +5899,12 @@ fn build_command(
                 return Ok(reject(reason));
             }
             let target = if settling { Settled } else { Active };
+            if settling && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM worktree_setup WHERE thread_id=?1 AND status IN ('pending','starting','waiting'))",
+                [thread_id.as_str()], |row| row.get::<_,bool>(0),
+            )? {
+                return Ok(reject("Wait for worktree setup before settling.".into()));
+            }
             if target == Settled {
                 let (busy, delegated): (bool, bool) = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM runs WHERE thread_id = ?1
@@ -9181,6 +9226,25 @@ fn plan_checkpoint_rewind(
     Ok(Some(cgear_contracts::ProviderCheckpointRewind {
         retry_unconfirmed, session_id: latest.session_id, thread_id: thread.id.clone(), native_thread_id: native, turns,
     }))
+}
+
+pub fn setup_authorized(conn: &Connection, thread: &ThreadShell, ceiling: RuntimeMode) -> Result<bool> {
+    if thread.archived_at.is_some() || thread.settled_at.is_some()
+        || check_handoff_mutation_lock(thread).is_some()
+        || thread.link_origin.as_ref().is_some_and(|link| link.fenced)
+    {
+        return Ok(false);
+    }
+    if thread.created_by != Actor::Agent {
+        return Ok(thread.created_by == Actor::User);
+    }
+    let parent = match &thread.lineage.parent_thread_id {
+        Some(id) => ProjectionStore::get_thread_shell(conn, id)?,
+        None => Some(thread.clone()),
+    };
+    Ok(ceiling == RuntimeMode::FullAccess && parent.is_some_and(|asker|
+        asker.runtime_mode == RuntimeMode::FullAccess && asker.interaction_mode == InteractionMode::Default
+            && asker.archived_at.is_none() && !asker.link_origin.is_some_and(|link| link.fenced)))
 }
 
 pub fn check_handoff_mutation_lock(thread: &ThreadShell) -> Option<String> {

@@ -60,6 +60,17 @@ CREATE TABLE IF NOT EXISTS thread_settlements (
     CHECK ((settled_override = 'settled') = (settled_at IS NOT NULL))
 );
 
+-- Setup is staged in the creation command before its ThreadCreated projection.
+CREATE TABLE IF NOT EXISTS worktree_setup (
+    thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+    attempt TEXT NOT NULL UNIQUE,
+    settings_revision TEXT NOT NULL,
+    worktree_path TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('pending','starting','waiting','background','failed','background_failed')),
+    terminal_id TEXT,
+    error TEXT
+);
+
 -- The command itself stays in project settings. A changed revision invalidates this job.
 CREATE TABLE IF NOT EXISTS pending_settle_scripts (
     thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,

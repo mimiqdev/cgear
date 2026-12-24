@@ -141,7 +141,7 @@ export function ProjectScriptEditorFixture() {
           <Text class="text-xs">Switch on save</Text>
         </Button>
       </View>
-      <ChatHeader registry={registry} onOpenScriptPreview={() => { throw new Error("Editing must not launch Preview"); }} />
+      <ChatHeader registry={registry} onOpenTerminal={id => events.update(list => [...list, `terminal:${id}`])} onOpenScriptPreview={() => { throw new Error("Editing must not launch Preview"); }} />
     </View>
   );
 }

@@ -652,7 +652,20 @@ export interface SaveProjectScriptsRequest {
   scripts: ProjectScript[];
 }
 
+export interface WorktreeSetupSnapshot {
+  attempt: string;
+  status: "pending" | "starting" | "waiting" | "background" | "failed" | "background_failed";
+  terminalId: string | null;
+  error: string | null;
+}
+
+export interface RetryWorktreeSetup {
+  attempt: string;
+  expectedRevision: string;
+}
+
 export interface ProjectScriptsSnapshot extends ProjectScriptSettings {
+  setup?: WorktreeSetupSnapshot;
   warnings: string[];
 }
 

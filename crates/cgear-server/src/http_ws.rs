@@ -107,8 +107,17 @@ impl AppState {
         orchestrator.set_mcp_sessions(mcp_registry.clone());
 
         let pty_manager = Arc::new(PtyManager::new());
-        let settlement_scripts = crate::settle_scripts::SettlementScripts::new(
+        let workspace_gates = crate::workspace_api::WorkspaceGates::default();
+        let setup = crate::worktree_setup::SetupRunner::new(
             orchestrator.db().clone(), pty_manager.clone(), worktrees_root.clone(),
+            workspace_gates.clone(), orchestrator.config().host_max_runtime_mode,
+        );
+        if let Err(error) = setup.recover() {
+            tracing::warn!(%error, "could not recover interrupted worktree setup");
+        }
+        orchestrator.set_worktree_setup(Arc::new(setup));
+        let settlement_scripts = crate::settle_scripts::SettlementScripts::new(
+            orchestrator.db().clone(), pty_manager.clone(), worktrees_root.clone(), workspace_gates.clone(),
         );
         let terminals = pty_manager.clone();
         let scripts = settlement_scripts.clone();
@@ -137,7 +146,7 @@ impl AppState {
             mcp_registry,
             tickets: Arc::new(WsTicketStore::new()),
             session_revocations,
-            workspace_gates: Default::default(),
+            workspace_gates,
             pty_manager,
             settlement_scripts,
             worktrees_root,
@@ -1370,6 +1379,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/threads/{thread_id}/scripts",
             get(workspace_api::get_project_scripts).post(workspace_api::save_project_scripts),
+        )
+        .route(
+            "/api/threads/{thread_id}/scripts/setup",
+            get(workspace_api::get_worktree_setup),
+        )
+        .route(
+            "/api/threads/{thread_id}/scripts/retry-setup",
+            post(workspace_api::retry_worktree_setup),
         )
         .route(
             "/api/threads/{thread_id}/terminals",

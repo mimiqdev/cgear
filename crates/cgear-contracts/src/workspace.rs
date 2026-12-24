@@ -866,7 +866,25 @@ pub struct SaveProjectScriptsRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WorktreeSetupSnapshot {
+    pub attempt: String,
+    pub status: String,
+    pub terminal_id: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RetryWorktreeSetup {
+    pub attempt: String,
+    pub expected_revision: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProjectScriptsSnapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub setup: Option<WorktreeSetupSnapshot>,
     pub revision: String,
     pub warnings: Vec<String>,
     pub scripts: Vec<ProjectScript>,

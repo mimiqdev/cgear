@@ -21,6 +21,7 @@ pub(crate) struct SettlementScripts {
     db: Arc<Mutex<Database>>,
     terminals: Arc<PtyManager>,
     root: PathBuf,
+    workspace_gates: crate::workspace_api::WorkspaceGates,
     serial: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -126,11 +127,17 @@ fn decide(conn: &Connection, key: &str) -> Result<Decision> {
 }
 
 impl SettlementScripts {
-    pub(crate) fn new(db: Arc<Mutex<Database>>, terminals: Arc<PtyManager>, root: PathBuf) -> Self {
+    pub(crate) fn new(
+        db: Arc<Mutex<Database>>,
+        terminals: Arc<PtyManager>,
+        root: PathBuf,
+        workspace_gates: crate::workspace_api::WorkspaceGates,
+    ) -> Self {
         Self {
             db,
             terminals,
             root,
+            workspace_gates,
             serial: Default::default(),
         }
     }
@@ -220,6 +227,7 @@ impl SettlementScripts {
                 return Ok(None);
             }
         };
+        let _permit = self.workspace_gates.script_launch(&plan.owner);
         validate_script_worktree(&self.root, &plan.project, &plan.owner, &plan.workspace)?;
         let location = PtyLocation {
             project_root: plan.project.clone(),
@@ -245,27 +253,28 @@ impl SettlementScripts {
     }
 }
 
-async fn observe(manager: Arc<PtyManager>, info: cgear_contracts::TerminalSessionInfo) {
+pub(crate) async fn observe(
+    manager: Arc<PtyManager>,
+    info: cgear_contracts::TerminalSessionInfo,
+) -> Option<i32> {
     loop {
-        let Ok((snapshot, mut events)) = manager.attach(&info.id, None, 0) else {
-            return;
-        };
+        let (snapshot, mut events) = manager.attach(&info.id, None, 0).ok()?;
         if snapshot.generation != info.id.as_str() {
-            return;
+            return None;
         }
         if !snapshot.running {
             if snapshot.exit_code == Some(0) {
                 let _ = manager.close_session(&info.id, &snapshot.generation);
             } else {
-                tracing::warn!(thread = %info.thread_id, exit = ?snapshot.exit_code, "settlement script failed; terminal retained");
+                tracing::warn!(thread = %info.thread_id, exit = ?snapshot.exit_code, "project script failed; terminal retained");
             }
-            return;
+            return snapshot.exit_code;
         }
         loop {
             match events.recv().await {
                 Ok(PtyEvent::Output { .. }) => continue,
                 Ok(PtyEvent::Exit(_)) | Err(RecvError::Lagged(_)) => break,
-                _ => return,
+                _ => return None,
             }
         }
     }
