@@ -1,0 +1,393 @@
+import { expect, test } from "nsh/test";
+
+import type { ProjectShell, ThreadShell } from "../contracts";
+import {
+  DEFAULT_SIDEBAR_ORGANIZATION_PREFERENCES,
+  SIDEBAR_ORGANIZATION_STORAGE_KEY,
+  loadSidebarOrganizationPreferences,
+  projectIdentityKey,
+  sanitizeSidebarOrganizationPreferences,
+  saveSidebarOrganizationPreferences,
+  threadIdentityKey,
+  type WebStorageLike,
+} from "./sidebarOrganization";
+import {
+  SETTLED_SHELF_EXPANDED_STORAGE_KEY,
+  SETTLED_SHELF_PAGE_SIZE,
+  getVisibleUnifiedEntries,
+  isSubagentChildThread,
+  loadSettledShelfExpanded,
+  partitionSidebarThreadSections,
+  saveSettledShelfExpanded,
+  type SidebarThreadSectionEnvironment,
+} from "./sidebarThreadSections";
+
+function memoryStorage(initial?: Record<string, string>): WebStorageLike & {
+  data: Map<string, string>;
+} {
+  const data = new Map<string, string>(Object.entries(initial ?? {}));
+  return {
+    data,
+    getItem: (key) => data.get(key) ?? null,
+    setItem: (key, value) => {
+      data.set(key, value);
+    },
+    removeItem: (key) => {
+      data.delete(key);
+    },
+  };
+}
+
+function makeProject(overrides: Partial<ProjectShell> & { id: string; title: string }): ProjectShell {
+  return {
+    workspaceRoot: `/workspace/${overrides.id}`,
+    defaultModelSelection: {
+      instanceId: "pi-default",
+      model: "auto/default",
+    },
+    createdAt: "2026-12-01T00:00:00.000Z",
+    updatedAt: "2026-12-01T00:00:00.000Z",
+    archivedAt: null,
+    ...overrides,
+  };
+}
+
+function makeThread(
+  overrides: Partial<ThreadShell> & { id: string; projectId: string; title: string },
+): ThreadShell {
+  return {
+    createdBy: "user",
+    creationSource: "client",
+    providerInstanceId: "pi-default",
+    modelSelection: {
+      instanceId: "pi-default",
+      model: "auto/default",
+    },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    lineage: {
+      parentThreadId: null,
+      relationshipToParent: null,
+      rootThreadId: overrides.id,
+    },
+    status: "idle",
+    activeRunId: null,
+    latestRunId: null,
+    activeProviderThreadId: null,
+    pendingRequestCount: 0,
+    itemCount: 1,
+    lastError: null,
+    latestMessagePreview: null,
+    createdAt: "2026-12-01T00:00:00.000Z",
+    updatedAt: "2026-12-01T10:00:00.000Z",
+    archivedAt: null,
+    ...overrides,
+  };
+}
+
+function makeEnv(
+  environmentId: string,
+  environmentName: string,
+  projects: ProjectShell[],
+  threads: ThreadShell[],
+): SidebarThreadSectionEnvironment {
+  return { environmentId, environmentName, projects, threads };
+}
+
+test("threadListMode defaults to unified and round-trips through organization storage", () => {
+  expect(DEFAULT_SIDEBAR_ORGANIZATION_PREFERENCES.threadListMode).toBe("unified");
+  expect(sanitizeSidebarOrganizationPreferences(null).threadListMode).toBe("unified");
+  expect(
+    sanitizeSidebarOrganizationPreferences({ threadListMode: "invalid" }).threadListMode,
+  ).toBe("unified");
+
+  const storage = memoryStorage();
+  expect(loadSidebarOrganizationPreferences(storage).threadListMode).toBe("unified");
+
+  saveSidebarOrganizationPreferences(
+    { ...DEFAULT_SIDEBAR_ORGANIZATION_PREFERENCES, threadListMode: "projects" },
+    storage,
+  );
+  expect(storage.data.has(SIDEBAR_ORGANIZATION_STORAGE_KEY)).toBe(true);
+  expect(loadSidebarOrganizationPreferences(storage).threadListMode).toBe("projects");
+});
+
+test("settled shelf expanded state persists and defaults to collapsed", () => {
+  const storage = memoryStorage();
+  expect(loadSettledShelfExpanded(storage)).toBe(false);
+  expect(saveSettledShelfExpanded(true, storage)).toBe(true);
+  expect(storage.data.get(SETTLED_SHELF_EXPANDED_STORAGE_KEY)).toBe("true");
+  expect(loadSettledShelfExpanded(storage)).toBe(true);
+  saveSettledShelfExpanded(false, storage);
+  expect(loadSettledShelfExpanded(storage)).toBe(false);
+});
+
+test("partitions threads into pinned, active, snoozed, settled and excludes archived", () => {
+  const proj = makeProject({ id: "p1", title: "Core" });
+  const pinnedOlder = makeThread({
+    id: "pin-1",
+    projectId: "p1",
+    title: "Pinned Older",
+    pinnedAt: "2026-12-01T08:00:00.000Z",
+    updatedAt: "2026-12-01T09:00:00.000Z",
+  });
+  const pinnedNewer = makeThread({
+    id: "pin-2",
+    projectId: "p1",
+    title: "Pinned Newer",
+    pinnedAt: "2026-12-01T08:00:00.000Z",
+    updatedAt: "2026-12-01T12:00:00.000Z",
+  });
+  const activeRunning = makeThread({
+    id: "act-1",
+    projectId: "p1",
+    title: "Running Task",
+    status: "running",
+    updatedAt: "2026-12-01T11:00:00.000Z",
+  });
+  const activeNewer = makeThread({
+    id: "act-2",
+    projectId: "p1",
+    title: "Latest Chat",
+    updatedAt: "2026-12-01T13:00:00.000Z",
+  });
+  const snoozedLater = makeThread({
+    id: "snz-2",
+    projectId: "p1",
+    title: "Snoozed Later",
+    pinnedAt: "2026-12-01T08:00:00.000Z",
+    updatedAt: "2026-12-01T14:00:00.000Z",
+  });
+  const snoozedSoon = makeThread({
+    id: "snz-1",
+    projectId: "p1",
+    title: "Snoozed Soon",
+    settledOverride: "settled",
+    settledAt: "2026-12-01T09:00:00.000Z",
+  });
+  const settledPinned = makeThread({
+    id: "set-1",
+    projectId: "p1",
+    title: "Settled Pinned",
+    pinnedAt: "2026-12-01T07:00:00.000Z",
+    settledOverride: "settled",
+    settledAt: "2026-12-01T15:00:00.000Z",
+  });
+  const archived = makeThread({
+    id: "arc-1",
+    projectId: "p1",
+    title: "Old Archive",
+    archivedAt: "2026-12-01T16:00:00.000Z",
+    pinnedAt: "2026-12-01T07:00:00.000Z",
+  });
+
+  const snoozedKeys = new Set([
+    threadIdentityKey("env-a", "snz-1"),
+    threadIdentityKey("env-a", "snz-2"),
+  ]);
+  const snoozeEntries = {
+    [threadIdentityKey("env-a", "snz-1")]: { snoozedUntil: "2026-12-02T09:00:00.000Z" },
+    [threadIdentityKey("env-a", "snz-2")]: { snoozedUntil: "2026-12-03T09:00:00.000Z" },
+  };
+
+  const result = partitionSidebarThreadSections({
+    environments: [
+      makeEnv("env-a", "Local", [proj], [
+        pinnedOlder,
+        pinnedNewer,
+        activeRunning,
+        activeNewer,
+        snoozedLater,
+        snoozedSoon,
+        settledPinned,
+        archived,
+      ]),
+    ],
+    snoozedKeys,
+    snoozeEntries,
+  });
+
+  expect(result.pinned.map((e) => e.thread.id)).toEqual(["pin-2", "pin-1"]);
+  expect(result.active.map((e) => e.thread.id)).toEqual(["act-2", "act-1"]);
+  expect(result.snoozed.map((e) => e.thread.id)).toEqual(["snz-1", "snz-2"]);
+  expect(result.settled.map((e) => e.thread.id)).toEqual(["set-1"]);
+  expect(result.archived.map((e) => e.thread.id)).toEqual(["arc-1"]);
+  expect(result.filtered.map((e) => e.thread.id)).toEqual(["pin-2", "pin-1", "act-2", "act-1"]);
+
+  // Collapsed shelves stay out of visible order until expanded.
+  expect(
+    getVisibleUnifiedEntries(result, {
+      threadFilter: "all",
+      snoozedExpanded: false,
+      settledExpanded: false,
+    }).map((e) => e.thread.id),
+  ).toEqual(["pin-2", "pin-1", "act-2", "act-1"]);
+  expect(
+    getVisibleUnifiedEntries(result, {
+      threadFilter: "all",
+      snoozedExpanded: true,
+      settledExpanded: true,
+    }).map((e) => e.thread.id),
+  ).toEqual(["pin-2", "pin-1", "act-2", "act-1", "snz-1", "snz-2", "set-1"]);
+
+  // Archived filter surfaces archived threads cleanly.
+  const archivedFilter = partitionSidebarThreadSections({
+    environments: [makeEnv("env-a", "Local", [proj], [activeNewer, archived])],
+    threadFilter: "archived",
+  });
+  expect(archivedFilter.filtered.map((e) => e.thread.id)).toEqual(["arc-1"]);
+});
+
+test("suppresses subagent children unless searching or active while keeping forks top-level", () => {
+  const proj = makeProject({ id: "p1", title: "Core" });
+  const parent = makeThread({
+    id: "parent",
+    projectId: "p1",
+    title: "Parent task",
+    updatedAt: "2026-12-01T10:00:00.000Z",
+  });
+  const subagent = makeThread({
+    id: "sub-1",
+    projectId: "p1",
+    title: "Deep Audit Subagent",
+    status: "running",
+    lineage: {
+      parentThreadId: "parent",
+      relationshipToParent: "subagent",
+      rootThreadId: "parent",
+    },
+    updatedAt: "2026-12-01T12:00:00.000Z",
+  });
+  const fork = makeThread({
+    id: "fork-1",
+    projectId: "p1",
+    title: "Fork exploration",
+    lineage: {
+      parentThreadId: "parent",
+      relationshipToParent: "fork",
+      rootThreadId: "parent",
+    },
+    updatedAt: "2026-12-01T11:00:00.000Z",
+  });
+
+  expect(isSubagentChildThread(subagent)).toBe(true);
+  expect(isSubagentChildThread(fork)).toBe(false);
+  expect(isSubagentChildThread(parent)).toBe(false);
+
+  const defaultView = partitionSidebarThreadSections({
+    environments: [makeEnv("env-a", "Local", [proj], [parent, subagent, fork])],
+  });
+  expect(defaultView.active.map((e) => e.thread.id)).toEqual(["fork-1", "parent"]);
+  expect(defaultView.active.find((e) => e.thread.id === "parent")?.runningSubagentCount).toBe(1);
+
+  const activeSubagentView = partitionSidebarThreadSections({
+    environments: [makeEnv("env-a", "Local", [proj], [parent, subagent, fork])],
+    activeThreadKey: threadIdentityKey("env-a", "sub-1"),
+  });
+  expect(activeSubagentView.active.map((e) => e.thread.id)).toEqual(["sub-1", "fork-1", "parent"]);
+
+  const searchView = partitionSidebarThreadSections({
+    environments: [makeEnv("env-a", "Local", [proj], [parent, subagent, fork])],
+    searchQuery: "audit",
+  });
+  expect(searchView.active.map((e) => e.thread.id)).toEqual(["sub-1"]);
+});
+
+test("scopedProjectKey restricts results to the selected project", () => {
+  const projA = makeProject({ id: "p-a", title: "Alpha" });
+  const projB = makeProject({ id: "p-b", title: "Beta" });
+  const tA = makeThread({ id: "t-a", projectId: "p-a", title: "Alpha thread" });
+  const tB = makeThread({ id: "t-b", projectId: "p-b", title: "Beta thread" });
+  const tOtherEnv = makeThread({ id: "t-c", projectId: "p-a", title: "Remote Alpha" });
+
+  const scoped = partitionSidebarThreadSections({
+    environments: [
+      makeEnv("env-1", "Local", [projA, projB], [tA, tB]),
+      makeEnv("env-2", "Remote", [projA], [tOtherEnv]),
+    ],
+    scopedProjectKey: projectIdentityKey("env-1", "p-a"),
+  });
+
+  expect(scoped.active.map((e) => `${e.environmentId}:${e.thread.id}`)).toEqual(["env-1:t-a"]);
+});
+
+test("settled shelf pagination slices visibleSettled and tracks remainingSettledCount", () => {
+  const proj = makeProject({ id: "p1", title: "Core" });
+  const total = SETTLED_SHELF_PAGE_SIZE + 7;
+  const threads: ThreadShell[] = [];
+  for (let i = 0; i < total; i += 1) {
+    const day = String(Math.floor(i / 24) + 1).padStart(2, "0");
+    const hour = String(i % 24).padStart(2, "0");
+    threads.push(
+      makeThread({
+        id: `s-${String(i).padStart(2, "0")}`,
+        projectId: "p1",
+        title: `Settled ${i}`,
+        settledOverride: "settled",
+        settledAt: `2026-12-${day}T${hour}:00:00.000Z`,
+      }),
+    );
+  }
+
+  const page1 = partitionSidebarThreadSections({
+    environments: [makeEnv("env-1", "Local", [proj], threads)],
+  });
+  expect(page1.settled.length).toBe(total);
+  expect(page1.visibleSettled.length).toBe(SETTLED_SHELF_PAGE_SIZE);
+  expect(page1.remainingSettledCount).toBe(7);
+  expect(page1.visibleSettled[0]?.thread.id).toBe(`s-${total - 1}`);
+
+  const page2 = partitionSidebarThreadSections({
+    environments: [makeEnv("env-1", "Local", [proj], threads)],
+    settledVisibleCount: SETTLED_SHELF_PAGE_SIZE * 2,
+  });
+  expect(page2.visibleSettled.length).toBe(total);
+  expect(page2.remainingSettledCount).toBe(0);
+});
+
+test("search filters across thread title, branch, and project title", () => {
+  const projWeb = makeProject({ id: "web", title: "Frontend Web" });
+  const projApi = makeProject({ id: "api", title: "Payments API" });
+  const tTitle = makeThread({
+    id: "t1",
+    projectId: "web",
+    title: "Refactor navbar",
+    updatedAt: "2026-12-01T10:00:00.000Z",
+  });
+  const tBranch = makeThread({
+    id: "t2",
+    projectId: "web",
+    title: "Bugfix",
+    workspace: {
+      mode: "worktree",
+      backend: "git-worktree",
+      rootPath: "/wt/oauth",
+      branch: "feat/oauth-refresh",
+    },
+    updatedAt: "2026-12-01T11:00:00.000Z",
+  });
+  const tProj = makeThread({
+    id: "t3",
+    projectId: "api",
+    title: "Invoice retry",
+    updatedAt: "2026-12-01T12:00:00.000Z",
+  });
+
+  const envs = [makeEnv("env-1", "Local", [projWeb, projApi], [tTitle, tBranch, tProj])];
+
+  expect(
+    partitionSidebarThreadSections({ environments: envs, searchQuery: "navbar" }).active.map(
+      (e) => e.thread.id,
+    ),
+  ).toEqual(["t1"]);
+  expect(
+    partitionSidebarThreadSections({ environments: envs, searchQuery: "oauth-refresh" }).active.map(
+      (e) => e.thread.id,
+    ),
+  ).toEqual(["t2"]);
+  expect(
+    partitionSidebarThreadSections({ environments: envs, searchQuery: "payments" }).active.map(
+      (e) => e.thread.id,
+    ),
+  ).toEqual(["t3"]);
+});

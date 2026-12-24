@@ -24,6 +24,13 @@ export type SidebarProjectSortOrder = "updated_at" | "created_at" | "manual";
 
 export type SidebarThreadFilter = "all" | "running" | "pinned" | "snoozed" | "settled" | "archived";
 
+export type SidebarThreadListMode = "unified" | "projects";
+
+export const THREAD_LIST_MODE_LABELS: Record<SidebarThreadListMode, string> = {
+  unified: "Threads",
+  projects: "By project",
+};
+
 export const PROJECT_GROUPING_MODE_LABELS: Record<SidebarProjectGroupingMode, string> = {
   repository: "Group by repository",
   repository_path: "Group by path",
@@ -43,6 +50,7 @@ export interface WebStorageLike {
 }
 
 export interface SidebarOrganizationPreferences {
+  threadListMode: SidebarThreadListMode;
   projectGroupingMode: SidebarProjectGroupingMode;
   projectGroupingOverrides: Record<string, SidebarProjectGroupingMode>;
   projectSortOrder: SidebarProjectSortOrder;
@@ -51,6 +59,7 @@ export interface SidebarOrganizationPreferences {
 }
 
 export const DEFAULT_SIDEBAR_ORGANIZATION_PREFERENCES: SidebarOrganizationPreferences = {
+  threadListMode: "unified",
   projectGroupingMode: "separate",
   projectGroupingOverrides: {},
   projectSortOrder: "updated_at",
@@ -90,6 +99,11 @@ interface SidebarThreadTreeNode {
   readonly thread: ThreadShell;
   readonly children: SidebarThreadTreeNode[];
 }
+
+const VALID_THREAD_LIST_MODES: ReadonlySet<string> = new Set<SidebarThreadListMode>([
+  "unified",
+  "projects",
+]);
 
 const VALID_GROUPING_MODES: ReadonlySet<string> = new Set<SidebarProjectGroupingMode>([
   "repository",
@@ -223,6 +237,11 @@ export function sanitizeSidebarOrganizationPreferences(
       collapsedGroups: {},
     };
   }
+  const threadListMode =
+    typeof raw.threadListMode === "string" &&
+    VALID_THREAD_LIST_MODES.has(raw.threadListMode)
+      ? (raw.threadListMode as SidebarThreadListMode)
+      : DEFAULT_SIDEBAR_ORGANIZATION_PREFERENCES.threadListMode;
   const mode =
     typeof raw.projectGroupingMode === "string" &&
     VALID_GROUPING_MODES.has(raw.projectGroupingMode)
@@ -233,6 +252,7 @@ export function sanitizeSidebarOrganizationPreferences(
       ? (raw.projectSortOrder as SidebarProjectSortOrder)
       : DEFAULT_SIDEBAR_ORGANIZATION_PREFERENCES.projectSortOrder;
   return {
+    threadListMode,
     projectGroupingMode: mode,
     projectGroupingOverrides: sanitizeGroupingOverrides(raw.projectGroupingOverrides),
     projectSortOrder: sortOrder,

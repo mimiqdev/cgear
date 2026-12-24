@@ -2,6 +2,8 @@
 
 > **2026-12-24 现状更新**：前端运行时已升级至 **NSH 0.11.0**；自定义终端前端已冻结移除（等待接入 `libghostty`，后端 `PtyManager` 保留）；一次性批次审计日志已清理（历史记录见 git log）。
 
+2026-12-24 A41/B03 侧边栏统一生命周期线程列表（对照 T3 Code `739704f1`）已实现：`Sidebar` 默认切换为 `unified` 视图，按 `Pinned` → `Active`（全部项目下附项目标识）→ 可折叠 `Snoozed (N)` → 可折叠分页 `Settled (N)`（每页 20 条）分区；子代理线程从顶层列表收口（搜索或激活时透出），保留 `Project Scope` 筛选与项目设置/删除入口，并可在菜单切换回 `By project` 目录树视图。新增 `sidebarThreadSections.ts` 及 7 项单测，已通过 `check-repo`、`nsh check`、`nsh test`（129 项）与 Web UI 打包；隔离 Chromium 实测待补。
+
 2026-12-24 A68 PR 详情 T3 布局与 Code Diff（对照 T3 Code `739704f1`）已实现：`PullRequestInfo` 补齐 `body`/`author`/`additions`/`deletions`/`changedFiles`，后端新增 `GET /api/threads/{thread_id}/pull-request/diff`（GitHub/Forgejo 逐文件 patch 解析与截断标记），前端 `PullRequestPanel` 重构为 `PullRequestDetailHeaderBody`（`base ← head` 与 diffStat）+ `Summary` / `Code` / `Artifacts` 标签栏及右侧 Checks 入口，新增 `PullRequestCodeTab` 与 `pullRequestDiff.ts` 统一 diff 渲染。已通过 `cgear-workspace`/`cgear-server` Rust 测试、`check-repo`、`nsh check`、`nsh test` 与 Web UI 打包；真实托管平台与隔离 Chromium 实测待补。
 
 2026-12-24 A68/A41 右栏 PR 详情与线程详情面板（对照 T3 Code `739704f1`）已实现：PR 详情从 `ChatHeader` 独立弹窗（`pr-dialog`）迁入 `RightPanel` 作为一等 `"pull-request"` 标签页（`PullRequestPanel.tsx`），保留 Checks / Threads / Artifacts / Comments / Reviews / Commits、CI 日志、失败重跑与工作树快进；线程详情由仅含 Lineage 的 `ThreadRelationshipsControl` 升级为 `ThreadDetailsPanel`（配 `threadDetailsItems.ts` 显隐与分组持久化），接入环境、工作区/工作树、项目脚本、分支与关联 PR、变更摘要、隔离仓库检查、定时任务、Lineage 与子代理、计划任务与上下文/模型信息，并支持自定义显隐。已通过 `check-repo`、`nsh check`、`nsh test`（100 项）与 Web UI 打包，隔离 Chromium 实测待补。
