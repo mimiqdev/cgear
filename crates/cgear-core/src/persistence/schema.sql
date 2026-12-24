@@ -55,7 +55,8 @@ CREATE TABLE IF NOT EXISTS threads (
     last_visited_at TEXT,
     unread_override INTEGER NOT NULL DEFAULT 0,
     tags_json TEXT NOT NULL DEFAULT '[]',
-    group_json TEXT
+    group_json TEXT,
+    side_chat INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS thread_settlements (
@@ -127,6 +128,7 @@ CREATE TABLE IF NOT EXISTS runs (
     follows_thread_selection INTEGER NOT NULL DEFAULT 0,
     output_schema_json TEXT,
     structured_output_json TEXT,
+    fresh_context INTEGER NOT NULL DEFAULT 0,
     UNIQUE (thread_id, ordinal)
 );
 

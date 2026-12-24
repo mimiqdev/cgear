@@ -327,6 +327,8 @@ pub struct ThreadShell {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<ThreadGoal>,
     #[serde(default)]
+    pub side_chat: bool,
+    #[serde(default)]
     pub queue_held: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_recovery: Option<LimitRecoveryState>,
@@ -361,6 +363,8 @@ pub struct RunRecord {
     pub queue_order: Option<i64>,
     #[serde(default)]
     pub follows_thread_selection: bool,
+    #[serde(default)]
+    pub fresh_context: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -722,6 +726,8 @@ pub enum OrchestrationCommand {
         title: Option<String>,
         #[serde(default)]
         workspace_mode: Option<WorkspaceMode>,
+        #[serde(default)]
+        side_chat: bool,
     },
     #[serde(rename_all = "camelCase")]
     ThreadMergeFork {
@@ -810,6 +816,10 @@ pub enum OrchestrationCommand {
         model_selection: Option<ModelSelection>,
         #[serde(default)]
         queue_if_running: bool,
+        #[serde(default)]
+        fresh_context: bool,
+        #[serde(default)]
+        restart_active: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<ChatAttachment>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

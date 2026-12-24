@@ -488,6 +488,8 @@ async fn live_codex_tool_output_multi_client_reconnect_and_unsubscribe() -> Resu
             sender_thread_id: None,
             model_selection: None,
             queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
             attachments: vec![],
             output_schema: None,
         })

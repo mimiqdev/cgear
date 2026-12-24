@@ -1041,6 +1041,7 @@ export interface ThreadShell {
   linkOrigin?: LinkOrigin;
   handoff?: ThreadHandoffRecord;
   goal?: ThreadGoal;
+  sideChat?: boolean;
   queueHeld?: boolean;
   limitRecovery?: LimitRecoveryState;
 }
@@ -1066,6 +1067,7 @@ export interface RunRecord {
   usage?: TokenUsage;
   queueOrder?: number;
   followsThreadSelection?: boolean;
+  freshContext?: boolean;
   outputSchema?: unknown;
   structuredOutput?: unknown;
 }
@@ -1313,6 +1315,7 @@ export type OrchestrationCommand =
       upToRunId?: RunId;
       title?: string;
       workspaceMode?: WorkspaceMode;
+      sideChat?: boolean;
     }
   | {
       type: "threadMergeFork";
@@ -1393,6 +1396,8 @@ export type OrchestrationCommand =
       senderThreadId?: ThreadId;
       modelSelection?: ModelSelection;
       queueIfRunning?: boolean;
+      freshContext?: boolean;
+      restartActive?: boolean;
       attachments?: ChatAttachment[];
       outputSchema?: unknown;
     }

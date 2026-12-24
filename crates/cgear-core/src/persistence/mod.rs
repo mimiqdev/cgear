@@ -53,6 +53,12 @@ impl Database {
         Self::ensure_column(&conn, "runs", "structured_output_json", "TEXT")?;
         Self::ensure_column(
             &conn,
+            "runs",
+            "fresh_context",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        Self::ensure_column(
+            &conn,
             "threads",
             "queue_held",
             "INTEGER NOT NULL DEFAULT 0",
@@ -73,6 +79,12 @@ impl Database {
             "TEXT NOT NULL DEFAULT '[]'",
         )?;
         Self::ensure_column(&conn, "threads", "group_json", "TEXT")?;
+        Self::ensure_column(
+            &conn,
+            "threads",
+            "side_chat",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_threads_limit_recovery
              ON threads(id)

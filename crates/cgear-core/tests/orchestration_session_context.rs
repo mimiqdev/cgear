@@ -107,6 +107,8 @@ async fn send_message(
             sender_thread_id: None,
             model_selection: selection,
             queue_if_running: true,
+            fresh_context: false,
+            restart_active: false,
             attachments: Vec::new(),
             output_schema: None,
         })
@@ -521,6 +523,7 @@ async fn forked_thread_injects_copied_history_on_first_turn_only() {
             up_to_run_id: None,
             title: Some("Forked".to_owned()),
             workspace_mode: None,
+            side_chat: false,
         })
         .await
         .expect("fork thread");
@@ -812,4 +815,291 @@ async fn interrupt_timeout_force_closes_unresponsive_session() {
     assert!(worker.session_manager().get_active(&thread_id).await.is_none());
 
     worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn fresh_context_starts_new_provider_session_without_resuming_native_thread() {
+    let orch = make_orchestrator();
+    let registry = ProviderRegistry::new();
+    let adapter = Arc::new(RecordingAdapter::new("inst-fresh", ProviderDriverKind::Codex));
+    registry.register(adapter.clone(), "Fresh", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+
+    let project_id = create_project(&orch, "inst-fresh").await;
+    let thread_id = create_thread(&orch, &project_id, "inst-fresh", "Fresh Context").await;
+
+    let run1 = send_message(&orch, &thread_id, "First turn", None).await;
+    wait_until("run 1 completed", || {
+        orch.get_thread_detail(&thread_id)
+            .ok()
+            .flatten()
+            .is_some_and(|d| d.runs.iter().any(|r| r.id == run1 && r.status == RunStatus::Completed))
+    })
+    .await;
+
+    let run2 = RunId::generate();
+    let receipt = orch
+        .dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            run_id: run2.clone(),
+            text: "Start clean".to_owned(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: None,
+            queue_if_running: false,
+            fresh_context: true,
+            restart_active: false,
+            attachments: Vec::new(),
+            output_schema: None,
+        })
+        .await
+        .expect("send fresh context message");
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+
+    wait_until("run 2 completed", || {
+        orch.get_thread_detail(&thread_id)
+            .ok()
+            .flatten()
+            .is_some_and(|d| d.runs.iter().any(|r| r.id == run2 && r.status == RunStatus::Completed))
+    })
+    .await;
+
+    let (opened, started, _) = adapter.snapshot();
+    assert_eq!(opened.len(), 2, "freshContext must open a new provider session");
+    assert!(
+        opened[1].native_thread_id.is_none(),
+        "freshContext must not pass prior native_thread_id, got {:?}",
+        opened[1].native_thread_id
+    );
+    assert_eq!(started.len(), 2);
+
+    let detail = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+    let persisted_run2 = detail.runs.iter().find(|r| r.id == run2).expect("run 2");
+    assert!(persisted_run2.fresh_context);
+    assert!(!detail.runs.iter().find(|r| r.id == run1).expect("run 1").fresh_context);
+
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn restart_active_interrupts_active_run_cancels_requests_and_starts_new_message() {
+    let orch = make_orchestrator();
+    let registry = ProviderRegistry::new();
+    let adapter = Arc::new(
+        RecordingAdapter::new("inst-restart-active", ProviderDriverKind::Codex)
+            .with_auto_settle(None),
+    );
+    registry.register(adapter.clone(), "RestartActive", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+
+    let project_id = create_project(&orch, "inst-restart-active").await;
+    let thread_id = create_thread(&orch, &project_id, "inst-restart-active", "Restart Active").await;
+    let run1 = send_message(&orch, &thread_id, "Long turn", None).await;
+
+    wait_until("run 1 started on adapter", || {
+        adapter.snapshot().1.iter().any(|t| t.run_id == run1)
+    })
+    .await;
+
+    let req_id = cgear_contracts::RequestId::generate();
+    orch.ingest_provider_event(ProviderEvent::RuntimeRequestOpened {
+        thread_id: thread_id.clone(),
+        run_id: run1.clone(),
+        request_id: req_id.clone(),
+        native_request_id: Some("native-req-1".to_owned()),
+        kind: cgear_contracts::RuntimeRequestKind::Command,
+        prompt: Some("Approve command?".to_owned()),
+        reason: None,
+        tool_name: Some("bash".to_owned()),
+        input: None,
+        questions: Vec::new(),
+        created_at: IsoDateTime::now(),
+    })
+    .await
+    .expect("open runtime request");
+
+    wait_until("thread waiting approval", || {
+        orch.get_thread_detail(&thread_id)
+            .ok()
+            .flatten()
+            .is_some_and(|d| {
+                d.thread.status == ThreadStatus::WaitingApproval
+                    && d.thread.pending_request_count == 1
+            })
+    })
+    .await;
+
+    let run2 = RunId::generate();
+    let receipt = orch
+        .dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            run_id: run2.clone(),
+            text: "Replace active turn".to_owned(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: None,
+            queue_if_running: false,
+            fresh_context: false,
+            restart_active: true,
+            attachments: Vec::new(),
+            output_schema: None,
+        })
+        .await
+        .expect("send restart_active message");
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+
+    wait_until("run 2 started and run 1 interrupted", || {
+        let interrupted_on_adapter = adapter
+            .state
+            .lock()
+            .unwrap()
+            .interrupted_turns
+            .iter()
+            .any(|i| i.run_id == run1);
+        let run2_started = adapter.snapshot().1.iter().any(|t| t.run_id == run2);
+        interrupted_on_adapter && run2_started
+    })
+    .await;
+
+    let detail = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+    assert_eq!(
+        detail.runs.iter().find(|r| r.id == run1).unwrap().status,
+        RunStatus::Interrupted
+    );
+    assert_eq!(
+        detail.runs.iter().find(|r| r.id == run2).unwrap().status,
+        RunStatus::Running
+    );
+    assert_eq!(detail.thread.active_run_id.as_ref(), Some(&run2));
+    assert_eq!(detail.thread.pending_request_count, 0);
+    assert!(detail.pending_requests.is_empty());
+
+    let persisted_req = cgear_core::ProjectionStore::get_runtime_request(
+        orch.db().lock().unwrap().connection(),
+        &req_id,
+    )
+    .unwrap()
+    .expect("persisted request");
+    assert_eq!(persisted_req.status, cgear_contracts::RequestStatus::Cancelled);
+
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn side_chat_fork_succeeds_on_normal_thread_and_rejects_nesting() {
+    let orch = make_orchestrator();
+    let project_id = create_project(&orch, "inst-side").await;
+    let normal_thread = create_thread(&orch, &project_id, "inst-side", "Main Thread").await;
+
+    // Assign a group to verify side chats do not inherit it.
+    let group_receipt = orch
+        .dispatch(OrchestrationCommand::ThreadGroupSet {
+            command_id: CommandId::generate(),
+            thread_id: normal_thread.clone(),
+            group: Some(cgear_contracts::ThreadGroup {
+                id: "grp-1".to_owned(),
+                name: "Group".to_owned(),
+                icon: None,
+                color: None,
+            }),
+            expected_group_id: None,
+        })
+        .await
+        .expect("set group");
+    assert_eq!(group_receipt.status, CommandReceiptStatus::Accepted);
+
+    let side_chat_id = ThreadId::generate();
+    let side_receipt = orch
+        .dispatch(OrchestrationCommand::ThreadFork {
+            command_id: CommandId::generate(),
+            source_thread_id: normal_thread.clone(),
+            new_thread_id: side_chat_id.clone(),
+            up_to_run_id: None,
+            title: Some("Quick Side Chat".to_owned()),
+            workspace_mode: None,
+            side_chat: true,
+        })
+        .await
+        .expect("fork side chat");
+    assert_eq!(side_receipt.status, CommandReceiptStatus::Accepted);
+
+    let side_thread = orch
+        .get_thread_detail(&side_chat_id)
+        .unwrap()
+        .unwrap()
+        .thread;
+    assert!(side_thread.side_chat);
+    assert!(side_thread.group.is_none(), "side chat must not inherit source group");
+
+    // Reject nesting a side chat inside an existing side chat.
+    let nested_receipt = orch
+        .dispatch(OrchestrationCommand::ThreadFork {
+            command_id: CommandId::generate(),
+            source_thread_id: side_chat_id.clone(),
+            new_thread_id: ThreadId::generate(),
+            up_to_run_id: None,
+            title: None,
+            workspace_mode: None,
+            side_chat: true,
+        })
+        .await
+        .expect("nested side chat fork");
+    assert_eq!(nested_receipt.status, CommandReceiptStatus::Rejected);
+    assert!(
+        nested_receipt
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("side chat"),
+        "unexpected error: {:?}",
+        nested_receipt.error
+    );
+
+    // Reject starting a side chat from a delegated subagent child thread.
+    let parent_run = send_message(&orch, &normal_thread, "Parent work", None).await;
+    let (delegated, delegated_receipt) = orch
+        .create_delegated_task(CreateDelegatedTaskInput {
+            command_id: None,
+            task_id: None,
+            parent_thread_id: normal_thread.clone(),
+            parent_run_id: parent_run,
+            title: "Child Agent".to_owned(),
+            task: "Investigate".to_owned(),
+            role: None,
+            model_selection: model_selection("inst-side"),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
+        })
+        .await
+        .expect("create delegated task");
+    assert_eq!(delegated_receipt.status, CommandReceiptStatus::Accepted);
+
+    let subagent_side_receipt = orch
+        .dispatch(OrchestrationCommand::ThreadFork {
+            command_id: CommandId::generate(),
+            source_thread_id: delegated.child_thread_id,
+            new_thread_id: ThreadId::generate(),
+            up_to_run_id: None,
+            title: None,
+            workspace_mode: None,
+            side_chat: true,
+        })
+        .await
+        .expect("subagent side chat fork");
+    assert_eq!(subagent_side_receipt.status, CommandReceiptStatus::Rejected);
+    assert!(
+        subagent_side_receipt
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("subagent"),
+        "unexpected error: {:?}",
+        subagent_side_receipt.error
+    );
 }

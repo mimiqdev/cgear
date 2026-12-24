@@ -383,7 +383,7 @@ impl ProjectionStore {
                     created_at, updated_at, archived_at,
                     workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
                     queue_held, limit_recovery_json, settled_override, settled_at, unsettled_at,
-                    snoozed_until, last_visited_at, unread_override, tags_json, group_json
+                    snoozed_until, last_visited_at, unread_override, tags_json, group_json, side_chat
              FROM threads LEFT JOIN thread_settlements ON thread_settlements.thread_id = threads.id ORDER BY updated_at DESC"
         } else {
             "SELECT id, project_id, title, created_by, creation_source, provider_instance_id,
@@ -394,7 +394,7 @@ impl ProjectionStore {
                     created_at, updated_at, archived_at,
                     workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
                     queue_held, limit_recovery_json, settled_override, settled_at, unsettled_at,
-                    snoozed_until, last_visited_at, unread_override, tags_json, group_json
+                    snoozed_until, last_visited_at, unread_override, tags_json, group_json, side_chat
              FROM threads LEFT JOIN thread_settlements ON thread_settlements.thread_id = threads.id WHERE archived_at IS NULL ORDER BY updated_at DESC"
         };
         let mut stmt = conn.prepare(sql)?;
@@ -431,7 +431,7 @@ impl ProjectionStore {
                     created_at, updated_at, archived_at,
                     workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
                     queue_held, limit_recovery_json, settled_override, settled_at, unsettled_at,
-                    snoozed_until, last_visited_at, unread_override, tags_json, group_json
+                    snoozed_until, last_visited_at, unread_override, tags_json, group_json, side_chat
              FROM threads LEFT JOIN thread_settlements ON thread_settlements.thread_id = threads.id WHERE id = ?1",
             [thread_id.as_str()],
             map_thread_row,
@@ -450,7 +450,7 @@ impl ProjectionStore {
                     created_at, updated_at, archived_at,
                     workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
                     queue_held, limit_recovery_json, settled_override, settled_at, unsettled_at,
-                    snoozed_until, last_visited_at, unread_override, tags_json, group_json
+                    snoozed_until, last_visited_at, unread_override, tags_json, group_json, side_chat
              FROM threads LEFT JOIN thread_settlements ON thread_settlements.thread_id = threads.id
              WHERE limit_recovery_json IS NOT NULL
              ORDER BY updated_at ASC",
@@ -521,8 +521,8 @@ impl ProjectionStore {
                 created_at, updated_at, archived_at,
                 workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
                 queue_held, limit_recovery_json,
-                snoozed_until, last_visited_at, unread_override, tags_json, group_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35)
+                snoozed_until, last_visited_at, unread_override, tags_json, group_json, side_chat
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 provider_instance_id = excluded.provider_instance_id,
@@ -550,7 +550,8 @@ impl ProjectionStore {
                 last_visited_at = excluded.last_visited_at,
                 unread_override = excluded.unread_override,
                 tags_json = excluded.tags_json,
-                group_json = excluded.group_json",
+                group_json = excluded.group_json,
+                side_chat = excluded.side_chat",
             params![
                 thread.id.as_str(),
                 thread.project_id.as_str(),
@@ -587,6 +588,7 @@ impl ProjectionStore {
                 if thread.unread_override { 1i64 } else { 0i64 },
                 tags_json,
                 group_json,
+                if thread.side_chat { 1i64 } else { 0i64 },
             ],
         )?;
         if thread.settled_at.is_none() || thread.archived_at.is_some() {
@@ -847,7 +849,7 @@ impl ProjectionStore {
                     runtime_mode, interaction_mode, created_by, creation_source,
                     parent_run_id, delegated_task_id, requested_at, started_at, completed_at, error,
                     attachments_json, usage_json, queue_order, follows_thread_selection,
-                    output_schema_json, structured_output_json
+                    output_schema_json, structured_output_json, fresh_context
              FROM runs WHERE thread_id = ?1 ORDER BY ordinal ASC",
         )?;
         let rows = stmt.query_map([thread_id.as_str()], map_run_row)?;
@@ -864,7 +866,7 @@ impl ProjectionStore {
                     runtime_mode, interaction_mode, created_by, creation_source,
                     parent_run_id, delegated_task_id, requested_at, started_at, completed_at, error,
                     attachments_json, usage_json, queue_order, follows_thread_selection,
-                    output_schema_json, structured_output_json
+                    output_schema_json, structured_output_json, fresh_context
              FROM runs WHERE status IN ('queued', 'running') ORDER BY requested_at ASC",
         )?;
         let rows = stmt.query_map([], map_run_row)?;
@@ -881,7 +883,7 @@ impl ProjectionStore {
                     runtime_mode, interaction_mode, created_by, creation_source,
                     parent_run_id, delegated_task_id, requested_at, started_at, completed_at, error,
                     attachments_json, usage_json, queue_order, follows_thread_selection,
-                    output_schema_json, structured_output_json
+                    output_schema_json, structured_output_json, fresh_context
              FROM runs WHERE id = ?1",
             [run_id.as_str()],
             map_run_row,
@@ -924,8 +926,8 @@ impl ProjectionStore {
                 runtime_mode, interaction_mode, created_by, creation_source,
                 parent_run_id, delegated_task_id, requested_at, started_at, completed_at, error,
                 attachments_json, usage_json, queue_order, follows_thread_selection,
-                output_schema_json, structured_output_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+                output_schema_json, structured_output_json, fresh_context
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
              ON CONFLICT(id) DO UPDATE SET
                 status = excluded.status,
                 provider_instance_id = excluded.provider_instance_id,
@@ -940,7 +942,8 @@ impl ProjectionStore {
                 queue_order = excluded.queue_order,
                 follows_thread_selection = excluded.follows_thread_selection,
                 output_schema_json = excluded.output_schema_json,
-                structured_output_json = excluded.structured_output_json",
+                structured_output_json = excluded.structured_output_json,
+                fresh_context = excluded.fresh_context",
             params![
                 run.id.as_str(),
                 run.thread_id.as_str(),
@@ -964,6 +967,7 @@ impl ProjectionStore {
                 run.follows_thread_selection as i64,
                 output_schema_json,
                 structured_output_json,
+                if run.fresh_context { 1i64 } else { 0i64 },
             ],
         )?;
         Ok(())
@@ -2763,6 +2767,7 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadShell> {
         .map(|raw| serde_json::from_str(&raw))
         .transpose()
         .map_err(|e| from_sql_err(e.into()))?;
+    let side_chat = row.get::<_, i64>(38)? != 0;
 
     Ok(ThreadShell {
         id: ThreadId::new(row.get::<_, String>(0)?),
@@ -2803,6 +2808,7 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadShell> {
         link_origin,
         handoff,
         goal,
+        side_chat,
         queue_held,
         limit_recovery,
     })
@@ -2863,6 +2869,7 @@ fn map_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         .map(|raw| serde_json::from_str(&raw))
         .transpose()
         .map_err(|error| from_sql_err(error.into()))?;
+    let fresh_context = row.get::<_, i64>(22)? != 0;
 
     Ok(RunRecord {
         id: RunId::new(row.get::<_, String>(0)?),
@@ -2885,6 +2892,7 @@ fn map_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         usage,
         queue_order,
         follows_thread_selection,
+        fresh_context,
         output_schema,
         structured_output,
     })

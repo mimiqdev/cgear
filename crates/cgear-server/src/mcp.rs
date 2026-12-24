@@ -2316,6 +2316,8 @@ impl OrchestratorMcpService {
             sender_thread_id: None,
             model_selection: None,
             queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
             attachments: Vec::new(),
             output_schema: None,
         };
@@ -2809,6 +2811,7 @@ impl OrchestratorMcpService {
         let thread_id = ThreadId::new(required_str(args, &["threadId", "thread_id"])?);
         let text = required_str(args, &["text"])?;
         let mode = optional_str(args, &["mode"])?.unwrap_or_else(|| "auto".to_owned());
+        let fresh_context = optional_bool(args, &["freshContext", "fresh_context"])?.unwrap_or(false);
         self.ensure_thread_accessible(&thread_id)?;
 
         let target = self
@@ -2857,30 +2860,6 @@ impl OrchestratorMcpService {
                 }))
             }
             "restart" => {
-                if let Some(active) = active_run {
-                    let receipt = self
-                        .orchestrator
-                        .dispatch_with_ceiling(
-                            OrchestrationCommand::RunInterrupt {
-                                command_id: cgear_contracts::CommandId::generate(),
-                                thread_id: thread_id.clone(),
-                                run_id: Some(active),
-                                reason: Some("Restarted by agent".to_owned()),
-                                hold_queue: None,
-                            },
-                            ceiling,
-                        )
-                        .await
-                        .map_err(|e| McpToolError::new("orchestration_error", e.to_string()))?;
-                    if receipt.status == CommandReceiptStatus::Rejected {
-                        return Err(McpToolError::new(
-                            "orchestration_error",
-                            receipt
-                                .error
-                                .unwrap_or_else(|| "interrupt rejected".to_owned()),
-                        ));
-                    }
-                }
                 let run_id = RunId::generate();
                 let receipt = self
                     .orchestrator
@@ -2895,6 +2874,8 @@ impl OrchestratorMcpService {
                             sender_thread_id: Some(self.scope.parent_thread_id.clone()),
                             model_selection: None,
                             queue_if_running: false,
+                            fresh_context,
+                            restart_active: true,
                             attachments: Vec::new(),
                             output_schema: None,
                         },
@@ -2912,6 +2893,7 @@ impl OrchestratorMcpService {
                     "threadId": thread_id,
                     "mode": "restart",
                     "runId": run_id,
+                    "freshContext": fresh_context,
                     "commandId": receipt.command_id,
                     "status": receipt.status,
                 }))
@@ -2932,6 +2914,8 @@ impl OrchestratorMcpService {
                             sender_thread_id: Some(self.scope.parent_thread_id.clone()),
                             model_selection: None,
                             queue_if_running,
+                            fresh_context,
+                            restart_active: false,
                             attachments: Vec::new(),
                             output_schema: None,
                         },
@@ -2949,6 +2933,7 @@ impl OrchestratorMcpService {
                     "threadId": thread_id,
                     "mode": mode,
                     "runId": run_id,
+                    "freshContext": fresh_context,
                     "queued": queue_if_running && active_run.is_some(),
                     "commandId": receipt.command_id,
                     "status": receipt.status,
@@ -3872,7 +3857,8 @@ pub fn all_tool_definitions() -> Vec<Value> {
                 "properties": {
                     "threadId": { "type": "string" },
                     "text": { "type": "string" },
-                    "mode": { "type": "string", "enum": ["auto", "queue", "steer", "restart"] }
+                    "mode": { "type": "string", "enum": ["auto", "queue", "steer", "restart"] },
+                    "freshContext": { "type": "boolean", "description": "Start a fresh provider session without resuming prior native thread context." }
                 },
                 "required": ["threadId", "text"],
                 "additionalProperties": false

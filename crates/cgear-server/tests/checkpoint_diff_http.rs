@@ -280,6 +280,7 @@ fn seed_turn(
             usage: None,
             queue_order: None,
             follows_thread_selection: false,
+            fresh_context: false,
             output_schema: None,
             structured_output: None,
         },

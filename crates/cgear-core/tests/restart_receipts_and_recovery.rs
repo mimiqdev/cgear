@@ -418,6 +418,8 @@ async fn send_message_with_cmd(
         sender_thread_id: None,
         model_selection: override_model,
         queue_if_running,
+        fresh_context: false,
+        restart_active: false,
         attachments: Vec::new(),
         output_schema: None,
     })

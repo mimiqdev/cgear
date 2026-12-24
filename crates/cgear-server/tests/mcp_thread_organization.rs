@@ -69,6 +69,7 @@ async fn setup_service() -> (Orchestrator, ThreadId, OrchestratorMcpService) {
             worktree_repositories: Vec::new(),
             workspace_mode: Some(WorkspaceMode::Shared),
             link_origin: None,
+            output_schema: None,
         })
         .await
         .expect("create thread");

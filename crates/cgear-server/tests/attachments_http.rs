@@ -265,6 +265,8 @@ async fn attachments_upload_download_and_sqlite_offload() {
             sender_thread_id: None,
             model_selection: Some(model_selection),
             queue_if_running: true,
+            fresh_context: false,
+            restart_active: false,
             attachments: vec![ChatAttachment {
                 id: "inline-1".to_owned(),
                 name: "inline.png".to_owned(),

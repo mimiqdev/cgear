@@ -259,6 +259,8 @@ async fn send_msg(orch: &Orchestrator, thread_id: &ThreadId, text: &str, queue: 
             sender_thread_id: None,
             model_selection: None,
             queue_if_running: queue,
+            fresh_context: false,
+            restart_active: false,
             attachments: Vec::new(),
             output_schema: None,
         })
@@ -850,6 +852,7 @@ async fn queued_run_edit_reorder_and_promote_to_steer() {
                     usage: None,
                     queue_order: None,
                     follows_thread_selection: false,
+                    fresh_context: false,
                     output_schema: None,
                     structured_output: None,
                 },
@@ -1026,6 +1029,7 @@ async fn fork_merge_back_appends_structured_system_note() {
             up_to_run_id: None,
             title: Some("Investigation Fork".to_owned()),
             workspace_mode: None,
+            side_chat: false,
         })
         .await
         .unwrap();
@@ -1316,6 +1320,8 @@ async fn queue_hold_resume_and_start_specific_queued_run() {
                 sender_thread_id: None,
                 model_selection: None,
                 queue_if_running: true,
+                fresh_context: false,
+                restart_active: false,
                 attachments: Vec::new(),
                 output_schema: None,
             })
@@ -1353,6 +1359,8 @@ async fn queue_hold_resume_and_start_specific_queued_run() {
         sender_thread_id: None,
         model_selection: None,
         queue_if_running: false,
+        fresh_context: false,
+        restart_active: false,
         attachments: Vec::new(),
         output_schema: None,
     })
@@ -1641,6 +1649,7 @@ async fn thread_merge_fork_source_point_slices_and_rejects_invalid() {
             up_to_run_id: None,
             title: Some("Sliceable Fork".to_owned()),
             workspace_mode: None,
+            side_chat: false,
         })
         .await
         .unwrap();
@@ -2120,6 +2129,7 @@ async fn fork_merge_source_run_excludes_out_of_order_higher_ordinal_runs() {
             up_to_run_id: None,
             title: Some("Out-of-order Fork".to_owned()),
             workspace_mode: None,
+            side_chat: false,
         })
         .await
         .unwrap();
@@ -2156,6 +2166,7 @@ async fn fork_merge_source_run_excludes_out_of_order_higher_ordinal_runs() {
                         usage: None,
                         queue_order: None,
                         follows_thread_selection: false,
+                        fresh_context: false,
                         output_schema: None,
                         structured_output: None,
                     },
@@ -2541,6 +2552,8 @@ async fn queued_run_with_explicit_model_stays_pinned_after_thread_update() {
             sender_thread_id: None,
             model_selection: Some(pinned.clone()),
             queue_if_running: true,
+            fresh_context: false,
+            restart_active: false,
             attachments: Vec::new(),
             output_schema: None,
         })
@@ -2891,4 +2904,156 @@ async fn run_promote_queued_to_steer_uses_resolved_effective_selection() {
     );
 
     worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn idle_compaction_skips_snoozed_settled_and_active_delegated_child_threads() {
+    let orch = make_orchestrator();
+
+    let settle_heavy = |thread_id: ThreadId, run_id: RunId| {
+        let orch = orch.clone();
+        async move {
+            orch.ingest_provider_event(ProviderEvent::TurnSettled {
+                thread_id,
+                run_id,
+                native_turn_id: None,
+                summary: Some("done".to_owned()),
+                usage: Some(TokenUsage {
+                    input_tokens: 600,
+                    output_tokens: 200,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    total_tokens: 800,
+                }),
+                completed_at: IsoDateTime::now(),
+            })
+            .await
+            .unwrap();
+        }
+    };
+
+    // 1. Eligible idle thread -> must compact.
+    let (project_id, eligible_thread) = setup_project_and_thread(&orch, "mock", "m1").await;
+    let r_eligible = send_msg(&orch, &eligible_thread, "eligible context", false).await;
+    settle_heavy(eligible_thread.clone(), r_eligible).await;
+
+    let make_thread_in_project = |title: &str| {
+        let orch = orch.clone();
+        let project_id = project_id.clone();
+        let title = title.to_owned();
+        async move {
+            let tid = ThreadId::generate();
+            let receipt = orch
+                .dispatch(OrchestrationCommand::ThreadCreate {
+                    command_id: CommandId::generate(),
+                    thread_id: tid.clone(),
+                    project_id,
+                    title,
+                    model_selection: model_selection("mock", "m1"),
+                    runtime_mode: RuntimeMode::FullAccess,
+                    interaction_mode: InteractionMode::Default,
+                    created_by: Actor::User,
+                    creation_source: CreationSource::Client,
+                    initial_text: None,
+                    worktree_base_ref: None,
+                    worktree_branch: None,
+                    worktree_pull_request: None,
+                    worktree_repositories: Vec::new(),
+                    workspace_mode: None,
+                    link_origin: None,
+                    output_schema: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+            tid
+        }
+    };
+
+    // 2. Snoozed thread -> must skip.
+    let snoozed_thread = make_thread_in_project("Snoozed").await;
+    let r_snoozed = send_msg(&orch, &snoozed_thread, "snoozed context", false).await;
+    settle_heavy(snoozed_thread.clone(), r_snoozed).await;
+    let snooze_receipt = orch
+        .dispatch(OrchestrationCommand::ThreadSnooze {
+            command_id: CommandId::generate(),
+            thread_id: snoozed_thread.clone(),
+            until: IsoDateTime::new("2099-01-01T00:00:00.000Z"),
+        })
+        .await
+        .unwrap();
+    assert_eq!(snooze_receipt.status, CommandReceiptStatus::Accepted);
+
+    // 3. Settled thread -> must skip.
+    let settled_thread = make_thread_in_project("Settled").await;
+    let r_settled = send_msg(&orch, &settled_thread, "settled context", false).await;
+    settle_heavy(settled_thread.clone(), r_settled).await;
+    let settle_receipt = orch
+        .dispatch(OrchestrationCommand::ThreadSettle {
+            command_id: CommandId::generate(),
+            thread_id: settled_thread.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(settle_receipt.status, CommandReceiptStatus::Accepted);
+
+    // 4. Thread with active silent delegated child -> must skip.
+    let delegated_parent = make_thread_in_project("With Active Child").await;
+    let r_parent = send_msg(&orch, &delegated_parent, "parent context", false).await;
+    settle_heavy(delegated_parent.clone(), r_parent.clone()).await;
+    let (_, child_receipt) = orch
+        .create_delegated_task(CreateDelegatedTaskInput {
+            command_id: None,
+            task_id: None,
+            parent_thread_id: delegated_parent.clone(),
+            parent_run_id: r_parent,
+            title: "Silent Child".to_owned(),
+            task: "Background check".to_owned(),
+            role: None,
+            model_selection: model_selection("mock", "m1"),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            wake_policy: DelegatedWakePolicy::Silent,
+        })
+        .await
+        .unwrap();
+    assert_eq!(child_receipt.status, CommandReceiptStatus::Accepted);
+
+    // Enable auto-compaction now (after turns settled) so only maybe_idle_compact() runs.
+    {
+        let db = orch.db().lock().unwrap();
+        SettingsStore::save_server_settings(
+            db.connection(),
+            &ServerSettings {
+                auto_compact_threshold_tokens: Some(500),
+                auto_compact_idle_minutes: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    assert_eq!(orch.maybe_idle_compact().await.unwrap(), 1);
+
+    let has_compaction_note = |tid: &ThreadId| {
+        orch.get_thread_detail(tid)
+            .unwrap()
+            .unwrap()
+            .items
+            .iter()
+            .any(|i| {
+                matches!(
+                    i,
+                    TurnItem::SystemNote { message, .. } if message.starts_with("Context compacted")
+                )
+            })
+    };
+    assert!(has_compaction_note(&eligible_thread), "eligible thread should compact");
+    assert!(!has_compaction_note(&snoozed_thread), "snoozed thread must not compact");
+    assert!(!has_compaction_note(&settled_thread), "settled thread must not compact");
+    assert!(
+        !has_compaction_note(&delegated_parent),
+        "thread with active delegated child must not compact"
+    );
 }

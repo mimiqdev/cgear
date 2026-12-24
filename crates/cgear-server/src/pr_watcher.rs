@@ -1526,6 +1526,8 @@ async fn wake_thread_for_pr_change(
         creation_source: CreationSource::Server,
         sender_thread_id: None,
         queue_if_running: true,
+        fresh_context: false,
+        restart_active: false,
         output_schema: None,
     };
     let _ = orchestrator.dispatch(cmd).await?;
