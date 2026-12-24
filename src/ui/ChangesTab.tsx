@@ -766,6 +766,10 @@ export function ChangesTab(props: ChangesTabProps) {
   const ignoreWhitespace = signal(false);
   const splitView = signal(false);
   const wrapText = signal(true);
+  const splitWrapText = signal(false);
+  const effectiveWrapText = computed(() =>
+    splitView() ? splitWrapText() : wrapText(),
+  );
   const filesOpen = signal(true);
 
   const commits = signal<GitCommitSummary[]>([]);
@@ -4076,14 +4080,21 @@ export function ChangesTab(props: ChangesTabProps) {
               <UiIconButton
                 icon="wrapText"
                 size="xs"
-                active={wrapText()}
-                accessibilityLabel={wrapText() ? "Disable line wrapping" : "Enable line wrapping"}
-                onPress={() => wrapText.update((value) => !value)}
+                active={effectiveWrapText()}
+                accessibilityLabel={
+                  effectiveWrapText()
+                    ? "Disable line wrapping"
+                    : "Enable line wrapping"
+                }
+                onPress={() => {
+                  if (splitView()) splitWrapText.update((value) => !value);
+                  else wrapText.update((value) => !value);
+                }}
                 testID="vcs-wrap-toggle"
               />
             }
           >
-            <TooltipContent text={wrapText() ? "Disable wrap" : "Wrap lines"} />
+            <TooltipContent text={effectiveWrapText() ? "Disable wrap" : "Wrap lines"} />
           </Tooltip>
           <Tooltip
             trigger={
@@ -4472,7 +4483,27 @@ export function ChangesTab(props: ChangesTabProps) {
                 label={diffHeaderBadge()}
                 class="h-4 shrink-0 px-1.5 text-[10px] font-normal text-muted-foreground"
               />
+              <If when={expandableFile() !== null}>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  testID="vcs-review-expand"
+                  label={expanding() ? "Loading…" : expandedPatch() !== null ? "Collapse context" : "Show full file"}
+                  disabled={expanding() || commentTarget() !== null}
+                  onPress={() => void toggleExpansion()}
+                  class="h-6 shrink-0 px-1.5 text-xs"
+                >
+                  <If when={expanding()}>
+                    <Spinner class="size-3" />
+                  </If>
+                </Button>
+              </If>
             </View>
+            <If when={expandableFile() !== null && expansionError() !== null}>
+              <View class="shrink-0 px-2 pt-1">
+                <UiErrorBanner message={expansionError()} />
+              </View>
+            </If>
             <If when={completingReview()}>
               <View class="shrink-0 flex-row items-center gap-1.5 px-2 py-1">
                 <Spinner class="size-3 text-muted-foreground" />
@@ -4517,31 +4548,6 @@ export function ChangesTab(props: ChangesTabProps) {
                   class="h-6 px-2 text-xs"
                 />
               </View>
-            </If>
-            <If when={expandableFile() !== null}>
-              <View class="shrink-0 flex-row items-center gap-2 border-b border-border/50 px-2 py-0.5">
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  testID="vcs-review-expand"
-                  label={expanding() ? "Loading…" : expandedPatch() !== null ? "Collapse context" : "Show full file"}
-                  disabled={expanding() || commentTarget() !== null}
-                  onPress={() => void toggleExpansion()}
-                  class="h-6 px-2 text-xs"
-                >
-                  <If when={expanding()}>
-                    <Spinner class="size-3" />
-                  </If>
-                </Button>
-                <Text class="flex-1 min-w-0 truncate text-xs text-muted-foreground font-mono">
-                  {expandableFile()?.newPath}
-                </Text>
-              </View>
-              <If when={expansionError() !== null}>
-                <View class="shrink-0 px-2 pt-1">
-                  <UiErrorBanner message={expansionError()} />
-                </View>
-              </If>
             </If>
             <If when={diffError() !== null}>
               <View class="shrink-0 px-2 pt-1.5">
@@ -4631,7 +4637,7 @@ export function ChangesTab(props: ChangesTabProps) {
                       layout={diffViewLayout()}
                       inline="wordAlt"
                       indicators="classic"
-                      softWrap={wrapText()}
+                      softWrap={effectiveWrapText()}
                       selectLineOnPress
                       fontSize={11}
                       lineHeight={20}

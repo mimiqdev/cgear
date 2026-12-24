@@ -274,7 +274,7 @@ export function PairingDialog(props: PairingDialogProps) {
         showCloseButton={false}
         class="sm:max-w-2xl p-0 gap-0 overflow-hidden bg-card text-card-foreground"
       >
-        <View class="relative p-6 pb-4">
+        <View class="relative p-5 pb-3">
           <DialogHeader class="pr-8">
             <DialogTitle text="Pair a server" />
             <DialogDescription text="Connect directly to cgear-server by IP address and one-time invite code. No cloud account or relay is used." />
@@ -286,11 +286,11 @@ export function PairingDialog(props: PairingDialogProps) {
             accessibilityLabel="Close pairing dialog"
             onPress={() => props.onOpenChange(false)}
             testID="pairing-close"
-            class="absolute top-4 right-4 text-muted-foreground hover:text-foreground"
+            class="absolute top-3.5 right-4 text-muted-foreground hover:text-foreground"
           />
         </View>
 
-        <View class="px-6">
+        <View class="px-5">
           <Tabs
             orientation="horizontal"
             value={section()}
@@ -317,7 +317,7 @@ export function PairingDialog(props: PairingDialogProps) {
           </Tabs>
         </View>
 
-        <Scroll style={{ maxHeight: 540 }} contentClass="gap-4 p-6 pt-4">
+        <Scroll style={{ maxHeight: 620 }} contentClass="gap-3 p-5 pt-3.5">
           <If when={section() === "pair"}>
             <View class="flex-row flex-wrap items-center gap-2">
               <Button
@@ -332,9 +332,9 @@ export function PairingDialog(props: PairingDialogProps) {
               </Text>
             </View>
 
-            <FieldGroup class="gap-4">
+            <FieldGroup class="gap-3">
               <View class="flex-row flex-wrap items-start gap-3">
-                <Field class="flex-1 min-w-0">
+                <Field class="flex-1 min-w-0 gap-1.5">
                   <FieldLabel label="Host IP or address" />
                   <Input
                     value={host()}
@@ -344,7 +344,7 @@ export function PairingDialog(props: PairingDialogProps) {
                     testID="pairing-host"
                   />
                 </Field>
-                <Field class="w-28 shrink-0">
+                <Field class="w-28 shrink-0 gap-1.5">
                   <FieldLabel label="Port" />
                   <Input
                     value={port()}
@@ -356,7 +356,7 @@ export function PairingDialog(props: PairingDialogProps) {
                 </Field>
               </View>
 
-              <View class="flex-row flex-wrap items-center justify-between gap-3 rounded-md border border-border bg-muted/30 px-3 py-2.5">
+              <View class="flex-row flex-wrap items-center justify-between gap-3 rounded-md border border-border bg-muted/30 px-3 py-2">
                 <View class="flex-row items-center gap-2.5">
                   <Switch
                     checked={useTls()}
@@ -374,7 +374,7 @@ export function PairingDialog(props: PairingDialogProps) {
               </View>
 
               <View class="flex-row flex-wrap items-start gap-3">
-                <Field class="flex-1 min-w-0">
+                <Field class="flex-1 min-w-0 gap-1.5">
                   <FieldLabel label="Pairing code" />
                   <Input
                     type="password"
@@ -386,7 +386,7 @@ export function PairingDialog(props: PairingDialogProps) {
                     testID="pairing-code"
                   />
                 </Field>
-                <Field class="flex-1 min-w-0">
+                <Field class="flex-1 min-w-0 gap-1.5">
                   <FieldLabel label="Device label" />
                   <Input
                     value={deviceLabel()}
@@ -399,7 +399,7 @@ export function PairingDialog(props: PairingDialogProps) {
                 </Field>
               </View>
 
-              <Field>
+              <Field class="gap-1.5">
                 <FieldLabel label="Server public key (optional)" />
                 <Input
                   value={serverPublicKey()}
@@ -437,7 +437,7 @@ export function PairingDialog(props: PairingDialogProps) {
 
             <Separator />
 
-            <View class="gap-3">
+            <View class="gap-2.5">
               <View class="flex-row items-center gap-2">
                 <Text class="flex-1 text-sm font-semibold text-foreground">
                   Paired environments
@@ -463,9 +463,9 @@ export function PairingDialog(props: PairingDialogProps) {
                   </View>
                 }
               >
-                <Empty class="rounded-lg border border-dashed border-border py-6">
-                  <EmptyHeader>
-                    <EmptyMedia variant="icon" icon="cloud" />
+                <Empty class="gap-2 rounded-lg border border-dashed border-border p-4 md:p-4">
+                  <EmptyHeader class="gap-1.5">
+                    <EmptyMedia variant="icon" icon="cloud" class="mb-0" />
                     <EmptyTitle title="No servers paired yet" />
                     <EmptyDescription description="Use loopback or enter the host address and invite code above." />
                   </EmptyHeader>

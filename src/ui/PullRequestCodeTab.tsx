@@ -167,7 +167,7 @@ function PullRequestDiffFileCard(props: PullRequestDiffFileCardProps) {
                 layout={props.layout()}
                 inline="wordAlt"
                 indicators="classic"
-                softWrap
+                softWrap={props.layout() === "unified"}
                 fontSize={11}
                 lineHeight={DIFF_ROW_HEIGHT}
                 class="flex-1 min-h-0 w-full"

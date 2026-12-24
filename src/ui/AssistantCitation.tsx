@@ -1,5 +1,5 @@
 import type { Bounds, JSX, ViewRef } from "nsh";
-import { cleanup, computed, effect, Overlay, signal, Text, View } from "nsh";
+import { cleanup, computed, effect, Overlay, platform, signal, Text, View } from "nsh";
 import { Dialog, Input, Popover, type Align, type Placement } from "nsh/base";
 import {
   Alert,
@@ -26,6 +26,7 @@ import {
   type AssistantCitationSourceStatus,
 } from "./assistantCitations";
 import { UiIcon, UiIconButton } from "./icons";
+import { formatKeybindingLabel } from "./keybindings";
 import { UiBadge, UiButton } from "./primitives";
 
 /** Matches T3 citation reveal pulse + hold + fade window (~2.6s). */
@@ -166,6 +167,11 @@ export function AssistantCitationCommentEditor(props: AssistantCitationCommentEd
     finishClose();
   };
 
+  const sendShortcutLabel = formatKeybindingLabel(
+    "mod+enter",
+    platform.os === "macos" ? "macos" : undefined,
+  );
+
   const renderEditorBody = (compact: boolean) => (
     <View
       class={compact ? "gap-2" : "gap-3 p-4"}
@@ -248,8 +254,8 @@ export function AssistantCitationCommentEditor(props: AssistantCitationCommentEd
           testID="citation-comment-input"
           class={
             compact
-              ? "min-h-16 max-h-40 w-full rounded-md border border-input bg-background px-2 py-1.5 text-sm text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
-              : "min-h-20 max-h-48 w-full rounded-md border border-input bg-background px-2.5 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
+              ? "min-h-16 max-h-40 w-full rounded-md border border-input bg-background px-2 py-1.5 text-sm text-foreground outline-none placeholder:text-muted-foreground focus:border-ring/60 focus:ring-1 focus:ring-ring/25"
+              : "min-h-20 max-h-48 w-full rounded-md border border-input bg-background px-2.5 py-2 text-sm text-foreground outline-none placeholder:text-muted-foreground focus:border-ring/60 focus:ring-1 focus:ring-ring/25"
           }
         />
 
@@ -269,7 +275,7 @@ export function AssistantCitationCommentEditor(props: AssistantCitationCommentEd
           <If when={validation().error === null}>
             <Text class="flex-1 text-xs text-muted-foreground">
               {props.onSaveAndSend !== undefined
-                ? "Enter to save · Mod+Enter to send · Esc to cancel"
+                ? `Enter to save · ${sendShortcutLabel} to send · Esc to cancel`
                 : "Enter to save · Shift+Enter for newline · Esc to cancel"}
             </Text>
           </If>
@@ -320,7 +326,11 @@ export function AssistantCitationCommentEditor(props: AssistantCitationCommentEd
             testID="citation-comment-cancel"
           />
           <UiButton
-            variant="primary"
+            variant={
+              props.onSaveAndSend !== undefined && validation().valid
+                ? "secondary"
+                : "primary"
+            }
             size="xs"
             label={validation().valid ? "Save" : "Shorten comment"}
             disabled={!validation().valid}
@@ -329,7 +339,7 @@ export function AssistantCitationCommentEditor(props: AssistantCitationCommentEd
           />
           <If when={props.onSaveAndSend !== undefined && validation().valid}>
             <UiButton
-              variant="secondary"
+              variant="primary"
               size="xs"
               label="Send"
               onPress={saveAndSendComment}
