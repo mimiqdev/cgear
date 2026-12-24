@@ -305,6 +305,225 @@ export function parseDataUrlBase64(
   };
 }
 
+export interface NativeUnreadFile {
+  readonly name: string;
+  readonly type: string;
+  readonly size: number;
+}
+
+export interface NativePasteEvent {
+  readonly text?: string;
+  readonly html?: string;
+  readonly files?: readonly WebFileLike[];
+  readonly tooLarge?: readonly NativeUnreadFile[];
+  readonly uris?: readonly string[];
+}
+
+export interface NativeDroppedFile {
+  readonly file: WebFileLike | null;
+  readonly name: string;
+  readonly type: string;
+  readonly size: number;
+  readonly status: "read" | "tooLarge";
+}
+
+export interface NativeFileDropEvent {
+  readonly uris?: readonly string[];
+  readonly mimeTypes?: readonly string[];
+  readonly files?: readonly NativeDroppedFile[];
+  readonly links?: readonly string[];
+}
+
+export interface NormalizedAttachmentEvent {
+  readonly files: WebFileLike[];
+  readonly errors: string[];
+  readonly uris: string[];
+}
+
+const GENERIC_PASTED_IMAGE_RE = /^image(?:\.[a-z0-9]+)?$/i;
+const GENERIC_PASTED_NAMES: ReadonlySet<string> = new Set(["", "blob", "file", "image"]);
+
+export function extensionForMimeType(mimeType: string | undefined): string {
+  const normalized = normalizeMimeType(mimeType);
+  if (normalized === "" || GENERIC_MIME_TYPES.has(normalized)) return "";
+  if (normalized === "image/jpeg") return "jpg";
+  for (const [ext, mime] of Object.entries(MIME_BY_EXTENSION)) {
+    if (mime === normalized) return ext;
+  }
+  return "";
+}
+
+function isGenericPastedName(baseName: string): boolean {
+  const lower = baseName.toLowerCase();
+  return GENERIC_PASTED_NAMES.has(lower) || GENERIC_PASTED_IMAGE_RE.test(baseName);
+}
+
+/**
+ * Returns a clean filename for pasted files. Empty or generic screenshot names
+ * (such as `""`, `"blob"`, or `"image.png"`) become `pasted-image.<ext>` (or
+ * `pasted-file.<ext>` for non-images) with the extension inferred from `mimeType`.
+ */
+export function normalizePastedFileName(
+  name: string | undefined,
+  mimeType: string | undefined,
+  genericIndex = 0,
+): string {
+  const rawBase = sanitizeAttachmentName(name, "");
+  if (!isGenericPastedName(rawBase)) {
+    return rawBase;
+  }
+  const normalizedMime = normalizeMimeType(mimeType);
+  const inferredExt = extensionForMimeType(normalizedMime) || extensionOf(rawBase);
+  const isImage =
+    normalizedMime.startsWith("image/") ||
+    GENERIC_PASTED_IMAGE_RE.test(rawBase) ||
+    rawBase.toLowerCase() === "image";
+  const stem = isImage ? "pasted-image" : "pasted-file";
+  const suffix = genericIndex > 0 ? `-${genericIndex + 1}` : "";
+  return inferredExt !== "" ? `${stem}${suffix}.${inferredExt}` : `${stem}${suffix}`;
+}
+
+export function renameWebFile(file: WebFileLike, nextName: string): WebFileLike {
+  if (file.name === nextName) return file;
+  return {
+    name: nextName,
+    ...(file.type !== undefined ? { type: file.type } : {}),
+    ...(file.size !== undefined ? { size: file.size } : {}),
+    ...(file.arrayBuffer !== undefined ? { arrayBuffer: () => file.arrayBuffer!() } : {}),
+  };
+}
+
+export function formatTooLargeFileError(file: { name?: string; size?: number }): string {
+  const safeName = sanitizeAttachmentName(file.name);
+  return `'${safeName}' exceeds the ${formatBytes(MAX_ATTACHMENT_BYTES)} upload limit.`;
+}
+
+function collectLocalFileUris(uris: readonly string[] | undefined): string[] {
+  if (!uris || uris.length === 0) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of uris) {
+    const trimmed = raw.trim();
+    if (trimmed === "" || !/^file:\/\//i.test(trimmed)) continue;
+    if (seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+export function decodeFileUriToPath(uri: string): string | null {
+  const trimmed = uri.trim();
+  if (!/^file:\/\//i.test(trimmed)) return null;
+  let rest = trimmed.slice("file://".length);
+  if (/^localhost\//i.test(rest)) {
+    rest = rest.slice("localhost".length);
+  }
+  if (/^\/[A-Za-z]:\//.test(rest)) {
+    rest = rest.slice(1);
+  }
+  if (rest === "" || (!rest.startsWith("/") && !/^[A-Za-z]:\//.test(rest))) {
+    return null;
+  }
+  try {
+    return decodeURIComponent(rest);
+  } catch {
+    return rest;
+  }
+}
+
+export function normalizeNativePasteEvent(event: NativePasteEvent): NormalizedAttachmentEvent {
+  const files: WebFileLike[] = [];
+  const errors: string[] = [];
+  let genericCount = 0;
+
+  for (const file of event.files ?? []) {
+    const rawBase = sanitizeAttachmentName(file.name, "");
+    const generic = isGenericPastedName(rawBase);
+    const normalizedName = normalizePastedFileName(
+      file.name,
+      file.type,
+      generic ? genericCount : 0,
+    );
+    if (generic) genericCount += 1;
+    files.push(renameWebFile(file, normalizedName));
+  }
+
+  for (const tooLarge of event.tooLarge ?? []) {
+    errors.push(formatTooLargeFileError(tooLarge));
+  }
+
+  const uris = files.length === 0 ? collectLocalFileUris(event.uris) : [];
+  return { files, errors, uris };
+}
+
+export function normalizeNativeFileDropEvent(
+  event: NativeFileDropEvent,
+): NormalizedAttachmentEvent {
+  const files: WebFileLike[] = [];
+  const errors: string[] = [];
+  const rawFiles = event.files ?? [];
+
+  for (const entry of rawFiles) {
+    if (entry.status === "tooLarge") {
+      errors.push(formatTooLargeFileError(entry));
+      continue;
+    }
+    if (entry.status === "read" && entry.file !== null) {
+      const existingName = sanitizeAttachmentName(entry.file.name, "");
+      const fallbackName = sanitizeAttachmentName(entry.name, "");
+      const file =
+        existingName === "" && fallbackName !== ""
+          ? renameWebFile(entry.file, fallbackName)
+          : entry.file;
+      files.push(file);
+    }
+  }
+
+  const uris = rawFiles.length === 0 ? collectLocalFileUris(event.uris) : [];
+  return { files, errors, uris };
+}
+
+export async function readLocalFileUris(
+  uris: readonly string[],
+  readBytes: (path: string) => Promise<Uint8Array>,
+): Promise<{ files: WebFileLike[]; errors: string[] }> {
+  const files: WebFileLike[] = [];
+  const errors: string[] = [];
+
+  for (const uri of uris) {
+    const path = decodeFileUriToPath(uri);
+    if (path === null) {
+      errors.push(`'${sanitizeAttachmentName(uri, "file")}' could not be read from its path.`);
+      continue;
+    }
+    const name = sanitizeAttachmentName(basenameOf(path));
+    const mimeType = guessMimeTypeForName(name);
+    try {
+      const bytes = await readBytes(path);
+      if (bytes.byteLength <= 0) {
+        errors.push(`'${name}' is empty or could not be read.`);
+        continue;
+      }
+      if (bytes.byteLength > MAX_ATTACHMENT_BYTES) {
+        errors.push(formatTooLargeFileError({ name, size: bytes.byteLength }));
+        continue;
+      }
+      const copy = bytes.slice();
+      files.push({
+        name,
+        type: mimeType,
+        size: copy.byteLength,
+        arrayBuffer: async () => copy.buffer,
+      });
+    } catch {
+      errors.push(`Could not read '${name}'.`);
+    }
+  }
+
+  return { files, errors };
+}
+
 export function validatePickedFile(
   file: WebFileLike,
   kind: AttachmentKind,
@@ -330,7 +549,7 @@ export function validatePickedFile(
     }
     if (file.size > MAX_ATTACHMENT_BYTES) {
       return {
-        error: `'${name}' exceeds the ${formatBytes(MAX_ATTACHMENT_BYTES)} upload limit.`,
+        error: formatTooLargeFileError(file),
       };
     }
   }

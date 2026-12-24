@@ -82,18 +82,23 @@ import {
   PICKER_UNAVAILABLE_FILES_MESSAGE,
   PICKER_UNAVAILABLE_IMAGES_MESSAGE,
   type AttachmentUploadStatus,
+  type NormalizedAttachmentEvent,
   type WebFileLike,
   attachmentSendBlockReason,
   attachmentStatusLabel,
   basenameOf,
   classifyAttachmentFile,
+  decodeFileUriToPath,
   describeUploadFailure,
   failedUploadBanner,
   formatAttachmentRejectionSummary,
   guessMimeTypeForName,
   isImageAttachment,
   isSupportedRasterImageMimeType,
+  normalizeNativeFileDropEvent,
+  normalizeNativePasteEvent,
   parseDataUrlBase64,
+  readLocalFileUris,
   resolveFileAttachmentMimeType,
   sanitizeAttachmentName,
   stripInlineBinary,
@@ -246,22 +251,6 @@ function parseImageAttachmentInput(
   };
 }
 
-interface WebClipboardItemLike {
-  kind?: string;
-  type?: string;
-  getAsFile?: () => WebFileLike | null;
-}
-
-interface WebClipboardDataLike {
-  items?: ArrayLike<WebClipboardItemLike> | null;
-  files?: ArrayLike<WebFileLike> | null;
-}
-
-interface WebPasteEventLike {
-  clipboardData?: WebClipboardDataLike | null;
-  preventDefault?: () => void;
-}
-
 interface WebFileReaderLike {
   result?: string | ArrayBuffer | null;
   onload?: (() => void) | null;
@@ -294,8 +283,6 @@ interface WebDocumentLike {
 }
 
 interface WebHostGlobals {
-  addEventListener?: (type: string, fn: (event: unknown) => void) => void;
-  removeEventListener?: (type: string, fn: (event: unknown) => void) => void;
   document?: WebDocumentLike;
   FileReader?: WebFileReaderConstructor;
 }
@@ -321,44 +308,13 @@ function toAttachmentState(status: AttachmentUploadStatus | undefined): Attachme
   }
 }
 
-function extractClipboardFiles(event: WebPasteEventLike): WebFileLike[] {
-  const files: WebFileLike[] = [];
-  const seen = new Set<WebFileLike>();
-  const push = (file: WebFileLike | null | undefined) => {
-    if (file === null || file === undefined) return;
-    if (seen.has(file)) return;
-    seen.add(file);
-    files.push(file);
-  };
-
-  const items = event.clipboardData?.items;
-  if (items !== null && items !== undefined) {
-    for (let index = 0; index < items.length; index += 1) {
-      const item = items[index];
-      if (item === null || item === undefined) continue;
-      if (item.kind !== undefined && item.kind !== "file") continue;
-      push(item.getAsFile?.());
-    }
-  }
-
-  if (files.length === 0) {
-    const clipboardFiles = event.clipboardData?.files;
-    if (clipboardFiles !== null && clipboardFiles !== undefined) {
-      for (let index = 0; index < clipboardFiles.length; index += 1) {
-        push(clipboardFiles[index]);
-      }
-    }
-  }
-
-  return files;
-}
-
 function readFileAsDataUrl(
   globals: WebHostGlobals,
   file: WebFileLike,
   failureLabel: string,
 ): Promise<string> {
-  if (!globals.FileReader && file.arrayBuffer) {
+  const isBlob = typeof Blob !== "undefined" && file instanceof Blob;
+  if ((!globals.FileReader || !isBlob) && file.arrayBuffer) {
     return file.arrayBuffer().then((buffer) => {
       const bytes = new Uint8Array(buffer);
       // Encode complete triples in bounded chunks so only the last chunk has padding.
@@ -431,6 +387,7 @@ export function ChatComposer(props: ChatComposerProps) {
   const attachImageData = signal("");
   const attachImageName = signal("");
   const attachError = signal<string | null>(null);
+  const fileDragOver = signal(false);
   let hydrationGeneration = 0;
   const pendingImages = signal(0);
   const imagePreviewState = signal<
@@ -2429,12 +2386,13 @@ export function ChatComposer(props: ChatComposerProps) {
     originKey: string,
     envId: EnvironmentId | null,
     files: readonly WebFileLike[],
+    extraErrors: readonly string[] = [],
   ) => {
-    if (files.length === 0) return;
+    if (files.length === 0 && extraErrors.length === 0) return;
     const snapshot = getComposerSnapshot(props.registry, originKey);
     let reservedCount = snapshot.attachments.length;
     const images: WebFileLike[] = [];
-    const errors: string[] = [];
+    const errors: string[] = [...extraErrors];
     let stagedDocuments = 0;
 
     for (const file of files) {
@@ -2477,6 +2435,44 @@ export function ChatComposer(props: ChatComposerProps) {
         setSnapshotAttachError(originKey, rejectionSummary);
       }
     }
+  };
+
+  const readDesktopFileUris = async (
+    uris: readonly string[],
+  ): Promise<{ files: WebFileLike[]; errors: string[] }> => {
+    try {
+      const fsPromises = await import("fs/promises");
+      return await readLocalFileUris(uris, (path) => fsPromises.readFile(path));
+    } catch {
+      return {
+        files: [],
+        errors: uris.map((uri) => {
+          const decoded = decodeFileUriToPath(uri);
+          const name = sanitizeAttachmentName(decoded !== null ? basenameOf(decoded) : uri);
+          return `Could not read '${name}' from its local path in this runtime.`;
+        }),
+      };
+    }
+  };
+
+  const handleNormalizedAttachmentEvent = async (
+    originKey: string,
+    envId: EnvironmentId | null,
+    normalized: NormalizedAttachmentEvent,
+  ) => {
+    let files = normalized.files;
+    const errors = [...normalized.errors];
+    if (normalized.uris.length > 0) {
+      const uriResult = await readDesktopFileUris(normalized.uris);
+      files = files.length === 0 ? uriResult.files : [...files, ...uriResult.files];
+      errors.push(...uriResult.errors);
+    }
+    if (files.length === 0) {
+      const rejectionSummary = formatAttachmentRejectionSummary(errors);
+      if (rejectionSummary !== null) setSnapshotAttachError(originKey, rejectionSummary);
+      return;
+    }
+    await addPickedFiles(originKey, envId, files, errors);
   };
 
   const openFilePicker = (options: {
@@ -2612,24 +2608,6 @@ export function ChatComposer(props: ChatComposerProps) {
     });
   };
 
-  if (
-    props.embedded !== true &&
-    typeof webHost.addEventListener === "function" &&
-    typeof webHost.removeEventListener === "function"
-  ) {
-    const onPaste = (raw: unknown) => {
-      const event = raw as WebPasteEventLike;
-      const files = extractClipboardFiles(event);
-      if (files.length === 0) return;
-      const originKey = currentComposerKey();
-      const envId = props.registry.activeEnvironmentId();
-      if (originKey === null) return;
-      event.preventDefault?.();
-      void addPickedFiles(originKey, envId, files);
-    };
-    webHost.addEventListener("paste", onPaste);
-    cleanup(() => webHost.removeEventListener?.("paste", onPaste));
-  }
   cleanup(() => {
     filePickerInput?.remove?.();
     filePickerInput = null;
@@ -3839,6 +3817,12 @@ export function ChatComposer(props: ChatComposerProps) {
           </Card>
         </If>
 
+        <If when={!attachPanelOpen() && attachError() !== null}>
+          <View role="alert" testID="composer-attach-error">
+            <UiErrorBanner message={attachError()} />
+          </View>
+        </If>
+
         <If when={error()}>
           {(err) => (
             <View role="alert" testID="composer-error">
@@ -4577,11 +4561,39 @@ export function ChatComposer(props: ChatComposerProps) {
               ? "gap-0 rounded-xl border-border/80 bg-card py-0 shadow-sm"
               : "gap-0 rounded-2xl border-border/80 bg-card py-0 shadow-sm"
           }
+          classList={{
+            "ring-2 ring-primary/60 bg-primary/5": fileDragOver(),
+          }}
         >
           <View
             class={props.embedded === true ? "px-2.5 pb-2 pt-2.5" : "px-3.5 pb-2.5 pt-3"}
             onFocusIn={() => composerFocusWithin.set(true)}
             onFocusOut={() => composerFocusWithin.set(false)}
+            onFileDragEnter={(event) => {
+              const hasLinksOnly =
+                event.links.length > 0 &&
+                event.uris.length === 0 &&
+                event.mimeTypes.length === 0;
+              if (!hasLinksOnly) fileDragOver.set(true);
+            }}
+            onFileDragLeave={() => {
+              fileDragOver.set(false);
+            }}
+            onFileDrop={(event) => {
+              fileDragOver.set(false);
+              const originKey = currentComposerKey();
+              if (originKey === null || originKey === "__none__") return;
+              const normalized = normalizeNativeFileDropEvent(event);
+              if (
+                normalized.files.length === 0 &&
+                normalized.errors.length === 0 &&
+                normalized.uris.length === 0
+              ) {
+                return;
+              }
+              const envId = props.registry.activeEnvironmentId();
+              void handleNormalizedAttachmentEvent(originKey, envId, normalized);
+            }}
             onKeyDown={(event) => {
               if (isImeComposingKeyEvent(event, imeComposing())) return;
               if (event.key === "ArrowUp") navigateHistory("up");
@@ -4923,6 +4935,22 @@ export function ChatComposer(props: ChatComposerProps) {
                   placeholder={sendHint().placeholder}
                   multiline
                   submitBehavior="submit"
+                  pasteMaxSize={MAX_ATTACHMENT_BYTES}
+                  onPaste={(event) => {
+                    if (disposed) return;
+                    const normalized = normalizeNativePasteEvent(event);
+                    if (
+                      normalized.files.length === 0 &&
+                      normalized.errors.length === 0 &&
+                      normalized.uris.length === 0
+                    ) {
+                      return;
+                    }
+                    const originKey = rowKey !== "__none__" ? rowKey : currentComposerKey();
+                    if (originKey === null || originKey === "__none__") return;
+                    const envId = rowEnvId ?? props.registry.activeEnvironmentId();
+                    void handleNormalizedAttachmentEvent(originKey, envId, normalized);
+                  }}
                   autoCapitalize="sentences"
                   autoCorrect={false}
                   testID="composer-input"
