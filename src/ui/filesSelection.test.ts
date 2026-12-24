@@ -13,6 +13,7 @@ import {
   parseFileLineReference,
   parseFilesContextState,
   resolveLineRangeSelection,
+  resolveReferenceLineRange,
   saveFilesContextState,
   selectionLineRange,
   serializeFilesContextState,
@@ -77,6 +78,70 @@ describe("file selection ranges", () => {
       start: 2,
       end: 3,
     });
+  });
+
+  test("rejects reference ranges beyond the file with LF, trailing breaks, and CRLF", () => {
+    expect(resolveReferenceLineRange("one\ntwo\nthree", 2, 3)).toEqual({
+      status: "ok",
+      selection: { start: 4, end: 13 },
+      startLine: 2,
+      endLine: 3,
+      totalLines: 3,
+    });
+    expect(resolveReferenceLineRange("one\ntwo\nthree", 3, 2)).toEqual({
+      status: "ok",
+      selection: { start: 4, end: 13 },
+      startLine: 2,
+      endLine: 3,
+      totalLines: 3,
+    });
+    expect(resolveReferenceLineRange("one\ntwo\nthree", 2, 4)).toEqual({
+      status: "ok",
+      selection: { start: 4, end: 13 },
+      startLine: 2,
+      endLine: 3,
+      totalLines: 3,
+    });
+    expect(resolveReferenceLineRange("one\ntwo\nthree", 40, 50)).toEqual({
+      status: "outOfRange",
+      requestedStartLine: 40,
+      requestedEndLine: 50,
+      totalLines: 3,
+    });
+    expect(resolveReferenceLineRange("one\ntwo\n", 2, 3)).toEqual({
+      status: "ok",
+      selection: { start: 4, end: 8 },
+      startLine: 2,
+      endLine: 3,
+      totalLines: 3,
+    });
+    expect(resolveReferenceLineRange("one\ntwo\n", 4, 5)).toEqual({
+      status: "outOfRange",
+      requestedStartLine: 4,
+      requestedEndLine: 5,
+      totalLines: 3,
+    });
+    expect(resolveReferenceLineRange("one\r\ntwo\r\nthree", 2, 3)).toEqual({
+      status: "ok",
+      selection: { start: 5, end: 15 },
+      startLine: 2,
+      endLine: 3,
+      totalLines: 3,
+    });
+    expect(resolveReferenceLineRange("one\r\ntwo\r\nthree", 4, 5)).toEqual({
+      status: "outOfRange",
+      requestedStartLine: 4,
+      requestedEndLine: 5,
+      totalLines: 3,
+    });
+    expect(resolveReferenceLineRange("one\r\ntwo\r\n", 2, 3)).toEqual({
+      status: "ok",
+      selection: { start: 5, end: 10 },
+      startLine: 2,
+      endLine: 3,
+      totalLines: 3,
+    });
+    expect(resolveReferenceLineRange("one\ntwo", Number.NaN, 1)).toBeNull();
   });
 });
 

@@ -222,12 +222,13 @@ function seedDatasets(): Map<string, Dataset> {
   datasets.set("env-a:t-1", {
     rootEntries: [entry("src", true), entry("README.md"), entry("large.txt")],
     dirs: {
-      src: [entry("src/app.ts"), entry("src/util.ts")],
+      src: [entry("src/app.ts"), entry("src/crlf.ts"), entry("src/util.ts")],
     },
     files: {
       "large.txt": "Preview only",
       "README.md": "# Readme\nneedle in docs\n",
       "src/app.ts": "const first = 1;\nneedle 😀 needle\nconst third = 3;\n",
+      "src/crlf.ts": "first\r\nsecond\r\nthird",
       "src/util.ts": "export const util = true;\n",
       "dist/bundle.js": "console.log('ignored');\n",
       ".env.local": "SECRET=1\n",
@@ -621,7 +622,40 @@ export function FilesTabFixture() {
         >
           <Text class="text-xs">Request app hash</Text>
         </Button>
-        <Button testID="fix-clear-request" onPress={() => requestedFile.set(null)}>
+        <Button
+          testID="fix-request-out-of-range"
+          onPress={() => requestedFile.set("README.md:L40-L50")}
+        >
+          <Text class="text-xs">Request beyond README</Text>
+        </Button>
+        <Button
+          testID="fix-request-crlf-valid"
+          onPress={() => requestedFile.set("src/crlf.ts:L2-L3")}
+        >
+          <Text class="text-xs">Request CRLF range</Text>
+        </Button>
+        <Button
+          testID="fix-request-crlf-out-of-range"
+          onPress={() => requestedFile.set("src/crlf.ts:L4-L5")}
+        >
+          <Text class="text-xs">Request beyond CRLF</Text>
+        </Button>
+        <Button
+          testID="fix-request-truncated-out-of-range"
+          onPress={() => requestedFile.set("large.txt:L40-L50")}
+        >
+          <Text class="text-xs">Request beyond truncated</Text>
+        </Button>
+        <Button
+          testID="fix-request-truncated-range"
+          onPress={() => requestedFile.set("large.txt:L1-L2")}
+        >
+          <Text class="text-xs">Request partial truncated</Text>
+        </Button>
+        <Button
+          testID="fix-clear-request"
+          onPress={() => requestedFile.set(null)}
+        >
           <Text class="text-xs">Clear request</Text>
         </Button>
         <Button testID="fix-deleted" onPress={() => { deleted = true; }}>
@@ -649,6 +683,18 @@ export function FilesTabFixture() {
           }}
         >
           <Text class="text-xs">Seed quote draft</Text>
+        </Button>
+        <Button
+          testID="fix-seed-bounds-draft"
+          onPress={() => {
+            void registry.setDraft(
+              "env-a",
+              "t-1",
+              "> `README.md:L40-L50`\n\nSeed\n",
+            );
+          }}
+        >
+          <Text class="text-xs">Seed bounds draft</Text>
         </Button>
       </View>
 

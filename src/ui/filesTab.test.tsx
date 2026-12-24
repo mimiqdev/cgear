@@ -461,6 +461,150 @@ test("restores selections from draft file references and returns focus after quo
   }
 });
 
+test("rejects out-of-range historical references without selecting unrelated lines", async () => {
+  const app = await openFilesFixture();
+  try {
+    await app.press("id:fix-request-out-of-range");
+    await app.waitUntil(
+      () => app.value("id:files-editor") === "# Readme\nneedle in docs\n",
+    );
+    await app.waitFor("id:files-file-error");
+    expect(
+      app.texts().some(
+        (text) =>
+          text.includes("L40-L50") &&
+          text.includes("beyond the end of this file") &&
+          text.includes("3 lines"),
+      ),
+    ).toBe(true);
+    expect(app.accessibility("id:files-editor")?.label).toBe(
+      "File editor: README.md",
+    );
+
+    // A valid range in the trailing-newline file still selects and clears the error.
+    await app.press("id:fix-request-line");
+    await app.waitUntil(() =>
+      app.accessibility("id:files-editor")?.label?.includes(
+        "README.md, line 2",
+      ) === true,
+    );
+    expect(app.shows("id:files-file-error")).toBe(false);
+
+    // CRLF line endings count the same lines and valid ranges still select.
+    await app.press("id:fix-request-crlf-valid");
+    await app.waitUntil(
+      () => app.value("id:files-editor") === "first\r\nsecond\r\nthird",
+    );
+    await app.waitUntil(() =>
+      app.accessibility("id:files-editor")?.label?.includes(
+        "src/crlf.ts, lines 2-3",
+      ) === true,
+    );
+    expect(app.shows("id:files-file-error")).toBe(false);
+    await app.press("id:fix-request-crlf-out-of-range");
+    await app.waitFor("id:files-file-error");
+    expect(
+      app.texts().some(
+        (text) =>
+          text.includes("L4-L5") &&
+          text.includes("beyond the end of this file") &&
+          text.includes("3 lines"),
+      ),
+    ).toBe(true);
+    expect(app.value("id:files-editor")).toBe("first\r\nsecond\r\nthird");
+    expect(app.accessibility("id:files-editor")?.label).toBe(
+      "File editor: src/crlf.ts",
+    );
+
+    // Truncated files keep their preview and reject references starting beyond
+    // the first 1 MiB, while overlapping ranges still clamp to the preview.
+    await app.press("id:fix-request-truncated-out-of-range");
+    await app.waitUntil(() => app.value("id:files-editor") === "Preview only");
+    await app.waitFor("id:files-file-error");
+    expect(
+      app.texts().some(
+        (text) => text.includes("L40-L50") && text.includes("first 1 MiB"),
+      ),
+    ).toBe(true);
+    expect(app.shows("id:files-preview-truncated")).toBe(true);
+    expect(app.accessibility("id:files-editor")?.label).toBe(
+      "File editor: large.txt",
+    );
+    await app.press("id:fix-request-truncated-range");
+    await app.waitUntil(() =>
+      app.accessibility("id:files-editor")?.label?.includes(
+        "large.txt, line 1",
+      ) === true,
+    );
+    expect(app.shows("id:files-file-error")).toBe(false);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("rejects out-of-range draft references, preserves the draft, and clears the error across threads", async () => {
+  const app = await openFilesFixture();
+  try {
+    await app.press("id:files-entry-README.md");
+    await app.waitFor("id:files-editor");
+    await app.clear("id:files-editor");
+    await app.type("id:files-editor", "draft\nbody\nend");
+    await app.waitUntil(() => app.value("id:files-editor") === "draft\nbody\nend");
+
+    await app.press("id:fix-seed-bounds-draft");
+    await app.waitFor("id:files-draft-reference-README.md:40-50");
+    await app.press("id:files-draft-reference-README.md:40-50");
+    await app.waitFor("id:files-file-error");
+    await app.waitUntil(() => app.value("id:files-editor") === "draft\nbody\nend");
+    expect(
+      app.texts().some(
+        (text) =>
+          text.includes("L40-L50") &&
+          text.includes("beyond the end of this file") &&
+          text.includes("3 lines"),
+      ),
+    ).toBe(true);
+    expect(app.shows("id:files-draft-status")).toBe(true);
+    expect(app.accessibility("id:files-editor")?.label).toBe(
+      "File editor: README.md",
+    );
+
+    await app.press("id:fix-request-line");
+    await app.waitUntil(() =>
+      app.accessibility("id:files-editor")?.label?.includes(
+        "README.md, lines 2-3",
+      ) === true,
+    );
+    expect(app.shows("id:files-file-error")).toBe(false);
+    expect(app.value("id:files-editor")).toBe("draft\nbody\nend");
+
+    await app.press("id:fix-request-out-of-range");
+    await app.waitFor("id:files-file-error");
+    await app.press("id:fix-select-a2");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("ready:yes:env-a:t-2")),
+    );
+    await app.waitFor("id:files-entry-thread2.ts");
+    expect(app.shows("id:files-file-error")).toBe(false);
+    expect(app.shows("id:files-editor")).toBe(false);
+    expect(app.shows("id:files-draft-reference-README.md:40-50")).toBe(false);
+
+    await app.press("id:fix-select-a1");
+    await app.waitUntil(() =>
+      app.texts().some((text) => text.includes("ready:yes:env-a:t-1")),
+    );
+    await app.waitUntil(() => app.value("id:files-editor") === "draft\nbody\nend");
+    await app.waitFor("id:files-draft-reference-README.md:40-50");
+    expect(app.shows("id:files-file-error")).toBe(false);
+    expect(app.shows("id:files-draft-status")).toBe(true);
+    expect(app.accessibility("id:files-editor")?.label).toBe(
+      "File editor: README.md",
+    );
+  } finally {
+    app.dispose();
+  }
+});
+
 test("keeps drafts across thread switches and reloads, then discards them deliberately", async () => {
   const app = await openFilesFixture();
   try {
