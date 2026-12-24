@@ -132,6 +132,7 @@ export interface SidebarProps {
   openAddProjectSignal?: Accessor<number>;
   onCollapseSidebar?: () => void;
   onResetSidebarWidth?: () => void;
+  titleBarLeftInset?: number;
   organizationStorage?: WebStorageLike;
   snoozeStorage?: AsyncStorageLike;
   notifications?: NotificationSettings;
@@ -1710,6 +1711,12 @@ export function Sidebar(props: SidebarProps) {
         trigger={
           <View
             testID="sidebar-header"
+            desktop={{ windowDrag: true }}
+            style={
+              props.titleBarLeftInset !== undefined && props.titleBarLeftInset > 0
+                ? { paddingLeft: props.titleBarLeftInset }
+                : undefined
+            }
             class="h-[52px] shrink-0 px-3 flex-row items-center justify-between gap-2"
           >
             <View class="min-w-0 flex-1 flex-row items-center gap-2">

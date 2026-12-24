@@ -5,6 +5,7 @@ import { createNotificationSettings } from "./threadNotifications";
 import type { SettingsTargetId } from "./settingsSearch";
 import { type Accessor, type InputRef, cleanup, computed, effect, keymap, signal, Text, untracked, View, windowSize } from "nsh";
 import { Button, ResizablePanel, ResizablePanelGroup } from "nsh/base";
+import { currentWindow, isAvailable, type TitleBarArea, type WindowRef } from "nsh/desktop";
 
 import type { ProjectId, ThreadId, TurnItemId } from "../contracts";
 import type { ClientRegistry } from "../runtime";
@@ -35,7 +36,13 @@ import { ChatComposer } from "./ChatComposer";
 import { ChatHeader } from "./ChatHeader";
 import { CommandPalette } from "./CommandPalette";
 import { HandoffDialog } from "./HandoffDialog";
-import { connectionMeta, describeError } from "./logic";
+import { connectionMeta, describeError, dispatchChecked, resolvePiModelSelection } from "./logic";
+import {
+  computeTitleBarInsets,
+  formatWindowTitle,
+  ZERO_TITLE_BAR,
+  type DesktopMenuActions,
+} from "./desktopShell";
 import { PairingDialog } from "./PairingDialog";
 import { RightPanel } from "./RightPanel";
 import { SettingsDialog } from "./SettingsDialog";
@@ -98,12 +105,22 @@ export interface WorkspaceProps {
   keybindings?: KeybindingsStore;
   /** Optional reactive viewport width override (used by headless resize tests). */
   viewportWidthOverride?: Accessor<number | null>;
+  /** Optional desktop application menu action registrar. */
+  onRegisterDesktopMenuActions?: (actions: DesktopMenuActions) => () => void;
 }
 
 
 
 export function Workspace(props: WorkspaceProps) {
   const registry = props.registry ?? clientRegistry;
+  const hostWindow: WindowRef | null = (() => {
+    if (!isAvailable) return null;
+    try {
+      return currentWindow();
+    } catch {
+      return null;
+    }
+  })();
   const storage = props.storage;
   const activeKeybindings = props.keybindings ?? defaultKeybindingsStore;
   const closedViews = createClosedPanelViews(storage);
@@ -174,6 +191,16 @@ export function Workspace(props: WorkspaceProps) {
   const compact = computed(() => layout().compact);
   const sidebarOpen = computed(() =>
     compact() ? layout().mobileSidebarVisible : layout().inlineSidebarVisible,
+  );
+  const rawTitleBar = computed<TitleBarArea>(() => {
+    if (!isAvailable || hostWindow === null) return ZERO_TITLE_BAR;
+    return hostWindow.titleBar();
+  });
+  const titleBarInsets = computed(() =>
+    computeTitleBarInsets(rawTitleBar(), !layout().inlineSidebarVisible),
+  );
+  const expandedSidebarLeftInset = computed(() =>
+    computeTitleBarInsets(rawTitleBar(), false).sidebarLeftInset,
   );
   const inspectorOpen = computed(() => layout().inspectorVisible);
 
@@ -667,6 +694,59 @@ export function Workspace(props: WorkspaceProps) {
       });
   };
 
+  const createNewThreadFromMenu = async () => {
+    const entries = registry.allEnvironmentEntries();
+    const activeEnvId = registry.activeEnvironmentId();
+    const activeProjId = registry.activeProjectId();
+    let target: { environmentId: typeof entries[number]["environmentId"]; projectId: ProjectId } | null = null;
+    if (activeEnvId !== null && activeProjId !== null) {
+      const entry = entries.find((item) => item.environmentId === activeEnvId);
+      if (entry?.store.projects().some((project) => project.id === activeProjId) === true) {
+        target = { environmentId: activeEnvId, projectId: activeProjId };
+      }
+    }
+    if (target === null && activeEnvId !== null) {
+      const entry = entries.find((item) => item.environmentId === activeEnvId);
+      const first = entry?.store.projects()[0];
+      if (first !== undefined) {
+        target = { environmentId: activeEnvId, projectId: first.id };
+      }
+    }
+    if (target === null) {
+      for (const entry of entries) {
+        const first = entry.store.projects()[0];
+        if (first !== undefined) {
+          target = { environmentId: entry.environmentId, projectId: first.id };
+          break;
+        }
+      }
+    }
+    if (target === null) return;
+    const store = registry.getStore(target.environmentId);
+    if (store === null) return;
+    const threadId = crypto.randomUUID();
+    const modelSelection =
+      registry.getPreferredModelForProject(target.environmentId, target.projectId) ??
+      resolvePiModelSelection(store);
+    try {
+      await dispatchChecked(registry, target.environmentId, {
+        type: "threadCreate",
+        threadId,
+        projectId: target.projectId,
+        title: "New thread",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        createdBy: "user",
+        creationSource: "client",
+        workspaceMode: "shared",
+      });
+      registry.selectEnvironmentProjectThread(target.environmentId, target.projectId, threadId);
+    } catch (error) {
+      initError.set(describeError(error));
+    }
+  };
+
   const openFileInInspector = (path: string, line?: number) => {
     requestedFile.set({ path, line });
     openInspector();
@@ -737,6 +817,34 @@ export function Workspace(props: WorkspaceProps) {
     if (detail !== null && detail.thread.id === threadId) return detail.thread;
     return store.threads().find((thread) => thread.id === threadId) ?? null;
   });
+
+  const activeProject = computed(() => {
+    const projectId = activeThread()?.projectId ?? registry.activeProjectId();
+    if (projectId === null) return null;
+    return activeStore()?.projects().find((project) => project.id === projectId) ?? null;
+  });
+
+  effect(() => {
+    if (!isAvailable || hostWindow === null) return;
+    hostWindow.set({
+      title: formatWindowTitle(activeThread()?.title, activeProject()?.title),
+    });
+  });
+
+  if (props.onRegisterDesktopMenuActions !== undefined) {
+    cleanup(
+      props.onRegisterDesktopMenuActions({
+        openSettings: () => openGeneralSettings(),
+        openPairing: () => openPairingDialog(),
+        newThread: () => {
+          void createNewThreadFromMenu();
+        },
+        addProject: () => openAddProject(),
+        openCommandPalette: () => openCommandPaletteDialog(),
+        toggleSidebar: () => setSidebarOpen(!sidebarOpen()),
+      }),
+    );
+  }
 
   effect(() => {
     void registry.init().catch((error) => initError.set(describeError(error)));
@@ -1078,6 +1186,7 @@ export function Workspace(props: WorkspaceProps) {
                 openAddProjectSignal={openAddProjectCounter}
                 onCollapseSidebar={() => setSidebarOpen(false)}
                 onResetSidebarWidth={resetSidebarWidth}
+                titleBarLeftInset={titleBarInsets().sidebarLeftInset}
               />
             </If>
           </View>
@@ -1092,7 +1201,14 @@ export function Workspace(props: WorkspaceProps) {
             testID="workspace-chat-panel"
           >
             <If when={!sidebarOpen()}>
-              <View class="absolute left-3 top-2.5 z-20 rounded-md bg-background/90">
+              <View
+                class="absolute left-3 top-2.5 z-20 rounded-md bg-background/90"
+                style={
+                  titleBarInsets().headerLeftInset > 0
+                    ? { left: titleBarInsets().headerLeftInset }
+                    : undefined
+                }
+              >
                 <UiIconButton
                   icon="panelLeft"
                   size="sm"
@@ -1112,6 +1228,12 @@ export function Workspace(props: WorkspaceProps) {
               onOpenCommandPalette={openCommandPaletteDialog}
               onOpenTerminal={id => { requestedPreview.set(null); requestedTerminal.set(id); openInspector(); }}
               onOpenScriptPreview={req => { requestedTerminal.set(null); requestedPreview.set(req); openInspector(); }}
+              titleBarLeftInset={
+                titleBarInsets().headerLeftInset > 0
+                  ? titleBarInsets().headerLeftInset + (!sidebarOpen() ? 36 : 0)
+                  : 0
+              }
+              titleBarRightInset={titleBarInsets().headerRightInset}
             />
 
             <If when={skippedNavBanner()}>
@@ -1309,6 +1431,7 @@ export function Workspace(props: WorkspaceProps) {
               openAddProjectSignal={openAddProjectCounter}
               onCollapseSidebar={() => closeMobileSidebar(true)}
               onResetSidebarWidth={resetSidebarWidth}
+              titleBarLeftInset={expandedSidebarLeftInset()}
             />
           </View>
           <Button
