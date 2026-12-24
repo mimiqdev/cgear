@@ -8,9 +8,23 @@ import {
   View,
   type KeyEvent,
 } from "nsh";
-import { Button, Input } from "nsh/base";
+import { Button as BaseButton, Input as BaseInput } from "nsh/base";
+import {
+  Alert,
+  AlertDescription,
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  Empty,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+  Kbd,
+  Separator,
+} from "nsh-shadcn";
 
-import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
 import {
   filterKeybindingRules,
   formatKeybindingLabel,
@@ -30,6 +44,9 @@ import {
 interface FocusablePillLike {
   focus?: () => void;
 }
+
+const SHADCN_INPUT_CLASS =
+  "shrink h-9 w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs transition outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30";
 
 export interface KeybindingsSettingsProps {
   /** Optional isolated store (defaults to the workspace singleton backed by NSH Storage). */
@@ -326,11 +343,11 @@ export function KeybindingsSettings(props: KeybindingsSettingsProps) {
   };
 
   return (
-    <View class="gap-4" testID="keybindings-settings">
+    <CardContent class="gap-4" testID="keybindings-settings">
       <View class="flex-row items-center justify-between gap-3">
         <If when={props.filterQuery === undefined}>
           <View class="flex-1 min-w-0">
-            <Input
+            <BaseInput
               testID="keybindings-search"
               value={localQuery()}
               onChange={({ value }) => localQuery.set(value)}
@@ -353,14 +370,14 @@ export function KeybindingsSettings(props: KeybindingsSettingsProps) {
               accessibilityLabel="Search shortcuts"
               autoCapitalize="none"
               autoCorrect={false}
-              class="h-8 w-full rounded-md border border-input bg-background px-2.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
+              class={SHADCN_INPUT_CLASS}
             />
           </View>
         </If>
         <View class="shrink-0 flex-row items-center gap-2">
-          <UiButton
-            variant="secondary"
-            size="sm"
+          <Button
+            variant="outline"
+            size="default"
             label="Reset all"
             disabled={!store.hasCustomizations() || store.saving()}
             onPress={() => {
@@ -374,12 +391,21 @@ export function KeybindingsSettings(props: KeybindingsSettingsProps) {
       <If when={store.warning()}>
         {(warning) => (
           <View testID="keybindings-warning">
-            <UiErrorBanner
-              tone="warning"
-              message={warning()}
-              actionLabel="Dismiss"
-              onAction={() => store.dismissWarning()}
-            />
+            <Alert
+              variant="default"
+              icon="triangle-alert"
+              class="border-amber-500/35 bg-amber-500/10 text-amber-800 dark:border-amber-400/30 dark:text-amber-300"
+            >
+              <View class="flex-row items-center justify-between gap-3">
+                <AlertDescription description={warning()} class="flex-1" />
+                <Button
+                  size="sm"
+                  variant="outline"
+                  label="Dismiss"
+                  onPress={() => store.dismissWarning()}
+                />
+              </View>
+            </Alert>
           </View>
         )}
       </If>
@@ -387,43 +413,48 @@ export function KeybindingsSettings(props: KeybindingsSettingsProps) {
       <If when={inlineError()}>
         {(error) => (
           <View testID="keybindings-error">
-            <UiErrorBanner
-              tone="error"
-              message={error()}
-              actionLabel="Dismiss"
-              onAction={() => inlineError.set(null)}
-            />
+            <Alert variant="destructive" icon="octagon-x">
+              <View class="flex-row items-center justify-between gap-3">
+                <AlertDescription description={error()} class="flex-1" />
+                <Button
+                  size="sm"
+                  variant="outline"
+                  label="Dismiss"
+                  onPress={() => inlineError.set(null)}
+                />
+              </View>
+            </Alert>
           </View>
         )}
       </If>
 
       <If when={statusMessage()}>
         {(message) => (
-          <View
-            class="rounded-lg border border-border/70 bg-muted/40 px-2.5 py-1.5"
-            testID="keybindings-status"
-          >
-            <Text class="text-xs text-muted-foreground">{message()}</Text>
-          </View>
+          <Alert variant="default" icon="info" testID="keybindings-status">
+            <AlertDescription description={message()} />
+          </Alert>
         )}
       </If>
 
       <If when={groupedRules().length === 0}>
-        <View
-          class="rounded-lg border border-border/70 bg-card/50 px-4 py-6 items-center"
-          testID="keybindings-empty"
-        >
-          <Text class="text-xs text-muted-foreground">No shortcuts match your search.</Text>
-        </View>
+        <Empty testID="keybindings-empty">
+          <EmptyHeader>
+            <EmptyMedia variant="icon" icon="keyboard" />
+            <EmptyTitle title="No matching shortcuts" />
+            <EmptyDescription description="No shortcuts match your search." />
+          </EmptyHeader>
+        </Empty>
       </If>
 
       <Each of={groupedRules()} key={(entry) => entry.group}>
         {(entry) => (
-          <View class="gap-1.5">
-            <Text class="px-1 text-xs font-medium text-muted-foreground">{entry().group}</Text>
-            <View class="overflow-hidden rounded-lg border border-border/80 bg-card/60">
+          <View class="gap-2">
+            <Text class="px-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+              {entry().group}
+            </Text>
+            <Card class="py-0 gap-0">
               <Each of={entry().rules} key={(rule) => rule.id}>
-                {(rule) => {
+                {(rule, index) => {
                   const isRecordingThis = computed(() => recordingRuleId() === rule().id);
                   const displayLabel = computed(() =>
                     rule().isUnassigned
@@ -431,165 +462,174 @@ export function KeybindingsSettings(props: KeybindingsSettingsProps) {
                       : formatKeybindingLabel(rule().key, props.platform),
                   );
                   return (
-                    <View
-                      class="gap-1.5 border-b border-border/50 px-3.5 py-2.5 last:border-b-0"
-                      testID={`keybinding-row-${rule().id}`}
-                    >
-                      <View class="flex-row items-center justify-between gap-3">
-                        <View class="flex-1 min-w-0 gap-0.5">
-                          <View class="flex-row items-center gap-2">
-                            <Text class="text-sm font-medium text-foreground">{rule().label}</Text>
-                            <If when={rule().source === "custom" && !rule().isUnassigned}>
-                              <UiBadge label="Custom" tone="info" />
-                            </If>
-                            <If when={rule().isUnassigned}>
-                              <UiBadge label="Unassigned" tone="neutral" />
-                            </If>
-                          </View>
-                          <Text class="text-xs text-muted-foreground">{rule().detail}</Text>
-                          <View class="pt-0.5 flex-row items-center gap-2">
-                            <Button
-                              onPress={() => {
-                                void toggleWhenScope(rule());
-                              }}
-                              disabled={store.saving()}
-                              accessibilityLabel={`Toggle scope for ${rule().label}`}
-                              testID={`keybinding-when-${rule().id}`}
-                              class="rounded px-1.5 py-0.5 border border-border/60 bg-muted/40 hover:bg-accent/70 focus-visible:ring-2 focus-visible:ring-ring"
-                            >
-                              <Text class="text-xs text-muted-foreground">
-                                {rule().when === "always" ? "Always active" : "Outside inputs"}
-                              </Text>
-                            </Button>
-                          </View>
-                        </View>
-
-                        <View class="shrink-0 flex-row items-center gap-1.5">
-                          <If when={rule().source === "custom"}>
-                            <UiButton
-                              variant="ghost"
-                              size="xs"
-                              label="Reset"
-                              disabled={store.saving()}
-                              accessibilityLabel={`Reset ${rule().label} to default`}
-                              onPress={() => {
-                                void handleResetRule(rule());
-                              }}
-                              testID={`keybinding-reset-${rule().id}`}
-                            />
-                          </If>
-
-                          <If when={!rule().isUnassigned && !isRecordingThis()}>
-                            <UiButton
-                              variant="ghost"
-                              size="xs"
-                              label="Clear"
-                              disabled={store.saving()}
-                              accessibilityLabel={`Unassign ${rule().label}`}
-                              onPress={() => {
-                                void handleUnassign(rule());
-                              }}
-                              testID={`keybinding-unassign-${rule().id}`}
-                            />
-                          </If>
-
-                          <If when={!isRecordingThis()}>
-                            <Button
-                              ref={(el) => {
-                                pillRefs.set(rule().id, el as FocusablePillLike | null);
-                              }}
-                              onPress={() => startRecording(rule().id)}
-                              disabled={store.saving()}
-                              accessibilityLabel={`Record shortcut for ${rule().label}: ${displayLabel()}`}
-                              testID={`keybinding-pill-${rule().id}`}
-                              class="h-7 min-w-20 items-center justify-center rounded-md border border-border bg-muted/60 px-2.5 hover:border-ring hover:bg-accent/80 focus-visible:ring-2 focus-visible:ring-ring"
-                            >
-                              <Text
-                                class="text-xs font-medium"
-                                classList={{
-                                  "font-mono text-foreground": !rule().isUnassigned,
-                                  "text-muted-foreground": rule().isUnassigned,
-                                }}
-                              >
-                                {displayLabel()}
-                              </Text>
-                            </Button>
-                          </If>
-
-                          <If when={isRecordingThis()}>
-                            <View class="flex-row items-center gap-1.5">
-                              <View
-                                ref={(el) => {
-                                  activeRecorderRef = el as FocusablePillLike | null;
-                                  if (el !== null && recordingRuleId() === rule().id) {
-                                    focusRecorder();
-                                  }
-                                }}
-                                testID={`keybinding-input-${rule().id}`}
-                                focusable
-                                captureKeys="all"
-                                accessibilityLabel={`Press a new shortcut for ${rule().label}, or Escape to cancel`}
-                                onKeyDown={(event) => handleCaptureKeyDown(rule(), event)}
-                                class="h-7 w-40 justify-center rounded-md border border-ring bg-background px-2 ring-2 ring-ring/40"
-                              >
-                                <Text class="font-mono text-xs text-muted-foreground">
-                                  Press shortcut…
-                                </Text>
-                              </View>
-                              <UiButton
-                                variant="secondary"
+                    <View>
+                      <If when={index() > 0}>
+                        <Separator />
+                      </If>
+                      <View
+                        class="gap-2 px-4 py-3"
+                        testID={`keybinding-row-${rule().id}`}
+                      >
+                        <View class="flex-row items-center justify-between gap-4">
+                          <View class="flex-1 min-w-0 gap-1">
+                            <View class="flex-row flex-wrap items-center gap-2">
+                              <Text class="text-sm font-medium text-foreground">{rule().label}</Text>
+                              <If when={rule().source === "custom" && !rule().isUnassigned}>
+                                <Badge
+                                  label="Custom"
+                                  variant="outline"
+                                  class="border-sky-500/30 bg-sky-500/10 text-sky-700 dark:border-sky-400/30 dark:text-sky-300"
+                                />
+                              </If>
+                              <If when={rule().isUnassigned}>
+                                <Badge label="Unassigned" variant="secondary" />
+                              </If>
+                            </View>
+                            <Text class="text-xs text-muted-foreground">{rule().detail}</Text>
+                            <View class="pt-0.5 flex-row items-center gap-2">
+                              <Button
                                 size="xs"
-                                label="Cancel"
-                                onPress={() => cancelRecording()}
-                                testID={`keybinding-cancel-${rule().id}`}
+                                variant="outline"
+                                label={rule().when === "always" ? "Always active" : "Outside inputs"}
+                                disabled={store.saving()}
+                                accessibilityLabel={`Toggle scope for ${rule().label}`}
+                                onPress={() => {
+                                  void toggleWhenScope(rule());
+                                }}
+                                testID={`keybinding-when-${rule().id}`}
                               />
                             </View>
-                          </If>
-                        </View>
-                      </View>
+                          </View>
 
-                      <If when={rule().conflicts.length > 0}>
-                        <View
-                          class="rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1"
-                          testID={`keybinding-conflict-${rule().id}`}
-                        >
-                          <Text class="text-xs text-amber-800 dark:text-amber-300">
-                            {conflictSummary(rule())}
-                          </Text>
+                          <View class="shrink-0 flex-row items-center gap-2">
+                            <If when={rule().source === "custom"}>
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                label="Reset"
+                                disabled={store.saving()}
+                                accessibilityLabel={`Reset ${rule().label} to default`}
+                                onPress={() => {
+                                  void handleResetRule(rule());
+                                }}
+                                testID={`keybinding-reset-${rule().id}`}
+                              />
+                            </If>
+
+                            <If when={!rule().isUnassigned && !isRecordingThis()}>
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                label="Clear"
+                                disabled={store.saving()}
+                                accessibilityLabel={`Unassign ${rule().label}`}
+                                onPress={() => {
+                                  void handleUnassign(rule());
+                                }}
+                                testID={`keybinding-unassign-${rule().id}`}
+                              />
+                            </If>
+
+                            <If when={!isRecordingThis()}>
+                              <BaseButton
+                                ref={(el) => {
+                                  pillRefs.set(rule().id, el as FocusablePillLike | null);
+                                }}
+                                onPress={() => startRecording(rule().id)}
+                                disabled={store.saving()}
+                                accessibilityLabel={`Record shortcut for ${rule().label}: ${displayLabel()}`}
+                                testID={`keybinding-pill-${rule().id}`}
+                                class="h-8 min-w-20 items-center justify-center rounded-md border border-transparent px-1 hover:border-ring hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                              >
+                                <If
+                                  when={!rule().isUnassigned}
+                                  else={
+                                    <Badge label="Unassigned" variant="outline" />
+                                  }
+                                >
+                                  <Kbd key={displayLabel()} class="h-6 px-2 font-mono text-xs" />
+                                </If>
+                              </BaseButton>
+                            </If>
+
+                            <If when={isRecordingThis()}>
+                              <View class="flex-row items-center gap-2">
+                                <View
+                                  ref={(el) => {
+                                    activeRecorderRef = el as FocusablePillLike | null;
+                                    if (el !== null && recordingRuleId() === rule().id) {
+                                      focusRecorder();
+                                    }
+                                  }}
+                                  testID={`keybinding-input-${rule().id}`}
+                                  focusable
+                                  captureKeys="all"
+                                  accessibilityLabel={`Press a new shortcut for ${rule().label}, or Escape to cancel`}
+                                  onKeyDown={(event) => handleCaptureKeyDown(rule(), event)}
+                                  class="h-9 w-44 justify-center rounded-md border border-ring bg-background px-3 ring-[3px] ring-ring/50"
+                                >
+                                  <Text class="font-mono text-xs text-muted-foreground">
+                                    Press shortcut…
+                                  </Text>
+                                </View>
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  label="Cancel"
+                                  onPress={() => cancelRecording()}
+                                  testID={`keybinding-cancel-${rule().id}`}
+                                />
+                              </View>
+                            </If>
+                          </View>
                         </View>
-                      </If>
+
+                        <If when={rule().conflicts.length > 0}>
+                          <Alert
+                            variant="default"
+                            icon="triangle-alert"
+                            testID={`keybinding-conflict-${rule().id}`}
+                            class="border-amber-500/35 bg-amber-500/10 py-2 text-amber-800 dark:border-amber-400/30 dark:text-amber-300"
+                          >
+                            <AlertDescription description={conflictSummary(rule())} />
+                          </Alert>
+                        </If>
+                      </View>
                     </View>
                   );
                 }}
               </Each>
-            </View>
+            </Card>
           </View>
         )}
       </Each>
 
-      <View class="gap-1.5">
-        <Text class="px-1 text-xs font-medium text-muted-foreground">Protected</Text>
-        <View class="overflow-hidden rounded-lg border border-border/80 bg-card/40">
+      <View class="gap-2">
+        <Text class="px-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+          Protected
+        </Text>
+        <Card class="py-0 gap-0">
           <Each of={PROTECTED_KEYBINDINGS} key={(binding) => binding.keys}>
-            {(binding) => (
-              <View class="flex-row items-center justify-between gap-4 border-b border-border/50 px-3.5 py-2.5 last:border-b-0">
-                <View class="flex-1 min-w-0 gap-0.5">
-                  <View class="flex-row items-center gap-2">
-                    <Text class="text-sm font-medium text-foreground">{binding().action}</Text>
-                    <UiBadge label="Protected" tone="neutral" />
+            {(binding, index) => (
+              <View>
+                <If when={index() > 0}>
+                  <Separator />
+                </If>
+                <View class="flex-row items-center justify-between gap-4 px-4 py-3">
+                  <View class="flex-1 min-w-0 gap-0.5">
+                    <View class="flex-row items-center gap-2">
+                      <Text class="text-sm font-medium text-foreground">{binding().action}</Text>
+                      <Badge label="Protected" variant="secondary" />
+                    </View>
+                    <Text class="text-xs text-muted-foreground">{binding().detail}</Text>
                   </View>
-                  <Text class="text-xs text-muted-foreground">{binding().detail}</Text>
-                </View>
-                <View class="shrink-0 rounded-md border border-border bg-muted/60 px-2 py-1">
-                  <Text class="font-mono text-xs font-medium text-foreground">
-                    {binding().keys}
-                  </Text>
+                  <Kbd key={binding().keys} class="shrink-0 h-6 px-2 font-mono text-xs" />
                 </View>
               </View>
             )}
           </Each>
-        </View>
+        </Card>
       </View>
-    </View>
+    </CardContent>
   );
 }

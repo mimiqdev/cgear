@@ -1,0 +1,13 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "nsh-shadcn",
+      "version": "0.1.5",
+      "source": "crates.io",
+      "checksum": "sha256-b50c07ef8ed96c9093ac75deee8d99c80dd045c47b7c15b413d188c9f3ee1b3a",
+      "dir": "nsh-shadcn/0.1.5",
+      "module": "nsh-shadcn"
+    }
+  ]
+}

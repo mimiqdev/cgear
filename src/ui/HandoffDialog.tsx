@@ -1,5 +1,23 @@
 import { cleanup, computed, effect, Scroll, signal, Text, View } from "nsh";
-import { Dialog } from "nsh/base";
+import {
+  Alert,
+  AlertDescription,
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+  Field,
+  FieldLabel,
+  Input,
+  Separator,
+  Spinner,
+  toast,
+} from "nsh-shadcn";
 
 import type {
   PeerLinkRecord,
@@ -21,7 +39,34 @@ import {
   handoffStatusMeta,
   shortCommit,
 } from "./logic";
-import { UiBadge, UiButton, UiErrorBanner, UiField } from "./primitives";
+
+function statusBadgeStyle(tone: ReturnType<typeof handoffStatusMeta>["tone"]): {
+  variant: "default" | "secondary" | "destructive" | "outline";
+  class?: string;
+} {
+  if (tone === "success") {
+    return {
+      variant: "outline",
+      class:
+        "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+    };
+  }
+  if (tone === "danger") return { variant: "destructive" };
+  if (tone === "warning") {
+    return {
+      variant: "outline",
+      class:
+        "border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300",
+    };
+  }
+  if (tone === "info" || tone === "accent") {
+    return {
+      variant: "outline",
+      class: "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300",
+    };
+  }
+  return { variant: "secondary" };
+}
 
 export interface HandoffDialogProps {
   registry: ClientRegistry;
@@ -530,6 +575,7 @@ export function HandoffDialog(props: HandoffDialogProps) {
       if (token !== actionToken || epoch !== dialogEpoch || !props.open) return;
       if (environmentId() !== env || threadId() !== tid) return;
       localRecord.set({ environmentId: env, threadId: tid, record });
+      toast.success("Thread handoff started.");
     } catch (handoffError) {
       if (token !== actionToken || epoch !== dialogEpoch || !props.open) return;
       if (environmentId() !== env || threadId() !== tid) return;
@@ -645,6 +691,7 @@ export function HandoffDialog(props: HandoffDialogProps) {
       if (currentOrigin === null || currentOrigin.linkId !== origin.linkId) return;
       adoptConfirming.set(false);
       adoptSuccess.set(true);
+      toast.success("Thread is now a normal thread.");
     } catch (err) {
       if (token !== actionToken || epoch !== dialogEpoch || !props.open) return;
       if (environmentId() !== env || threadId() !== tid) return;
@@ -688,6 +735,7 @@ export function HandoffDialog(props: HandoffDialogProps) {
       const current = currentHandoff();
       if (current !== null && current.id !== record.id) return;
       localRecord.set({ environmentId: env, threadId: tid, record: next });
+      toast.success("Thread handoff cancelled.");
     } catch (cancelError) {
       if (token !== actionToken || epoch !== dialogEpoch || !props.open) return;
       if (environmentId() !== env || threadId() !== tid) return;
@@ -710,492 +758,578 @@ export function HandoffDialog(props: HandoffDialogProps) {
   return (
     <Dialog
       open={props.open}
-      animation="fade"
-      role="dialog"
-      testID="handoff-dialog"
-      accessibilityLabel="Handoff thread"
       onOpenChange={({ open }) => props.onOpenChange(open)}
-      backdropClass="bg-black/40"
-      class="m-auto w-full max-w-2xl rounded-xl border border-border bg-card text-card-foreground shadow-xl"
     >
-      <Scroll style={{ maxHeight: 640 }} contentClass="gap-3 p-5">
-        <View class="flex-row items-start gap-3">
-          <View class="flex-1 gap-1 min-w-0">
-            <Text class="text-lg font-semibold text-foreground">Handoff thread</Text>
-            <Text class="text-xs text-muted-foreground">
-              Move execution of this thread to another paired environment. The source
-              copy stays intact until released.
-            </Text>
-          </View>
-          <UiButton
+      <DialogContent
+        showCloseButton={false}
+        testID="handoff-dialog"
+        class="sm:max-w-2xl p-0 gap-0 overflow-hidden bg-card text-card-foreground"
+      >
+        <View class="relative p-6 pb-4">
+          <DialogHeader class="pr-8">
+            <DialogTitle text="Handoff thread" />
+            <DialogDescription text="Move execution of this thread to another paired environment. The source copy stays intact until released." />
+          </DialogHeader>
+          <Button
             variant="ghost"
-            size="sm"
-            label="Close"
+            size="icon-sm"
+            icon="x"
             accessibilityLabel="Close handoff dialog"
             onPress={() => props.onOpenChange(false)}
             testID="handoff-close"
+            class="absolute top-4 right-4 text-muted-foreground hover:text-foreground"
           />
         </View>
 
-        <If when={activeThread() !== null}>
-          <Text class="text-xs text-muted-foreground">
-            {`Thread: ${activeThread()?.title ?? ""}`}
-          </Text>
-        </If>
+        <Separator />
 
-        <If when={activeThread() === null}>
-          <Text class="text-xs text-muted-foreground">
-            Select a thread before starting a handoff.
-          </Text>
-        </If>
-
-        <If when={activeThread() !== null && isOriginFenced()}>
-          <View
-            testID="handoff-fenced-banner"
-            class="gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3"
-          >
-            <View class="flex-row flex-wrap items-center gap-2">
-              <UiBadge label="Limited link" tone="warning" />
-              <Text class="flex-1 min-w-0 text-sm font-medium text-amber-900 dark:text-amber-100">
-                This thread was moved here over a limited link
-              </Text>
-            </View>
-            <Text class="text-xs text-amber-800 dark:text-amber-200">
-              {`Its agent can change only what ${originLabel()} started here and cannot use this machine's links, until you make it a normal thread.`}
+        <Scroll style={{ maxHeight: 560 }} contentClass="gap-4 p-6">
+          <If when={activeThread() !== null}>
+            <Text class="text-xs text-muted-foreground">
+              {`Thread: ${activeThread()?.title ?? ""}`}
             </Text>
-            <If when={!adoptConfirming()}>
-              <View class="flex-row flex-wrap items-center gap-2">
-                <UiButton
-                  size="sm"
-                  variant="secondary"
-                  label="Make it a normal thread"
-                  disabled={!canAdoptOrigin() || actionBusy() !== null}
-                  onPress={() => {
-                    if (!canAdoptOrigin() || actionBusy() !== null) return;
-                    adoptError.set(null);
-                    adoptConfirming.set(true);
-                  }}
-                  testID="handoff-adopt-open"
-                />
-                <If when={!canAdoptOrigin()}>
-                  <Text
-                    testID="handoff-adopt-permission-hint"
-                    class="flex-1 text-xs text-amber-800/90 dark:text-amber-200/90"
-                  >
-                    Only a full-access session can make this a normal thread.
-                  </Text>
-                </If>
-              </View>
-            </If>
-            <If when={adoptConfirming()}>
-              <View
-                testID="handoff-adopt-confirm-panel"
-                class="gap-2 rounded-md border border-border bg-background p-2.5"
-              >
-                <Text class="text-xs text-foreground">
-                  {`Making this a normal thread removes the limited-link restriction from ${originLabel()}. This thread will be allowed to use this machine's peer links and be handed off again. Only continue if you trust its contents.`}
-                </Text>
-                <View class="flex-row flex-wrap items-center gap-2">
-                  <UiButton
-                    size="sm"
-                    variant="primary"
-                    label={actionBusy() === "adopt" ? "Updating…" : "Confirm and make normal"}
-                    busy={actionBusy() === "adopt"}
-                    disabled={!canAdoptOrigin() || actionBusy() !== null}
-                    onPress={() => void confirmAdopt()}
-                    testID="handoff-adopt-confirm"
-                  />
-                  <UiButton
-                    size="sm"
-                    variant="ghost"
-                    label="Cancel"
-                    disabled={actionBusy() !== null}
-                    onPress={() => {
-                      adoptConfirming.set(false);
-                      adoptError.set(null);
-                    }}
-                    testID="handoff-adopt-cancel"
-                  />
-                </View>
-                <If when={!canAdoptOrigin()}>
-                  <Text
-                    testID="handoff-adopt-permission-hint"
-                    class="text-xs text-amber-800/90 dark:text-amber-200/90"
-                  >
-                    Only a full-access session can make this a normal thread.
-                  </Text>
-                </If>
-              </View>
-            </If>
-            <If when={adoptError() !== null}>
-              <View testID="handoff-adopt-error">
-                <UiErrorBanner message={adoptError()} />
-              </View>
-            </If>
-          </View>
-        </If>
+          </If>
 
-        <If when={adoptSuccess() && !isOriginFenced()}>
-          <View testID="handoff-adopt-success">
-            <UiErrorBanner
-              tone="success"
-              message="This thread is now a normal thread and can be handed off again."
-            />
-          </View>
-        </If>
+          <If when={activeThread() === null}>
+            <Text class="text-sm text-muted-foreground">
+              Select a thread before starting a handoff.
+            </Text>
+          </If>
 
-        <If when={currentHandoff()}>
-          {(record) => {
-            const meta = computed(() => handoffStatusMeta(record().status));
-            return (
-              <View
-                testID="handoff-current"
-                class="gap-2 rounded-lg border border-border bg-background p-3"
-              >
+          <If when={activeThread() !== null && isOriginFenced()}>
+            <Card
+              testID="handoff-fenced-banner"
+              class="border-amber-500/40 bg-amber-500/10 py-4 gap-3"
+            >
+              <CardContent class="px-4 gap-3">
                 <View class="flex-row flex-wrap items-center gap-2">
-                  <UiBadge
-                    label={meta().label}
-                    tone={meta().tone}
-                    testID="handoff-status"
+                  <Badge
+                    label="Limited link"
+                    variant="outline"
+                    class="border-amber-500/40 bg-amber-500/15 text-amber-900 dark:text-amber-100"
                   />
-                  <Text class="text-sm font-medium text-foreground">
-                    {handoffModeLabel(record().mode)}
-                  </Text>
-                  <Text class="flex-1 min-w-0 truncate text-xs text-muted-foreground">
-                    {`→ ${record().targetEnvironmentId}${
-                      record().targetProjectId !== undefined
-                        ? ` / ${record().targetProjectId ?? ""}`
-                        : ""
-                    }`}
+                  <Text class="flex-1 min-w-0 text-sm font-medium text-amber-900 dark:text-amber-100">
+                    This thread was moved here over a limited link
                   </Text>
                 </View>
-                <Text class="text-xs text-muted-foreground">
-                  {`Handoff ${record().id}`}
+                <Text class="text-xs text-amber-800 dark:text-amber-200">
+                  {`Its agent can change only what ${originLabel()} started here and cannot use this machine's links, until you make it a normal thread.`}
                 </Text>
-                <If when={record().error !== undefined}>
-                  <Text class="text-xs text-red-700 dark:text-red-300 select-text">
-                    {record().error}
-                  </Text>
-                </If>
-
-                <If when={record().status === "released"}>
-                  <View
-                    testID="handoff-readonly-banner"
-                    class="flex-row items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 p-2"
-                  >
-                    <UiBadge label="Read-only" tone="warning" />
-                    <Text class="flex-1 text-xs text-amber-800 dark:text-amber-200">
-                      {isUnknownHandoffResult(record())
-                        ? `This host could not confirm whether the handoff to ${record().targetEnvironmentId} completed. This thread stays read-only and locked here; cancelling cannot unlock it.`
-                        : `This thread has been released to ${record().targetEnvironmentId} and is read-only on this host. ${
-                            record().mode === "conversation-only"
-                              ? "The workspace and files stay on the origin host."
-                              : "The workspace was moved with the handoff."
-                          }`}
-                    </Text>
-                  </View>
-                </If>
-
-                <If when={isUnknownHandoffResult(record())}>
-                  <View
-                    testID="handoff-unknown-result"
-                    class="gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 p-2.5"
-                  >
-                    <View class="flex-row flex-wrap items-center gap-2">
-                      <UiBadge label="Unknown result" tone="warning" />
-                      <Text class="flex-1 min-w-0 text-xs font-medium text-amber-900 dark:text-amber-100">
-                        The server retries every 30 seconds while authorized. You can also retry now.
-                      </Text>
-                    </View>
-                    <View class="flex-row flex-wrap items-center gap-2">
-                      <UiButton
-                        size="sm"
-                        variant="primary"
-                        label={actionBusy() === "retry" ? "Retrying…" : "Retry handoff"}
-                        busy={actionBusy() === "retry"}
-                        disabled={actionBusy() !== null || retryBlocker() !== null}
-                        onPress={() => void retry()}
-                        testID="handoff-retry"
-                      />
-                      <If when={retryBlocker() === null}>
-                        <Text class="flex-1 text-xs text-muted-foreground">
-                          Retrying sends the same target project and mode again. The server reuses this handoff.
-                        </Text>
-                      </If>
-                    </View>
-                    <If when={retryBlocker() !== null}>
+                <If when={!adoptConfirming()}>
+                  <View class="flex-row flex-wrap items-center gap-2">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      label="Make it a normal thread"
+                      disabled={!canAdoptOrigin() || actionBusy() !== null}
+                      onPress={() => {
+                        if (!canAdoptOrigin() || actionBusy() !== null) return;
+                        adoptError.set(null);
+                        adoptConfirming.set(true);
+                      }}
+                      testID="handoff-adopt-open"
+                    />
+                    <If when={!canAdoptOrigin()}>
                       <Text
-                        testID="handoff-retry-blocker"
-                        class="text-xs text-amber-800 dark:text-amber-200"
+                        testID="handoff-adopt-permission-hint"
+                        class="flex-1 text-xs text-amber-800/90 dark:text-amber-200/90"
                       >
-                        {retryBlocker()}
+                        Only a full-access session can make this a normal thread.
                       </Text>
                     </If>
                   </View>
                 </If>
+                <If when={adoptConfirming()}>
+                  <Card
+                    testID="handoff-adopt-confirm-panel"
+                    class="bg-background py-3 gap-0"
+                  >
+                    <CardContent class="px-3.5 gap-3">
+                      <Text class="text-xs text-foreground">
+                        {`Making this a normal thread removes the limited-link restriction from ${originLabel()}. This thread will be allowed to use this machine's peer links and be handed off again. Only continue if you trust its contents.`}
+                      </Text>
+                      <View class="flex-row flex-wrap items-center gap-2">
+                        <Button
+                          size="sm"
+                          variant="default"
+                          label={
+                            actionBusy() === "adopt"
+                              ? "Updating…"
+                              : "Confirm and make normal"
+                          }
+                          disabled={!canAdoptOrigin() || actionBusy() !== null}
+                          leading={
+                            actionBusy() === "adopt" ? (
+                              <Spinner class="size-3.5" />
+                            ) : undefined
+                          }
+                          onPress={() => void confirmAdopt()}
+                          testID="handoff-adopt-confirm"
+                        />
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          label="Cancel"
+                          disabled={actionBusy() !== null}
+                          onPress={() => {
+                            adoptConfirming.set(false);
+                            adoptError.set(null);
+                          }}
+                          testID="handoff-adopt-cancel"
+                        />
+                      </View>
+                      <If when={!canAdoptOrigin()}>
+                        <Text
+                          testID="handoff-adopt-permission-hint"
+                          class="text-xs text-amber-800/90 dark:text-amber-200/90"
+                        >
+                          Only a full-access session can make this a normal thread.
+                        </Text>
+                      </If>
+                    </CardContent>
+                  </Card>
+                </If>
+                <If when={adoptError() !== null}>
+                  <View testID="handoff-adopt-error">
+                    <Alert variant="destructive" icon="circle-alert" class="py-2.5">
+                      <AlertDescription description={adoptError()} class="text-xs" />
+                    </Alert>
+                  </View>
+                </If>
+              </CardContent>
+            </Card>
+          </If>
 
-                <If when={record().status === "adopted"}>
-                  <Text class="text-xs text-emerald-700 dark:text-emerald-300">
-                    {isOriginFenced()
-                      ? "Adopted here over a limited link. Make it a normal thread before handing it off again."
-                      : record().targetEnvironmentId === environmentId()
-                        ? "Adopted on this host. You can hand this thread off again."
-                        : "The target host has adopted this thread."}
+          <If when={adoptSuccess() && !isOriginFenced()}>
+            <View testID="handoff-adopt-success">
+              <Alert
+                icon="circle-check"
+                class="border-emerald-500/30 bg-emerald-500/10 py-2.5 text-emerald-900 dark:text-emerald-100"
+              >
+                <AlertDescription
+                  description="This thread is now a normal thread and can be handed off again."
+                  class="text-xs text-emerald-800 dark:text-emerald-200"
+                />
+              </Alert>
+            </View>
+          </If>
+
+          <If when={currentHandoff()}>
+            {(record) => {
+              const meta = computed(() => handoffStatusMeta(record().status));
+              const badgeStyle = computed(() => statusBadgeStyle(meta().tone));
+              return (
+                <Card testID="handoff-current" class="py-4 gap-3">
+                  <CardContent class="px-4 gap-2.5">
+                    <View class="flex-row flex-wrap items-center gap-2">
+                      <Badge
+                        label={meta().label}
+                        variant={badgeStyle().variant}
+                        class={badgeStyle().class}
+                        testID="handoff-status"
+                      />
+                      <Text class="text-sm font-medium text-foreground">
+                        {handoffModeLabel(record().mode)}
+                      </Text>
+                      <Text class="flex-1 min-w-0 truncate text-xs text-muted-foreground">
+                        {`→ ${record().targetEnvironmentId}${
+                          record().targetProjectId !== undefined
+                            ? ` / ${record().targetProjectId ?? ""}`
+                            : ""
+                        }`}
+                      </Text>
+                    </View>
+                    <Text class="text-xs font-mono text-muted-foreground">
+                      {`Handoff ${record().id}`}
+                    </Text>
+                    <If when={record().error !== undefined}>
+                      <Text class="text-xs text-destructive select-text">
+                        {record().error}
+                      </Text>
+                    </If>
+
+                    <If when={record().status === "released"}>
+                      <Alert
+                        testID="handoff-readonly-banner"
+                        icon="triangle-alert"
+                        class="border-amber-500/30 bg-amber-500/10 py-2.5 text-amber-900 dark:text-amber-100"
+                      >
+                        <AlertDescription
+                          description={
+                            isUnknownHandoffResult(record())
+                              ? `This host could not confirm whether the handoff to ${record().targetEnvironmentId} completed. This thread stays read-only and locked here; cancelling cannot unlock it.`
+                              : `This thread has been released to ${record().targetEnvironmentId} and is read-only on this host. ${
+                                  record().mode === "conversation-only"
+                                    ? "The workspace and files stay on the origin host."
+                                    : "The workspace was moved with the handoff."
+                                }`
+                          }
+                          class="text-xs text-amber-800 dark:text-amber-200"
+                        />
+                      </Alert>
+                    </If>
+
+                    <If when={isUnknownHandoffResult(record())}>
+                      <Card
+                        testID="handoff-unknown-result"
+                        class="border-amber-500/30 bg-amber-500/10 py-3 gap-0"
+                      >
+                        <CardContent class="px-3.5 gap-2.5">
+                          <View class="flex-row flex-wrap items-center gap-2">
+                            <Badge
+                              label="Unknown result"
+                              variant="outline"
+                              class="border-amber-500/40 bg-amber-500/15 text-amber-900 dark:text-amber-100"
+                            />
+                            <Text class="flex-1 min-w-0 text-xs font-medium text-amber-900 dark:text-amber-100">
+                              The server retries every 30 seconds while authorized. You can also retry now.
+                            </Text>
+                          </View>
+                          <View class="flex-row flex-wrap items-center gap-2">
+                            <Button
+                              size="sm"
+                              variant="default"
+                              label={
+                                actionBusy() === "retry" ? "Retrying…" : "Retry handoff"
+                              }
+                              disabled={actionBusy() !== null || retryBlocker() !== null}
+                              leading={
+                                actionBusy() === "retry" ? (
+                                  <Spinner class="size-3.5" />
+                                ) : undefined
+                              }
+                              onPress={() => void retry()}
+                              testID="handoff-retry"
+                            />
+                            <If when={retryBlocker() === null}>
+                              <Text class="flex-1 text-xs text-muted-foreground">
+                                Retrying sends the same target project and mode again. The server reuses this handoff.
+                              </Text>
+                            </If>
+                          </View>
+                          <If when={retryBlocker() !== null}>
+                            <Text
+                              testID="handoff-retry-blocker"
+                              class="text-xs text-amber-800 dark:text-amber-200"
+                            >
+                              {retryBlocker()}
+                            </Text>
+                          </If>
+                        </CardContent>
+                      </Card>
+                    </If>
+
+                    <If when={record().status === "adopted"}>
+                      <Text class="text-xs text-emerald-700 dark:text-emerald-300">
+                        {isOriginFenced()
+                          ? "Adopted here over a limited link. Make it a normal thread before handing it off again."
+                          : record().targetEnvironmentId === environmentId()
+                            ? "Adopted on this host. You can hand this thread off again."
+                            : "The target host has adopted this thread."}
+                      </Text>
+                    </If>
+
+                    <If when={isCancellableHandoffStatus(record().status)}>
+                      <View class="flex-row flex-wrap items-center gap-2">
+                        <Button
+                          size="sm"
+                          variant="destructive"
+                          label={
+                            actionBusy() === "cancel" ? "Cancelling…" : "Cancel handoff"
+                          }
+                          disabled={actionBusy() !== null}
+                          leading={
+                            actionBusy() === "cancel" ? (
+                              <Spinner class="size-3.5" />
+                            ) : undefined
+                          }
+                          onPress={() => void cancel()}
+                          testID="handoff-cancel"
+                        />
+                        <Text class="flex-1 text-xs text-muted-foreground">
+                          This handoff has not been released yet. Cancelling unlocks the
+                          source thread.
+                        </Text>
+                      </View>
+                    </If>
+                  </CardContent>
+                </Card>
+              );
+            }}
+          </If>
+
+          <If when={actionError() !== null}>
+            <Alert variant="destructive" icon="circle-alert" class="py-2.5">
+              <AlertDescription description={actionError()} class="text-xs" />
+            </Alert>
+          </If>
+
+          <If when={activeThread() !== null && canOffer()}>
+            <View class="gap-4">
+              <View class="gap-2">
+                <View class="flex-row items-center gap-2">
+                  <Text class="flex-1 text-sm font-medium text-foreground">
+                    Target peer link
+                  </Text>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    label={linksLoading() ? "Refreshing…" : "Refresh links"}
+                    disabled={linksLoading()}
+                    leading={
+                      linksLoading() ? <Spinner class="size-3.5" /> : undefined
+                    }
+                    onPress={() => {
+                      if (linksLoading()) return;
+                      const env = environmentId();
+                      if (env !== null) void loadLinks(env);
+                    }}
+                    testID="handoff-refresh-links"
+                  />
+                </View>
+                <If when={linksError() !== null}>
+                  <Alert variant="destructive" icon="circle-alert" class="py-2">
+                    <AlertDescription description={linksError()} class="text-xs" />
+                  </Alert>
+                </If>
+                <If when={links().length === 0}>
+                  <Text class="text-xs text-muted-foreground">
+                    No peer links on this environment. Pair another server under
+                    Environments → Peer links first.
                   </Text>
                 </If>
-
-                <If when={isCancellableHandoffStatus(record().status)}>
-                  <View class="flex-row flex-wrap items-center gap-2">
-                    <UiButton
-                      size="sm"
-                      variant="danger"
-                      label={actionBusy() === "cancel" ? "Cancelling…" : "Cancel handoff"}
-                      busy={actionBusy() === "cancel"}
-                      disabled={actionBusy() !== null}
-                      onPress={() => void cancel()}
-                      testID="handoff-cancel"
-                    />
-                    <Text class="flex-1 text-xs text-muted-foreground">
-                      This handoff has not been released yet. Cancelling unlocks the
-                      source thread.
-                    </Text>
+                <If when={links().length > 0}>
+                  <View class="flex-row flex-wrap gap-2">
+                    <Each of={links()} key={(link) => link.id}>
+                      {(link) => (
+                        <Button
+                          size="sm"
+                          variant={linkId() === link().id ? "default" : "outline"}
+                          accessibilityState={{ selected: linkId() === link().id }}
+                          label={`${link().peerName} · ${link().peerBaseUrl}`}
+                          onPress={() => selectLink(link().id)}
+                          testID={`handoff-link-${link().id}`}
+                        />
+                      )}
+                    </Each>
                   </View>
                 </If>
               </View>
-            );
-          }}
-        </If>
 
-        <UiErrorBanner message={actionError()} />
-
-        <If when={activeThread() !== null && canOffer()}>
-          <View class="gap-3">
-            <View class="gap-1.5">
-              <View class="flex-row items-center gap-2">
-                <Text class="flex-1 text-xs font-medium text-muted-foreground">
-                  Target peer link
-                </Text>
-                <UiButton
-                  size="xs"
-                  variant="ghost"
-                  label={linksLoading() ? "Refreshing…" : "Refresh links"}
-                  disabled={linksLoading()}
-                  onPress={() => {
-                    if (linksLoading()) return;
-                    const env = environmentId();
-                    if (env !== null) void loadLinks(env);
-                  }}
-                  testID="handoff-refresh-links"
+              <Field>
+                <FieldLabel label="Target project ID" />
+                <Input
+                  value={targetProjectId()}
+                  onChange={({ value }) => updateTargetProject(value)}
+                  placeholder="Project ID on the target host"
+                  accessibilityLabel="Target project ID"
+                  onSubmit={() => void runPreview()}
+                  testID="handoff-target-project"
                 />
-              </View>
-              <UiErrorBanner message={linksError()} />
-              <If when={links().length === 0}>
-                <Text class="text-xs text-muted-foreground">
-                  No peer links on this environment. Pair another server under
-                  Environments → Peer links first.
-                </Text>
-              </If>
-              <If when={links().length > 0}>
-                <View class="flex-row flex-wrap gap-1.5">
-                  <Each of={links()} key={(link) => link.id}>
-                    {(link) => (
-                      <UiButton
-                        size="sm"
-                        variant={linkId() === link().id ? "primary" : "secondary"}
-                        selected={linkId() === link().id}
-                        label={`${link().peerName} · ${link().peerBaseUrl}`}
-                        onPress={() => selectLink(link().id)}
-                        testID={`handoff-link-${link().id}`}
-                      />
-                    )}
-                  </Each>
-                </View>
-              </If>
-            </View>
-
-            <View class="gap-1.5">
-              <UiField
-                label="Target project ID"
-                value={targetProjectId()}
-                onChange={updateTargetProject}
-                placeholder="Project ID on the target host"
-                testID="handoff-target-project"
-                onSubmit={() => void runPreview()}
-              />
-              <View class="flex-row flex-wrap items-center gap-2">
-                <UiButton
-                  size="sm"
-                  variant="secondary"
-                  label={previewLoading() ? "Previewing…" : "Preview handoff"}
-                  busy={previewLoading()}
-                  disabled={previewLoading() || actionBusy() !== null}
-                  onPress={() => void runPreview()}
-                  testID="handoff-preview-btn"
-                />
-                <Text class="flex-1 text-xs text-muted-foreground">
-                  Inspect the source Git summary before starting.
-                </Text>
-              </View>
-              <UiErrorBanner message={previewError()} />
-            </View>
-
-            <If when={(activePreview()?.targetProjects?.length ?? 0) > 0}>
-              <View class="gap-1">
-                <Text class="text-xs font-medium text-muted-foreground">
-                  Target projects on the peer
-                </Text>
-                <View class="flex-row flex-wrap gap-1.5">
-                  <Each
-                    of={activePreview()?.targetProjects ?? []}
-                    key={(project) => project.id}
-                  >
-                    {(project) => (
-                      <UiButton
-                        size="xs"
-                        variant={
-                          targetProjectId() === project().id ? "primary" : "secondary"
-                        }
-                        selected={targetProjectId() === project().id}
-                        label={`${project().title} (${project().id})`}
-                        onPress={() => chooseTargetProject(project())}
-                        testID={`handoff-target-project-${project().id}`}
-                      />
-                    )}
-                  </Each>
-                </View>
-              </View>
-            </If>
-
-            <If when={activePreview()}>
-              {(response) => (
-                <View
-                  testID="handoff-preview-summary"
-                  class="gap-1.5 rounded-md border border-border bg-background p-2.5"
-                >
-                  <If when={response().source}>
-                    {(source) => (
-                      <View class="gap-1.5">
-                        <Text class="text-xs font-medium text-muted-foreground">
-                          Source workspace
-                        </Text>
-                        <Text class="text-xs font-mono text-foreground select-text">
-                          {source().rootPath}
-                        </Text>
-                        <View class="flex-row flex-wrap items-center gap-1.5">
-                          <UiBadge
-                            label={source().branch ?? "detached"}
-                            tone="info"
-                          />
-                          <Text class="text-xs text-muted-foreground">
-                            {`HEAD ${shortCommit(source().headCommit)}`}
-                          </Text>
-                          <Text class="text-xs text-muted-foreground">
-                            {`Unpushed commits: ${source().unpushedCommits}`}
-                          </Text>
-                        </View>
-                        <View class="gap-0.5">
-                          <Text class="text-xs font-medium text-muted-foreground">
-                            {`Dirty files (${source().dirtyFiles.length})`}
-                          </Text>
-                          <If when={source().dirtyFiles.length === 0}>
-                            <Text class="text-xs text-muted-foreground">
-                              No uncommitted changes.
-                            </Text>
-                          </If>
-                          <Each of={source().dirtyFiles} key="index">
-                            {(file) => (
-                              <Text class="text-xs font-mono text-foreground truncate">
-                                {file()}
-                              </Text>
-                            )}
-                          </Each>
-                        </View>
-                        <Text class="text-xs text-muted-foreground">
-                          {`Estimated workspace bundle: ${bundleEstimateLabel()}`}
-                        </Text>
-                      </View>
-                    )}
-                  </If>
-                  <Text class="text-xs text-muted-foreground">
-                    {`Target environment: ${response().targetEnvironmentId}`}
+                <View class="flex-row flex-wrap items-center gap-3 pt-1">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    label={previewLoading() ? "Previewing…" : "Preview handoff"}
+                    disabled={previewLoading() || actionBusy() !== null}
+                    leading={
+                      previewLoading() ? <Spinner class="size-3.5" /> : undefined
+                    }
+                    onPress={() => void runPreview()}
+                    testID="handoff-preview-btn"
+                  />
+                  <Text class="flex-1 text-xs text-muted-foreground">
+                    Inspect the source Git summary before starting.
                   </Text>
                 </View>
-              )}
-            </If>
+                <If when={previewError() !== null}>
+                  <Alert variant="destructive" icon="circle-alert" class="py-2 mt-1">
+                    <AlertDescription description={previewError()} class="text-xs" />
+                  </Alert>
+                </If>
+              </Field>
 
-            <If when={bundleTooLarge()}>
-              <UiErrorBanner
-                tone="warning"
-                message={`Estimated workspace bundle (${bundleEstimateLabel()}) exceeds the 50 MiB handoff limit. Choose conversation-only or reduce workspace size.`}
-              />
-            </If>
+              <If when={(activePreview()?.targetProjects?.length ?? 0) > 0}>
+                <View class="gap-2">
+                  <Text class="text-sm font-medium text-foreground">
+                    Target projects on the peer
+                  </Text>
+                  <View class="flex-row flex-wrap gap-2">
+                    <Each
+                      of={activePreview()?.targetProjects ?? []}
+                      key={(project) => project.id}
+                    >
+                      {(project) => (
+                        <Button
+                          size="sm"
+                          variant={
+                            targetProjectId() === project().id ? "default" : "outline"
+                          }
+                          accessibilityState={{
+                            selected: targetProjectId() === project().id,
+                          }}
+                          label={`${project().title} (${project().id})`}
+                          onPress={() => chooseTargetProject(project())}
+                          testID={`handoff-target-project-${project().id}`}
+                        />
+                      )}
+                    </Each>
+                  </View>
+                </View>
+              </If>
 
-            <View class="gap-1.5">
-              <Text class="text-xs font-medium text-muted-foreground">
-                Transfer mode
-              </Text>
-              <View class="flex-row flex-wrap items-center gap-1.5">
-                <UiButton
-                  size="sm"
-                  variant={mode() === "conversation-only" ? "primary" : "secondary"}
-                  selected={mode() === "conversation-only"}
-                  label="Conversation only"
-                  onPress={() => mode.set("conversation-only")}
-                  testID="handoff-mode-conversation"
-                />
-                <UiButton
-                  size="sm"
-                  variant={mode() === "with-workspace" ? "primary" : "secondary"}
-                  selected={mode() === "with-workspace"}
-                  disabled={multiRepo()}
-                  label="With workspace (Git bundle ≤ 50 MiB)"
-                  onPress={() => mode.set("with-workspace")}
-                  testID="handoff-mode-workspace"
-                />
+              <If when={activePreview()}>
+                {(response) => (
+                  <Card testID="handoff-preview-summary" class="py-3.5 gap-0">
+                    <CardContent class="px-4 gap-2">
+                      <If when={response().source}>
+                        {(source) => (
+                          <View class="gap-2">
+                            <Text class="text-xs font-medium text-muted-foreground">
+                              Source workspace
+                            </Text>
+                            <Text class="text-xs font-mono text-foreground select-text">
+                              {source().rootPath}
+                            </Text>
+                            <View class="flex-row flex-wrap items-center gap-2">
+                              <Badge
+                                label={source().branch ?? "detached"}
+                                variant="outline"
+                                icon="git-branch"
+                                class="border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300"
+                              />
+                              <Text class="text-xs text-muted-foreground">
+                                {`HEAD ${shortCommit(source().headCommit)}`}
+                              </Text>
+                              <Text class="text-xs text-muted-foreground">
+                                {`Unpushed commits: ${source().unpushedCommits}`}
+                              </Text>
+                            </View>
+                            <View class="gap-0.5">
+                              <Text class="text-xs font-medium text-muted-foreground">
+                                {`Dirty files (${source().dirtyFiles.length})`}
+                              </Text>
+                              <If when={source().dirtyFiles.length === 0}>
+                                <Text class="text-xs text-muted-foreground">
+                                  No uncommitted changes.
+                                </Text>
+                              </If>
+                              <Each of={source().dirtyFiles} key="index">
+                                {(file) => (
+                                  <Text class="text-xs font-mono text-foreground truncate">
+                                    {file()}
+                                  </Text>
+                                )}
+                              </Each>
+                            </View>
+                            <Text class="text-xs text-muted-foreground">
+                              {`Estimated workspace bundle: ${bundleEstimateLabel()}`}
+                            </Text>
+                          </View>
+                        )}
+                      </If>
+                      <Text class="text-xs text-muted-foreground">
+                        {`Target environment: ${response().targetEnvironmentId}`}
+                      </Text>
+                    </CardContent>
+                  </Card>
+                )}
+              </If>
+
+              <If when={bundleTooLarge()}>
+                <Alert
+                  icon="triangle-alert"
+                  class="border-amber-500/30 bg-amber-500/10 py-2.5 text-amber-900 dark:text-amber-100"
+                >
+                  <AlertDescription
+                    description={`Estimated workspace bundle (${bundleEstimateLabel()}) exceeds the 50 MiB handoff limit. Choose conversation-only or reduce workspace size.`}
+                    class="text-xs text-amber-800 dark:text-amber-200"
+                  />
+                </Alert>
+              </If>
+
+              <View class="gap-2">
+                <Text class="text-sm font-medium text-foreground">Transfer mode</Text>
+                <View class="flex-row flex-wrap items-center gap-2">
+                  <Button
+                    size="sm"
+                    variant={mode() === "conversation-only" ? "default" : "outline"}
+                    accessibilityState={{ selected: mode() === "conversation-only" }}
+                    label="Conversation only"
+                    onPress={() => mode.set("conversation-only")}
+                    testID="handoff-mode-conversation"
+                  />
+                  <Button
+                    size="sm"
+                    variant={mode() === "with-workspace" ? "default" : "outline"}
+                    accessibilityState={{ selected: mode() === "with-workspace" }}
+                    disabled={multiRepo()}
+                    label="With workspace (Git bundle ≤ 50 MiB)"
+                    onPress={() => mode.set("with-workspace")}
+                    testID="handoff-mode-workspace"
+                  />
+                </View>
+                <If when={multiRepo()}>
+                  <Text
+                    class="text-xs text-muted-foreground"
+                    testID="handoff-repositories-notice"
+                  >
+                    Only the conversation can move. A single Git bundle cannot include the separate checkouts.
+                  </Text>
+                </If>
+                <Alert
+                  icon={mode() === "conversation-only" ? "triangle-alert" : "info"}
+                  class={
+                    mode() === "conversation-only"
+                      ? "border-amber-500/30 bg-amber-500/10 py-2.5 text-amber-900 dark:text-amber-100"
+                      : "border-sky-500/30 bg-sky-500/10 py-2.5 text-sky-900 dark:text-sky-100"
+                  }
+                >
+                  <AlertDescription
+                    description={
+                      mode() === "conversation-only"
+                        ? "Conversation only: files and workspace changes stay on the origin host. Only the transcript and portable context move to the target."
+                        : "With workspace: a Git bundle (≤ 50 MiB) plus uncommitted and untracked files move to the target. The source copy becomes read-only when released."
+                    }
+                    class={
+                      mode() === "conversation-only"
+                        ? "text-xs text-amber-800 dark:text-amber-200"
+                        : "text-xs text-sky-800 dark:text-sky-200"
+                    }
+                  />
+                </Alert>
               </View>
-              <If when={multiRepo()}>
-                <Text class="text-xs text-muted-foreground" testID="handoff-repositories-notice">
-                  Only the conversation can move. A single Git bundle cannot include the separate checkouts.
+
+              <If when={startBlocker() !== null}>
+                <Text
+                  testID="handoff-blocker"
+                  class="text-xs text-amber-700 dark:text-amber-300"
+                >
+                  {startBlocker()}
                 </Text>
               </If>
-              <UiErrorBanner
-                tone={mode() === "conversation-only" ? "warning" : "info"}
-                message={
-                  mode() === "conversation-only"
-                    ? "Conversation only: files and workspace changes stay on the origin host. Only the transcript and portable context move to the target."
-                    : "With workspace: a Git bundle (≤ 50 MiB) plus uncommitted and untracked files move to the target. The source copy becomes read-only when released."
-                }
-              />
-            </View>
 
-            <If when={startBlocker() !== null}>
-              <Text
-                testID="handoff-blocker"
-                class="text-xs text-amber-700 dark:text-amber-300"
-              >
-                {startBlocker()}
-              </Text>
-            </If>
-
-            <View class="flex-row flex-wrap items-center gap-2">
-              <UiButton
-                variant="primary"
-                size="md"
-                label={actionBusy() === "start" ? "Starting handoff…" : "Start handoff"}
-                busy={actionBusy() === "start"}
-                disabled={actionBusy() !== null || startBlocker() !== null}
-                onPress={() => void start()}
-                testID="handoff-start"
-              />
-              <Text class="flex-1 text-xs text-muted-foreground">
-                {threadRunning() || pendingApprovalCount() > 0
-                  ? "Handoff is blocked while this thread is running or has pending approvals."
-                  : "Starting locks the source thread until the handoff is cancelled or released."}
-              </Text>
+              <View class="flex-row flex-wrap items-center gap-3 pt-1">
+                <Button
+                  variant="default"
+                  label={actionBusy() === "start" ? "Starting handoff…" : "Start handoff"}
+                  disabled={actionBusy() !== null || startBlocker() !== null}
+                  leading={
+                    actionBusy() === "start" ? <Spinner class="size-4" /> : undefined
+                  }
+                  onPress={() => void start()}
+                  testID="handoff-start"
+                />
+                <Text class="flex-1 min-w-0 text-xs text-muted-foreground">
+                  {threadRunning() || pendingApprovalCount() > 0
+                    ? "Handoff is blocked while this thread is running or has pending approvals."
+                    : "Starting locks the source thread until the handoff is cancelled or released."}
+                </Text>
+              </View>
             </View>
-          </View>
-        </If>
-      </Scroll>
+          </If>
+        </Scroll>
+      </DialogContent>
     </Dialog>
   );
 }

@@ -1,16 +1,33 @@
 import type { InputRef, JSX } from "nsh";
-import { cleanup, computed, effect, Image, signal, Text, View } from "nsh";
-import { Button, Input, Select, Switch } from "nsh/base";
+import { cleanup, computed, effect, signal, Text, View } from "nsh";
+import { Input as BaseInput } from "nsh/base";
+import {
+  Alert,
+  AlertDescription,
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+  Empty,
+  EmptyContent,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+  FieldLabel,
+  Select,
+  Separator,
+  Spinner,
+  Switch,
+  Textarea,
+  toast,
+} from "nsh-shadcn";
 
 import type { EnvironmentId, McpServerConfig } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import { ICONS } from "./icons";
-import {
-  SelectTrigger,
-  UiBadge,
-  UiButton,
-  UiErrorBanner,
-} from "./primitives";
 import {
   activeVariablesOf,
   buildMcpCreateRequest,
@@ -35,11 +52,16 @@ import {
   type McpServerDraft,
   type McpServerDraftProblem,
   type McpServerFormMode,
-  type McpTransportKind,
   type McpVariableDraft,
 } from "./mcpServerForm";
 
 type FocusableEl = { focus?: () => void } | null;
+
+const SHADCN_INPUT_CLASS =
+  "shrink h-9 w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs transition outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30";
+
+const SHADCN_INPUT_INVALID_CLASS =
+  "shrink h-9 w-full min-w-0 rounded-md border border-destructive bg-transparent px-3 py-1 text-sm shadow-xs transition outline-none placeholder:text-muted-foreground focus-visible:border-destructive focus-visible:ring-[3px] focus-visible:ring-destructive/30 disabled:opacity-50 dark:bg-input/30";
 
 const MCP_TRANSPORT_ITEMS = [
   { value: "stdio", title: "stdio" },
@@ -210,11 +232,11 @@ export function McpServerForm(props: McpServerFormProps) {
   };
 
   return (
-    <View class="gap-2.5" testID={`${fieldPrefix()}-form`}>
-      <View class="flex-row flex-wrap items-start gap-2.5">
-        <View class="flex-1 min-w-0 gap-1">
-          <Text class="text-xs font-medium text-muted-foreground">Server name</Text>
-          <Input
+    <View class="gap-4" testID={`${fieldPrefix()}-form`}>
+      <View class="flex-row flex-wrap items-start gap-3">
+        <View class="flex-1 min-w-0 gap-1.5">
+          <FieldLabel label="Server name" />
+          <BaseInput
             ref={(el) => {
               nameInputRef = el ?? null;
               props.onNameInputRef?.(el ?? null);
@@ -229,16 +251,12 @@ export function McpServerForm(props: McpServerFormProps) {
             autoCapitalize="none"
             autoCorrect={false}
             submitBehavior="submit"
-            class="w-full rounded-md border bg-background px-2.5 py-1.5 text-sm text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring disabled:opacity-50"
-            classList={{
-              "border-red-500/80": nameProblem() !== null,
-              "border-input": nameProblem() === null,
-            }}
+            class={nameProblem() !== null ? SHADCN_INPUT_INVALID_CLASS : SHADCN_INPUT_CLASS}
           />
           <If when={nameProblem()}>
             {(problem) => (
               <View role="alert" testID={`${fieldPrefix()}-name-error`}>
-                <Text class="text-xs text-red-700 dark:text-red-300">
+                <Text class="text-xs text-destructive">
                   {mcpProblemMessage(problem())}
                 </Text>
               </View>
@@ -246,94 +264,74 @@ export function McpServerForm(props: McpServerFormProps) {
           </If>
         </View>
 
-        <View class="gap-1 shrink-0">
-          <Text class="text-xs font-medium text-muted-foreground">Transport</Text>
+        <View class="gap-1.5 shrink-0">
+          <FieldLabel label="Transport" />
           <Select
             items={MCP_TRANSPORT_ITEMS}
             value={props.draft.kind}
             disabled={isFormDisabled()}
-            onChange={({ value }) => {
+            onValueChange={({ value }) => {
               if (value === "stdio" || value === "http") {
                 updateDraft({ kind: value });
               }
             }}
             accessibilityLabel="MCP server transport"
             testID={transportTestID()}
-            trigger={
-              <SelectTrigger
-                label={props.draft.kind}
-                minWidth={104}
-                maxWidth={140}
-                mono
-              />
-            }
-            popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
-            itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+            class="w-[128px] font-mono"
           />
         </View>
       </View>
 
       <If when={props.draft.kind === "stdio"}>
-        <View class="gap-2.5">
-          <View class="flex-row flex-wrap items-start gap-2.5">
-            <View class="flex-1 min-w-0 gap-1">
-              <Text class="text-xs font-medium text-muted-foreground">Command</Text>
-              <Input
-                ref={(el) => {
-                  commandInputRef = el ?? null;
-                }}
-                testID={commandTestID()}
-                value={props.draft.command}
-                disabled={isFormDisabled()}
-                onChange={({ value }) => updateDraft({ command: value })}
-                onSubmit={handleSubmit}
-                placeholder="npx"
-                accessibilityLabel="Command"
-                autoCapitalize="none"
-                autoCorrect={false}
-                submitBehavior="submit"
-                class="w-full rounded-md border bg-background px-2.5 py-1.5 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring disabled:opacity-50"
-                classList={{
-                  "border-red-500/80": commandProblem() !== null,
-                  "border-input": commandProblem() === null,
-                }}
-              />
-              <If when={commandProblem()}>
-                {(problem) => (
-                  <View role="alert" testID={`${fieldPrefix()}-command-error`}>
-                    <Text class="text-xs text-red-700 dark:text-red-300">
-                      {mcpProblemMessage(problem())}
-                    </Text>
-                  </View>
-                )}
-              </If>
-            </View>
+        <View class="flex-row flex-wrap items-start gap-3">
+          <View class="flex-1 min-w-0 gap-1.5">
+            <FieldLabel label="Command" />
+            <BaseInput
+              ref={(el) => {
+                commandInputRef = el ?? null;
+              }}
+              testID={commandTestID()}
+              value={props.draft.command}
+              disabled={isFormDisabled()}
+              onChange={({ value }) => updateDraft({ command: value })}
+              onSubmit={handleSubmit}
+              placeholder="npx"
+              accessibilityLabel="Command"
+              autoCapitalize="none"
+              autoCorrect={false}
+              submitBehavior="submit"
+              class={`${commandProblem() !== null ? SHADCN_INPUT_INVALID_CLASS : SHADCN_INPUT_CLASS} font-mono`}
+            />
+            <If when={commandProblem()}>
+              {(problem) => (
+                <View role="alert" testID={`${fieldPrefix()}-command-error`}>
+                  <Text class="text-xs text-destructive">
+                    {mcpProblemMessage(problem())}
+                  </Text>
+                </View>
+              )}
+            </If>
+          </View>
 
-            <View class="flex-1 min-w-0 gap-1">
-              <Text class="text-xs font-medium text-muted-foreground">Arguments (one per line)</Text>
-              <Input
-                testID={argsTestID()}
-                value={props.draft.args}
-                disabled={isFormDisabled()}
-                onChange={({ value }) => updateDraft({ args: value })}
-                placeholder={"-y\n@modelcontextprotocol/server-filesystem\n."}
-                accessibilityLabel="Arguments, one per line"
-                multiline
-                submitBehavior="newline"
-                autoCapitalize="none"
-                autoCorrect={false}
-                style={{ minHeight: 64 }}
-                class="w-full rounded-md border border-input bg-background px-2.5 py-1.5 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring disabled:opacity-50"
-              />
-            </View>
+          <View class="flex-1 min-w-0 gap-1.5">
+            <FieldLabel label="Arguments (one per line)" />
+            <Textarea
+              testID={argsTestID()}
+              value={props.draft.args}
+              disabled={isFormDisabled()}
+              onChange={({ value }) => updateDraft({ args: value })}
+              placeholder={"-y\n@modelcontextprotocol/server-filesystem\n."}
+              accessibilityLabel="Arguments, one per line"
+              class="min-h-[80px] font-mono text-sm"
+            />
           </View>
         </View>
       </If>
 
       <If when={props.draft.kind === "http"}>
-        <View class="gap-1">
-          <Text class="text-xs font-medium text-muted-foreground">Server URL</Text>
-          <Input
+        <View class="gap-1.5">
+          <FieldLabel label="Server URL" />
+          <BaseInput
             ref={(el) => {
               urlInputRef = el ?? null;
             }}
@@ -347,16 +345,12 @@ export function McpServerForm(props: McpServerFormProps) {
             autoCapitalize="none"
             autoCorrect={false}
             submitBehavior="submit"
-            class="w-full rounded-md border bg-background px-2.5 py-1.5 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring disabled:opacity-50"
-            classList={{
-              "border-red-500/80": urlProblem() !== null,
-              "border-input": urlProblem() === null,
-            }}
+            class={`${urlProblem() !== null ? SHADCN_INPUT_INVALID_CLASS : SHADCN_INPUT_CLASS} font-mono`}
           />
           <If when={urlProblem()}>
             {(problem) => (
               <View role="alert" testID={`${fieldPrefix()}-url-error`}>
-                <Text class="text-xs text-red-700 dark:text-red-300">
+                <Text class="text-xs text-destructive">
                   {mcpProblemMessage(problem())}
                 </Text>
               </View>
@@ -365,14 +359,13 @@ export function McpServerForm(props: McpServerFormProps) {
         </View>
       </If>
 
-      <View class="gap-2 pt-0.5">
+      <View class="gap-2.5">
         <View class="flex-row items-center justify-between gap-2">
-          <Text class="text-xs font-medium text-muted-foreground">
-            {props.draft.kind === "http" ? "Headers" : "Environment variables"}
-          </Text>
-          <UiButton
-            size="xs"
-            variant="secondary"
+          <FieldLabel label={props.draft.kind === "http" ? "Headers" : "Environment variables"} />
+          <Button
+            size="sm"
+            variant="outline"
+            icon="plus"
             label={props.draft.kind === "http" ? "Add header" : "Add variable"}
             disabled={isFormDisabled()}
             onPress={addVariable}
@@ -393,95 +386,85 @@ export function McpServerForm(props: McpServerFormProps) {
               return p !== null && p.reason === "value";
             };
             return (
-              <View class="gap-1">
+              <View class="gap-1.5">
                 <View class="flex-row flex-wrap items-center gap-2">
-                  <Input
-                    ref={(el) => {
-                      varNameRefs.set(variable().id, el ?? null);
-                    }}
-                    testID={`${fieldPrefix()}-var-name-${index()}`}
-                    value={variable().name}
-                    disabled={isFormDisabled()}
-                    onChange={({ value }) => updateVariable(variable().id, { name: value })}
-                    placeholder={props.draft.kind === "http" ? "Authorization" : "API_KEY"}
-                    accessibilityLabel={
-                      props.draft.kind === "http" ? "Header name" : "Variable name"
-                    }
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                    style={{ width: 148 }}
-                    class="shrink-0 rounded-md border bg-background px-2 py-1 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring disabled:opacity-50"
-                    classList={{
-                      "border-red-500/80": nameInvalid(),
-                      "border-input": !nameInvalid(),
-                    }}
-                  />
-                  <Input
-                    ref={(el) => {
-                      varValueRefs.set(variable().id, el ?? null);
-                    }}
-                    testID={`${fieldPrefix()}-var-value-${index()}`}
-                    value={variable().value}
-                    disabled={isFormDisabled()}
-                    masked={variable().sensitive}
-                    onChange={({ value }) => updateVariable(variable().id, { value })}
-                    placeholder={
-                      keepsSaved() ? "Saved. Type to replace it." : "Value"
-                    }
-                    accessibilityLabel={
-                      props.draft.kind === "http"
-                        ? `Value of header ${variable().name || index() + 1}`
-                        : `Value of ${variable().name || index() + 1}`
-                    }
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                    class="flex-1 min-w-0 rounded-md border bg-background px-2 py-1 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring disabled:opacity-50"
-                    classList={{
-                      "border-red-500/80": valueInvalid(),
-                      "border-input": !valueInvalid(),
-                    }}
-                  />
+                  <View style={{ width: 164 }} class="shrink-0">
+                    <BaseInput
+                      ref={(el) => {
+                        varNameRefs.set(variable().id, el ?? null);
+                      }}
+                      testID={`${fieldPrefix()}-var-name-${index()}`}
+                      value={variable().name}
+                      disabled={isFormDisabled()}
+                      onChange={({ value }) => updateVariable(variable().id, { name: value })}
+                      placeholder={props.draft.kind === "http" ? "Authorization" : "API_KEY"}
+                      accessibilityLabel={
+                        props.draft.kind === "http" ? "Header name" : "Variable name"
+                      }
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      class={`${nameInvalid() ? SHADCN_INPUT_INVALID_CLASS : SHADCN_INPUT_CLASS} font-mono`}
+                    />
+                  </View>
+                  <View class="flex-1 min-w-0">
+                    <BaseInput
+                      ref={(el) => {
+                        varValueRefs.set(variable().id, el ?? null);
+                      }}
+                      testID={`${fieldPrefix()}-var-value-${index()}`}
+                      value={variable().value}
+                      disabled={isFormDisabled()}
+                      masked={variable().sensitive}
+                      onChange={({ value }) => updateVariable(variable().id, { value })}
+                      placeholder={
+                        keepsSaved() ? "Saved. Type to replace it." : "Value"
+                      }
+                      accessibilityLabel={
+                        props.draft.kind === "http"
+                          ? `Value of header ${variable().name || index() + 1}`
+                          : `Value of ${variable().name || index() + 1}`
+                      }
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      class={`${valueInvalid() ? SHADCN_INPUT_INVALID_CLASS : SHADCN_INPUT_CLASS} font-mono`}
+                    />
+                  </View>
                   <Button
-                    testID={`${fieldPrefix()}-var-secret-${index()}`}
+                    size="sm"
+                    variant={variable().sensitive ? "secondary" : "outline"}
+                    label={variable().sensitive ? "Secret" : "Plain"}
                     disabled={isFormDisabled() || keepsSaved()}
-                    selected={variable().sensitive}
                     accessibilityLabel={
                       variable().sensitive
                         ? `Mark ${variable().name || "entry"} as non-secret`
                         : `Mark ${variable().name || "entry"} as secret`
                     }
-                    accessibilityState={{ checked: variable().sensitive }}
                     onPress={() =>
                       updateVariable(variable().id, { sensitive: !variable().sensitive })
                     }
-                    class="h-6 shrink-0 flex-row items-center justify-center rounded-md border px-2 text-xs transition focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-40"
-                    classList={{
-                      "border-amber-500/40 bg-amber-500/12 text-amber-800 dark:text-amber-300":
-                        variable().sensitive,
-                      "border-border/70 bg-background text-muted-foreground hover:bg-accent/80 hover:text-foreground":
-                        !variable().sensitive,
-                    }}
-                  >
-                    <Text class="text-xs font-medium">
-                      {variable().sensitive ? "Secret" : "Plain"}
-                    </Text>
-                  </Button>
+                    testID={`${fieldPrefix()}-var-secret-${index()}`}
+                    class={
+                      variable().sensitive
+                        ? "border border-amber-500/40 bg-amber-500/12 text-amber-800 dark:text-amber-300"
+                        : undefined
+                    }
+                  />
                   <Button
-                    testID={`${fieldPrefix()}-var-remove-${index()}`}
+                    size="icon-sm"
+                    variant="ghost"
+                    icon="x"
                     disabled={isFormDisabled()}
                     accessibilityLabel={
                       props.draft.kind === "http" ? "Remove header" : "Remove variable"
                     }
                     onPress={() => removeVariable(variable().id)}
-                    class="size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition hover:bg-red-500/10 hover:text-red-700 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-40 dark:hover:text-red-300"
-                  >
-                    <Image src={ICONS.x} class="size-3 shrink-0 tint-muted-foreground" />
-                  </Button>
+                    testID={`${fieldPrefix()}-var-remove-${index()}`}
+                  />
                 </View>
                 <If when={rowProblem()}>
                   {(problem) => (
                     <View role="alert" testID={`${fieldPrefix()}-var-error-${index()}`}>
-                      <Text class="text-xs text-red-700 dark:text-red-300">
+                      <Text class="text-xs text-destructive">
                         {mcpProblemMessage(problem())}
                       </Text>
                     </View>
@@ -504,11 +487,10 @@ export function McpServerForm(props: McpServerFormProps) {
             const id = editServerId();
             return id === null ? undefined : `mcp-edit-removed-${id}`;
           })()}
-          class="rounded-md border border-red-500/30 bg-red-500/10 px-2.5 py-2"
         >
-          <Text class="text-xs text-red-700 dark:text-red-300">
-            This MCP server no longer exists.
-          </Text>
+          <Alert variant="destructive" icon="octagon-x">
+            <AlertDescription description="This MCP server no longer exists." />
+          </Alert>
         </View>
       </If>
 
@@ -520,19 +502,18 @@ export function McpServerForm(props: McpServerFormProps) {
               const id = editServerId();
               return id === null ? "settings-mcp-add-error" : `mcp-edit-error-${id}`;
             })()}
-            class="rounded-md border border-red-500/30 bg-red-500/10 px-2.5 py-2"
           >
-            <Text class="text-xs leading-relaxed text-red-700 dark:text-red-300 select-text">
-              {message()}
-            </Text>
+            <Alert variant="destructive" icon="octagon-x">
+              <AlertDescription description={message()} />
+            </Alert>
           </View>
         )}
       </If>
 
-      <View class="flex-row items-center justify-end gap-2 pt-0.5">
+      <View class="flex-row items-center justify-end gap-2 pt-1">
         <If when={props.showCancel && props.onCancel}>
-          <UiButton
-            size="xs"
+          <Button
+            size="default"
             variant="ghost"
             label={props.cancelLabel ?? "Cancel"}
             disabled={props.saving}
@@ -540,12 +521,12 @@ export function McpServerForm(props: McpServerFormProps) {
             testID={cancelTestID()}
           />
         </If>
-        <UiButton
-          size="xs"
-          variant="primary"
+        <Button
+          size="default"
+          variant="default"
           label={props.saving ? props.submitBusyLabel : props.submitLabel}
-          busy={props.saving}
           disabled={isFormDisabled()}
+          leading={props.saving ? <Spinner class="size-3.5" /> : undefined}
           onPress={handleSubmit}
           testID={submitTestID()}
         />
@@ -817,6 +798,7 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
       clearEditState();
       permissionDenied.set(false);
       successMessage.set(`Updated ${updated.name}.`);
+      toast.success(`Updated ${updated.name}`);
       scheduleFocus(() => editButtonRefs.get(focusId) ?? null);
     } catch (error) {
       if (!shouldApplyMcpAsyncResult(envId, props.environmentId, gen, envGeneration)) return;
@@ -846,7 +828,9 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
         serverList().map((item) => (item.id === updated.id ? updated : item)),
       );
       permissionDenied.set(false);
-      successMessage.set(`${updated.name} ${updated.enabled ? "enabled" : "disabled"}.`);
+      const msg = `${updated.name} ${updated.enabled ? "enabled" : "disabled"}.`;
+      successMessage.set(msg);
+      toast.success(msg);
     } catch (error) {
       if (!shouldApplyMcpAsyncResult(envId, props.environmentId, gen, envGeneration)) return;
       const formatted = formatMcpErrorMessage(error, sensitiveValues, "toggle");
@@ -889,6 +873,7 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
       confirmDeleteId.set(null);
       permissionDenied.set(false);
       successMessage.set(`Deleted ${server.name}.`);
+      toast.success(`Deleted ${server.name}`);
       scheduleFocus(() => addNameInputRef);
     } catch (error) {
       if (!shouldApplyMcpAsyncResult(envId, props.environmentId, gen, envGeneration)) return;
@@ -918,6 +903,7 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
       clearAddState();
       permissionDenied.set(false);
       successMessage.set(`Added ${created.name}.`);
+      toast.success(`Added ${created.name}`);
       scheduleFocus(() => addNameInputRef);
     } catch (error) {
       if (!shouldApplyMcpAsyncResult(envId, props.environmentId, gen, envGeneration)) return;
@@ -935,158 +921,160 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
   const addDirty = computed(() => isMcpDraftDirty(addDraft(), { kind: "add" }));
 
   const configuredContent = () => (
-    <View class="overflow-hidden rounded-xl border border-border/70 bg-card/70">
-      <View class="gap-0.5 border-b border-border/50 px-3.5 py-2.5">
-        <Text class="text-xs font-semibold text-foreground">
-          {`Configured Servers (${serverList().length})`}
-        </Text>
-        <Text class="text-xs text-muted-foreground">
-          Toggle servers on or off without removing their configuration. Secret values stay masked.
-        </Text>
-      </View>
+    <Card class="gap-0 overflow-hidden pb-0">
+      <CardHeader class="pb-4">
+        <CardTitle title={`Configured Servers (${serverList().length})`} />
+        <CardDescription description="Toggle servers on or off without removing their configuration. Secret values stay masked." />
+      </CardHeader>
+
+      <Separator />
 
       <If
         when={serverList().length > 0}
         else={
-          <View class="px-3.5 py-3">
-            <Text class="text-xs text-muted-foreground">
+          <CardContent class="py-6">
+            <Text class="text-sm text-muted-foreground">
               {isLoading()
                 ? "Loading MCP servers…"
                 : "No MCP servers configured yet. Add a stdio or HTTP server below."}
             </Text>
-          </View>
+          </CardContent>
         }
       >
         <Each of={serverList()} key={(server) => server.id}>
-          {(server) => (
-            <View class="gap-2 border-b border-border/50 px-3.5 py-3 last:border-b-0">
-              <View class="flex-row items-center justify-between gap-3">
-                <View class="flex-1 min-w-0 gap-1">
-                  <View class="flex-row flex-wrap items-center gap-1.5">
-                    <Text class="text-sm font-medium text-foreground truncate">
-                      {server().name}
+          {(server, index) => (
+            <View>
+              <If when={index() > 0}>
+                <Separator />
+              </If>
+              <View class="gap-3 px-6 py-4">
+                <View class="flex-row items-center justify-between gap-4">
+                  <View class="flex-1 min-w-0 gap-1">
+                    <View class="flex-row flex-wrap items-center gap-2">
+                      <Text class="text-sm font-medium text-foreground truncate">
+                        {server().name}
+                      </Text>
+                      <Badge
+                        label={server().transport.type}
+                        variant={server().transport.type === "http" ? "outline" : "secondary"}
+                        class={
+                          server().transport.type === "http"
+                            ? "font-mono border-sky-500/30 bg-sky-500/10 text-sky-700 dark:border-sky-400/30 dark:text-sky-300"
+                            : "font-mono"
+                        }
+                      />
+                      <If when={formatMcpTransportMeta(server().transport)}>
+                        {(meta) => (
+                          <Text class="text-xs text-muted-foreground">{meta()}</Text>
+                        )}
+                      </If>
+                    </View>
+                    <Text class="font-mono text-xs text-muted-foreground truncate select-text">
+                      {formatMcpTransportSummary(server().transport)}
                     </Text>
-                    <UiBadge
-                      label={server().transport.type}
-                      tone={server().transport.type === "http" ? "info" : "neutral"}
-                      mono
-                    />
-                    <If when={formatMcpTransportMeta(server().transport)}>
-                      {(meta) => (
-                        <Text class="text-xs text-muted-foreground">{meta()}</Text>
-                      )}
-                    </If>
                   </View>
-                  <Text class="text-xs font-mono text-muted-foreground truncate select-text">
-                    {formatMcpTransportSummary(server().transport)}
-                  </Text>
-                </View>
 
-                <View class="flex-row items-center gap-2 shrink-0">
-                  <Button
-                    ref={(el) => {
-                      editButtonRefs.set(server().id, el ?? null);
-                    }}
-                    disabled={!writeAllowed() || busyId() !== null || editSaving()}
-                    selected={editingId() === server().id}
-                    accessibilityLabel={`Edit ${server().name}`}
-                    onPress={() => openEdit(server())}
-                    testID={`mcp-edit-${server().id}`}
-                    class="size-6 items-center justify-center rounded-md transition active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-35"
-                    classList={{
-                      "bg-accent text-foreground": editingId() === server().id,
-                      "bg-transparent hover:bg-accent/80": editingId() !== server().id,
-                    }}
-                  >
-                    <Image
-                      src={ICONS.pencil}
-                      class={`size-3 shrink-0 ${editingId() === server().id ? "tint-foreground" : "tint-muted-foreground"}`}
-                    />
-                  </Button>
-
-                  <Switch
-                    checked={server().enabled}
-                    disabled={!writeAllowed() || busyId() !== null}
-                    onChange={({ checked }) => void toggleServer(server(), checked)}
-                    accessibilityLabel={`Toggle ${server().name}`}
-                    testID={`settings-mcp-toggle-${server().id}`}
-                    trackClass="h-5 w-9 rounded-full border border-border bg-muted transition-colors checked:border-primary checked:bg-primary disabled:opacity-40"
-                    thumbClass="size-4 rounded-full bg-background shadow-sm translate-x-0.5 checked:translate-x-4 transition-transform"
-                  />
-
-                  <Button
-                    ref={(el) => {
-                      deleteButtonRefs.set(server().id, el ?? null);
-                    }}
-                    disabled={!writeAllowed() || busyId() !== null}
-                    busy={busyId() === server().id}
-                    accessibilityLabel={`Delete ${server().name}`}
-                    onPress={() => requestDelete(server())}
-                    testID={`settings-mcp-delete-${server().id}`}
-                    class="h-6 flex-row items-center justify-center rounded-md border border-red-600/20 bg-red-600 px-2 text-xs font-medium text-white transition hover:bg-red-700 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-40 dark:border-red-400/30 dark:bg-red-500 dark:hover:bg-red-400"
-                  >
-                    <Text class="truncate">
-                      {busyId() === server().id ? "Deleting…" : "Delete"}
-                    </Text>
-                  </Button>
-                </View>
-              </View>
-
-              <If when={confirmDeleteId() === server().id}>
-                <View
-                  role="alert"
-                  testID={`mcp-delete-confirm-row-${server().id}`}
-                  class="flex-row flex-wrap items-center justify-between gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2"
-                >
-                  <Text class="flex-1 min-w-0 text-xs text-red-700 dark:text-red-300">
-                    {`Remove "${server().name}" from this environment? Agents will stop receiving it.`}
-                  </Text>
                   <View class="flex-row items-center gap-2 shrink-0">
-                    <UiButton
-                      size="xs"
-                      variant="ghost"
-                      label="Cancel"
-                      disabled={busyId() === server().id}
-                      onPress={() => cancelDeleteConfirm(true)}
-                      testID={`mcp-delete-cancel-${server().id}`}
+                    <View
+                      ref={(el) => {
+                        editButtonRefs.set(server().id, el as FocusableEl);
+                      }}
+                    >
+                      <Button
+                        size="icon-sm"
+                        variant={editingId() === server().id ? "secondary" : "ghost"}
+                        icon="square-pen"
+                        disabled={!writeAllowed() || busyId() !== null || editSaving()}
+                        accessibilityLabel={`Edit ${server().name}`}
+                        onPress={() => openEdit(server())}
+                        testID={`mcp-edit-${server().id}`}
+                      />
+                    </View>
+
+                    <Switch
+                      checked={server().enabled}
+                      disabled={!writeAllowed() || busyId() !== null}
+                      onCheckedChange={({ checked }) => void toggleServer(server(), checked)}
+                      accessibilityLabel={`Toggle ${server().name}`}
+                      testID={`settings-mcp-toggle-${server().id}`}
                     />
-                    <UiButton
-                      size="xs"
-                      variant="danger"
-                      label={busyId() === server().id ? "Removing…" : "Remove"}
-                      busy={busyId() === server().id}
-                      disabled={busyId() !== null}
-                      onPress={() => void confirmDelete(server())}
-                      testID={`mcp-delete-confirm-${server().id}`}
-                    />
+
+                    <View
+                      ref={(el) => {
+                        deleteButtonRefs.set(server().id, el as FocusableEl);
+                      }}
+                    >
+                      <Button
+                        size="sm"
+                        variant="destructive"
+                        label={busyId() === server().id ? "Deleting…" : "Delete"}
+                        disabled={!writeAllowed() || busyId() !== null}
+                        leading={busyId() === server().id ? <Spinner class="size-3.5" /> : undefined}
+                        accessibilityLabel={`Delete ${server().name}`}
+                        onPress={() => requestDelete(server())}
+                        testID={`settings-mcp-delete-${server().id}`}
+                      />
+                    </View>
                   </View>
                 </View>
-              </If>
 
-              <If when={editingId() === server().id}>
-                <View class="mt-1 rounded-lg border border-border/70 bg-muted/25 p-3">
-                  <McpServerForm
-                    mode={{ kind: "edit", server: editingBaseline() ?? server() }}
-                    draft={editDraft()}
-                    onDraftChange={editDraft.set}
-                    existingServers={serverList()}
-                    saving={editSaving()}
-                    disabled={!writeAllowed()}
-                    removed={editRemoved()}
-                    serverError={editError()}
-                    submitLabel="Save changes"
-                    submitBusyLabel="Saving…"
-                    showCancel
-                    cancelLabel="Cancel"
-                    autoFocusName
-                    testIDPrefix="mcp-edit"
-                    attempted={editAttempted()}
-                    onAttemptedChange={editAttempted.set}
-                    onSubmit={saveEdit}
-                    onCancel={() => cancelEdit(true)}
-                  />
-                </View>
-              </If>
+                <If when={confirmDeleteId() === server().id}>
+                  <View role="alert" testID={`mcp-delete-confirm-row-${server().id}`}>
+                    <Alert variant="destructive" icon="triangle-alert">
+                      <View class="flex-row flex-wrap items-center justify-between gap-3">
+                        <AlertDescription
+                          description={`Remove "${server().name}" from this environment? Agents will stop receiving it.`}
+                          class="flex-1 min-w-0"
+                        />
+                        <View class="flex-row items-center gap-2 shrink-0">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            label="Cancel"
+                            disabled={busyId() === server().id}
+                            onPress={() => cancelDeleteConfirm(true)}
+                            testID={`mcp-delete-cancel-${server().id}`}
+                          />
+                          <Button
+                            size="sm"
+                            variant="destructive"
+                            label={busyId() === server().id ? "Removing…" : "Remove"}
+                            disabled={busyId() !== null}
+                            leading={busyId() === server().id ? <Spinner class="size-3.5" /> : undefined}
+                            onPress={() => void confirmDelete(server())}
+                            testID={`mcp-delete-confirm-${server().id}`}
+                          />
+                        </View>
+                      </View>
+                    </Alert>
+                  </View>
+                </If>
+
+                <If when={editingId() === server().id}>
+                  <View class="mt-1 rounded-lg border border-border bg-muted/30 p-4">
+                    <McpServerForm
+                      mode={{ kind: "edit", server: editingBaseline() ?? server() }}
+                      draft={editDraft()}
+                      onDraftChange={editDraft.set}
+                      existingServers={serverList()}
+                      saving={editSaving()}
+                      disabled={!writeAllowed()}
+                      removed={editRemoved()}
+                      serverError={editError()}
+                      submitLabel="Save changes"
+                      submitBusyLabel="Saving…"
+                      showCancel
+                      cancelLabel="Cancel"
+                      autoFocusName
+                      testIDPrefix="mcp-edit"
+                      attempted={editAttempted()}
+                      onAttemptedChange={editAttempted.set}
+                      onSubmit={saveEdit}
+                      onCancel={() => cancelEdit(true)}
+                    />
+                  </View>
+                </If>
+              </View>
             </View>
           )}
         </Each>
@@ -1099,9 +1087,10 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
           !serverList().some((item) => item.id === editingId())
         }
       >
+        <Separator />
         <View
           testID={`mcp-edit-orphaned-${editingId()}`}
-          class="gap-2.5 border-t border-border/50 bg-muted/25 p-3.5"
+          class="bg-muted/30 p-6"
         >
           <McpServerForm
             mode={{ kind: "edit", server: editingBaseline()! }}
@@ -1124,18 +1113,16 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
           />
         </View>
       </If>
-    </View>
+    </Card>
   );
 
   const addContent = () => (
-    <View class="overflow-hidden rounded-xl border border-border/70 bg-card/70">
-      <View class="gap-0.5 border-b border-border/50 px-3.5 py-2.5">
-        <Text class="text-xs font-semibold text-foreground">Add MCP Server</Text>
-        <Text class="text-xs text-muted-foreground">
-          Configure a local stdio process or a remote HTTP endpoint for this environment.
-        </Text>
-      </View>
-      <View class="p-3.5">
+    <Card>
+      <CardHeader>
+        <CardTitle title="Add MCP Server" />
+        <CardDescription description="Configure a local stdio process or a remote HTTP endpoint for this environment." />
+      </CardHeader>
+      <CardContent>
         <McpServerForm
           mode={{ kind: "add" }}
           draft={addDraft()}
@@ -1160,25 +1147,26 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
             addNameInputRef = el;
           }}
         />
-      </View>
-    </View>
+      </CardContent>
+    </Card>
   );
 
   return (
     <View class="gap-5" testID="settings-mcp-panel">
       <View class="flex-row items-start justify-between gap-3">
-        <View class="flex-1 min-w-0 gap-0.5">
-          <Text class="text-base font-semibold tracking-tight text-foreground">MCP Servers</Text>
-          <Text class="text-xs leading-relaxed text-muted-foreground">
+        <View class="flex-1 min-w-0 gap-1">
+          <Text class="text-lg font-semibold tracking-tight text-foreground">MCP Servers</Text>
+          <Text class="text-sm text-muted-foreground">
             Manage Model Context Protocol tool servers exposed to agent sessions.
           </Text>
         </View>
-        <UiButton
-          size="sm"
-          variant="secondary"
+        <Button
+          size="default"
+          variant="outline"
           label={isLoading() ? "Loading…" : "Refresh"}
-          busy={isLoading()}
+          icon={isLoading() ? undefined : "refresh-cw"}
           disabled={isLoading() || props.environmentId === null}
+          leading={isLoading() ? <Spinner class="size-3.5" /> : undefined}
           onPress={handleRefresh}
           testID="settings-mcp-refresh"
         />
@@ -1187,43 +1175,52 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
       <If
         when={props.environmentId !== null}
         else={
-          <View class="flex-row items-center justify-between gap-3 rounded-xl border border-border/70 bg-muted/35 p-3.5">
-            <View class="flex-1 min-w-0 gap-0.5">
-              <Text class="text-sm font-medium text-foreground">No environment connected</Text>
-              <Text class="text-xs text-muted-foreground">
-                Pair or select an environment to configure MCP servers.
-              </Text>
-            </View>
-            <If when={props.onOpenPairing}>
-              <UiButton
-                size="sm"
-                variant="primary"
-                label="Pair server"
-                onPress={() => props.onOpenPairing?.()}
-              />
-            </If>
-          </View>
+          <Card>
+            <Empty>
+              <EmptyHeader>
+                <EmptyMedia variant="icon" icon="terminal" />
+                <EmptyTitle title="No environment connected" />
+                <EmptyDescription description="Pair or select an environment to configure MCP servers." />
+              </EmptyHeader>
+              <If when={props.onOpenPairing}>
+                <EmptyContent>
+                  <Button
+                    size="default"
+                    variant="default"
+                    label="Pair server"
+                    onPress={() => props.onOpenPairing?.()}
+                  />
+                </EmptyContent>
+              </If>
+            </Empty>
+          </Card>
         }
       >
         <View class="gap-5">
           <If when={!writeAllowed() || permissionDenied()}>
-            <View
-              role="alert"
-              testID="settings-mcp-permission-notice"
-              class="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2"
-            >
-              <Text class="text-xs leading-relaxed text-amber-800 dark:text-amber-300">
-                {writeAllowed()
-                  ? "This session lacks permission (access:write) to modify MCP servers on the selected environment. Drafts are preserved."
-                  : "This connection is read-only for MCP servers (missing access:write permission)."}
-              </Text>
+            <View role="alert" testID="settings-mcp-permission-notice">
+              <Alert
+                variant="default"
+                icon="triangle-alert"
+                class="border-amber-500/35 bg-amber-500/10 text-amber-800 dark:border-amber-400/30 dark:text-amber-300"
+              >
+                <AlertDescription
+                  description={
+                    writeAllowed()
+                      ? "This session lacks permission (access:write) to modify MCP servers on the selected environment. Drafts are preserved."
+                      : "This connection is read-only for MCP servers (missing access:write permission)."
+                  }
+                />
+              </Alert>
             </View>
           </If>
 
           <If when={displayedBannerError()}>
             {(message) => (
               <View role="alert" testID="settings-mcp-error">
-                <UiErrorBanner message={message()} />
+                <Alert variant="destructive" icon="octagon-x">
+                  <AlertDescription description={message()} />
+                </Alert>
               </View>
             )}
           </If>
@@ -1231,7 +1228,13 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
           <If when={successMessage()}>
             {(message) => (
               <View role="status" testID="settings-mcp-success">
-                <UiErrorBanner message={message()} tone="success" />
+                <Alert
+                  variant="default"
+                  icon="circle-check"
+                  class="border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:border-emerald-400/30 dark:text-emerald-300"
+                >
+                  <AlertDescription description={message()} />
+                </Alert>
               </View>
             )}
           </If>

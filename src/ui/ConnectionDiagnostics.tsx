@@ -1,5 +1,25 @@
 import { cleanup, computed, effect, Image, signal, Text, untracked, View } from "nsh";
-import { Button as BaseButton } from "nsh/base";
+import {
+  Alert,
+  AlertDescription,
+  Badge,
+  Button,
+  Card,
+  CardAction,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+  Empty,
+  EmptyContent,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+  Separator,
+  Spinner,
+  toast,
+} from "nsh-shadcn";
 
 import type { EnvironmentId } from "../contracts";
 import type { ClientRegistry } from "../runtime";
@@ -14,8 +34,7 @@ import {
   type DiagnosticSessionSummary,
 } from "./connectionDiagnosticsLogic";
 import { ICONS } from "./icons";
-import { describeError } from "./logic";
-import { UiBadge, UiButton, UiErrorBanner, UiStat } from "./primitives";
+import { describeError, type Tone } from "./logic";
 
 export interface ConnectionDiagnosticsProps {
   registry: ClientRegistry;
@@ -37,6 +56,34 @@ const HOP_NOTE: Readonly<Record<DiagnosticHopResult, string>> = {
   unchecked: "Not checked",
 };
 
+function badgeVariantForTone(tone: Tone): "default" | "secondary" | "destructive" | "outline" {
+  switch (tone) {
+    case "danger":
+      return "destructive";
+    case "accent":
+      return "default";
+    case "success":
+    case "warning":
+    case "info":
+      return "outline";
+    case "neutral":
+      return "secondary";
+  }
+}
+
+function badgeToneClass(tone: Tone): string | undefined {
+  switch (tone) {
+    case "success":
+      return "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:border-emerald-400/30 dark:text-emerald-300";
+    case "warning":
+      return "border-amber-500/30 bg-amber-500/10 text-amber-800 dark:border-amber-400/30 dark:text-amber-300";
+    case "info":
+      return "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:border-sky-400/30 dark:text-sky-300";
+    default:
+      return undefined;
+  }
+}
+
 function DiagnosticRow(props: {
   label: string;
   value: string;
@@ -46,15 +93,27 @@ function DiagnosticRow(props: {
   return (
     <View
       testID={props.testID}
-      class="flex-row items-center justify-between gap-4 border-b border-border/50 px-3.5 py-2 last:border-b-0"
+      class="flex-row items-center justify-between gap-4 px-6 py-2.5"
     >
-      <Text class="text-xs text-muted-foreground">{props.label}</Text>
+      <Text class="text-sm text-muted-foreground">{props.label}</Text>
       <Text
-        class="min-w-0 flex-1 text-right text-xs font-medium text-foreground select-text truncate"
-        classList={{ "font-mono": props.mono === true }}
+        class="min-w-0 flex-1 text-right text-sm font-medium text-foreground select-text truncate"
+        classList={{ "font-mono text-xs": props.mono === true }}
       >
         {props.value}
       </Text>
+    </View>
+  );
+}
+
+function StatCard(props: { label: string; value: string; testID?: string }) {
+  return (
+    <View
+      testID={props.testID}
+      class="flex-1 gap-1 rounded-lg border border-border bg-muted/30 px-4 py-3"
+    >
+      <Text class="text-xs font-medium text-muted-foreground">{props.label}</Text>
+      <Text class="font-mono text-lg font-semibold text-foreground">{props.value}</Text>
     </View>
   );
 }
@@ -216,6 +275,7 @@ export function ConnectionDiagnostics(props: ConnectionDiagnosticsProps) {
       }
       snapshotTick.update((tick) => tick + 1);
       actionNotice.set("Snapshot and provider status refreshed.");
+      toast.success("Diagnostics refreshed");
     } catch (error) {
       if (!isDiagnosticScopeCurrent(scope, scopeGeneration, props.environmentId, disposed)) {
         return;
@@ -296,13 +356,17 @@ export function ConnectionDiagnostics(props: ConnectionDiagnosticsProps) {
     }
     if (!result.ok) {
       copied.set(false);
-      actionError.set(result.error ?? "Failed to copy diagnostics.");
+      const message = result.error ?? "Failed to copy diagnostics.";
+      actionError.set(message);
+      toast.error(message);
       return;
     }
     copied.set(!result.requested);
-    actionNotice.set(result.requested
+    const notice = result.requested
       ? "Copy requested. This device cannot confirm the clipboard update."
-      : "Diagnostics copied (credentials redacted).");
+      : "Diagnostics copied (credentials redacted).";
+    actionNotice.set(notice);
+    toast.success(notice);
     clearCopyTimer();
     copyResetTimer = setTimeout(() => {
       copyResetTimer = null;
@@ -328,7 +392,9 @@ export function ConnectionDiagnostics(props: ConnectionDiagnosticsProps) {
       sessionSummary.set(null);
       sessionCheckError.set(null);
       snapshotTick.update((tick) => tick + 1);
-      actionNotice.set("Stored credential cleared. Re-pair to reconnect this environment.");
+      const message = "Stored credential cleared. Re-pair to reconnect this environment.";
+      actionNotice.set(message);
+      toast.success("Stored credential cleared");
     } catch (error) {
       if (!isDiagnosticScopeCurrent(scope, scopeGeneration, props.environmentId, disposed)) {
         return;
@@ -346,92 +412,96 @@ export function ConnectionDiagnostics(props: ConnectionDiagnosticsProps) {
   };
 
   return (
-    <View testID="diagnostics-panel" class="gap-2">
+    <View testID="diagnostics-panel" class="gap-3">
       <If
         when={props.environmentId !== null}
         else={
-          <View class="gap-2.5 rounded-xl border border-border/70 bg-card p-4">
-            <Text class="text-sm font-medium text-foreground">No active server selected</Text>
-            <Text class="text-xs text-muted-foreground">
-              Pair or select a cgear-server environment to inspect live connection diagnostics and
-              recovery actions.
-            </Text>
-            <If when={props.onOpenPairing !== undefined}>
-              <View class="flex-row">
-                <UiButton
-                  size="sm"
-                  variant="primary"
-                  label="Pair a server"
-                  onPress={openPairing}
-                  testID="settings-empty-pair"
-                />
-              </View>
-            </If>
-          </View>
+          <Card>
+            <Empty>
+              <EmptyHeader>
+                <EmptyMedia variant="icon" icon="info" />
+                <EmptyTitle title="No active server selected" />
+                <EmptyDescription description="Pair or select a cgear-server environment to inspect live connection diagnostics and recovery actions." />
+              </EmptyHeader>
+              <If when={props.onOpenPairing !== undefined}>
+                <EmptyContent>
+                  <Button
+                    size="default"
+                    variant="default"
+                    label="Pair a server"
+                    onPress={openPairing}
+                    testID="settings-empty-pair"
+                  />
+                </EmptyContent>
+              </If>
+            </Empty>
+          </Card>
         }
       >
-        <View class="gap-2">
-          <View class="flex-row items-center justify-between gap-2 px-1">
-            <View class="flex-1 min-w-0 gap-0.5">
-              <Text class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                Active Server Diagnostics
-              </Text>
-              <Text class="text-xs text-muted-foreground">
-                Live snapshot of the currently selected cgear-server environment.
-              </Text>
-            </View>
-            <View class="shrink-0 flex-row items-center gap-1.5">
-              <UiBadge
-                testID="diagnostics-status-badge"
-                label={model().statusLabel}
-                tone={model().statusTone}
-              />
-              <UiButton
-                size="xs"
-                variant="secondary"
-                label="Refresh"
-                busy={refreshing()}
-                accessibilityLabel="Refresh diagnostics"
-                onPress={() => void handleRefresh()}
-                testID="diagnostics-refresh"
-              >
-                <Image src={ICONS.refresh} class="size-3 tint-muted-foreground" />
-              </UiButton>
-              <UiButton
-                size="xs"
-                variant="secondary"
-                label={copied() ? "Copied" : "Copy"}
-                accessibilityLabel="Copy redacted diagnostics"
-                onPress={() => void handleCopy()}
-                testID="diagnostics-copy"
-              >
-                <Image
-                  src={copied() ? ICONS.check : ICONS.copy}
-                  class="size-3 tint-muted-foreground"
-                />
-              </UiButton>
-            </View>
-          </View>
+        <Card class="gap-0 overflow-hidden pb-0">
+          <CardHeader
+            action={
+              <CardAction>
+                <View class="flex-row flex-wrap items-center gap-2">
+                  <Badge
+                    testID="diagnostics-status-badge"
+                    label={model().statusLabel}
+                    variant={badgeVariantForTone(model().statusTone)}
+                    class={badgeToneClass(model().statusTone)}
+                  />
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    label="Refresh"
+                    icon={refreshing() ? undefined : "refresh-cw"}
+                    disabled={refreshing()}
+                    leading={refreshing() ? <Spinner class="size-3.5" /> : undefined}
+                    accessibilityLabel="Refresh diagnostics"
+                    onPress={() => void handleRefresh()}
+                    testID="diagnostics-refresh"
+                  />
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    label={copied() ? "Copied" : "Copy"}
+                    icon={copied() ? "check" : "copy"}
+                    accessibilityLabel="Copy redacted diagnostics"
+                    onPress={() => void handleCopy()}
+                    testID="diagnostics-copy"
+                  />
+                </View>
+              </CardAction>
+            }
+          >
+            <CardTitle title="Active Server Diagnostics" />
+            <CardDescription description="Live snapshot of the currently selected cgear-server environment." />
+          </CardHeader>
 
-          <View class="overflow-hidden rounded-xl border border-border/70 bg-card">
-            <View class="flex-row items-stretch gap-2.5 p-3.5">
-              <View testID="diagnostics-stat-providers" class="flex-1">
-                <UiStat label="Providers" value={String(model().providerCount)} mono />
-              </View>
-              <View testID="diagnostics-stat-projects" class="flex-1">
-                <UiStat label="Projects" value={String(model().projectCount)} mono />
-              </View>
-              <View testID="diagnostics-stat-threads" class="flex-1">
-                <UiStat label="Threads" value={String(model().threadCount)} mono />
-              </View>
+          <CardContent class="gap-4 pt-4 pb-4">
+            <View class="flex-row items-stretch gap-3">
+              <StatCard
+                testID="diagnostics-stat-providers"
+                label="Providers"
+                value={String(model().providerCount)}
+              />
+              <StatCard
+                testID="diagnostics-stat-projects"
+                label="Projects"
+                value={String(model().projectCount)}
+              />
+              <StatCard
+                testID="diagnostics-stat-threads"
+                label="Threads"
+                value={String(model().threadCount)}
+              />
             </View>
 
             {/* Diagnosis summary & step-by-step direct-IP checks */}
-            <View testID="diagnostics-summary" class="gap-2 border-t border-border/50 px-3.5 py-2.5">
+            <View testID="diagnostics-summary" class="gap-3">
               <View class="flex-row items-start justify-between gap-3">
                 <Text
                   testID="diagnostics-headline"
-                  class="flex-1 text-xs leading-relaxed select-text"
+                  class="flex-1 text-sm leading-relaxed select-text"
                   classList={{
                     "text-red-700 dark:text-red-300":
                       model().condition === "auth_error" ||
@@ -449,24 +519,24 @@ export function ConnectionDiagnostics(props: ConnectionDiagnosticsProps) {
                 >
                   {model().headline}
                 </Text>
-                <BaseButton
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  label="Details"
                   testID="diagnostics-details-toggle"
                   onPress={toggleDetails}
                   accessibilityLabel="Toggle connection check details"
-                  accessibilityState={{ expanded: detailsExpanded() }}
-                  class="shrink-0 flex-row items-center gap-1 rounded-sm px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-accent/70 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
                 >
-                  <Text class="text-xs font-medium">Details</Text>
                   <Image
                     src={detailsExpanded() ? ICONS.chevronDown : ICONS.chevronRight}
-                    class="size-3 tint-muted-foreground"
+                    class="size-3.5 tint-muted-foreground"
                   />
-                </BaseButton>
+                </Button>
               </View>
 
               <If when={detailsExpanded()}>
-                <View testID="diagnostics-details" class="gap-2.5 pt-1">
-                  <View testID="diagnostics-hops" class="gap-1">
+                <View testID="diagnostics-details" class="gap-3">
+                  <View testID="diagnostics-hops" class="gap-1.5">
                     <Each of={model().hops} key={(hop) => hop.id}>
                       {(hop) => (
                         <View
@@ -474,7 +544,7 @@ export function ConnectionDiagnostics(props: ConnectionDiagnosticsProps) {
                           class="flex-row items-center gap-2"
                         >
                           <Text
-                            class="w-3.5 text-center font-mono text-xs"
+                            class="w-4 text-center font-mono text-xs"
                             classList={{
                               "text-emerald-700 dark:text-emerald-300": hop().result === "ok",
                               "text-red-700 dark:text-red-300": hop().result === "failed",
@@ -484,7 +554,7 @@ export function ConnectionDiagnostics(props: ConnectionDiagnosticsProps) {
                             {HOP_MARK[hop().result]}
                           </Text>
                           <Text
-                            class="flex-1 min-w-0 text-xs truncate"
+                            class="flex-1 min-w-0 text-sm truncate"
                             classList={{
                               "text-foreground": hop().result === "ok",
                               "text-red-700 dark:text-red-300": hop().result === "failed",
@@ -495,7 +565,7 @@ export function ConnectionDiagnostics(props: ConnectionDiagnosticsProps) {
                           </Text>
                           <If when={hop().detail !== undefined || HOP_NOTE[hop().result] !== ""}>
                             <Text
-                              class="shrink-0 font-mono text-[11px]"
+                              class="shrink-0 font-mono text-xs"
                               classList={{
                                 "text-red-700 dark:text-red-300": hop().result === "failed",
                                 "text-muted-foreground": hop().result !== "failed",
@@ -512,14 +582,14 @@ export function ConnectionDiagnostics(props: ConnectionDiagnosticsProps) {
                   <If when={model().steps.length > 0}>
                     <View
                       testID="diagnostics-steps"
-                      class="gap-1 rounded-lg border border-border/50 bg-muted/30 px-2.5 py-2"
+                      class="gap-1.5 rounded-lg border border-border bg-muted/40 px-3.5 py-2.5"
                     >
-                      <Text class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                      <Text class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                         What to try
                       </Text>
                       <Each of={model().steps} key={(step) => step}>
                         {(step, index) => (
-                          <Text class="text-xs text-muted-foreground leading-relaxed select-text">
+                          <Text class="text-xs leading-relaxed text-muted-foreground select-text">
                             {index() + 1}. {step()}
                           </Text>
                         )}
@@ -530,16 +600,16 @@ export function ConnectionDiagnostics(props: ConnectionDiagnosticsProps) {
               </If>
 
               {/* Executable recovery actions */}
-              <View testID="diagnostics-actions" class="flex-row flex-wrap items-center gap-2 pt-0.5">
+              <View testID="diagnostics-actions" class="flex-row flex-wrap items-center gap-2">
                 <If when={model().canRetry || model().retryDisabledReason !== null}>
-                  <UiButton
-                    size="xs"
+                  <Button
+                    size="sm"
                     variant={
                       model().condition === "protocol_blocked" ||
                       model().condition === "reconnecting" ||
                       model().condition === "disconnected"
-                        ? "primary"
-                        : "secondary"
+                        ? "default"
+                        : "outline"
                     }
                     label="Retry connection"
                     disabled={!model().canRetry}
@@ -548,27 +618,28 @@ export function ConnectionDiagnostics(props: ConnectionDiagnosticsProps) {
                   />
                 </If>
                 <If when={model().canCheckSession}>
-                  <UiButton
-                    size="xs"
-                    variant="secondary"
+                  <Button
+                    size="sm"
+                    variant="outline"
                     label="Check session"
-                    busy={checkingSession()}
+                    disabled={checkingSession()}
+                    leading={checkingSession() ? <Spinner class="size-3.5" /> : undefined}
                     onPress={() => void handleCheckSession()}
                     testID="diagnostics-check-session"
                   />
                 </If>
                 <If when={props.onOpenPairing !== undefined}>
-                  <UiButton
-                    size="xs"
-                    variant={model().shouldSuggestRePair ? "primary" : "secondary"}
+                  <Button
+                    size="sm"
+                    variant={model().shouldSuggestRePair ? "default" : "outline"}
                     label="Re-pair server"
                     onPress={openPairing}
                     testID="diagnostics-repair"
                   />
                 </If>
                 <If when={model().canClearCredential && !confirmingClearCredential()}>
-                  <UiButton
-                    size="xs"
+                  <Button
+                    size="sm"
                     variant="ghost"
                     label="Clear credential"
                     disabled={clearingCredential()}
@@ -577,19 +648,20 @@ export function ConnectionDiagnostics(props: ConnectionDiagnosticsProps) {
                   />
                 </If>
                 <If when={model().canClearCredential && confirmingClearCredential()}>
-                  <View class="flex-row items-center gap-1.5">
-                    <Text class="text-xs text-muted-foreground">Clear stored token?</Text>
-                    <UiButton
-                      size="xs"
-                      variant="danger"
+                  <View class="flex-row items-center gap-2">
+                    <Text class="text-sm text-muted-foreground">Clear stored token?</Text>
+                    <Button
+                      size="sm"
+                      variant="destructive"
                       label="Confirm clear"
-                      busy={clearingCredential()}
+                      disabled={clearingCredential()}
+                      leading={clearingCredential() ? <Spinner class="size-3.5" /> : undefined}
                       onPress={() => void handleClearCredential()}
                       testID="diagnostics-clear-credential-confirm"
                     />
-                    <UiButton
-                      size="xs"
-                      variant="secondary"
+                    <Button
+                      size="sm"
+                      variant="outline"
                       label="Cancel"
                       disabled={clearingCredential()}
                       onPress={() => confirmingClearCredential.set(false)}
@@ -602,156 +674,179 @@ export function ConnectionDiagnostics(props: ConnectionDiagnosticsProps) {
 
             {/* Feedback banners */}
             <If when={actionError() !== null}>
-              <View role="alert" testID="diagnostics-action-error" class="border-t border-border/50 px-3.5 py-2">
-                <UiErrorBanner message={actionError()} />
+              <View role="alert" testID="diagnostics-action-error">
+                <Alert variant="destructive" icon="octagon-x">
+                  <AlertDescription description={actionError() ?? ""} />
+                </Alert>
               </View>
             </If>
             <If when={actionNotice() !== null}>
-              <View role="status" testID="diagnostics-action-notice" class="border-t border-border/50 px-3.5 py-2">
-                <UiErrorBanner message={actionNotice()} tone="info" />
+              <View role="status" testID="diagnostics-action-notice">
+                <Alert variant="default" icon="info">
+                  <AlertDescription description={actionNotice() ?? ""} />
+                </Alert>
               </View>
             </If>
+          </CardContent>
 
-            {/* Preserved legacy diagnostic rows + real protocol/auth/storage rows */}
-            <View class="border-t border-border/50">
-              <Each of={model().rows} key={(row) => row.key}>
-                {(row) => (
+          <Separator />
+
+          {/* Diagnostic rows */}
+          <View>
+            <Each of={model().rows} key={(row) => row.key}>
+              {(row, index) => (
+                <View>
+                  <If when={index() > 0}>
+                    <Separator />
+                  </If>
                   <DiagnosticRow
                     testID={row().testID}
                     label={row().label}
                     value={row().value}
                     mono={row().mono}
                   />
-                )}
-              </Each>
-            </View>
+                </View>
+              )}
+            </Each>
+          </View>
 
-            <If when={model().credentialStorageNote !== null}>
-              <View
-                testID="diagnostics-storage-note"
-                class="border-t border-border/50 bg-muted/20 px-3.5 py-2"
-              >
-                <Text class="text-[11px] text-muted-foreground leading-relaxed select-text">
-                  {model().credentialStorageNote}
+          <If when={model().credentialStorageNote !== null}>
+            <Separator />
+            <View testID="diagnostics-storage-note" class="bg-muted/30 px-6 py-2.5">
+              <Text class="text-xs leading-relaxed text-muted-foreground select-text">
+                {model().credentialStorageNote}
+              </Text>
+            </View>
+          </If>
+
+          {/* On-demand real session verification result */}
+          <If
+            when={
+              sessionSummary() !== null ||
+              sessionCheckError() !== null ||
+              checkingSession()
+            }
+          >
+            <Separator />
+            <View testID="diagnostics-session-check" class="gap-2 px-6 py-3.5">
+              <View class="flex-row items-center justify-between gap-2">
+                <Text class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                  Session Verification
+                </Text>
+                <If when={sessionCheckedAt() !== null}>
+                  <Text class="font-mono text-xs text-muted-foreground">
+                    {sessionCheckedAt()}
+                  </Text>
+                </If>
+              </View>
+              <If when={checkingSession()}>
+                <View class="flex-row items-center gap-2">
+                  <Spinner class="size-3.5" />
+                  <Text class="text-sm text-muted-foreground">Checking authorized session…</Text>
+                </View>
+              </If>
+              <If when={sessionCheckError() !== null}>
+                <View role="alert" testID="diagnostics-session-error">
+                  <Alert variant="destructive" icon="octagon-x">
+                    <AlertDescription description={sessionCheckError() ?? ""} />
+                  </Alert>
+                </View>
+              </If>
+              <If when={sessionSummary()}>
+                {(summary) => (
+                  <View class="gap-1">
+                    <If
+                      when={summary().found}
+                      else={
+                        <Text
+                          testID="diagnostics-session-status"
+                          class="text-sm text-amber-800 dark:text-amber-300"
+                        >
+                          Current session ID was not found in the server session list.
+                        </Text>
+                      }
+                    >
+                      <Text testID="diagnostics-session-status" class="text-sm text-foreground select-text">
+                        {summary().label ?? "Unnamed session"} ·{" "}
+                        {summary().revokedAt !== null
+                          ? `Revoked (${summary().revokedAt})`
+                          : "Active"}
+                      </Text>
+                      <Text
+                        testID="diagnostics-session-scopes"
+                        class="font-mono text-xs text-muted-foreground select-text"
+                      >
+                        Scopes: {summary().scopes.join(", ") || "none"}
+                      </Text>
+                    </If>
+                  </View>
+                )}
+              </If>
+            </View>
+          </If>
+
+          {/* Real provider status list */}
+          <If when={model().providerEntries.length > 0}>
+            <Separator />
+            <View testID="diagnostics-providers">
+              <View class="px-6 pt-3 pb-1">
+                <Text class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                  Providers
                 </Text>
               </View>
-            </If>
-
-            {/* On-demand real session verification result */}
-            <If
-              when={
-                sessionSummary() !== null ||
-                sessionCheckError() !== null ||
-                checkingSession()
-              }
-            >
-              <View
-                testID="diagnostics-session-check"
-                class="gap-1.5 border-t border-border/50 px-3.5 py-2.5"
-              >
-                <View class="flex-row items-center justify-between gap-2">
-                  <Text class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                    Session Verification
-                  </Text>
-                  <If when={sessionCheckedAt() !== null}>
-                    <Text class="font-mono text-[11px] text-muted-foreground">
-                      {sessionCheckedAt()}
-                    </Text>
-                  </If>
-                </View>
-                <If when={checkingSession()}>
-                  <Text class="text-xs text-muted-foreground">Checking authorized session…</Text>
-                </If>
-                <If when={sessionCheckError() !== null}>
-                  <View role="alert" testID="diagnostics-session-error">
-                    <UiErrorBanner message={sessionCheckError()} />
-                  </View>
-                </If>
-                <If when={sessionSummary()}>
-                  {(summary) => (
-                    <View class="gap-1">
-                      <If
-                        when={summary().found}
-                        else={
-                          <Text
-                            testID="diagnostics-session-status"
-                            class="text-xs text-amber-800 dark:text-amber-300"
-                          >
-                            Current session ID was not found in the server session list.
-                          </Text>
-                        }
-                      >
-                        <Text testID="diagnostics-session-status" class="text-xs text-foreground select-text">
-                          {summary().label ?? "Unnamed session"} ·{" "}
-                          {summary().revokedAt !== null
-                            ? `Revoked (${summary().revokedAt})`
-                            : "Active"}
-                        </Text>
-                        <Text
-                          testID="diagnostics-session-scopes"
-                          class="font-mono text-[11px] text-muted-foreground select-text"
-                        >
-                          Scopes: {summary().scopes.join(", ") || "none"}
-                        </Text>
-                      </If>
-                    </View>
-                  )}
-                </If>
-              </View>
-            </If>
-
-            {/* Real provider status list */}
-            <If when={model().providerEntries.length > 0}>
-              <View testID="diagnostics-providers" class="border-t border-border/50">
-                <View class="px-3.5 pt-2.5 pb-1">
-                  <Text class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                    Providers
-                  </Text>
-                </View>
-                <Each of={model().providerEntries} key={(provider) => provider.instanceId}>
-                  {(provider) => (
+              <Each of={model().providerEntries} key={(provider) => provider.instanceId}>
+                {(provider, index) => (
+                  <View>
+                    <If when={index() > 0}>
+                      <Separator />
+                    </If>
                     <View
                       testID={`diagnostics-provider-${provider().instanceId}`}
-                      class="gap-1 border-b border-border/50 px-3.5 py-2 last:border-b-0"
+                      class="gap-1 px-6 py-2.5"
                     >
                       <View class="flex-row items-center justify-between gap-3">
-                        <Text class="min-w-0 flex-1 text-xs font-medium text-foreground truncate">
+                        <Text class="min-w-0 flex-1 truncate text-sm font-medium text-foreground">
                           {provider().displayName}{" "}
-                          <Text class="font-mono text-[11px] text-muted-foreground">
+                          <Text class="font-mono text-xs text-muted-foreground">
                             ({provider().driver})
                           </Text>
                         </Text>
-                        <UiBadge label={provider().statusLabel} tone={provider().statusTone} />
+                        <Badge
+                          label={provider().statusLabel}
+                          variant={badgeVariantForTone(provider().statusTone)}
+                          class={badgeToneClass(provider().statusTone)}
+                        />
                       </View>
                       <If when={provider().detail !== null}>
-                        <Text class="text-[11px] text-muted-foreground select-text">
+                        <Text class="text-xs text-muted-foreground select-text">
                           {provider().detail}
                         </Text>
                       </If>
                     </View>
-                  )}
-                </Each>
-              </View>
-            </If>
-
-            {/* Last error banner (redacted) */}
-            <If when={model().lastError !== null}>
-              <View role="alert" testID="diagnostics-error-banner" class="border-t border-border/50 px-3.5 py-2.5">
-                <UiErrorBanner message={model().lastError} />
-              </View>
-            </If>
-
-            {/* Honest capability boundary: do not mock process tree / CPU / RSS / traces */}
-            <View
-              testID="diagnostics-unsupported-notice"
-              class="border-t border-border/50 bg-muted/20 px-3.5 py-2"
-            >
-              <Text class="text-[11px] text-muted-foreground leading-relaxed">
-                Process controls, resource history and logs are unavailable on this server.
-              </Text>
+                  </View>
+                )}
+              </Each>
             </View>
+          </If>
+
+          {/* Last error banner (redacted) */}
+          <If when={model().lastError !== null}>
+            <Separator />
+            <View role="alert" testID="diagnostics-error-banner" class="px-6 py-3">
+              <Alert variant="destructive" icon="octagon-x">
+                <AlertDescription description={model().lastError ?? ""} />
+              </Alert>
+            </View>
+          </If>
+
+          {/* Honest capability boundary */}
+          <Separator />
+          <View testID="diagnostics-unsupported-notice" class="bg-muted/30 px-6 py-2.5">
+            <Text class="text-xs leading-relaxed text-muted-foreground">
+              Process controls, resource history and logs are unavailable on this server.
+            </Text>
           </View>
-        </View>
+        </Card>
       </If>
     </View>
   );

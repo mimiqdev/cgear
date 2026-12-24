@@ -1,5 +1,6 @@
-import { cleanup, mount, signal } from "nsh";
+import { cleanup, mount, signal, View } from "nsh";
 import { Window } from "nsh/desktop";
+import { Toaster } from "nsh-shadcn";
 
 import { createLocalBackendManager } from "./runtime/localBackendManager";
 import { clientRegistry } from "./runtime/registry";
@@ -35,10 +36,13 @@ function App() {
       defaultSize={{ width: 1280, height: 820 }}
       minSize={{ width: 760, height: 520 }}
     >
-      <Workspace
-        localBackendManager={localBackendManager}
-        onRegisterDesktopMenuActions={(actions) => menuBridge.register(actions)}
-      />
+      <View class="flex-1 bg-background text-foreground">
+        <Workspace
+          localBackendManager={localBackendManager}
+          onRegisterDesktopMenuActions={(actions) => menuBridge.register(actions)}
+        />
+        <Toaster position="bottom-right" />
+      </View>
     </Window>
   );
 }

@@ -1,11 +1,29 @@
 import { computed, effect, Scroll, signal, Text, View } from "nsh";
-import { Button, Dialog, Input } from "nsh/base";
+import { Button as BaseButton, Input as RefInput } from "nsh/base";
+import {
+  Alert,
+  AlertDescription,
+  Badge,
+  Button,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  Field,
+  FieldLabel,
+  Spinner,
+  toast,
+} from "nsh-shadcn";
 
 import type { EnvironmentId, ThreadGroup, ThreadShell } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import { ICONS, UiIcon, UiIconButton, type IconName } from "./icons";
+import { ICONS, UiIcon, type IconName } from "./icons";
 import { describeError } from "./logic";
-import { UiButton, UiErrorBanner } from "./primitives";
+
+const SHADCN_INPUT_CLASS =
+  "shrink h-9 w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs transition outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30";
 
 // Upstream reference: /tmp/t3code@739704f1
 // - apps/web/src/components/ThreadGroupDialog.tsx
@@ -352,6 +370,11 @@ export function ThreadGroupDialog(props: ThreadGroupDialogProps) {
 
     if (failures.length === 0) {
       busy.set(false);
+      toast.success(
+        targetGroup === null
+          ? "Threads ungrouped."
+          : `Group “${targetGroup.name}” updated.`,
+      );
       props.onClose();
       return;
     }
@@ -402,229 +425,230 @@ export function ThreadGroupDialog(props: ThreadGroupDialogProps) {
   };
 
   const dialogHeight = computed(() => {
-    if (isDissolve()) return 196;
-    if (isRename()) return 420;
-    return 440;
+    if (isDissolve()) return 208;
+    if (isRename()) return 460;
+    return 480;
   });
 
   return (
     <Dialog
       open={props.request !== null}
-      onClose={() => {
-        if (!busy()) props.onClose();
+      onOpenChange={({ open }) => {
+        if (!open && !busy()) props.onClose();
       }}
-      accessibilityLabel={titleText()}
-      backdropClass="bg-black/40"
-      class="w-full max-w-md overflow-hidden rounded-xl border border-border/80 bg-popover p-4 shadow-xl"
     >
-      <View
-        class="gap-3"
-        style={{ height: dialogHeight() }}
-        testID="thread-group-dialog"
+      <DialogContent
+        showCloseButton={false}
+        class="sm:max-w-md p-6 gap-0 overflow-hidden bg-popover"
       >
-        <View class="flex-row items-start justify-between gap-2 shrink-0">
-          <View class="gap-0.5 flex-1 min-w-0">
-            <View class="flex-row items-center gap-1.5">
-              <UiIcon name="folder" class="size-4 shrink-0 tint-muted-foreground" />
-              <Text class="text-sm font-semibold text-foreground">{titleText()}</Text>
-            </View>
-            <Text class="text-xs text-muted-foreground">{descriptionText()}</Text>
+        <View
+          class="relative gap-4"
+          style={{ height: dialogHeight() }}
+          testID="thread-group-dialog"
+        >
+          <View class="shrink-0 pr-8">
+            <DialogHeader>
+              <DialogTitle text={titleText()} />
+              <DialogDescription text={descriptionText()} />
+            </DialogHeader>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              icon="x"
+              accessibilityLabel="Close group dialog"
+              disabled={busy()}
+              onPress={props.onClose}
+              class="absolute -top-2 -right-2 text-muted-foreground hover:text-foreground"
+            />
           </View>
-          <UiIconButton
-            icon="x"
-            size="sm"
-            accessibilityLabel="Close group dialog"
-            disabled={busy()}
-            onPress={props.onClose}
-          />
-        </View>
 
-        <If when={!isDissolve()}>
-          <Scroll class="flex-1 min-h-0" contentClass="gap-3 pr-1">
-            <View class="gap-1">
-              <Text class="text-xs font-medium text-muted-foreground">
-                {isAdd() ? "Group name or search" : "Name"}
-              </Text>
-              <Input
-                value={name()}
-                onChange={({ value }) => name.set(value)}
-                onSubmit={submit}
-                placeholder="Group name"
-                autoFocus
-                autoCapitalize="none"
-                autoCorrect={false}
-                maxLength={MAX_THREAD_GROUP_NAME_LENGTH}
-                testID="thread-group-name-input"
-                class="w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-sm text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
-              />
-            </View>
+          <If when={!isDissolve()}>
+            <Scroll class="flex-1 min-h-0" contentClass="gap-4 pr-1">
+              <Field>
+                <FieldLabel label={isAdd() ? "Group name or search" : "Name"} />
+                <RefInput
+                  value={name()}
+                  onChange={({ value }) => name.set(value)}
+                  onSubmit={submit}
+                  placeholder="Group name"
+                  autoFocus
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  maxLength={MAX_THREAD_GROUP_NAME_LENGTH}
+                  testID="thread-group-name-input"
+                  class={SHADCN_INPUT_CLASS}
+                />
+              </Field>
 
-            <If when={isAdd() && matchingGroups().length > 0}>
-              <View class="gap-1" testID="thread-group-existing-list">
-                <Text class="text-xs font-medium text-muted-foreground">Existing groups</Text>
-                <View class="gap-0.5 rounded-lg border border-border/60 bg-muted/20 p-1">
-                  <Each of={matchingGroups()} key={(entry) => entry.group.id}>
-                    {(entry) => {
-                      const preset = computed(() =>
-                        resolveThreadGroupColorPreset(entry().group.color),
-                      );
-                      const icon = computed(() =>
-                        resolveThreadGroupIcon(entry().group.icon),
-                      );
-                      return (
-                        <Button
-                          disabled={busy()}
-                          onPress={() => void apply(entry().group)}
-                          testID={`thread-group-option-${entry().group.id}`}
-                          class="h-8 flex-row items-center gap-2 rounded-md px-2 hover:bg-accent active:opacity-80 disabled:opacity-40"
-                        >
-                          <If when={icon() !== null}>
-                            <UiIcon
-                              name={icon()!}
-                              class={`size-3.5 shrink-0 ${preset().tintClass}`}
-                            />
-                          </If>
-                          <If when={icon() === null}>
-                            <View class={`size-2 shrink-0 rounded-full ${preset().dotClass}`} />
-                          </If>
-                          <Text class="flex-1 min-w-0 truncate text-xs font-medium text-foreground">
-                            {entry().group.name}
-                          </Text>
-                          <Text class="shrink-0 text-[11px] tabular-nums text-muted-foreground">
-                            {String(entry().memberCount)}
-                          </Text>
-                        </Button>
-                      );
-                    }}
-                  </Each>
-                </View>
-              </View>
-            </If>
-
-            <If when={isRename() || (isAdd() && namedExistingGroup() === undefined)}>
-              <View class="gap-2">
-                <View class="gap-1.5">
-                  <Text class="text-xs font-medium text-muted-foreground">Color</Text>
-                  <View class="flex-row flex-wrap items-center gap-1.5">
-                    <Each of={THREAD_GROUP_COLORS} key={(preset) => preset.id}>
-                      {(preset) => (
-                        <Button
-                          accessibilityLabel={`Group color ${preset().label}`}
-                          selected={selectedColor() === preset().id}
-                          onPress={() =>
-                            selectedColor.set(
-                              selectedColor() === preset().id ? null : preset().id,
-                            )
-                          }
-                          testID={`thread-group-color-${preset().id}`}
-                          class="h-7 flex-row items-center gap-1.5 rounded-md border px-2 transition active:opacity-80"
-                          classList={{
-                            "border-primary bg-primary/10": selectedColor() === preset().id,
-                            "border-border/70 bg-background hover:bg-accent/60":
-                              selectedColor() !== preset().id,
-                          }}
-                        >
-                          <View class={`size-2.5 rounded-full ${preset().dotClass}`} />
-                          <Text class="text-xs text-foreground">{preset().label}</Text>
-                        </Button>
-                      )}
+              <If when={isAdd() && matchingGroups().length > 0}>
+                <View class="gap-1.5" testID="thread-group-existing-list">
+                  <Text class="text-xs font-medium text-muted-foreground">
+                    Existing groups
+                  </Text>
+                  <View class="gap-1 rounded-lg border border-border bg-muted/20 p-1.5">
+                    <Each of={matchingGroups()} key={(entry) => entry.group.id}>
+                      {(entry) => {
+                        const preset = computed(() =>
+                          resolveThreadGroupColorPreset(entry().group.color),
+                        );
+                        const icon = computed(() =>
+                          resolveThreadGroupIcon(entry().group.icon),
+                        );
+                        return (
+                          <BaseButton
+                            disabled={busy()}
+                            onPress={() => void apply(entry().group)}
+                            testID={`thread-group-option-${entry().group.id}`}
+                            class="h-9 flex-row items-center gap-2.5 rounded-md px-2.5 hover:bg-accent active:opacity-80 disabled:opacity-40"
+                          >
+                            <If when={icon() !== null}>
+                              <UiIcon
+                                name={icon()!}
+                                class={`size-4 shrink-0 ${preset().tintClass}`}
+                              />
+                            </If>
+                            <If when={icon() === null}>
+                              <View class={`size-2.5 shrink-0 rounded-full ${preset().dotClass}`} />
+                            </If>
+                            <Text class="flex-1 min-w-0 truncate text-sm font-medium text-foreground">
+                              {entry().group.name}
+                            </Text>
+                            <Badge variant="secondary" label={String(entry().memberCount)} />
+                          </BaseButton>
+                        );
+                      }}
                     </Each>
                   </View>
                 </View>
+              </If>
 
-                <View class="gap-1.5">
-                  <View class="flex-row items-center justify-between">
-                    <Text class="text-xs font-medium text-muted-foreground">Icon</Text>
-                    <If when={selectedIcon() !== null}>
-                      <Button
-                        onPress={() => selectedIcon.set(null)}
-                        class="rounded px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
-                      >
-                        <Text class="text-xs">Clear</Text>
-                      </Button>
-                    </If>
-                  </View>
-                  <View class="flex-row flex-wrap items-center gap-1">
-                    <Each of={THREAD_GROUP_ICONS} key={(iconName) => iconName}>
-                      {(iconName) => (
-                        <Button
-                          accessibilityLabel={`Group icon ${iconName()}`}
-                          selected={selectedIcon() === iconName()}
-                          onPress={() =>
-                            selectedIcon.set(
-                              selectedIcon() === iconName() ? null : iconName(),
-                            )
-                          }
-                          testID={`thread-group-icon-${iconName()}`}
-                          class="size-8 items-center justify-center rounded-md border transition active:opacity-80"
-                          classList={{
-                            "border-primary bg-primary/10": selectedIcon() === iconName(),
-                            "border-border/60 bg-background hover:bg-accent/60":
-                              selectedIcon() !== iconName(),
-                          }}
-                        >
-                          <UiIcon
-                            name={iconName()}
-                            class={
-                              selectedIcon() === iconName()
-                                ? `size-4 shrink-0 ${previewPreset().tintClass}`
-                                : "size-4 shrink-0 tint-muted-foreground"
+              <If when={isRename() || (isAdd() && namedExistingGroup() === undefined)}>
+                <View class="gap-4">
+                  <View class="gap-2">
+                    <Text class="text-xs font-medium text-muted-foreground">Color</Text>
+                    <View class="flex-row flex-wrap items-center gap-1.5">
+                      <Each of={THREAD_GROUP_COLORS} key={(preset) => preset.id}>
+                        {(preset) => (
+                          <BaseButton
+                            accessibilityLabel={`Group color ${preset().label}`}
+                            selected={selectedColor() === preset().id}
+                            onPress={() =>
+                              selectedColor.set(
+                                selectedColor() === preset().id ? null : preset().id,
+                              )
                             }
-                          />
-                        </Button>
-                      )}
-                    </Each>
+                            testID={`thread-group-color-${preset().id}`}
+                            class="h-8 flex-row items-center gap-1.5 rounded-md border px-2.5 transition active:opacity-80"
+                            classList={{
+                              "border-primary bg-primary/10": selectedColor() === preset().id,
+                              "border-border bg-background hover:bg-accent":
+                                selectedColor() !== preset().id,
+                            }}
+                          >
+                            <View class={`size-2.5 rounded-full ${preset().dotClass}`} />
+                            <Text class="text-xs font-medium text-foreground">{preset().label}</Text>
+                          </BaseButton>
+                        )}
+                      </Each>
+                    </View>
                   </View>
-                </View>
 
-                <View class="gap-1">
-                  <Text class="text-xs font-medium text-muted-foreground">Preview</Text>
-                  <View class="h-9 flex-row items-center gap-2 rounded-lg border border-border/60 bg-muted/20 px-2.5">
-                    <View
-                      class={`flex-row items-center gap-1 rounded-full border px-2 py-0.5 ${previewPreset().pillClass}`}
-                    >
+                  <View class="gap-2">
+                    <View class="flex-row items-center justify-between">
+                      <Text class="text-xs font-medium text-muted-foreground">Icon</Text>
                       <If when={selectedIcon() !== null}>
-                        <UiIcon
-                          name={selectedIcon()!}
-                          class={`size-3 shrink-0 ${previewPreset().tintClass}`}
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          label="Clear"
+                          onPress={() => selectedIcon.set(null)}
                         />
                       </If>
-                      <If when={selectedIcon() === null}>
-                        <View class={`size-1.5 rounded-full ${previewPreset().dotClass}`} />
-                      </If>
-                      <Text class={`text-xs font-medium ${previewPreset().textClass}`}>
-                        {previewName()}
-                      </Text>
+                    </View>
+                    <View class="flex-row flex-wrap items-center gap-1.5">
+                      <Each of={THREAD_GROUP_ICONS} key={(iconName) => iconName}>
+                        {(iconName) => (
+                          <BaseButton
+                            accessibilityLabel={`Group icon ${iconName()}`}
+                            selected={selectedIcon() === iconName()}
+                            onPress={() =>
+                              selectedIcon.set(
+                                selectedIcon() === iconName() ? null : iconName(),
+                              )
+                            }
+                            testID={`thread-group-icon-${iconName()}`}
+                            class="size-9 items-center justify-center rounded-md border transition active:opacity-80"
+                            classList={{
+                              "border-primary bg-primary/10": selectedIcon() === iconName(),
+                              "border-border bg-background hover:bg-accent":
+                                selectedIcon() !== iconName(),
+                            }}
+                          >
+                            <UiIcon
+                              name={iconName()}
+                              class={
+                                selectedIcon() === iconName()
+                                  ? `size-4 shrink-0 ${previewPreset().tintClass}`
+                                  : "size-4 shrink-0 tint-muted-foreground"
+                              }
+                            />
+                          </BaseButton>
+                        )}
+                      </Each>
+                    </View>
+                  </View>
+
+                  <View class="gap-1.5">
+                    <Text class="text-xs font-medium text-muted-foreground">Preview</Text>
+                    <View class="h-10 flex-row items-center gap-2 rounded-lg border border-border bg-muted/20 px-3">
+                      <View
+                        class={`flex-row items-center gap-1.5 rounded-full border px-2.5 py-0.5 ${previewPreset().pillClass}`}
+                      >
+                        <If when={selectedIcon() !== null}>
+                          <UiIcon
+                            name={selectedIcon()!}
+                            class={`size-3.5 shrink-0 ${previewPreset().tintClass}`}
+                          />
+                        </If>
+                        <If when={selectedIcon() === null}>
+                          <View class={`size-2 rounded-full ${previewPreset().dotClass}`} />
+                        </If>
+                        <Text class={`text-xs font-medium ${previewPreset().textClass}`}>
+                          {previewName()}
+                        </Text>
+                      </View>
                     </View>
                   </View>
                 </View>
-              </View>
-            </If>
-          </Scroll>
-        </If>
+              </If>
+            </Scroll>
+          </If>
 
-        <UiErrorBanner message={error()} />
+          <If when={error() !== null}>
+            <Alert variant="destructive" icon="circle-alert" class="shrink-0 py-2.5">
+              <AlertDescription description={error()} class="text-xs" />
+            </Alert>
+          </If>
 
-        <View class="flex-row items-center justify-end gap-2 pt-1 shrink-0">
-          <UiButton
-            size="sm"
-            variant="ghost"
-            label="Cancel"
-            disabled={busy()}
-            onPress={props.onClose}
-            testID="thread-group-cancel"
-          />
-          <UiButton
-            size="sm"
-            variant={isDissolve() ? "danger" : "primary"}
-            label={submitLabel()}
-            busy={busy()}
-            disabled={busy() || (!isDissolve() && normalizedName() === null)}
-            onPress={submit}
-            testID="thread-group-submit"
-          />
+          <DialogFooter class="shrink-0">
+            <Button
+              variant="outline"
+              label="Cancel"
+              disabled={busy()}
+              onPress={props.onClose}
+              testID="thread-group-cancel"
+            />
+            <Button
+              variant={isDissolve() ? "destructive" : "default"}
+              label={submitLabel()}
+              disabled={busy() || (!isDissolve() && normalizedName() === null)}
+              leading={busy() ? <Spinner class="size-4" /> : undefined}
+              onPress={submit}
+              testID="thread-group-submit"
+            />
+          </DialogFooter>
         </View>
-      </View>
+      </DialogContent>
     </Dialog>
   );
 }
