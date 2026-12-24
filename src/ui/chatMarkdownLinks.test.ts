@@ -560,3 +560,53 @@ test("enhanceMarkdownDocument traverses headings, formatting, footnotes, and rou
     line: 15,
   });
 });
+
+test("enhanceMarkdownDocument and classifyMarkdownLinkUrl recognize subagent thread and task references", () => {
+  const md = [
+    "Delegated to `thread_e974b8c3-8677-43df-9f66-cee1d0fa9f6a` (task_99ea7cca-9a34-4bdc-806f-c185d535e33f).",
+    "",
+    "Also inspect thread_2a3c0702-78e3-43d3-9465-6b5904e4f369 and [Worker B](thread_994a5d7c-b9be-4e5e-9805-92f312a10c1b).",
+    "",
+    "```text",
+    "thread_11111111-2222-3333-4444-555555555555",
+    "```",
+  ].join("\n");
+
+  const doc = TextView.parse(md);
+  const enhanced = enhanceMarkdownDocument(doc);
+
+  expect(TextView.plainText(enhanced)).toBe(TextView.plainText(doc));
+
+  const links = collectLinks(enhanced);
+  expect(links.map((link) => link.text)).toEqual([
+    "thread_e974b8c3-8677-43df-9f66-cee1d0fa9f6a",
+    "task_99ea7cca-9a34-4bdc-806f-c185d535e33f",
+    "thread_2a3c0702-78e3-43d3-9465-6b5904e4f369",
+    "Worker B",
+  ]);
+  expect(classifyMarkdownLinkUrl(links[0]!.url)).toEqual({
+    kind: "thread",
+    threadId: "thread_e974b8c3-8677-43df-9f66-cee1d0fa9f6a",
+    label: "thread_e974b8c3-8677-43df-9f66-cee1d0fa9f6a",
+  });
+  expect(classifyMarkdownLinkUrl(links[1]!.url)).toEqual({
+    kind: "task",
+    taskId: "task_99ea7cca-9a34-4bdc-806f-c185d535e33f",
+    label: "task_99ea7cca-9a34-4bdc-806f-c185d535e33f",
+  });
+  expect(classifyMarkdownLinkUrl(links[2]!.url)).toEqual({
+    kind: "thread",
+    threadId: "thread_2a3c0702-78e3-43d3-9465-6b5904e4f369",
+    label: "thread_2a3c0702-78e3-43d3-9465-6b5904e4f369",
+  });
+  expect(classifyMarkdownLinkUrl(links[3]!.url)).toEqual({
+    kind: "thread",
+    threadId: "thread_994a5d7c-b9be-4e5e-9805-92f312a10c1b",
+    label: "thread_994a5d7c-b9be-4e5e-9805-92f312a10c1b",
+  });
+  expect(classifyMarkdownLinkUrl("conversation://cf15f1a4-0c13-440f-9168-129180721f0e")).toEqual({
+    kind: "thread",
+    threadId: "cf15f1a4-0c13-440f-9168-129180721f0e",
+    label: "cf15f1a4-0c13-440f-9168-129180721f0e",
+  });
+});

@@ -56,7 +56,7 @@ import {
   type DesktopMenuActions,
 } from "./desktopShell";
 import { PairingDialog } from "./PairingDialog";
-import { RightPanel } from "./RightPanel";
+import { RightPanel, type RequestedPullRequest } from "./RightPanel";
 import { SettingsDialog } from "./SettingsDialog";
 import { Sidebar } from "./Sidebar";
 import {
@@ -432,7 +432,7 @@ export function Workspace(props: WorkspaceProps) {
   } | null>(null);
   let sideChatRequestNonce = 0;
   const sideChatErrorBanner = signal<string | null>(null);
-  const requestedPullRequest = signal<{ nonce: number } | null>(null);
+  const requestedPullRequest = signal<RequestedPullRequest | null>(null);
   const requestedChanges = signal<{ nonce: number } | null>(null);
   const createPrRequestNonce = signal(0);
   const requestedItemId = signal<TurnItemId | null>(null);
@@ -798,8 +798,12 @@ export function Workspace(props: WorkspaceProps) {
     openInspector();
   };
 
-  const openPullRequestInInspector = () => {
-    requestedPullRequest.update((prev) => ({ nonce: (prev?.nonce ?? 0) + 1 }));
+  const openPullRequestInInspector = (target?: { reference?: string; url?: string }) => {
+    requestedPullRequest.update((prev) => ({
+      nonce: (prev?.nonce ?? 0) + 1,
+      ...(target?.reference ? { reference: target.reference } : {}),
+      ...(target?.url ? { url: target.url } : {}),
+    }));
     openInspector();
   };
 
@@ -1492,6 +1496,7 @@ export function Workspace(props: WorkspaceProps) {
                 registry={registry}
                 onOpenThread={openSubagentInInspector}
                 onOpenFile={openFileInInspector}
+                onOpenPullRequest={openPullRequestInInspector}
                 focusedEditor={() => focusedEditor}
                 onQuoteText={(quote) => {
                   plainQuote.set(quote);

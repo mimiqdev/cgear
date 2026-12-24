@@ -16,6 +16,8 @@ import { extractUrlScheme, isSafeMarkdownLinkUrl } from "./markdownExtensionsLog
 
 export const FILE_LINK_SCHEME = "cgear-file:";
 export const PR_LINK_SCHEME = "cgear-pr:";
+export const THREAD_LINK_SCHEME = "cgear-thread:";
+export const TASK_LINK_SCHEME = "cgear-task:";
 
 export type ChatLinkTarget =
   | {
@@ -32,6 +34,16 @@ export type ChatLinkTarget =
       readonly number: number;
       readonly repo?: string;
       readonly url?: string;
+      readonly label: string;
+    }
+  | {
+      readonly kind: "thread";
+      readonly threadId: string;
+      readonly label: string;
+    }
+  | {
+      readonly kind: "task";
+      readonly taskId: string;
       readonly label: string;
     }
   | {
@@ -825,6 +837,26 @@ export function encodePullRequestLinkUrl(target: {
   return `${PR_LINK_SCHEME}//open?${parts.join("&")}`;
 }
 
+export function encodeThreadLinkUrl(threadId: string, label?: string): string {
+  const parts = [`id=${encodeURIComponent(threadId)}`];
+  if (label !== undefined && label.length > 0) {
+    parts.push(`label=${encodeURIComponent(label)}`);
+  }
+  return `${THREAD_LINK_SCHEME}//open?${parts.join("&")}`;
+}
+
+export function encodeTaskLinkUrl(taskId: string, label?: string): string {
+  const parts = [`id=${encodeURIComponent(taskId)}`];
+  if (label !== undefined && label.length > 0) {
+    parts.push(`label=${encodeURIComponent(label)}`);
+  }
+  return `${TASK_LINK_SCHEME}//open?${parts.join("&")}`;
+}
+
+const THREAD_ID_EXACT_PATTERN = /^thread_[A-Za-z0-9][A-Za-z0-9_-]{7,}$/;
+const TASK_ID_EXACT_PATTERN = /^task_[A-Za-z0-9][A-Za-z0-9_-]{7,}$/;
+const CONVERSATION_URI_PATTERN = /^conversation:\/\/([A-Za-z0-9][A-Za-z0-9_-]{7,})$/i;
+
 function decodePositiveQueryInt(value: string | undefined): number | undefined {
   if (value === undefined) return undefined;
   const num = parsePositivePrNumber(value);
@@ -877,6 +909,45 @@ export function classifyMarkdownLinkUrl(rawUrl: string): ChatLinkTarget | null {
     };
   }
 
+  if (trimmed.toLowerCase().startsWith(THREAD_LINK_SCHEME)) {
+    const params = parseCustomSchemeQuery(trimmed, THREAD_LINK_SCHEME);
+    const threadId = params?.get("id");
+    if (threadId === undefined || threadId.length === 0) return null;
+    return {
+      kind: "thread",
+      threadId,
+      label: params?.get("label") ?? threadId,
+    };
+  }
+
+  if (trimmed.toLowerCase().startsWith(TASK_LINK_SCHEME)) {
+    const params = parseCustomSchemeQuery(trimmed, TASK_LINK_SCHEME);
+    const taskId = params?.get("id");
+    if (taskId === undefined || taskId.length === 0) return null;
+    return {
+      kind: "task",
+      taskId,
+      label: params?.get("label") ?? taskId,
+    };
+  }
+
+  const conversationMatch = CONVERSATION_URI_PATTERN.exec(trimmed);
+  if (conversationMatch !== null && conversationMatch[1] !== undefined) {
+    return {
+      kind: "thread",
+      threadId: conversationMatch[1],
+      label: conversationMatch[1],
+    };
+  }
+
+  if (THREAD_ID_EXACT_PATTERN.test(trimmed)) {
+    return { kind: "thread", threadId: trimmed, label: trimmed };
+  }
+
+  if (TASK_ID_EXACT_PATTERN.test(trimmed)) {
+    return { kind: "task", taskId: trimmed, label: trimmed };
+  }
+
   if (trimmed.startsWith("#")) {
     return { kind: "anchor", url: trimmed };
   }
@@ -924,6 +995,8 @@ export function classifyMarkdownLinkUrl(rawUrl: string): ChatLinkTarget | null {
 const URL_SKIP_PATTERN = /(?:https?|ftp|file|ws|wss):\/\/[^\s<>`"'()[\]]+|mailto:[^\s<>`"']+/y;
 const REPO_PR_PATTERN = /([A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*)#([1-9]\d*)/y;
 const KEYWORD_PR_PATTERN = /(?:pull[ \t]+request|pr)[ \t]+#([1-9]\d*)/iy;
+const PROSE_THREAD_ID_PATTERN = /thread_[A-Za-z0-9][A-Za-z0-9_-]{7,}/y;
+const PROSE_TASK_ID_PATTERN = /task_[A-Za-z0-9][A-Za-z0-9_-]{7,}/y;
 const BARE_PATH_TOKEN_PATTERN =
   /(?:~\/|\.{1,2}\/|\/(?:Users|home|tmp|var|etc|opt|mnt|Volumes|private|root|usr|bin|sbin|lib|lib64|srv|dev|proc|sys|run|boot|media|workspace|workspaces)\/|[A-Za-z0-9_.-][A-Za-z0-9_.()\[\]-]*\/)[^\s<>`"'\u3000-\u303F\uFF00-\uFFEF]*/y;
 
@@ -1087,6 +1160,47 @@ function enhanceTextInline(
       }
     }
 
+    // 3b. Match `thread_<id>` and `task_<id>` subagent references.
+    if (prev === "" || !KEYWORD_PR_DISALLOWED_BEFORE.test(prev)) {
+      PROSE_THREAD_ID_PATTERN.lastIndex = i;
+      const threadMatch = PROSE_THREAD_ID_PATTERN.exec(text);
+      if (threadMatch !== null) {
+        const matched = threadMatch[0];
+        const next = text[i + matched.length] ?? "";
+        if (next === "" || !WORD_AFTER_PATTERN.test(next)) {
+          pushPlain(i);
+          result.push({
+            type: "link",
+            url: encodeThreadLinkUrl(matched, matched),
+            content: [{ type: "text", text: matched }],
+          });
+          changed = true;
+          i += matched.length;
+          plainStart = i;
+          continue;
+        }
+      }
+
+      PROSE_TASK_ID_PATTERN.lastIndex = i;
+      const taskMatch = PROSE_TASK_ID_PATTERN.exec(text);
+      if (taskMatch !== null) {
+        const matched = taskMatch[0];
+        const next = text[i + matched.length] ?? "";
+        if (next === "" || !WORD_AFTER_PATTERN.test(next)) {
+          pushPlain(i);
+          result.push({
+            type: "link",
+            url: encodeTaskLinkUrl(matched, matched),
+            content: [{ type: "text", text: matched }],
+          });
+          changed = true;
+          i += matched.length;
+          plainStart = i;
+          continue;
+        }
+      }
+    }
+
     // 4. Match bare file paths in prose.
     if (prev === "" || !PATH_DISALLOWED_BEFORE.test(prev)) {
       BARE_PATH_TOKEN_PATTERN.lastIndex = i;
@@ -1138,6 +1252,23 @@ function enhanceInlines(
         break;
       }
       case "code": {
+        const trimmedCode = node.code.trim();
+        if (THREAD_ID_EXACT_PATTERN.test(trimmedCode)) {
+          out.push({
+            type: "link",
+            url: encodeThreadLinkUrl(trimmedCode, trimmedCode),
+            content: [node],
+          });
+          break;
+        }
+        if (TASK_ID_EXACT_PATTERN.test(trimmedCode)) {
+          out.push({
+            type: "link",
+            url: encodeTaskLinkUrl(trimmedCode, trimmedCode),
+            content: [node],
+          });
+          break;
+        }
         if (isInlineCodeFilePath(node.code)) {
           const parsed = parseFilePathWithPosition(node.code);
           if (parsed !== null) {

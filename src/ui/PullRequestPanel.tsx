@@ -372,9 +372,11 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
     return refNum !== null ? `PR #${refNum}` : "Linked PR";
   });
 
+  const isForeignLinkedPr = computed(() => resolvedTargetPr() !== null);
+
   const artifactsAvailable = computed(() => {
     const pr = pullRequest();
-    return pr !== null && pr.forge === "github" && Boolean(pr.headSha);
+    return !isForeignLinkedPr() && pr !== null && pr.forge === "github" && Boolean(pr.headSha);
   });
 
   const effectiveMainTab = computed<MainTab>(() => {
@@ -1280,7 +1282,8 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                 </View>
               </If>
 
-              {/* Remote PR Actions bar: Review, Comment, Merge */}
+              {/* Remote PR Actions bar: Review, Comment, Merge (branch-bound to the thread's checked-out PR) */}
+              <If when={!isForeignLinkedPr()}>
               <View
                 testID="pr-actions-section"
                 class="shrink-0 gap-1.5 border-t border-border/60 px-3 py-1.5"
@@ -1485,6 +1488,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                   </Card>
                 </If>
               </View>
+              </If>
 
               <If
                 when={
@@ -1624,69 +1628,106 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                       </Collapsible>
                     </Card>
 
-                    {/* Activity / Conversation sub-bar */}
-                    <Tabs
-                      value={effectiveSummaryActivityTab()}
-                      onValueChange={({ value }) => {
-                        if (
-                          value === "threads" ||
-                          value === "comments" ||
-                          value === "reviews" ||
-                          value === "commits"
-                        ) {
-                          summaryActivityTab.set(value);
-                        }
-                      }}
-                      class="shrink-0"
-                    >
-                      <TabsList
-                        variant="line"
-                        accessibilityLabel="Pull request activity"
-                        class="h-7 w-full justify-start gap-0.5 border-b border-border/50 bg-transparent p-0"
-                      >
-                        <If when={pr().forge === "github"}>
-                          <TabsTrigger
-                            value="threads"
-                            label="Threads"
-                            testID="pr-tab-threads"
-                            class="h-7 px-2 text-xs"
-                          />
-                        </If>
-                        <Each of={ACTIVITY_TABS} key={(kind) => kind}>
-                          {(kind) => (
-                            <TabsTrigger
-                              value={kind()}
-                              label={kind()[0]!.toUpperCase() + kind().slice(1)}
-                              testID={`pr-tab-${kind()}`}
-                              class="h-7 px-2 text-xs"
-                            />
-                          )}
-                        </Each>
-                      </TabsList>
-                    </Tabs>
-
+                    {/* Activity / Conversation sub-bar (live thread activity requires the PR branch to be checked out) */}
                     <If
-                      when={
-                        effectiveSummaryActivityTab() === "threads" && pr().forge === "github"
+                      when={!isForeignLinkedPr()}
+                      else={
+                        <Card
+                          testID="pr-linked-summary-note"
+                          class="shrink-0 gap-0 rounded-lg border-border/60 bg-muted/25 py-0 shadow-none"
+                        >
+                          <CardContent class="gap-2.5 p-3">
+                            <Text class="text-xs leading-relaxed text-muted-foreground">
+                              Inspecting linked pull request from chat. View changed files in the
+                              Code tab or open in your browser for full discussion threads.
+                            </Text>
+                            <View class="flex-row flex-wrap items-center gap-1.5">
+                              <Button
+                                size="xs"
+                                variant="secondary"
+                                label={codeTabLabel()}
+                                testID="pr-linked-open-code"
+                                class="h-6 px-2.5 text-xs"
+                                onPress={() => mainTab.set("code")}
+                              />
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                label="Open in browser"
+                                testID="pr-linked-summary-open-browser"
+                                class="h-6 px-2.5 text-xs"
+                                onPress={() => openExternalUrl(pr().url)}
+                              />
+                            </View>
+                          </CardContent>
+                        </Card>
                       }
                     >
-                      <PullRequestDiscussions
-                        registry={props.registry}
-                        pr={pr()}
-                        revision={activityRevision()}
-                        disabled={isArchived()}
-                      />
-                    </If>
-                    <If when={effectiveSummaryActivityTab() !== "threads"}>
-                      <PullRequestActivityList
-                        registry={props.registry}
-                        pr={pr()}
-                        waitForHead={
-                          effectiveSummaryActivityTab() === "commits" && !!unseenHead()
-                        }
-                        kind={effectiveSummaryActivityTab() as PullRequestActivityKind}
-                        revision={activityRevision()}
-                      />
+                      <View class="flex-1 min-h-0 flex-col gap-2">
+                        <Tabs
+                          value={effectiveSummaryActivityTab()}
+                          onValueChange={({ value }) => {
+                            if (
+                              value === "threads" ||
+                              value === "comments" ||
+                              value === "reviews" ||
+                              value === "commits"
+                            ) {
+                              summaryActivityTab.set(value);
+                            }
+                          }}
+                          class="shrink-0"
+                        >
+                          <TabsList
+                            variant="line"
+                            accessibilityLabel="Pull request activity"
+                            class="h-7 w-full justify-start gap-0.5 border-b border-border/50 bg-transparent p-0"
+                          >
+                            <If when={pr().forge === "github"}>
+                              <TabsTrigger
+                                value="threads"
+                                label="Threads"
+                                testID="pr-tab-threads"
+                                class="h-7 px-2 text-xs"
+                              />
+                            </If>
+                            <Each of={ACTIVITY_TABS} key={(kind) => kind}>
+                              {(kind) => (
+                                <TabsTrigger
+                                  value={kind()}
+                                  label={kind()[0]!.toUpperCase() + kind().slice(1)}
+                                  testID={`pr-tab-${kind()}`}
+                                  class="h-7 px-2 text-xs"
+                                />
+                              )}
+                            </Each>
+                          </TabsList>
+                        </Tabs>
+
+                        <If
+                          when={
+                            effectiveSummaryActivityTab() === "threads" && pr().forge === "github"
+                          }
+                        >
+                          <PullRequestDiscussions
+                            registry={props.registry}
+                            pr={pr()}
+                            revision={activityRevision()}
+                            disabled={isArchived()}
+                          />
+                        </If>
+                        <If when={effectiveSummaryActivityTab() !== "threads"}>
+                          <PullRequestActivityList
+                            registry={props.registry}
+                            pr={pr()}
+                            waitForHead={
+                              effectiveSummaryActivityTab() === "commits" && !!unseenHead()
+                            }
+                            kind={effectiveSummaryActivityTab() as PullRequestActivityKind}
+                            revision={activityRevision()}
+                          />
+                        </If>
+                      </View>
                     </If>
                   </View>
                 </If>
