@@ -64,7 +64,17 @@ import type {
 } from "../contracts";
 import type { OutputFrame } from "../runtime/commandOutput";
 import type { ClientRegistry } from "../runtime";
-import { resolveAttachmentImageUrl } from "./attachmentMedia";
+import {
+  classifyMediaKind,
+  mediaKindIconName,
+  resolveAttachmentImageUrl,
+  resolveWorkspaceRawFileUrl,
+} from "./attachmentMedia";
+import {
+  AttachmentPreviewDialog,
+  buildMediaPreviewItemFromAttachment,
+  type MediaPreviewItem,
+} from "./AttachmentPreviewDialog";
 import { UiIcon, type IconName } from "./icons";
 import {
   classifyNonUserTimelineMessage,
@@ -90,7 +100,11 @@ import {
   type TimelineDelegationNotification,
 } from "./timelineNotifications";
 import { TimelineMinimap } from "./TimelineMinimap";
-import { isSafeMarkdownLinkUrl, type HtmlPreviewRequest } from "./markdownExtensionsLogic";
+import {
+  isSafeMarkdownLinkUrl,
+  resolveMarkdownImageTarget,
+  type HtmlPreviewRequest,
+} from "./markdownExtensionsLogic";
 import { HtmlPreviewDialog, TimelineMarkdown } from "./MarkdownExtensions";
 import {
   ASSISTANT_CITATION_HIGHLIGHT_TOTAL_MS,
@@ -701,7 +715,7 @@ export function Timeline(props: TimelineProps) {
   };
 
   const store = computed(() => props.registry.activeStore());
-  const previewImage = signal<{ src: string; attachment: ChatAttachment } | null>(null);
+  const previewMedia = signal<MediaPreviewItem | null>(null);
   const htmlPreview = signal<HtmlPreviewRequest | null>(null);
   const planSaveDialogOpenCount = signal(0);
   const planSaveDialogOpen = computed(() => planSaveDialogOpenCount() > 0);
@@ -719,6 +733,47 @@ export function Timeline(props: TimelineProps) {
     const envId = props.registry.activeEnvironmentId();
     if (envId === null) return null;
     return resolveAttachmentImageUrl(props.registry, envId, attachment.id, attachment.mimeType);
+  };
+
+  const openAttachmentPreview = (attachment: ChatAttachment, src?: string | null) => {
+    const item = buildMediaPreviewItemFromAttachment(attachment, {
+      registry: props.registry,
+      environmentId: props.registry.activeEnvironmentId(),
+      threadId: targetThreadId(),
+    });
+    if (src !== undefined && src !== null && src !== "") {
+      item.src = src;
+      if (item.downloadUrl === null || item.downloadUrl === undefined) {
+        item.downloadUrl = src;
+      }
+    }
+    previewMedia.set(item);
+  };
+
+  const resolveMarkdownImage = (target: string) =>
+    resolveMarkdownImageTarget(target, {
+      workspaceRoot: workspaceRoot(),
+      resolveWorkspaceFileUrl: (relativePath) => {
+        const envId = props.registry.activeEnvironmentId();
+        const tid = targetThreadId();
+        if (envId === null || tid === null) return null;
+        return resolveWorkspaceRawFileUrl(props.registry, envId, tid, relativePath);
+      },
+    });
+
+  const openMarkdownImagePreview = (image: { url: string; alt: string; path?: string }) => {
+    previewMedia.set({
+      id: `md-img:${image.path ?? image.url}`,
+      name: image.alt || image.path || "Image",
+      mimeType: image.url.startsWith("data:")
+        ? (image.url.slice(5).split(";", 1)[0] ?? "image/png")
+        : undefined,
+      src: image.url,
+      downloadUrl: image.url,
+      ...(image.path !== undefined ? { filePath: image.path } : {}),
+      environmentId: props.registry.activeEnvironmentId(),
+      threadId: targetThreadId(),
+    });
   };
 
   const targetThreadId = computed<ThreadId | null>(() =>
@@ -1482,7 +1537,7 @@ export function Timeline(props: TimelineProps) {
         searchOpen() &&
         !props.citationEditorOpen &&
         htmlPreview() === null &&
-        previewImage() === null &&
+        previewMedia() === null &&
         !planSaveDialogOpen()
       ) {
         return keymap.bind("escape", closeSearch, { when: "always" });
@@ -1506,7 +1561,7 @@ export function Timeline(props: TimelineProps) {
     if (key === "escape") {
       if (
         props.citationEditorOpen ||
-        previewImage() !== null ||
+        previewMedia() !== null ||
         htmlPreview() !== null ||
         planSaveDialogOpen()
       ) {
@@ -1658,7 +1713,7 @@ export function Timeline(props: TimelineProps) {
       minimapCurrentIndex.set(null);
       minimapAtEnd.set(true);
       minimapConsumedEscape = false;
-      previewImage.set(null);
+      previewMedia.set(null);
       htmlPreview.set(null);
       activeCitationExpand.set(null);
       if (escapePreviewTimer !== null) {
@@ -2607,7 +2662,9 @@ export function Timeline(props: TimelineProps) {
                             onWriteFile={writeWorkspaceFile}
                             onPlanSaveDialogOpenChange={onPlanSaveDialogOpenChange}
                             resolveImageSrc={resolveAttachmentImageSrc}
-                            onPreviewImage={(attachment, src) => previewImage.set({ attachment, src })}
+                            onPreviewAttachment={openAttachmentPreview}
+                            resolveMarkdownImage={resolveMarkdownImage}
+                            onPreviewMarkdownImage={openMarkdownImagePreview}
                             runsById={runsById}
                             showFork={canForkItem(item())}
                             forking={item().runId !== null && forkingRunId() === item().runId}
@@ -2712,62 +2769,15 @@ export function Timeline(props: TimelineProps) {
         </View>
       </If>
 
-      <Dialog
-        open={previewImage() !== null}
-        animation="fade"
-        role="dialog"
-        accessibilityLabel="Image attachment preview"
-        onOpenChange={({ open }) => {
-          if (!open) previewImage.set(null);
-        }}
-        backdropClass="bg-black/65"
-        testID="timeline-image-preview-dialog"
-        class="m-auto w-full max-w-4xl overflow-hidden rounded-xl border border-border/80 bg-popover text-popover-foreground shadow-2xl"
-      >
-        <If when={previewImage()}>
-          {(preview) => (
-            <View class="gap-3 p-4">
-              <View class="flex-row items-center justify-between gap-2">
-                <View class="min-w-0 flex-1 gap-0.5">
-                  <Text class="truncate text-sm font-medium text-foreground">
-                    {preview().attachment.name}
-                  </Text>
-                  <Text class="text-xs font-mono text-muted-foreground">
-                    {preview().attachment.sizeBytes !== undefined
-                      ? `${preview().attachment.mimeType} · ${formatBytes(preview().attachment.sizeBytes ?? 0)}`
-                      : preview().attachment.mimeType}
-                  </Text>
-                </View>
-                <Tooltip
-                  side="left"
-                  delayDuration={400}
-                  trigger={
-                    <Button
-                      variant="ghost"
-                      size="icon-sm"
-                      icon="x"
-                      accessibilityLabel="Close image preview"
-                      onPress={() => previewImage.set(null)}
-                      testID="timeline-image-preview-close"
-                    />
-                  }
-                >
-                  <TooltipContent text="Close" />
-                </Tooltip>
-              </View>
-              <Separator />
-              <View class="items-center justify-center rounded-lg bg-muted/30 p-2">
-                <Image
-                  src={preview().src}
-                  style={{ width: 720, height: 500 }}
-                  class="rounded-md object-contain"
-                  testID="timeline-image-preview-img"
-                />
-              </View>
-            </View>
-          )}
-        </If>
-      </Dialog>
+      <AttachmentPreviewDialog
+        open={previewMedia() !== null}
+        items={previewMedia() !== null ? [previewMedia()!] : []}
+        initialIndex={0}
+        registry={props.registry}
+        onReadFile={readWorkspaceFile}
+        onOpenFile={props.onOpenFile}
+        onClose={() => previewMedia.set(null)}
+      />
 
       <HtmlPreviewDialog
         request={htmlPreview()}
@@ -3101,7 +3111,9 @@ function NonWorkTimelineItem(props: {
   onWriteFile: (request: FileWriteRequest) => Promise<FileWriteResult>;
   onPlanSaveDialogOpenChange: (open: boolean) => void;
   resolveImageSrc: (attachment: ChatAttachment) => string | null;
-  onPreviewImage: (attachment: ChatAttachment, src: string) => void;
+  onPreviewAttachment: (attachment: ChatAttachment, src?: string | null) => void;
+  resolveMarkdownImage: (target: string) => ReturnType<typeof resolveMarkdownImageTarget>;
+  onPreviewMarkdownImage: (image: { url: string; alt: string; path?: string }) => void;
   runsById: Accessor<Map<RunId, RunRecord>>;
   showFork: boolean;
   forking: boolean;
@@ -3122,7 +3134,7 @@ function NonWorkTimelineItem(props: {
                     meta={meta}
                     onOpenFile={props.onOpenFile}
                     resolveImageSrc={props.resolveImageSrc}
-                    onPreviewImage={props.onPreviewImage}
+                    onPreviewAttachment={props.onPreviewAttachment}
                   />
                 )}
               </If>
@@ -3135,7 +3147,7 @@ function NonWorkTimelineItem(props: {
                   onQuoteText={props.onQuoteText}
                   onJumpToCitation={props.onJumpToCitation}
                   resolveImageSrc={props.resolveImageSrc}
-                  onPreviewImage={props.onPreviewImage}
+                  onPreviewAttachment={props.onPreviewAttachment}
                 />
               </If>
             </>
@@ -3162,6 +3174,8 @@ function NonWorkTimelineItem(props: {
           onReadFile={props.onReadFile}
           onWriteFile={props.onWriteFile}
           onPlanSaveDialogOpenChange={props.onPlanSaveDialogOpenChange}
+          resolveMarkdownImage={props.resolveMarkdownImage}
+          onPreviewMarkdownImage={props.onPreviewMarkdownImage}
           showFork={props.showFork}
           forking={props.forking}
           onFork={props.onFork}
@@ -3184,7 +3198,7 @@ function MessageAttachments(props: {
   attachments: Accessor<readonly ChatAttachment[]>;
   onOpenFile: ((path: string) => void) | undefined;
   resolveImageSrc: (attachment: ChatAttachment) => string | null;
-  onPreviewImage: (attachment: ChatAttachment, src: string) => void;
+  onPreviewAttachment: (attachment: ChatAttachment, src?: string | null) => void;
 }) {
   const imageAttachments = computed(() =>
     props
@@ -3228,7 +3242,7 @@ function MessageAttachments(props: {
                 <AttachmentTrigger
                   accessibilityLabel={`Preview ${entry().attachment.name}`}
                   testID={`timeline-image-thumb-${entry().attachment.id}`}
-                  onPress={() => props.onPreviewImage(entry().attachment, entry().src)}
+                  onPress={() => props.onPreviewAttachment(entry().attachment, entry().src)}
                 />
               </Attachment>
             )}
@@ -3236,7 +3250,7 @@ function MessageAttachments(props: {
         </AttachmentGroup>
       </If>
       <If when={nonImageAttachments().length > 0}>
-        <AttachmentGroup class="max-w-full">
+        <AttachmentGroup testID="timeline-file-attachments" class="max-w-full">
           <Each of={nonImageAttachments()} key={(att) => att.id}>
             {(att) => (
               <Attachment
@@ -3245,10 +3259,14 @@ function MessageAttachments(props: {
                 state="done"
                 class="min-w-0 max-w-56 rounded-lg border-border/70 bg-background/80"
               >
-                <AttachmentMedia
-                  variant="icon"
-                  icon={att().filePath !== undefined ? "file-code" : "paperclip"}
-                />
+                <AttachmentMedia variant="icon" icon={null}>
+                  <UiIcon
+                    name={mediaKindIconName(
+                      classifyMediaKind(att().mimeType, att().name),
+                    )}
+                    class="size-3.5 shrink-0 tint-muted-foreground"
+                  />
+                </AttachmentMedia>
                 <AttachmentContent>
                   <AttachmentTitle text={att().name} />
                   <If when={att().sizeBytes !== undefined}>
@@ -3257,15 +3275,11 @@ function MessageAttachments(props: {
                     />
                   </If>
                 </AttachmentContent>
-                <If when={att().filePath !== undefined && props.onOpenFile !== undefined}>
-                  <AttachmentTrigger
-                    accessibilityLabel={`Open ${att().name}`}
-                    onPress={() => {
-                      const path = att().filePath;
-                      if (path !== undefined) props.onOpenFile?.(path);
-                    }}
-                  />
-                </If>
+                <AttachmentTrigger
+                  accessibilityLabel={`Preview ${att().name}`}
+                  testID={`timeline-attachment-preview-${att().id}`}
+                  onPress={() => props.onPreviewAttachment(att())}
+                />
               </Attachment>
             )}
           </Each>
@@ -3280,7 +3294,7 @@ function NonUserPromptRow(props: {
   meta: Accessor<NonUserTimelineMessageMeta>;
   onOpenFile: ((path: string) => void) | undefined;
   resolveImageSrc: (attachment: ChatAttachment) => string | null;
-  onPreviewImage: (attachment: ChatAttachment, src: string) => void;
+  onPreviewAttachment: (attachment: ChatAttachment, src?: string | null) => void;
 }) {
   const expanded = signal(false);
   const attachments = computed(() => props.item().attachments ?? []);
@@ -3338,7 +3352,7 @@ function NonUserPromptRow(props: {
                 attachments={attachments}
                 onOpenFile={props.onOpenFile}
                 resolveImageSrc={props.resolveImageSrc}
-                onPreviewImage={props.onPreviewImage}
+                onPreviewAttachment={props.onPreviewAttachment}
               />
             </If>
           </Card>
@@ -3356,7 +3370,7 @@ function UserMessageRow(props: {
   onQuoteText: ((quote: QuotedSnippet) => void) | undefined;
   onJumpToCitation: (citation: AssistantCitation) => void;
   resolveImageSrc: (attachment: ChatAttachment) => string | null;
-  onPreviewImage: (attachment: ChatAttachment, src: string) => void;
+  onPreviewAttachment: (attachment: ChatAttachment, src?: string | null) => void;
 }) {
   const hovered = signal(false);
   const attachments = computed(() => props.item().attachments ?? []);
@@ -3450,7 +3464,7 @@ function UserMessageRow(props: {
               attachments={attachments}
               onOpenFile={props.onOpenFile}
               resolveImageSrc={props.resolveImageSrc}
-              onPreviewImage={props.onPreviewImage}
+              onPreviewAttachment={props.onPreviewAttachment}
             />
           </If>
           <MessageFooter
@@ -3545,6 +3559,8 @@ function AssistantMessageRow(props: {
   onReadFile: (path: string) => Promise<FileContent>;
   onWriteFile: (request: FileWriteRequest) => Promise<FileWriteResult>;
   onPlanSaveDialogOpenChange: (open: boolean) => void;
+  resolveMarkdownImage: (target: string) => ReturnType<typeof resolveMarkdownImageTarget>;
+  onPreviewMarkdownImage: (image: { url: string; alt: string; path?: string }) => void;
   showFork: boolean;
   forking: boolean;
   onFork: () => void;
@@ -3715,6 +3731,8 @@ function AssistantMessageRow(props: {
                                   onLinkPress={(url) => handleMarkdownLink(url, props.onOpenFile)}
                                   onOpenHtmlPreview={props.onOpenHtmlPreview}
                                   onCopyText={writeTextToBrowserClipboard}
+                                  resolveImageUrl={props.resolveMarkdownImage}
+                                  onPreviewImage={props.onPreviewMarkdownImage}
                                   textViewRef={(ref) =>
                                     props.onRegisterTextView(props.item().id, idx(), ref)
                                   }

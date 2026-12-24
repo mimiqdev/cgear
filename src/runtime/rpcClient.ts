@@ -726,6 +726,21 @@ export function buildAttachmentUrl(
   return joinUrl(baseUrl, `${path}${query}`);
 }
 
+export function buildWorkspaceRawFileUrl(
+  baseUrl: string,
+  token: string,
+  threadId: string,
+  filePath: string,
+): string {
+  const params = new URLSearchParams();
+  params.set("path", filePath);
+  if (token !== "") params.set("token", token);
+  return joinUrl(
+    baseUrl,
+    `/api/threads/${encodeURIComponent(threadId)}/files/raw?${params.toString()}`,
+  );
+}
+
 export type AttachmentVerification = "ok" | "missing" | "unknown";
 
 export interface AttachmentBytesResult {

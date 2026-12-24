@@ -1,11 +1,165 @@
 import { signal } from "nsh";
 
-import type { EnvironmentId } from "../contracts";
+import type { EnvironmentId, ThreadId } from "../contracts";
 import {
   buildHttpBaseUrl,
   getRegisteredServerPublicKey,
   type AttachmentBytesResult,
 } from "../runtime";
+import { extensionOf, normalizeMimeType } from "./composerAttachments";
+import type { IconName } from "./icons";
+
+export type MediaKind =
+  | "image"
+  | "video"
+  | "audio"
+  | "pdf"
+  | "markdown"
+  | "code"
+  | "table"
+  | "text"
+  | "binary";
+
+const IMAGE_EXTS = new Set([
+  "png",
+  "jpg",
+  "jpeg",
+  "jfif",
+  "gif",
+  "webp",
+  "svg",
+  "bmp",
+  "tif",
+  "tiff",
+  "avif",
+  "ico",
+  "heic",
+  "heif",
+]);
+
+const VIDEO_EXTS = new Set(["mp4", "webm", "mov", "m4v", "mkv", "ogv", "avi"]);
+const AUDIO_EXTS = new Set(["mp3", "wav", "ogg", "oga", "m4a", "flac", "aac", "opus", "weba"]);
+const TABLE_EXTS = new Set(["csv", "tsv"]);
+const MARKDOWN_EXTS = new Set(["md", "markdown", "mdx"]);
+const CODE_EXTS = new Set([
+  "ts",
+  "tsx",
+  "js",
+  "jsx",
+  "mjs",
+  "cjs",
+  "rs",
+  "py",
+  "go",
+  "java",
+  "c",
+  "h",
+  "cc",
+  "cpp",
+  "hpp",
+  "cs",
+  "sh",
+  "bash",
+  "zsh",
+  "swift",
+  "kt",
+  "rb",
+  "php",
+  "lua",
+  "zig",
+  "json",
+  "jsonl",
+  "yaml",
+  "yml",
+  "toml",
+  "xml",
+  "html",
+  "htm",
+  "css",
+  "scss",
+  "sql",
+  "graphql",
+  "gql",
+]);
+const TEXT_EXTS = new Set(["txt", "log", "ini", "cfg", "conf", "env", "rtf"]);
+
+const CODE_MIMES = new Set([
+  "text/typescript",
+  "text/javascript",
+  "application/javascript",
+  "application/json",
+  "application/x-ndjson",
+  "application/yaml",
+  "application/toml",
+  "application/xml",
+  "text/xml",
+  "text/html",
+  "text/css",
+  "application/sql",
+  "text/sql",
+]);
+
+export function classifyMediaKind(
+  mimeType: string | undefined,
+  fileName: string | undefined,
+): MediaKind {
+  const mime = normalizeMimeType(mimeType);
+  const ext = extensionOf(fileName ?? "");
+
+  // Handle TypeScript `.ts` files misreported as MPEG-TS video by browsers.
+  if (ext === "ts" || ext === "tsx") return "code";
+
+  if (mime.startsWith("image/") || IMAGE_EXTS.has(ext)) return "image";
+  if (mime === "application/pdf" || ext === "pdf") return "pdf";
+  if (
+    mime === "text/csv" ||
+    mime === "text/tab-separated-values" ||
+    TABLE_EXTS.has(ext)
+  ) {
+    return "table";
+  }
+  if (
+    mime === "text/markdown" ||
+    mime === "text/x-markdown" ||
+    MARKDOWN_EXTS.has(ext)
+  ) {
+    return "markdown";
+  }
+  if (mime.startsWith("audio/") || AUDIO_EXTS.has(ext)) return "audio";
+  if ((mime.startsWith("video/") && mime !== "video/mp2t") || VIDEO_EXTS.has(ext)) {
+    return "video";
+  }
+  if (CODE_MIMES.has(mime) || mime.startsWith("text/x-") || CODE_EXTS.has(ext)) {
+    return "code";
+  }
+  if (mime.startsWith("text/") || TEXT_EXTS.has(ext)) return "text";
+  return "binary";
+}
+
+export function isTextPreviewableKind(kind: MediaKind): boolean {
+  return kind === "markdown" || kind === "code" || kind === "table" || kind === "text";
+}
+
+export function mediaKindIconName(kind: MediaKind): IconName {
+  switch (kind) {
+    case "image":
+      return "image";
+    case "video":
+      return "film";
+    case "audio":
+      return "music";
+    case "pdf":
+    case "markdown":
+    case "text":
+      return "fileText";
+    case "code":
+      return "fileCode";
+    case "table":
+      return "table";
+    case "binary":
+      return "file";
+  }
+}
 
 const B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -49,6 +203,11 @@ export interface AttachmentMediaRegistry {
     attachmentId: string,
   ): Promise<AttachmentBytesResult>;
   attachmentUrl(environmentId: EnvironmentId, attachmentId: string): string | null;
+  workspaceRawFileUrl?(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    filePath: string,
+  ): string | null;
 }
 
 export function isEnvironmentPinned(
@@ -131,4 +290,35 @@ export function resolveAttachmentImageUrl(
   fallbackMimeType: string,
 ): string | null {
   return defaultAttachmentImageCache.resolve(registry, envId, attachmentId, fallbackMimeType);
+}
+
+/**
+ * Resolves a direct authenticated URL for any stored attachment (image, audio,
+ * video, pdf, text, binary). Returns `null` for pinned E2E environments so
+ * bearer tokens are never placed in query strings on E2E-pinned connections.
+ */
+export function resolveAttachmentUrl(
+  registry: AttachmentMediaRegistry,
+  envId: EnvironmentId,
+  attachmentId: string,
+): string | null {
+  if (attachmentId.trim() === "") return null;
+  if (isEnvironmentPinned(registry, envId)) return null;
+  return registry.attachmentUrl(envId, attachmentId);
+}
+
+/**
+ * Resolves a direct authenticated URL for a raw workspace file served by
+ * `/api/threads/{threadId}/files/raw?path=...&token=...`.
+ * Returns `null` for pinned E2E environments.
+ */
+export function resolveWorkspaceRawFileUrl(
+  registry: AttachmentMediaRegistry,
+  envId: EnvironmentId,
+  threadId: ThreadId,
+  filePath: string,
+): string | null {
+  if (threadId.trim() === "" || filePath.trim() === "") return null;
+  if (isEnvironmentPinned(registry, envId)) return null;
+  return registry.workspaceRawFileUrl?.(envId, threadId, filePath) ?? null;
 }

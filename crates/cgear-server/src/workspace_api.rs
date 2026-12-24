@@ -29,7 +29,11 @@ use cgear_workspace::{checkpoint, filesystem, forge, pty::PtyLocation, vcs};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::http_ws::{ApiError, ApiResult, AppState, authenticate_with_scope};
+use crate::http_ws::{
+    ApiError, ApiResult, AppState, ByteRangeDecision, authenticate_bearer_or_query_token,
+    authenticate_with_scope, build_byte_range_response, parse_byte_range,
+    range_not_satisfiable_response,
+};
 
 /// Writes share a permit, while a handoff requires exclusive access until delivery settles.
 /// Owned permits travel into blocking jobs so dropping an HTTP request cannot release them early.
@@ -444,6 +448,13 @@ pub struct FileReadQuery {
     pub path: String,
     #[serde(default)]
     pub allow_missing: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FileRawQuery {
+    pub path: String,
+    #[serde(default)]
+    pub token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1196,6 +1207,249 @@ pub(crate) async fn get_file_read(
         .map_err(|err| ApiError::internal(err.to_string()))?
         .map_err(|err| map_workspace_err("fs_error", err))?;
     Ok(Json(content))
+}
+
+const MAX_RAW_FILE_BYTES: u64 = 128 * 1024 * 1024;
+
+fn raw_content_type_for_path(path: &std::path::Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" | "jfif" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "ico" => "image/x-icon",
+        "bmp" => "image/bmp",
+        "avif" => "image/avif",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" | "oga" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "flac" => "audio/flac",
+        "pdf" => "application/pdf",
+        "md" | "markdown" | "mdx" => "text/markdown; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "jsonl" => "application/x-ndjson; charset=utf-8",
+        "csv" => "text/csv; charset=utf-8",
+        "tsv" => "text/tab-separated-values; charset=utf-8",
+        "html" | "htm" => "text/html; charset=utf-8",
+        "txt" | "log" | "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "go"
+        | "java" | "c" | "h" | "cc" | "cpp" | "hpp" | "sh" | "bash" | "zsh" | "toml"
+        | "yaml" | "yml" | "xml" | "css" | "scss" | "sql" | "ini" | "cfg" | "conf" => {
+            "text/plain; charset=utf-8"
+        }
+        _ => "application/octet-stream",
+    }
+}
+
+fn lexically_normalize_path(path: &std::path::Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    Some(out)
+}
+
+fn resolve_jailed_raw_file_path(root: &str, raw_path: &str) -> Result<PathBuf, ApiError> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::bad_request("File path must not be empty."));
+    }
+    if trimmed.contains('\0') {
+        return Err(ApiError::bad_request("File path contains invalid NUL byte."));
+    }
+
+    let root_path = std::path::Path::new(root);
+    let canonical_root = std::fs::canonicalize(root_path).map_err(|err| {
+        ApiError::internal(format!("Workspace root unavailable: {err}"))
+    })?;
+
+    let input = std::path::Path::new(trimmed);
+    let candidate = if input.is_absolute() {
+        input.to_path_buf()
+    } else {
+        canonical_root.join(input)
+    };
+
+    // Lexical containment check prevents leaking file existence outside the workspace via 404 vs 403.
+    let Some(normalized) = lexically_normalize_path(&candidate) else {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "path_outside_workspace",
+            "Path escapes workspace root.",
+            false,
+        ));
+    };
+    let lexical_ok = normalized.starts_with(&canonical_root)
+        || (input.is_absolute() && normalized.starts_with(root_path));
+    if !lexical_ok {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "path_outside_workspace",
+            "Path escapes workspace root.",
+            false,
+        ));
+    }
+
+    let canonical_target = std::fs::canonicalize(&candidate).map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => ApiError::not_found(format!("File not found: {trimmed}")),
+        std::io::ErrorKind::PermissionDenied => ApiError::new(
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+            format!("Permission denied: {trimmed}"),
+            false,
+        ),
+        _ => ApiError::internal(format!("Could not access file: {err}")),
+    })?;
+
+    if !canonical_target.starts_with(&canonical_root) || canonical_target == canonical_root {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "path_outside_workspace",
+            "Path escapes workspace root.",
+            false,
+        ));
+    }
+
+    let meta = std::fs::metadata(&canonical_target).map_err(|err| {
+        ApiError::internal(format!("Could not inspect file: {err}"))
+    })?;
+    if !meta.is_file() {
+        return Err(ApiError::bad_request("Path must refer to a regular file."));
+    }
+    Ok(canonical_target)
+}
+
+pub(crate) async fn get_file_raw(
+    method: axum::http::Method,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    Query(query): Query<FileRawQuery>,
+) -> Result<axum::response::Response, ApiError> {
+    authenticate_bearer_or_query_token(
+        &state,
+        &headers,
+        query.token.as_deref(),
+        AuthScope::OrchestrationRead,
+    )?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let raw_path = query.path;
+    let head = method == axum::http::Method::HEAD;
+    let has_range = headers.contains_key(axum::http::header::RANGE);
+
+    let (canonical_target, total) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, u64), ApiError> {
+        let target = resolve_jailed_raw_file_path(&root, &raw_path)?;
+        let len = std::fs::metadata(&target)
+            .map_err(|err| ApiError::internal(format!("Could not inspect file: {err}")))?
+            .len();
+        Ok((target, len))
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("raw file worker panicked: {err}")))??;
+
+    let mut range = if has_range {
+        parse_byte_range(&headers, total)
+    } else {
+        ByteRangeDecision::Full
+    };
+    if matches!(range, ByteRangeDecision::Unsatisfiable) {
+        return Ok(range_not_satisfiable_response(total));
+    }
+
+    match range {
+        ByteRangeDecision::Full if !head && total > MAX_RAW_FILE_BYTES => {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "file_too_large",
+                "File exceeds the full-read size limit; use a Range request.",
+                false,
+            ));
+        }
+        ByteRangeDecision::Partial { start, end } if !head => {
+            let max_end = start.saturating_add(MAX_RAW_FILE_BYTES - 1).min(total - 1);
+            if end > max_end {
+                range = ByteRangeDecision::Partial {
+                    start,
+                    end: max_end,
+                };
+            }
+        }
+        _ => {}
+    }
+
+    let mime = raw_content_type_for_path(&canonical_target).to_owned();
+    let body = if head {
+        Vec::new()
+    } else {
+        tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut file = std::fs::File::open(&canonical_target).map_err(|err| match err.kind() {
+                std::io::ErrorKind::NotFound => ApiError::not_found("File not found."),
+                std::io::ErrorKind::PermissionDenied => ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "permission_denied",
+                    "Permission denied.",
+                    false,
+                ),
+                _ => ApiError::internal(format!("Failed to open file: {err}")),
+            })?;
+            match range {
+                ByteRangeDecision::Full => {
+                    let mut buf = Vec::with_capacity(total.min(1024 * 1024) as usize);
+                    file.read_to_end(&mut buf)
+                        .map_err(|err| ApiError::internal(format!("Failed to read file: {err}")))?;
+                    Ok(buf)
+                }
+                ByteRangeDecision::Partial { start, end } => {
+                    let len = end.saturating_sub(start) + 1;
+                    file.seek(SeekFrom::Start(start))
+                        .map_err(|err| ApiError::internal(format!("Failed to seek file: {err}")))?;
+                    let mut buf = Vec::with_capacity(len.min(1024 * 1024) as usize);
+                    file.take(len)
+                        .read_to_end(&mut buf)
+                        .map_err(|err| ApiError::internal(format!("Failed to read file range: {err}")))?;
+                    Ok(buf)
+                }
+                ByteRangeDecision::Unsatisfiable => Ok(Vec::new()),
+            }
+        })
+        .await
+        .map_err(|err| ApiError::internal(format!("raw file worker panicked: {err}")))??
+    };
+
+    let csp = if mime.starts_with("text/html") || mime == "image/svg+xml" {
+        Some("sandbox")
+    } else {
+        None
+    };
+    Ok(build_byte_range_response(
+        body,
+        total,
+        mime,
+        "private, no-cache".to_owned(),
+        range,
+        csp,
+    ))
 }
 
 pub(crate) async fn post_file_write(
