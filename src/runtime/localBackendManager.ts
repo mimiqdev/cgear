@@ -419,15 +419,27 @@ export class LocalBackendManager {
     );
   }
 
-  private async runTrustedInvite(args: string[]): Promise<LocalBackendProcessRunResult> {
+  private async runTrustedInvite(
+    gen: number,
+    args: string[],
+  ): Promise<LocalBackendProcessRunResult | null> {
     const candidates = this.candidateBinaryPaths();
     let lastEnoent: unknown = null;
     for (const candidate of candidates) {
+      if (gen !== this.activeGeneration || !this.desiredRunning) {
+        return null;
+      }
       try {
         const result = await this.deps.run(candidate, args, { timeoutMs: this.inviteTimeoutMs });
+        if (gen !== this.activeGeneration || !this.desiredRunning) {
+          return null;
+        }
         this.resolvedBinaryPath = candidate;
         return result;
       } catch (error) {
+        if (gen !== this.activeGeneration || !this.desiredRunning) {
+          return null;
+        }
         if (isEnoentError(error) && this.resolvedBinaryPath === null) {
           lastEnoent = error;
           continue;
@@ -664,7 +676,7 @@ export class LocalBackendManager {
         "system",
         `Adopted existing local server at ${this.host}:${this.port} (${existing.environmentId}).`,
       );
-      await this.finishReady(gen, existing);
+      await this.finishReady(gen, existing, null);
       return;
     }
 
@@ -744,13 +756,18 @@ export class LocalBackendManager {
       return;
     }
 
-    await this.finishReady(gen, probed);
+    await this.finishReady(gen, probed, owned);
   }
 
-  private async finishReady(gen: number, probed: ProbedEnvironment): Promise<void> {
+  private async finishReady(
+    gen: number,
+    probed: ProbedEnvironment,
+    ownedChild: OwnedChild | null,
+  ): Promise<void> {
     try {
       const envId = await this.ensureLocalPaired(gen, probed);
       if (envId === null || gen !== this.activeGeneration || !this.desiredRunning) return;
+      if (ownedChild !== null && this.activeChild !== ownedChild) return;
       this.environmentId.set(envId);
       this.lastError.set(null);
       this.status.set("running");
@@ -758,12 +775,13 @@ export class LocalBackendManager {
       this.scheduleHealthyReset(gen);
     } catch (error) {
       if (gen !== this.activeGeneration || !this.desiredRunning) return;
+      if (ownedChild !== null && this.activeChild !== ownedChild) return;
       const isSecurityFailure = error instanceof LocalBackendSecurityError;
       const message = describeError(error);
       this.appendLog("system", message);
-      if (!this.adopted() && this.activeChild !== null) {
+      if (ownedChild !== null && this.activeChild === ownedChild) {
         await this.terminateManagedChild(
-          this.activeChild,
+          ownedChild,
           "Stopped local server after pairing failure.",
         );
       }
@@ -866,7 +884,8 @@ export class LocalBackendManager {
     this.backoffTimer = this.deps.setTimeout(() => {
       this.backoffTimer = null;
       if (retryGen !== this.activeGeneration || !this.desiredRunning) return;
-      void this.runStartCycle(retryGen, "restarting");
+      const nextGen = ++this.activeGeneration;
+      void this.runStartCycle(nextGen, "restarting");
     }, delayMs);
   }
 
@@ -898,7 +917,7 @@ export class LocalBackendManager {
       }
     }
 
-    const inviteResult = await this.runTrustedInvite([
+    const inviteResult = await this.runTrustedInvite(gen, [
       "invite",
       "--json",
       "--ttl-secs",
@@ -906,7 +925,9 @@ export class LocalBackendManager {
       "--label",
       LOCAL_DEVICE_LABEL,
     ]);
-    if (gen !== this.activeGeneration || !this.desiredRunning) return null;
+    if (inviteResult === null || gen !== this.activeGeneration || !this.desiredRunning) {
+      return null;
+    }
 
     if (inviteResult.code !== 0) {
       throw new LocalBackendSecurityError(

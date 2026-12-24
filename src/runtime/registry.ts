@@ -690,17 +690,21 @@ export class ClientRegistry {
     this.persistSelection();
 
     for (const connection of connections) {
-      const saved = connection.saved;
-      const isUnpinnedLoopback =
-        !saved.useTls &&
-        isLoopbackHost(saved.host) &&
-        !(saved.serverPublicKey?.trim());
-      if (isAvailable && isUnpinnedLoopback) {
+      if (this.isDesktopUnpinnedLoopback(connection.saved)) {
         continue;
       }
       connection.supervisor.start();
     }
     this.initialized.set(true);
+  }
+
+  private isDesktopUnpinnedLoopback(saved: SavedEnvironment): boolean {
+    return (
+      isAvailable &&
+      !saved.useTls &&
+      isLoopbackHost(saved.host) &&
+      !(saved.serverPublicKey?.trim())
+    );
   }
 
   private refreshConnectionSignals(): void {
@@ -1717,7 +1721,11 @@ export class ClientRegistry {
   }
 
   retryEnvironment(environmentId: EnvironmentId): void {
-    this.connections.get(environmentId)?.supervisor.retryNow();
+    const connection = this.connections.get(environmentId);
+    if (connection === undefined || this.isDesktopUnpinnedLoopback(connection.saved)) {
+      return;
+    }
+    connection.supervisor.retryNow();
   }
 
   /**
@@ -1727,6 +1735,9 @@ export class ClientRegistry {
    */
   notifyWakeup(reason: ConnectionWakeupReason): void {
     for (const connection of this.connections.values()) {
+      if (this.isDesktopUnpinnedLoopback(connection.saved)) {
+        continue;
+      }
       try {
         connection.supervisor.notifyWakeup(reason);
       } catch (error) {

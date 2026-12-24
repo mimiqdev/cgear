@@ -1044,4 +1044,112 @@ describe("LocalBackendManager", () => {
     expect(longEntry).toBeDefined();
     expect(longEntry!.text.length).toBe(DEFAULT_MAX_LOG_LINE_LENGTH);
   });
+
+  test("stale pairing failure after retry does not terminate replacement child", async () => {
+    const clock = new FakeClock();
+    const children: FakeChild[] = [];
+    let rejectFirstPair: ((err: Error) => void) | null = null;
+    let markFirstPairStarted!: () => void;
+    const firstPairStarted = new Promise<void>((resolve) => {
+      markFirstPairStarted = resolve;
+    });
+    let pairAttempt = 0;
+
+    const fakeReg = createFakeRegistry();
+    const originalPair = fakeReg.registry.pairAndConnect.bind(fakeReg.registry);
+    fakeReg.registry.pairAndConnect = async (input) => {
+      pairAttempt += 1;
+      if (pairAttempt === 1) {
+        return new Promise((_resolve, reject) => {
+          rejectFirstPair = reject;
+          markFirstPairStarted();
+        });
+      }
+      return originalPair(input);
+    };
+
+    let probeCalls = 0;
+    const manager = new LocalBackendManager(fakeReg.registry, {
+      initialBackoffMs: 200,
+      maxBackoffMs: 1_000,
+      readinessIntervalMs: 50,
+      deps: baseDeps({
+        clock,
+        spawn: () => {
+          const child = new FakeChild(8000 + children.length);
+          children.push(child);
+          return child;
+        },
+        fetch: (async () => {
+          probeCalls += 1;
+          // Initial adoption probes fail so both attempts spawn a child.
+          if (probeCalls === 1 || probeCalls === 3) {
+            throw new Error("ECONNREFUSED");
+          }
+          return okEnvResponse("env_retry_iso", "pub_retry_iso");
+        }) as typeof globalThis.fetch,
+        run: async () =>
+          okInviteResult("1111-2222-3333-4444", "env_retry_iso", "pub_retry_iso"),
+      }),
+    });
+
+    const firstStart = manager.start();
+    await firstPairStarted;
+    expect(children.length).toBe(1);
+
+    // First child crashes while its pairing promise is still pending; retry spawns replacement.
+    children[0]!.emitExit({ code: 1 });
+    await clock.advanceBy(200);
+    await flushMicrotasks();
+
+    expect(children.length).toBe(2);
+    expect(manager.status()).toBe("running");
+    expect(manager.pid()).toBe(8001);
+
+    // Now the stale pairing attempt from child #1 rejects — must NOT kill child #2.
+    rejectFirstPair!(new Error("stale pairing network timeout"));
+    await firstStart;
+    await flushMicrotasks();
+
+    expect(children[1]!.killed).toBe(0);
+    expect(manager.status()).toBe("running");
+    expect(manager.pid()).toBe(8001);
+  });
+
+  test("cancelling during invite ENOENT fallback stops trying subsequent binaries", async () => {
+    const fakeReg = createFakeRegistry();
+    const triedPaths: string[] = [];
+    let rejectFirstRun: ((err: Error) => void) | null = null;
+    let markFirstRunStarted!: () => void;
+    const firstRunStarted = new Promise<void>((resolve) => {
+      markFirstRunStarted = resolve;
+    });
+
+    const manager = new LocalBackendManager(fakeReg.registry, {
+      deps: baseDeps({
+        fetch: (async () =>
+          okEnvResponse("env_invite_cancel", "pub_invite_cancel")) as typeof globalThis.fetch,
+        run: (cmd) => {
+          triedPaths.push(cmd);
+          return new Promise((_resolve, reject) => {
+            rejectFirstRun = reject;
+            markFirstRunStarted();
+          });
+        },
+      }),
+    });
+
+    const startPromise = manager.start();
+    await firstRunStarted;
+    expect(triedPaths).toEqual(["/opt/homebrew/bin/cgear"]);
+
+    await manager.stop();
+    const enoent = new Error("spawn ENOENT") as Error & { code: string };
+    enoent.code = "ENOENT";
+    rejectFirstRun!(enoent);
+    await startPromise;
+
+    expect(triedPaths).toEqual(["/opt/homebrew/bin/cgear"]);
+    expect(manager.status()).toBe("stopped");
+  });
 });
