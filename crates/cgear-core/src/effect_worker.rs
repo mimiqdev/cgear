@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -587,10 +588,25 @@ pub trait ProviderInstanceRebuilder: Send + Sync {
     ) -> std::result::Result<RebuiltProviderInstance, ProviderRefreshError>;
 }
 
+#[derive(Clone)]
+struct CachedDescriptor {
+    descriptor: ProviderInstanceDescriptor,
+    #[allow(dead_code)]
+    refreshed_at: Instant,
+}
+
+#[derive(Clone)]
+struct RegistryEntry {
+    provider: RegisteredProvider,
+    generation: u64,
+    cached_descriptor: Option<CachedDescriptor>,
+}
+
 /// Registry of active `ProviderAdapter` instances and optional runtime hooks.
 #[derive(Clone, Default)]
 pub struct ProviderRegistry {
-    providers: Arc<RwLock<HashMap<ProviderInstanceId, RegisteredProvider>>>,
+    providers: Arc<RwLock<HashMap<ProviderInstanceId, RegistryEntry>>>,
+    next_generation: Arc<AtomicU64>,
     refresh_locks: Arc<RwLock<HashMap<ProviderInstanceId, Arc<AsyncMutex<()>>>>>,
     instance_rebuilder: Arc<RwLock<Option<Arc<dyn ProviderInstanceRebuilder>>>>,
     mcp_factory: Arc<RwLock<Option<Arc<dyn McpSessionFactory>>>>,
@@ -603,6 +619,10 @@ impl ProviderRegistry {
         Self::default()
     }
 
+    fn next_generation(&self) -> u64 {
+        self.next_generation.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
     pub fn register(
         &self,
         adapter: Arc<dyn ProviderAdapter>,
@@ -613,10 +633,14 @@ impl ProviderRegistry {
         let mut map = self.providers.write().expect("providers lock poisoned");
         map.insert(
             id,
-            RegisteredProvider {
-                adapter,
-                display_name: display_name.into(),
-                enabled,
+            RegistryEntry {
+                provider: RegisteredProvider {
+                    adapter,
+                    display_name: display_name.into(),
+                    enabled,
+                },
+                generation: self.next_generation(),
+                cached_descriptor: None,
             },
         );
     }
@@ -633,17 +657,22 @@ impl ProviderRegistry {
         let mut map = self.providers.write().expect("providers lock poisoned");
         map.insert(
             id,
-            RegisteredProvider {
-                adapter,
-                display_name: display_name.into(),
-                enabled,
+            RegistryEntry {
+                provider: RegisteredProvider {
+                    adapter,
+                    display_name: display_name.into(),
+                    enabled,
+                },
+                generation: self.next_generation(),
+                cached_descriptor: None,
             },
         )
+        .map(|entry| entry.provider)
     }
 
     pub fn get(&self, instance_id: &ProviderInstanceId) -> Option<RegisteredProvider> {
         let map = self.providers.read().expect("providers lock poisoned");
-        map.get(instance_id).cloned()
+        map.get(instance_id).map(|entry| entry.provider.clone())
     }
 
     fn instance_refresh_lock(&self, instance_id: &ProviderInstanceId) -> Arc<AsyncMutex<()>> {
@@ -672,27 +701,127 @@ impl ProviderRegistry {
         slot.clone()
     }
 
-    pub async fn list_descriptors(&self) -> Vec<ProviderInstanceDescriptor> {
-        let entries: Vec<RegisteredProvider> = {
-            let map = self.providers.read().expect("providers lock poisoned");
-            map.values().cloned().collect()
-        };
-        let mut out = Vec::with_capacity(entries.len());
-        for entry in entries {
-            out.push(descriptor_for_registered(entry).await);
+    async fn probe_and_cache_if_missing(
+        &self,
+        instance_id: &ProviderInstanceId,
+    ) -> Option<ProviderInstanceDescriptor> {
+        let lock = self.instance_refresh_lock(instance_id);
+        let _guard = lock.lock().await;
+        for _ in 0..2 {
+            let (provider, generation) = {
+                let map = self.providers.read().expect("providers lock poisoned");
+                let entry = map.get(instance_id)?;
+                if let Some(descriptor) = cached_or_disabled_descriptor(entry) {
+                    return Some(descriptor);
+                }
+                (entry.provider.clone(), entry.generation)
+            };
+            let descriptor = descriptor_for_registered(provider).await;
+            let mut map = self.providers.write().expect("providers lock poisoned");
+            let Some(live) = map.get_mut(instance_id) else {
+                return None;
+            };
+            if live.generation == generation {
+                live.cached_descriptor = if live.provider.enabled {
+                    Some(CachedDescriptor {
+                        descriptor: descriptor.clone(),
+                        refreshed_at: Instant::now(),
+                    })
+                } else {
+                    None
+                };
+                return Some(descriptor);
+            }
+            if let Some(cached) = cached_or_disabled_descriptor(live) {
+                return Some(cached);
+            }
+        }
+        None
+    }
+
+    async fn probe_missing_concurrently(
+        &self,
+        misses: Vec<ProviderInstanceId>,
+    ) -> Vec<ProviderInstanceDescriptor> {
+        let mut out = Vec::with_capacity(misses.len());
+        if misses.is_empty() {
+            return out;
+        }
+        let mut join_set = tokio::task::JoinSet::new();
+        for id in misses {
+            let registry = self.clone();
+            join_set.spawn(async move { registry.probe_and_cache_if_missing(&id).await });
+        }
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok(Some(descriptor)) => out.push(descriptor),
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(error = %err, "provider descriptor probe task panicked");
+                }
+            }
         }
         out
     }
 
-    /// Re-probes one registered provider's live status and model catalog.
+    /// Concurrently probes all enabled provider instances that do not yet have a cached
+    /// descriptor and stores the results in the cache.
+    pub async fn warm_descriptors(&self) {
+        let misses: Vec<ProviderInstanceId> = {
+            let map = self.providers.read().expect("providers lock poisoned");
+            map.iter()
+                .filter(|(_, entry)| entry.provider.enabled && entry.cached_descriptor.is_none())
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        let _ = self.probe_missing_concurrently(misses).await;
+    }
+
+    pub async fn list_descriptors(&self) -> Vec<ProviderInstanceDescriptor> {
+        let mut out = Vec::new();
+        let mut misses = Vec::new();
+        {
+            let map = self.providers.read().expect("providers lock poisoned");
+            for (id, entry) in map.iter() {
+                if let Some(descriptor) = cached_or_disabled_descriptor(entry) {
+                    out.push(descriptor);
+                } else {
+                    misses.push(id.clone());
+                }
+            }
+        }
+        if !misses.is_empty() {
+            out.extend(self.probe_missing_concurrently(misses).await);
+        }
+        out
+    }
+
+    /// Re-probes one registered provider's live status and model catalog, updating the cache.
     pub async fn refresh_descriptor(
         &self,
         instance_id: &ProviderInstanceId,
     ) -> Option<ProviderInstanceDescriptor> {
         let lock = self.instance_refresh_lock(instance_id);
         let _guard = lock.lock().await;
-        let entry = self.get(instance_id)?;
-        Some(descriptor_for_registered(entry).await)
+        let (provider, generation) = {
+            let map = self.providers.read().expect("providers lock poisoned");
+            let entry = map.get(instance_id)?;
+            (entry.provider.clone(), entry.generation)
+        };
+        let descriptor = descriptor_for_registered(provider).await;
+        let mut map = self.providers.write().expect("providers lock poisoned");
+        let live = map.get_mut(instance_id)?;
+        if live.generation == generation {
+            live.cached_descriptor = if live.provider.enabled {
+                Some(CachedDescriptor {
+                    descriptor: descriptor.clone(),
+                    refreshed_at: Instant::now(),
+                })
+            } else {
+                None
+            };
+        }
+        Some(descriptor)
     }
 
     /// Rebuilds and probes one provider instance from saved `ServerSettings`, committing the
@@ -749,19 +878,31 @@ impl ProviderRegistry {
             let Some(live) = map.get(instance_id) else {
                 return Err(ProviderRefreshError::NotFound(instance_id.clone()));
             };
-            if live.adapter.driver() != expected_driver {
+            if live.provider.adapter.driver() != expected_driver {
                 return Err(ProviderRefreshError::DriverMismatch {
                     instance_id: instance_id.clone(),
                     expected: expected_driver,
-                    actual: live.adapter.driver(),
+                    actual: live.provider.adapter.driver(),
                 });
             }
+            let cached_descriptor = if rebuilt.enabled {
+                Some(CachedDescriptor {
+                    descriptor: rebuilt.descriptor.clone(),
+                    refreshed_at: Instant::now(),
+                })
+            } else {
+                None
+            };
             map.insert(
                 instance_id.clone(),
-                RegisteredProvider {
-                    adapter: rebuilt.adapter,
-                    display_name: rebuilt.display_name,
-                    enabled: rebuilt.enabled,
+                RegistryEntry {
+                    provider: RegisteredProvider {
+                        adapter: rebuilt.adapter,
+                        display_name: rebuilt.display_name,
+                        enabled: rebuilt.enabled,
+                    },
+                    generation: self.next_generation(),
+                    cached_descriptor,
                 },
             );
         }
@@ -811,24 +952,42 @@ impl ProviderRegistry {
     }
 }
 
+fn disabled_descriptor(entry: &RegisteredProvider) -> ProviderInstanceDescriptor {
+    ProviderInstanceDescriptor {
+        instance_id: entry.adapter.instance_id().clone(),
+        driver: entry.adapter.driver(),
+        display_name: entry.display_name.clone(),
+        enabled: false,
+        status: ProviderStatus::Unavailable {
+            reason: "disabled".to_owned(),
+        },
+        capabilities: entry.adapter.capabilities(),
+        models: Vec::new(),
+    }
+}
+
+fn cached_or_disabled_descriptor(entry: &RegistryEntry) -> Option<ProviderInstanceDescriptor> {
+    if !entry.provider.enabled {
+        return Some(disabled_descriptor(&entry.provider));
+    }
+    entry
+        .cached_descriptor
+        .as_ref()
+        .map(|cached| cached.descriptor.clone())
+}
+
 async fn descriptor_for_registered(entry: RegisteredProvider) -> ProviderInstanceDescriptor {
-    let (status, models) = if !entry.enabled {
-        (
-            ProviderStatus::Unavailable {
-                reason: "disabled".to_owned(),
+    if !entry.enabled {
+        return disabled_descriptor(&entry);
+    }
+    let (status, models) = match entry.adapter.list_models().await {
+        Ok(models) => (ProviderStatus::Ready, models),
+        Err(err) => (
+            ProviderStatus::Error {
+                message: err.to_string(),
             },
             Vec::new(),
-        )
-    } else {
-        match entry.adapter.list_models().await {
-            Ok(models) => (ProviderStatus::Ready, models),
-            Err(err) => (
-                ProviderStatus::Error {
-                    message: err.to_string(),
-                },
-                Vec::new(),
-            ),
-        }
+        ),
     };
     ProviderInstanceDescriptor {
         instance_id: entry.adapter.instance_id().clone(),

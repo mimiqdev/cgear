@@ -304,6 +304,11 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
         registry.set_instance_rebuilder(Arc::new(rebuilder));
     }
 
+    let warm_registry = registry.clone();
+    tokio::spawn(async move {
+        warm_registry.warm_descriptors().await;
+    });
+
     for project in &args.projects {
         let workspace_root = std::fs::canonicalize(project).unwrap_or_else(|_| project.clone());
         let workspace_root_str = workspace_root.to_string_lossy().into_owned();
