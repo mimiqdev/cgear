@@ -13,7 +13,10 @@ import {
 import { ClientRegistry } from "./registry";
 import {
   createMemoryCredentialStore,
+  CredentialStoreUnavailableError,
+  detectNshCredentialStorageCapability,
   loadEnvironmentProfiles,
+  loadEnvironmentRecordsWithCredential,
   plaintextCredentialStore,
   saveEnvironmentProfile,
   type CredentialStore,
@@ -184,6 +187,7 @@ test("put fails closed without leaking secrets and cleans up child on failure", 
   }
   expect(exitErr instanceof Error).toBe(true);
   const exitMsg = String(exitErr);
+  expect(exitMsg).toBe("Error: macOS Keychain write failed (exit code 36)");
   expect(exitMsg.includes(credential.token)).toBe(false);
   expect(exitMsg.includes(credential.sessionId)).toBe(false);
   expect(exitMsg.includes(encoded)).toBe(false);
@@ -209,6 +213,7 @@ test("put fails closed without leaking secrets and cleans up child on failure", 
     writeErr = error;
   }
   expect(writeErr instanceof Error).toBe(true);
+  expect(String(writeErr)).toBe("Error: macOS Keychain write failed");
   expect(String(writeErr).includes(credential.token)).toBe(false);
   expect(throwingWrite.records[0]!.killed).toBe(true);
   expect(throwingWrite.records[0]!.disposed).toBe(true);
@@ -220,6 +225,43 @@ test("put fails closed without leaking secrets and cleans up child on failure", 
     invalidCredErr = true;
   }
   expect(invalidCredErr).toBe(true);
+});
+
+test("put enforces the 4094-byte security -i interactive line limit", async () => {
+  const { spawn, records } = makeFakeSpawn({ code: 0 });
+  const { run } = makeFakeRun(() => ({ code: 0, stdout: "", stderr: "" }));
+  const store = createMacosKeychainCredentialStore({ run, spawn });
+
+  const envId = "env-line";
+  const prefix = `add-generic-password -U -s ${MACOS_KEYCHAIN_SERVICE} -a ${envId} -w `;
+  const baseJson = JSON.stringify({ sessionId: "s", token: "" });
+  const maxBytesForEncoded = 4094 - prefix.length;
+  // Base64url expands every 3 bytes to 4 chars; choose a token that pushes the line past 4094 bytes.
+  const exactTokenLen = Math.floor((maxBytesForEncoded * 3) / 4) - baseJson.length;
+  const tooLongToken = "x".repeat(exactTokenLen + 3);
+  const tooLongCred: EnvironmentCredential = { sessionId: "s", token: tooLongToken };
+  const tooLongLine =
+    prefix + base64UrlEncode(new TextEncoder().encode(JSON.stringify(tooLongCred)));
+  expect(new TextEncoder().encode(tooLongLine).byteLength > 4094).toBe(true);
+
+  let caught: unknown = null;
+  try {
+    await store.put(envId, tooLongCred);
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught instanceof Error).toBe(true);
+  expect(String(caught)).toBe(
+    "Error: macOS Keychain write failed (credential exceeds 4094-byte limit)",
+  );
+  expect(records.length).toBe(0);
+
+  // A payload strictly under 4094 bytes succeeds.
+  const fitCred: EnvironmentCredential = { sessionId: "s", token: "y".repeat(exactTokenLen - 4) };
+  const fitLine = prefix + base64UrlEncode(new TextEncoder().encode(JSON.stringify(fitCred)));
+  expect(new TextEncoder().encode(fitLine).byteLength <= 4094).toBe(true);
+  await store.put(envId, fitCred);
+  expect(records.length).toBe(1);
 });
 
 test("get round-trips encoded credentials, maps not-found to null, and fails closed on errors", async () => {
@@ -277,7 +319,7 @@ test("get round-trips encoded credentials, maps not-found to null, and fails clo
     lockedErr = error;
   }
   expect(lockedErr instanceof Error).toBe(true);
-  expect(String(lockedErr)).toContain("exit code 36");
+  expect(String(lockedErr)).toBe("Error: macOS Keychain read failed (exit code 36)");
   expect(String(lockedErr).includes(credential.token)).toBe(false);
 
   for (const badMode of ["corrupt", "empty"] as const) {
@@ -315,7 +357,7 @@ test("remove succeeds on exit 0 and 44 and rejects otherwise", async () => {
     await store.remove("env-del-locked");
   } catch (error) {
     caught = true;
-    expect(String(error)).toContain("exit code 36");
+    expect(String(error)).toBe("Error: macOS Keychain delete failed (exit code 36)");
   }
   expect(caught).toBe(true);
 });
@@ -446,6 +488,147 @@ test("migratePlaintextCredentialsToKeychain migrates, scrubs, stays idempotent, 
   });
   expect(await keychainBacking.get("env-keep")).toBeNull();
   expect((await loadEnvironmentProfiles()).length).toBe(4);
+});
+
+test("migration overwrites stale Keychain sessionId, verifies write before scrub, and isolates per-profile failures", async () => {
+  await Storage.clear();
+  await saveEnvironmentProfile(sampleProfile("env-stale", "sess-new"));
+  await saveEnvironmentProfile(sampleProfile("env-mismatch", "sess-current"));
+  await saveEnvironmentProfile(sampleProfile("env-verify-fail", "sess-vf"));
+  await saveEnvironmentProfile(sampleProfile("env-fail-first", "sess-ff"));
+  await saveEnvironmentProfile(sampleProfile("env-ok-after", "sess-oa"));
+
+  await plaintextCredentialStore.put("env-stale", { sessionId: "sess-new", token: "tok-new" });
+  await plaintextCredentialStore.put("env-mismatch", { sessionId: "sess-other", token: "tok-other" });
+  await plaintextCredentialStore.put("env-verify-fail", { sessionId: "sess-vf", token: "tok-vf" });
+  await plaintextCredentialStore.put("env-fail-first", { sessionId: "sess-ff", token: "tok-ff" });
+  await plaintextCredentialStore.put("env-ok-after", { sessionId: "sess-oa", token: "tok-oa" });
+
+  const backing = createMemoryCredentialStore([
+    ["env-stale", { sessionId: "sess-old", token: "tok-old" }],
+    ["env-mismatch", { sessionId: "sess-older", token: "tok-older" }],
+  ]);
+  const trace: string[] = [];
+  let wroteVerifyFail = false;
+
+  const store: CredentialStore = {
+    capability: {
+      available: true,
+      persistent: true,
+      protection: "os-protected",
+      backend: "macos-keychain",
+    },
+    async get(id) {
+      trace.push(`get:${id}`);
+      if (id === "env-verify-fail" && wroteVerifyFail) {
+        return { sessionId: "sess-vf", token: "tok-truncated" };
+      }
+      if (id === "env-fail-first") {
+        throw new Error("keychain locked for env-fail-first");
+      }
+      return backing.get(id);
+    },
+    async put(id, cred) {
+      trace.push(`put:${id}`);
+      if (id === "env-verify-fail") wroteVerifyFail = true;
+      await backing.put(id, cred);
+    },
+    remove: (id) => backing.remove(id),
+  };
+
+  let migrationError: unknown = null;
+  try {
+    await migratePlaintextCredentialsToKeychain(store, plaintextCredentialStore);
+  } catch (error) {
+    migrationError = error;
+  }
+  expect(migrationError instanceof Error).toBe(true);
+
+  // Stale Keychain sessionId was overwritten, verified via get(), and plaintext scrubbed.
+  const putIdx = trace.indexOf("put:env-stale");
+  const verifyIdx = trace.indexOf("get:env-stale", putIdx + 1);
+  expect(putIdx).toBeGreaterThan(-1);
+  expect(verifyIdx).toBeGreaterThan(putIdx);
+  expect(await backing.get("env-stale")).toEqual({ sessionId: "sess-new", token: "tok-new" });
+  expect(await plaintextCredentialStore.get("env-stale")).toBeNull();
+
+  // When neither Keychain nor plaintext matches profile.sessionId, plaintext is left untouched.
+  expect(await plaintextCredentialStore.get("env-mismatch")).toEqual({
+    sessionId: "sess-other",
+    token: "tok-other",
+  });
+  expect(await backing.get("env-mismatch")).toEqual({
+    sessionId: "sess-older",
+    token: "tok-older",
+  });
+
+  // When post-write get() verification mismatches, plaintext is NOT scrubbed.
+  expect(await plaintextCredentialStore.get("env-verify-fail")).toEqual({
+    sessionId: "sess-vf",
+    token: "tok-vf",
+  });
+
+  // Failure on env-fail-first did NOT stop env-ok-after from migrating and scrubbing.
+  expect(await plaintextCredentialStore.get("env-fail-first")).toEqual({
+    sessionId: "sess-ff",
+    token: "tok-ff",
+  });
+  expect(await backing.get("env-ok-after")).toEqual({ sessionId: "sess-oa", token: "tok-oa" });
+  expect(await plaintextCredentialStore.get("env-ok-after")).toBeNull();
+});
+
+test("ClientRegistry isolates per-profile credential read failures while propagating CredentialStoreUnavailableError", async () => {
+  await Storage.clear();
+  await saveEnvironmentProfile(sampleProfile("env-a", "sess-a"));
+  await saveEnvironmentProfile(sampleProfile("env-b", "sess-b"));
+
+  const backing = createMemoryCredentialStore([
+    ["env-b", { sessionId: "sess-b", token: "tok-b" }],
+  ]);
+  const flakyStore: CredentialStore = {
+    capability: backing.capability,
+    async get(id) {
+      if (id === "env-a") {
+        throw new Error("macOS Keychain read failed (exit code 36)");
+      }
+      return backing.get(id);
+    },
+    put: (id, cred) => backing.put(id, cred),
+    remove: (id) => backing.remove(id),
+  };
+
+  const origWarn = console.warn;
+  console.warn = () => {};
+  try {
+    const registry = new ClientRegistry({ credentialStore: flakyStore });
+    await registry.init();
+    expect(registry.initialized()).toBe(true);
+    expect(registry.environments().map((e) => e.environmentId)).toEqual(["env-b"]);
+    expect(registry.missingCredentialEnvironmentIds()).toEqual(["env-a"]);
+    await registry.getConnection("env-b")?.supervisor.stop();
+  } finally {
+    console.warn = origWarn;
+  }
+
+  const unavailableStore: CredentialStore = {
+    capability: detectNshCredentialStorageCapability(),
+    async get() {
+      throw new CredentialStoreUnavailableError(detectNshCredentialStorageCapability());
+    },
+    async put() {
+      throw new CredentialStoreUnavailableError(detectNshCredentialStorageCapability());
+    },
+    async remove() {
+      throw new CredentialStoreUnavailableError(detectNshCredentialStorageCapability());
+    },
+  };
+  let unavailableCaught = false;
+  try {
+    await loadEnvironmentRecordsWithCredential(unavailableStore);
+  } catch (error) {
+    unavailableCaught = error instanceof CredentialStoreUnavailableError;
+  }
+  expect(unavailableCaught).toBe(true);
 });
 
 test("createDefaultCredentialStore selects macOS Keychain only on macOS desktop", () => {

@@ -4,6 +4,7 @@ import processModule, { run as processRun, spawn as processSpawn, type ExitResul
 import type { EnvironmentId } from "../contracts";
 import { base64UrlDecode, base64UrlEncode } from "./e2eCrypto";
 import {
+  CredentialStoreUnavailableError,
   loadEnvironmentProfiles,
   parseEnvironmentCredential,
   plaintextCredentialStore,
@@ -15,9 +16,11 @@ import {
 export const MACOS_KEYCHAIN_SERVICE = "dev.cgear.app.credentials";
 const SECURITY_BIN = "/usr/bin/security";
 const DEFAULT_KEYCHAIN_TIMEOUT_MS = 10_000;
+const MAX_SECURITY_LINE_BYTES = 4094;
 const ERR_SEC_ITEM_NOT_FOUND = 44;
 const KEYCHAIN_NOT_FOUND_PATTERN = /could not be found in the keychain/i;
 const VALID_KEYCHAIN_IDENTIFIER_RE = /^[A-Za-z0-9._:-]{1,256}$/;
+const VALID_SIGNAL_RE = /^[A-Z0-9]+$/;
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -59,7 +62,7 @@ export function isMacosKeychainAvailable(deps?: MacosKeychainAvailabilityDeps): 
   return osPlatform === "macos";
 }
 
-function assertValidIdentifier(value: string, label: string): string {
+function assertValidIdentifier(value: string, label: "environmentId" | "service"): string {
   if (typeof value !== "string" || !VALID_KEYCHAIN_IDENTIFIER_RE.test(value)) {
     throw new Error(`Invalid ${label} for macOS Keychain credential store.`);
   }
@@ -80,56 +83,35 @@ function decodeCredential(encoded: string): EnvironmentCredential {
     }
     return credential;
   } catch {
-    throw new Error("Failed to decode credential from macOS Keychain.");
+    throw new Error("macOS Keychain read failed (invalid credential payload)");
   }
 }
 
-function redactSecrets(message: string, secrets: readonly string[]): string {
-  let out = message;
-  for (const secret of secrets) {
-    if (secret !== "" && out.includes(secret)) {
-      out = out.split(secret).join("[redacted]");
-    }
-  }
-  return out;
-}
-
-function redactError(error: unknown, secrets: readonly string[]): Error {
-  const raw = error instanceof Error ? error.message : String(error);
-  const redacted = redactSecrets(raw, secrets);
-  if (error instanceof Error && redacted === error.message) {
-    return error;
-  }
-  return new Error(redacted);
-}
-
-function formatPutError(
-  environmentId: EnvironmentId,
-  result: ExitResult,
-  secrets: readonly string[],
-): string {
-  const details: string[] = [];
-  if (result.errorCode) details.push(result.errorCode);
-  if (result.error) details.push(redactSecrets(result.error, secrets));
-  if (result.signal) details.push(`signal ${result.signal}`);
-  if (result.code !== undefined && result.code !== null) {
-    details.push(`exit code ${result.code}`);
-  }
-  const suffix = details.length > 0 ? ` (${details.join(", ")})` : "";
-  return `Failed to store credential for environment ${environmentId} in macOS Keychain${suffix}.`;
-}
-
-function formatRunError(
-  action: string,
-  environmentId: EnvironmentId,
+function formatFixedError(
+  operation: "write" | "read" | "delete",
   code: number | null | undefined,
   signal: string | null | undefined,
+  errorCode?: string | null,
+  hasProcessError?: boolean,
 ): string {
-  const details: string[] = [];
-  if (signal) details.push(`signal ${signal}`);
-  if (code !== undefined && code !== null) details.push(`exit code ${code}`);
-  const suffix = details.length > 0 ? ` (${details.join(", ")})` : "";
-  return `Failed to ${action} credential for environment ${environmentId} in macOS Keychain${suffix}.`;
+  const prefix = `macOS Keychain ${operation} failed`;
+  if (typeof code === "number" && Number.isInteger(code)) {
+    return `${prefix} (exit code ${code})`;
+  }
+  if (typeof signal === "string" && VALID_SIGNAL_RE.test(signal)) {
+    return `${prefix} (signal ${signal})`;
+  }
+  if (errorCode === "ETIMEDOUT") {
+    return `${prefix} (timed out)`;
+  }
+  if (hasProcessError) {
+    return `${prefix} (process error)`;
+  }
+  return prefix;
+}
+
+function credentialsEqual(a: EnvironmentCredential, b: EnvironmentCredential): boolean {
+  return a.sessionId === b.sessionId && a.token === b.token;
 }
 
 /**
@@ -137,6 +119,8 @@ function formatRunError(
  *
  * Writes use `security -i` with the base64url-encoded credential sent solely
  * over stdin so secrets never appear in process `argv` or `ps` output.
+ * Lines are capped at 4,094 bytes before `\n` to avoid Apple's `readline.c`
+ * 4,096-byte buffer boundary quirk.
  */
 export function createMacosKeychainCredentialStore(
   options?: MacosKeychainCredentialStoreOptions,
@@ -160,15 +144,19 @@ export function createMacosKeychainCredentialStore(
       const validId = assertValidIdentifier(environmentId, "environmentId");
       const parsed = parseEnvironmentCredential(credential);
       if (parsed === null) {
-        throw new Error(`Invalid credential for environment ${validId}.`);
+        throw new Error("Invalid credential for macOS Keychain credential store.");
       }
 
       const encoded = encodeCredential(parsed);
-      const commandLine = `add-generic-password -U -s ${service} -a ${validId} -w ${encoded}\n`;
-      const secrets = [encoded, parsed.token, parsed.sessionId];
+      const lineWithoutNewline = `add-generic-password -U -s ${service} -a ${validId} -w ${encoded}`;
+      if (textEncoder.encode(lineWithoutNewline).byteLength > MAX_SECURITY_LINE_BYTES) {
+        throw new Error("macOS Keychain write failed (credential exceeds 4094-byte limit)");
+      }
+      const commandLine = `${lineWithoutNewline}\n`;
 
       const child = spawnFn(SECURITY_BIN, ["-i"], { stdin: "pipe", timeoutMs });
       let exited = false;
+      let writeError: Error | null = null;
       try {
         // Drain output streams without buffering so nothing sensitive is retained or logged.
         child.on("stdout", () => {});
@@ -183,7 +171,16 @@ export function createMacosKeychainCredentialStore(
         child.end();
         const result = await exitPromise;
         if (result.error || result.code !== 0) {
-          throw new Error(formatPutError(validId, result, secrets));
+          writeError = new Error(
+            formatFixedError(
+              "write",
+              result.code,
+              result.signal,
+              result.errorCode,
+              Boolean(result.error),
+            ),
+          );
+          throw writeError;
         }
       } catch (error) {
         if (!exited) {
@@ -193,7 +190,10 @@ export function createMacosKeychainCredentialStore(
             // Best-effort cleanup before dispose.
           }
         }
-        throw redactError(error, secrets);
+        if (writeError !== null && error === writeError) {
+          throw writeError;
+        }
+        throw new Error("macOS Keychain write failed");
       } finally {
         child.dispose();
       }
@@ -213,11 +213,11 @@ export function createMacosKeychainCredentialStore(
         return null;
       }
       if (output.code !== 0) {
-        throw new Error(formatRunError("read", validId, output.code, output.signal));
+        throw new Error(formatFixedError("read", output.code, output.signal));
       }
       const trimmed = output.stdout.trim();
       if (trimmed === "") {
-        throw new Error("Failed to decode credential from macOS Keychain.");
+        throw new Error("macOS Keychain read failed (invalid credential payload)");
       }
       return decodeCredential(trimmed);
     },
@@ -232,7 +232,7 @@ export function createMacosKeychainCredentialStore(
       if (output.code === 0 || output.code === ERR_SEC_ITEM_NOT_FOUND) {
         return;
       }
-      throw new Error(formatRunError("remove", validId, output.code, output.signal));
+      throw new Error(formatFixedError("delete", output.code, output.signal));
     },
   };
 }
@@ -240,9 +240,10 @@ export function createMacosKeychainCredentialStore(
 /**
  * One-time idempotent migration from legacy plaintext `Storage` into Keychain.
  *
- * Writes to Keychain before removing plaintext so a failed write never loses
- * a saved credential. Stale plaintext copies already present in Keychain are
- * scrubbed.
+ * Isolates failures per profile so one bad Keychain item never blocks other
+ * profiles from migrating. Writes are verified via `get()` before removing
+ * plaintext, and stale Keychain entries whose `sessionId` does not match the
+ * profile are overwritten when plaintext matches the profile.
  */
 export async function migratePlaintextCredentialsToKeychain(
   keychainStore: CredentialStore,
@@ -251,20 +252,47 @@ export async function migratePlaintextCredentialsToKeychain(
   const profiles = await loadEnvironmentProfiles();
   let migrated = 0;
   let scrubbed = 0;
+  let firstError: unknown = null;
+  let hasError = false;
 
   for (const profile of profiles) {
-    const legacy = await plaintextStore.get(profile.environmentId);
-    if (legacy === null) continue;
+    try {
+      const legacy = await plaintextStore.get(profile.environmentId);
+      if (legacy === null) continue;
 
-    const existing = await keychainStore.get(profile.environmentId);
-    if (existing === null) {
+      const existing = await keychainStore.get(profile.environmentId);
+      if (existing !== null && existing.sessionId === profile.sessionId) {
+        await plaintextStore.remove(profile.environmentId);
+        scrubbed += 1;
+        continue;
+      }
+
+      if (legacy.sessionId !== profile.sessionId) {
+        continue;
+      }
+
       await keychainStore.put(profile.environmentId, legacy);
+      const verified = await keychainStore.get(profile.environmentId);
+      if (verified === null || !credentialsEqual(verified, legacy)) {
+        throw new Error("macOS Keychain verification failed after write.");
+      }
       await plaintextStore.remove(profile.environmentId);
       migrated += 1;
-    } else {
-      await plaintextStore.remove(profile.environmentId);
-      scrubbed += 1;
+    } catch (error) {
+      if (error instanceof CredentialStoreUnavailableError) {
+        throw error;
+      }
+      if (!hasError) {
+        firstError = error;
+        hasError = true;
+      }
     }
+  }
+
+  if (hasError) {
+    throw firstError instanceof Error
+      ? firstError
+      : new Error("macOS Keychain credential migration failed.");
   }
 
   return { migrated, scrubbed };
