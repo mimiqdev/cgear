@@ -1,4 +1,4 @@
-import type { JSX } from "nsh";
+import type { JSX, Modifiers } from "nsh";
 import { cleanup, computed, effect, Image, Scroll, signal, Text, View } from "nsh";
 import { TextView } from "nsh/base";
 import type {
@@ -32,6 +32,7 @@ import {
   toast,
 } from "nsh-shadcn";
 
+import { enhanceMarkdownDocument } from "./chatMarkdownLinks";
 import { UiIcon, UiIconButton } from "./icons";
 import {
   formatBlockedImagePlaceholder,
@@ -265,7 +266,9 @@ export interface TimelineMarkdownProps {
   streaming: boolean;
   streamingCaret?: JSX.Element;
   compact?: boolean;
-  onLinkPress: (url: string) => void;
+  workspaceRoot?: string | null;
+  defaultRepo?: string | null;
+  onLinkPress: (url: string, modifiers?: Modifiers) => void;
   onOpenHtmlPreview?: (request: HtmlPreviewRequest) => void;
   onCopyText?: CopyTextFn;
   resolveImageUrl?: (target: string) => ResolvedMarkdownImage;
@@ -368,6 +371,17 @@ export function TimelineMarkdown(props: TimelineMarkdownProps) {
     };
   });
 
+  const enhancedDocument = computed(() => {
+    const parsed = TextView.parse(props.markdown, {
+      streaming: props.streaming,
+      preserveLineBreaks: true,
+    });
+    return enhanceMarkdownDocument(parsed, {
+      workspaceRoot: props.workspaceRoot,
+      defaultRepo: props.defaultRepo,
+    });
+  });
+
   const renderBlockedImage = (image: TextViewImage) => (
     <View selectable={false} class="my-0.5 flex-row">
       <Badge
@@ -384,14 +398,13 @@ export function TimelineMarkdown(props: TimelineMarkdownProps) {
   return (
     <TextView
       ref={props.textViewRef}
-      markdown={props.markdown}
-      options={{ streaming: props.streaming, preserveLineBreaks: true }}
+      document={enhancedDocument()}
       streamingCaret={props.streamingCaret}
       selectable
       searchMatches={props.searchMatches}
       currentSearchMatch={props.currentSearchMatch}
       onSelectionChange={props.onSelectionChange}
-      onLinkPress={({ url }) => props.onLinkPress(url)}
+      onLinkPress={({ url, modifiers }) => props.onLinkPress(url, modifiers)}
       renderCodeBlock={(block) => (
         <MarkdownCodeBlock
           block={block}

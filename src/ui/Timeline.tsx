@@ -1,7 +1,7 @@
 import { FileQuoteLinks } from "./FileQuoteLinks";
 import { FileReadResult } from "./FileReadResult";
 import { fileReadExcerpt } from "./fileReadExcerpt";
-import type { Accessor, Bounds, ScrollEvent, ScrollRef, ViewRef } from "nsh";
+import type { Accessor, Bounds, Modifiers, ScrollEvent, ScrollRef, ViewRef } from "nsh";
 import { cleanup, computed, effect, Image, keymap, Scroll, signal, Text, View } from "nsh";
 import {
   Dialog,
@@ -75,6 +75,11 @@ import {
   buildMediaPreviewItemFromAttachment,
   type MediaPreviewItem,
 } from "./AttachmentPreviewDialog";
+import { classifyMarkdownLinkUrl } from "./chatMarkdownLinks";
+import {
+  FileQuickPreviewDialog,
+  type FileQuickPreviewTarget,
+} from "./FileQuickPreviewDialog";
 import { UiIcon, type IconName } from "./icons";
 import {
   classifyNonUserTimelineMessage,
@@ -137,6 +142,7 @@ export interface TimelineProps {
   threadId?: ThreadId | null;
   embedded?: boolean;
   onOpenFile?: (path: string, line?: number) => void;
+  onOpenPullRequest?: (target: { reference: string; url?: string }) => void;
   focusedEditor?: () => { focus: () => void } | null;
   onQuoteText?: (quote: QuotedSnippet) => void;
   onQuoteCitation?: (citation: AssistantCitation, options?: { openComment?: boolean; sourceBounds?: Bounds }) => void;
@@ -215,21 +221,14 @@ function formatRelativeTimestamp(iso: string): string {
   return formatClock(iso);
 }
 
-function handleMarkdownLink(url: string, onOpenFile?: (path: string) => void): void {
+function openExternalBrowserUrl(url: string): void {
   const trimmed = url.trim();
-  if (trimmed === "" || !isSafeMarkdownLinkUrl(trimmed)) return;
-  if (/^https?:\/\//i.test(trimmed)) {
-    const win = (
-      globalThis as { open?: (u: string, target?: string, features?: string) => unknown }
-    ).open;
-    if (typeof win === "function") {
-      win(trimmed, "_blank", "noopener,noreferrer");
-    }
-    return;
-  }
-  if (onOpenFile !== undefined) {
-    const filePath = trimmed.replace(/^file:\/\//i, "");
-    if (filePath !== "") onOpenFile(filePath);
+  if (trimmed === "" || !/^https?:\/\//i.test(trimmed) || !isSafeMarkdownLinkUrl(trimmed)) return;
+  const win = (
+    globalThis as { open?: (u: string, target?: string, features?: string) => unknown }
+  ).open;
+  if (typeof win === "function") {
+    win(trimmed, "_blank", "noopener,noreferrer");
   }
 }
 
@@ -716,6 +715,7 @@ export function Timeline(props: TimelineProps) {
 
   const store = computed(() => props.registry.activeStore());
   const previewMedia = signal<MediaPreviewItem | null>(null);
+  const quickPreviewFile = signal<FileQuickPreviewTarget | null>(null);
   const htmlPreview = signal<HtmlPreviewRequest | null>(null);
   const planSaveDialogOpenCount = signal(0);
   const planSaveDialogOpen = computed(() => planSaveDialogOpenCount() > 0);
@@ -821,6 +821,91 @@ export function Timeline(props: TimelineProps) {
       null
     );
   });
+  const projectTitle = computed<string | null>(() => {
+    const activeThread = thread();
+    if (activeThread === null) return null;
+    return (
+      store()?.projects().find((project) => project.id === activeThread.projectId)?.title ?? null
+    );
+  });
+  const defaultRepo = computed<string | null>(() => {
+    const envId = props.registry.activeEnvironmentId();
+    const tid = targetThreadId();
+    if (envId === null || tid === null) return null;
+    return props.registry.getThreadPullRequest(envId, tid)?.pullRequest?.repo ?? null;
+  });
+  const openFileFromChat = (
+    path: string,
+    line?: number,
+    options?: { endLine?: number; column?: number; openInPanel?: boolean },
+  ) => {
+    const trimmed = path.trim();
+    if (trimmed === "") return;
+    if (options?.openInPanel === true) {
+      props.onOpenFile?.(trimmed, line);
+      return;
+    }
+    const mediaKind = classifyMediaKind(undefined, trimmed);
+    if (
+      mediaKind === "image" ||
+      mediaKind === "video" ||
+      mediaKind === "audio" ||
+      mediaKind === "pdf"
+    ) {
+      const name = trimmed.split(/[\\/]/).filter(Boolean).pop() ?? trimmed;
+      previewMedia.set({
+        id: trimmed,
+        name,
+        filePath: trimmed,
+        environmentId: props.registry.activeEnvironmentId(),
+        threadId: targetThreadId(),
+      });
+      return;
+    }
+    quickPreviewFile.set({
+      path: trimmed,
+      ...(line !== undefined ? { line } : {}),
+      ...(options?.endLine !== undefined ? { endLine: options.endLine } : {}),
+      ...(options?.column !== undefined ? { column: options.column } : {}),
+    });
+  };
+  const handleChatLinkPress = (url: string, modifiers?: Modifiers) => {
+    const target = classifyMarkdownLinkUrl(url);
+    if (target === null) return;
+    const externalMod = Boolean(modifiers?.platform || modifiers?.control);
+    switch (target.kind) {
+      case "file":
+        openFileFromChat(target.path, target.line, {
+          endLine: target.endLine,
+          column: target.column,
+          openInPanel: externalMod,
+        });
+        return;
+      case "pullRequest":
+        if (externalMod || props.onOpenPullRequest === undefined) {
+          if (target.url !== undefined) openExternalBrowserUrl(target.url);
+          return;
+        }
+        props.onOpenPullRequest({
+          reference: target.reference,
+          ...(target.url !== undefined ? { url: target.url } : {}),
+        });
+        return;
+      case "thread":
+        openDelegationThread(target.threadId);
+        return;
+      case "task": {
+        const matched = (detail()?.delegatedTasks ?? []).find((t) => t.taskId === target.taskId);
+        openDelegationThread(matched?.childThreadId ?? null);
+        return;
+      }
+      case "external":
+        openExternalBrowserUrl(target.url);
+        return;
+      case "anchor":
+        return;
+    }
+  };
   const readWorkspaceFile = (path: string): Promise<FileContent> => {
     const envId = props.registry.activeEnvironmentId();
     const tid = targetThreadId();
@@ -1714,6 +1799,7 @@ export function Timeline(props: TimelineProps) {
       minimapAtEnd.set(true);
       minimapConsumedEscape = false;
       previewMedia.set(null);
+      quickPreviewFile.set(null);
       htmlPreview.set(null);
       activeCitationExpand.set(null);
       if (escapePreviewTimer !== null) {
@@ -2545,6 +2631,7 @@ export function Timeline(props: TimelineProps) {
                       >
                         <WorkGroupView
                           root={workspaceRoot}
+                          defaultRepo={defaultRepo}
                           registry={props.registry}
                           group={group}
                           expanded={computed(() => expandedWorkGroups()[group().key] === true)}
@@ -2553,7 +2640,8 @@ export function Timeline(props: TimelineProps) {
                             itemRefs().set(id, node);
                           }}
                           onToggle={() => toggleWorkGroup(group().key)}
-                          onOpenFile={props.onOpenFile}
+                          onOpenFile={openFileFromChat}
+                          onLinkPress={handleChatLinkPress}
                           onOpenHtmlPreview={(req) => htmlPreview.set(req)}
                         />
                       </View>
@@ -2639,6 +2727,7 @@ export function Timeline(props: TimelineProps) {
                             threadId={targetThreadId}
                             threadInteractionMode={computed(() => thread()?.interactionMode ?? null)}
                             workspaceRoot={workspaceRoot}
+                            defaultRepo={defaultRepo}
                             citationJumpKey={computed(() => {
                               const active = activeCitationExpand();
                               return active !== null && active.messageId === item().id
@@ -2648,7 +2737,8 @@ export function Timeline(props: TimelineProps) {
                             groupedWithPrevious={computed(() => entry().groupedWithPrevious)}
                             groupedWithNext={computed(() => entry().groupedWithNext)}
                             isLatestAssistant={computed(() => entry().isLatestAssistant)}
-                            onOpenFile={props.onOpenFile}
+                            onOpenFile={openFileFromChat}
+                            onLinkPress={handleChatLinkPress}
                             onOpenHtmlPreview={(req) => htmlPreview.set(req)}
                             onQuoteText={props.onQuoteText}
                             onQuoteCitation={props.onQuoteCitation}
@@ -2777,6 +2867,29 @@ export function Timeline(props: TimelineProps) {
         onReadFile={readWorkspaceFile}
         onOpenFile={props.onOpenFile}
         onClose={() => previewMedia.set(null)}
+      />
+
+      <FileQuickPreviewDialog
+        target={quickPreviewFile()}
+        workspaceRoot={workspaceRoot()}
+        projectTitle={projectTitle()}
+        readFile={readWorkspaceFile}
+        onClose={() => quickPreviewFile.set(null)}
+        onOpenInPanel={(path, line) => props.onOpenFile?.(path, line)}
+        onQuoteFile={
+          props.onQuoteText !== undefined
+            ? (quote) => {
+                const rangeLabel =
+                  quote.endLine > quote.startLine
+                    ? `${quote.path}:${quote.startLine}-${quote.endLine}`
+                    : `${quote.path}:${quote.startLine}`;
+                props.onQuoteText?.({
+                  author: rangeLabel,
+                  text: quote.text,
+                });
+              }
+            : undefined
+        }
       />
 
       <HtmlPreviewDialog
@@ -2983,6 +3096,7 @@ function DelegationNotificationRow(props: {
 
 function WorkGroupView(props: {
   root: Accessor<string | null>;
+  defaultRepo: Accessor<string | null>;
   registry: ClientRegistry;
   group: Accessor<Extract<TimelineSegment, { kind: "work_group" }>>;
   expanded: Accessor<boolean>;
@@ -2990,6 +3104,7 @@ function WorkGroupView(props: {
   onItemRef: (id: TurnItemId, node: ViewRef) => void;
   onToggle: () => void;
   onOpenFile: ((path: string, line?: number) => void) | undefined;
+  onLinkPress: (url: string, modifiers?: Modifiers) => void;
   onOpenHtmlPreview: (request: HtmlPreviewRequest) => void;
 }) {
   const label = computed(() => (props.group().running ? props.group().liveLabel : props.group().summary));
@@ -3059,7 +3174,9 @@ function WorkGroupView(props: {
                 <If when={entry().type === "reasoning"}>
                   <ReasoningRow
                     item={entry as Accessor<ReasoningItem>}
-                    onOpenFile={props.onOpenFile}
+                    workspaceRoot={props.root}
+                    defaultRepo={props.defaultRepo}
+                    onLinkPress={props.onLinkPress}
                     onOpenHtmlPreview={props.onOpenHtmlPreview}
                   />
                 </If>
@@ -3087,11 +3204,13 @@ function NonWorkTimelineItem(props: {
   threadId: Accessor<ThreadId | null>;
   threadInteractionMode: Accessor<InteractionMode | null>;
   workspaceRoot: Accessor<string | null>;
+  defaultRepo: Accessor<string | null>;
   citationJumpKey: Accessor<string | null>;
   groupedWithPrevious: Accessor<boolean>;
   groupedWithNext: Accessor<boolean>;
   isLatestAssistant: Accessor<boolean>;
-  onOpenFile: ((path: string) => void) | undefined;
+  onOpenFile: ((path: string, line?: number) => void) | undefined;
+  onLinkPress: (url: string, modifiers?: Modifiers) => void;
   onOpenHtmlPreview: (request: HtmlPreviewRequest) => void;
   onQuoteText: ((quote: QuotedSnippet) => void) | undefined;
   onQuoteCitation:
@@ -3161,10 +3280,11 @@ function NonWorkTimelineItem(props: {
           threadId={props.threadId}
           threadInteractionMode={props.threadInteractionMode}
           workspaceRoot={props.workspaceRoot}
+          defaultRepo={props.defaultRepo}
           citationJumpKey={props.citationJumpKey}
           isLatest={props.isLatestAssistant}
           runsById={props.runsById}
-          onOpenFile={props.onOpenFile}
+          onLinkPress={props.onLinkPress}
           onOpenHtmlPreview={props.onOpenHtmlPreview}
           onQuoteText={props.onQuoteText}
           onQuoteCitation={props.onQuoteCitation}
@@ -3538,10 +3658,11 @@ function AssistantMessageRow(props: {
   threadId: Accessor<ThreadId | null>;
   threadInteractionMode: Accessor<InteractionMode | null>;
   workspaceRoot: Accessor<string | null>;
+  defaultRepo: Accessor<string | null>;
   citationJumpKey: Accessor<string | null>;
   isLatest: Accessor<boolean>;
   runsById: Accessor<Map<RunId, RunRecord>>;
-  onOpenFile: ((path: string) => void) | undefined;
+  onLinkPress: (url: string, modifiers?: Modifiers) => void;
   onOpenHtmlPreview: (request: HtmlPreviewRequest) => void;
   onQuoteText: ((quote: QuotedSnippet) => void) | undefined;
   onQuoteCitation:
@@ -3728,7 +3849,9 @@ function AssistantMessageRow(props: {
                                       <View class="ml-0.5 h-4 w-1.5 rounded-sm bg-primary" />
                                     ) : undefined
                                   }
-                                  onLinkPress={(url) => handleMarkdownLink(url, props.onOpenFile)}
+                                  workspaceRoot={props.workspaceRoot()}
+                                  defaultRepo={props.defaultRepo()}
+                                  onLinkPress={props.onLinkPress}
                                   onOpenHtmlPreview={props.onOpenHtmlPreview}
                                   onCopyText={writeTextToBrowserClipboard}
                                   resolveImageUrl={props.resolveMarkdownImage}
@@ -3769,7 +3892,7 @@ function AssistantMessageRow(props: {
                             testIdPrefix={`proposed-plan-${props.item().id}-${planSeg().planIndex}`}
                             workspaceRoot={props.workspaceRoot()}
                             citationJumpKey={props.citationJumpKey()}
-                            onLinkPress={(url) => handleMarkdownLink(url, props.onOpenFile)}
+                            onLinkPress={props.onLinkPress}
                             onOpenHtmlPreview={props.onOpenHtmlPreview}
                             onCopyText={writeTextToBrowserClipboard}
                             onQuotePlan={quotePlan}
@@ -3869,7 +3992,9 @@ function AssistantMessageRow(props: {
 
 function ReasoningRow(props: {
   item: Accessor<ReasoningItem>;
-  onOpenFile: ((path: string) => void) | undefined;
+  workspaceRoot: Accessor<string | null>;
+  defaultRepo: Accessor<string | null>;
+  onLinkPress: (url: string, modifiers?: Modifiers) => void;
   onOpenHtmlPreview: (request: HtmlPreviewRequest) => void;
 }) {
   const open = signal(props.item().streaming);
@@ -3908,7 +4033,9 @@ function ReasoningRow(props: {
               markdown={props.item().text}
               streaming={streaming()}
               compact
-              onLinkPress={(url) => handleMarkdownLink(url, props.onOpenFile)}
+              workspaceRoot={props.workspaceRoot()}
+              defaultRepo={props.defaultRepo()}
+              onLinkPress={props.onLinkPress}
               onOpenHtmlPreview={props.onOpenHtmlPreview}
               onCopyText={writeTextToBrowserClipboard}
             />
