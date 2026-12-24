@@ -2,7 +2,31 @@ import { scriptPreviewRequest, type ScriptPreviewRequest } from "./previewTarget
 import { prCiColorClass, prCiSummary } from "./PullRequestPanel";
 import type { PressEvent } from "nsh";
 import { cleanup, computed, effect, lifecycle, setColorScheme, signal, Text, untracked, View } from "nsh";
-import { Button, Dialog, Input, Select, Menu, MenuItem, MenuSeparator } from "nsh/base";
+import { Input } from "nsh/base";
+import {
+  Alert,
+  AlertDescription,
+  Badge,
+  Button,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  DropdownMenu,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuShortcut,
+  DropdownMenuTrigger,
+  Field,
+  FieldLabel,
+  Select,
+  Textarea,
+  Tooltip,
+  TooltipContent,
+} from "nsh-shadcn";
 
 import type {
   EnvironmentId,
@@ -22,7 +46,7 @@ import { resolveCommandShortcutLabel } from "./commandPaletteLogic";
 import { ThreadDetailsPanel } from "./ThreadDetailsPanel";
 import { type IconName, UiIcon, UiIconButton } from "./icons";
 import { describeError, dispatchChecked } from "./logic";
-import { SelectTrigger, UiButton, UiErrorBanner, UiField, UiToggle } from "./primitives";
+import { UiButton, UiErrorBanner, UiField, UiToggle } from "./primitives";
 import {
   EMPTY_PROJECT_SCRIPT_DRAFT,
   PROJECT_SCRIPT_CONFLICT_MESSAGE,
@@ -101,6 +125,7 @@ export function ChatHeader(props: ChatHeaderProps) {
   const titleDraft = signal("");
   const titleHovered = signal(false);
   const menuOpen = signal(false);
+  const scriptsMenuOpen = signal(false);
   const actionBusy = signal<string | null>(null);
   const actionError = signal<string | null>(null);
   const adoptConfirming = signal(false);
@@ -292,14 +317,6 @@ export function ChatHeader(props: ChatHeaderProps) {
     return items;
   });
 
-  const mergeForkTurnLabel = computed(() => {
-    const selected = mergeForkSourceRunId();
-    return (
-      mergeForkTurnItems().find((item) => item.value === selected)?.title ??
-      "Latest (entire fork)"
-    );
-  });
-
   const resetMergeForkState = () => {
     mergeForkDialogOpen.set(false);
     mergeForkSummary.set("");
@@ -430,6 +447,7 @@ export function ChatHeader(props: ChatHeaderProps) {
     if (scope !== lastThreadScope) {
       lastThreadScope = scope;
       menuOpen.set(false);
+      scriptsMenuOpen.set(false);
       clearTitleClickTimer();
       clearScriptNoticeTimer();
       scriptNotice.set(null);
@@ -1192,39 +1210,38 @@ export function ChatHeader(props: ChatHeaderProps) {
       <View
         desktop={{ windowDrag: true }}
         style={headerPaddingStyle()}
-        class="h-[52px] shrink-0 flex-row items-center gap-2 px-4"
+        class="h-11 shrink-0 flex-row items-center gap-1.5 px-3"
       >
-        <View class="flex-1 min-w-0 flex-row items-center gap-2">
+        <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
           <If when={activeProject()}>
             {(project) => (
-              <View class="shrink flex-row items-center gap-2 min-w-0">
+              <View class="shrink flex-row items-center gap-1.5 min-w-0">
                 <View class="min-w-0 shrink flex-row items-center gap-1.5">
                   <UiIcon name="folder" class="size-3.5 shrink-0 tint-muted-foreground" />
                   <Text
                     testID="header-project-name"
-                    class="truncate text-sm text-muted-foreground"
+                    class="truncate text-xs text-muted-foreground"
                   >
                     {project().title}
                   </Text>
                 </View>
-                <Text class="shrink-0 text-sm text-muted-foreground/50">/</Text>
+                <Text class="shrink-0 text-xs text-muted-foreground/50">/</Text>
               </View>
             )}
           </If>
 
           <If when={parentId() !== null}>
-            <View class="shrink-0 flex-row items-center gap-2">
+            <View class="shrink-0 flex-row items-center gap-1.5">
               <Button
+                variant="ghost"
+                size="xs"
+                label={`← ${parentThread()?.title ?? "Parent"}`}
                 onPress={goToParent}
                 accessibilityLabel="Go to parent thread"
                 testID="back-to-parent"
-                class="rounded-sm px-1 py-0.5 hover:bg-accent/60"
-              >
-                <Text class="truncate text-sm text-muted-foreground hover:text-foreground">
-                  {`← ${parentThread()?.title ?? "Parent"}`}
-                </Text>
-              </Button>
-              <Text class="shrink-0 text-sm text-muted-foreground/50">/</Text>
+                class="h-6 px-1.5 text-xs text-muted-foreground hover:text-foreground"
+              />
+              <Text class="shrink-0 text-xs text-muted-foreground/50">/</Text>
             </View>
           </If>
 
@@ -1246,21 +1263,23 @@ export function ChatHeader(props: ChatHeaderProps) {
               placeholder="Thread title"
               accessibilityLabel="Thread title"
               testID="header-rename-input"
-              class="h-7 flex-1 min-w-0 rounded-sm bg-transparent px-1 text-sm font-medium text-foreground ring-1 ring-inset ring-ring/50 focus:ring-ring"
+              class="h-7 flex-1 min-w-0 rounded-sm bg-transparent px-1 text-xs font-medium text-foreground ring-1 ring-inset ring-ring/50 focus:ring-ring"
             />
           </If>
 
           <If when={!editingTitle()}>
             <If when={activeThread()}>
               {(thread) => (
-                <Menu
+                <DropdownMenu
                   open={menuOpen()}
+                  align="start"
+                  sideOffset={4}
                   onOpenChange={({ open }) => {
                     clearTitleClickTimer();
                     if (open) scheduleTitleMenu();
                     else menuOpen.set(false);
                   }}
-                  popupClass="w-64 rounded-lg border border-border bg-popover p-1 shadow-lg"
+                  contentClass="w-60 rounded-lg border-border bg-popover p-1 text-popover-foreground shadow-lg"
                   trigger={
                     <View
                       role="button"
@@ -1272,17 +1291,17 @@ export function ChatHeader(props: ChatHeaderProps) {
                       onContextMenu={() => menuOpen.set(true)}
                       onMouseEnter={() => titleHovered.set(true)}
                       onMouseLeave={() => titleHovered.set(false)}
-                      class="min-w-0 shrink flex-row items-center gap-1 rounded-sm px-1 py-0.5 hover:bg-accent/60 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                      class="h-7 min-w-0 shrink flex-row items-center gap-1 rounded-sm px-1.5 hover:bg-accent/60 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                     >
-                      <Text class="truncate text-sm font-medium text-foreground">
+                      <Text class="truncate text-xs font-medium text-foreground">
                         {thread().title}
                       </Text>
                       <UiIcon
                         name="chevronDown"
                         class={
                           titleHovered() || menuOpen()
-                            ? "size-3.5 shrink-0 tint-muted-foreground opacity-100 transition-opacity"
-                            : "size-3.5 shrink-0 tint-muted-foreground opacity-45 transition-opacity"
+                            ? "size-3 shrink-0 tint-muted-foreground opacity-100 transition-opacity"
+                            : "size-3 shrink-0 tint-muted-foreground opacity-45 transition-opacity"
                         }
                       />
                     </View>
@@ -1290,65 +1309,74 @@ export function ChatHeader(props: ChatHeaderProps) {
                 >
                   <Each of={threadActions()} key={(item) => item.icon}>
                     {(item) => (
-                      <MenuItem
+                      <DropdownMenuItem
                         testID={`thread-action-${item().icon}`}
                         accessibilityLabel={item().label}
                         disabled={item().disabled}
                         onSelect={() => item().onSelect()}
-                        class="flex-row items-center gap-2 rounded-md px-2 py-1.5 hover:bg-accent focus:bg-accent disabled:opacity-50"
+                        class="h-7 gap-2 rounded-sm px-2 py-1 text-xs"
                       >
-                        <UiIcon name={item().icon} class="size-4 tint-muted-foreground" />
-                        <Text class="flex-1 text-sm text-foreground">{item().label}</Text>
-                        <If when={item().icon === "command"}>
-                          <Text class="text-xs text-muted-foreground">{resolveCommandShortcutLabel(keybindingsStore.rules(), "commandPalette.toggle") ?? ""}</Text>
-                        </If>
-                      </MenuItem>
+                        <View class="flex-1 min-w-0 flex-row items-center gap-2">
+                          <UiIcon name={item().icon} class="size-3.5 shrink-0 tint-muted-foreground" />
+                          <Text class="flex-1 truncate text-xs text-foreground">{item().label}</Text>
+                          <If when={item().icon === "command"}>
+                            <DropdownMenuShortcut
+                              keys={resolveCommandShortcutLabel(keybindingsStore.rules(), "commandPalette.toggle") ?? ""}
+                              class="text-[11px]"
+                            />
+                          </If>
+                        </View>
+                      </DropdownMenuItem>
                     )}
                   </Each>
-                </Menu>
+                </DropdownMenu>
               )}
             </If>
             <If when={activeThread() === null}>
-              <Text class="truncate text-sm font-medium text-foreground">c-gear</Text>
+              <Text class="truncate text-xs font-medium text-foreground">c-gear</Text>
             </If>
           </If>
         </View>
 
-        <View class="shrink-0 flex-row items-center gap-1.5">
+        <View class="shrink-0 flex-row items-center gap-1">
           <If when={pullRequest()}>
             {(pr) => {
               const ciText = computed(() => prCiSummary(pr()));
               return (
                 <Button
+                  variant="outline"
+                  size="xs"
                   onPress={() => props.onOpenPullRequest?.()}
                   accessibilityLabel={`Inspect pull request #${pr().number}: ${pr().title}`}
                   testID="header-pr-link"
-                  class="h-7 shrink-0 flex-row items-center gap-1 rounded-full border border-border/60 bg-muted/40 px-2 hover:bg-accent/70 active:opacity-80"
+                  class="h-6 shrink-0 gap-1 rounded-full border-border/60 bg-muted/40 px-2 hover:bg-accent/70"
                 >
-                  <UiIcon
-                    name="gitPullRequest"
-                    class="size-3 shrink-0 tint-muted-foreground"
-                  />
-                  <Text
-                    class="text-xs font-mono font-medium"
-                    classList={{
-                      "text-emerald-600 dark:text-emerald-400": pr().state === "open",
-                      "text-purple-600 dark:text-purple-400": pr().state === "merged",
-                      "text-red-600 dark:text-red-400": pr().state === "closed",
-                      "text-muted-foreground": pr().state === "draft",
-                    }}
-                  >
-                    {`#${pr().number}`}
-                  </Text>
-                  <If when={ciText() !== null}>
+                  <View class="flex-row items-center gap-1">
+                    <UiIcon
+                      name="gitPullRequest"
+                      class="size-3 shrink-0 tint-muted-foreground"
+                    />
                     <Text
-                      testID="header-pr-ci"
-                      class="text-xs font-mono"
-                      classList={prCiColorClass(pr().ciStatus)}
+                      class="text-xs font-mono font-medium"
+                      classList={{
+                        "text-emerald-600 dark:text-emerald-400": pr().state === "open",
+                        "text-purple-600 dark:text-purple-400": pr().state === "merged",
+                        "text-red-600 dark:text-red-400": pr().state === "closed",
+                        "text-muted-foreground": pr().state === "draft",
+                      }}
                     >
-                      {ciText()}
+                      {`#${pr().number}`}
                     </Text>
-                  </If>
+                    <If when={ciText() !== null}>
+                      <Text
+                        testID="header-pr-ci"
+                        class="text-xs font-mono"
+                        classList={prCiColorClass(pr().ciStatus)}
+                      >
+                        {ciText()}
+                      </Text>
+                    </If>
+                  </View>
                 </Button>
               );
             }}
@@ -1356,126 +1384,188 @@ export function ChatHeader(props: ChatHeaderProps) {
 
           <If when={latestUsage()}>
             {(usage) => (
-              <Text
+              <Badge
+                variant="secondary"
+                label={`${formatTokenCount(usage().totalTokens)} tok`}
                 testID="header-token-usage"
-                class="mr-0.5 shrink-0 text-xs font-mono text-muted-foreground/80"
-              >
-                {`${formatTokenCount(usage().totalTokens)} tok`}
-              </Text>
+                class="mr-0.5 h-5 shrink-0 px-1.5 py-0 font-mono text-[11px] font-normal text-muted-foreground"
+              />
             )}
           </If>
 
           <If when={showScriptMenu()}>
-            <Menu align="end" popupClass="w-72 rounded-lg border border-border bg-popover p-1 shadow-lg"
+            <DropdownMenu
+              open={scriptsMenuOpen()}
+              onOpenChange={({ open }) => {
+                if (open && (scriptsBusy() || scriptsSaving())) return;
+                scriptsMenuOpen.set(open);
+              }}
+              align="end"
+              sideOffset={4}
+              contentClass="w-72 rounded-lg border-border bg-popover p-1 text-popover-foreground shadow-lg"
               trigger={
-                <Button class="size-7 items-center justify-center rounded-md hover:bg-accent"
-                  disabled={scriptsBusy() || scriptsSaving()} accessibilityLabel="Run project script"
-                  testID="header-project-scripts">
-                  <UiIcon name="play" class="size-4 tint-foreground" />
-                </Button>
-              }>
+                <DropdownMenuTrigger
+                  variant="ghost"
+                  size="icon-sm"
+                  accessibilityLabel="Run project script"
+                  testID="header-project-scripts"
+                  class="size-7 rounded-md"
+                  classList={{ "opacity-40": scriptsBusy() || scriptsSaving() }}
+                >
+                  <UiIcon name="play" class="size-3.5 shrink-0 tint-foreground" />
+                </DropdownMenuTrigger>
+              }
+            >
               <If when={scriptsLoading() && projectScripts().length === 0}>
                 <Text class="px-2 py-1.5 text-xs text-muted-foreground">Loading project scripts…</Text>
               </If>
               <Each of={projectScripts()} key={script => script.id}>
                 {script => (
-                  <MenuItem testID={`project-script-${script().id}`} onSelect={() => void runProjectScript(script())}
-                    class="flex-row items-center gap-2 px-2 py-1.5 rounded-md hover:bg-accent">
-                    <ScriptIcon icon={script().icon} class="size-4 tint-muted-foreground" />
-                    <View class="flex-1 min-w-0">
-                      <Text class="text-sm truncate text-foreground">{script().name}</Text>
-                      <Text class="text-xs truncate text-muted-foreground">{script().command}</Text>
-                      <If when={script().runOnWorktreeCreate || !!script().runOnSettle}>
-                        <Text class="text-xs truncate text-muted-foreground">
-                          {[script().runOnWorktreeCreate && "Setup", script().runOnSettle && "Settlement"].filter(Boolean).join(" · ")}
-                        </Text>
-                      </If>
-                      <If when={!!script().autoOpenPreview && !!script().previewUrl}>
-                        <Text class="text-xs truncate text-muted-foreground">{`Preview · ${script().previewUrl}`}</Text>
-                      </If>
+                  <DropdownMenuItem
+                    testID={`project-script-${script().id}`}
+                    accessibilityLabel={script().name}
+                    onSelect={() => void runProjectScript(script())}
+                    class="h-auto gap-2 rounded-sm px-2 py-1.5"
+                  >
+                    <View class="flex-1 min-w-0 flex-row items-center gap-2">
+                      <ScriptIcon icon={script().icon} class="size-3.5 shrink-0 tint-muted-foreground" />
+                      <View class="flex-1 min-w-0">
+                        <Text class="text-xs truncate text-foreground">{script().name}</Text>
+                        <Text class="text-[11px] truncate text-muted-foreground">{script().command}</Text>
+                        <If when={script().runOnWorktreeCreate || !!script().runOnSettle}>
+                          <Text class="text-[11px] truncate text-muted-foreground">
+                            {[script().runOnWorktreeCreate && "Setup", script().runOnSettle && "Settlement"].filter(Boolean).join(" · ")}
+                          </Text>
+                        </If>
+                        <If when={!!script().autoOpenPreview && !!script().previewUrl}>
+                          <Text class="text-[11px] truncate text-muted-foreground">{`Preview · ${script().previewUrl}`}</Text>
+                        </If>
+                      </View>
+                      <Badge
+                        variant="outline"
+                        label={script().source}
+                        class="h-4 shrink-0 px-1 py-0 text-[10px] font-normal text-muted-foreground"
+                      />
                     </View>
-                    <Text class="text-xs text-muted-foreground">{script().source}</Text>
-                  </MenuItem>
+                  </DropdownMenuItem>
                 )}
               </Each>
               <If when={settingsScripts().length > 0}>
-                <MenuSeparator class="my-1 h-px bg-border" />
+                <DropdownMenuSeparator class="my-1" />
                 <Each of={settingsScripts()} key={script => script.id}>
                   {script => (
-                    <MenuItem testID={`project-script-edit-${script().id}`}
+                    <DropdownMenuItem
+                      testID={`project-script-edit-${script().id}`}
                       accessibilityLabel={`Edit ${script().name}`}
                       disabled={scriptsSaving()}
                       onSelect={() => openEditScriptEditor(script())}
-                      class="flex-row items-center gap-2 px-2 py-1.5 rounded-md hover:bg-accent disabled:opacity-50">
-                      <UiIcon name="pencil" class="size-4 tint-muted-foreground" />
-                      <Text class="flex-1 min-w-0 truncate text-sm text-foreground">
-                        {`Edit ${script().name}`}
-                      </Text>
-                    </MenuItem>
+                      class="h-7 gap-2 rounded-sm px-2 py-1 text-xs"
+                    >
+                      <View class="flex-1 min-w-0 flex-row items-center gap-2">
+                        <UiIcon name="pencil" class="size-3.5 shrink-0 tint-muted-foreground" />
+                        <Text class="flex-1 min-w-0 truncate text-xs text-foreground">
+                          {`Edit ${script().name}`}
+                        </Text>
+                      </View>
+                    </DropdownMenuItem>
                   )}
                 </Each>
               </If>
               <If when={repositoryScripts().length > 0}>
-                <MenuSeparator class="my-1 h-px bg-border" />
-                <Text class="px-2 py-1 text-[11px] font-medium text-muted-foreground">
-                  From repository
-                </Text>
+                <DropdownMenuSeparator class="my-1" />
+                <DropdownMenuLabel
+                  label="From repository"
+                  class="px-2 py-1 text-[11px] font-medium text-muted-foreground"
+                />
                 <Each of={repositoryScripts()} key={script => script.id}>
                   {script => (
-                    <MenuItem testID={`project-script-import-${script().id}`}
+                    <DropdownMenuItem
+                      testID={`project-script-import-${script().id}`}
                       accessibilityLabel={`Import ${script().name}`}
                       disabled={scriptsSaving()}
                       onSelect={() => void importRepositoryScript(script())}
-                      class="flex-row items-center gap-2 px-2 py-1.5 rounded-md hover:bg-accent disabled:opacity-50">
-                      <ScriptIcon icon={script().icon} class="size-4 tint-muted-foreground" />
-                      <View class="flex-1 min-w-0">
-                        <Text class="text-sm truncate text-foreground">{script().name}</Text>
-                        <Text class="text-xs truncate text-muted-foreground">{script().command}</Text>
+                      class="h-auto gap-2 rounded-sm px-2 py-1.5"
+                    >
+                      <View class="flex-1 min-w-0 flex-row items-center gap-2">
+                        <ScriptIcon icon={script().icon} class="size-3.5 shrink-0 tint-muted-foreground" />
+                        <View class="flex-1 min-w-0">
+                          <Text class="text-xs truncate text-foreground">{script().name}</Text>
+                          <Text class="text-[11px] truncate text-muted-foreground">{script().command}</Text>
+                        </View>
+                        <Text class="shrink-0 text-[11px] text-muted-foreground">
+                          {settingsScriptNames().has(script().name.trim().toLowerCase())
+                            ? "Overwrite"
+                            : "Import"}
+                        </Text>
                       </View>
-                      <Text class="text-xs text-muted-foreground">
-                        {settingsScriptNames().has(script().name.trim().toLowerCase())
-                          ? "Overwrite"
-                          : "Import"}
-                      </Text>
-                    </MenuItem>
+                    </DropdownMenuItem>
                   )}
                 </Each>
               </If>
-              <MenuSeparator class="my-1 h-px bg-border" />
-              <MenuItem testID="project-script-add" accessibilityLabel="Add project script"
-                disabled={scriptsSaving()} onSelect={openAddScriptEditor}
-                class="flex-row items-center gap-2 px-2 py-1.5 rounded-md hover:bg-accent disabled:opacity-50">
-                <UiIcon name="plus" class="size-4 tint-muted-foreground" />
-                <Text class="flex-1 text-sm text-foreground">Add project script</Text>
-              </MenuItem>
+              <DropdownMenuSeparator class="my-1" />
+              <DropdownMenuItem
+                testID="project-script-add"
+                accessibilityLabel="Add project script"
+                label="Add project script"
+                icon="plus"
+                disabled={scriptsSaving()}
+                onSelect={openAddScriptEditor}
+                class="h-7 gap-2 rounded-sm px-2 py-1 text-xs"
+              />
               <If when={scriptWarnings().length > 0}>
                 <View>
-                  <MenuSeparator class="my-1 h-px bg-border" />
-                  <Text role="alert" class="p-2 text-xs text-destructive">{scriptWarnings().join("\n")}</Text>
-                  <MenuItem testID="project-script-retry" onSelect={() => scriptsRefresh.update(n => n + 1)}
-                    class="px-2 py-1.5 rounded-md hover:bg-accent">
-                    <Text class="text-sm text-foreground">Reload project scripts</Text>
-                  </MenuItem>
+                  <DropdownMenuSeparator class="my-1" />
+                  <Alert
+                    variant="destructive"
+                    class="flex flex-row rounded-md border-red-500/30 bg-red-500/10 px-2 py-1.5"
+                  >
+                    <AlertDescription
+                      description={scriptWarnings().join("\n")}
+                      class="flex min-w-0 flex-1 text-xs text-red-700 dark:text-red-300"
+                    />
+                  </Alert>
+                  <DropdownMenuItem
+                    testID="project-script-retry"
+                    label="Reload project scripts"
+                    onSelect={() => scriptsRefresh.update(n => n + 1)}
+                    class="mt-1 h-7 rounded-sm px-2 py-1 text-xs"
+                  />
                 </View>
               </If>
-            </Menu>
+            </DropdownMenu>
           </If>
           <If when={activeThread() !== null && props.onOpenHandoff !== undefined}>
-            <UiIconButton
-              icon="arrowRightLeft"
-              size="sm"
-              accessibilityLabel="Handoff to peer"
-              onPress={() => props.onOpenHandoff?.()}
-              testID="header-open-handoff"
-            />
+            <Tooltip
+              side="bottom"
+              delayDuration={400}
+              trigger={
+                <UiIconButton
+                  icon="arrowRightLeft"
+                  size="sm"
+                  accessibilityLabel="Handoff to peer"
+                  onPress={() => props.onOpenHandoff?.()}
+                  testID="header-open-handoff"
+                />
+              }
+            >
+              <TooltipContent text="Handoff to peer" />
+            </Tooltip>
           </If>
-          <UiIconButton
-            icon="command"
-            size="sm"
-            accessibilityLabel="Open command palette"
-            onPress={() => props.onOpenCommandPalette?.()}
-            testID="header-command-palette"
-          />
+          <Tooltip
+            side="bottom"
+            delayDuration={400}
+            trigger={
+              <UiIconButton
+                icon="command"
+                size="sm"
+                accessibilityLabel="Open command palette"
+                onPress={() => props.onOpenCommandPalette?.()}
+                testID="header-command-palette"
+              />
+            }
+          >
+            <TooltipContent text="Command palette" />
+          </Tooltip>
           <If when={activeThread() !== null && props.onOpenSubagent !== undefined}>
             <ThreadDetailsPanel
               registry={props.registry}
@@ -1486,14 +1576,22 @@ export function ChatHeader(props: ChatHeaderProps) {
               onOpenProjectScripts={openAddScriptEditor}
             />
           </If>
-          <UiIconButton
-            icon="panelRight"
-            size="sm"
-            active={props.inspectorOpen === true}
-            accessibilityLabel="Toggle inspector panel"
-            onPress={() => props.onToggleInspector?.()}
-            testID="toggle-inspector"
-          />
+          <Tooltip
+            side="bottom"
+            delayDuration={400}
+            trigger={
+              <UiIconButton
+                icon="panelRight"
+                size="sm"
+                active={props.inspectorOpen === true}
+                accessibilityLabel="Toggle inspector panel"
+                onPress={() => props.onToggleInspector?.()}
+                testID="toggle-inspector"
+              />
+            }
+          >
+            <TooltipContent text="Toggle inspector" />
+          </Tooltip>
         </View>
       </View>
 
@@ -1501,18 +1599,18 @@ export function ChatHeader(props: ChatHeaderProps) {
         {(currentGoal) => (
           <View
             testID="header-goal-bar"
-            class="flex-row items-center gap-2 border-t border-border/50 bg-muted/25 px-4 py-1.5"
+            class="flex-row items-center gap-2 border-t border-border/50 bg-muted/25 px-3 py-1"
           >
             <UiIcon name="target" class="size-3 shrink-0 tint-muted-foreground" />
             <Text class="flex-1 min-w-0 truncate text-xs text-foreground">
               {currentGoal().objective}
             </Text>
-            <Text
+            <Badge
+              variant="outline"
+              label={formatGoalMeta(currentGoal())}
               testID="header-goal-status"
-              class="shrink-0 text-xs font-mono text-muted-foreground"
-            >
-              {formatGoalMeta(currentGoal())}
-            </Text>
+              class="h-5 shrink-0 px-1.5 py-0 font-mono text-[11px] font-normal text-muted-foreground"
+            />
             <If when={currentGoal().status === "active"}>
               <UiIconButton
                 icon="pause"
@@ -1548,11 +1646,13 @@ export function ChatHeader(props: ChatHeaderProps) {
       <If when={handoff()?.status === "released"}>
         <View
           testID="header-readonly-banner"
-          class="flex-row items-center gap-2 border-t border-amber-500/25 bg-amber-500/10 px-4 py-1.5"
+          class="flex-row items-center gap-2 border-t border-amber-500/25 bg-amber-500/10 px-3 py-1"
         >
-          <Text class="shrink-0 text-xs font-medium text-amber-800 dark:text-amber-200">
-            Read-only
-          </Text>
+          <Badge
+            variant="outline"
+            label="Read-only"
+            class="h-5 shrink-0 border-amber-500/30 bg-amber-500/15 px-1.5 py-0 text-[11px] font-medium text-amber-800 dark:text-amber-200"
+          />
           <Text class="flex-1 min-w-0 truncate text-xs text-amber-800/90 dark:text-amber-200/90">
             {`Released to ${handoff()?.targetEnvironmentId ?? "another host"}.`}
           </Text>
@@ -1683,26 +1783,19 @@ export function ChatHeader(props: ChatHeaderProps) {
 
       <Dialog
         open={createPrDialogOpen()}
-        animation="fade"
-        role="dialog"
-        testID="create-pr-dialog"
-        accessibilityLabel="Create pull request"
-        closeOnEscape={!createPrBusy()}
-        onOpenChange={({ open }) => { if (!createPrBusy()) createPrDialogOpen.set(open); }}
-        backdropClass="bg-black/40"
-        class="m-auto w-full max-w-lg rounded-xl border border-border bg-card text-card-foreground shadow-xl"
+        onOpenChange={({ open }) => {
+          if (!createPrBusy()) createPrDialogOpen.set(open);
+        }}
       >
-        <View class="gap-3 p-5">
-          <View class="flex-row items-center justify-between gap-2">
-            <Text class="text-base font-semibold text-foreground">Create pull request</Text>
-            <UiIconButton
-              icon="x"
-              size="sm"
-              accessibilityLabel="Close create pull request dialog"
-              disabled={createPrBusy()}
-              onPress={() => createPrDialogOpen.set(false)}
-            />
-          </View>
+        <DialogContent
+          showCloseButton={!createPrBusy()}
+          testID="create-pr-dialog"
+          accessibilityLabel="Create pull request"
+          class="w-full max-w-lg gap-3 p-5"
+        >
+          <DialogHeader>
+            <DialogTitle text="Create pull request" />
+          </DialogHeader>
 
           <UiField
             label="Title"
@@ -1733,7 +1826,7 @@ export function ChatHeader(props: ChatHeaderProps) {
             testID="create-pr-body"
           />
 
-          <View class="flex-row items-center justify-between pt-1">
+          <DialogFooter class="flex-row items-center justify-between pt-1 sm:justify-between">
             <UiToggle
               checked={createPrDraft()}
               onChange={(checked) => createPrDraft.set(checked)}
@@ -1757,90 +1850,81 @@ export function ChatHeader(props: ChatHeaderProps) {
                 testID="create-pr-submit"
               />
             </View>
-          </View>
+          </DialogFooter>
 
           <If when={confirmPrHead()}>
-            <Text role="alert" testID="create-pr-default-warning" class="text-sm text-amber-600 dark:text-amber-400">
-              {`${confirmPrHead()} is the default branch. Confirm to use it as the source of this pull request.`}
-            </Text>
+            <Alert
+              testID="create-pr-default-warning"
+              class="flex flex-row rounded-lg border-amber-500/30 bg-amber-500/10 px-2.5 py-2"
+            >
+              <AlertDescription
+                description={`${confirmPrHead()} is the default branch. Confirm to use it as the source of this pull request.`}
+                class="flex min-w-0 flex-1 text-xs leading-relaxed text-amber-800 dark:text-amber-300"
+              />
+            </Alert>
           </If>
           <UiErrorBanner message={createPrError()} />
-        </View>
+        </DialogContent>
       </Dialog>
 
       <Dialog
         open={mergeForkDialogOpen()}
-        animation="fade"
-        role="dialog"
-        testID="merge-fork-dialog"
-        accessibilityLabel="Merge fork back to parent"
         onOpenChange={({ open }) => {
           mergeForkDialogOpen.set(open);
           if (!open) mergeForkError.set(null);
         }}
-        backdropClass="bg-black/40"
-        class="m-auto w-full max-w-lg rounded-xl border border-border bg-card text-card-foreground shadow-xl"
       >
-        <View class="gap-3 p-5">
-          <View class="flex-row items-center justify-between gap-2">
-            <Text class="text-base font-semibold text-foreground">
-              Merge fork back to parent
-            </Text>
-            <UiIconButton
-              icon="x"
-              size="sm"
-              accessibilityLabel="Close merge fork dialog"
-              onPress={() => mergeForkDialogOpen.set(false)}
+        <DialogContent
+          testID="merge-fork-dialog"
+          accessibilityLabel="Merge fork back to parent"
+          class="w-full max-w-lg gap-3 p-5"
+        >
+          <DialogHeader>
+            <DialogTitle text="Merge fork back to parent" />
+            <DialogDescription
+              text={`A structured summary of this fork's findings will be appended to ${
+                parentThread()?.title ? `"${parentThread()!.title}"` : "the parent thread"
+              }.`}
             />
-          </View>
+          </DialogHeader>
 
-          <Text class="text-xs leading-relaxed text-muted-foreground">
-            {`A structured summary of this fork's findings will be appended to ${
-              parentThread()?.title ? `"${parentThread()!.title}"` : "the parent thread"
-            }.`}
-          </Text>
-
-          <View class="gap-1 min-w-0">
-            <Text class="text-xs font-medium text-muted-foreground">Merge up to turn</Text>
+          <Field class="gap-1 min-w-0">
+            <FieldLabel
+              label="Merge up to turn"
+              class="text-xs font-medium text-muted-foreground"
+            />
             <Select
+              size="sm"
               items={mergeForkTurnItems()}
               value={mergeForkSourceRunId()}
-              onChange={({ value }) => {
+              onValueChange={({ value }) => {
                 if (value !== null) mergeForkSourceRunId.set(value);
               }}
               accessibilityLabel="Merge up to turn"
               testID="merge-fork-source-turn"
-              trigger={
-                <SelectTrigger
-                  label={mergeForkTurnLabel()}
-                  minWidth={220}
-                  maxWidth={440}
-                />
-              }
-              popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
-              itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+              class="h-7 w-full text-xs"
+              contentClass="rounded-lg border-border bg-popover p-1 text-popover-foreground shadow-md"
             />
-          </View>
+          </Field>
 
-          <View class="gap-1 min-w-0">
-            <Text class="text-xs font-medium text-muted-foreground">Summary (optional)</Text>
-            <Input
+          <Field class="gap-1 min-w-0">
+            <FieldLabel
+              label="Summary (optional)"
+              class="text-xs font-medium text-muted-foreground"
+            />
+            <Textarea
               testID="merge-fork-summary"
               value={mergeForkSummary()}
               onChange={({ value }) => mergeForkSummary.set(value)}
               placeholder="Optional custom summary (leave blank to summarize latest assistant reply)…"
-              multiline
-              submitBehavior="newline"
-              autoCapitalize="none"
-              autoCorrect={false}
               style={{ minHeight: 96 }}
-              class="w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-sm text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
+              class="w-full text-xs"
             />
-          </View>
+          </Field>
 
           <UiErrorBanner message={mergeForkError()} />
 
-          <View class="flex-row items-center justify-end gap-2 pt-1">
+          <DialogFooter class="flex-row items-center justify-end gap-2 pt-1">
             <UiButton
               size="sm"
               variant="ghost"
@@ -1856,8 +1940,8 @@ export function ChatHeader(props: ChatHeaderProps) {
               onPress={() => void submitMergeFork()}
               testID="merge-fork-submit"
             />
-          </View>
-        </View>
+          </DialogFooter>
+        </DialogContent>
       </Dialog>
 
       <ProjectScriptEditorDialog

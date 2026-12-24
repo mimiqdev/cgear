@@ -12,7 +12,19 @@ import {
   type InputRef,
   type ViewRef,
 } from "nsh";
-import { Button, Input, Popover } from "nsh/base";
+import { Input } from "nsh/base";
+import {
+  Alert,
+  AlertDescription,
+  Button,
+  Empty,
+  EmptyDescription,
+  EmptyHeader,
+  Popover,
+  PopoverContent,
+  Separator,
+  Spinner,
+} from "nsh-shadcn";
 
 import type {
   EnvironmentId,
@@ -339,25 +351,34 @@ export function BranchToolbar(props: BranchToolbarProps) {
   });
 
   effect(() => {
-    if (!open() || newBranchOpen()) return;
+    if (!open()) return;
     const unbinders = [
       keymap.bind(
-        "down",
-        () => {
-          if (imeComposing()) return;
-          moveHighlight(1);
-        },
-        { when: "always", overFocused: true },
-      ),
-      keymap.bind(
-        "up",
-        () => {
-          if (imeComposing()) return;
-          moveHighlight(-1);
-        },
-        { when: "always", overFocused: true },
+        "escape",
+        () => handleOpenChange(false, "escape"),
+        { when: "always", overFocused: true, repeat: false },
       ),
     ];
+    if (!newBranchOpen()) {
+      unbinders.push(
+        keymap.bind(
+          "down",
+          () => {
+            if (imeComposing()) return;
+            moveHighlight(1);
+          },
+          { when: "always", overFocused: true },
+        ),
+        keymap.bind(
+          "up",
+          () => {
+            if (imeComposing()) return;
+            moveHighlight(-1);
+          },
+          { when: "always", overFocused: true },
+        ),
+      );
+    }
     cleanup(() => {
       for (const unbind of unbinders) unbind();
     });
@@ -700,7 +721,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
           </If>
 
           <If when={machineLabel() !== null && activeThread() !== null}>
-            <View class="h-3 border-l border-border/70" />
+            <Separator orientation="vertical" class="h-3 bg-border/70" />
           </If>
 
           <If when={activeThread() !== null}>
@@ -714,28 +735,27 @@ export function BranchToolbar(props: BranchToolbarProps) {
         <If when={showBranchSwitcher()}>
           <Popover
             open={open()}
-            onOpenChange={({ open: nextOpen, reason }) =>
-              handleOpenChange(nextOpen, reason)
+            onOpenChange={({ open: nextOpen }) =>
+              handleOpenChange(nextOpen, nextOpen ? undefined : "pressOutside")
             }
-            onOpen={() => {
-              searchInputRef?.focus();
-            }}
-            placement="top"
+            side="top"
             align="end"
-            offset={6}
-            popupClass="w-72 overflow-hidden rounded-xl border border-border/80 bg-popover p-1.5 text-popover-foreground shadow-xl"
+            sideOffset={6}
             trigger={
-              <Button
+              <View
                 ref={(el) => {
                   triggerRef = el;
                 }}
+                role="button"
+                focusable
+                accessibilityState={{ expanded: open() }}
                 accessibilityLabel={
                   currentBranch() !== null
                     ? `Current branch ${currentBranch()}, switch branch`
                     : "Select branch"
                 }
                 testID="branch-toolbar-trigger"
-                class="h-6 min-w-0 flex-row items-center gap-1 rounded-md px-1.5 text-xs text-muted-foreground transition hover:bg-accent/70 hover:text-foreground active:opacity-80"
+                class="h-6 min-w-0 flex-row items-center gap-1 rounded-md px-1.5 text-xs text-muted-foreground transition hover:bg-accent/70 hover:text-foreground active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                 style={{ maxWidth: 240 }}
               >
                 <UiIcon name="gitBranch" class="size-3 shrink-0 tint-muted-foreground" />
@@ -744,14 +764,20 @@ export function BranchToolbar(props: BranchToolbarProps) {
                     (loadError() !== null ? "Retry branches" : "Select branch")}
                 </Text>
                 <UiIcon name="chevronDown" class="size-3 shrink-0 tint-muted-foreground" />
-              </Button>
+              </View>
             }
           >
+            <PopoverContent class="w-72 overflow-hidden rounded-lg border-border/80 bg-popover p-1.5 text-popover-foreground shadow-lg">
             <View class="gap-1.5">
               <View class="flex-row items-center justify-between gap-2 px-1.5 pt-0.5">
-                <Text class="text-xs font-medium text-muted-foreground">
-                  {loading() ? "Branches · Loading…" : "Branches"}
-                </Text>
+                <View class="flex-row items-center gap-1.5">
+                  <Text class="text-xs font-medium text-muted-foreground">
+                    {loading() ? "Branches · Loading…" : "Branches"}
+                  </Text>
+                  <If when={loading()}>
+                    <Spinner class="size-3 text-muted-foreground" />
+                  </If>
+                </View>
                 <View class="flex-row items-center gap-1">
                   <View class="flex-row items-center rounded border border-border/70 p-0.5">
                     <Each of={REF_KIND_OPTIONS} key={(item) => item.value}>
@@ -759,19 +785,20 @@ export function BranchToolbar(props: BranchToolbarProps) {
                         const active = () => refKind() === item().value;
                         return (
                           <Button
+                            variant={active() ? "secondary" : "ghost"}
+                            size="xs"
+                            label={item().label}
                             disabled={busy()}
-                            selected={active()}
+                            accessibilityState={{ selected: active(), disabled: busy() }}
                             accessibilityLabel={`Show ${item().label.toLowerCase()} branches`}
                             onPress={() => handleSelectRefKind(item().value)}
                             testID={item().testID}
-                            class="h-4 flex-row items-center rounded-sm px-1.5 text-xs font-medium transition hover:bg-accent/70 active:opacity-80 disabled:opacity-40"
+                            class="h-5 rounded-sm px-1.5 text-[11px] font-medium"
                             classList={{
                               "bg-accent text-foreground": active(),
                               "bg-transparent text-muted-foreground": !active(),
                             }}
-                          >
-                            <Text class="text-xs font-medium leading-none">{item().label}</Text>
-                          </Button>
+                          />
                         );
                       }}
                     </Each>
@@ -820,12 +847,15 @@ export function BranchToolbar(props: BranchToolbarProps) {
               </View>
 
               <If when={loadError() !== null}>
-                <View
+                <Alert
+                  variant="destructive"
                   testID="branch-list-error"
-                  role="alert"
-                  class="flex-row items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-2 py-1.5 text-red-700 dark:border-red-400/30 dark:text-red-300"
+                  class="flex flex-row items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-2 py-1.5"
                 >
-                  <Text class="flex-1 text-xs leading-relaxed">{loadError()}</Text>
+                  <AlertDescription
+                    description={loadError() ?? ""}
+                    class="flex flex-1 min-w-0 text-xs leading-relaxed text-red-700 dark:text-red-300"
+                  />
                   <UiButton
                     size="xs"
                     variant="secondary"
@@ -834,19 +864,22 @@ export function BranchToolbar(props: BranchToolbarProps) {
                     onPress={handleRetryLoad}
                     testID="branch-list-retry"
                   />
-                </View>
+                </Alert>
               </If>
 
               <If when={branchList().length === 0 && loadError() === null}>
-                <View class="px-2 py-3 items-center">
-                  <Text class="text-xs text-muted-foreground">
-                    {loading()
-                      ? "Loading branches…"
-                      : branches() === null
-                        ? "Loading branches…"
-                        : "No matching branches."}
-                  </Text>
-                </View>
+                <Empty class="gap-1 border-0 py-3">
+                  <EmptyHeader class="gap-0.5">
+                    <EmptyDescription
+                      description={
+                        loading() || branches() === null
+                          ? "Loading branches…"
+                          : "No matching branches."
+                      }
+                      class="text-xs"
+                    />
+                  </EmptyHeader>
+                </Empty>
               </If>
 
               <If when={branchList().length > 0}>
@@ -876,8 +909,13 @@ export function BranchToolbar(props: BranchToolbarProps) {
                               branchRowRefs.set(itemKey, el);
                             }
                           }}
+                          variant="ghost"
+                          size="sm"
                           disabled={busy() || loading() || loadingMore()}
-                          selected={isCurrent()}
+                          accessibilityState={{
+                            selected: isCurrent(),
+                            disabled: busy() || loading() || loadingMore(),
+                          }}
                           accessibilityLabel={branchRefAccessibilityLabel(
                             branch(),
                             currentBranch(),
@@ -886,7 +924,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
                           onMouseEnter={() => highlightedIndex.set(index())}
                           onFocusIn={() => highlightedIndex.set(index())}
                           testID={`branch-toolbar-option-${branch().name}`}
-                          class="min-h-7 w-full flex-row items-center gap-2 rounded-md px-2 py-1 text-xs transition hover:bg-accent/70 active:opacity-80 disabled:opacity-40"
+                          class="h-auto min-h-7 w-full flex-row items-center justify-start gap-2 rounded-md px-2 py-1 text-left text-xs font-normal"
                           classList={{
                             "bg-accent text-foreground ring-1 ring-inset ring-ring":
                               isHighlighted(),
@@ -962,22 +1000,25 @@ export function BranchToolbar(props: BranchToolbarProps) {
                 </View>
               </If>
 
-              <View class="my-0.5 border-t border-border/60" />
+              <Separator class="my-0.5 bg-border/60" />
 
               <If when={!newBranchOpen()}>
                 <Button
+                  variant="ghost"
+                  size="xs"
+                  label="New branch"
                   disabled={busy()}
                   onPress={() => {
                     clearTarget();
                     actionError.set(null);
                     newBranchOpen.set(true);
                   }}
+                  leading={
+                    <UiIcon name="plus" class="size-3 shrink-0 tint-muted-foreground" />
+                  }
                   testID="branch-toolbar-new-toggle"
-                  class="h-7 w-full flex-row items-center gap-1.5 rounded-md px-2 text-xs text-muted-foreground transition hover:bg-accent/70 hover:text-foreground active:opacity-80 disabled:opacity-40"
-                >
-                  <UiIcon name="plus" class="size-3 shrink-0 tint-muted-foreground" />
-                  <Text class="text-xs font-medium">New branch</Text>
-                </Button>
+                  class="h-7 w-full justify-start gap-1.5 rounded-md px-2 text-xs font-medium text-muted-foreground hover:text-foreground"
+                />
               </If>
 
               <If when={newBranchOpen()}>
@@ -1017,6 +1058,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
                 </View>
               </If>
             </View>
+            </PopoverContent>
           </Popover>
         </If>
       </View>

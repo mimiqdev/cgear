@@ -1,6 +1,23 @@
 import type { Accessor } from "nsh";
 import { computed, effect, Scroll, signal, Text, View } from "nsh";
-import { Button, Dialog, Input, Select, Switch } from "nsh/base";
+import { Input } from "nsh/base";
+import {
+  Alert,
+  AlertDescription,
+  Badge,
+  Button,
+  Dialog,
+  DialogContent,
+  Empty,
+  EmptyContent,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyTitle,
+  Select,
+  Separator,
+  Spinner,
+  Switch,
+} from "nsh-shadcn";
 
 import type {
   ModelSelection,
@@ -620,11 +637,13 @@ export function ModelPicker(props: ModelPickerProps) {
   return (
     <>
       <Button
+        variant="ghost"
+        size="sm"
         disabled={props.disabled}
         accessibilityLabel="Model"
         onPress={() => open.set(true)}
         testID={props.testID ?? "model-picker-trigger"}
-        class="h-7 flex-row items-center gap-1.5 rounded-full bg-transparent px-2 text-xs text-muted-foreground transition hover:bg-accent/70 hover:text-foreground active:opacity-80 disabled:opacity-40"
+        class="h-7 flex-row items-center gap-1.5 rounded-full px-2 text-xs text-muted-foreground hover:bg-accent/70 hover:text-foreground"
         style={{ maxWidth: 280 }}
       >
         <View class="flex-row items-center gap-1.5 min-w-0">
@@ -652,17 +671,17 @@ export function ModelPicker(props: ModelPickerProps) {
 
       <Dialog
         open={open()}
-        animation="fade"
-        role="dialog"
-        accessibilityLabel="Select model"
         onOpenChange={({ open: nextOpen }) => {
           if (!nextOpen) closePicker();
           else open.set(true);
         }}
-        backdropClass="bg-black/40"
-        testID="model-picker-dialog"
-        class="m-auto w-full max-w-3xl overflow-hidden rounded-xl border border-border/80 bg-popover text-popover-foreground shadow-xl"
       >
+        <DialogContent
+          showCloseButton={false}
+          accessibilityLabel="Select model"
+          testID="model-picker-dialog"
+          class="m-auto w-full max-w-3xl gap-0 overflow-hidden rounded-xl border-border/80 bg-popover p-0 text-popover-foreground shadow-xl"
+        >
         <View style={{ height: 460 }} class="flex-row" onKeyDown={handleDialogKeyDown}>
           <If when={!searching()}>
             <View
@@ -704,7 +723,7 @@ export function ModelPicker(props: ModelPickerProps) {
               </RailItem>
 
               <If when={providerOnlyFilters().length > 0}>
-                <View class="my-0.5 w-6 border-b border-border/60" />
+                <Separator class="my-0.5 w-6 bg-border/60" />
               </If>
 
               <Scroll class="flex-1 min-h-0 w-full" contentClass="items-center gap-1.5">
@@ -733,7 +752,7 @@ export function ModelPicker(props: ModelPickerProps) {
           </If>
 
           <View class="flex-1 min-w-0 min-h-0">
-            <View class="shrink-0 flex-row items-center gap-2 border-b border-border/60 px-3 py-2">
+            <View class="shrink-0 flex-row items-center gap-2 border-b border-border/60 px-3 py-1.5">
               <UiIcon name="search" class="size-3.5 shrink-0 tint-muted-foreground" />
               <Input
                 value={query()}
@@ -746,7 +765,7 @@ export function ModelPicker(props: ModelPickerProps) {
                 autoCorrect={false}
                 submitBehavior="submit"
                 testID="model-picker-search"
-                class="flex-1 min-w-0 bg-transparent text-sm text-foreground placeholder:text-muted-foreground focus:outline-none"
+                class="h-7 flex-1 min-w-0 bg-transparent text-xs text-foreground placeholder:text-muted-foreground focus:outline-none"
               />
               <UiIconButton
                 icon="refresh"
@@ -774,6 +793,7 @@ export function ModelPicker(props: ModelPickerProps) {
                 class="shrink-0 flex-row items-center gap-2 border-b border-border/50 bg-muted/20 px-3 py-1.5"
                 testID="model-picker-loading"
               >
+                <Spinner class="size-3 shrink-0 text-muted-foreground" />
                 <Text class="text-xs text-muted-foreground">
                   {activeCatalogStatus().refreshing
                     ? "Refreshing models…"
@@ -784,26 +804,29 @@ export function ModelPicker(props: ModelPickerProps) {
 
             <If when={catalogErrorText()}>
               {(message) => (
-                <View
-                  class="shrink-0 flex-row items-center gap-2 border-b border-red-500/30 bg-red-500/10 px-3 py-1.5"
+                <Alert
+                  variant="destructive"
                   testID="model-picker-error"
+                  class="flex shrink-0 flex-row items-center gap-2 rounded-none border-x-0 border-t-0 border-b border-red-500/30 bg-red-500/10 px-3 py-1.5"
                 >
                   <UiIcon
                     name="alertCircle"
                     class="size-3.5 shrink-0 tint-red-600 dark:tint-red-400"
                   />
-                  <Text class="min-w-0 flex-1 truncate text-xs text-red-700 dark:text-red-300">
-                    {`Failed to load models: ${message()}`}
-                  </Text>
+                  <AlertDescription
+                    description={`Failed to load models: ${message()}`}
+                    class="flex min-w-0 flex-1 truncate text-xs text-red-700 dark:text-red-300"
+                  />
                   <Button
+                    variant="outline"
+                    size="xs"
+                    label="Retry"
                     disabled={environmentId() === null || catalogLoading()}
                     onPress={triggerCatalogRefresh}
                     testID="model-picker-retry"
-                    class="h-6 shrink-0 rounded-md border border-red-500/40 bg-background/80 px-2 text-xs font-medium text-red-700 transition hover:bg-red-500/15 active:opacity-80 disabled:opacity-40 dark:text-red-300"
-                  >
-                    <Text class="text-xs font-medium">Retry</Text>
-                  </Button>
-                </View>
+                    class="h-6 shrink-0 border-red-500/40 bg-background/80 px-2 text-xs text-red-700 hover:bg-red-500/15 dark:text-red-300"
+                  />
+                </Alert>
               )}
             </If>
 
@@ -832,35 +855,46 @@ export function ModelPicker(props: ModelPickerProps) {
               </If>
 
               <If when={filteredEntries().length === 0}>
-                <View class="items-center gap-2 px-4 py-12">
-                  <Text class="text-sm font-medium text-foreground">
-                    {providerFilter() === "favorites" && !searching()
-                      ? "No favorite models"
-                      : catalogLoading()
-                        ? "Loading models…"
-                        : catalogErrorText() !== null
-                          ? "Could not load models"
-                          : "No matching models"}
-                  </Text>
-                  <Text class="text-xs text-muted-foreground">
-                    {providerFilter() === "favorites" && !searching()
-                      ? "Click the star next to a model to pin it here."
-                      : catalogLoading()
-                        ? "Fetching the latest model catalog from the server."
-                        : catalogErrorText() !== null
-                          ? catalogErrorText() ?? "Check the provider and try again."
-                          : "Try another search term or switch providers."}
-                  </Text>
+                <Empty class="border-0 px-4 py-12">
+                  <EmptyHeader>
+                    <EmptyTitle
+                      title={
+                        providerFilter() === "favorites" && !searching()
+                          ? "No favorite models"
+                          : catalogLoading()
+                            ? "Loading models…"
+                            : catalogErrorText() !== null
+                              ? "Could not load models"
+                              : "No matching models"
+                      }
+                      class="text-sm"
+                    />
+                    <EmptyDescription
+                      description={
+                        providerFilter() === "favorites" && !searching()
+                          ? "Click the star next to a model to pin it here."
+                          : catalogLoading()
+                            ? "Fetching the latest model catalog from the server."
+                            : catalogErrorText() !== null
+                              ? catalogErrorText() ?? "Check the provider and try again."
+                              : "Try another search term or switch providers."
+                      }
+                      class="text-xs"
+                    />
+                  </EmptyHeader>
                   <If when={catalogErrorText() !== null && !catalogLoading()}>
-                    <Button
-                      onPress={triggerCatalogRefresh}
-                      testID="model-picker-empty-retry"
-                      class="mt-1 h-7 rounded-md border border-border bg-background px-3 text-xs font-medium text-foreground transition hover:bg-accent/70 active:opacity-80"
-                    >
-                      <Text class="text-xs font-medium">Retry</Text>
-                    </Button>
+                    <EmptyContent>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        label="Retry"
+                        onPress={triggerCatalogRefresh}
+                        testID="model-picker-empty-retry"
+                        class="h-7 px-3 text-xs"
+                      />
+                    </EmptyContent>
                   </If>
-                </View>
+                </Empty>
               </If>
 
               <Each of={filteredEntries()} key={(entry) => entry.key}>
@@ -892,25 +926,27 @@ export function ModelPicker(props: ModelPickerProps) {
               <View class="flex-1 min-h-0 gap-1.5">
                 <If when={optionsState().providerNotice}>
                   {(notice) => (
-                    <View
-                      class="shrink-0 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1"
+                    <Alert
                       testID="model-picker-provider-notice"
+                      class="flex shrink-0 rounded-md border-amber-500/30 bg-amber-500/10 px-2 py-1"
                     >
-                      <Text class="text-[11px] leading-snug text-amber-800 dark:text-amber-300">
-                        {notice()}
-                      </Text>
-                    </View>
+                      <AlertDescription
+                        description={notice()}
+                        class="flex min-w-0 flex-1 text-[11px] leading-snug text-amber-800 dark:text-amber-300"
+                      />
+                    </Alert>
                   )}
                 </If>
                 <If when={optionsState().modelIsUnavailable}>
-                  <View
-                    class="shrink-0 rounded-md border border-border/70 bg-muted/50 px-2 py-1"
+                  <Alert
                     testID="model-picker-model-unavailable-notice"
+                    class="flex shrink-0 rounded-md border-border/70 bg-muted/50 px-2 py-1"
                   >
-                    <Text class="text-[11px] leading-snug text-muted-foreground">
-                      Model unavailable — saved options kept
-                    </Text>
-                  </View>
+                    <AlertDescription
+                      description="Model unavailable — saved options kept"
+                      class="flex min-w-0 flex-1 text-[11px] leading-snug text-muted-foreground"
+                    />
+                  </Alert>
                 </If>
                 <If when={optionsState().options.length > 0}>
                   <Scroll class="flex-1 min-h-0" contentClass="gap-2.5">
@@ -927,27 +963,26 @@ export function ModelPicker(props: ModelPickerProps) {
                                       {opt().label}
                                     </Text>
                                     <If when={opt().hasValidDefault}>
-                                      <Text
-                                        class="shrink-0 rounded border border-border/60 bg-background/70 px-1 text-[10px] text-muted-foreground"
+                                      <Badge
+                                        variant="outline"
+                                        label={`Def: ${opt().defaultValue === true || String(opt().defaultValue).toLowerCase() === "true" ? "On" : "Off"}`}
+                                        class="h-4 shrink-0 rounded border-border/60 bg-background/70 px-1 py-0 text-[10px] font-normal text-muted-foreground"
                                         testID={`model-picker-option-default-${opt().id}`}
-                                      >
-                                        {`Def: ${opt().defaultValue === true || String(opt().defaultValue).toLowerCase() === "true" ? "On" : "Off"}`}
-                                      </Text>
+                                      />
                                     </If>
                                   </View>
                                   <Switch
+                                    size="sm"
                                     checked={opt().checked}
                                     disabled={
                                       props.disabled === true ||
                                       props.onChangeModelOption === undefined
                                     }
-                                    onChange={({ checked }) =>
+                                    onCheckedChange={({ checked }) =>
                                       handleModelOptionChange(scopeKey, opt().id, checked)
                                     }
                                     accessibilityLabel={opt().label}
                                     testID={`model-picker-option-${opt().id}`}
-                                    trackClass="h-4 w-7 rounded-full border border-border bg-muted transition-colors checked:border-primary checked:bg-primary"
-                                    thumbClass="size-3 rounded-full bg-background shadow-sm translate-x-0.5 checked:translate-x-3 transition-transform"
                                   />
                                 </View>
                                 <If when={opt().savedValueInvalid && opt().savedValueDisplay !== null}>
@@ -972,11 +1007,18 @@ export function ModelPicker(props: ModelPickerProps) {
                                   >
                                     {(choice) => (
                                       <Button
-                                        selected={choice().selected}
+                                        variant={choice().selected ? "secondary" : "outline"}
+                                        size="xs"
                                         disabled={
                                           props.disabled === true ||
                                           props.onChangeModelOption === undefined
                                         }
+                                        accessibilityState={{
+                                          selected: choice().selected,
+                                          disabled:
+                                            props.disabled === true ||
+                                            props.onChangeModelOption === undefined,
+                                        }}
                                         onPress={() =>
                                           handleModelOptionChange(
                                             scopeKey,
@@ -985,9 +1027,9 @@ export function ModelPicker(props: ModelPickerProps) {
                                           )
                                         }
                                         testID={`model-picker-option-${opt().id}-${String(choice().value)}`}
-                                        class="h-6 flex-row items-center gap-1 rounded-md border px-2 text-xs transition hover:bg-accent/70 active:opacity-80 disabled:opacity-40"
+                                        class="h-6 gap-1 rounded-md px-2 text-xs"
                                         classList={{
-                                          "border-primary/50 bg-accent text-foreground font-medium":
+                                          "border-primary/50 bg-accent font-medium text-foreground":
                                             choice().selected,
                                           "border-border/60 bg-background/60 text-muted-foreground hover:text-foreground":
                                             !choice().selected,
@@ -996,12 +1038,12 @@ export function ModelPicker(props: ModelPickerProps) {
                                         <View class="flex-row items-center gap-1">
                                           <Text class="text-xs">{choice().label}</Text>
                                           <If when={choice().isDefault}>
-                                            <Text
-                                              class="rounded border border-border/60 bg-muted/60 px-1 text-[10px] leading-tight text-muted-foreground"
+                                            <Badge
+                                              variant="outline"
+                                              label="Default"
+                                              class="h-3.5 rounded border-border/60 bg-muted/60 px-1 py-0 text-[10px] font-normal leading-tight text-muted-foreground"
                                               testID={`model-picker-option-default-${opt().id}-${String(choice().value)}`}
-                                            >
-                                              Default
-                                            </Text>
+                                            />
                                           </If>
                                         </View>
                                       </Button>
@@ -1038,13 +1080,18 @@ export function ModelPicker(props: ModelPickerProps) {
                         const active = () => optionsState().legacyEffort?.currentValue === level();
                         return (
                           <Button
-                            selected={active()}
+                            variant={active() ? "secondary" : "ghost"}
+                            size="sm"
                             disabled={props.disabled === true || props.onSelectEffort === undefined}
+                            accessibilityState={{
+                              selected: active(),
+                              disabled: props.disabled === true || props.onSelectEffort === undefined,
+                            }}
                             onPress={() => handleLegacyEffortSelect(scopeKey, level())}
                             testID={`model-picker-effort-${level()}`}
-                            class="h-8 w-full flex-row items-center justify-between rounded-md px-2.5 text-xs transition hover:bg-accent/70 active:opacity-80 disabled:opacity-40"
+                            class="h-7 w-full justify-between rounded-md px-2 text-xs"
                             classList={{
-                              "bg-accent text-foreground font-medium": active(),
+                              "bg-accent font-medium text-foreground": active(),
                               "text-muted-foreground hover:text-foreground": !active(),
                             }}
                           >
@@ -1077,9 +1124,10 @@ export function ModelPicker(props: ModelPickerProps) {
                 </If>
                 <If when={optionsState().savedUnknownOptions.length > 0}>
                   <View
-                    class="shrink-0 gap-0.5 border-t border-border/50 px-1 pt-1.5"
+                    class="shrink-0 gap-0.5 px-1 pt-1"
                     testID="model-picker-saved-options"
                   >
+                    <Separator class="mb-1 bg-border/50" />
                     <Text class="text-[10px] font-medium uppercase tracking-wide text-muted-foreground/80">
                       Saved options
                     </Text>
@@ -1103,33 +1151,22 @@ export function ModelPicker(props: ModelPickerProps) {
               </View>
 
               <If when={showPermissionsSection()}>
-                <View class="shrink-0 gap-1.5 border-t border-border/60 pt-2">
+                <View class="shrink-0 gap-1.5 pt-1">
+                  <Separator class="mb-1 bg-border/60" />
                   <View class="flex-row items-center gap-1 px-1">
                     <UiIcon name="shield" class="size-3 shrink-0 tint-muted-foreground" />
                     <Text class="text-xs font-medium text-muted-foreground">Permissions</Text>
                   </View>
                   <Select
+                    size="sm"
                     items={runtimeSelectItems()}
                     value={props.runtimeMode ?? "approval-required"}
                     disabled={props.disabled === true}
-                    onChange={({ value }) => handleRuntimeModeChange(value)}
+                    onValueChange={({ value }) => handleRuntimeModeChange(value)}
                     accessibilityLabel="Permissions"
-                    trigger={
-                      <View
-                        testID="model-picker-permissions-trigger"
-                        class="h-7 w-full flex-row items-center justify-between gap-1 rounded-md border border-border/70 bg-background/70 px-2 text-xs text-foreground hover:bg-accent/70"
-                      >
-                        <Text class="min-w-0 flex-1 truncate text-xs font-medium">
-                          {runtimeModeLabel(props.runtimeMode ?? "approval-required")}
-                        </Text>
-                        <UiIcon
-                          name="chevronUp"
-                          class="size-3 shrink-0 tint-muted-foreground"
-                        />
-                      </View>
-                    }
-                    popupClass="rounded-lg border border-border/80 bg-popover p-1 text-popover-foreground shadow-md"
-                    itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+                    testID="model-picker-permissions-trigger"
+                    class="h-7 w-full text-xs"
+                    contentClass="rounded-lg border-border/80 bg-popover p-1 text-popover-foreground shadow-md"
                   />
                   <If when={optionsState().runtimeModeSwitchRequiresRestart}>
                     <Text
@@ -1144,6 +1181,7 @@ export function ModelPicker(props: ModelPickerProps) {
             </View>
           </If>
         </View>
+        </DialogContent>
       </Dialog>
     </>
   );
@@ -1165,11 +1203,13 @@ function RailItem(props: {
         />
       </If>
       <Button
-        selected={props.active}
+        variant={props.active ? "secondary" : "ghost"}
+        size="icon-sm"
+        accessibilityState={{ selected: props.active }}
         accessibilityLabel={props.accessibilityLabel}
         onPress={props.onPress}
         testID={props.testID}
-        class="size-8 items-center justify-center rounded-lg transition active:opacity-80"
+        class="size-8 items-center justify-center rounded-lg"
         classList={{
           "bg-background shadow-sm": props.active,
           "hover:bg-accent/60": !props.active,
@@ -1194,7 +1234,7 @@ function ModelListRow(props: {
   return (
     <View
       testID={props.testID}
-      class="h-8 flex-row items-center gap-1 rounded-lg px-1.5 transition"
+      class="h-7 flex-row items-center gap-1 rounded-md px-1.5 transition"
       classList={{
         "bg-accent/80": props.highlighted,
         "bg-accent/50": !props.highlighted && props.active,
@@ -1215,16 +1255,20 @@ function ModelListRow(props: {
           </Text>
         </If>
         <If when={props.entry().unavailable}>
-          <Text class="shrink-0 rounded border border-border/70 bg-muted/60 px-1 py-0.5 text-[10px] font-medium text-muted-foreground">
-            Unavailable
-          </Text>
+          <Badge
+            variant="outline"
+            label="Unavailable"
+            class="h-4 shrink-0 rounded border-border/70 bg-muted/60 px-1 py-0 text-[10px] font-medium text-muted-foreground"
+          />
         </If>
         <View class="flex-1" />
         <If when={props.entry().contextLabel}>
           {(ctx) => (
-            <Text class="shrink-0 rounded bg-muted/70 px-1.5 py-0.5 text-xs font-mono text-muted-foreground">
-              {ctx()}
-            </Text>
+            <Badge
+              variant="secondary"
+              label={ctx()}
+              class="h-4 shrink-0 rounded bg-muted/70 px-1.5 py-0 font-mono text-[10px] font-normal text-muted-foreground"
+            />
           )}
         </If>
         <If when={props.active}>
