@@ -259,9 +259,9 @@ test("extractMarkdownImages ignores fenced code blocks and inline code spans", (
   ]);
 });
 
-test("resolveMarkdownImageTarget allows http(s), safe data URIs, and in-workspace files", () => {
-  const resolveWorkspaceFileUrl = (rel: string) =>
-    `http://127.0.0.1:7319/api/threads/t1/files/raw?path=${encodeURIComponent(rel)}&token=tok`;
+test("resolveMarkdownImageTarget allows http(s), safe data URIs, workspace files, and absolute local files", () => {
+  const resolveWorkspaceFileUrl = (filePath: string) =>
+    `http://127.0.0.1:7319/api/threads/t1/files/raw?path=${encodeURIComponent(filePath)}&token=tok`;
   const opts = { workspaceRoot: "/repo/app", resolveWorkspaceFileUrl };
 
   expect(resolveMarkdownImageTarget("https://example.com/a.png", opts)).toEqual({
@@ -296,9 +296,40 @@ test("resolveMarkdownImageTarget allows http(s), safe data URIs, and in-workspac
     url: "http://127.0.0.1:7319/api/threads/t1/files/raw?path=img%2Fok.webp&token=tok",
   });
 
-  expect(resolveMarkdownImageTarget("file:///etc/passwd", opts).kind).toBe("blocked");
-  expect(resolveMarkdownImageTarget("/other/secret.png", opts).kind).toBe("blocked");
+  // Absolute local & file:// paths outside workspaceRoot resolve via the authenticated raw endpoint.
+  const brainShot =
+    "/home/user/.t3/userdata/providers/antigravity/abc/verify-tooltip.png";
+  expect(resolveMarkdownImageTarget(brainShot, opts)).toEqual({
+    kind: "workspace",
+    path: brainShot,
+    url: `http://127.0.0.1:7319/api/threads/t1/files/raw?path=${encodeURIComponent(brainShot)}&token=tok`,
+  });
+  expect(resolveMarkdownImageTarget(`file://${brainShot}`, opts)).toEqual({
+    kind: "workspace",
+    path: brainShot,
+    url: `http://127.0.0.1:7319/api/threads/t1/files/raw?path=${encodeURIComponent(brainShot)}&token=tok`,
+  });
+  expect(resolveMarkdownImageTarget("file://localhost/tmp/artifact%201.png", opts)).toEqual({
+    kind: "workspace",
+    path: "/tmp/artifact 1.png",
+    url: `http://127.0.0.1:7319/api/threads/t1/files/raw?path=${encodeURIComponent("/tmp/artifact 1.png")}&token=tok`,
+  });
+  expect(resolveMarkdownImageTarget("/tmp/shot.png", { resolveWorkspaceFileUrl })).toEqual({
+    kind: "workspace",
+    path: "/tmp/shot.png",
+    url: `http://127.0.0.1:7319/api/threads/t1/files/raw?path=${encodeURIComponent("/tmp/shot.png")}&token=tok`,
+  });
+
+  // Traversal, UNC/network paths, and non-local file:// authorities remain blocked.
   expect(resolveMarkdownImageTarget("../../escape.png", opts).kind).toBe("blocked");
+  expect(resolveMarkdownImageTarget("/tmp/../etc/passwd", opts).kind).toBe("blocked");
+  expect(resolveMarkdownImageTarget("file:///tmp/../secret.png", opts).kind).toBe("blocked");
+  expect(resolveMarkdownImageTarget("//server/share/shot.png", opts).kind).toBe("blocked");
+  expect(resolveMarkdownImageTarget("\\\\server\\share\\shot.png", opts).kind).toBe("blocked");
+  expect(resolveMarkdownImageTarget("file://evil.example/share/shot.png", opts).kind).toBe(
+    "blocked",
+  );
+  expect(resolveMarkdownImageTarget("file:////server/share/shot.png", opts).kind).toBe("blocked");
 });
 
 test("AttachmentPreviewDialog helpers escape HTML, build players, decode text, and parse CSV/TSV", () => {

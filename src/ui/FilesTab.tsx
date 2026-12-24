@@ -2226,7 +2226,7 @@ export function FilesTab(props: FilesTabProps) {
   const resolveMarkdownImage = (target: string) => {
     const file = openedFile();
     const isDirect =
-      /^(?:https?:|data:|blob:|javascript:|vbscript:)/i.test(target.trim());
+      /^(?:https?:|data:|blob:|javascript:|vbscript:|file:)/i.test(target.trim());
     const resolvedTarget =
       !isDirect && file !== null
         ? resolveMarkdownRelativePath(file.path, target) ?? target
