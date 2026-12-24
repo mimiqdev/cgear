@@ -1,5 +1,29 @@
 import { cleanup, computed, effect, Scroll, signal, Text, untracked, View } from "nsh";
-import { Button, Input, Select } from "nsh/base";
+import { Button as BaseButton } from "nsh/base";
+import {
+  Button,
+  Card,
+  CardContent,
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+  Empty,
+  EmptyContent,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+  Select,
+  Separator,
+  Spinner,
+  Tabs,
+  TabsList,
+  TabsTrigger,
+  Textarea,
+  Tooltip,
+  TooltipContent,
+  toast,
+} from "nsh-shadcn";
 
 import type {
   CiCheckStatus,
@@ -18,7 +42,7 @@ import type {
 import { UiIcon, UiIconButton } from "./icons";
 import { describeError, type Tone } from "./logic";
 import { TimelineMarkdown } from "./MarkdownExtensions";
-import { SelectTrigger, UiBadge, UiButton, UiErrorBanner } from "./primitives";
+import { UiBadge, UiErrorBanner } from "./primitives";
 import { PullRequestActivityList } from "./PullRequestActivityList";
 import { PullRequestCodeTab } from "./PullRequestCodeTab";
 import { PullRequestDiscussions } from "./PullRequestDiscussions";
@@ -190,13 +214,6 @@ function checksStatusLineText(pr: PullRequestInfo): string {
   if (pr.checksPassed > 0) return `${pr.checksPassed} passed`;
   if (pr.checks.length > 0) return `${pr.checks.length} checks`;
   return "No checks";
-}
-
-function segmentedTabClass(active: boolean): Record<string, boolean> {
-  return {
-    "bg-background text-foreground shadow-sm": active,
-    "bg-transparent text-muted-foreground hover:text-foreground": !active,
-  };
 }
 
 export function PullRequestPanel(props: PullRequestPanelProps) {
@@ -418,7 +435,9 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
           repository: target.repository,
           number: target.number,
         });
-        prActionFeedback.set({ ok: true, message: `Stopped watching #${target.number}.` });
+        const message = `Stopped watching #${target.number}.`;
+        prActionFeedback.set({ ok: true, message });
+        toast.success(message);
       } else {
         await props.registry.watchThreadPullRequest(envId, threadId, {
           url: target.url,
@@ -426,11 +445,15 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
           number: target.number,
           until: "checks",
         });
-        prActionFeedback.set({ ok: true, message: `Watching #${target.number} for changes.` });
+        const message = `Watching #${target.number} for changes.`;
+        prActionFeedback.set({ ok: true, message });
+        toast.success(message);
       }
       await loadLinkedPullRequests();
     } catch (err) {
-      prActionError.set(describeError(err));
+      const message = describeError(err);
+      prActionError.set(message);
+      toast.error(message);
     } finally {
       if (watchBusyKey() === key) watchBusyKey.set(null);
     }
@@ -469,14 +492,17 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
       if (generation !== prGeneration) return;
       reviewBody.set("");
       reviewFormOpen.set(false);
-      prActionFeedback.set({
-        ok: true,
-        message: verdict === "request-changes" ? "Changes requested." : "Review submitted.",
-      });
+      const message = verdict === "request-changes" ? "Changes requested." : "Review submitted.";
+      prActionFeedback.set({ ok: true, message });
+      toast.success(message);
       activityRevision.set(activityRevision() + 1);
       await loadLinkedPullRequests();
     } catch (err) {
-      if (generation === prGeneration) prActionError.set(describeError(err));
+      if (generation === prGeneration) {
+        const message = describeError(err);
+        prActionError.set(message);
+        toast.error(message);
+      }
     } finally {
       if (generation === prGeneration) reviewSubmitting.set(false);
     }
@@ -512,9 +538,14 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
       commentBody.set("");
       commentFormOpen.set(false);
       prActionFeedback.set({ ok: true, message: "Comment posted." });
+      toast.success("Comment posted.");
       activityRevision.set(activityRevision() + 1);
     } catch (err) {
-      if (generation === prGeneration) prActionError.set(describeError(err));
+      if (generation === prGeneration) {
+        const message = describeError(err);
+        prActionError.set(message);
+        toast.error(message);
+      }
     } finally {
       if (generation === prGeneration) commentSubmitting.set(false);
     }
@@ -558,14 +589,17 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
         ...(pr.headSha ? { expectedHeadSha: pr.headSha } : {}),
       });
       if (generation !== prGeneration) return;
-      prActionFeedback.set({
-        ok: true,
-        message: result.note ?? `Merged #${pr.number} (${mergeMethodLabel(mergeMethod())}).`,
-      });
+      const message = result.note ?? `Merged #${pr.number} (${mergeMethodLabel(mergeMethod())}).`;
+      prActionFeedback.set({ ok: true, message });
+      toast.success(message);
       activityRevision.set(activityRevision() + 1);
       await loadLinkedPullRequests();
     } catch (err) {
-      if (generation === prGeneration) prActionError.set(describeError(err));
+      if (generation === prGeneration) {
+        const message = describeError(err);
+        prActionError.set(message);
+        toast.error(message);
+      }
     } finally {
       if (generation === prGeneration) mergeBusy.set(false);
     }
@@ -629,12 +663,15 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
     prActionError.set(null);
     try {
       await props.registry.fastForwardReview(env, tid, target);
+      toast.success("Worktree fast-forwarded to PR head.");
     } catch (err) {
       if (
         generation === prGeneration &&
         reviewTarget()?.target.headSha === target.target.headSha
       ) {
-        prActionError.set(describeError(err));
+        const message = describeError(err);
+        prActionError.set(message);
+        toast.error(message);
       }
     } finally {
       if (generation === prGeneration) updatingReview.set(false);
@@ -694,13 +731,15 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
         ...(failing?.runId ? { runId: failing.runId } : {}),
       });
       if (generation !== prGeneration) return;
-      ciRerunFeedback.set({
-        ok: result.ok,
-        message: result.summary || (result.ok ? "Triggered CI rerun." : "CI rerun failed."),
-      });
+      const message = result.summary || (result.ok ? "Triggered CI rerun." : "CI rerun failed.");
+      ciRerunFeedback.set({ ok: result.ok, message });
+      if (result.ok) toast.success(message);
+      else toast.error(message);
     } catch (err) {
       if (generation !== prGeneration) return;
-      ciRerunFeedback.set({ ok: false, message: describeError(err) });
+      const message = describeError(err);
+      ciRerunFeedback.set({ ok: false, message });
+      toast.error(message);
     } finally {
       if (generation === prGeneration) ciRerunBusy.set(false);
     }
@@ -712,9 +751,9 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
       <If when={linkedPullRequests().length > 0}>
         <View
           testID="pr-linked-list"
-          class="shrink-0 flex-row flex-wrap items-center gap-1.5 border-b border-border/60 bg-muted/20 px-4 py-2"
+          class="shrink-0 flex-row flex-wrap items-center gap-1.5 border-b border-border/60 bg-muted/20 px-3 py-1.5"
         >
-          <Text class="shrink-0 text-xs font-medium text-muted-foreground">Linked</Text>
+          <Text class="shrink-0 text-[11px] font-medium text-muted-foreground">Linked</Text>
           <Each of={linkedPullRequests()} key={(link) => `${link.host}/${link.repository}#${link.number}`}>
             {(link) => {
               const watching = () => Boolean(link().watch);
@@ -723,9 +762,9 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
               return (
                 <View
                   testID={`pr-linked-pill-${link().number}`}
-                  class="flex-row items-center gap-1.5 rounded-full border border-border/70 bg-background px-2 py-0.5"
+                  class="flex-row items-center gap-1 rounded-full border border-border/70 bg-background px-2 py-0.5"
                 >
-                  <Button
+                  <BaseButton
                     onPress={() => openExternalUrl(link().url)}
                     accessibilityLabel={`Open linked pull request #${link().number}`}
                     class="flex-row items-center gap-1"
@@ -733,7 +772,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                     <Text class="text-xs font-mono font-medium text-foreground">
                       {`#${link().number}`}
                     </Text>
-                  </Button>
+                  </BaseButton>
                   <If when={watchLabel()}>
                     {(label) => (
                       <UiBadge
@@ -743,13 +782,13 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                       />
                     )}
                   </If>
-                  <UiButton
+                  <Button
                     size="xs"
                     variant="ghost"
                     label={watching() ? "Unwatch" : "Watch"}
-                    busy={watchBusyKey() === key()}
                     disabled={isArchived() || watchBusyKey() !== null}
                     testID={`pr-watch-toggle-${link().number}`}
+                    class="h-5 px-1.5 text-[11px]"
                     onPress={() =>
                       void toggleWatch({
                         number: link().number,
@@ -758,7 +797,11 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                         watching: watching(),
                       })
                     }
-                  />
+                  >
+                    <If when={watchBusyKey() === key()}>
+                      <Spinner class="size-2.5" accessibilityLabel="Updating watch state" />
+                    </If>
+                  </Button>
                 </View>
               );
             }}
@@ -786,12 +829,12 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
           return (
             <View class="flex-1 min-h-0 flex-col">
               {/* Header (PullRequestDetailHeaderBody style) */}
-              <View class="shrink-0 gap-2 px-4 pt-3 pb-3">
+              <View class="shrink-0 gap-1.5 px-3 pt-2.5 pb-2">
                 <View class="flex-row items-center justify-between gap-2">
                   <View class="flex-1 min-w-0 flex-row flex-wrap items-center gap-1.5">
                     <UiIcon
                       name="gitPullRequest"
-                      class="size-4 shrink-0 tint-muted-foreground"
+                      class="size-3.5 shrink-0 tint-muted-foreground"
                     />
                     <UiBadge label={stateBadge().label} tone={stateBadge().tone} />
                     <Text class="shrink-0 text-xs font-mono font-medium text-muted-foreground">
@@ -806,103 +849,127 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                       )}
                     </If>
                   </View>
-                  <View class="shrink-0 flex-row items-center gap-1">
-                    <UiIconButton
-                      icon={activeWatching() ? "eyeOff" : "eye"}
-                      size="sm"
-                      active={activeWatching()}
-                      disabled={isArchived() || watchBusyKey() !== null}
-                      accessibilityLabel={
-                        activeWatching() ? "Stop watching pull request" : "Watch pull request"
+                  <View class="shrink-0 flex-row items-center gap-0.5">
+                    <Tooltip
+                      trigger={
+                        <UiIconButton
+                          icon={activeWatching() ? "eyeOff" : "eye"}
+                          size="xs"
+                          active={activeWatching()}
+                          disabled={isArchived() || watchBusyKey() !== null}
+                          accessibilityLabel={
+                            activeWatching() ? "Stop watching pull request" : "Watch pull request"
+                          }
+                          onPress={() =>
+                            void toggleWatch({
+                              number: pr().number,
+                              url: pr().url,
+                              repository: pr().repo,
+                              watching: activeWatching(),
+                            })
+                          }
+                          testID="pr-header-watch-toggle"
+                        />
                       }
-                      onPress={() =>
-                        void toggleWatch({
-                          number: pr().number,
-                          url: pr().url,
-                          repository: pr().repo,
-                          watching: activeWatching(),
-                        })
+                    >
+                      <TooltipContent text={activeWatching() ? "Stop watching" : "Watch PR"} />
+                    </Tooltip>
+                    <Tooltip
+                      trigger={
+                        <UiIconButton
+                          icon="externalLink"
+                          size="xs"
+                          accessibilityLabel="Open pull request in browser"
+                          onPress={() => openExternalUrl(pr().url)}
+                          testID="pr-open-browser"
+                        />
                       }
-                      testID="pr-header-watch-toggle"
-                    />
-                    <UiIconButton
-                      icon="externalLink"
-                      size="sm"
-                      accessibilityLabel="Open pull request in browser"
-                      onPress={() => openExternalUrl(pr().url)}
-                      testID="pr-open-browser"
-                    />
-                    <UiIconButton
-                      icon="refresh"
-                      size="sm"
-                      disabled={prRefreshing()}
-                      accessibilityLabel="Refresh pull request"
-                      onPress={() => void refreshPullRequest(true)}
-                      testID="pr-refresh"
-                    />
+                    >
+                      <TooltipContent text="Open in browser" />
+                    </Tooltip>
+                    <Tooltip
+                      trigger={
+                        <UiIconButton
+                          icon="refresh"
+                          size="xs"
+                          disabled={prRefreshing()}
+                          accessibilityLabel="Refresh pull request"
+                          onPress={() => void refreshPullRequest(true)}
+                          testID="pr-refresh"
+                        />
+                      }
+                    >
+                      <TooltipContent text="Refresh PR" />
+                    </Tooltip>
                   </View>
                 </View>
 
-                <Text class="text-base font-semibold leading-snug text-foreground select-text">
+                <Text class="text-sm font-semibold leading-snug text-foreground select-text">
                   {pr().title}
                 </Text>
 
-                <View class="flex-row flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+                <View class="flex-row flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
                   <If when={Boolean(pr().author)}>
                     <Text class="text-xs font-medium text-foreground/85">
                       {`@${pr().author}`}
                     </Text>
                   </If>
                   <If when={updatedLabel() !== ""}>
-                    <Text class="text-xs text-muted-foreground">
+                    <Text class="text-[11px] text-muted-foreground">
                       {`updated ${updatedLabel()}`}
                     </Text>
                   </If>
-                  <Text class="text-xs text-muted-foreground">
+                  <Text class="text-[11px] text-muted-foreground">
                     {`${pr().forge} · ${pr().repo}`}
                   </Text>
                   <If when={pr().isCrossRepository === true}>
                     <Text
                       testID="pr-source-repository"
-                      class="min-w-0 truncate text-xs text-muted-foreground"
+                      class="min-w-0 truncate text-[11px] text-muted-foreground"
                     >
                       {`Fork · ${pr().headRepositoryNameWithOwner ?? pr().headRepositoryOwnerLogin ?? "Source unavailable"}`}
                     </Text>
                   </If>
                   <If when={pr().headSha}>
                     {(sha) => (
-                      <Text
-                        testID="pr-head-sha"
-                        class="text-xs font-mono text-muted-foreground"
-                        accessibilityLabel={`Pull request head ${sha()}`}
+                      <Tooltip
+                        trigger={
+                          <Text
+                            testID="pr-head-sha"
+                            class="text-[11px] font-mono text-muted-foreground select-text"
+                            accessibilityLabel={`Pull request head ${sha()}`}
+                          >
+                            {sha().slice(0, 8)}
+                          </Text>
+                        }
                       >
-                        {sha().slice(0, 8)}
-                      </Text>
+                        <TooltipContent text={sha()} />
+                      </Tooltip>
                     )}
                   </If>
                 </View>
 
-                <View class="mt-1 flex-row flex-wrap items-center justify-between gap-2">
+                <View class="mt-0.5 flex-row flex-wrap items-center justify-between gap-2">
                   <Text
-                    class="flex-1 min-w-0 truncate text-xs font-mono text-muted-foreground"
+                    class="flex-1 min-w-0 truncate text-[11px] font-mono text-muted-foreground"
                     accessibilityLabel={`${pr().baseBranch} receives changes from ${pr().headBranch}`}
                   >
                     {`${pr().baseBranch} ← ${pr().headBranch}`}
                   </Text>
                   <If when={hasDiffStat()}>
-                    <View class="shrink-0 flex-row items-center gap-2">
+                    <View class="shrink-0 flex-row items-center gap-1.5">
                       <If when={pr().changedFiles !== undefined}>
-                        <Text class="text-xs text-muted-foreground tabular-nums">
+                        <Text class="text-[11px] text-muted-foreground tabular-nums">
                           {`${pr().changedFiles} ${pr().changedFiles === 1 ? "file" : "files"}`}
                         </Text>
                       </If>
                       <If when={pr().additions !== undefined}>
-                        <Text class="text-xs font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                        <Text class="text-[11px] font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
                           {`+${pr().additions}`}
                         </Text>
                       </If>
                       <If when={pr().deletions !== undefined}>
-                        <Text class="text-xs font-mono tabular-nums text-rose-600 dark:text-rose-400">
+                        <Text class="text-[11px] font-mono tabular-nums text-rose-600 dark:text-rose-400">
                           {`-${pr().deletions}`}
                         </Text>
                       </If>
@@ -913,7 +980,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
 
               <If when={reviewTarget()}>
                 {(review) => (
-                  <View class="shrink-0 flex-row items-center gap-2 border-t border-border/60 px-4 py-2">
+                  <View class="shrink-0 flex-row items-center gap-2 border-t border-border/60 px-3 py-1.5">
                     <Text
                       role="status"
                       testID="pr-review-local"
@@ -924,20 +991,24 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                         : `Worktree ${review().localSha.slice(0, 10)} → ${review().target.headSha.slice(0, 10)}`}
                     </Text>
                     <If when={review().localSha !== review().target.headSha}>
-                      <UiButton
+                      <Button
                         size="xs"
                         variant="secondary"
                         label="Fast-forward worktree"
                         testID="pr-fast-forward"
-                        busy={updatingReview()}
                         disabled={
                           updatingReview() ||
                           prRefreshing() ||
                           !!activeThread()?.activeRunId ||
                           isArchived()
                         }
+                        class="h-6 px-2 text-xs"
                         onPress={() => void updateReview()}
-                      />
+                      >
+                        <If when={updatingReview()}>
+                          <Spinner class="size-3" accessibilityLabel="Fast-forwarding worktree" />
+                        </If>
+                      </Button>
                     </If>
                   </View>
                 )}
@@ -946,17 +1017,18 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
               <If when={unseenHead()}>
                 <View
                   testID="pr-new-head"
-                  class="shrink-0 flex-row items-center gap-2 border-t border-border/60 bg-muted/30 px-4 py-2"
+                  class="shrink-0 flex-row items-center gap-2 border-t border-border/60 bg-muted/30 px-3 py-1.5"
                 >
                   <Text role="status" class="flex-1 min-w-0 text-xs text-muted-foreground">
                     New commits available
                   </Text>
-                  <UiButton
+                  <Button
                     size="xs"
                     variant="secondary"
                     label="Load new commits"
                     testID="pr-load-head"
                     disabled={prRefreshing()}
+                    class="h-6 px-2 text-xs"
                     onPress={() => void refreshPullRequest(true)}
                   />
                 </View>
@@ -965,41 +1037,43 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
               {/* Remote PR Actions bar: Review, Comment, Merge */}
               <View
                 testID="pr-actions-section"
-                class="shrink-0 gap-2 border-t border-border/60 px-4 py-2"
+                class="shrink-0 gap-1.5 border-t border-border/60 px-3 py-1.5"
               >
-                <View class="flex-row flex-wrap items-center justify-between gap-2">
-                  <View class="flex-row items-center gap-1.5">
-                    <UiButton
+                <View class="flex-row flex-wrap items-center justify-between gap-1.5">
+                  <View class="flex-row items-center gap-1">
+                    <Button
                       size="xs"
-                      variant={reviewFormOpen() ? "primary" : "secondary"}
+                      variant={reviewFormOpen() ? "default" : "outline"}
                       label="Review"
                       disabled={isArchived()}
                       testID="pr-review-toggle"
+                      class="h-6 px-2 text-xs"
                       onPress={() => {
                         const nextOpen = !reviewFormOpen();
                         reviewFormOpen.set(nextOpen);
                         if (nextOpen) commentFormOpen.set(false);
                       }}
                     />
-                    <UiButton
+                    <Button
                       size="xs"
-                      variant={commentFormOpen() ? "primary" : "secondary"}
+                      variant={commentFormOpen() ? "default" : "outline"}
                       label="Comment"
                       disabled={isArchived()}
                       testID="pr-comment-toggle"
+                      class="h-6 px-2 text-xs"
                       onPress={() => {
                         const nextOpen = !commentFormOpen();
                         commentFormOpen.set(nextOpen);
                         if (nextOpen) reviewFormOpen.set(false);
                       }}
                     />
-                    <UiButton
+                    <Button
                       size="xs"
                       variant="ghost"
                       label={activeWatching() ? "Unwatch" : "Watch"}
-                      busy={watchBusyKey() === activeWatchKey()}
                       disabled={isArchived() || watchBusyKey() !== null}
                       testID="pr-actions-watch-toggle"
+                      class="h-6 px-2 text-xs"
                       onPress={() =>
                         void toggleWatch({
                           number: pr().number,
@@ -1008,15 +1082,20 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                           watching: activeWatching(),
                         })
                       }
-                    />
+                    >
+                      <If when={watchBusyKey() === activeWatchKey()}>
+                        <Spinner class="size-3" accessibilityLabel="Updating watch state" />
+                      </If>
+                    </Button>
                   </View>
                   <View class="flex-row items-center gap-1.5">
                     <View testID="pr-merge-method">
                       <Select
+                        size="sm"
                         items={MERGE_METHOD_ITEMS}
                         value={mergeMethod()}
                         disabled={!canMerge()}
-                        onChange={({ value }) => {
+                        onValueChange={({ value }) => {
                           if (value === "squash" || value === "merge" || value === "rebase") {
                             mergeMethod.set(value);
                             mergeConfirmArmed.set(false);
@@ -1024,20 +1103,12 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                           }
                         }}
                         accessibilityLabel="Merge method"
-                        trigger={
-                          <SelectTrigger
-                            label={mergeMethodLabel(mergeMethod())}
-                            minWidth={74}
-                            maxWidth={110}
-                          />
-                        }
-                        popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
-                        itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+                        class="h-6 w-24 text-xs"
                       />
                     </View>
-                    <UiButton
+                    <Button
                       size="xs"
-                      variant={mergeConfirmArmed() ? "danger" : "primary"}
+                      variant={mergeConfirmArmed() ? "destructive" : "default"}
                       label={
                         mergeBusy()
                           ? "Merging…"
@@ -1047,110 +1118,125 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                               ? "Merged"
                               : "Merge"
                       }
-                      busy={mergeBusy()}
                       disabled={!canMerge()}
                       testID="pr-merge-submit"
+                      class="h-6 px-2.5 text-xs"
                       onPress={() => void triggerMerge()}
-                    />
+                    >
+                      <If when={mergeBusy()}>
+                        <Spinner class="size-3" accessibilityLabel="Merging pull request" />
+                      </If>
+                    </Button>
                   </View>
                 </View>
 
                 <If when={reviewFormOpen()}>
-                  <View
+                  <Card
                     testID="pr-review-form"
-                    class="gap-2 rounded-lg border border-border/60 bg-muted/25 p-2.5"
+                    class="gap-0 rounded-lg border-border/60 bg-muted/25 py-0 shadow-none"
                   >
-                    <View class="flex-row flex-wrap items-center gap-1">
-                      <Each of={REVIEW_VERDICT_OPTIONS} key={(opt) => opt.value}>
-                        {(opt) => (
-                          <UiButton
-                            size="xs"
-                            variant={reviewVerdict() === opt().value ? "primary" : "secondary"}
-                            label={opt().label}
-                            disabled={
-                              reviewSubmitting() ||
-                              (opt().value === "approve" && !pr().headSha)
-                            }
-                            testID={`pr-review-verdict-${opt().value}`}
-                            onPress={() => reviewVerdict.set(opt().value)}
-                          />
-                        )}
-                      </Each>
-                    </View>
-                    <Input
-                      testID="pr-review-body"
-                      value={reviewBody()}
-                      onChange={({ value }) => reviewBody.set(value)}
-                      placeholder={
-                        reviewVerdict() === "approve"
-                          ? "Summarize your review (optional)"
-                          : "Summarize your review"
-                      }
-                      multiline
-                      submitBehavior="newline"
-                      disabled={reviewSubmitting()}
-                      class="w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
-                    />
-                    <View class="flex-row items-center justify-end gap-1.5">
-                      <UiButton
-                        size="xs"
-                        variant="ghost"
-                        label="Cancel"
-                        disabled={reviewSubmitting()}
-                        onPress={() => reviewFormOpen.set(false)}
-                      />
-                      <UiButton
-                        size="xs"
-                        variant="primary"
-                        label={reviewSubmitting() ? "Submitting…" : "Submit review"}
-                        busy={reviewSubmitting()}
-                        disabled={
-                          reviewSubmitting() ||
-                          (reviewVerdict() === "approve"
-                            ? !pr().headSha
-                            : reviewBody().trim() === "")
+                    <CardContent class="gap-2 p-2">
+                      <View class="flex-row flex-wrap items-center gap-1">
+                        <Each of={REVIEW_VERDICT_OPTIONS} key={(opt) => opt.value}>
+                          {(opt) => (
+                            <Button
+                              size="xs"
+                              variant={reviewVerdict() === opt().value ? "default" : "outline"}
+                              label={opt().label}
+                              disabled={
+                                reviewSubmitting() ||
+                                (opt().value === "approve" && !pr().headSha)
+                              }
+                              testID={`pr-review-verdict-${opt().value}`}
+                              class="h-6 px-2 text-xs"
+                              onPress={() => reviewVerdict.set(opt().value)}
+                            />
+                          )}
+                        </Each>
+                      </View>
+                      <Textarea
+                        testID="pr-review-body"
+                        value={reviewBody()}
+                        onChange={({ value }) => reviewBody.set(value)}
+                        placeholder={
+                          reviewVerdict() === "approve"
+                            ? "Summarize your review (optional)"
+                            : "Summarize your review"
                         }
-                        testID="pr-review-submit"
-                        onPress={() => void submitReview()}
+                        disabled={reviewSubmitting()}
+                        class="min-h-14 w-full rounded-md border border-input bg-background px-2 py-1.5 text-xs text-foreground placeholder:text-muted-foreground"
                       />
-                    </View>
-                  </View>
+                      <View class="flex-row items-center justify-end gap-1.5">
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          label="Cancel"
+                          disabled={reviewSubmitting()}
+                          class="h-6 px-2 text-xs"
+                          onPress={() => reviewFormOpen.set(false)}
+                        />
+                        <Button
+                          size="xs"
+                          variant="default"
+                          label={reviewSubmitting() ? "Submitting…" : "Submit review"}
+                          disabled={
+                            reviewSubmitting() ||
+                            (reviewVerdict() === "approve"
+                              ? !pr().headSha
+                              : reviewBody().trim() === "")
+                          }
+                          testID="pr-review-submit"
+                          class="h-6 px-2.5 text-xs"
+                          onPress={() => void submitReview()}
+                        >
+                          <If when={reviewSubmitting()}>
+                            <Spinner class="size-3" accessibilityLabel="Submitting review" />
+                          </If>
+                        </Button>
+                      </View>
+                    </CardContent>
+                  </Card>
                 </If>
 
                 <If when={commentFormOpen()}>
-                  <View
+                  <Card
                     testID="pr-comment-form"
-                    class="gap-2 rounded-lg border border-border/60 bg-muted/25 p-2.5"
+                    class="gap-0 rounded-lg border-border/60 bg-muted/25 py-0 shadow-none"
                   >
-                    <Input
-                      testID="pr-comment-body"
-                      value={commentBody()}
-                      onChange={({ value }) => commentBody.set(value)}
-                      placeholder="Leave a comment…"
-                      multiline
-                      submitBehavior="newline"
-                      disabled={commentSubmitting()}
-                      class="w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
-                    />
-                    <View class="flex-row items-center justify-end gap-1.5">
-                      <UiButton
-                        size="xs"
-                        variant="ghost"
-                        label="Cancel"
+                    <CardContent class="gap-2 p-2">
+                      <Textarea
+                        testID="pr-comment-body"
+                        value={commentBody()}
+                        onChange={({ value }) => commentBody.set(value)}
+                        placeholder="Leave a comment…"
                         disabled={commentSubmitting()}
-                        onPress={() => commentFormOpen.set(false)}
+                        class="min-h-14 w-full rounded-md border border-input bg-background px-2 py-1.5 text-xs text-foreground placeholder:text-muted-foreground"
                       />
-                      <UiButton
-                        size="xs"
-                        variant="primary"
-                        label={commentSubmitting() ? "Posting…" : "Post comment"}
-                        busy={commentSubmitting()}
-                        disabled={commentSubmitting() || commentBody().trim() === ""}
-                        testID="pr-comment-submit"
-                        onPress={() => void submitComment()}
-                      />
-                    </View>
-                  </View>
+                      <View class="flex-row items-center justify-end gap-1.5">
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          label="Cancel"
+                          disabled={commentSubmitting()}
+                          class="h-6 px-2 text-xs"
+                          onPress={() => commentFormOpen.set(false)}
+                        />
+                        <Button
+                          size="xs"
+                          variant="default"
+                          label={commentSubmitting() ? "Posting…" : "Post comment"}
+                          disabled={commentSubmitting() || commentBody().trim() === ""}
+                          testID="pr-comment-submit"
+                          class="h-6 px-2.5 text-xs"
+                          onPress={() => void submitComment()}
+                        >
+                          <If when={commentSubmitting()}>
+                            <Spinner class="size-3" accessibilityLabel="Posting comment" />
+                          </If>
+                        </Button>
+                      </View>
+                    </CardContent>
+                  </Card>
                 </If>
               </View>
 
@@ -1161,7 +1247,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                   ciRerunFeedback() !== null
                 }
               >
-                <View class="shrink-0 gap-2 border-t border-border/60 px-4 py-2">
+                <View class="shrink-0 gap-1.5 border-t border-border/60 px-3 py-1.5">
                   <UiErrorBanner message={prActionError()} />
                   <If when={prActionFeedback()}>
                     {(fb) => (
@@ -1182,52 +1268,51 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                 </View>
               </If>
 
-              {/* T3 Segmented Tab Bar (PullRequestDetailTabBar style) */}
-              <View class="shrink-0 flex-row flex-wrap items-center justify-between gap-2 border-y border-border/60 px-4 py-2">
-                <View class="flex-row flex-wrap items-center gap-0.5 rounded-lg bg-muted/60 p-0.5">
-                  <Button
-                    testID="pr-tab-summary"
-                    selected={effectiveMainTab() === "summary"}
-                    onPress={() => {
-                      mainTab.set("summary");
+              {/* T3 Line Tab Bar (PullRequestDetailTabBar style) */}
+              <View class="shrink-0 flex-row items-center justify-between gap-2 border-y border-border/60 px-3">
+                <Tabs
+                  value={effectiveMainTab() === "checks" ? "" : effectiveMainTab()}
+                  onValueChange={({ value }) => {
+                    if (value === "summary" || value === "code" || value === "artifacts") {
+                      mainTab.set(value);
                       ciLogsOpen.set(false);
-                    }}
-                    class="h-6 flex-row items-center justify-center rounded-md px-2.5 text-xs font-medium transition"
-                    classList={segmentedTabClass(effectiveMainTab() === "summary")}
+                    }
+                  }}
+                  class="min-w-0 flex-1"
+                >
+                  <TabsList
+                    variant="line"
+                    accessibilityLabel="Pull request sections"
+                    class="h-8 gap-1 bg-transparent p-0"
                   >
-                    <Text class="text-xs font-medium">Summary</Text>
-                  </Button>
-                  <Button
-                    testID="pr-tab-code"
-                    selected={effectiveMainTab() === "code"}
-                    onPress={() => {
-                      mainTab.set("code");
-                      ciLogsOpen.set(false);
-                    }}
-                    class="h-6 flex-row items-center justify-center rounded-md px-2.5 text-xs font-medium transition"
-                    classList={segmentedTabClass(effectiveMainTab() === "code")}
-                  >
-                    <Text class="text-xs font-medium tabular-nums">{codeTabLabel()}</Text>
-                  </Button>
-                  <If when={artifactsAvailable()}>
-                    <Button
-                      testID="pr-tab-artifacts"
-                      selected={effectiveMainTab() === "artifacts"}
-                      onPress={() => {
-                        mainTab.set("artifacts");
-                        ciLogsOpen.set(false);
-                      }}
-                      class="h-6 flex-row items-center justify-center rounded-md px-2.5 text-xs font-medium transition"
-                      classList={segmentedTabClass(effectiveMainTab() === "artifacts")}
-                    >
-                      <Text class="text-xs font-medium">Artifacts</Text>
-                    </Button>
-                  </If>
-                </View>
+                    <TabsTrigger
+                      value="summary"
+                      label="Summary"
+                      testID="pr-tab-summary"
+                      class="h-8 px-2 text-xs"
+                    />
+                    <TabsTrigger
+                      value="code"
+                      label={codeTabLabel()}
+                      testID="pr-tab-code"
+                      class="h-8 px-2 text-xs tabular-nums"
+                    />
+                    <If when={artifactsAvailable()}>
+                      <TabsTrigger
+                        value="artifacts"
+                        label="Artifacts"
+                        testID="pr-tab-artifacts"
+                        class="h-8 px-2 text-xs"
+                      />
+                    </If>
+                  </TabsList>
+                </Tabs>
 
                 <Button
+                  size="xs"
+                  variant={effectiveMainTab() === "checks" ? "secondary" : "ghost"}
                   testID="pr-tab-checks"
-                  selected={effectiveMainTab() === "checks"}
+                  accessibilityState={{ selected: effectiveMainTab() === "checks" }}
                   accessibilityLabel={`Checks: ${checksLabel()}`}
                   onPress={() => {
                     if (effectiveMainTab() === "checks") {
@@ -1237,11 +1322,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                       mainTab.set("checks");
                     }
                   }}
-                  class="h-6 flex-row items-center gap-1.5 rounded-md px-2 text-xs transition hover:bg-accent/70"
-                  classList={{
-                    "bg-accent/80 text-foreground": effectiveMainTab() === "checks",
-                    "text-muted-foreground": effectiveMainTab() !== "checks",
-                  }}
+                  class="h-6 shrink-0 gap-1.5 px-2 text-xs"
                 >
                   <View
                     class="size-2 shrink-0 rounded-full"
@@ -1252,78 +1333,91 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
               </View>
 
               {/* Tab Content */}
-              <View class="flex-1 min-h-0 flex-col px-4 py-3">
+              <View class="flex-1 min-h-0 flex-col px-3 py-2">
                 <If when={effectiveMainTab() === "summary"}>
-                  <View class="flex-1 min-h-0 flex-col gap-3">
+                  <View class="flex-1 min-h-0 flex-col gap-2">
                     {/* PR Description card */}
-                    <View
+                    <Card
                       testID="pr-summary-body"
-                      class="shrink-0 overflow-hidden rounded-lg border border-border/60 bg-background/60"
+                      class="shrink-0 gap-0 overflow-hidden rounded-lg border-border/60 bg-background/60 py-0 shadow-none"
                     >
-                      <Button
-                        onPress={() => descriptionOpen.set(!descriptionOpen())}
-                        class="w-full flex-row items-center justify-between gap-2 bg-muted/25 px-3 py-1.5 transition hover:bg-muted/45"
+                      <Collapsible
+                        open={descriptionOpen()}
+                        onOpenChange={({ open }) => descriptionOpen.set(open)}
                       >
-                        <View class="flex-row items-center gap-1.5">
-                          <UiIcon
-                            name={descriptionOpen() ? "chevronDown" : "chevronRight"}
-                            class="size-3 shrink-0 tint-muted-foreground"
-                          />
-                          <Text class="text-xs font-medium text-muted-foreground">Description</Text>
-                        </View>
-                      </Button>
-                      <If when={descriptionOpen()}>
-                        <Scroll
-                          class="border-t border-border/50"
-                          style={{ maxHeight: 220 }}
-                          contentClass="px-3 py-2.5"
-                        >
-                          <If when={bodyText() !== ""}>
-                            <TimelineMarkdown
-                              markdown={bodyText()}
-                              streaming={false}
-                              compact
-                              onLinkPress={openExternalUrl}
+                        <CollapsibleTrigger class="w-full flex-row items-center justify-between gap-2 bg-muted/25 px-2.5 py-1.5 transition hover:bg-muted/45">
+                          <View class="flex-row items-center gap-1.5">
+                            <UiIcon
+                              name={descriptionOpen() ? "chevronDown" : "chevronRight"}
+                              class="size-3 shrink-0 tint-muted-foreground"
                             />
-                          </If>
-                          <If when={bodyText() === ""}>
-                            <Text class="text-xs italic text-muted-foreground">
-                              No description provided.
-                            </Text>
-                          </If>
-                        </Scroll>
-                      </If>
-                    </View>
+                            <Text class="text-xs font-medium text-muted-foreground">Description</Text>
+                          </View>
+                        </CollapsibleTrigger>
+                        <CollapsibleContent>
+                          <Separator class="bg-border/50" />
+                          <Scroll
+                            style={{ maxHeight: 200 }}
+                            contentClass="px-2.5 py-2"
+                          >
+                            <If when={bodyText() !== ""}>
+                              <TimelineMarkdown
+                                markdown={bodyText()}
+                                streaming={false}
+                                compact
+                                onLinkPress={openExternalUrl}
+                              />
+                            </If>
+                            <If when={bodyText() === ""}>
+                              <Text class="text-xs italic text-muted-foreground">
+                                No description provided.
+                              </Text>
+                            </If>
+                          </Scroll>
+                        </CollapsibleContent>
+                      </Collapsible>
+                    </Card>
 
                     {/* Activity / Conversation sub-bar */}
-                    <View class="shrink-0 flex-row flex-wrap items-center gap-0.5 rounded-lg bg-muted/50 p-0.5 self-start">
-                      <If when={pr().forge === "github"}>
-                        <Button
-                          testID="pr-tab-threads"
-                          selected={effectiveSummaryActivityTab() === "threads"}
-                          onPress={() => summaryActivityTab.set("threads")}
-                          class="h-6 flex-row items-center justify-center rounded-md px-2 text-xs font-medium transition"
-                          classList={segmentedTabClass(effectiveSummaryActivityTab() === "threads")}
-                        >
-                          <Text class="text-xs font-medium">Threads</Text>
-                        </Button>
-                      </If>
-                      <Each of={ACTIVITY_TABS} key={(kind) => kind}>
-                        {(kind) => (
-                          <Button
-                            testID={`pr-tab-${kind()}`}
-                            selected={effectiveSummaryActivityTab() === kind()}
-                            onPress={() => summaryActivityTab.set(kind())}
-                            class="h-6 flex-row items-center justify-center rounded-md px-2 text-xs font-medium transition"
-                            classList={segmentedTabClass(effectiveSummaryActivityTab() === kind())}
-                          >
-                            <Text class="text-xs font-medium">
-                              {kind()[0]!.toUpperCase() + kind().slice(1)}
-                            </Text>
-                          </Button>
-                        )}
-                      </Each>
-                    </View>
+                    <Tabs
+                      value={effectiveSummaryActivityTab()}
+                      onValueChange={({ value }) => {
+                        if (
+                          value === "threads" ||
+                          value === "comments" ||
+                          value === "reviews" ||
+                          value === "commits"
+                        ) {
+                          summaryActivityTab.set(value);
+                        }
+                      }}
+                      class="shrink-0"
+                    >
+                      <TabsList
+                        variant="line"
+                        accessibilityLabel="Pull request activity"
+                        class="h-7 w-full justify-start gap-0.5 border-b border-border/50 bg-transparent p-0"
+                      >
+                        <If when={pr().forge === "github"}>
+                          <TabsTrigger
+                            value="threads"
+                            label="Threads"
+                            testID="pr-tab-threads"
+                            class="h-7 px-2 text-xs"
+                          />
+                        </If>
+                        <Each of={ACTIVITY_TABS} key={(kind) => kind}>
+                          {(kind) => (
+                            <TabsTrigger
+                              value={kind()}
+                              label={kind()[0]!.toUpperCase() + kind().slice(1)}
+                              testID={`pr-tab-${kind()}`}
+                              class="h-7 px-2 text-xs"
+                            />
+                          )}
+                        </Each>
+                      </TabsList>
+                    </Tabs>
 
                     <If
                       when={
@@ -1371,25 +1465,26 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
 
                 <If when={effectiveMainTab() === "checks"}>
                   <View class="flex-1 min-h-0 flex-col gap-2">
-                    <View class="shrink-0 flex-row flex-wrap items-center justify-between gap-2">
-                      <View class="flex-row items-center gap-2 min-w-0">
-                        <UiButton
+                    <View class="shrink-0 flex-row flex-wrap items-center justify-between gap-1.5">
+                      <View class="flex-row items-center gap-1.5 min-w-0">
+                        <Button
                           size="xs"
                           variant="ghost"
                           label="Back to Summary"
+                          class="h-6 px-2 text-xs"
                           onPress={() => {
                             mainTab.set("summary");
                             ciLogsOpen.set(false);
                           }}
                         />
-                        <Text class="min-w-0 truncate text-xs text-muted-foreground tabular-nums">
+                        <Text class="min-w-0 truncate text-[11px] text-muted-foreground tabular-nums">
                           {`${pr().checksPassed} passed, ${pr().checksFailed} failed, ${pr().checksPending} pending`}
                         </Text>
                       </View>
                       <View class="shrink-0 flex-row items-center gap-1.5">
-                        <UiButton
+                        <Button
                           size="xs"
-                          variant="secondary"
+                          variant="outline"
                           label={
                             ciLogsLoading()
                               ? "Loading…"
@@ -1397,19 +1492,29 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                                 ? "View CI tasks"
                                 : "View CI Logs"
                           }
-                          busy={ciLogsLoading()}
+                          disabled={ciLogsLoading()}
                           onPress={() => void loadCiLogs()}
                           testID="pr-view-ci-logs"
-                        />
+                          class="h-6 px-2 text-xs"
+                        >
+                          <If when={ciLogsLoading()}>
+                            <Spinner class="size-3" accessibilityLabel="Loading CI logs" />
+                          </If>
+                        </Button>
                         <If when={pr().forge === "github"}>
-                          <UiButton
+                          <Button
                             size="xs"
-                            variant="primary"
+                            variant="default"
                             label={ciRerunBusy() ? "Rerunning…" : "Rerun failed CI"}
-                            busy={ciRerunBusy()}
+                            disabled={ciRerunBusy()}
                             onPress={() => void rerunFailedCi()}
                             testID="pr-rerun-ci"
-                          />
+                            class="h-6 px-2 text-xs"
+                          >
+                            <If when={ciRerunBusy()}>
+                              <Spinner class="size-3" accessibilityLabel="Rerunning CI" />
+                            </If>
+                          </Button>
                         </If>
                       </View>
                     </View>
@@ -1420,10 +1525,11 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                           <Text class="min-w-0 flex-1 truncate text-xs font-medium text-muted-foreground">
                             {ciLogsSummary() || "CI Logs"}
                           </Text>
-                          <UiButton
+                          <Button
                             size="xs"
                             variant="ghost"
                             label="Back to checks"
+                            class="h-6 px-2 text-xs"
                             onPress={() => ciLogsOpen.set(false)}
                           />
                         </View>
@@ -1431,11 +1537,21 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                         <Scroll
                           testID="pr-ci-logs"
                           class="flex-1 min-h-0 rounded-lg border border-border/70 bg-muted/40"
-                          contentClass="p-3"
+                          contentClass="p-2.5"
                         >
-                          <Text class="font-mono text-xs leading-relaxed text-foreground select-text">
-                            {ciLogsLoading() ? "Fetching CI logs…" : ciLogsOutput()}
-                          </Text>
+                          <If
+                            when={ciLogsLoading()}
+                            else={
+                              <Text class="font-mono text-xs leading-relaxed text-foreground select-text">
+                                {ciLogsOutput()}
+                              </Text>
+                            }
+                          >
+                            <View class="flex-row items-center gap-2">
+                              <Spinner class="size-3.5" accessibilityLabel="Fetching CI logs" />
+                              <Text class="font-mono text-xs text-muted-foreground">Fetching CI logs…</Text>
+                            </View>
+                          </If>
                         </Scroll>
                       </View>
                     </If>
@@ -1443,19 +1559,21 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                     <If when={!ciLogsOpen()}>
                       <Scroll
                         class="flex-1 min-h-0 rounded-lg border border-border/60 bg-background/50"
-                        contentClass="gap-1 p-2"
+                        contentClass="gap-1 p-1.5"
                       >
                         <If when={sortedChecks().length === 0}>
-                          <View class="items-center py-6">
-                            <Text class="text-xs text-muted-foreground">No checks reported.</Text>
-                          </View>
+                          <Empty class="border-0 py-6">
+                            <EmptyHeader class="gap-1">
+                              <EmptyTitle title="No checks reported" class="text-xs font-medium" />
+                            </EmptyHeader>
+                          </Empty>
                         </If>
                         <Each
                           of={sortedChecks()}
                           key={(check) => `${check.runId ?? ""}:${check.name}`}
                         >
                           {(check) => (
-                            <View class="flex-row items-center gap-2 rounded-md px-2 py-1.5 hover:bg-accent/50">
+                            <View class="flex-row items-center gap-2 rounded-md px-2 py-1 hover:bg-accent/50">
                               <View
                                 class="size-2 shrink-0 rounded-full"
                                 classList={ciStatusDotClass(check().status)}
@@ -1463,19 +1581,30 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                               <Text class="flex-1 min-w-0 truncate text-xs font-medium text-foreground">
                                 {check().name}
                               </Text>
-                              <Text class="shrink-0 text-xs font-mono text-muted-foreground">
-                                {ciCheckStatusLabel(check())}
-                              </Text>
+                              <UiBadge
+                                label={ciCheckStatusLabel(check())}
+                                tone={
+                                  check().status === "passing"
+                                    ? "success"
+                                    : check().status === "failing"
+                                      ? "danger"
+                                      : check().status === "pending"
+                                        ? "warning"
+                                        : "neutral"
+                                }
+                                mono
+                              />
                               <If
                                 when={
                                   pr().forge === "github" &&
                                   (Boolean(check().runId) || check().status === "failing")
                                 }
                               >
-                                <UiButton
+                                <Button
                                   size="xs"
                                   variant="ghost"
                                   label="Logs"
+                                  class="h-5 px-1.5 text-[11px]"
                                   onPress={() =>
                                     void loadCiLogs({
                                       ...(check().runId ? { runId: check().runId } : {}),
@@ -1485,12 +1614,18 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                                 />
                               </If>
                               <If when={Boolean(check().detailsUrl)}>
-                                <UiIconButton
-                                  icon="externalLink"
-                                  size="xs"
-                                  accessibilityLabel={`Open ${check().name} details`}
-                                  onPress={() => openExternalUrl(check().detailsUrl ?? "")}
-                                />
+                                <Tooltip
+                                  trigger={
+                                    <UiIconButton
+                                      icon="externalLink"
+                                      size="xs"
+                                      accessibilityLabel={`Open ${check().name} details`}
+                                      onPress={() => openExternalUrl(check().detailsUrl ?? "")}
+                                    />
+                                  }
+                                >
+                                  <TooltipContent text="Open check details" />
+                                </Tooltip>
                               </If>
                             </View>
                           )}
@@ -1507,7 +1642,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
 
       <If when={pullRequest() === null}>
         <If when={prActionError() !== null || prActionFeedback() !== null}>
-          <View class="shrink-0 gap-2 border-b border-border/60 px-4 py-2">
+          <View class="shrink-0 gap-1.5 border-b border-border/60 px-3 py-1.5">
             <UiErrorBanner message={prActionError()} />
             <If when={prActionFeedback()}>
               {(fb) => (
@@ -1519,21 +1654,30 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
             </If>
           </View>
         </If>
-        <View class="flex-1 min-h-0 items-center justify-center gap-3 p-6">
-          <UiIcon name="gitPullRequest" class="size-6 tint-muted-foreground/60" />
-          <Text class="text-center text-sm text-muted-foreground">
-            No pull request is linked to this branch.
-          </Text>
-          <If when={props.onCreatePullRequest !== undefined}>
-            <UiButton
-              size="sm"
-              variant="primary"
-              label="Create pull request…"
-              testID="pr-empty-create"
-              onPress={() => props.onCreatePullRequest?.()}
+        <Empty class="flex-1 border-0 p-6">
+          <EmptyHeader class="gap-2">
+            <EmptyMedia variant="icon" class="size-9 rounded-md">
+              <UiIcon name="gitPullRequest" class="size-4 tint-muted-foreground" />
+            </EmptyMedia>
+            <EmptyTitle title="No pull request linked" class="text-sm font-medium" />
+            <EmptyDescription
+              description="No pull request is linked to this branch."
+              class="text-xs"
             />
+          </EmptyHeader>
+          <If when={props.onCreatePullRequest !== undefined}>
+            <EmptyContent>
+              <Button
+                size="sm"
+                variant="default"
+                label="Create pull request…"
+                testID="pr-empty-create"
+                class="h-7 px-3 text-xs"
+                onPress={() => props.onCreatePullRequest?.()}
+              />
+            </EmptyContent>
           </If>
-        </View>
+        </Empty>
       </If>
     </View>
   );

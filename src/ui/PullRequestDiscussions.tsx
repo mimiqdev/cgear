@@ -1,9 +1,25 @@
 import { cleanup, computed, effect, Scroll, signal, Text, untracked, View } from "nsh";
-import { Input } from "nsh/base";
+import {
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  CardHeader,
+  Empty,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+  Separator,
+  Skeleton,
+  Spinner,
+  Textarea,
+  toast,
+} from "nsh-shadcn";
 import type { PullRequestInfo, PullRequestReviewThread } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { describeError } from "./logic";
-import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
+import { UiErrorBanner } from "./primitives";
 
 function appendUnique<T extends { id: string }>(before: T[], after: T[]): T[] {
   const byId = new Map(before.map(item => [item.id, item]));
@@ -81,6 +97,7 @@ export function PullRequestDiscussions(props: {
     const id = props.registry.activeThreadId();
     if (!env || !id || props.disabled || mutatingThreadId() !== null) return;
     const targetKey = scope();
+    const nextResolved = !row.isResolved;
     mutatingThreadId.set(row.id);
     mutationError.set(null);
     try {
@@ -89,12 +106,17 @@ export function PullRequestDiscussions(props: {
         repository: props.pr.repo,
         url: props.pr.url,
         reviewThreadId: row.id,
-        resolved: !row.isResolved,
+        resolved: nextResolved,
       });
       if (scope() !== targetKey) return;
+      toast.success(nextResolved ? "Thread resolved." : "Thread reopened.");
       await reload();
     } catch (err) {
-      if (scope() === targetKey) mutationError.set(describeError(err));
+      if (scope() === targetKey) {
+        const message = describeError(err);
+        mutationError.set(message);
+        toast.error(message);
+      }
     } finally {
       if (mutatingThreadId() === row.id) mutatingThreadId.set(null);
     }
@@ -119,9 +141,14 @@ export function PullRequestDiscussions(props: {
       if (scope() !== targetKey) return;
       replyDraft.set("");
       replyingThreadId.set(null);
+      toast.success("Reply posted.");
       await reload();
     } catch (err) {
-      if (scope() === targetKey) mutationError.set(describeError(err));
+      if (scope() === targetKey) {
+        const message = describeError(err);
+        mutationError.set(message);
+        toast.error(message);
+      }
     } finally {
       if (mutatingThreadId() === row.id) mutatingThreadId.set(null);
     }
@@ -143,35 +170,46 @@ export function PullRequestDiscussions(props: {
   });
 
   return (
-    <Scroll class="flex-1 min-h-0 rounded-lg border border-border/60" contentClass="p-2 gap-2"
+    <Scroll class="flex-1 min-h-0 rounded-lg border border-border/60 bg-background/40" contentClass="p-2 gap-2"
       testID="pr-discussions">
       <UiErrorBanner message={mutationError()} />
       <Each of={threads()} key={row => row.id}>
         {row => (
-          <View class="gap-1.5 border-b border-border/50 p-2" testID={`pr-thread-${row().id}`}>
-            <View class="flex-row items-start justify-between gap-2">
-              <View class="flex-1 min-w-0 gap-0.5">
-                <Text class="text-xs font-mono text-foreground select-text">
+          <Card
+            testID={`pr-thread-${row().id}`}
+            class="gap-0 overflow-hidden rounded-lg border-border/60 bg-background/75 py-0 shadow-none"
+          >
+            <CardHeader class="flex-row items-start justify-between gap-2 border-b border-border/50 bg-muted/20 px-2.5 py-2">
+              <View class="flex-1 min-w-0 gap-1">
+                <Text class="text-xs font-mono font-medium text-foreground select-text">
                   {row().path + (row().line === null ? "" : `:${row().line}`)}
                 </Text>
                 <View class="flex-row flex-wrap items-center gap-1.5">
-                  <UiBadge
+                  <Badge
+                    variant="outline"
                     label={row().isResolved ? "Resolved" : "Unresolved"}
-                    tone={row().isResolved ? "success" : "warning"}
+                    class="rounded-full px-1.5 py-0 text-[10px] font-medium leading-tight"
+                    classList={{
+                      "border-emerald-500/25 bg-emerald-500/12 text-emerald-700 dark:border-emerald-400/30 dark:text-emerald-300":
+                        row().isResolved,
+                      "border-amber-500/30 bg-amber-500/12 text-amber-800 dark:border-amber-400/30 dark:text-amber-300":
+                        !row().isResolved,
+                    }}
                   />
-                  <Text class="text-xs text-muted-foreground">
+                  <Text class="text-[11px] text-muted-foreground">
                     {[row().side === "left" ? "Old" : "New",
                       row().isOutdated && "Outdated"].filter(Boolean).join(" · ")}
                   </Text>
                 </View>
               </View>
-              <View class="shrink-0 flex-row items-center gap-1">
-                <UiButton
+              <View class="shrink-0 flex-row items-center gap-0.5">
+                <Button
                   size="xs"
                   variant="ghost"
                   label="Reply"
                   disabled={props.disabled === true || mutatingThreadId() !== null}
                   testID={`pr-thread-reply-toggle-${row().id}`}
+                  class="h-6 px-2 text-xs"
                   onPress={() => {
                     if (replyingThreadId() === row().id) {
                       replyingThreadId.set(null);
@@ -181,80 +219,130 @@ export function PullRequestDiscussions(props: {
                     }
                   }}
                 />
-                <UiButton
+                <Button
                   size="xs"
                   variant="ghost"
                   label={row().isResolved ? "Reopen" : "Resolve"}
-                  busy={mutatingThreadId() === row().id && replyingThreadId() !== row().id}
                   disabled={props.disabled === true || mutatingThreadId() !== null}
                   testID={`pr-thread-resolve-${row().id}`}
+                  class="h-6 px-2 text-xs"
                   onPress={() => void toggleResolved(row())}
-                />
-              </View>
-            </View>
-            <Each of={row().comments} key={item => item.id}>
-              {item => (
-                <View class="gap-1 py-1" testID={`pr-reply-${item().id}`}>
-                  <Text class="text-xs text-muted-foreground">
-                    {[item().author, item().occurredAt].filter(Boolean).join(" · ")}
-                  </Text>
-                  <Text class="text-sm text-foreground select-text">{item().text}</Text>
-                  <If when={item().truncated}>
-                    <Text class="text-xs text-muted-foreground">Truncated. Open the pull request for the full text.</Text>
+                >
+                  <If when={mutatingThreadId() === row().id && replyingThreadId() !== row().id}>
+                    <Spinner class="size-3" accessibilityLabel="Updating thread" />
                   </If>
-                </View>
-              )}
-            </Each>
-            <If when={!!row().nextCommentsCursor}>
-              <UiButton size="xs" label="More replies" disabled={busy()} testID={`pr-replies-more-${row().id}`}
-                onPress={() => void load(row().nextCommentsCursor!, row().id)} />
-            </If>
-            <If when={replyingThreadId() === row().id}>
-              <View class="mt-1 gap-1.5 rounded-md border border-border/60 bg-muted/25 p-2">
-                <Input
-                  testID={`pr-thread-reply-input-${row().id}`}
-                  value={replyDraft()}
-                  onChange={({ value }) => replyDraft.set(value)}
-                  placeholder="Write a reply…"
-                  multiline
-                  submitBehavior="newline"
-                  disabled={mutatingThreadId() !== null}
-                  class="w-full rounded-md border border-input bg-background px-2 py-1.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
-                />
-                <View class="flex-row items-center justify-end gap-1.5">
-                  <UiButton
-                    size="xs"
-                    variant="ghost"
-                    label="Cancel"
-                    disabled={mutatingThreadId() !== null}
-                    onPress={() => {
-                      replyingThreadId.set(null);
-                      replyDraft.set("");
-                    }}
-                  />
-                  <UiButton
-                    size="xs"
-                    variant="primary"
-                    label={mutatingThreadId() === row().id ? "Sending…" : "Send reply"}
-                    busy={mutatingThreadId() === row().id}
-                    disabled={replyDraft().trim() === "" || mutatingThreadId() !== null}
-                    testID={`pr-thread-reply-submit-${row().id}`}
-                    onPress={() => void submitReply(row())}
-                  />
-                </View>
+                </Button>
               </View>
-            </If>
-          </View>
+            </CardHeader>
+            <CardContent class="gap-1.5 px-2.5 py-2">
+              <Each of={row().comments} key={item => item.id}>
+                {(item, idx) => (
+                  <View class="gap-1">
+                    <If when={idx() > 0}>
+                      <Separator class="my-0.5 bg-border/50" />
+                    </If>
+                    <View class="gap-0.5 py-0.5" testID={`pr-reply-${item().id}`}>
+                      <Text class="text-[11px] text-muted-foreground">
+                        {[item().author, item().occurredAt].filter(Boolean).join(" · ")}
+                      </Text>
+                      <Text class="text-xs leading-relaxed text-foreground select-text">{item().text}</Text>
+                      <If when={item().truncated}>
+                        <Text class="text-[11px] text-muted-foreground">Truncated. Open the pull request for the full text.</Text>
+                      </If>
+                    </View>
+                  </View>
+                )}
+              </Each>
+              <If when={!!row().nextCommentsCursor}>
+                <View class="flex-row pt-0.5">
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    label="More replies"
+                    disabled={busy()}
+                    testID={`pr-replies-more-${row().id}`}
+                    class="h-6 px-2 text-xs"
+                    onPress={() => void load(row().nextCommentsCursor!, row().id)}
+                  />
+                </View>
+              </If>
+              <If when={replyingThreadId() === row().id}>
+                <View class="mt-1 gap-1.5 rounded-md border border-border/60 bg-muted/25 p-2">
+                  <Textarea
+                    testID={`pr-thread-reply-input-${row().id}`}
+                    value={replyDraft()}
+                    onChange={({ value }) => replyDraft.set(value)}
+                    placeholder="Write a reply…"
+                    disabled={mutatingThreadId() !== null}
+                    class="min-h-14 w-full rounded-md border border-input bg-background px-2 py-1.5 text-xs text-foreground placeholder:text-muted-foreground"
+                  />
+                  <View class="flex-row items-center justify-end gap-1.5">
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      label="Cancel"
+                      disabled={mutatingThreadId() !== null}
+                      class="h-6 px-2 text-xs"
+                      onPress={() => {
+                        replyingThreadId.set(null);
+                        replyDraft.set("");
+                      }}
+                    />
+                    <Button
+                      size="xs"
+                      variant="default"
+                      label={mutatingThreadId() === row().id ? "Sending…" : "Send reply"}
+                      disabled={replyDraft().trim() === "" || mutatingThreadId() !== null}
+                      testID={`pr-thread-reply-submit-${row().id}`}
+                      class="h-6 px-2.5 text-xs"
+                      onPress={() => void submitReply(row())}
+                    >
+                      <If when={mutatingThreadId() === row().id}>
+                        <Spinner class="size-3" accessibilityLabel="Sending reply" />
+                      </If>
+                    </Button>
+                  </View>
+                </View>
+              </If>
+            </CardContent>
+          </Card>
         )}
       </Each>
-      <If when={busy()}><Text class="text-xs text-muted-foreground">Loading…</Text></If>
+      <If when={busy()}>
+        <View class="gap-2 p-2">
+          <View class="flex-row items-center gap-1.5">
+            <Spinner class="size-3.5 text-muted-foreground" accessibilityLabel="Loading threads" />
+            <Text class="text-xs text-muted-foreground">Loading…</Text>
+          </View>
+          <If when={threads().length === 0}>
+            <View class="gap-1.5">
+              <Skeleton class="h-14 w-full rounded-lg" />
+              <Skeleton class="h-14 w-full rounded-lg" />
+            </View>
+          </If>
+        </View>
+      </If>
       <UiErrorBanner message={error()} />
       <If when={!busy() && !error() && !next() && threads().length === 0}>
-        <Text class="text-xs text-muted-foreground">No review threads yet.</Text>
+        <Empty class="gap-1.5 border-0 py-6">
+          <EmptyHeader class="gap-1.5">
+            <EmptyMedia variant="icon" icon="message-square" class="size-8 rounded-md" />
+            <EmptyTitle title="No review threads" class="text-xs font-medium" />
+            <EmptyDescription description="No review threads yet." class="text-xs" />
+          </EmptyHeader>
+        </Empty>
       </If>
       <If when={!busy() && (!!error() || !!next())}>
-        <UiButton size="xs" label={error() ? "Retry" : "More threads"} testID="pr-threads-more"
-          onPress={() => error() ? retry() : void load(next()!)} />
+        <View class="flex-row justify-center pt-0.5">
+          <Button
+            size="xs"
+            variant="outline"
+            label={error() ? "Retry" : "More threads"}
+            testID="pr-threads-more"
+            class="h-6 px-2.5 text-xs"
+            onPress={() => error() ? retry() : void load(next()!)}
+          />
+        </View>
       </If>
     </Scroll>
   );

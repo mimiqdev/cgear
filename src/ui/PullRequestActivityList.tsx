@@ -1,11 +1,29 @@
 import { cleanup, computed, effect, Scroll, signal, Text, untracked, View } from "nsh";
 import { TextView } from "nsh/base";
+import {
+  Badge,
+  Button,
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+  Empty,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+  Item,
+  ItemContent,
+  ItemGroup,
+  ItemTitle,
+  Skeleton,
+  Spinner,
+} from "nsh-shadcn";
 import type { PullRequestActivityEntry, PullRequestActivityKind, PullRequestInfo } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { describeError } from "./logic";
-import { UiButton, UiErrorBanner } from "./primitives";
 import { TimelineMarkdown } from "./MarkdownExtensions";
 import { sanitizeHtmlDocument } from "./markdownExtensionsLogic";
+import { UiErrorBanner } from "./primitives";
 
 function ArtifactBody(props: { entry: PullRequestActivityEntry }) {
   const source = signal(false);
@@ -22,13 +40,21 @@ function ArtifactBody(props: { entry: PullRequestActivityEntry }) {
   const previewable = computed(() => !props.entry.truncated &&
     (kind() === "generic" || !!html()?.hasVisibleContent));
   return (
-    <View class="gap-1">
+    <View class="gap-1.5 pt-1">
       <If when={previewable()}>
-        <UiButton size="xs" label={source() ? "Static preview" : "Show source"}
-          testID={`pr-artifact-source-${props.entry.id}`} onPress={() => source.set(!source())} />
+        <View class="flex-row">
+          <Button
+            variant="outline"
+            size="xs"
+            label={source() ? "Static preview" : "Show source"}
+            testID={`pr-artifact-source-${props.entry.id}`}
+            class="h-6 px-2 text-xs"
+            onPress={() => source.set(!source())}
+          />
+        </View>
       </If>
       <If when={source() || !previewable()}>
-        <Text class="text-sm text-foreground select-text">{props.entry.text}</Text>
+        <Text class="text-xs leading-relaxed text-foreground select-text">{props.entry.text}</Text>
       </If>
       <If when={!source() && previewable() && kind() === "generic"}>
         <TimelineMarkdown markdown={props.entry.text} streaming={false} onLinkPress={() => undefined} />
@@ -110,44 +136,154 @@ export function PullRequestActivityList(props: {
     untracked(() => void load(1));
   });
 
+  const emptyIcon = () => {
+    switch (props.kind) {
+      case "commits":
+        return "git-branch" as const;
+      case "artifacts":
+        return "file-text" as const;
+      case "comments":
+      case "reviews":
+        return "message-square" as const;
+    }
+  };
+
   return (
-    <Scroll class="flex-1 min-h-0 rounded-lg border border-border/60" contentClass="p-2 gap-2"
+    <Scroll class="flex-1 min-h-0 rounded-lg border border-border/60 bg-background/40" contentClass="p-2 gap-1.5"
       testID="pr-activity">
-      <Each of={rows()} key={(item) => item.id}>
-        {(item) => (
-          <View class="gap-1 border-b border-border/50 p-2" testID={`pr-activity-${item().id}`}>
-            <If when={!!item().artifact}>
-              <Text class="text-sm font-medium text-foreground">{item().artifact?.name}</Text>
-              <Text class="text-xs text-muted-foreground">
-                {[item().artifact?.artifactType, item().artifact?.commitSha?.slice(0, 7)].filter(Boolean).join(" · ")}
-              </Text>
-              <UiButton size="xs" label={expanded() === item().id ? "Collapse" : "Expand"}
-                testID={`pr-artifact-toggle-${item().id}`}
-                onPress={() => expanded.set(expanded() === item().id ? null : item().id)} />
-            </If>
-            <Text class="text-xs text-muted-foreground">
-              {[item().author, item().reviewState, props.kind === "commits" && item().id.slice(0, 8), item().occurredAt].filter(Boolean).join(" · ")}
-            </Text>
-            <If when={!!item().artifact && expanded() === item().id}>
-              <ArtifactBody entry={item()} />
-            </If>
-            <If when={!!item().text && !item().artifact}>
-              <Text class="text-sm text-foreground select-text">{item().text}</Text>
-            </If>
-            <If when={item().truncated}>
-              <Text class="text-xs text-muted-foreground">Truncated. Open the pull request for the full text.</Text>
-            </If>
+      <If when={rows().length > 0}>
+        <ItemGroup class="gap-1.5">
+          <Each of={rows()} key={(item) => item.id}>
+            {(item) => (
+              <Item
+                variant="outline"
+                size="sm"
+                testID={`pr-activity-${item().id}`}
+                class="flex-col items-stretch gap-1 rounded-md border-border/50 bg-background/70 px-2.5 py-2"
+              >
+                <If when={!!item().artifact}>
+                  <Collapsible
+                    open={expanded() === item().id}
+                    onOpenChange={({ open }) => expanded.set(open ? item().id : null)}
+                    class="gap-1"
+                  >
+                    <View class="flex-row items-start justify-between gap-2">
+                      <ItemContent class="min-w-0 flex-1 gap-1">
+                        <ItemTitle
+                          title={item().artifact?.name ?? ""}
+                          class="text-xs font-medium text-foreground"
+                        />
+                        <View class="flex-row flex-wrap items-center gap-1">
+                          <If when={Boolean(item().artifact?.artifactType)}>
+                            <Badge
+                              variant="secondary"
+                              label={item().artifact?.artifactType ?? ""}
+                              class="px-1.5 py-0 text-[10px] font-medium leading-tight"
+                            />
+                          </If>
+                          <If when={Boolean(item().artifact?.commitSha)}>
+                            <Badge
+                              variant="outline"
+                              label={item().artifact?.commitSha?.slice(0, 7) ?? ""}
+                              class="px-1.5 py-0 font-mono text-[10px] leading-tight text-muted-foreground"
+                            />
+                          </If>
+                        </View>
+                      </ItemContent>
+                      <CollapsibleTrigger
+                        variant="outline"
+                        size="xs"
+                        label={expanded() === item().id ? "Collapse" : "Expand"}
+                        testID={`pr-artifact-toggle-${item().id}`}
+                        class="h-6 shrink-0 px-2 text-xs"
+                      />
+                    </View>
+                    <Text class="text-[11px] text-muted-foreground">
+                      {[item().author, item().reviewState, item().occurredAt].filter(Boolean).join(" · ")}
+                    </Text>
+                    <CollapsibleContent>
+                      <ArtifactBody entry={item()} />
+                    </CollapsibleContent>
+                  </Collapsible>
+                </If>
+                <If when={!item().artifact}>
+                  <ItemContent class="gap-1">
+                    <View class="flex-row flex-wrap items-center gap-1.5">
+                      <If when={Boolean(item().author)}>
+                        <Text class="text-xs font-medium text-foreground/90">{item().author}</Text>
+                      </If>
+                      <If when={props.kind === "commits"}>
+                        <Badge
+                          variant="outline"
+                          label={item().id.slice(0, 8)}
+                          class="px-1.5 py-0 font-mono text-[10px] leading-tight text-muted-foreground"
+                        />
+                      </If>
+                      <If when={Boolean(item().reviewState)}>
+                        <Badge
+                          variant="secondary"
+                          label={item().reviewState ?? ""}
+                          class="px-1.5 py-0 text-[10px] font-medium leading-tight"
+                        />
+                      </If>
+                      <If when={Boolean(item().occurredAt)}>
+                        <Text class="text-[11px] text-muted-foreground">{item().occurredAt}</Text>
+                      </If>
+                    </View>
+                    <If when={!!item().text}>
+                      <Text class="text-xs leading-relaxed text-foreground select-text">{item().text}</Text>
+                    </If>
+                  </ItemContent>
+                </If>
+                <If when={item().truncated}>
+                  <Text class="text-[11px] text-muted-foreground">Truncated. Open the pull request for the full text.</Text>
+                </If>
+              </Item>
+            )}
+          </Each>
+        </ItemGroup>
+      </If>
+      <If when={busy()}>
+        <View class="gap-2 p-2">
+          <View class="flex-row items-center gap-1.5">
+            <Spinner class="size-3.5 text-muted-foreground" accessibilityLabel="Loading activity" />
+            <Text class="text-xs text-muted-foreground">Loading…</Text>
           </View>
-        )}
-      </Each>
-      <If when={busy()}><Text class="text-xs text-muted-foreground">Loading…</Text></If>
+          <If when={rows().length === 0}>
+            <View class="gap-1.5">
+              <Skeleton class="h-9 w-full rounded-md" />
+              <Skeleton class="h-9 w-4/5 rounded-md" />
+            </View>
+          </If>
+        </View>
+      </If>
       <UiErrorBanner message={error()} />
       <If when={!props.waitForHead && !busy() && !error() && rows().length === 0}>
-        <Text class="text-xs text-muted-foreground">{props.kind === "artifacts" ? "No artifacts for this revision" : `No ${props.kind} yet.`}</Text>
+        <Empty class="gap-1.5 border-0 py-6">
+          <EmptyHeader class="gap-1.5">
+            <EmptyMedia variant="icon" icon={emptyIcon()} class="size-8 rounded-md" />
+            <EmptyTitle
+              title={props.kind === "artifacts" ? "No artifacts" : `No ${props.kind}`}
+              class="text-xs font-medium"
+            />
+            <EmptyDescription
+              description={props.kind === "artifacts" ? "No artifacts for this revision" : `No ${props.kind} yet.`}
+              class="text-xs"
+            />
+          </EmptyHeader>
+        </Empty>
       </If>
       <If when={!props.waitForHead && !busy() && (error() !== null || nextPage() !== undefined)}>
-        <UiButton size="xs" label={error() ? "Retry" : "Load more"} testID="pr-activity-more"
-          onPress={() => void load(error() ? retryPage : nextPage()!)} />
+        <View class="flex-row justify-center pt-0.5">
+          <Button
+            variant="outline"
+            size="xs"
+            label={error() ? "Retry" : "Load more"}
+            testID="pr-activity-more"
+            class="h-6 px-2.5 text-xs"
+            onPress={() => void load(error() ? retryPage : nextPage()!)}
+          />
+        </View>
       </If>
     </Scroll>
   );

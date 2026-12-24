@@ -3,11 +3,31 @@
 // - apps/web/src/components/ProjectScriptsControl.tsx
 // - apps/web/src/projectScripts.ts
 import { computed, effect, Scroll, signal, Text, View, windowSize } from "nsh";
-import { Button, Dialog, Input, Popover, Switch } from "nsh/base";
+import { Input as BaseInput } from "nsh/base";
+import {
+  Alert,
+  AlertDescription,
+  Button,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  Field,
+  FieldContent,
+  FieldDescription,
+  FieldLabel,
+  Popover,
+  PopoverContent,
+  Separator,
+  Spinner,
+  Switch,
+  toast,
+} from "nsh-shadcn";
 
 import type { EnvironmentId, ProjectScript, ThreadId } from "../contracts";
-import { type IconName, UiIcon, UiIconButton } from "./icons";
-import { UiButton } from "./primitives";
+import { type IconName, UiIcon } from "./icons";
 
 export const PROJECT_SCRIPT_ID_PREFIX = "settings:";
 export const PROJECT_SCRIPT_ID_MAX_LENGTH = 100;
@@ -387,26 +407,30 @@ function ScriptOptionToggle(props: {
   onChange: (checked: boolean) => void;
 }) {
   return (
-    <View
-      class="flex-row items-center justify-between gap-3 rounded-md border border-border/70 bg-background/50 px-3 py-2"
+    <Field
+      orientation="horizontal"
+      disabled={props.disabled}
+      class="items-center justify-between gap-2.5 rounded-md border border-border/70 bg-background/50 px-2.5 py-1.5"
       classList={{ "opacity-50": props.disabled === true }}
     >
-      <View class="flex-1 min-w-0 gap-0.5">
-        <Text class="text-xs text-foreground">{props.label}</Text>
+      <FieldContent class="flex-1 min-w-0 gap-0.5">
+        <FieldLabel label={props.label} class="text-xs font-normal text-foreground" />
         <If when={props.hint !== undefined}>
-          <Text class="text-[11px] leading-snug text-muted-foreground">{props.hint ?? ""}</Text>
+          <FieldDescription
+            label={props.hint ?? ""}
+            class="mt-0 text-[11px] leading-snug text-muted-foreground"
+          />
         </If>
-      </View>
+      </FieldContent>
       <Switch
         testID={props.testID}
+        size="sm"
         checked={props.checked}
         disabled={props.disabled}
         accessibilityLabel={props.label}
-        onChange={({ checked }) => props.onChange(checked)}
-        trackClass="h-5 w-9 shrink-0 rounded-full border border-border bg-muted transition-colors checked:border-primary checked:bg-primary"
-        thumbClass="size-4 rounded-full bg-background shadow-sm translate-x-0.5 checked:translate-x-4 transition-transform"
+        onCheckedChange={({ checked }) => props.onChange(checked)}
       />
-    </View>
+    </Field>
   );
 }
 
@@ -559,15 +583,19 @@ export function ProjectScriptEditorDialog(props: ProjectScriptEditorDialogProps)
       const result = await props.onSubmit(current, req);
       if (mine !== submissionGeneration || props.request?.token !== token) return;
       if (result.ok) {
+        toast.success(isEditing() ? "Project script updated." : "Project script saved.");
         props.onClose();
         return;
       }
       error.set(result.message);
       conflict.set(result.conflict === true);
+      toast.error(result.message);
     } catch (err) {
       if (mine === submissionGeneration && props.request?.token === token) {
-        error.set(errorMessage(err));
+        const message = errorMessage(err);
+        error.set(message);
         conflict.set(false);
+        toast.error(message);
       }
     } finally {
       if (mine === submissionGeneration) submitting.set(false);
@@ -587,15 +615,19 @@ export function ProjectScriptEditorDialog(props: ProjectScriptEditorDialogProps)
       const result = await props.onDelete(req);
       if (mine !== submissionGeneration || props.request?.token !== token) return;
       if (result.ok) {
+        toast.success("Project script deleted.");
         props.onClose();
         return;
       }
       error.set(result.message);
       conflict.set(result.conflict === true);
+      toast.error(result.message);
     } catch (err) {
       if (mine === submissionGeneration && props.request?.token === token) {
-        error.set(errorMessage(err));
+        const message = errorMessage(err);
+        error.set(message);
         conflict.set(false);
+        toast.error(message);
       }
     } finally {
       if (mine === submissionGeneration) submitting.set(false);
@@ -615,14 +647,18 @@ export function ProjectScriptEditorDialog(props: ProjectScriptEditorDialogProps)
         error.set(null);
         conflict.set(false);
         notice.set("Reloaded latest project settings. Your draft is unchanged.");
+        toast.success("Reloaded latest project settings.");
       } else {
         error.set(result.message);
         conflict.set(result.conflict === true);
+        toast.error(result.message);
       }
     } catch (err) {
       if (props.request?.token === token) {
-        error.set(errorMessage(err));
+        const message = errorMessage(err);
+        error.set(message);
         conflict.set(false);
+        toast.error(message);
       }
     } finally {
       if (props.request?.token === token) reloading.set(false);
@@ -632,332 +668,384 @@ export function ProjectScriptEditorDialog(props: ProjectScriptEditorDialogProps)
   return (
     <Dialog
       open={props.request !== null}
-      animation="fade"
-      role="dialog"
-      testID="project-script-editor-dialog"
-      accessibilityLabel={title()}
-      closeOnBackdropPress={false}
-      closeOnEscape={!busy()}
       onOpenChange={({ open }) => {
-        if (!open) close();
+        if (!open && !busy()) close();
       }}
-      backdropClass="bg-black/40"
-      class="m-auto w-full overflow-hidden rounded-xl border border-border bg-card text-card-foreground shadow-xl"
-      style={{ maxWidth: dialogMaxWidth() }}
     >
-      <View class="gap-3 p-4">
-        <View class="flex-row items-start justify-between gap-2">
-          <View class="flex-1 min-w-0 gap-0.5">
-            <Text class="text-sm font-semibold text-foreground">{title()}</Text>
-            <Text class="text-xs leading-snug text-muted-foreground">
-              {isEditing()
-                ? "Update this project's script settings."
-                : "Project-scoped commands you can run from the script menu."}
-            </Text>
-          </View>
-          <UiIconButton
-            icon="x"
-            size="sm"
-            accessibilityLabel="Close project script editor"
-            disabled={busy()}
-            onPress={close}
-            testID="project-script-close"
-          />
-        </View>
-
-        <Scroll
-          testID="project-script-editor-scroll"
-          style={{ maxHeight: scrollMaxHeight() }}
-          contentClass="gap-3 pr-1"
-        >
-          <View class="gap-1 min-w-0">
-            <Text class="text-xs font-medium text-muted-foreground">Name</Text>
-            <View class="flex-row items-center gap-2 min-w-0">
-              <Popover
-                open={iconPickerOpen()}
-                onOpenChange={({ open }) => iconPickerOpen.set(open)}
-                placement="bottom"
-                align="start"
-                offset={4}
-                popupClass="rounded-lg border border-border bg-popover p-2 text-popover-foreground shadow-lg"
-                trigger={
-                  <Button
-                    testID="project-script-icon-trigger"
-                    accessibilityLabel="Choose icon"
-                    disabled={busy()}
-                    class="size-9 shrink-0 items-center justify-center rounded-md border border-border/70 bg-background hover:bg-accent/80 focus-visible:ring-2 focus-visible:ring-ring"
-                  >
-                    <ScriptIcon icon={icon()} class="size-4 tint-foreground" />
-                  </Button>
+      <DialogContent
+        showCloseButton={false}
+        testID="project-script-editor-dialog"
+        accessibilityLabel={title()}
+        class="gap-0 overflow-hidden bg-popover p-4 sm:max-w-lg"
+        style={{ maxWidth: dialogMaxWidth() }}
+      >
+        <View class="relative gap-3">
+          <View class="shrink-0 pr-8">
+            <DialogHeader class="gap-0.5">
+              <DialogTitle text={title()} class="text-sm font-semibold" />
+              <DialogDescription
+                text={
+                  isEditing()
+                    ? "Update this project's script settings."
+                    : "Project-scoped commands you can run from the script menu."
                 }
-              >
-                <View class="flex-row flex-wrap gap-2" style={{ width: 216 }}>
-                  <Each of={PROJECT_SCRIPT_ICONS} key={(option) => option.id}>
-                    {(option) => (
-                      <Button
-                        testID={`project-script-icon-${option().id}`}
-                        accessibilityLabel={option().label}
-                        selected={icon() === option().id}
-                        accessibilityState={{
-                          selected: icon() === option().id,
-                          pressed: icon() === option().id,
-                        }}
-                        onPress={() => {
-                          icon.set(option().id);
-                          iconPickerOpen.set(false);
-                        }}
-                        class="items-center justify-center gap-1 rounded-md border px-2 py-2 transition active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                        classList={{
-                          "border-primary/70 bg-primary/10": icon() === option().id,
-                          "border-border/70 hover:bg-accent/60": icon() !== option().id,
-                        }}
-                        style={{ width: 66 }}
-                      >
-                        <ScriptIcon icon={option().id} class="size-4 tint-foreground" />
-                        <Text class="text-[11px] text-foreground">{option().label}</Text>
-                      </Button>
-                    )}
-                  </Each>
-                </View>
-              </Popover>
-              <Input
-                testID="project-script-name"
-                accessibilityLabel="Name"
-                value={name()}
+                class="text-xs leading-snug"
+              />
+            </DialogHeader>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              icon="x"
+              accessibilityLabel="Close project script editor"
+              disabled={busy()}
+              onPress={close}
+              testID="project-script-close"
+              class="absolute -right-1 -top-1 text-muted-foreground hover:text-foreground"
+            />
+          </View>
+
+          <Scroll
+            testID="project-script-editor-scroll"
+            style={{ maxHeight: scrollMaxHeight() }}
+            contentClass="gap-2.5 pr-1"
+          >
+            <Field class="min-w-0 gap-1">
+              <FieldLabel label="Name" class="text-xs font-medium text-muted-foreground" />
+              <View class="flex-row items-center gap-1.5 min-w-0">
+                <Popover
+                  open={iconPickerOpen()}
+                  onOpenChange={({ open }) => iconPickerOpen.set(open)}
+                  side="bottom"
+                  align="start"
+                  sideOffset={4}
+                  trigger={
+                    <Button
+                      variant="outline"
+                      size="icon-sm"
+                      testID="project-script-icon-trigger"
+                      accessibilityLabel="Choose icon"
+                      disabled={busy()}
+                      class="size-8 shrink-0 rounded-md"
+                    >
+                      <ScriptIcon icon={icon()} class="size-3.5 tint-foreground" />
+                    </Button>
+                  }
+                >
+                  <PopoverContent class="w-auto rounded-lg border-border bg-popover p-2 shadow-lg">
+                    <View class="flex-row flex-wrap gap-1.5" style={{ width: 212 }}>
+                      <Each of={PROJECT_SCRIPT_ICONS} key={(option) => option.id}>
+                        {(option) => (
+                          <Button
+                            variant={icon() === option().id ? "secondary" : "outline"}
+                            size="sm"
+                            testID={`project-script-icon-${option().id}`}
+                            accessibilityLabel={option().label}
+                            accessibilityState={{
+                              selected: icon() === option().id,
+                              pressed: icon() === option().id,
+                            }}
+                            onPress={() => {
+                              icon.set(option().id);
+                              iconPickerOpen.set(false);
+                            }}
+                            class="h-auto flex-col items-center justify-center gap-1 rounded-md px-2 py-1.5"
+                            classList={{
+                              "border-primary/70 bg-primary/10": icon() === option().id,
+                              "border-border/70": icon() !== option().id,
+                            }}
+                            style={{ width: 66 }}
+                          >
+                            <ScriptIcon icon={option().id} class="size-3.5 tint-foreground" />
+                            <Text class="text-[11px] font-normal text-foreground">{option().label}</Text>
+                          </Button>
+                        )}
+                      </Each>
+                    </View>
+                  </PopoverContent>
+                </Popover>
+                <BaseInput
+                  testID="project-script-name"
+                  accessibilityLabel="Name"
+                  value={name()}
+                  onChange={({ value }) => {
+                    name.set(value);
+                    clearDraftError();
+                  }}
+                  onSubmit={() => void submit()}
+                  placeholder="Test"
+                  autoFocus
+                  submitBehavior="submit"
+                  disabled={busy()}
+                  class="flex-1 min-w-0 h-8 rounded-md border border-input bg-background px-2.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
+                />
+              </View>
+            </Field>
+
+            <Field class="min-w-0 gap-1">
+              <FieldLabel label="Command" class="text-xs font-medium text-muted-foreground" />
+              <BaseInput
+                testID="project-script-command"
+                accessibilityLabel="Command"
+                value={command()}
                 onChange={({ value }) => {
-                  name.set(value);
+                  command.set(value);
                   clearDraftError();
                 }}
-                onSubmit={() => void submit()}
-                placeholder="Test"
-                autoFocus
-                submitBehavior="submit"
+                placeholder="bun test"
+                multiline
+                submitBehavior="newline"
+                autoCapitalize="none"
+                autoCorrect={false}
                 disabled={busy()}
-                class="flex-1 min-w-0 h-9 rounded-md border border-input bg-background px-2.5 text-sm text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
+                style={{ minHeight: 80, direction: "ltr" }}
+                class="w-full rounded-md border border-input bg-background px-2.5 py-1.5 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
+              />
+            </Field>
+
+            <Field class="min-w-0 gap-1">
+              <FieldLabel label="Preview URL (optional)" class="text-xs font-medium text-muted-foreground" />
+              <BaseInput
+                testID="project-script-preview-url"
+                accessibilityLabel="Preview URL"
+                value={previewUrl()}
+                onChange={({ value }) => {
+                  previewUrl.set(value);
+                  clearDraftError();
+                }}
+                placeholder="http://localhost:5173"
+                autoCapitalize="none"
+                autoCorrect={false}
+                disabled={busy()}
+                class="w-full h-8 rounded-md border border-input bg-background px-2.5 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
+              />
+              <If when={previewUnavailable()} else={
+                <FieldDescription
+                  label={
+                    autoOpenPreview() && previewUrl().trim()
+                      ? "Running this script opens the paired server’s URL in Preview."
+                      : "Use localhost with a port on the paired server, for example localhost:5173."
+                  }
+                  class="mt-0 text-[11px] leading-snug text-muted-foreground"
+                />
+              }>
+                <Alert class="border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5">
+                  <AlertDescription
+                    testID="project-script-preview-unavailable"
+                    role="status"
+                    description="Auto-open unavailable here. Check the address, connection and preview permission. You can still save this script."
+                    class="text-[11px] leading-snug text-amber-800 dark:text-amber-300"
+                  />
+                </Alert>
+              </If>
+            </Field>
+
+            <Separator class="my-0.5 bg-border/60" />
+
+            <View class="gap-1.5">
+              <Text class="text-[11px] leading-snug text-muted-foreground">
+                Only enable automatic scripts for trusted checkouts. They run as the server account.
+              </Text>
+              <If when={roleChanges().length > 0}>
+                <Alert class="border-border/70 bg-muted/40 px-2.5 py-1.5">
+                  <AlertDescription
+                    testID="project-script-role-changes"
+                    role="status"
+                    description={roleChanges().join(" ")}
+                    class="text-xs leading-snug text-foreground"
+                  />
+                </Alert>
+              </If>
+              <ScriptOptionToggle
+                label="Run automatically on worktree creation"
+                testID="project-script-run-on-worktree-create"
+                checked={runOnWorktreeCreate()}
+                disabled={busy()}
+                onChange={(checked) => {
+                  runOnWorktreeCreate.set(checked);
+                  clearDraftError();
+                }}
+              />
+              <ScriptOptionToggle
+                label="Wait for it to finish before the agent starts"
+                testID="project-script-wait-for-setup"
+                checked={waitForSetup()}
+                disabled={busy() || !runOnWorktreeCreate()}
+                onChange={(checked) => {
+                  waitForSetup.set(checked);
+                  clearDraftError();
+                }}
+              />
+              <ScriptOptionToggle
+                label="Run in the thread's worktree when the thread settles"
+                hint="Saving enables automatic execution in managed worktrees."
+                testID="project-script-run-on-settle"
+                checked={runOnSettle()}
+                disabled={busy()}
+                onChange={(checked) => {
+                  runOnSettle.set(checked);
+                  clearDraftError();
+                }}
+              />
+              <ScriptOptionToggle
+                label="Stop this script when the thread settles"
+                testID="project-script-stop-on-settle"
+                checked={stopOnSettle()}
+                disabled={busy()}
+                onChange={(checked) => {
+                  stopOnSettle.set(checked);
+                  clearDraftError();
+                }}
+              />
+              <ScriptOptionToggle
+                label="Open preview automatically when this script runs"
+                testID="project-script-auto-open-preview"
+                checked={autoOpenPreview()}
+                disabled={busy() || previewUrl().trim() === ""}
+                onChange={(checked) => {
+                  autoOpenPreview.set(checked);
+                  clearDraftError();
+                }}
               />
             </View>
-          </View>
 
-          <View class="gap-1 min-w-0">
-            <Text class="text-xs font-medium text-muted-foreground">Command</Text>
-            <Input
-              testID="project-script-command"
-              accessibilityLabel="Command"
-              value={command()}
-              onChange={({ value }) => {
-                command.set(value);
-                clearDraftError();
-              }}
-              placeholder="bun test"
-              multiline
-              submitBehavior="newline"
-              autoCapitalize="none"
-              autoCorrect={false}
-              disabled={busy()}
-              style={{ minHeight: 88, direction: "ltr" }}
-              class="w-full rounded-md border border-input bg-background px-2.5 py-1.5 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
-            />
-          </View>
-
-          <View class="gap-1 min-w-0">
-            <Text class="text-xs font-medium text-muted-foreground">Preview URL (optional)</Text>
-            <Input
-              testID="project-script-preview-url"
-              accessibilityLabel="Preview URL"
-              value={previewUrl()}
-              onChange={({ value }) => {
-                previewUrl.set(value);
-                clearDraftError();
-              }}
-              placeholder="http://localhost:5173"
-              autoCapitalize="none"
-              autoCorrect={false}
-              disabled={busy()}
-              class="w-full h-8 rounded-md border border-input bg-background px-2.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
-            />
-            <If when={previewUnavailable()} else={
-              <Text class="text-[11px] leading-snug text-muted-foreground">
-                {autoOpenPreview() && previewUrl().trim()
-                  ? "Running this script opens the paired server’s URL in Preview."
-                  : "Use localhost with a port on the paired server, for example localhost:5173."}
-              </Text>
-            }>
-              <Text testID="project-script-preview-unavailable" role="status"
-                class="text-[11px] leading-snug text-amber-600">
-                Auto-open unavailable here. Check the address, connection and preview permission. You can still save this script.
-              </Text>
-            </If>
-          </View>
-
-          <View class="gap-2">
-            <Text class="text-[11px] leading-snug text-muted-foreground">
-              Only enable automatic scripts for trusted checkouts. They run as the server account.
-            </Text>
-            <If when={roleChanges().length > 0}>
-              <Text testID="project-script-role-changes" role="status" class="text-xs leading-snug text-foreground">
-                {roleChanges().join(" ")}
-              </Text>
-            </If>
-            <ScriptOptionToggle
-              label="Run automatically on worktree creation"
-              testID="project-script-run-on-worktree-create"
-              checked={runOnWorktreeCreate()}
-              disabled={busy()}
-              onChange={(checked) => {
-                runOnWorktreeCreate.set(checked);
-                clearDraftError();
-              }}
-            />
-            <ScriptOptionToggle
-              label="Wait for it to finish before the agent starts"
-              testID="project-script-wait-for-setup"
-              checked={waitForSetup()}
-              disabled={busy() || !runOnWorktreeCreate()}
-              onChange={(checked) => {
-                waitForSetup.set(checked);
-                clearDraftError();
-              }}
-            />
-            <ScriptOptionToggle
-              label="Run in the thread's worktree when the thread settles"
-              hint="Saving enables automatic execution in managed worktrees."
-              testID="project-script-run-on-settle"
-              checked={runOnSettle()}
-              disabled={busy()}
-              onChange={(checked) => {
-                runOnSettle.set(checked);
-                clearDraftError();
-              }}
-            />
-            <ScriptOptionToggle
-              label="Stop this script when the thread settles"
-              testID="project-script-stop-on-settle"
-              checked={stopOnSettle()}
-              disabled={busy()}
-              onChange={(checked) => {
-                stopOnSettle.set(checked);
-                clearDraftError();
-              }}
-            />
-            <ScriptOptionToggle
-              label="Open preview automatically when this script runs"
-              testID="project-script-auto-open-preview"
-              checked={autoOpenPreview()}
-              disabled={busy() || previewUrl().trim() === ""}
-              onChange={(checked) => {
-                autoOpenPreview.set(checked);
-                clearDraftError();
-              }}
-            />
-          </View>
-
-          <If when={notice() !== null}>
-            <View
-              testID="project-script-editor-notice"
-              class="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-2"
-            >
-              <Text class="text-xs leading-snug text-emerald-800 dark:text-emerald-300">
-                {notice() ?? ""}
-              </Text>
-            </View>
-          </If>
-
-          <If when={error() !== null}>
-            <View testID="project-script-editor-error" role="alert" class="gap-2">
-              <View
-                class="rounded-lg border px-2.5 py-2"
-                classList={{
-                  "border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300":
-                    conflict(),
-                  "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300":
-                    !conflict(),
-                }}
+            <If when={notice() !== null}>
+              <Alert
+                testID="project-script-editor-notice"
+                class="rounded-lg border-emerald-500/30 bg-emerald-500/10 px-2.5 py-2"
               >
-                <Text class="text-xs leading-relaxed text-current">{error() ?? ""}</Text>
-              </View>
-              <If when={conflict()}>
-                <View class="flex-row justify-end">
-                  <UiButton
-                    size="xs"
-                    variant="secondary"
-                    label={reloading() ? "Reloading…" : "Reload"}
-                    disabled={busy() || reloading()}
-                    busy={reloading()}
-                    onPress={() => void reload()}
-                    testID="project-script-editor-reload"
+                <AlertDescription
+                  description={notice() ?? ""}
+                  class="text-xs leading-snug text-emerald-800 dark:text-emerald-300"
+                />
+              </Alert>
+            </If>
+
+            <If when={error() !== null}>
+              <View testID="project-script-editor-error" role="alert" class="gap-1.5">
+                <Alert
+                  variant={conflict() ? "default" : "destructive"}
+                  class="rounded-lg px-2.5 py-2"
+                  classList={{
+                    "border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300":
+                      conflict(),
+                    "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300":
+                      !conflict(),
+                  }}
+                >
+                  <AlertDescription
+                    description={error() ?? ""}
+                    class="text-xs leading-relaxed"
+                    classList={{
+                      "text-amber-800 dark:text-amber-300": conflict(),
+                      "text-red-700 dark:text-red-300": !conflict(),
+                    }}
                   />
+                </Alert>
+                <If when={conflict()}>
+                  <View class="flex-row justify-end">
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      label={reloading() ? "Reloading…" : "Reload"}
+                      disabled={busy() || reloading()}
+                      onPress={() => void reload()}
+                      testID="project-script-editor-reload"
+                      class="h-6 px-2.5 text-xs"
+                    >
+                      <If when={reloading()}>
+                        <Spinner class="size-3" accessibilityLabel="Reloading settings" />
+                      </If>
+                    </Button>
+                  </View>
+                </If>
+              </View>
+            </If>
+
+            <If when={deleteConfirmOpen()}>
+              <Alert
+                variant="destructive"
+                testID="project-script-delete-confirm-panel"
+                class="flex-col gap-2 rounded-lg border-red-500/30 bg-red-500/10 p-2.5"
+              >
+                <AlertDescription
+                  description={`Delete project script "${savedName()}"? This cannot be undone.`}
+                  class="text-xs leading-snug text-foreground"
+                />
+                <View class="flex-row flex-wrap justify-end gap-1.5">
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    label="Cancel"
+                    disabled={busy()}
+                    onPress={() => deleteConfirmOpen.set(false)}
+                    testID="project-script-delete-cancel"
+                    class="h-6 px-2 text-xs"
+                  />
+                  <Button
+                    size="xs"
+                    variant="destructive"
+                    label={submitting() ? "Deleting…" : "Delete action"}
+                    disabled={busy()}
+                    onPress={() => void confirmDelete()}
+                    testID="project-script-delete-confirm"
+                    class="h-6 px-2.5 text-xs"
+                  >
+                    <If when={submitting()}>
+                      <Spinner class="size-3" accessibilityLabel="Deleting script" />
+                    </If>
+                  </Button>
                 </View>
+              </Alert>
+            </If>
+          </Scroll>
+
+          <DialogFooter class="flex-row flex-wrap items-center gap-2 border-t border-border/60 pt-2.5 sm:justify-between">
+            <View>
+              <If when={isEditing()}>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  label="Delete"
+                  disabled={busy()}
+                  onPress={() => deleteConfirmOpen.set(true)}
+                  testID="project-script-delete"
+                  class="h-7 px-2.5 text-xs text-destructive hover:text-destructive"
+                />
               </If>
             </View>
-          </If>
-
-          <If when={deleteConfirmOpen()}>
-            <View
-              testID="project-script-delete-confirm-panel"
-              class="gap-2 rounded-lg border border-red-500/30 bg-red-500/10 p-3"
-            >
-              <Text class="text-xs leading-snug text-foreground">
-                {`Delete project script "${savedName()}"? This cannot be undone.`}
-              </Text>
-              <View class="flex-row flex-wrap justify-end gap-2">
-                <UiButton
-                  size="xs"
-                  variant="ghost"
-                  label="Cancel"
-                  disabled={busy()}
-                  onPress={() => deleteConfirmOpen.set(false)}
-                  testID="project-script-delete-cancel"
-                />
-                <UiButton
-                  size="xs"
-                  variant="danger"
-                  label={submitting() ? "Deleting…" : "Delete action"}
-                  disabled={busy()}
-                  onPress={() => void confirmDelete()}
-                  testID="project-script-delete-confirm"
-                />
-              </View>
+            <View class="flex-row items-center gap-1.5">
+              <Button
+                size="sm"
+                variant="ghost"
+                label="Cancel"
+                disabled={busy()}
+                onPress={close}
+                testID="project-script-cancel"
+                class="h-7 px-2.5 text-xs"
+              />
+              <Button
+                size="sm"
+                variant="default"
+                label={
+                  submitting()
+                    ? "Saving…"
+                    : isEditing()
+                      ? "Save changes"
+                      : "Save script"
+                }
+                disabled={busy()}
+                onPress={() => void submit()}
+                testID="project-script-save"
+                class="h-7 px-3 text-xs"
+              >
+                <If when={submitting()}>
+                  <Spinner class="size-3" accessibilityLabel="Saving script" />
+                </If>
+              </Button>
             </View>
-          </If>
-        </Scroll>
-
-        <View class="flex-row flex-wrap items-center gap-2">
-          <If when={isEditing()}>
-            <UiButton
-              size="sm"
-              variant="ghost"
-              label="Delete"
-              disabled={busy()}
-              onPress={() => deleteConfirmOpen.set(true)}
-              testID="project-script-delete"
-            />
-          </If>
-          <View class="flex-1" />
-          <UiButton
-            size="sm"
-            variant="ghost"
-            label="Cancel"
-            disabled={busy()}
-            onPress={close}
-            testID="project-script-cancel"
-          />
-          <UiButton
-            size="sm"
-            variant="primary"
-            label={
-              submitting()
-                ? "Saving…"
-                : isEditing()
-                  ? "Save changes"
-                  : "Save script"
-            }
-            busy={submitting()}
-            disabled={busy()}
-            onPress={() => void submit()}
-            testID="project-script-save"
-          />
+          </DialogFooter>
         </View>
-      </View>
+      </DialogContent>
     </Dialog>
   );
 }

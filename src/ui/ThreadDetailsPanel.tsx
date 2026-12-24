@@ -1,5 +1,22 @@
 import { cleanup, computed, effect, type JSX, Scroll, signal, Text, untracked, View } from "nsh";
-import { Button, Popover } from "nsh/base";
+import { Button as BaseButton } from "nsh/base";
+import {
+  Alert,
+  AlertDescription,
+  Badge,
+  Button,
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+  Field,
+  FieldLabel,
+  Popover,
+  PopoverContent,
+  Separator,
+  Spinner,
+  Switch,
+  toast,
+} from "nsh-shadcn";
 
 import type {
   CiCheckStatus,
@@ -239,6 +256,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
   const resetVisibility = () => {
     storedVisibility.set({});
     resetThreadDetailsVisibility();
+    toast.success("Thread details reset to default.");
   };
 
   // Close transient sub-views when changing environment or thread.
@@ -627,9 +645,11 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
             </If>
             <If when={info().modeLabel}>
               {(mode) => (
-                <View class="shrink-0 rounded-full border border-border/70 bg-muted/60 px-1.5 py-0.5">
-                  <Text class="text-xs leading-none font-medium text-muted-foreground">{mode()}</Text>
-                </View>
+                <Badge
+                  variant="secondary"
+                  label={mode()}
+                  class="shrink-0 rounded-full px-1.5 py-0 text-[10px] leading-tight font-medium text-muted-foreground"
+                />
               )}
             </If>
           </View>
@@ -652,9 +672,11 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
           <Text class="text-xs text-muted-foreground">Scripts</Text>
           <If when={props.onOpenProjectScripts !== undefined}>
             <Button
+              variant="ghost"
+              size="icon-xs"
               testID="thread-details-edit-scripts"
               accessibilityLabel="Edit project scripts"
-              class="size-5 items-center justify-center rounded-md hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+              class="size-5 rounded-md"
               onPress={() => {
                 open.set(false);
                 props.onOpenProjectScripts?.();
@@ -666,7 +688,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
         </View>
         <Each of={projectScripts()} key={(s) => s.id}>
           {(script) => (
-            <Button
+            <BaseButton
               testID={`thread-details-script-${script().id}`}
               class={compactRowClass}
               disabled={props.onRunProjectScript === undefined}
@@ -682,7 +704,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
               <Text class="max-w-28 shrink-0 truncate font-mono text-xs text-muted-foreground">
                 {script().source}
               </Text>
-            </Button>
+            </BaseButton>
           )}
         </Each>
       </View>
@@ -710,7 +732,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
           </If>
           <If when={info().pr}>
             {(pr) => (
-              <Button
+              <BaseButton
                 testID="thread-details-pr"
                 class={rowClass}
                 disabled={props.onOpenPullRequest === undefined}
@@ -726,9 +748,11 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                   </Text>
                   <View class="flex-row items-center gap-1.5">
                     <Text class="shrink-0 font-mono text-xs text-muted-foreground">{`#${pr().number}`}</Text>
-                    <Text class="shrink-0 text-xs text-muted-foreground">
-                      {prStateLabel(pr().state)}
-                    </Text>
+                    <Badge
+                      variant="secondary"
+                      label={prStateLabel(pr().state)}
+                      class="px-1.5 py-0 text-[10px] leading-tight font-medium"
+                    />
                     <If when={prCiSummary(pr())}>
                       {(ci) => (
                         <Text class="shrink-0 text-xs font-medium" classList={prCiToneClass(pr().ciStatus)}>
@@ -738,7 +762,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                     </If>
                   </View>
                 </View>
-              </Button>
+              </BaseButton>
             )}
           </If>
         </View>
@@ -749,7 +773,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
   const renderChanges = () => (
     <If when={changesSummary()}>
       {(info) => (
-        <Button
+        <BaseButton
           testID="thread-details-changes"
           class={compactRowClass}
           disabled={props.onOpenChanges === undefined}
@@ -771,7 +795,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
           <If when={info().sync !== ""}>
             <Text class="shrink-0 font-mono text-xs text-muted-foreground">{info().sync}</Text>
           </If>
-        </Button>
+        </BaseButton>
       )}
     </If>
   );
@@ -783,12 +807,19 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
           {`Isolated repositories (${repositories().length})`}
         </Text>
         <Button
-          class={rowClass}
+          variant="outline"
+          size="xs"
+          class="h-6 w-full justify-start gap-2 px-2 text-xs"
           testID="task-folder-inspect"
           disabled={inspecting()}
           onPress={() => void inspect()}
         >
-          <UiIcon name="gitFork" class="size-3.5 shrink-0 tint-muted-foreground" />
+          <If
+            when={inspecting()}
+            else={<UiIcon name="gitFork" class="size-3 shrink-0 tint-muted-foreground" />}
+          >
+            <Spinner class="size-3 shrink-0" accessibilityLabel="Inspecting task folder" />
+          </If>
           <Text class="text-xs text-foreground">
             {inspecting()
               ? "Checking…"
@@ -800,13 +831,21 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
           </Text>
         </Button>
         <If when={failed()}>
-          <Text role="alert" class="text-xs text-destructive">
-            Could not inspect this task folder.
-          </Text>
+          <Alert variant="destructive" class="border-red-500/30 bg-red-500/10 px-2 py-1.5">
+            <AlertDescription
+              role="alert"
+              description="Could not inspect this task folder."
+              class="text-xs text-red-700 dark:text-red-300"
+            />
+          </Alert>
         </If>
         <If when={report() !== null}>
-          <View role="status" testID="task-folder-report" class="gap-1">
-            <Text class="text-xs text-muted-foreground">
+          <View
+            role="status"
+            testID="task-folder-report"
+            class="gap-1 rounded-md border border-border/60 bg-muted/30 px-2 py-1.5"
+          >
+            <Text class="text-xs font-medium text-muted-foreground">
               {reasons().length
                 ? "Reasons to keep this folder"
                 : "No blockers found in local checks"}
@@ -814,7 +853,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
             <Each of={reasons()} key={(reason) => reason}>
               {(reason) => <Text class="text-xs text-foreground select-text">{reason()}</Text>}
             </Each>
-            <Text class="text-xs text-muted-foreground">
+            <Text class="text-[11px] text-muted-foreground">
               Local snapshot only. No files removed.
             </Text>
           </View>
@@ -868,9 +907,11 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
         </Text>
         <If when={agents().totalCount > 0}>
           <Button
+            variant="ghost"
+            size="xs"
             testID="lineage-subagents"
             accessibilityLabel="Open subagents in panel"
-            class="flex-row items-center gap-1 rounded-md px-1.5 py-0.5 hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+            class="h-5 flex-row items-center gap-1 rounded-md px-1.5 text-xs"
             onPress={() => showAgent(null)}
           >
             <Text class="text-xs font-medium text-foreground">
@@ -882,7 +923,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
       </View>
       <Each of={related()} key={(t) => t.id}>
         {(thread) => (
-          <Button
+          <BaseButton
             testID={`lineage-thread-${thread().id}`}
             class={compactRowClass}
             onPress={() => {
@@ -892,53 +933,66 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
           >
             <UiIcon name="gitFork" class="size-3.5 shrink-0 tint-muted-foreground" />
             <Text class="min-w-0 flex-1 truncate text-xs text-foreground">{thread().title}</Text>
-            <Text class="shrink-0 text-xs text-muted-foreground">
-              {thread().lineage.parentThreadId === registry.activeThreadId() ? "Fork" : "Parent"}
-            </Text>
-          </Button>
+            <Badge
+              variant="outline"
+              label={thread().lineage.parentThreadId === registry.activeThreadId() ? "Fork" : "Parent"}
+              class="shrink-0 px-1.5 py-0 text-[10px] leading-tight text-muted-foreground"
+            />
+          </BaseButton>
         )}
       </Each>
-      <Each of={["active", "previous"]} key={(group) => group}>
-        {(group) => (
-          <View>
-            <If when={group() === "previous" && previousCount() > 0}>
-              <Button
-                testID="lineage-previous"
-                class={compactRowClass}
-                accessibilityState={{ expanded: previousExpanded() }}
-                onPress={() => previousExpanded.set(!previousExpanded())}
-              >
-                <UiIcon
-                  name={previousExpanded() ? "chevronDown" : "chevronRight"}
-                  class="size-3 shrink-0 tint-muted-foreground"
-                />
-                <Text class="text-xs text-muted-foreground">
-                  {`Previous agents (${previousCount()})`}
-                </Text>
-              </Button>
-            </If>
+      <Each of={agents().entries.filter((entry) => isSubagentStatusActive(entry.status))} key={(entry) => entry.id}>
+        {(agent) => (
+          <BaseButton
+            class={compactRowClass}
+            testID={`lineage-agent-${agent().id}`}
+            onPress={() => showAgent(agent().id)}
+          >
+            <View
+              class="size-1.5 shrink-0 rounded-full bg-emerald-500"
+              classList={{ "bg-amber-500": agent().attentionKind !== null }}
+            />
+            <Text class="min-w-0 flex-1 truncate text-xs text-foreground">
+              {agent().title}
+            </Text>
+            <Text class="shrink-0 text-xs text-muted-foreground">
+              {agent().progressLabel}
+            </Text>
+          </BaseButton>
+        )}
+      </Each>
+      <If when={previousCount() > 0}>
+        <Collapsible
+          open={previousExpanded()}
+          onOpenChange={({ open: next }) => previousExpanded.set(next)}
+        >
+          <CollapsibleTrigger
+            testID="lineage-previous"
+            accessibilityState={{ expanded: previousExpanded() }}
+            class={compactRowClass}
+          >
+            <UiIcon
+              name={previousExpanded() ? "chevronDown" : "chevronRight"}
+              class="size-3 shrink-0 tint-muted-foreground"
+            />
+            <Text class="text-xs text-muted-foreground">
+              {`Previous agents (${previousCount()})`}
+            </Text>
+          </CollapsibleTrigger>
+          <CollapsibleContent contentClass="gap-0.5">
             <Each
-              of={
-                group() === "previous" && !previousExpanded()
-                  ? []
-                  : agents().entries.filter(
-                      (entry) => isSubagentStatusActive(entry.status) === (group() === "active"),
-                    )
-              }
+              of={agents().entries.filter((entry) => !isSubagentStatusActive(entry.status))}
               key={(entry) => entry.id}
             >
               {(agent) => (
-                <Button
+                <BaseButton
                   class={compactRowClass}
                   testID={`lineage-agent-${agent().id}`}
                   onPress={() => showAgent(agent().id)}
                 >
                   <View
                     class="size-1.5 shrink-0 rounded-full bg-muted-foreground/50"
-                    classList={{
-                      "bg-emerald-500": group() === "active",
-                      "bg-amber-500": agent().attentionKind !== null,
-                    }}
+                    classList={{ "bg-amber-500": agent().attentionKind !== null }}
                   />
                   <Text class="min-w-0 flex-1 truncate text-xs text-foreground">
                     {agent().title}
@@ -946,12 +1000,12 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                   <Text class="shrink-0 text-xs text-muted-foreground">
                     {agent().progressLabel}
                   </Text>
-                </Button>
+                </BaseButton>
               )}
             </Each>
-          </View>
-        )}
-      </Each>
+          </CollapsibleContent>
+        </Collapsible>
+      </If>
     </View>
   );
 
@@ -979,8 +1033,10 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
             {sectionHeader("Tasks", () => (
               <If when={s().total > 0}>
                 <Button
+                  variant="ghost"
+                  size="xs"
                   accessibilityState={{ expanded: tasksExpanded() }}
-                  class="flex-row items-center gap-1 rounded-md px-1.5 py-0.5 hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+                  class="h-5 flex-row items-center gap-1 rounded-md px-1.5"
                   onPress={() => tasksExpanded.set(!tasksExpanded())}
                 >
                   <Text
@@ -1004,7 +1060,11 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                 <View class="flex-row items-start gap-2 px-2 py-0.5">
                   <UiIcon name="target" class="mt-0.5 size-3.5 shrink-0 tint-muted-foreground" />
                   <Text class="min-w-0 flex-1 text-xs text-foreground">{g().objective}</Text>
-                  <Text class="shrink-0 font-mono text-xs text-muted-foreground">{g().status}</Text>
+                  <Badge
+                    variant="outline"
+                    label={g().status}
+                    class="shrink-0 px-1.5 py-0 font-mono text-[10px] leading-tight text-muted-foreground"
+                  />
                 </View>
               )}
             </If>
@@ -1057,7 +1117,13 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
           <View class="flex-row items-center justify-between gap-2 pl-5.5">
             <Text class="text-xs text-muted-foreground">{info().runtimeMode}</Text>
             <If when={info().interactionMode}>
-              {(mode) => <Text class="text-xs font-medium text-primary">{mode()}</Text>}
+              {(mode) => (
+                <Badge
+                  variant="outline"
+                  label={mode()}
+                  class="border-primary/25 bg-primary/10 px-1.5 py-0 text-[10px] leading-tight font-medium text-primary"
+                />
+              )}
             </If>
           </View>
           <If when={info().usedTokens !== null}>
@@ -1134,72 +1200,73 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
     <Popover
       open={open()}
       onOpenChange={({ open: next }) => open.set(next)}
-      placement="bottom"
+      side="bottom"
       align="end"
-      offset={6}
-      popupClass="w-80 overflow-hidden rounded-xl border border-border/80 bg-popover text-popover-foreground shadow-xl"
+      sideOffset={6}
       trigger={
         <Button
+          variant="ghost"
+          size="icon-sm"
           testID="header-thread-details"
           accessibilityLabel="Toggle thread details panel"
-          selected={open()}
-          class="size-7 shrink-0 items-center justify-center rounded-md hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+          accessibilityState={{ selected: open() }}
+          class="size-7 shrink-0 rounded-md"
           classList={{ "bg-accent": open() }}
         >
           <UiIcon name="squareMenu" class="size-4 tint-muted-foreground" />
         </Button>
       }
     >
-      <View class="overflow-hidden">
-        <View class="flex-row items-center justify-between border-b border-border/50 px-3 py-2">
-          <Text class="text-xs font-medium text-muted-foreground">
-            {customizing() ? "Show in thread details" : "Thread details"}
-          </Text>
-          <Button
-            testID="thread-details-customize"
-            accessibilityLabel="Choose what to show"
-            selected={customizing()}
-            class="size-6 items-center justify-center rounded-md hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
-            classList={{ "bg-accent": customizing() }}
-            onPress={() => customizing.set(!customizing())}
-          >
-            <UiIcon name="slidersHorizontal" class="size-3.5 tint-muted-foreground" />
-          </Button>
-        </View>
+      <PopoverContent class="w-80 overflow-hidden rounded-xl border-border/80 bg-popover p-0 text-popover-foreground shadow-xl">
+        <View class="overflow-hidden">
+          <View class="flex-row items-center justify-between border-b border-border/50 px-3 py-2">
+            <Text class="text-xs font-medium text-muted-foreground">
+              {customizing() ? "Show in thread details" : "Thread details"}
+            </Text>
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              testID="thread-details-customize"
+              accessibilityLabel="Choose what to show"
+              accessibilityState={{ selected: customizing() }}
+              class="size-6 rounded-md"
+              classList={{ "bg-accent": customizing() }}
+              onPress={() => customizing.set(!customizing())}
+            >
+              <UiIcon name="slidersHorizontal" class="size-3.5 tint-muted-foreground" />
+            </Button>
+          </View>
 
-        <Scroll style={{ maxHeight: 460 }}>
-          <If when={customizing()}>
-            <View class="gap-0.5 p-1.5" testID="thread-details-customize-menu">
-              <Each of={THREAD_DETAILS_ITEMS} key={(item) => item.id}>
-                {(item) => (
-                  <Button
-                    testID={`thread-details-toggle-${item().id}`}
-                    accessibilityState={{ checked: visibility()[item().id] }}
-                    class={compactRowClass}
-                    onPress={() => toggleItem(item().id)}
-                  >
-                    <View
-                      class="size-4 shrink-0 items-center justify-center rounded border"
-                      classList={{
-                        "border-primary bg-primary": visibility()[item().id],
-                        "border-border bg-background": !visibility()[item().id],
-                      }}
+          <Scroll style={{ maxHeight: 460 }}>
+            <If when={customizing()}>
+              <View class="gap-0.5 p-1.5" testID="thread-details-customize-menu">
+                <Each of={THREAD_DETAILS_ITEMS} key={(item) => item.id}>
+                  {(item) => (
+                    <Field
+                      orientation="horizontal"
+                      class="min-h-7 items-center justify-between gap-2 rounded-md px-2 py-1 hover:bg-accent/70"
                     >
-                      <If when={visibility()[item().id]}>
-                        <UiIcon name="check" class="size-2.5 tint-primary-foreground" />
-                      </If>
-                    </View>
-                    <Text class="min-w-0 flex-1 truncate text-xs text-foreground">
-                      {item().label}
-                    </Text>
-                  </Button>
-                )}
-              </Each>
-              <View class="mt-1 border-t border-border/50 pt-1">
+                      <FieldLabel
+                        label={item().label}
+                        class="min-w-0 flex-1 truncate text-xs font-normal text-foreground"
+                      />
+                      <Switch
+                        testID={`thread-details-toggle-${item().id}`}
+                        size="sm"
+                        checked={visibility()[item().id]}
+                        accessibilityLabel={item().label}
+                        onCheckedChange={() => toggleItem(item().id)}
+                      />
+                    </Field>
+                  )}
+                </Each>
+                <Separator class="my-1 bg-border/50" />
                 <Button
+                  variant="ghost"
+                  size="sm"
                   testID="thread-details-reset"
                   disabled={isDefaultVisibility()}
-                  class={compactRowClass}
+                  class="h-7 w-full justify-start gap-2 rounded-md px-2 text-xs"
                   onPress={resetVisibility}
                 >
                   <UiIcon name="rotateCcw" class="size-3.5 shrink-0 tint-muted-foreground" />
@@ -1214,44 +1281,46 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                   </Text>
                 </Button>
               </View>
-            </View>
-          </If>
+            </If>
 
-          <If when={!customizing()}>
-            <View>
-              <Each of={activeSections()} key={(section) => section.key}>
-                {(section, index) => (
-                  <View
-                    class="px-1.5 py-1.5"
-                    classList={{ "border-t border-border/50": index() > 0 }}
-                  >
-                    <View class="gap-0.5">
-                      <Each of={section().items} key={(item) => item.id}>
-                        {(item) => renderItem(item().id)}
-                      </Each>
+            <If when={!customizing()}>
+              <View>
+                <Each of={activeSections()} key={(section) => section.key}>
+                  {(section, index) => (
+                    <View>
+                      <If when={index() > 0}>
+                        <Separator class="bg-border/50" />
+                      </If>
+                      <View class="gap-0.5 px-1.5 py-1.5">
+                        <Each of={section().items} key={(item) => item.id}>
+                          {(item) => renderItem(item().id)}
+                        </Each>
+                      </View>
                     </View>
-                  </View>
-                )}
-              </Each>
+                  )}
+                </Each>
 
-              <If when={activeSections().length === 0}>
-                <View class="p-1.5">
-                  <Button
-                    testID="thread-details-empty-customize"
-                    class={rowClass}
-                    onPress={() => customizing.set(true)}
-                  >
-                    <UiIcon name="slidersHorizontal" class="size-3.5 shrink-0 tint-muted-foreground" />
-                    <Text class="text-xs font-medium text-muted-foreground">
-                      Choose what to show
-                    </Text>
-                  </Button>
-                </View>
-              </If>
-            </View>
-          </If>
-        </Scroll>
-      </View>
+                <If when={activeSections().length === 0}>
+                  <View class="p-1.5">
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      testID="thread-details-empty-customize"
+                      class="h-8 w-full justify-start gap-2 rounded-lg px-2 text-xs"
+                      onPress={() => customizing.set(true)}
+                    >
+                      <UiIcon name="slidersHorizontal" class="size-3.5 shrink-0 tint-muted-foreground" />
+                      <Text class="text-xs font-medium text-muted-foreground">
+                        Choose what to show
+                      </Text>
+                    </Button>
+                  </View>
+                </If>
+              </View>
+            </If>
+          </Scroll>
+        </View>
+      </PopoverContent>
     </Popover>
   );
 }
