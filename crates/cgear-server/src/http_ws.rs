@@ -1593,9 +1593,30 @@ fn build_inner_router(state: AppState) -> Router {
             get(workspace_api::get_vcs_commits),
         )
         .route(
+            "/api/threads/{thread_id}/pull-requests",
+            get(workspace_api::get_thread_pull_requests),
+        )
+        .route(
             "/api/threads/{thread_id}/pull-request",
             get(workspace_api::get_thread_pull_request)
                 .post(workspace_api::post_thread_pull_request),
+        )
+        .route(
+            "/api/threads/{thread_id}/pull-request/watch",
+            post(workspace_api::post_thread_pr_watch)
+                .delete(workspace_api::delete_thread_pr_watch),
+        )
+        .route(
+            "/api/threads/{thread_id}/pull-request/respond",
+            post(workspace_api::post_thread_pr_respond),
+        )
+        .route(
+            "/api/threads/{thread_id}/pull-request/review",
+            post(workspace_api::post_thread_pr_review),
+        )
+        .route(
+            "/api/threads/{thread_id}/pull-request/merge",
+            post(workspace_api::post_thread_pr_merge),
         )
         .route(
             "/api/threads/{thread_id}/pull-request/fast-forward",

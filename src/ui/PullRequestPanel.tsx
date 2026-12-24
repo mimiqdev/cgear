@@ -1,5 +1,5 @@
-import { cleanup, computed, effect, Scroll, signal, Text, View } from "nsh";
-import { Button } from "nsh/base";
+import { cleanup, computed, effect, Scroll, signal, Text, untracked, View } from "nsh";
+import { Button, Input, Select } from "nsh/base";
 
 import type {
   CiCheckStatus,
@@ -8,12 +8,17 @@ import type {
   PullRequestInfo,
   PullRequestReviewState,
   PullRequestState,
+  ThreadPullRequestLink,
 } from "../contracts";
-import type { ClientRegistry } from "../runtime";
+import type {
+  ClientRegistry,
+  PullRequestMergeMethod,
+  PullRequestReviewVerdict,
+} from "../runtime";
 import { UiIcon, UiIconButton } from "./icons";
 import { describeError, type Tone } from "./logic";
 import { TimelineMarkdown } from "./MarkdownExtensions";
-import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
+import { SelectTrigger, UiBadge, UiButton, UiErrorBanner } from "./primitives";
 import { PullRequestActivityList } from "./PullRequestActivityList";
 import { PullRequestCodeTab } from "./PullRequestCodeTab";
 import { PullRequestDiscussions } from "./PullRequestDiscussions";
@@ -140,6 +145,34 @@ type SummaryActivityTab = "threads" | "comments" | "reviews" | "commits";
 
 const ACTIVITY_TABS = ["comments", "reviews", "commits"] as const;
 
+const MERGE_METHOD_ITEMS: { value: PullRequestMergeMethod; title: string }[] = [
+  { value: "squash", title: "Squash" },
+  { value: "merge", title: "Merge" },
+  { value: "rebase", title: "Rebase" },
+];
+
+const REVIEW_VERDICT_OPTIONS: { value: PullRequestReviewVerdict; label: string }[] = [
+  { value: "comment", label: "Comment" },
+  { value: "approve", label: "Approve" },
+  { value: "request-changes", label: "Request changes" },
+];
+
+function watchStatusBadgeLabel(link: ThreadPullRequestLink | undefined): string | null {
+  if (!link?.watch) return null;
+  return link.watch.until === "merged" ? "Watching until merged" : "Watching checks";
+}
+
+function mergeMethodLabel(method: PullRequestMergeMethod): string {
+  switch (method) {
+    case "squash":
+      return "Squash";
+    case "merge":
+      return "Merge";
+    case "rebase":
+      return "Rebase";
+  }
+}
+
 function formatRelativeTime(iso: string | undefined): string {
   if (!iso) return "";
   const time = new Date(iso).getTime();
@@ -183,15 +216,40 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
   const seenHead = signal<string | undefined>(undefined);
   const updatingReview = signal(false);
 
+  const linkedPullRequests = signal<ThreadPullRequestLink[]>([]);
+  const watchBusyKey = signal<string | null>(null);
+  const reviewFormOpen = signal(false);
+  const reviewVerdict = signal<PullRequestReviewVerdict>("comment");
+  const reviewBody = signal("");
+  const reviewSubmitting = signal(false);
+  const commentFormOpen = signal(false);
+  const commentBody = signal("");
+  const commentSubmitting = signal(false);
+  const mergeMethod = signal<PullRequestMergeMethod>("squash");
+  const mergeConfirmArmed = signal(false);
+  const mergeBusy = signal(false);
+  const prActionFeedback = signal<{ ok: boolean; message: string } | null>(null);
+
   let lastThreadScope = "";
   let previousPrUrl: string | undefined;
   let previousBranch: string | undefined;
   let prGeneration = 0;
+  let linkedPrGeneration = 0;
   let ciLogsGeneration = 0;
+  let mergeConfirmTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearMergeConfirmTimer = () => {
+    if (mergeConfirmTimer !== null) {
+      clearTimeout(mergeConfirmTimer);
+      mergeConfirmTimer = null;
+    }
+  };
 
   cleanup(() => {
     prGeneration += 1;
+    linkedPrGeneration += 1;
     ciLogsGeneration += 1;
+    clearMergeConfirmTimer();
   });
 
   const store = computed(() => props.registry.activeStore());
@@ -271,10 +329,22 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
   const resetUiState = () => {
     prGeneration += 1;
     ciLogsGeneration += 1;
+    clearMergeConfirmTimer();
     updatingReview.set(false);
     seenHead.set(undefined);
     prRefreshing.set(false);
     prActionError.set(null);
+    prActionFeedback.set(null);
+    watchBusyKey.set(null);
+    reviewFormOpen.set(false);
+    reviewVerdict.set("comment");
+    reviewBody.set("");
+    reviewSubmitting.set(false);
+    commentFormOpen.set(false);
+    commentBody.set("");
+    commentSubmitting.set(false);
+    mergeConfirmArmed.set(false);
+    mergeBusy.set(false);
     mainTab.set("summary");
     summaryActivityTab.set("threads");
     descriptionOpen.set(true);
@@ -287,6 +357,23 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
     ciRerunFeedback.set(null);
   };
 
+  const loadLinkedPullRequests = async () => {
+    const envId = props.registry.activeEnvironmentId();
+    const threadId = props.registry.activeThreadId();
+    if (envId === null || threadId === null) {
+      linkedPullRequests.set([]);
+      return;
+    }
+    const mine = ++linkedPrGeneration;
+    try {
+      const response = await props.registry.fetchThreadPullRequests(envId, threadId);
+      if (mine !== linkedPrGeneration) return;
+      linkedPullRequests.set(response.pullRequests);
+    } catch {
+      // Non-fatal: keep existing pills if background refresh fails.
+    }
+  };
+
   effect(() => {
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
@@ -295,9 +382,194 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
       lastThreadScope = scope;
       previousPrUrl = undefined;
       previousBranch = undefined;
+      linkedPullRequests.set([]);
       resetUiState();
+      untracked(() => void loadLinkedPullRequests());
     }
   });
+
+  const activeLinkedPr = computed(() => {
+    const pr = pullRequest();
+    if (pr === null) return undefined;
+    return linkedPullRequests().find(
+      (link) =>
+        link.number === pr.number &&
+        (link.url === pr.url || link.repository.toLowerCase() === pr.repo.toLowerCase()),
+    );
+  });
+
+  const toggleWatch = async (target: {
+    number: number;
+    url: string;
+    repository: string;
+    watching: boolean;
+  }) => {
+    const envId = props.registry.activeEnvironmentId();
+    const threadId = props.registry.activeThreadId();
+    if (envId === null || threadId === null || watchBusyKey() !== null || isArchived()) return;
+    const key = `${target.repository}#${target.number}`;
+    watchBusyKey.set(key);
+    prActionError.set(null);
+    prActionFeedback.set(null);
+    try {
+      if (target.watching) {
+        await props.registry.unwatchThreadPullRequest(envId, threadId, {
+          url: target.url,
+          repository: target.repository,
+          number: target.number,
+        });
+        prActionFeedback.set({ ok: true, message: `Stopped watching #${target.number}.` });
+      } else {
+        await props.registry.watchThreadPullRequest(envId, threadId, {
+          url: target.url,
+          repository: target.repository,
+          number: target.number,
+          until: "checks",
+        });
+        prActionFeedback.set({ ok: true, message: `Watching #${target.number} for changes.` });
+      }
+      await loadLinkedPullRequests();
+    } catch (err) {
+      prActionError.set(describeError(err));
+    } finally {
+      if (watchBusyKey() === key) watchBusyKey.set(null);
+    }
+  };
+
+  const submitReview = async () => {
+    const envId = props.registry.activeEnvironmentId();
+    const threadId = props.registry.activeThreadId();
+    const pr = pullRequest();
+    if (envId === null || threadId === null || pr === null || reviewSubmitting() || isArchived()) {
+      return;
+    }
+    const verdict = reviewVerdict();
+    const body = reviewBody().trim();
+    if (verdict === "approve" && !pr.headSha) {
+      prActionError.set("Approving requires a PR head commit SHA. Refresh and try again.");
+      return;
+    }
+    if (verdict !== "approve" && body === "") {
+      prActionError.set("Write a review summary before submitting.");
+      return;
+    }
+    const generation = prGeneration;
+    reviewSubmitting.set(true);
+    prActionError.set(null);
+    prActionFeedback.set(null);
+    try {
+      await props.registry.reviewThreadPullRequest(envId, threadId, {
+        number: pr.number,
+        repository: pr.repo,
+        url: pr.url,
+        verdict,
+        ...(pr.headSha ? { expectedHeadSha: pr.headSha } : {}),
+        ...(body !== "" ? { body } : {}),
+      });
+      if (generation !== prGeneration) return;
+      reviewBody.set("");
+      reviewFormOpen.set(false);
+      prActionFeedback.set({
+        ok: true,
+        message: verdict === "request-changes" ? "Changes requested." : "Review submitted.",
+      });
+      activityRevision.set(activityRevision() + 1);
+      await loadLinkedPullRequests();
+    } catch (err) {
+      if (generation === prGeneration) prActionError.set(describeError(err));
+    } finally {
+      if (generation === prGeneration) reviewSubmitting.set(false);
+    }
+  };
+
+  const submitComment = async () => {
+    const envId = props.registry.activeEnvironmentId();
+    const threadId = props.registry.activeThreadId();
+    const pr = pullRequest();
+    const body = commentBody().trim();
+    if (
+      envId === null ||
+      threadId === null ||
+      pr === null ||
+      body === "" ||
+      commentSubmitting() ||
+      isArchived()
+    ) {
+      return;
+    }
+    const generation = prGeneration;
+    commentSubmitting.set(true);
+    prActionError.set(null);
+    prActionFeedback.set(null);
+    try {
+      await props.registry.respondThreadPullRequest(envId, threadId, {
+        number: pr.number,
+        repository: pr.repo,
+        url: pr.url,
+        body,
+      });
+      if (generation !== prGeneration) return;
+      commentBody.set("");
+      commentFormOpen.set(false);
+      prActionFeedback.set({ ok: true, message: "Comment posted." });
+      activityRevision.set(activityRevision() + 1);
+    } catch (err) {
+      if (generation === prGeneration) prActionError.set(describeError(err));
+    } finally {
+      if (generation === prGeneration) commentSubmitting.set(false);
+    }
+  };
+
+  const triggerMerge = async () => {
+    const envId = props.registry.activeEnvironmentId();
+    const threadId = props.registry.activeThreadId();
+    const pr = pullRequest();
+    if (
+      envId === null ||
+      threadId === null ||
+      pr === null ||
+      pr.state !== "open" ||
+      mergeBusy() ||
+      isArchived()
+    ) {
+      return;
+    }
+    if (!mergeConfirmArmed()) {
+      mergeConfirmArmed.set(true);
+      clearMergeConfirmTimer();
+      mergeConfirmTimer = setTimeout(() => {
+        mergeConfirmTimer = null;
+        mergeConfirmArmed.set(false);
+      }, 4_000);
+      return;
+    }
+    clearMergeConfirmTimer();
+    mergeConfirmArmed.set(false);
+    const generation = prGeneration;
+    mergeBusy.set(true);
+    prActionError.set(null);
+    prActionFeedback.set(null);
+    try {
+      const result = await props.registry.mergeThreadPullRequest(envId, threadId, {
+        number: pr.number,
+        repository: pr.repo,
+        url: pr.url,
+        method: mergeMethod(),
+        ...(pr.headSha ? { expectedHeadSha: pr.headSha } : {}),
+      });
+      if (generation !== prGeneration) return;
+      prActionFeedback.set({
+        ok: true,
+        message: result.note ?? `Merged #${pr.number} (${mergeMethodLabel(mergeMethod())}).`,
+      });
+      activityRevision.set(activityRevision() + 1);
+      await loadLinkedPullRequests();
+    } catch (err) {
+      if (generation === prGeneration) prActionError.set(describeError(err));
+    } finally {
+      if (generation === prGeneration) mergeBusy.set(false);
+    }
+  };
 
   effect(() => {
     const branch = prSnapshot()?.branch;
@@ -327,6 +599,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
         activityRevision.set(activityRevision() + 1);
         const head = snapshot?.pullRequest?.headSha;
         if (head && pullRequest()?.headSha === head) seenHead.set(head);
+        await loadLinkedPullRequests();
       }
     } catch (err) {
       if (force && generation === prGeneration) prActionError.set(describeError(err));
@@ -435,11 +708,73 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
 
   return (
     <View class="flex-1 min-h-0 flex-col bg-background" testID="pull-request-panel">
+      {/* Linked PR pills strip (visible whenever this thread has linked PRs) */}
+      <If when={linkedPullRequests().length > 0}>
+        <View
+          testID="pr-linked-list"
+          class="shrink-0 flex-row flex-wrap items-center gap-1.5 border-b border-border/60 bg-muted/20 px-4 py-2"
+        >
+          <Text class="shrink-0 text-xs font-medium text-muted-foreground">Linked</Text>
+          <Each of={linkedPullRequests()} key={(link) => `${link.host}/${link.repository}#${link.number}`}>
+            {(link) => {
+              const watching = () => Boolean(link().watch);
+              const watchLabel = () => watchStatusBadgeLabel(link());
+              const key = () => `${link().repository}#${link().number}`;
+              return (
+                <View
+                  testID={`pr-linked-pill-${link().number}`}
+                  class="flex-row items-center gap-1.5 rounded-full border border-border/70 bg-background px-2 py-0.5"
+                >
+                  <Button
+                    onPress={() => openExternalUrl(link().url)}
+                    accessibilityLabel={`Open linked pull request #${link().number}`}
+                    class="flex-row items-center gap-1"
+                  >
+                    <Text class="text-xs font-mono font-medium text-foreground">
+                      {`#${link().number}`}
+                    </Text>
+                  </Button>
+                  <If when={watchLabel()}>
+                    {(label) => (
+                      <UiBadge
+                        label={label()}
+                        tone="info"
+                        testID={`pr-watch-badge-${link().number}`}
+                      />
+                    )}
+                  </If>
+                  <UiButton
+                    size="xs"
+                    variant="ghost"
+                    label={watching() ? "Unwatch" : "Watch"}
+                    busy={watchBusyKey() === key()}
+                    disabled={isArchived() || watchBusyKey() !== null}
+                    testID={`pr-watch-toggle-${link().number}`}
+                    onPress={() =>
+                      void toggleWatch({
+                        number: link().number,
+                        url: link().url,
+                        repository: link().repository,
+                        watching: watching(),
+                      })
+                    }
+                  />
+                </View>
+              );
+            }}
+          </Each>
+        </View>
+      </If>
+
       <If when={pullRequest()}>
         {(pr) => {
           const stateBadge = () => prStateBadge(pr().state);
           const reviewBadge = () => prReviewBadge(pr().reviewState);
+          const activeWatchLabel = () => watchStatusBadgeLabel(activeLinkedPr());
+          const activeWatching = () => Boolean(activeLinkedPr()?.watch);
+          const activeWatchKey = () => `${pr().repo}#${pr().number}`;
           const updatedLabel = () => formatRelativeTime(pr().updatedAt);
+          const canMerge = () => pr().state === "open" && !isArchived() && !mergeBusy();
           const hasDiffStat = () =>
             pr().changedFiles !== undefined ||
             pr().additions !== undefined ||
@@ -465,8 +800,31 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                     <If when={reviewBadge()}>
                       {(badge) => <UiBadge label={badge().label} tone={badge().tone} />}
                     </If>
+                    <If when={activeWatchLabel()}>
+                      {(badgeLabel) => (
+                        <UiBadge label={badgeLabel()} tone="info" testID="pr-header-watch-badge" />
+                      )}
+                    </If>
                   </View>
                   <View class="shrink-0 flex-row items-center gap-1">
+                    <UiIconButton
+                      icon={activeWatching() ? "eyeOff" : "eye"}
+                      size="sm"
+                      active={activeWatching()}
+                      disabled={isArchived() || watchBusyKey() !== null}
+                      accessibilityLabel={
+                        activeWatching() ? "Stop watching pull request" : "Watch pull request"
+                      }
+                      onPress={() =>
+                        void toggleWatch({
+                          number: pr().number,
+                          url: pr().url,
+                          repository: pr().repo,
+                          watching: activeWatching(),
+                        })
+                      }
+                      testID="pr-header-watch-toggle"
+                    />
                     <UiIconButton
                       icon="externalLink"
                       size="sm"
@@ -604,9 +962,215 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                 </View>
               </If>
 
-              <If when={prActionError() !== null || ciRerunFeedback() !== null}>
+              {/* Remote PR Actions bar: Review, Comment, Merge */}
+              <View
+                testID="pr-actions-section"
+                class="shrink-0 gap-2 border-t border-border/60 px-4 py-2"
+              >
+                <View class="flex-row flex-wrap items-center justify-between gap-2">
+                  <View class="flex-row items-center gap-1.5">
+                    <UiButton
+                      size="xs"
+                      variant={reviewFormOpen() ? "primary" : "secondary"}
+                      label="Review"
+                      disabled={isArchived()}
+                      testID="pr-review-toggle"
+                      onPress={() => {
+                        const nextOpen = !reviewFormOpen();
+                        reviewFormOpen.set(nextOpen);
+                        if (nextOpen) commentFormOpen.set(false);
+                      }}
+                    />
+                    <UiButton
+                      size="xs"
+                      variant={commentFormOpen() ? "primary" : "secondary"}
+                      label="Comment"
+                      disabled={isArchived()}
+                      testID="pr-comment-toggle"
+                      onPress={() => {
+                        const nextOpen = !commentFormOpen();
+                        commentFormOpen.set(nextOpen);
+                        if (nextOpen) reviewFormOpen.set(false);
+                      }}
+                    />
+                    <UiButton
+                      size="xs"
+                      variant="ghost"
+                      label={activeWatching() ? "Unwatch" : "Watch"}
+                      busy={watchBusyKey() === activeWatchKey()}
+                      disabled={isArchived() || watchBusyKey() !== null}
+                      testID="pr-actions-watch-toggle"
+                      onPress={() =>
+                        void toggleWatch({
+                          number: pr().number,
+                          url: pr().url,
+                          repository: pr().repo,
+                          watching: activeWatching(),
+                        })
+                      }
+                    />
+                  </View>
+                  <View class="flex-row items-center gap-1.5">
+                    <View testID="pr-merge-method">
+                      <Select
+                        items={MERGE_METHOD_ITEMS}
+                        value={mergeMethod()}
+                        disabled={!canMerge()}
+                        onChange={({ value }) => {
+                          if (value === "squash" || value === "merge" || value === "rebase") {
+                            mergeMethod.set(value);
+                            mergeConfirmArmed.set(false);
+                            clearMergeConfirmTimer();
+                          }
+                        }}
+                        accessibilityLabel="Merge method"
+                        trigger={
+                          <SelectTrigger
+                            label={mergeMethodLabel(mergeMethod())}
+                            minWidth={74}
+                            maxWidth={110}
+                          />
+                        }
+                        popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
+                        itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+                      />
+                    </View>
+                    <UiButton
+                      size="xs"
+                      variant={mergeConfirmArmed() ? "danger" : "primary"}
+                      label={
+                        mergeBusy()
+                          ? "Merging…"
+                          : mergeConfirmArmed()
+                            ? "Confirm merge?"
+                            : pr().state === "merged"
+                              ? "Merged"
+                              : "Merge"
+                      }
+                      busy={mergeBusy()}
+                      disabled={!canMerge()}
+                      testID="pr-merge-submit"
+                      onPress={() => void triggerMerge()}
+                    />
+                  </View>
+                </View>
+
+                <If when={reviewFormOpen()}>
+                  <View
+                    testID="pr-review-form"
+                    class="gap-2 rounded-lg border border-border/60 bg-muted/25 p-2.5"
+                  >
+                    <View class="flex-row flex-wrap items-center gap-1">
+                      <Each of={REVIEW_VERDICT_OPTIONS} key={(opt) => opt.value}>
+                        {(opt) => (
+                          <UiButton
+                            size="xs"
+                            variant={reviewVerdict() === opt().value ? "primary" : "secondary"}
+                            label={opt().label}
+                            disabled={
+                              reviewSubmitting() ||
+                              (opt().value === "approve" && !pr().headSha)
+                            }
+                            testID={`pr-review-verdict-${opt().value}`}
+                            onPress={() => reviewVerdict.set(opt().value)}
+                          />
+                        )}
+                      </Each>
+                    </View>
+                    <Input
+                      testID="pr-review-body"
+                      value={reviewBody()}
+                      onChange={({ value }) => reviewBody.set(value)}
+                      placeholder={
+                        reviewVerdict() === "approve"
+                          ? "Summarize your review (optional)"
+                          : "Summarize your review"
+                      }
+                      multiline
+                      submitBehavior="newline"
+                      disabled={reviewSubmitting()}
+                      class="w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
+                    />
+                    <View class="flex-row items-center justify-end gap-1.5">
+                      <UiButton
+                        size="xs"
+                        variant="ghost"
+                        label="Cancel"
+                        disabled={reviewSubmitting()}
+                        onPress={() => reviewFormOpen.set(false)}
+                      />
+                      <UiButton
+                        size="xs"
+                        variant="primary"
+                        label={reviewSubmitting() ? "Submitting…" : "Submit review"}
+                        busy={reviewSubmitting()}
+                        disabled={
+                          reviewSubmitting() ||
+                          (reviewVerdict() === "approve"
+                            ? !pr().headSha
+                            : reviewBody().trim() === "")
+                        }
+                        testID="pr-review-submit"
+                        onPress={() => void submitReview()}
+                      />
+                    </View>
+                  </View>
+                </If>
+
+                <If when={commentFormOpen()}>
+                  <View
+                    testID="pr-comment-form"
+                    class="gap-2 rounded-lg border border-border/60 bg-muted/25 p-2.5"
+                  >
+                    <Input
+                      testID="pr-comment-body"
+                      value={commentBody()}
+                      onChange={({ value }) => commentBody.set(value)}
+                      placeholder="Leave a comment…"
+                      multiline
+                      submitBehavior="newline"
+                      disabled={commentSubmitting()}
+                      class="w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
+                    />
+                    <View class="flex-row items-center justify-end gap-1.5">
+                      <UiButton
+                        size="xs"
+                        variant="ghost"
+                        label="Cancel"
+                        disabled={commentSubmitting()}
+                        onPress={() => commentFormOpen.set(false)}
+                      />
+                      <UiButton
+                        size="xs"
+                        variant="primary"
+                        label={commentSubmitting() ? "Posting…" : "Post comment"}
+                        busy={commentSubmitting()}
+                        disabled={commentSubmitting() || commentBody().trim() === ""}
+                        testID="pr-comment-submit"
+                        onPress={() => void submitComment()}
+                      />
+                    </View>
+                  </View>
+                </If>
+              </View>
+
+              <If
+                when={
+                  prActionError() !== null ||
+                  prActionFeedback() !== null ||
+                  ciRerunFeedback() !== null
+                }
+              >
                 <View class="shrink-0 gap-2 border-t border-border/60 px-4 py-2">
                   <UiErrorBanner message={prActionError()} />
+                  <If when={prActionFeedback()}>
+                    {(fb) => (
+                      <UiErrorBanner
+                        message={fb().message}
+                        tone={fb().ok ? "success" : "error"}
+                      />
+                    )}
+                  </If>
                   <If when={ciRerunFeedback()}>
                     {(fb) => (
                       <UiErrorBanner
@@ -770,6 +1334,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                         registry={props.registry}
                         pr={pr()}
                         revision={activityRevision()}
+                        disabled={isArchived()}
                       />
                     </If>
                     <If when={effectiveSummaryActivityTab() !== "threads"}>
@@ -941,6 +1506,19 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
       </If>
 
       <If when={pullRequest() === null}>
+        <If when={prActionError() !== null || prActionFeedback() !== null}>
+          <View class="shrink-0 gap-2 border-b border-border/60 px-4 py-2">
+            <UiErrorBanner message={prActionError()} />
+            <If when={prActionFeedback()}>
+              {(fb) => (
+                <UiErrorBanner
+                  message={fb().message}
+                  tone={fb().ok ? "success" : "error"}
+                />
+              )}
+            </If>
+          </View>
+        </If>
         <View class="flex-1 min-h-0 items-center justify-center gap-3 p-6">
           <UiIcon name="gitPullRequest" class="size-6 tint-muted-foreground/60" />
           <Text class="text-center text-sm text-muted-foreground">

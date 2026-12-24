@@ -745,3 +745,303 @@ async fn pr_list_update_respond_review_merge_and_ci_tools() {
         assert_eq!(err.code, "forbidden", "expected forbidden for {tool}, got {err:?}");
     }
 }
+
+async fn http_json(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<&serde_json::Value>,
+) -> (u16, serde_json::Value) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect tcp");
+    let body_text = body.map(|v| v.to_string());
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAccept: application/json\r\n"
+    );
+    if let Some(tok) = bearer {
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    if let Some(ref text) = body_text {
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            text.len()
+        ));
+    }
+    req.push_str("\r\n");
+    if let Some(ref text) = body_text {
+        req.push_str(text);
+    }
+    stream.write_all(req.as_bytes()).await.expect("write");
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.expect("read");
+    let raw = String::from_utf8_lossy(&buf);
+    let (head, rest) = raw.split_once("\r\n\r\n").expect("http framing");
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .expect("status");
+    let json = serde_json::from_str(rest).unwrap_or_else(|_| json!({ "raw": rest }));
+    (status, json)
+}
+
+#[tokio::test]
+async fn pull_request_http_linked_watch_and_write_routes() {
+    use cgear_server::auth::{create_invite, default_scopes};
+    use cgear_server::{AppState, start_server};
+
+    let dir = TempDir::new("cgear-pr-http-write");
+    let repo_dir = dir.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    init_git_repo(&repo_dir);
+
+    let head_sha = "1111111111111111111111111111111111111111";
+    let pr_state_file = dir.path().join("pr42.json");
+    let log_file = dir.path().join("gh.log");
+    let stdin_file = dir.path().join("gh-stdin.json");
+    std::fs::write(&pr_state_file, make_pr_state_json("OPEN", head_sha).to_string()).unwrap();
+
+    let fake_gh = write_fake_gh(dir.path(), &pr_state_file, &log_file, &stdin_file);
+    let _gh_guard = EnvGuard::set("CGEAR_GH_BIN", &fake_gh);
+
+    let db = Database::open(dir.path().join("cgear.db")).expect("open db");
+    let orchestrator = Orchestrator::new(db, OrchestratorConfig::default());
+    let registry = make_registry();
+    let (_project_id, thread_id) =
+        setup_thread(&orchestrator, &repo_dir, "HTTP PR Thread", None).await;
+    let (_project_id2, fenced_thread_id) = setup_thread(
+        &orchestrator,
+        &repo_dir,
+        "HTTP Fenced PR Thread",
+        Some(LinkOrigin {
+            source_environment_id: EnvironmentId::new("env-remote"),
+            link_id: PeerLinkId::new("link-1"),
+            fenced: true,
+        }),
+    )
+    .await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let state = AppState::new_with_worktrees_root(
+        orchestrator.clone(),
+        registry,
+        addr,
+        dir.path().join("worktrees"),
+    );
+
+    let invite = {
+        let mut db = state.orchestrator.db().lock().unwrap();
+        create_invite(
+            &mut db,
+            Some("test-http-client".to_owned()),
+            default_scopes(),
+            RuntimeMode::FullAccess,
+            60,
+        )
+        .expect("invite")
+    };
+
+    let server_state = state.clone();
+    let server = tokio::spawn(async move {
+        let _ = start_server(listener, server_state).await;
+    });
+
+    let (status, exchange) = http_json(
+        addr,
+        "POST",
+        "/api/pairing/exchange",
+        None,
+        Some(&json!({ "code": invite.code, "deviceLabel": "test" })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let token = exchange["accessToken"].as_str().expect("token").to_owned();
+
+    // 1. Initially no linked PRs
+    let (status, listed) = http_json(
+        addr,
+        "GET",
+        &format!("/api/threads/{thread_id}/pull-requests"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(listed["pullRequests"].as_array().unwrap().len(), 0);
+
+    // 2. Watch links PR #42 and starts persistent watch
+    let (status, watched) = http_json(
+        addr,
+        "POST",
+        &format!("/api/threads/{thread_id}/pull-request/watch"),
+        Some(&token),
+        Some(&json!({ "number": 42, "until": "merged" })),
+    )
+    .await;
+    assert_eq!(status, 200, "watch failed: {watched}");
+    assert_eq!(watched["watching"], true);
+    assert_eq!(watched["number"], 42);
+
+    let (status, listed_after_watch) = http_json(
+        addr,
+        "GET",
+        &format!("/api/threads/{thread_id}/pull-requests"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let prs = listed_after_watch["pullRequests"].as_array().unwrap();
+    assert_eq!(prs.len(), 1);
+    assert_eq!(prs[0]["number"], 42);
+    assert_eq!(prs[0]["watch"]["until"], "merged");
+
+    // 3. Unwatch stops watch while keeping PR linked
+    let (status, unwatched) = http_json(
+        addr,
+        "DELETE",
+        &format!("/api/threads/{thread_id}/pull-request/watch"),
+        Some(&token),
+        Some(&json!({ "number": 42 })),
+    )
+    .await;
+    assert_eq!(status, 200, "unwatch failed: {unwatched}");
+    assert_eq!(unwatched["watching"], false);
+    assert_eq!(unwatched["wasWatching"], true);
+
+    let (status, listed_after_unwatch) = http_json(
+        addr,
+        "GET",
+        &format!("/api/threads/{thread_id}/pull-requests"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let prs = listed_after_unwatch["pullRequests"].as_array().unwrap();
+    assert_eq!(prs.len(), 1);
+    assert!(prs[0].get("watch").is_none() || prs[0]["watch"].is_null());
+
+    // 4. Respond: top-level comment + review thread reply/resolve
+    let (status, comment_res) = http_json(
+        addr,
+        "POST",
+        &format!("/api/threads/{thread_id}/pull-request/respond"),
+        Some(&token),
+        Some(&json!({ "number": 42, "body": "Looks good overall" })),
+    )
+    .await;
+    assert_eq!(status, 200, "comment failed: {comment_res}");
+    assert_eq!(comment_res["replied"], true);
+
+    let (status, thread_res) = http_json(
+        addr,
+        "POST",
+        &format!("/api/threads/{thread_id}/pull-request/respond"),
+        Some(&token),
+        Some(&json!({
+            "number": 42,
+            "reviewThreadId": "PRRT_1",
+            "body": "Addressed",
+            "resolved": true
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "thread respond failed: {thread_res}");
+    assert_eq!(thread_res["replied"], true);
+    assert_eq!(thread_res["resolved"], true);
+
+    // 5. Review: approve without expectedHeadSha fails 400; with headSha succeeds
+    let (status, _) = http_json(
+        addr,
+        "POST",
+        &format!("/api/threads/{thread_id}/pull-request/review"),
+        Some(&token),
+        Some(&json!({ "number": 42, "verdict": "approve", "body": "LGTM" })),
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    let (status, review_ok) = http_json(
+        addr,
+        "POST",
+        &format!("/api/threads/{thread_id}/pull-request/review"),
+        Some(&token),
+        Some(&json!({
+            "number": 42,
+            "verdict": "approve",
+            "expectedHeadSha": head_sha,
+            "body": "LGTM"
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "review failed: {review_ok}");
+
+    // 6. Re-watch then merge via HTTP -> suppresses watch on self-end
+    let (status, rewatch) = http_json(
+        addr,
+        "POST",
+        &format!("/api/threads/{thread_id}/pull-request/watch"),
+        Some(&token),
+        Some(&json!({ "number": 42, "until": "merged" })),
+    )
+    .await;
+    assert_eq!(status, 200, "rewatch failed: {rewatch}");
+
+    let (status, merge_res) = http_json(
+        addr,
+        "POST",
+        &format!("/api/threads/{thread_id}/pull-request/merge"),
+        Some(&token),
+        Some(&json!({
+            "number": 42,
+            "method": "squash",
+            "expectedHeadSha": head_sha
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "merge failed: {merge_res}");
+    assert_eq!(merge_res["state"], "merged");
+    {
+        let db = state.orchestrator.db().lock().unwrap();
+        let row = ProjectionStore::get_thread_pull_request(
+            db.connection(),
+            &thread_id,
+            "github.com",
+            "acme/studio",
+            42,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(row.watch.is_none(), "self-merge must clear active watch");
+        assert!(row.ended_watch.is_some(), "self-merge must preserve ended_watch");
+    }
+
+    // 7. Fenced peer links must be rejected with 403 on PR write routes
+    for (method, path, payload) in [
+        ("POST", "watch", json!({ "number": 42 })),
+        ("DELETE", "watch", json!({ "number": 42 })),
+        ("POST", "respond", json!({ "number": 42, "body": "Nope" })),
+        ("POST", "review", json!({ "number": 42, "verdict": "comment", "body": "Nope" })),
+        ("POST", "merge", json!({ "number": 42, "expectedHeadSha": head_sha })),
+    ] {
+        let (status, body) = http_json(
+            addr,
+            method,
+            &format!("/api/threads/{fenced_thread_id}/pull-request/{path}"),
+            Some(&token),
+            Some(&payload),
+        )
+        .await;
+        assert_eq!(status, 403, "expected 403 for {method} {path}, got {status}: {body}");
+    }
+
+    server.abort();
+}

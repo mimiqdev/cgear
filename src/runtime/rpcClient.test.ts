@@ -35,6 +35,12 @@ import {
   fetchScheduledTasks,
   fetchServerSettings,
   fetchThreadItemsPage,
+  fetchThreadPullRequests,
+  watchThreadPullRequest,
+  unwatchThreadPullRequest,
+  respondThreadPullRequest,
+  reviewThreadPullRequest,
+  mergeThreadPullRequest,
   fetchVcsBranches,
   refreshProviderDescriptor,
   revokeAuthorizedSession,
@@ -1449,6 +1455,214 @@ test("createProjectFromThread, regex file search param, and draftRevision signal
     expect(registry.getDraft("env-s4", "t1")).toBe("");
 
     await registry.forgetEnvironment("env-s4");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("linked PR watch and remote PR write HTTP helpers send expected routes and payloads", async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ url: string; method: string; body: unknown; auth: string | null }> = [];
+
+  globalThis.fetch = async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const method = (init?.method ?? "GET").toUpperCase();
+    const headers = new Headers(init?.headers);
+    const body = typeof init?.body === "string" && init.body !== "" ? JSON.parse(init.body) : null;
+    requests.push({ url, method, body, auth: headers.get("authorization") });
+
+    if (url.endsWith("/api/threads/t1/pull-requests") && method === "GET") {
+      return new Response(
+        JSON.stringify({
+          pullRequests: [
+            {
+              threadId: "t1",
+              host: "github.com",
+              repository: "acme/studio",
+              number: 42,
+              url: "https://github.com/acme/studio/pull/42",
+              source: "agent",
+              linkedAt: "2026-12-24T00:00:00Z",
+              watch: {
+                startedAt: "2026-12-24T00:00:00Z",
+                headSha: "1111111111111111111111111111111111111111",
+                failedChecks: [],
+                passed: false,
+                passedChecks: [],
+                remarksThrough: "2026-12-24T00:00:00Z",
+                remarkIds: [],
+                conflicting: false,
+                wakes: 0,
+                until: "checks",
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/api/threads/t1/pull-request/watch") && method === "POST") {
+      return new Response(
+        JSON.stringify({
+          host: "github.com",
+          repository: "acme/studio",
+          number: 42,
+          url: "https://github.com/acme/studio/pull/42",
+          watching: true,
+          wasWatching: false,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/api/threads/t1/pull-request/watch") && method === "DELETE") {
+      return new Response(
+        JSON.stringify({
+          host: "github.com",
+          repository: "acme/studio",
+          number: 42,
+          url: "https://github.com/acme/studio/pull/42",
+          watching: false,
+          wasWatching: true,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/api/threads/t1/pull-request/respond") && method === "POST") {
+      return new Response(
+        JSON.stringify({
+          host: "github.com",
+          repository: "acme/studio",
+          number: 42,
+          url: "https://github.com/acme/studio/pull/42",
+          replied: true,
+          resolved: true,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/api/threads/t1/pull-request/review") && method === "POST") {
+      return new Response(
+        JSON.stringify({
+          host: "github.com",
+          repository: "acme/studio",
+          number: 42,
+          url: "https://github.com/acme/studio/pull/42",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/api/threads/t1/pull-request/merge") && method === "POST") {
+      return new Response(
+        JSON.stringify({
+          host: "github.com",
+          repository: "acme/studio",
+          number: 42,
+          url: "https://github.com/acme/studio/pull/42",
+          state: "merged",
+          autoMergeEnabled: false,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  try {
+    const base = "http://127.0.0.1:8080";
+    const listed = await fetchThreadPullRequests(base, "tok", "t1");
+    expect(listed.pullRequests.length).toBe(1);
+    expect(listed.pullRequests[0]?.number).toBe(42);
+    expect(requests[0]).toEqual({
+      url: `${base}/api/threads/t1/pull-requests`,
+      method: "GET",
+      body: null,
+      auth: "Bearer tok",
+    });
+
+    const watched = await watchThreadPullRequest(base, "tok", "t1", {
+      number: 42,
+      repository: "acme/studio",
+      url: "https://github.com/acme/studio/pull/42",
+      until: "merged",
+    });
+    expect(watched.watching).toBe(true);
+    expect(requests[1]).toEqual({
+      url: `${base}/api/threads/t1/pull-request/watch`,
+      method: "POST",
+      body: {
+        number: 42,
+        repository: "acme/studio",
+        url: "https://github.com/acme/studio/pull/42",
+        until: "merged",
+      },
+      auth: "Bearer tok",
+    });
+
+    const unwatched = await unwatchThreadPullRequest(base, "tok", "t1", {
+      number: 42,
+      repository: "acme/studio",
+    });
+    expect(unwatched.watching).toBe(false);
+    expect(unwatched.wasWatching).toBe(true);
+    expect(requests[2]).toEqual({
+      url: `${base}/api/threads/t1/pull-request/watch`,
+      method: "DELETE",
+      body: { number: 42, repository: "acme/studio" },
+      auth: "Bearer tok",
+    });
+
+    const responded = await respondThreadPullRequest(base, "tok", "t1", {
+      number: 42,
+      reviewThreadId: "PRRT_1",
+      body: "Done",
+      resolved: true,
+    });
+    expect(responded.replied).toBe(true);
+    expect(responded.resolved).toBe(true);
+    expect(requests[3]).toEqual({
+      url: `${base}/api/threads/t1/pull-request/respond`,
+      method: "POST",
+      body: { number: 42, reviewThreadId: "PRRT_1", body: "Done", resolved: true },
+      auth: "Bearer tok",
+    });
+
+    const reviewed = await reviewThreadPullRequest(base, "tok", "t1", {
+      number: 42,
+      verdict: "approve",
+      expectedHeadSha: "1111111111111111111111111111111111111111",
+      body: "LGTM",
+    });
+    expect(reviewed.number).toBe(42);
+    expect(requests[4]).toEqual({
+      url: `${base}/api/threads/t1/pull-request/review`,
+      method: "POST",
+      body: {
+        number: 42,
+        verdict: "approve",
+        expectedHeadSha: "1111111111111111111111111111111111111111",
+        body: "LGTM",
+      },
+      auth: "Bearer tok",
+    });
+
+    const merged = await mergeThreadPullRequest(base, "tok", "t1", {
+      number: 42,
+      expectedHeadSha: "1111111111111111111111111111111111111111",
+      method: "squash",
+      auto: false,
+    });
+    expect(merged.state).toBe("merged");
+    expect(requests[5]).toEqual({
+      url: `${base}/api/threads/t1/pull-request/merge`,
+      method: "POST",
+      body: {
+        number: 42,
+        expectedHeadSha: "1111111111111111111111111111111111111111",
+        method: "squash",
+        auto: false,
+      },
+      auth: "Bearer tok",
+    });
   } finally {
     globalThis.fetch = originalFetch;
   }
