@@ -1718,16 +1718,17 @@ fn disk_reopen_stops_sessions_and_records_native_resume_handle_behavior() {
 }
 
 #[test]
-fn disk_reopen_usage_limit_timer_does_not_survive_process_restart() {
+fn disk_reopen_usage_limit_recovery_persists_and_resumes_when_due() {
     let temp = TempDbDir::new("usage-limit-restart");
     let db_path = temp.db_path();
     let state = Arc::new(Mutex::new(AdapterState::default()));
 
     // Run generation 1 in an isolated single-threaded Tokio runtime whose shutdown_background()
-    // cancels the detached in-memory usage-limit sleep timer, simulating a real OS process restart.
+    // simulates OS process termination. The persisted `limit_recovery_json` on the thread row
+    // must survive the restart and resume once `resume_at <= now`.
     let db_path_gen1 = db_path.clone();
     let state_gen1 = Arc::clone(&state);
-    let (thread_id, run1_id) = std::thread::spawn(move || {
+    let (thread_id, run1_id, resume_at) = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1759,9 +1760,10 @@ fn disk_reopen_usage_limit_timer_does_not_survive_process_restart() {
             )
             .await;
 
-            wait_until("usage limit retry note persisted", Duration::from_secs(5), || {
+            wait_until("usage limit recovery persisted", Duration::from_secs(5), || {
                 let d = orch1.get_thread_detail(&thread_id).unwrap().unwrap();
                 d.thread.status == ThreadStatus::Error
+                    && d.thread.limit_recovery.is_some()
                     && d.items.iter().any(|item| {
                         matches!(
                             item,
@@ -1772,20 +1774,28 @@ fn disk_reopen_usage_limit_timer_does_not_survive_process_restart() {
             })
             .await;
 
+            let recovery = orch1
+                .get_thread_shell(&thread_id)
+                .unwrap()
+                .unwrap()
+                .limit_recovery
+                .expect("persisted limit_recovery");
+            assert_eq!(recovery.failed_run_id, run1);
+            assert_eq!(recovery.retry_count, 1);
+
             worker1.shutdown().await;
             adapter1.clear_senders();
             drop(adapter1);
             drop(orch1);
-            (thread_id, run1)
+            (thread_id, run1, recovery.resume_at)
         });
-        // Cancel the detached tokio::spawn timer just like OS process termination.
         rt.shutdown_background();
         result
     })
     .join()
     .expect("gen1 thread finished");
 
-    // Generation 2: reopen disk SQLite, recover, and wait past the 5s retry delay.
+    // Generation 2: reopen disk SQLite and verify recovery state survived intact.
     let rt2 = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1798,53 +1808,140 @@ fn disk_reopen_usage_limit_timer_does_not_survive_process_restart() {
         assert_eq!(startup.interrupted_runs, 0);
         assert_eq!(startup.continued_threads, 0);
 
+        let shell_before = orch2
+            .get_thread_shell(&thread_id)
+            .unwrap()
+            .unwrap();
+        let persisted = shell_before
+            .limit_recovery
+            .expect("limit_recovery must survive SQLite reopen");
+        assert_eq!(persisted.failed_run_id, run1_id);
+        assert_eq!(persisted.resume_at, resume_at);
+
+        // Sweeping before `resume_at` must not fire early.
+        let before_due = IsoDateTime::new(
+            (chrono::DateTime::parse_from_rfc3339(resume_at.as_str()).unwrap()
+                - chrono::Duration::seconds(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        );
+        assert_eq!(
+            orch2
+                .process_due_limit_recoveries(&before_due)
+                .await
+                .expect("early sweep"),
+            0
+        );
+        assert!(
+            orch2
+                .get_thread_shell(&thread_id)
+                .unwrap()
+                .unwrap()
+                .limit_recovery
+                .is_some()
+        );
+
         set_default_script(
             &state,
             &thread_id,
             TurnScript::Settle {
-                text: "manual retry ok".to_owned(),
+                text: "resumed after restart".to_owned(),
             },
         );
         let adapter2 = Arc::new(RecordingAdapter::new("mock", true, Arc::clone(&state)));
         let worker2 = start_worker_with_adapters(&orch2, vec![("Mock", Arc::clone(&adapter2))]);
 
-        // Wait longer than the original 5s retry delay to confirm no persisted timer fires.
-        tokio::time::sleep(Duration::from_millis(5500)).await;
-
-        let detail = orch2.get_thread_detail(&thread_id).unwrap().unwrap();
-        assert_eq!(detail.thread.status, ThreadStatus::Error);
-        assert_eq!(detail.runs.len(), 1);
-        assert_eq!(detail.runs[0].id, run1_id);
-        assert_eq!(detail.runs[0].status, RunStatus::Failed);
-        assert_eq!(starts_for_thread(&state, &thread_id).len(), 1);
-
-        // Sending an explicit new user turn still works cleanly after restart.
-        let run2 = RunId::generate();
+        // Sweeping at `resume_at` dispatches the deterministic continuation and clears state.
         assert_eq!(
-            send_message_with_cmd(
-                &orch2,
-                CommandId::generate(),
-                &thread_id,
-                run2.clone(),
-                "try again manually",
-                false,
-                None,
-            )
-            .await
-            .status,
-            CommandReceiptStatus::Accepted
-        );
-        wait_until("manual retry completed", Duration::from_secs(5), || {
             orch2
-                .get_thread_detail(&thread_id)
-                .unwrap()
-                .unwrap()
-                .runs
-                .iter()
-                .any(|r| r.id == run2 && r.status == RunStatus::Completed)
+                .process_due_limit_recoveries(&resume_at)
+                .await
+                .expect("due sweep"),
+            1
+        );
+        wait_until("usage limit continuation completed", Duration::from_secs(5), || {
+            let detail = orch2.get_thread_detail(&thread_id).unwrap().unwrap();
+            detail.thread.limit_recovery.is_none()
+                && detail.thread.status == ThreadStatus::Idle
+                && detail.runs.len() == 2
+                && detail.runs[0].id == run1_id
+                && detail.runs[0].status == RunStatus::Failed
+                && detail.runs[1].status == RunStatus::Completed
         })
         .await;
         assert_eq!(starts_for_thread(&state, &thread_id).len(), 2);
+
+        // A repeated sweep is a no-op (at-most-once).
+        assert_eq!(
+            orch2
+                .process_due_limit_recoveries(&resume_at)
+                .await
+                .expect("repeat sweep"),
+            0
+        );
+        assert_eq!(starts_for_thread(&state, &thread_id).len(), 2);
+
+        // Ineligible threads (e.g., settled before due time) clear limit_recovery without resuming.
+        let proj = create_project(&orch2, "mock").await;
+        let settled_thread = create_thread(&orch2, &proj, "mock", "Settled Quota").await;
+        let failed_run = RunId::generate();
+        push_script(
+            &state,
+            &settled_thread,
+            TurnScript::Fail {
+                message: "Rate limit exceeded; retry after 60s".to_owned(),
+                retryable: true,
+            },
+        );
+        send_message_with_cmd(
+            &orch2,
+            CommandId::generate(),
+            &settled_thread,
+            failed_run.clone(),
+            "hit quota then settle",
+            false,
+            None,
+        )
+        .await;
+        wait_until("settled thread limit_recovery persisted", Duration::from_secs(5), || {
+            orch2
+                .get_thread_shell(&settled_thread)
+                .unwrap()
+                .unwrap()
+                .limit_recovery
+                .is_some()
+        })
+        .await;
+        let settled_recovery = orch2
+            .get_thread_shell(&settled_thread)
+            .unwrap()
+            .unwrap()
+            .limit_recovery
+            .unwrap();
+        let settle_receipt = orch2
+            .dispatch(OrchestrationCommand::ThreadSettle {
+                command_id: CommandId::generate(),
+                thread_id: settled_thread.clone(),
+            })
+            .await
+            .expect("settle thread");
+        assert_eq!(settle_receipt.status, CommandReceiptStatus::Accepted);
+        assert!(
+            orch2
+                .get_thread_shell(&settled_thread)
+                .unwrap()
+                .unwrap()
+                .limit_recovery
+                .is_none(),
+            "ThreadSettle must clear limit_recovery"
+        );
+        assert_eq!(
+            orch2
+                .process_due_limit_recoveries(&settled_recovery.resume_at)
+                .await
+                .expect("settled sweep"),
+            0
+        );
+        assert_eq!(starts_for_thread(&state, &settled_thread).len(), 1);
 
         worker2.shutdown().await;
     });

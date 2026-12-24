@@ -1,7 +1,10 @@
 use super::*;
-use cgear_contracts::{ProjectShell, ThreadHandoffMode};
+use cgear_contracts::{ProjectShell, ThreadHandoffMode, ThreadStreamMessage};
 
 const MAX_QUEUE_READ_CHARS: usize = 16_000;
+const DEFAULT_WAIT_TIMEOUT_MS: u64 = 30_000;
+const MAX_WAIT_TIMEOUT_MS: u64 = 45_000;
+const MAX_BACKGROUND_WAIT_TASKS: usize = 20;
 
 pub(super) fn definitions() -> Vec<Value> {
     vec![
@@ -144,6 +147,68 @@ pub(super) fn definitions() -> Vec<Value> {
             },
             "annotations": {
                 "title": "List paired peer environments",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true
+            }
+        }),
+        json!({
+            "name": "cgear_thread_force_stop",
+            "description": "Force stop a thread's active run when soft interrupt stalls. Kills the thread's provider session immediately, cancels pending requests for that run, and holds the queue. Optional `runId` guards against stopping a newer run.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "threadId": { "type": "string", "description": "Target thread ID to force stop." },
+                    "runId": { "type": "string", "description": "Optional active run ID guard." }
+                },
+                "required": ["threadId"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Force stop a thread",
+                "destructiveHint": true
+            }
+        }),
+        json!({
+            "name": "cgear_thread_wait",
+            "description": "Wait event-driven for a thread's run to settle, fail, or be interrupted. Omit `runId` to wait on the latest run. Returns immediately if already terminal or idle. `timeoutMs` defaults to 30000 and is capped at 45000.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "threadId": { "type": "string", "description": "Target thread ID to wait for." },
+                    "runId": { "type": "string", "description": "Optional run ID to wait for (defaults to latest run)." },
+                    "timeoutMs": { "type": "integer", "minimum": 0, "maximum": 45000, "description": "Timeout in milliseconds (default 30000, max 45000)." }
+                },
+                "required": ["threadId"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Wait for a thread run",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true
+            }
+        }),
+        json!({
+            "name": "cgear_background_wait",
+            "description": "Wait event-driven until at least one delegated task settles, fails, or is cancelled (or until timeout). Unknown or inaccessible task IDs are reported with `notFound: true`. `timeoutMs` defaults to 30000 and is capped at 45000.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "taskIds": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "maxItems": 20,
+                        "description": "Delegated task IDs to wait on."
+                    },
+                    "timeoutMs": { "type": "integer", "minimum": 0, "maximum": 45000, "description": "Timeout in milliseconds (default 30000, max 45000)." }
+                },
+                "required": ["taskIds"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Wait for delegated background tasks",
                 "readOnlyHint": true,
                 "destructiveHint": false,
                 "idempotentHint": true
@@ -855,4 +920,373 @@ impl OrchestratorMcpService {
         };
         Ok(json!({ "links": links }))
     }
+
+    pub(super) async fn cgear_thread_force_stop(&self, args: &Value) -> Result<Value, McpToolError> {
+        let thread_id = ThreadId::new(required_str(args, &["threadId", "thread_id"])?);
+        let run_id = optional_str(args, &["runId", "run_id"])?.map(RunId::new);
+        self.ensure_thread_accessible(&thread_id)?;
+        let receipt = self
+            .orchestrator
+            .dispatch_with_ceiling(
+                OrchestrationCommand::ThreadForceStop {
+                    command_id: CommandId::generate(),
+                    thread_id: thread_id.clone(),
+                    run_id: run_id.clone(),
+                },
+                self.scope.effective_runtime_mode,
+            )
+            .await
+            .map_err(|e| McpToolError::new("orchestration_error", e.to_string()))?;
+        if receipt.status == CommandReceiptStatus::Rejected {
+            return Err(McpToolError::new(
+                "orchestration_error",
+                receipt
+                    .error
+                    .unwrap_or_else(|| "force stop rejected".to_owned()),
+            ));
+        }
+        Ok(json!({
+            "threadId": thread_id,
+            "runId": run_id,
+            "commandId": receipt.command_id,
+            "status": receipt.status,
+        }))
+    }
+
+    pub(super) async fn cgear_thread_wait(&self, args: &Value) -> Result<Value, McpToolError> {
+        let thread_id = ThreadId::new(required_str(args, &["threadId", "thread_id"])?);
+        let requested_run_id = optional_str(args, &["runId", "run_id"])?.map(RunId::new);
+        let timeout_ms = optional_u64(args, &["timeoutMs", "timeout_ms"])?
+            .unwrap_or(DEFAULT_WAIT_TIMEOUT_MS)
+            .min(MAX_WAIT_TIMEOUT_MS);
+        self.ensure_thread_in_project(&thread_id)?;
+
+        // Subscribe before reading state so run completion events cannot slip past between check and wait.
+        let mut sub = self
+            .orchestrator
+            .subscribe_thread(&thread_id, None)
+            .map_err(|e| McpToolError::internal(e.to_string()))?;
+
+        let (settled, snapshot) = {
+            let db = self
+                .orchestrator
+                .db()
+                .lock()
+                .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+            snapshot_thread_wait_state(db.connection(), &thread_id, requested_run_id.as_ref(), false)?
+        };
+        if settled || timeout_ms == 0 {
+            let mut out = snapshot;
+            if !settled {
+                out["timedOut"] = json!(true);
+            }
+            return Ok(out);
+        }
+
+        let Some(ref mut subscription) = sub else {
+            return Ok(snapshot);
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        loop {
+            match tokio::time::timeout_at(deadline, subscription.recv()).await {
+                Ok(Some(
+                    ThreadStreamMessage::RunUpdated { .. }
+                    | ThreadStreamMessage::Snapshot { .. }
+                    | ThreadStreamMessage::ThreadUpdated { .. },
+                )) => {
+                    let (now_settled, out) = {
+                        let db = self
+                            .orchestrator
+                            .db()
+                            .lock()
+                            .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+                        snapshot_thread_wait_state(
+                            db.connection(),
+                            &thread_id,
+                            requested_run_id.as_ref(),
+                            false,
+                        )?
+                    };
+                    if now_settled {
+                        return Ok(out);
+                    }
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    let db = self
+                        .orchestrator
+                        .db()
+                        .lock()
+                        .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+                    let (_, out) = snapshot_thread_wait_state(
+                        db.connection(),
+                        &thread_id,
+                        requested_run_id.as_ref(),
+                        false,
+                    )?;
+                    return Ok(out);
+                }
+                Err(_) => {
+                    let db = self
+                        .orchestrator
+                        .db()
+                        .lock()
+                        .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+                    let (now_settled, out) = snapshot_thread_wait_state(
+                        db.connection(),
+                        &thread_id,
+                        requested_run_id.as_ref(),
+                        true,
+                    )?;
+                    let mut final_out = out;
+                    if now_settled {
+                        final_out["timedOut"] = json!(false);
+                    }
+                    return Ok(final_out);
+                }
+            }
+        }
+    }
+
+    pub(super) async fn cgear_background_wait(&self, args: &Value) -> Result<Value, McpToolError> {
+        let raw_ids = arg_value(args, &["taskIds", "task_ids"])
+            .and_then(Value::as_array)
+            .ok_or_else(|| McpToolError::invalid("Missing required array argument `taskIds`."))?;
+        if raw_ids.is_empty() || raw_ids.len() > MAX_BACKGROUND_WAIT_TASKS {
+            return Err(McpToolError::invalid(format!(
+                "`taskIds` must contain between 1 and {MAX_BACKGROUND_WAIT_TASKS} items."
+            )));
+        }
+        let mut task_ids = Vec::with_capacity(raw_ids.len());
+        for item in raw_ids {
+            let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err(McpToolError::invalid(
+                    "Every entry in `taskIds` must be a non-empty string.",
+                ));
+            };
+            let id = DelegatedTaskId::new(s);
+            if !task_ids.contains(&id) {
+                task_ids.push(id);
+            }
+        }
+        let timeout_ms = optional_u64(args, &["timeoutMs", "timeout_ms"])?
+            .unwrap_or(DEFAULT_WAIT_TIMEOUT_MS)
+            .min(MAX_WAIT_TIMEOUT_MS);
+
+        // Subscribe to the parent thread before inspecting tasks so DelegatedTaskUpdated events cannot race past.
+        let mut sub = self
+            .orchestrator
+            .subscribe_thread(&self.scope.parent_thread_id, None)
+            .map_err(|e| McpToolError::internal(e.to_string()))?;
+
+        let (done, initial_tasks) = {
+            let db = self
+                .orchestrator
+                .db()
+                .lock()
+                .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+            snapshot_background_tasks(db.connection(), &self.scope.parent_thread_id, &task_ids)?
+        };
+        if done || timeout_ms == 0 {
+            return Ok(json!({
+                "tasks": initial_tasks,
+                "timedOut": !done,
+            }));
+        }
+
+        let Some(ref mut subscription) = sub else {
+            return Ok(json!({
+                "tasks": initial_tasks,
+                "timedOut": false,
+            }));
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        loop {
+            match tokio::time::timeout_at(deadline, subscription.recv()).await {
+                Ok(Some(
+                    ThreadStreamMessage::DelegatedTaskUpdated { .. }
+                    | ThreadStreamMessage::Snapshot { .. },
+                )) => {
+                    let (now_done, tasks) = {
+                        let db = self
+                            .orchestrator
+                            .db()
+                            .lock()
+                            .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+                        snapshot_background_tasks(
+                            db.connection(),
+                            &self.scope.parent_thread_id,
+                            &task_ids,
+                        )?
+                    };
+                    if now_done {
+                        return Ok(json!({
+                            "tasks": tasks,
+                            "timedOut": false,
+                        }));
+                    }
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    let db = self
+                        .orchestrator
+                        .db()
+                        .lock()
+                        .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+                    let (_, tasks) = snapshot_background_tasks(
+                        db.connection(),
+                        &self.scope.parent_thread_id,
+                        &task_ids,
+                    )?;
+                    return Ok(json!({
+                        "tasks": tasks,
+                        "timedOut": false,
+                    }));
+                }
+                Err(_) => {
+                    let db = self
+                        .orchestrator
+                        .db()
+                        .lock()
+                        .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+                    let (now_done, tasks) = snapshot_background_tasks(
+                        db.connection(),
+                        &self.scope.parent_thread_id,
+                        &task_ids,
+                    )?;
+                    return Ok(json!({
+                        "tasks": tasks,
+                        "timedOut": !now_done,
+                    }));
+                }
+            }
+        }
+    }
+}
+
+fn snapshot_thread_wait_state(
+    conn: &rusqlite::Connection,
+    thread_id: &ThreadId,
+    requested_run_id: Option<&RunId>,
+    timed_out: bool,
+) -> Result<(bool, Value), McpToolError> {
+    let target_run = match requested_run_id {
+        Some(rid) => {
+            let run = ProjectionStore::get_run(conn, rid)
+                .map_err(|e| McpToolError::internal(e.to_string()))?
+                .filter(|r| &r.thread_id == thread_id)
+                .ok_or_else(|| {
+                    McpToolError::not_found(format!(
+                        "Run `{rid}` not found on thread `{thread_id}`."
+                    ))
+                })?;
+            Some(run)
+        }
+        None => ProjectionStore::list_runs(conn, thread_id)
+            .map_err(|e| McpToolError::internal(e.to_string()))?
+            .into_iter()
+            .last(),
+    };
+
+    let Some(run) = target_run else {
+        return Ok((
+            true,
+            json!({
+                "threadId": thread_id,
+                "runId": Value::Null,
+                "status": "idle",
+                "settled": true,
+                "timedOut": false,
+                "summary": Value::Null,
+            }),
+        ));
+    };
+
+    let settled = run.status.is_terminal();
+    let summary = if settled {
+        let items = ProjectionStore::list_turn_items(conn, thread_id)
+            .map_err(|e| McpToolError::internal(e.to_string()))?;
+        items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                TurnItem::AssistantMessage {
+                    run_id: Some(rid),
+                    text,
+                    ..
+                } if rid == &run.id && !text.trim().is_empty() => Some(text.clone()),
+                _ => None,
+            })
+            .or_else(|| run.error.clone())
+    } else {
+        None
+    };
+
+    Ok((
+        settled,
+        json!({
+            "threadId": thread_id,
+            "runId": run.id,
+            "status": run.status,
+            "settled": settled,
+            "timedOut": timed_out && !settled,
+            "summary": summary,
+        }),
+    ))
+}
+
+fn snapshot_background_tasks(
+    conn: &rusqlite::Connection,
+    parent_thread_id: &ThreadId,
+    task_ids: &[DelegatedTaskId],
+) -> Result<(bool, Vec<Value>), McpToolError> {
+    let mut out = Vec::with_capacity(task_ids.len());
+    let mut any_terminal = false;
+    let mut any_found = false;
+
+    for task_id in task_ids {
+        if let Some(task) = ProjectionStore::get_delegated_task(conn, task_id)
+            .map_err(|e| McpToolError::internal(e.to_string()))?
+            .filter(|t| &t.parent_thread_id == parent_thread_id)
+        {
+            any_found = true;
+            if task.status.is_terminal() {
+                any_terminal = true;
+            }
+            let mut entry = json!({
+                "taskId": task.task_id,
+                "status": task.status,
+            });
+            if let Some(summary) = task.summary {
+                entry["summary"] = json!(summary);
+            }
+            out.push(entry);
+            continue;
+        }
+        if let Some(remote) = PeerStore::get_remote_delegation(conn, task_id)
+            .map_err(|e| McpToolError::internal(e.to_string()))?
+            .filter(|r| &r.parent_thread_id == parent_thread_id)
+        {
+            any_found = true;
+            if remote.status.is_terminal() {
+                any_terminal = true;
+            }
+            let mut entry = json!({
+                "taskId": remote.task_id,
+                "status": remote.status,
+            });
+            if let Some(summary) = remote.summary {
+                entry["summary"] = json!(summary);
+            }
+            out.push(entry);
+            continue;
+        }
+        out.push(json!({
+            "taskId": task_id,
+            "status": "not_found",
+            "notFound": true,
+        }));
+    }
+
+    Ok((!any_found || any_terminal, out))
 }

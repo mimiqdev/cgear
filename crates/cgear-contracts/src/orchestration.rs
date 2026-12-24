@@ -258,6 +258,15 @@ pub enum SettlementOverride {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LimitRecoveryState {
+    pub failed_run_id: RunId,
+    pub resume_at: IsoDateTime,
+    pub retry_count: u32,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ThreadShell {
     pub id: ThreadId,
     pub project_id: ProjectId,
@@ -298,6 +307,8 @@ pub struct ThreadShell {
     pub goal: Option<ThreadGoal>,
     #[serde(default)]
     pub queue_held: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_recovery: Option<LimitRecoveryState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -761,6 +772,13 @@ pub enum OrchestrationCommand {
         hold_queue: Option<bool>,
     },
     #[serde(rename_all = "camelCase")]
+    ThreadForceStop {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<RunId>,
+    },
+    #[serde(rename_all = "camelCase")]
     QueueResume {
         command_id: CommandId,
         thread_id: ThreadId,
@@ -812,6 +830,12 @@ pub enum OrchestrationCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         answers: Option<Value>,
         answered_by: Actor,
+    },
+    #[serde(rename_all = "camelCase")]
+    ThreadUserInputDismiss {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        request_id: RequestId,
     },
     #[serde(rename_all = "camelCase")]
     DelegatedTaskCreate {
@@ -895,6 +919,7 @@ impl OrchestrationCommand {
             | Self::RunSendMessage { command_id, .. }
             | Self::RunSteer { command_id, .. }
             | Self::RunInterrupt { command_id, .. }
+            | Self::ThreadForceStop { command_id, .. }
             | Self::QueueResume { command_id, .. }
             | Self::RunStartQueued { command_id, .. }
             | Self::RunCancelQueued { command_id, .. }
@@ -902,6 +927,7 @@ impl OrchestrationCommand {
             | Self::RunEditQueued { command_id, .. }
             | Self::RunReorderQueued { command_id, .. }
             | Self::RuntimeRequestRespond { command_id, .. }
+            | Self::ThreadUserInputDismiss { command_id, .. }
             | Self::DelegatedTaskCreate { command_id, .. }
             | Self::DelegatedTaskCancel { command_id, .. }
             | Self::DelegatedTaskUpdateWakePolicy { command_id, .. }
@@ -929,6 +955,7 @@ impl OrchestrationCommand {
             Self::RunSendMessage { .. } => "runSendMessage",
             Self::RunSteer { .. } => "runSteer",
             Self::RunInterrupt { .. } => "runInterrupt",
+            Self::ThreadForceStop { .. } => "threadForceStop",
             Self::QueueResume { .. } => "queueResume",
             Self::RunStartQueued { .. } => "runStartQueued",
             Self::RunCancelQueued { .. } => "runCancelQueued",
@@ -936,6 +963,7 @@ impl OrchestrationCommand {
             Self::RunEditQueued { .. } => "runEditQueued",
             Self::RunReorderQueued { .. } => "runReorderQueued",
             Self::RuntimeRequestRespond { .. } => "runtimeRequestRespond",
+            Self::ThreadUserInputDismiss { .. } => "threadUserInputDismiss",
             Self::DelegatedTaskCreate { .. } => "delegatedTaskCreate",
             Self::DelegatedTaskCancel { .. } => "delegatedTaskCancel",
             Self::DelegatedTaskUpdateWakePolicy { .. } => "delegatedTaskUpdateWakePolicy",
@@ -1018,6 +1046,11 @@ pub enum OutboxEffect {
         thread_id: ThreadId,
     },
     #[serde(rename_all = "camelCase")]
+    ForceStopSession {
+        session_id: SessionId,
+        thread_id: ThreadId,
+    },
+    #[serde(rename_all = "camelCase")]
     DeliverDelegatedResult {
         parent_thread_id: ThreadId,
         parent_run_id: RunId,
@@ -1043,7 +1076,8 @@ impl OutboxEffect {
             Self::SteerTurn { .. }
             | Self::InterruptTurn { .. }
             | Self::RespondRuntimeRequest { .. }
-            | Self::CloseSession { .. } => EffectLane::Control,
+            | Self::CloseSession { .. }
+            | Self::ForceStopSession { .. } => EffectLane::Control,
             Self::DeliverDelegatedResult { .. }
             | Self::NotifyDelegatedQuestion { .. }
             | Self::CaptureCheckpoint { .. } => EffectLane::Notification,

@@ -55,6 +55,14 @@ impl Database {
             "queue_held",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
+        Self::ensure_column(&conn, "threads", "limit_recovery_json", "TEXT")?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_threads_limit_recovery
+             ON threads(id)
+             WHERE limit_recovery_json IS NOT NULL",
+            [],
+        )
+        .context("failed to create idx_threads_limit_recovery index")?;
         Self::ensure_column(
             &conn,
             "delegated_tasks",

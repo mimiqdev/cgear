@@ -992,6 +992,13 @@ export interface ThreadSearchResult {
   hits: ThreadSearchHit[];
 }
 
+export interface LimitRecoveryState {
+  failedRunId: RunId;
+  resumeAt: IsoDateTime;
+  retryCount: number;
+  reason: string;
+}
+
 export interface ThreadShell {
   id: ThreadId;
   projectId: ProjectId;
@@ -1023,6 +1030,7 @@ export interface ThreadShell {
   handoff?: ThreadHandoffRecord;
   goal?: ThreadGoal;
   queueHeld?: boolean;
+  limitRecovery?: LimitRecoveryState;
 }
 
 export interface RunRecord {
@@ -1356,6 +1364,12 @@ export type OrchestrationCommand =
       holdQueue?: boolean;
     }
   | {
+      type: "threadForceStop";
+      commandId: CommandId;
+      threadId: ThreadId;
+      runId?: RunId;
+    }
+  | {
       type: "queueResume";
       commandId: CommandId;
       threadId: ThreadId;
@@ -1402,6 +1416,12 @@ export type OrchestrationCommand =
       feedback?: string;
       answers?: unknown;
       answeredBy: Actor;
+    }
+  | {
+      type: "threadUserInputDismiss";
+      commandId: CommandId;
+      threadId: ThreadId;
+      requestId: RequestId;
     }
   | {
       type: "delegatedTaskCreate";

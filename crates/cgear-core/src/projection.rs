@@ -3,7 +3,7 @@ use cgear_contracts::{
     Actor, AggregateKind, ChatAttachment, CheckpointRecord, CheckpointStatus, CommandId,
     CommandReceipt, CommandReceiptStatus, CreationSource, DelegatedTaskId, DelegatedTaskRecord,
     DelegatedTaskWorkState, DelegatedWakePolicy, EffectLane, EnvironmentId, InteractionMode,
-    IsoDateTime, LinkOrigin, ModelSelection, OrchestrationEvent, OutboxEffect, ProjectId,
+    IsoDateTime, LimitRecoveryState, LinkOrigin, ModelSelection, OrchestrationEvent, OutboxEffect, ProjectId,
     ProjectShell, ProviderDriverKind, ProviderInstanceId, PullRequestInfo, PullRequestLinkSource,
     PullRequestState, RequestId, RunId, RunRecord, RunStatus, RuntimeMode, RuntimeRequest,
     SessionId, ThreadHandoffRecord, ThreadId, ThreadItemsPage, ThreadLineage,
@@ -382,7 +382,7 @@ impl ProjectionStore {
                     pending_request_count, item_count, last_error, latest_message_preview,
                     created_at, updated_at, archived_at,
                     workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
-                    queue_held, settled_override, settled_at, unsettled_at
+                    queue_held, limit_recovery_json, settled_override, settled_at, unsettled_at
              FROM threads LEFT JOIN thread_settlements ON thread_settlements.thread_id = threads.id ORDER BY updated_at DESC"
         } else {
             "SELECT id, project_id, title, created_by, creation_source, provider_instance_id,
@@ -392,7 +392,7 @@ impl ProjectionStore {
                     pending_request_count, item_count, last_error, latest_message_preview,
                     created_at, updated_at, archived_at,
                     workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
-                    queue_held, settled_override, settled_at, unsettled_at
+                    queue_held, limit_recovery_json, settled_override, settled_at, unsettled_at
              FROM threads LEFT JOIN thread_settlements ON thread_settlements.thread_id = threads.id WHERE archived_at IS NULL ORDER BY updated_at DESC"
         };
         let mut stmt = conn.prepare(sql)?;
@@ -428,13 +428,35 @@ impl ProjectionStore {
                     pending_request_count, item_count, last_error, latest_message_preview,
                     created_at, updated_at, archived_at,
                     workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
-                    queue_held, settled_override, settled_at, unsettled_at
+                    queue_held, limit_recovery_json, settled_override, settled_at, unsettled_at
              FROM threads LEFT JOIN thread_settlements ON thread_settlements.thread_id = threads.id WHERE id = ?1",
             [thread_id.as_str()],
             map_thread_row,
         )
         .optional()
         .context("failed to query thread shell")
+    }
+
+    pub fn list_threads_with_limit_recovery(conn: &Connection) -> Result<Vec<ThreadShell>> {
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, title, created_by, creation_source, provider_instance_id,
+                    model_selection_json, runtime_mode, interaction_mode,
+                    parent_thread_id, relationship_to_parent, root_thread_id,
+                    status, active_run_id, latest_run_id, active_provider_thread_id,
+                    pending_request_count, item_count, last_error, latest_message_preview,
+                    created_at, updated_at, archived_at,
+                    workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
+                    queue_held, limit_recovery_json, settled_override, settled_at, unsettled_at
+             FROM threads LEFT JOIN thread_settlements ON thread_settlements.thread_id = threads.id
+             WHERE limit_recovery_json IS NOT NULL
+             ORDER BY updated_at ASC",
+        )?;
+        let rows = stmt.query_map([], map_thread_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     pub fn upsert_thread(tx: &Transaction<'_>, thread: &ThreadShell) -> Result<()> {
@@ -471,6 +493,11 @@ impl ProjectionStore {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
+        let limit_recovery_json = thread
+            .limit_recovery
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
 
         tx.execute(
             "INSERT INTO threads (
@@ -481,8 +508,8 @@ impl ProjectionStore {
                 pending_request_count, item_count, last_error, latest_message_preview,
                 created_at, updated_at, archived_at,
                 workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
-                queue_held
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)
+                queue_held, limit_recovery_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 provider_instance_id = excluded.provider_instance_id,
@@ -504,7 +531,8 @@ impl ProjectionStore {
                 handoff_json = excluded.handoff_json,
                 pinned_at = excluded.pinned_at,
                 goal_json = excluded.goal_json,
-                queue_held = excluded.queue_held",
+                queue_held = excluded.queue_held,
+                limit_recovery_json = excluded.limit_recovery_json",
             params![
                 thread.id.as_str(),
                 thread.project_id.as_str(),
@@ -535,6 +563,7 @@ impl ProjectionStore {
                 pinned_at,
                 goal_json,
                 if thread.queue_held { 1i64 } else { 0i64 },
+                limit_recovery_json,
             ],
         )?;
         if thread.settled_at.is_none() || thread.archived_at.is_some() {
@@ -2653,6 +2682,11 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadShell> {
     let pinned_at: Option<String> = row.get(26)?;
     let goal_json: Option<String> = row.get(27)?;
     let queue_held = row.get::<_, i64>(28)? != 0;
+    let limit_recovery_json: Option<String> = row.get(29)?;
+    let limit_recovery: Option<LimitRecoveryState> = limit_recovery_json
+        .map(|raw| serde_json::from_str(&raw))
+        .transpose()
+        .map_err(|e| from_sql_err(e.into()))?;
     let goal = goal_json
         .map(|raw| serde_json::from_str(&raw))
         .transpose()
@@ -2697,15 +2731,16 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadShell> {
         updated_at: IsoDateTime::new(row.get::<_, String>(21)?),
         archived_at: archived_at.map(IsoDateTime::new),
         pinned_at: pinned_at.map(IsoDateTime::new),
-        settled_override: row.get::<_, Option<String>>(29)?.as_deref()
+        settled_override: row.get::<_, Option<String>>(30)?.as_deref()
             .map(enum_from_str).transpose().map_err(from_sql_err)?,
-        settled_at: row.get::<_, Option<String>>(30)?.map(IsoDateTime::new),
-        unsettled_at: row.get::<_, Option<String>>(31)?.map(IsoDateTime::new),
+        settled_at: row.get::<_, Option<String>>(31)?.map(IsoDateTime::new),
+        unsettled_at: row.get::<_, Option<String>>(32)?.map(IsoDateTime::new),
         workspace,
         link_origin,
         handoff,
         goal,
         queue_held,
+        limit_recovery,
     })
 }
 
@@ -3260,6 +3295,7 @@ pub fn outbox_effect_type(effect: &OutboxEffect) -> &'static str {
         OutboxEffect::InterruptTurn { .. } => "interruptTurn",
         OutboxEffect::RespondRuntimeRequest { .. } => "respondRuntimeRequest",
         OutboxEffect::CloseSession { .. } => "closeSession",
+        OutboxEffect::ForceStopSession { .. } => "forceStopSession",
         OutboxEffect::DeliverDelegatedResult { .. } => "deliverDelegatedResult",
         OutboxEffect::NotifyDelegatedQuestion { .. } => "notifyDelegatedQuestion",
         OutboxEffect::CaptureCheckpoint { .. } => "captureCheckpoint",
