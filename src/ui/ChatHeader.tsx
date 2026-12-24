@@ -61,6 +61,8 @@ export interface ChatHeaderProps {
   onOpenCommandPalette?: () => void;
   onOpenScriptPreview?: (request: ScriptPreviewRequest) => void;
   onOpenTerminal?: (id: string) => void;
+  titleBarLeftInset?: number;
+  titleBarRightInset?: number;
 }
 
 function goalStatusLabel(status: ThreadGoalStatus): string {
@@ -1439,9 +1441,23 @@ export function ChatHeader(props: ChatHeaderProps) {
     }
   };
 
+  const headerPaddingStyle = () => {
+    const left = props.titleBarLeftInset ?? 0;
+    const right = props.titleBarRightInset ?? 0;
+    if (left <= 0 && right <= 0) return undefined;
+    return {
+      ...(left > 0 ? { paddingLeft: left } : {}),
+      ...(right > 0 ? { paddingRight: right } : {}),
+    };
+  };
+
   return (
     <View class="shrink-0 border-b border-border/60 bg-background">
-      <View class="h-[52px] shrink-0 flex-row items-center gap-2 px-4">
+      <View
+        desktop={{ windowDrag: true }}
+        style={headerPaddingStyle()}
+        class="h-[52px] shrink-0 flex-row items-center gap-2 px-4"
+      >
         <View class="flex-1 min-w-0 flex-row items-center gap-2">
           <If when={activeProject()}>
             {(project) => (
