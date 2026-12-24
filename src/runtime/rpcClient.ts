@@ -99,7 +99,9 @@ import type {
   ThreadHandoffRecord,
   ThreadId,
   ThreadItemsPage,
+  ThreadPullRequestLink,
   ThreadPullRequestSnapshot,
+  PullRequestWatchUntil,
   ThreadSearchResult,
   ThreadShell,
   ThreadStreamMessage,
@@ -1173,6 +1175,188 @@ export interface CiLogsOptions {
 export interface CiRerunOptions {
   runId?: string;
   failedOnly?: boolean;
+}
+
+export type PullRequestReviewVerdict = "approve" | "request-changes" | "comment";
+export type PullRequestMergeMethod = "merge" | "squash" | "rebase";
+export type PullRequestReviewCommentSide = "new" | "old";
+
+export interface ThreadPullRequestsResponse {
+  pullRequests: ThreadPullRequestLink[];
+}
+
+export interface ThreadPullRequestWatchRequest {
+  url?: string;
+  repository?: string;
+  number?: number;
+  host?: string;
+  until?: PullRequestWatchUntil;
+}
+
+export interface ThreadPullRequestUnwatchRequest {
+  url?: string;
+  repository?: string;
+  number?: number;
+  host?: string;
+}
+
+export interface ThreadPullRequestWatchResponse {
+  host: string;
+  repository: string;
+  number: number;
+  url: string;
+  watching: boolean;
+  wasWatching: boolean;
+  state?: string;
+  checksState?: string;
+  next?: string;
+}
+
+export interface ThreadPullRequestRespondRequest {
+  number?: number;
+  repository?: string;
+  url?: string;
+  host?: string;
+  reviewThreadId?: string;
+  body?: string;
+  resolved?: boolean;
+}
+
+export interface ThreadPullRequestRespondResponse {
+  host: string;
+  repository: string;
+  number: number;
+  url: string;
+  replied: boolean;
+  resolved: boolean | null;
+}
+
+export interface PullRequestInlineReviewComment {
+  path: string;
+  line: number;
+  startLine?: number;
+  side?: PullRequestReviewCommentSide;
+  body: string;
+}
+
+export interface ThreadPullRequestReviewRequest {
+  number?: number;
+  repository?: string;
+  url?: string;
+  host?: string;
+  verdict: PullRequestReviewVerdict;
+  expectedHeadSha?: string;
+  body?: string;
+  comments?: PullRequestInlineReviewComment[];
+}
+
+export interface ThreadPullRequestReviewResponse {
+  host: string;
+  repository: string;
+  number: number;
+  url: string;
+}
+
+export interface ThreadPullRequestMergeRequest {
+  number?: number;
+  repository?: string;
+  url?: string;
+  host?: string;
+  expectedHeadSha?: string;
+  method?: PullRequestMergeMethod;
+  auto?: boolean;
+}
+
+export interface ThreadPullRequestMergeResponse {
+  host: string;
+  repository: string;
+  number: number;
+  url: string;
+  state: string | null;
+  autoMergeEnabled: boolean;
+  note?: string;
+}
+
+export async function fetchThreadPullRequests(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  signal?: AbortSignal,
+): Promise<ThreadPullRequestsResponse> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/pull-requests"),
+    getInit(token, signal),
+  );
+  return expectRecord<ThreadPullRequestsResponse>(payload, "linked pull requests");
+}
+
+export async function watchThreadPullRequest(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  request: ThreadPullRequestWatchRequest,
+): Promise<ThreadPullRequestWatchResponse> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/pull-request/watch"),
+    postJsonInit(token, request),
+  );
+  return expectRecord<ThreadPullRequestWatchResponse>(payload, "pull request watch");
+}
+
+export async function unwatchThreadPullRequest(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  request: ThreadPullRequestUnwatchRequest,
+): Promise<ThreadPullRequestWatchResponse> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/pull-request/watch"),
+    {
+      method: "DELETE",
+      headers: authJsonHeaders(token),
+      body: JSON.stringify(request),
+    },
+  );
+  return expectRecord<ThreadPullRequestWatchResponse>(payload, "pull request unwatch");
+}
+
+export async function respondThreadPullRequest(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  request: ThreadPullRequestRespondRequest,
+): Promise<ThreadPullRequestRespondResponse> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/pull-request/respond"),
+    postJsonInit(token, request),
+  );
+  return expectRecord<ThreadPullRequestRespondResponse>(payload, "pull request respond");
+}
+
+export async function reviewThreadPullRequest(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  request: ThreadPullRequestReviewRequest,
+): Promise<ThreadPullRequestReviewResponse> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/pull-request/review"),
+    postJsonInit(token, request),
+  );
+  return expectRecord<ThreadPullRequestReviewResponse>(payload, "pull request review");
+}
+
+export async function mergeThreadPullRequest(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  request: ThreadPullRequestMergeRequest,
+): Promise<ThreadPullRequestMergeResponse> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/pull-request/merge"),
+    postJsonInit(token, request),
+  );
+  return expectRecord<ThreadPullRequestMergeResponse>(payload, "pull request merge");
 }
 
 export async function fastForwardReview(

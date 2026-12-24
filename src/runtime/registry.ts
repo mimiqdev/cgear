@@ -160,6 +160,12 @@ import {
   fetchThreadItemsPage as fetchThreadItemsPageHttp,
   fastForwardReview as fastForwardReviewHttp,
   fetchThreadPullRequest as fetchThreadPullRequestHttp,
+  fetchThreadPullRequests as fetchThreadPullRequestsHttp,
+  watchThreadPullRequest as watchThreadPullRequestHttp,
+  unwatchThreadPullRequest as unwatchThreadPullRequestHttp,
+  respondThreadPullRequest as respondThreadPullRequestHttp,
+  reviewThreadPullRequest as reviewThreadPullRequestHttp,
+  mergeThreadPullRequest as mergeThreadPullRequestHttp,
   fetchProjectBranches,
   fetchProjectPullRequest,
   fetchProjectFolders,
@@ -215,6 +221,16 @@ import {
   type ScheduledTaskCreateRequest,
   type ScheduledTaskUpdateRequest,
   type StartHandoffRequest,
+  type ThreadPullRequestMergeRequest,
+  type ThreadPullRequestMergeResponse,
+  type ThreadPullRequestRespondRequest,
+  type ThreadPullRequestRespondResponse,
+  type ThreadPullRequestReviewRequest,
+  type ThreadPullRequestReviewResponse,
+  type ThreadPullRequestsResponse,
+  type ThreadPullRequestUnwatchRequest,
+  type ThreadPullRequestWatchRequest,
+  type ThreadPullRequestWatchResponse,
   type ThreadSearchOptions,
   type UploadAttachmentInput,
   type VcsBranchesOptions,
@@ -1956,6 +1972,98 @@ export class ClientRegistry {
       connection.saved.token,
       threadId,
       options,
+    );
+    if (this.connections.get(environmentId) === connection) {
+      await this.fetchThreadPullRequest(environmentId, threadId, true).catch(() => {});
+    }
+    return result;
+  }
+
+  async fetchThreadPullRequests(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    signal?: AbortSignal,
+  ): Promise<ThreadPullRequestsResponse> {
+    const connection = this.requireConnection(environmentId);
+    return fetchThreadPullRequestsHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      signal,
+    );
+  }
+
+  async watchThreadPullRequest(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    request: ThreadPullRequestWatchRequest,
+  ): Promise<ThreadPullRequestWatchResponse> {
+    const connection = this.requireConnection(environmentId);
+    return watchThreadPullRequestHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      request,
+    );
+  }
+
+  async unwatchThreadPullRequest(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    request: ThreadPullRequestUnwatchRequest,
+  ): Promise<ThreadPullRequestWatchResponse> {
+    const connection = this.requireConnection(environmentId);
+    return unwatchThreadPullRequestHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      request,
+    );
+  }
+
+  async respondThreadPullRequest(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    request: ThreadPullRequestRespondRequest,
+  ): Promise<ThreadPullRequestRespondResponse> {
+    const connection = this.requireConnection(environmentId);
+    return respondThreadPullRequestHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      request,
+    );
+  }
+
+  async reviewThreadPullRequest(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    request: ThreadPullRequestReviewRequest,
+  ): Promise<ThreadPullRequestReviewResponse> {
+    const connection = this.requireConnection(environmentId);
+    const result = await reviewThreadPullRequestHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      request,
+    );
+    if (this.connections.get(environmentId) === connection) {
+      await this.fetchThreadPullRequest(environmentId, threadId, true).catch(() => {});
+    }
+    return result;
+  }
+
+  async mergeThreadPullRequest(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    request: ThreadPullRequestMergeRequest,
+  ): Promise<ThreadPullRequestMergeResponse> {
+    const connection = this.requireConnection(environmentId);
+    const result = await mergeThreadPullRequestHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      request,
     );
     if (this.connections.get(environmentId) === connection) {
       await this.fetchThreadPullRequest(environmentId, threadId, true).catch(() => {});

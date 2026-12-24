@@ -1752,6 +1752,522 @@ pub(crate) async fn get_thread_pull_request(
     Ok(Json(snapshot))
 }
 
+fn writable_pr_root(state: &AppState, id: &ThreadId) -> Result<(WorkspaceWrite, String), ApiError> {
+    let (write, thread) = writable_thread(state, id)?;
+    if thread.link_origin.as_ref().is_some_and(|link| link.fenced) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Pull request write operations are not allowed on fenced peer links.",
+            false,
+        ));
+    }
+    Ok((write, resolve_thread_workspace_root(state, id)?))
+}
+
+async fn resolve_pr_target_for_http(
+    state: &AppState,
+    thread_id: &ThreadId,
+    root: &str,
+    url: Option<&str>,
+    repository: Option<&str>,
+    number: Option<u64>,
+    host: Option<&str>,
+) -> Result<forge::ParsedPullRequestTarget, ApiError> {
+    let url = url.map(str::trim).filter(|s| !s.is_empty());
+    let repository = repository.map(str::trim).filter(|s| !s.is_empty());
+    let host = host.map(str::trim).filter(|s| !s.is_empty());
+
+    if url.is_some() || repository.is_some() || number.is_some() {
+        if url.is_none()
+            && repository.is_none()
+            && let Some(num) = number
+        {
+            let linked = state.orchestrator.db().lock().ok().and_then(|db| {
+                ProjectionStore::list_thread_pull_requests(db.connection(), thread_id, None)
+                    .ok()?
+                    .into_iter()
+                    .find(|l| l.number == num)
+            });
+            if let Some(link) = linked {
+                return Ok(forge::ParsedPullRequestTarget {
+                    host: link.host,
+                    repository: link.repository,
+                    number: link.number,
+                    url: link.url,
+                });
+            }
+        }
+        return forge::resolve_pull_request_target(
+            Some(std::path::Path::new(root)),
+            url,
+            repository,
+            number,
+            host,
+        )
+        .map_err(|err| ApiError::bad_request(err.to_string()));
+    }
+
+    let root_for_call = root.to_owned();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let path = std::path::Path::new(&root_for_call);
+        let snap = forge::get_branch_pull_request(path, None);
+        if let Some(err) = snap.error {
+            anyhow::bail!("{err}");
+        }
+        let pr = snap.pull_request.ok_or_else(|| {
+            anyhow::anyhow!(
+                "This thread's branch has no known PR. Pass url or number, or open one first."
+            )
+        })?;
+        Ok(forge::parse_pull_request_url(&pr.url).unwrap_or_else(|_| {
+            let h = forge::detect_forge_remote(path)
+                .map(|r| r.host.to_ascii_lowercase())
+                .unwrap_or_else(|| "github.com".to_owned());
+            forge::ParsedPullRequestTarget {
+                host: h,
+                repository: pr.repo,
+                number: pr.number,
+                url: pr.url,
+            }
+        }))
+    })
+    .await
+    .map_err(|err| ApiError::internal(err.to_string()))?
+    .map_err(|err| map_workspace_err("forge_error", err))
+}
+
+pub(crate) async fn get_thread_pull_requests(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+) -> ApiResult<Value> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let tid = ThreadId::new(thread_id);
+    ensure_thread_exists(&state, &tid)?;
+    let pull_requests = {
+        let db = state
+            .orchestrator
+            .db()
+            .lock()
+            .map_err(|_| ApiError::internal("database lock poisoned"))?;
+        ProjectionStore::list_thread_pull_requests(db.connection(), &tid, None)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+    };
+    Ok(Json(json!({ "pullRequests": pull_requests })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PullRequestWatchBody {
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub repository: Option<String>,
+    #[serde(default)]
+    pub number: Option<u64>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub until: Option<cgear_contracts::PullRequestWatchUntil>,
+}
+
+pub(crate) async fn post_thread_pr_watch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Value> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let parsed: PullRequestWatchBody = parse_optional_json(&body)?;
+    let tid = ThreadId::new(thread_id);
+    let (_write, root) = writable_pr_root(&state, &tid)?;
+    let target = resolve_pr_target_for_http(
+        &state,
+        &tid,
+        &root,
+        parsed.url.as_deref(),
+        parsed.repository.as_deref(),
+        parsed.number,
+        parsed.host.as_deref(),
+    )
+    .await?;
+    let outcome = state
+        .pr_watcher
+        .watch_pull_request(
+            &state.orchestrator,
+            &tid,
+            &root,
+            &target.host,
+            &target.repository,
+            target.number,
+            &target.url,
+            parsed.until,
+        )
+        .await
+        .map_err(|err| map_workspace_err("forge_error", err))?;
+
+    let mut out = json!({
+        "host": outcome.host,
+        "repository": outcome.repository,
+        "number": outcome.number,
+        "url": outcome.url,
+        "watching": outcome.watching,
+        "wasWatching": outcome.was_watching,
+    });
+    if let Some(state_str) = outcome.state {
+        out["state"] = json!(state_str);
+    }
+    if let Some(checks_state) = outcome.checks_state {
+        out["checksState"] = json!(checks_state);
+    }
+    if let Some(next) = outcome.next {
+        out["next"] = json!(next);
+    }
+    Ok(Json(out))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PullRequestUnwatchBody {
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub repository: Option<String>,
+    #[serde(default)]
+    pub number: Option<u64>,
+    #[serde(default)]
+    pub host: Option<String>,
+}
+
+pub(crate) async fn delete_thread_pr_watch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Value> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let parsed: PullRequestUnwatchBody = parse_optional_json(&body)?;
+    let tid = ThreadId::new(thread_id);
+    let (_write, root) = writable_pr_root(&state, &tid)?;
+    let target = resolve_pr_target_for_http(
+        &state,
+        &tid,
+        &root,
+        parsed.url.as_deref(),
+        parsed.repository.as_deref(),
+        parsed.number,
+        parsed.host.as_deref(),
+    )
+    .await?;
+    let outcome = state
+        .pr_watcher
+        .unwatch_pull_request(
+            &state.orchestrator,
+            &tid,
+            &target.host,
+            &target.repository,
+            target.number,
+            &target.url,
+        )
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    Ok(Json(json!({
+        "host": outcome.host,
+        "repository": outcome.repository,
+        "number": outcome.number,
+        "url": outcome.url,
+        "watching": false,
+        "wasWatching": outcome.was_watching,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PullRequestRespondBody {
+    #[serde(default)]
+    pub number: Option<u64>,
+    #[serde(default)]
+    pub repository: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub review_thread_id: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub resolved: Option<bool>,
+}
+
+pub(crate) async fn post_thread_pr_respond(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    payload: Result<Json<PullRequestRespondBody>, JsonRejection>,
+) -> ApiResult<Value> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let Json(parsed) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let tid = ThreadId::new(thread_id);
+    let (write, root) = writable_pr_root(&state, &tid)?;
+    let has_body = parsed.body.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let has_thread = parsed
+        .review_thread_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_body && (!has_thread || parsed.resolved.is_none()) {
+        return Err(ApiError::bad_request(
+            "Pass body, or reviewThreadId with resolved.",
+        ));
+    }
+    if !has_thread && parsed.resolved.is_some() {
+        return Err(ApiError::bad_request("resolved needs reviewThreadId."));
+    }
+    let target = resolve_pr_target_for_http(
+        &state,
+        &tid,
+        &root,
+        parsed.url.as_deref(),
+        parsed.repository.as_deref(),
+        parsed.number,
+        parsed.host.as_deref(),
+    )
+    .await?;
+    let input = forge::RespondPullRequestInput {
+        review_thread_id: parsed.review_thread_id,
+        body: parsed.body,
+        resolved: parsed.resolved,
+    };
+    let number = target.number;
+    let outcome = write
+        .spawn(move || forge::respond_pull_request(root, number, &input))
+        .await
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .map_err(|err| map_workspace_err("forge_error", err))?;
+    Ok(Json(json!({
+        "host": target.host,
+        "repository": target.repository,
+        "number": target.number,
+        "url": target.url,
+        "replied": outcome.replied,
+        "resolved": outcome.resolved,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PullRequestInlineCommentBody {
+    pub path: String,
+    pub line: u64,
+    #[serde(default)]
+    pub start_line: Option<u64>,
+    #[serde(default)]
+    pub side: Option<String>,
+    pub body: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PullRequestReviewBody {
+    #[serde(default)]
+    pub number: Option<u64>,
+    #[serde(default)]
+    pub repository: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    pub verdict: String,
+    #[serde(default)]
+    pub expected_head_sha: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub comments: Vec<PullRequestInlineCommentBody>,
+}
+
+pub(crate) async fn post_thread_pr_review(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    payload: Result<Json<PullRequestReviewBody>, JsonRejection>,
+) -> ApiResult<Value> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let Json(parsed) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let tid = ThreadId::new(thread_id);
+    let (write, root) = writable_pr_root(&state, &tid)?;
+    let verdict = forge::PullRequestReviewVerdict::parse(&parsed.verdict)
+        .map_err(|err| ApiError::bad_request(err.to_string()))?;
+    if verdict == forge::PullRequestReviewVerdict::Approve
+        && parsed
+            .expected_head_sha
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+    {
+        return Err(ApiError::bad_request(
+            "Approving needs expectedHeadSha.",
+        ));
+    }
+    if parsed.comments.len() > 50 {
+        return Err(ApiError::bad_request(
+            "At most 50 inline comments are allowed.",
+        ));
+    }
+    let mut comments = Vec::with_capacity(parsed.comments.len());
+    for (idx, item) in parsed.comments.into_iter().enumerate() {
+        let path = item.path.trim().to_owned();
+        let body = item.body.trim().to_owned();
+        if path.is_empty() || body.is_empty() || item.line == 0 {
+            return Err(ApiError::bad_request(format!(
+                "comments[{idx}] requires non-empty path, body, and line > 0."
+            )));
+        }
+        if item.start_line == Some(0) {
+            return Err(ApiError::bad_request(format!(
+                "comments[{idx}].startLine must be > 0."
+            )));
+        }
+        let side = match item.side.as_deref() {
+            None => forge::ReviewCommentSide::New,
+            Some(raw) => forge::ReviewCommentSide::parse(raw)
+                .map_err(|err| ApiError::bad_request(err.to_string()))?,
+        };
+        comments.push(forge::InlineReviewComment {
+            path,
+            line: item.line,
+            start_line: item.start_line,
+            side,
+            body,
+        });
+    }
+    let target = resolve_pr_target_for_http(
+        &state,
+        &tid,
+        &root,
+        parsed.url.as_deref(),
+        parsed.repository.as_deref(),
+        parsed.number,
+        parsed.host.as_deref(),
+    )
+    .await?;
+    let input = forge::ReviewPullRequestInput {
+        verdict,
+        expected_head_sha: parsed.expected_head_sha,
+        body: parsed.body,
+        comments,
+    };
+    let root_for_call = root.clone();
+    let number = target.number;
+    write
+        .spawn(move || forge::review_pull_request(root_for_call, number, &input))
+        .await
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .map_err(|err| map_workspace_err("forge_error", err))?;
+    state.pr_watcher.invalidate_workspace(&root);
+    Ok(Json(json!({
+        "host": target.host,
+        "repository": target.repository,
+        "number": target.number,
+        "url": target.url,
+    })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PullRequestMergeBody {
+    #[serde(default)]
+    pub number: Option<u64>,
+    #[serde(default)]
+    pub repository: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub expected_head_sha: Option<String>,
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub auto: Option<bool>,
+}
+
+pub(crate) async fn post_thread_pr_merge(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    payload: Result<Json<PullRequestMergeBody>, JsonRejection>,
+) -> ApiResult<Value> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let Json(parsed) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let tid = ThreadId::new(thread_id);
+    let (write, root) = writable_pr_root(&state, &tid)?;
+    let method = match parsed.method.as_deref() {
+        Some(raw) => forge::PullRequestMergeMethod::parse(raw)
+            .map_err(|err| ApiError::bad_request(err.to_string()))?,
+        None => forge::PullRequestMergeMethod::Merge,
+    };
+    let auto = parsed.auto.unwrap_or(false);
+    let target = resolve_pr_target_for_http(
+        &state,
+        &tid,
+        &root,
+        parsed.url.as_deref(),
+        parsed.repository.as_deref(),
+        parsed.number,
+        parsed.host.as_deref(),
+    )
+    .await?;
+    let input = forge::MergePullRequestInput {
+        expected_head_sha: parsed.expected_head_sha,
+        method,
+        auto,
+    };
+    let root_for_call = root.clone();
+    let number = target.number;
+    let outcome = write
+        .spawn(move || forge::merge_pull_request(root_for_call, number, &input))
+        .await
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .map_err(|err| map_workspace_err("forge_error", err))?;
+
+    state.pr_watcher.invalidate_workspace(&root);
+    let ended_now = !auto || matches!(outcome.state.as_deref(), Some("merged") | Some("closed"));
+    if ended_now {
+        let _ = state.pr_watcher.suppress_watch_on_self_end(
+            &state.orchestrator,
+            &tid,
+            &target.host,
+            &target.repository,
+            target.number,
+            outcome.updated_info.as_ref(),
+        );
+    } else if let Some(ref info) = outcome.updated_info
+        && let Ok(db) = state.orchestrator.db().lock()
+    {
+        let _ = ProjectionStore::update_thread_pull_request_snapshot(
+            db.connection(),
+            &tid,
+            &target.host,
+            &target.repository,
+            target.number,
+            info,
+        );
+    }
+
+    let mut out = json!({
+        "host": target.host,
+        "repository": target.repository,
+        "number": target.number,
+        "url": target.url,
+        "state": outcome.state,
+        "autoMergeEnabled": outcome.auto_merge_enabled,
+    });
+    if let Some(note) = outcome.note {
+        out["note"] = json!(note);
+    }
+    Ok(Json(out))
+}
+
 pub(crate) async fn post_review_fast_forward(
     State(state): State<AppState>,
     headers: HeaderMap,
