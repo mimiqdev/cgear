@@ -8,8 +8,8 @@ import { Button, ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { currentWindow, isAvailable, type TitleBarArea, type WindowRef } from "nsh/desktop";
 
 import type { ProjectId, ThreadId, TurnItemId } from "../contracts";
-import type { ClientRegistry, LocalBackendManager } from "../runtime";
-import { clientRegistry } from "../runtime";
+import type { ClientRegistry, DesktopUpdater, LocalBackendManager } from "../runtime";
+import { clientRegistry, desktopUpdater as defaultDesktopUpdater } from "../runtime";
 import {
   createNavigationFocusMemory,
   detectNavigationFocusHint,
@@ -58,7 +58,7 @@ import {
   type AssistantCitationJumpRequest,
 } from "./assistantCitations";
 import { Timeline, type QuotedSnippet } from "./Timeline";
-import { UiIconButton } from "./icons";
+import { UiIcon, UiIconButton } from "./icons";
 import { UiBadge, UiButton } from "./primitives";
 
 import {
@@ -99,6 +99,8 @@ import {
 
 export interface WorkspaceProps {
   registry?: ClientRegistry;
+  /** Optional desktop updater override (used by isolated tests). */
+  updater?: DesktopUpdater;
   /** Optional storage override (used by isolated tests). */
   storage?: WebStorageLike;
   /** Optional keybindings store override (used by isolated tests). */
@@ -115,6 +117,7 @@ export interface WorkspaceProps {
 
 export function Workspace(props: WorkspaceProps) {
   const registry = props.registry ?? clientRegistry;
+  const updater = props.updater ?? defaultDesktopUpdater;
   const hostWindow: WindowRef | null = (() => {
     if (!isAvailable) return null;
     try {
@@ -683,6 +686,14 @@ export function Workspace(props: WorkspaceProps) {
     settingsOpen.set(true);
   };
 
+  const openUpdatesSettings = () => {
+    closeOverlaysForDialog();
+    settingsInitialTarget.set("desktop-updates");
+    settingsInitialSection.set("general");
+    settingsInitialProjectId.set(null);
+    settingsOpen.set(true);
+  };
+
   const createScratchProject = () => {
     const envId =
       registry.activeEnvironmentId() ??
@@ -853,6 +864,10 @@ export function Workspace(props: WorkspaceProps) {
   if (props.onRegisterDesktopMenuActions !== undefined) {
     cleanup(
       props.onRegisterDesktopMenuActions({
+        checkForUpdates: () => {
+          openUpdatesSettings();
+          void updater.checkForUpdates({ quiet: false });
+        },
         openSettings: () => openGeneralSettings(),
         openPairing: () => openPairingDialog(),
         newThread: () => {
@@ -872,6 +887,8 @@ export function Workspace(props: WorkspaceProps) {
       }),
     );
   }
+
+  cleanup(updater.start());
 
   effect(() => {
     void registry.init().catch((error) => initError.set(describeError(error)));
@@ -1266,6 +1283,54 @@ export function Workspace(props: WorkspaceProps) {
               titleBarRightInset={titleBarInsets().headerRightInset}
             />
 
+            <If when={updater.bannerVisible()}>
+              <View
+                class="shrink-0 flex-row items-center justify-between gap-2 border-b border-border/70 bg-primary/8 px-4 py-1.5"
+                testID="workspace-update-banner"
+              >
+                <View class="flex-1 min-w-0 flex-row items-center gap-2">
+                  <UiIcon name="download" class="size-3.5 shrink-0 tint-primary" />
+                  <UiBadge
+                    label={`v${updater.state().availableVersion ?? ""}`}
+                    tone={updater.state().status === "ready" ? "success" : "accent"}
+                    mono
+                  />
+                  <Text class="flex-1 min-w-0 truncate text-xs text-foreground">
+                    {updater.state().status === "ready"
+                      ? "Update downloaded and ready to install."
+                      : "A new version of c-gear is available."}
+                  </Text>
+                </View>
+                <View class="shrink-0 flex-row items-center gap-1.5">
+                  <If when={updater.state().status === "available" && updater.state().canInstall}>
+                    <UiButton
+                      size="xs"
+                      variant="primary"
+                      label="Download"
+                      onPress={() => void updater.downloadUpdate()}
+                      testID="workspace-update-banner-download"
+                    />
+                  </If>
+                  <If when={updater.state().status === "ready"}>
+                    <UiButton
+                      size="xs"
+                      variant="primary"
+                      label="Restart to Update"
+                      onPress={() => void updater.installAndRestart()}
+                      testID="workspace-update-banner-restart"
+                    />
+                  </If>
+                  <UiIconButton
+                    icon="x"
+                    size="xs"
+                    accessibilityLabel="Dismiss update notice"
+                    onPress={() => updater.dismissBanner(updater.state().availableVersion ?? undefined)}
+                    testID="workspace-update-banner-dismiss"
+                  />
+                </View>
+              </View>
+            </If>
+
             <If when={skippedNavBanner()}>
               {(message) => (
                 <View
@@ -1584,6 +1649,7 @@ export function Workspace(props: WorkspaceProps) {
         keybindings={activeKeybindings}
         registry={registry}
         localBackendManager={props.localBackendManager}
+        updater={updater}
         open={settingsOpen()}
         initialSection={settingsInitialSection()}
         initialProjectId={settingsInitialProjectId()}

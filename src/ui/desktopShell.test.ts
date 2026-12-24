@@ -28,6 +28,7 @@ function createActionSpies(): { actions: DesktopMenuActions; calls: string[] } {
   return {
     calls,
     actions: {
+      checkForUpdates: () => calls.push("checkForUpdates"),
       openSettings: () => calls.push("openSettings"),
       openPairing: () => calls.push("openPairing"),
       newThread: () => calls.push("newThread"),
@@ -117,6 +118,7 @@ describe("buildApplicationMenu", () => {
     const appMenu = findSubmenu(menu, "c-gear").submenu ?? [];
     expect(appMenu).toMatchObject([
       { role: "about" },
+      { label: "Check for Updates…" },
       { type: "separator" },
       { label: "Settings…", shortcut: "mod+," },
       { label: "Pair Environment…", shortcut: "mod+shift+p" },
@@ -164,6 +166,7 @@ describe("buildApplicationMenu", () => {
     }
 
     expect(calls).toEqual([
+      "checkForUpdates",
       "openSettings",
       "openPairing",
       "newThread",
@@ -171,6 +174,22 @@ describe("buildApplicationMenu", () => {
       "openCommandPalette",
       "toggleSidebar",
     ]);
+  });
+
+  test("ignores missing optional checkForUpdates handler", () => {
+    const { actions, calls } = createActionSpies();
+    const { checkForUpdates: _omitted, ...withoutUpdates } = actions;
+    const menu = buildApplicationMenu(withoutUpdates);
+    const appMenu = findSubmenu(menu, "c-gear").submenu ?? [];
+    const checkItem = appMenu.find(
+      (item): item is SubmenuItem =>
+        item !== null && typeof item === "object" && "label" in item && item.label === "Check for Updates…",
+    );
+    if (!checkItem || typeof checkItem.onSelect !== "function") {
+      throw new Error("Missing Check for Updates menu callback");
+    }
+    checkItem.onSelect();
+    expect(calls).toEqual([]);
   });
 
   test("desktop menu bridge forwards actions and clears only the matching registration", () => {

@@ -1,0 +1,121 @@
+name: Desktop Release
+
+# Draft release workflow for packaging signed c-gear macOS builds and NSH update manifests.
+# See docs/desktop-release.md for key generation (`nsh keygen`), `nsh.json` updater setup,
+# and required GitHub Actions secrets before cutting the first production release.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (e.g. v0.2.0)
+        required: true
+        type: string
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  macos-release:
+    runs-on: macos-latest
+    env:
+      RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      NSH_VERSION: "0.11.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify release configuration
+        run: |
+          if [ -z "${{ secrets.NSH_UPDATER_SECRET_KEY }}" ]; then
+            echo "::error::Missing NSH_UPDATER_SECRET_KEY secret. Generate a keypair with 'nsh keygen' (see docs/desktop-release.md)."
+            exit 1
+          fi
+          node -e '
+            const fs = require("node:fs");
+            const cfg = JSON.parse(fs.readFileSync("nsh.json", "utf8"));
+            if (!cfg.updater || !cfg.updater.publicKey) {
+              console.error("::error::nsh.json is missing updater.publicKey. Configure it before running a desktop release.");
+              process.exit(1);
+            }
+          '
+
+      - name: Install NSH CLI
+        run: |
+          # Replace with your pinned NSH installer/release source when available on runners.
+          if ! command -v nsh >/dev/null 2>&1; then
+            echo "::error::nsh CLI is not installed on this runner. Install NSH ${NSH_VERSION} before packaging."
+            exit 1
+          fi
+          nsh --version
+
+      - name: Run repository and NSH checks
+        run: |
+          node scripts/check-repo.mjs
+          nsh check
+          nsh test
+
+      - name: Import macOS signing certificate (optional)
+        if: ${{ secrets.MACOS_CERT_P12_BASE64 != '' }}
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/cgear-signing.keychain-db"
+          CERT_PATH="$RUNNER_TEMP/cgear-cert.p12"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+          echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          rm -f "$CERT_PATH"
+
+      - name: Package universal macOS app
+        env:
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        run: |
+          mkdir -p dist/macos
+          if [ -n "$MACOS_SIGN_IDENTITY" ]; then
+            nsh package . --target macos --arch universal --sign "$MACOS_SIGN_IDENTITY" -o dist/macos
+          else
+            echo "::warning::MACOS_SIGN_IDENTITY is unset; building unsigned macOS package without update archive."
+            nsh package . --target macos --arch universal -o dist/macos
+          fi
+
+      - name: Generate signed update manifest
+        env:
+          NSH_UPDATER_SECRET_KEY: ${{ secrets.NSH_UPDATER_SECRET_KEY }}
+        run: |
+          KEY_PATH="$RUNNER_TEMP/cgear-updater.secret"
+          mkdir -p dist/manifest
+          printf '%s' "$NSH_UPDATER_SECRET_KEY" > "$KEY_PATH"
+          chmod 600 "$KEY_PATH"
+          printf '# c-gear %s\n\nDesktop release built from `%s`.\n' "$RELEASE_TAG" "$GITHUB_SHA" > "$RUNNER_TEMP/release-notes.md"
+          shopt -s nullglob
+          ARCHIVES=(dist/macos/*.tar.gz)
+          if [ ${#ARCHIVES[@]} -eq 0 ]; then
+            rm -f "$KEY_PATH"
+            echo "::error::No macOS update archives found in dist/macos/. Signed builds are required for latest.json."
+            exit 1
+          fi
+          nsh update-manifest \
+            --entry . \
+            --key "$KEY_PATH" \
+            --base-url "https://github.com/mimiqdev/cgear/releases/download/${RELEASE_TAG}" \
+            --notes "$RUNNER_TEMP/release-notes.md" \
+            -o dist/manifest \
+            "${ARCHIVES[@]}"
+          rm -f "$KEY_PATH"
+
+      - name: Publish GitHub Release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$RELEASE_TAG" dist/macos/*.tar.gz dist/manifest/latest.json --clobber \
+            || gh release create "$RELEASE_TAG" dist/macos/*.tar.gz dist/manifest/latest.json \
+              --title "c-gear ${RELEASE_TAG}" \
+              --notes-file "$RUNNER_TEMP/release-notes.md"

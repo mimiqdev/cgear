@@ -19,6 +19,7 @@ export interface TitleBarInsets {
 }
 
 export interface DesktopMenuActions {
+  checkForUpdates?: () => void;
   openSettings: () => void;
   openPairing: () => void;
   newThread: () => void;
@@ -114,6 +115,7 @@ export function buildApplicationMenu(actions: DesktopMenuActions): MenuItem[] {
       label: "c-gear",
       submenu: [
         { role: "about" },
+        { label: "Check for Updates…", onSelect: () => actions.checkForUpdates?.() },
         { type: "separator" },
         { label: "Settings…", shortcut: "mod+,", onSelect: () => actions.openSettings() },
         {
@@ -176,6 +178,7 @@ export function createDesktopMenuBridge(
 ): DesktopMenuBridge {
   let registered: DesktopMenuActions | null = null;
   const actions: DesktopMenuActions = {
+    checkForUpdates: () => registered?.checkForUpdates?.(),
     openSettings: () => registered?.openSettings(),
     openPairing: () => registered?.openPairing(),
     newThread: () => registered?.newThread(),

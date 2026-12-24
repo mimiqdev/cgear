@@ -138,6 +138,9 @@ export const ICONS = {
   bell: svgDataUri("<path d='M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9'/><path d='M10.3 21a1.94 1.94 0 0 0 3.4 0'/>"),
   chevronUp: svgDataUri("<path d='m18 15-6-6-6 6'/>"),
   arrowDown: svgDataUri("<path d='M12 5v14'/><path d='m19 12-7 7-7-7'/>"),
+  download: svgDataUri(
+    "<path d='M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4'/><polyline points='7 10 12 15 17 10'/><line x1='12' x2='12' y1='15' y2='3'/>",
+  ),
   squarePen: svgDataUri(
     "<path d='M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7'/><path d='M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z'/>",
   ),
