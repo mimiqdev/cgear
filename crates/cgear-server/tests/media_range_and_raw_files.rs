@@ -500,14 +500,8 @@ async fn thread_raw_file_endpoint_enforces_auth_jail_mime_and_ranges() {
     .await;
     assert_eq!(status, 416);
 
-    // Path traversal, outside absolute path, and escaping symlink -> 403.
-    let outside_abs = secret_file.to_string_lossy().replace('\\', "/");
-    for forbidden in [
-        "../secret.txt",
-        "assets/../../etc/passwd",
-        outside_abs.as_str(),
-        "/etc/passwd",
-    ] {
+    // Path traversal and escaping symlink -> 403.
+    for forbidden in ["../secret.txt", "assets/../../etc/passwd"] {
         let (status, _, _) = http_request_with_headers(
             addr,
             "GET",
@@ -531,7 +525,160 @@ async fn thread_raw_file_endpoint_enforces_auth_jail_mime_and_ranges() {
         assert_eq!(status, 403, "expected 403 for escaping symlink");
     }
 
-    // Directory rejected with 400; missing in-workspace file returns 404.
+    // Legitimate absolute local file outside workspaceRoot -> 200 OK with image/png and Range 206.
+    let artifact_png = outside.path().join("verify-screenshot.png");
+    let png_bytes = b"\x89PNG\r\n\x1a\nARTIFACTDATA";
+    std::fs::write(&artifact_png, png_bytes).expect("write outside artifact png");
+    let artifact_abs = artifact_png.to_string_lossy().replace('\\', "/");
+
+    let (status, head, bytes) = http_request_with_headers(
+        addr,
+        "GET",
+        &format!("{base}?path={artifact_abs}"),
+        &[("Authorization", &auth)],
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "expected 200 for outside artifact PNG");
+    assert_eq!(header_value(&head, "content-type"), Some("image/png"));
+    assert_eq!(header_value(&head, "x-content-type-options"), Some("nosniff"));
+    assert_eq!(bytes, png_bytes);
+
+    let (status, head, bytes) = http_request_with_headers(
+        addr,
+        "GET",
+        &format!("{base}?path=file://{artifact_abs}"),
+        &[("Authorization", &auth), ("Range", "bytes=8-15")],
+        None,
+    )
+    .await;
+    assert_eq!(status, 206, "expected 206 for file:// outside artifact Range");
+    assert_eq!(header_value(&head, "content-range"), Some("bytes 8-15/20"));
+    assert_eq!(bytes, b"ARTIFACT");
+
+    // External absolute paths with `..`, UNC/network prefixes, or non-local file:// host -> 403.
+    let outside_dir_slash = outside.path().to_string_lossy().replace('\\', "/");
+    let traversal_abs = format!("{outside_dir_slash}/sub/../verify-screenshot.png");
+    for forbidden_abs in [
+        traversal_abs.as_str(),
+        "//server/share/shot.png",
+        "%5C%5Cserver%5Cshare%5Cshot.png",
+        "file://evil.example/share/shot.png",
+        "file:////server/share/shot.png",
+    ] {
+        let (status, _, _) = http_request_with_headers(
+            addr,
+            "GET",
+            &format!("{base}?path={forbidden_abs}"),
+            &[("Authorization", &auth)],
+            None,
+        )
+        .await;
+        assert_eq!(status, 403, "expected 403 for {forbidden_abs}");
+    }
+
+    // Server-internal DB, sidecars, lockfile, attachments, and secrets -> 403.
+    let db_abs = workspace.path().join("cgear-test.db");
+    let db_wal_abs = workspace.path().join("cgear-test.db-wal");
+    let lock_abs = workspace.path().join("cgear.lock");
+    let att_dir = workspace.path().join("attachments");
+    std::fs::create_dir_all(&att_dir).expect("create attachments dir");
+    let att_file = att_dir.join("blob.bin");
+    std::fs::write(&att_file, b"secret-att").expect("write att");
+    let secrets_dir = workspace.path().join("secrets");
+    std::fs::create_dir_all(&secrets_dir).expect("create secrets dir");
+    let secret_key = secrets_dir.join("key.pem");
+    std::fs::write(&secret_key, b"secret-key").expect("write key");
+    #[cfg(unix)]
+    let db_symlink = {
+        let link = outside.path().join("sneaky-db-link.png");
+        std::os::unix::fs::symlink(&db_abs, &link).expect("db symlink");
+        link
+    };
+    let mut internal_paths = vec![
+        db_abs.to_string_lossy().replace('\\', "/"),
+        db_wal_abs.to_string_lossy().replace('\\', "/"),
+        lock_abs.to_string_lossy().replace('\\', "/"),
+        att_file.to_string_lossy().replace('\\', "/"),
+        secret_key.to_string_lossy().replace('\\', "/"),
+        "cgear-test.db".to_owned(),
+    ];
+    #[cfg(unix)]
+    internal_paths.push(db_symlink.to_string_lossy().replace('\\', "/"));
+
+    for internal in &internal_paths {
+        let (status, _, _) = http_request_with_headers(
+            addr,
+            "GET",
+            &format!("{base}?path={internal}"),
+            &[("Authorization", &auth)],
+            None,
+        )
+        .await;
+        assert_eq!(status, 403, "expected 403 for server-internal path {internal}");
+    }
+
+    // Absolute local text/markdown file via /files/read -> 200 OK; server-internal -> 403;
+    // POST /files/write to external absolute path remains rejected.
+    let artifact_md = outside.path().join("report.md");
+    std::fs::write(&artifact_md, b"# External Report\nAll checks passed.\n").expect("write md");
+    let artifact_md_abs = artifact_md.to_string_lossy().replace('\\', "/");
+    let read_base = format!("/api/threads/{thread_id}/files/read");
+    let (status, _, body) = http_request_with_headers(
+        addr,
+        "GET",
+        &format!("{read_base}?path={artifact_md_abs}"),
+        &[("Authorization", &auth)],
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "expected 200 for external /files/read: {}", String::from_utf8_lossy(&body));
+    let content: Value = serde_json::from_slice(&body).expect("parse FileContent");
+    assert_eq!(content["exists"], true);
+    assert_eq!(content["content"], "# External Report\nAll checks passed.\n");
+    assert_eq!(content["binary"], false);
+
+    let (status, _, _) = http_request_with_headers(
+        addr,
+        "GET",
+        &format!("{read_base}?path={}", db_abs.to_string_lossy().replace('\\', "/")),
+        &[("Authorization", &auth)],
+        None,
+    )
+    .await;
+    assert_eq!(status, 403, "expected 403 for server-internal /files/read");
+
+    let (status, _, _) = http_request_with_headers(
+        addr,
+        "GET",
+        &format!("{read_base}?path=//server/share/report.md"),
+        &[("Authorization", &auth)],
+        None,
+    )
+    .await;
+    assert_eq!(status, 403, "expected 403 for UNC /files/read");
+
+    let (status, _, _) = http_request_with_headers(
+        addr,
+        "POST",
+        &format!("/api/threads/{thread_id}/files/write"),
+        &[("Authorization", &auth)],
+        Some(&json!({
+            "path": artifact_md_abs,
+            "content": "should not be written",
+        })),
+    )
+    .await;
+    assert!(
+        status == 400 || status == 403,
+        "expected 400 or 403 for external /files/write, got {status}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&artifact_md).expect("read md"),
+        "# External Report\nAll checks passed.\n"
+    );
+
+    // Directory rejected with 400; missing in-workspace & missing outside files return 404.
     let (status, _, _) = http_request_with_headers(
         addr,
         "GET",
@@ -546,6 +693,17 @@ async fn thread_raw_file_endpoint_enforces_auth_jail_mime_and_ranges() {
         addr,
         "GET",
         &format!("{base}?path=assets/does-not-exist.png"),
+        &[("Authorization", &auth)],
+        None,
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    let missing_outside = outside.path().join("nope.png").to_string_lossy().replace('\\', "/");
+    let (status, _, _) = http_request_with_headers(
+        addr,
+        "GET",
+        &format!("{base}?path={missing_outside}"),
         &[("Authorization", &auth)],
         None,
     )

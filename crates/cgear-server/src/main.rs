@@ -354,6 +354,7 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
         addr,
         data_dir.join("worktrees"),
     )
+    .with_data_dir(data_dir.clone())
     .with_web_dir(args.web_dir.clone());
     let worker = EffectWorker::start(orchestrator.clone(), registry.clone());
     let shutdown_handle = worker.shutdown_handle();

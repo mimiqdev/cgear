@@ -59,6 +59,8 @@ pub struct AppState {
     pub pty_manager: Arc<PtyManager>,
     pub(crate) settlement_scripts: crate::settle_scripts::SettlementScripts,
     pub worktrees_root: PathBuf,
+    pub db_path: Option<PathBuf>,
+    pub state_dir: Option<PathBuf>,
     pub(crate) receive_locks: Arc<[tokio::sync::Mutex<()>; 64]>,
     pub attachment_store: Arc<AttachmentStore>,
     pub pr_watcher: PrWatcher,
@@ -149,13 +151,24 @@ impl AppState {
             });
         });
 
-        let identity = {
+        let (db_path, identity) = {
             let db = orchestrator.db().lock().expect("database mutex poisoned");
-            Arc::new(
+            let db_path = db
+                .connection()
+                .path()
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from);
+            let identity = Arc::new(
                 e2e::load_or_init_server_identity(&db)
                     .expect("failed to load or initialize server X25519 identity key"),
-            )
+            );
+            (db_path, identity)
         };
+        let state_dir = db_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from);
 
         let (session_revocations, _) = tokio::sync::broadcast::channel(64);
         Self {
@@ -168,6 +181,8 @@ impl AppState {
             pty_manager,
             settlement_scripts,
             worktrees_root,
+            db_path,
+            state_dir,
             receive_locks: Arc::new(std::array::from_fn(|_| tokio::sync::Mutex::new(()))),
             attachment_store,
             pr_watcher: PrWatcher::new(),
@@ -184,6 +199,11 @@ impl AppState {
             identity,
             e2e_replay_cache: Arc::new(E2eReplayCache::default()),
         }
+    }
+
+    pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
+        self.state_dir = Some(data_dir);
+        self
     }
 
     pub fn with_attachments_dir(mut self, attachments_dir: PathBuf) -> Self {

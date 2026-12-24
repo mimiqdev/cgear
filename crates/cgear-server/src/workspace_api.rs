@@ -1201,11 +1201,66 @@ pub(crate) async fn get_file_read(
 ) -> ApiResult<FileContent> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
     let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
-    let path = query.path;
-    let content = tokio::task::spawn_blocking(move || filesystem::read_file_with_options(root, &path, query.allow_missing))
-        .await
-        .map_err(|err| ApiError::internal(err.to_string()))?
-        .map_err(|err| map_workspace_err("fs_error", err))?;
+    let raw_path = query.path;
+    let allow_missing = query.allow_missing;
+    let internal_ctx = ServerInternalPaths::from_state(&state);
+    let content = tokio::task::spawn_blocking(move || -> Result<FileContent, ApiError> {
+        let trimmed = raw_path.trim();
+        let (candidate, is_file_url) = strip_local_file_url(trimmed)?;
+        if is_unc_or_network_path(candidate) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "path_forbidden",
+                "Network and UNC paths are not allowed.",
+                false,
+            ));
+        }
+        let input = std::path::Path::new(candidate);
+        if is_file_url || input.is_absolute() {
+            let normalized = validate_absolute_local_path(candidate)?;
+            if internal_ctx.is_internal(&normalized) {
+                return Err(server_internal_error());
+            }
+            let display_path = normalized.to_string_lossy().into_owned();
+            let canonical_target = match std::fs::canonicalize(&normalized) {
+                Ok(path) => path,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound && allow_missing => {
+                    return Ok(FileContent {
+                        exists: false,
+                        path: display_path,
+                        content: String::new(),
+                        sha256: String::new(),
+                        size_bytes: 0,
+                        binary: false,
+                        truncated: false,
+                    });
+                }
+                Err(err) => return Err(map_canonicalize_error(err, &display_path)),
+            };
+            if internal_ctx.is_internal(&canonical_target) {
+                return Err(server_internal_error());
+            }
+            let meta = std::fs::metadata(&canonical_target).map_err(|err| match err.kind() {
+                std::io::ErrorKind::NotFound => ApiError::not_found(format!("File not found: {display_path}")),
+                _ => ApiError::internal(format!("Could not inspect file: {err}")),
+            })?;
+            if !meta.is_file() {
+                return Err(ApiError::bad_request("Path must refer to a regular file."));
+            }
+            filesystem::read_absolute_file(&canonical_target, &display_path, allow_missing)
+                .map_err(|err| map_workspace_err("fs_error", err))
+        } else {
+            if let Ok(resolved) = filesystem::resolve_safe_path(&root, &raw_path)
+                && internal_ctx.is_internal(&resolved)
+            {
+                return Err(server_internal_error());
+            }
+            filesystem::read_file_with_options(root, &raw_path, allow_missing)
+                .map_err(|err| map_workspace_err("fs_error", err))
+        }
+    })
+    .await
+    .map_err(|err| ApiError::internal(err.to_string()))??;
     Ok(Json(content))
 }
 
@@ -1269,48 +1324,177 @@ fn lexically_normalize_path(path: &std::path::Path) -> Option<PathBuf> {
     Some(out)
 }
 
-fn resolve_jailed_raw_file_path(root: &str, raw_path: &str) -> Result<PathBuf, ApiError> {
-    let trimmed = raw_path.trim();
-    if trimmed.is_empty() {
+fn canonical_or_lexical(path: &std::path::Path) -> PathBuf {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| lexically_normalize_path(path).unwrap_or_else(|| path.to_path_buf()))
+}
+
+fn is_path_within(path: &std::path::Path, root: &std::path::Path) -> bool {
+    path == root || path.starts_with(root)
+}
+
+fn server_internal_error() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "path_forbidden",
+        "Access to server-internal files is forbidden.",
+        false,
+    )
+}
+
+/// Snapshot of C-Gear's own database and state paths that read-only client file
+/// endpoints must never serve, aligned with upstream T3 `serverInternalPaths.ts`
+/// (`/tmp/t3code` @ `739704f1`).
+#[derive(Clone)]
+struct ServerInternalPaths {
+    db_path: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
+    attachments_dir: PathBuf,
+}
+
+impl ServerInternalPaths {
+    fn from_state(state: &AppState) -> Self {
+        Self {
+            db_path: state.db_path.clone(),
+            state_dir: state.state_dir.clone(),
+            attachments_dir: state.attachment_store.root_dir().to_path_buf(),
+        }
+    }
+
+    fn is_internal(&self, path: &std::path::Path) -> bool {
+        // macOS does not resolve `/dev/fd/N` to the open file's path.
+        if is_path_within(path, std::path::Path::new("/dev/fd")) {
+            return true;
+        }
+
+        let attachments_dir = canonical_or_lexical(&self.attachments_dir);
+        if is_path_within(path, &attachments_dir) {
+            return true;
+        }
+
+        if let Some(ref db_path) = self.db_path {
+            let canonical_db = canonical_or_lexical(db_path);
+            if path == canonical_db {
+                return true;
+            }
+            if let (Some(db_dir), Some(db_name), Some(file_dir), Some(file_name)) = (
+                canonical_db.parent(),
+                canonical_db.file_name().and_then(|n| n.to_str()),
+                path.parent(),
+                path.file_name().and_then(|n| n.to_str()),
+            ) && file_dir == db_dir
+            {
+                for suffix in ["-wal", "-shm", "-journal"] {
+                    if file_name == format!("{db_name}{suffix}") {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        if let Some(ref state_dir) = self.state_dir {
+            let canonical_state = canonical_or_lexical(state_dir);
+            let secrets_dir = canonical_or_lexical(&canonical_state.join("secrets"));
+            if is_path_within(path, &secrets_dir) {
+                return true;
+            }
+            if path.parent() == Some(canonical_state.as_path())
+                && let Some(file_name) = path.file_name().and_then(|n| n.to_str())
+            {
+                let lower = file_name.to_ascii_lowercase();
+                if lower == crate::lock::LOCK_FILE_NAME
+                    || lower == "cgear.db"
+                    || lower.starts_with("cgear.db-")
+                    || lower.contains(".sqlite")
+                {
+                    return true;
+                }
+            }
+        }
+
+        false
+    }
+}
+
+/// Strips a local `file://` or `file://localhost` prefix. Rejects non-local
+/// authorities (e.g. `file://host/share`) as forbidden network paths.
+fn strip_local_file_url(trimmed: &str) -> Result<(&str, bool), ApiError> {
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        let rest = &trimmed[7..];
+        let local = if rest.len() >= 10 && rest[..10].eq_ignore_ascii_case("localhost/") {
+            &rest[9..]
+        } else if rest.starts_with('/') {
+            rest
+        } else {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "path_forbidden",
+                "Network file URLs are not allowed.",
+                false,
+            ));
+        };
+        Ok((local, true))
+    } else {
+        Ok((trimmed, false))
+    }
+}
+
+fn is_unc_or_network_path(raw: &str) -> bool {
+    raw.starts_with("//") || raw.starts_with("\\\\")
+}
+
+fn has_parent_dir_segment(raw: &str) -> bool {
+    use std::path::Component;
+    std::path::Path::new(raw)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+        || raw.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+fn validate_absolute_local_path(candidate: &str) -> Result<PathBuf, ApiError> {
+    if candidate.is_empty() {
         return Err(ApiError::bad_request("File path must not be empty."));
     }
-    if trimmed.contains('\0') {
+    if candidate.contains('\0') {
         return Err(ApiError::bad_request("File path contains invalid NUL byte."));
     }
-
-    let root_path = std::path::Path::new(root);
-    let canonical_root = std::fs::canonicalize(root_path).map_err(|err| {
-        ApiError::internal(format!("Workspace root unavailable: {err}"))
-    })?;
-
-    let input = std::path::Path::new(trimmed);
-    let candidate = if input.is_absolute() {
-        input.to_path_buf()
-    } else {
-        canonical_root.join(input)
-    };
-
-    // Lexical containment check prevents leaking file existence outside the workspace via 404 vs 403.
-    let Some(normalized) = lexically_normalize_path(&candidate) else {
+    if is_unc_or_network_path(candidate) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "path_outside_workspace",
-            "Path escapes workspace root.",
-            false,
-        ));
-    };
-    let lexical_ok = normalized.starts_with(&canonical_root)
-        || (input.is_absolute() && normalized.starts_with(root_path));
-    if !lexical_ok {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "path_outside_workspace",
-            "Path escapes workspace root.",
+            "path_forbidden",
+            "Network and UNC paths are not allowed.",
             false,
         ));
     }
+    if has_parent_dir_segment(candidate) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "path_traversal",
+            "Parent directory traversal is not allowed in absolute paths.",
+            false,
+        ));
+    }
+    let path = std::path::Path::new(candidate);
+    if !path.is_absolute() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "path_forbidden",
+            "File URL must resolve to an absolute local path.",
+            false,
+        ));
+    }
+    lexically_normalize_path(path).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::FORBIDDEN,
+            "path_traversal",
+            "Invalid absolute file path.",
+            false,
+        )
+    })
+}
 
-    let canonical_target = std::fs::canonicalize(&candidate).map_err(|err| match err.kind() {
+fn map_canonicalize_error(err: std::io::Error, trimmed: &str) -> ApiError {
+    match err.kind() {
         std::io::ErrorKind::NotFound => ApiError::not_found(format!("File not found: {trimmed}")),
         std::io::ErrorKind::PermissionDenied => ApiError::new(
             StatusCode::FORBIDDEN,
@@ -1319,20 +1503,89 @@ fn resolve_jailed_raw_file_path(root: &str, raw_path: &str) -> Result<PathBuf, A
             false,
         ),
         _ => ApiError::internal(format!("Could not access file: {err}")),
-    })?;
+    }
+}
 
-    if !canonical_target.starts_with(&canonical_root) || canonical_target == canonical_root {
+fn resolve_raw_file_path(
+    root: &str,
+    raw_path: &str,
+    internal_ctx: &ServerInternalPaths,
+) -> Result<PathBuf, ApiError> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::bad_request("File path must not be empty."));
+    }
+    if trimmed.contains('\0') {
+        return Err(ApiError::bad_request("File path contains invalid NUL byte."));
+    }
+
+    let (candidate_str, is_file_url) = strip_local_file_url(trimmed)?;
+    if is_unc_or_network_path(candidate_str) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "path_outside_workspace",
-            "Path escapes workspace root.",
+            "path_forbidden",
+            "Network and UNC paths are not allowed.",
             false,
         ));
     }
 
-    let meta = std::fs::metadata(&canonical_target).map_err(|err| {
-        ApiError::internal(format!("Could not inspect file: {err}"))
-    })?;
+    let input = std::path::Path::new(candidate_str);
+    let canonical_target = if is_file_url || input.is_absolute() {
+        // Absolute local paths outside workspaceRoot are allowed read-only,
+        // excluding UNC/network paths, `..` traversal, and server-internal files.
+        let normalized = validate_absolute_local_path(candidate_str)?;
+        if internal_ctx.is_internal(&normalized) {
+            return Err(server_internal_error());
+        }
+        let target = std::fs::canonicalize(&normalized)
+            .map_err(|err| map_canonicalize_error(err, trimmed))?;
+        if internal_ctx.is_internal(&target) {
+            return Err(server_internal_error());
+        }
+        target
+    } else {
+        // Relative paths remain strictly jailed to workspaceRoot.
+        let root_path = std::path::Path::new(root);
+        let canonical_root = std::fs::canonicalize(root_path)
+            .map_err(|err| ApiError::internal(format!("Workspace root unavailable: {err}")))?;
+        let candidate = canonical_root.join(input);
+
+        // Lexical containment check prevents leaking file existence outside the workspace via 404 vs 403.
+        let Some(normalized) = lexically_normalize_path(&candidate) else {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "path_outside_workspace",
+                "Path escapes workspace root.",
+                false,
+            ));
+        };
+        if !normalized.starts_with(&canonical_root) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "path_outside_workspace",
+                "Path escapes workspace root.",
+                false,
+            ));
+        }
+
+        let target = std::fs::canonicalize(&candidate)
+            .map_err(|err| map_canonicalize_error(err, trimmed))?;
+        if !target.starts_with(&canonical_root) || target == canonical_root {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "path_outside_workspace",
+                "Path escapes workspace root.",
+                false,
+            ));
+        }
+        if internal_ctx.is_internal(&target) {
+            return Err(server_internal_error());
+        }
+        target
+    };
+
+    let meta = std::fs::metadata(&canonical_target)
+        .map_err(|err| ApiError::internal(format!("Could not inspect file: {err}")))?;
     if !meta.is_file() {
         return Err(ApiError::bad_request("Path must refer to a regular file."));
     }
@@ -1356,9 +1609,10 @@ pub(crate) async fn get_file_raw(
     let raw_path = query.path;
     let head = method == axum::http::Method::HEAD;
     let has_range = headers.contains_key(axum::http::header::RANGE);
+    let internal_ctx = ServerInternalPaths::from_state(&state);
 
     let (canonical_target, total) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, u64), ApiError> {
-        let target = resolve_jailed_raw_file_path(&root, &raw_path)?;
+        let target = resolve_raw_file_path(&root, &raw_path, &internal_ctx)?;
         let len = std::fs::metadata(&target)
             .map_err(|err| ApiError::internal(format!("Could not inspect file: {err}")))?
             .len();

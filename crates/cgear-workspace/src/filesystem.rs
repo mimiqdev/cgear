@@ -282,6 +282,41 @@ pub fn read_file(root_path: impl AsRef<Path>, rel_path: &str) -> Result<FileCont
     read_file_with_options(root_path, rel_path, false)
 }
 
+/// Read an already-validated absolute local file with the same preview, SHA-256,
+/// binary detection, and truncation behavior as workspace-relative reads.
+pub fn read_absolute_file(
+    resolved_path: impl AsRef<Path>,
+    display_path: &str,
+    allow_missing: bool,
+) -> Result<FileContent> {
+    let absent = || FileContent {
+        exists: false,
+        path: display_path.to_owned(),
+        content: String::new(),
+        sha256: String::new(),
+        size_bytes: 0,
+        binary: false,
+        truncated: false,
+    };
+    let snapshot = match inspect_existing_file(resolved_path.as_ref(), display_path)? {
+        Some(snapshot) => snapshot,
+        None if allow_missing => return Ok(absent()),
+        None => {
+            return Err(io::Error::from(io::ErrorKind::NotFound))
+                .with_context(|| format!("failed to stat {display_path}"));
+        }
+    };
+    Ok(FileContent {
+        exists: true,
+        path: display_path.to_owned(),
+        content: snapshot.content,
+        sha256: snapshot.sha256,
+        size_bytes: snapshot.size_bytes,
+        binary: snapshot.binary,
+        truncated: snapshot.truncated,
+    })
+}
+
 /// Report absence only for optional reads, including a removed worktree.
 pub fn read_file_with_options(
     root_path: impl AsRef<Path>,

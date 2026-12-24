@@ -819,34 +819,58 @@ function normalizePosixPathSegments(raw: string): string[] | null {
   return out;
 }
 
-function stripFileUrlPrefix(raw: string): string | null {
+function normalizeAbsoluteLocalPath(raw: string): string | null {
+  const normalized = raw.replace(/\\/g, "/");
+  // Reject UNC/network paths (`//host/...`) and any `..` traversal segment.
+  if (normalized.startsWith("//")) return null;
+  const isPosix = normalized.startsWith("/");
+  const driveMatch = /^([A-Za-z]:)\//.exec(normalized);
+  if (!isPosix && driveMatch === null) return null;
+  const prefix = isPosix ? "/" : `${driveMatch![1]}/`;
+  const rest = normalized.slice(prefix.length);
+  const out: string[] = [];
+  for (const seg of rest.split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") return null;
+    out.push(seg);
+  }
+  if (out.length === 0) return null;
+  return `${prefix}${out.join("/")}`;
+}
+
+function stripFileUrlPrefix(raw: string): { readonly kind: "local"; readonly path: string } | { readonly kind: "network" } | null {
   if (!/^file:\/\//i.test(raw)) return null;
   let rest = raw.slice("file://".length);
   if (/^localhost\//i.test(rest)) {
     rest = rest.slice("localhost".length);
+  } else if (!rest.startsWith("/")) {
+    // Reject non-local authorities such as `file://host/share/file.png`.
+    return { kind: "network" };
   }
   // Windows file:///C:/... -> C:/...
   if (/^\/[A-Za-z]:\//.test(rest)) {
     rest = rest.slice(1);
   }
   try {
-    return decodeURIComponent(rest);
+    return { kind: "local", path: decodeURIComponent(rest) };
   } catch {
-    return rest;
+    return { kind: "local", path: rest };
   }
 }
 
 export interface ResolveMarkdownImageOptions {
   readonly workspaceRoot?: string | null;
-  readonly resolveWorkspaceFileUrl?: (relativePath: string) => string | null;
+  readonly resolveWorkspaceFileUrl?: (filePath: string) => string | null;
 }
 
 /**
  * Resolves a Markdown image `target` into a safe displayable URL or a blocked reason.
  * - `https://` / `http://`: allowed directly.
  * - safe raster `data:image/...;base64,...`: allowed directly.
- * - `file:///...`, absolute path inside `workspaceRoot`, or workspace-relative path:
- *   verified strictly inside `workspaceRoot` and passed to `resolveWorkspaceFileUrl`.
+ * - `file:///...`, absolute local path, or workspace-relative path:
+ *   - Relative paths reject `..` traversal escaping the workspace root.
+ *   - Absolute local paths outside `workspaceRoot` are allowed (without `..` traversal
+ *     or UNC/network paths); the server enforces auth and blocks server-internal files.
  */
 export function resolveMarkdownImageTarget(
   target: string,
@@ -872,7 +896,10 @@ export function resolveMarkdownImageTarget(
   let candidate = trimmed;
   const fromFileUrl = stripFileUrlPrefix(trimmed);
   if (fromFileUrl !== null) {
-    candidate = fromFileUrl;
+    if (fromFileUrl.kind === "network") {
+      return { kind: "blocked", reason: "Blocked network file URL", target: trimmed };
+    }
+    candidate = fromFileUrl.path;
   } else if (scheme !== null && !/^[a-z]:$/i.test(scheme)) {
     return { kind: "blocked", reason: `Blocked scheme ${scheme}`, target: trimmed };
   }
@@ -882,41 +909,46 @@ export function resolveMarkdownImageTarget(
   if (localPath === "" || localPath.includes("\0")) {
     return { kind: "blocked", reason: "Invalid local image path", target: trimmed };
   }
+  if (localPath.startsWith("//") || localPath.startsWith("\\\\")) {
+    return { kind: "blocked", reason: "Blocked network path", target: trimmed };
+  }
 
-  const resolveRelative = options.resolveWorkspaceFileUrl;
-  if (resolveRelative === undefined) {
+  const resolveFileUrl = options.resolveWorkspaceFileUrl;
+  if (resolveFileUrl === undefined) {
     return { kind: "blocked", reason: "Workspace media unavailable", target: trimmed };
   }
 
   const isAbsolute = localPath.startsWith("/") || /^[A-Za-z]:[\\/]/.test(localPath);
-  let relativePath: string;
+  let resolvedPath: string;
 
   if (isAbsolute) {
+    const normalizedAbs = normalizeAbsoluteLocalPath(localPath);
+    if (normalizedAbs === null) {
+      return { kind: "blocked", reason: "Path traversal not allowed", target: trimmed };
+    }
     const rootRaw = (options.workspaceRoot ?? "").trim();
-    if (rootRaw === "") {
-      return { kind: "blocked", reason: "Outside workspace", target: trimmed };
+    if (rootRaw !== "") {
+      const rootNorm = rootRaw.replace(/\\/g, "/").replace(/\/+$/, "");
+      if (normalizedAbs.startsWith(`${rootNorm}/`)) {
+        const segments = normalizePosixPathSegments(normalizedAbs.slice(rootNorm.length + 1));
+        resolvedPath = segments !== null && segments.length > 0 ? segments.join("/") : normalizedAbs;
+      } else {
+        resolvedPath = normalizedAbs;
+      }
+    } else {
+      resolvedPath = normalizedAbs;
     }
-    const rootNorm = rootRaw.replace(/\\/g, "/").replace(/\/+$/, "");
-    const absNorm = localPath.replace(/\\/g, "/");
-    if (absNorm === rootNorm || !absNorm.startsWith(`${rootNorm}/`)) {
-      return { kind: "blocked", reason: "Outside workspace", target: trimmed };
-    }
-    const segments = normalizePosixPathSegments(absNorm.slice(rootNorm.length + 1));
-    if (segments === null || segments.length === 0) {
-      return { kind: "blocked", reason: "Outside workspace", target: trimmed };
-    }
-    relativePath = segments.join("/");
   } else {
     const segments = normalizePosixPathSegments(localPath);
     if (segments === null || segments.length === 0) {
       return { kind: "blocked", reason: "Path escapes workspace", target: trimmed };
     }
-    relativePath = segments.join("/");
+    resolvedPath = segments.join("/");
   }
 
-  const url = resolveRelative(relativePath);
+  const url = resolveFileUrl(resolvedPath);
   if (url === null || url.trim() === "") {
     return { kind: "blocked", reason: "Workspace media unavailable", target: trimmed };
   }
-  return { kind: "workspace", path: relativePath, url };
+  return { kind: "workspace", path: resolvedPath, url };
 }
