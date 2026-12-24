@@ -56,6 +56,21 @@ impl Database {
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         Self::ensure_column(&conn, "threads", "limit_recovery_json", "TEXT")?;
+        Self::ensure_column(&conn, "threads", "snoozed_until", "TEXT")?;
+        Self::ensure_column(&conn, "threads", "last_visited_at", "TEXT")?;
+        Self::ensure_column(
+            &conn,
+            "threads",
+            "unread_override",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        Self::ensure_column(
+            &conn,
+            "threads",
+            "tags_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        Self::ensure_column(&conn, "threads", "group_json", "TEXT")?;
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_threads_limit_recovery
              ON threads(id)

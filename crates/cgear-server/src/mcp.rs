@@ -263,6 +263,22 @@ const TOOL_SPECS: &[ToolSpec] = &[
         search_aliases: &["rename", "pin", "archive", "title"],
     },
     ToolSpec {
+        name: "cgear_thread_organize",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["organize", "pin", "snooze", "unsnooze", "settle", "unsettle", "archive", "unread"],
+    },
+    ToolSpec {
+        name: "cgear_thread_group",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["group", "ungroup", "folder", "organize"],
+    },
+    ToolSpec {
         name: "cgear_thread_configure",
         exposure: ToolExposure::Deferred,
         requires_mcp_instance: true,
@@ -585,6 +601,8 @@ pub const DEFERRED_TOOL_NAMES: &[&str] = &[
     "cgear_queue",
     "cgear_thread_search",
     "cgear_thread_update",
+    "cgear_thread_organize",
+    "cgear_thread_group",
     "cgear_thread_configure",
     "cgear_thread_transfer",
     "cgear_thread_handoff",
@@ -638,6 +656,8 @@ pub const TOOL_NAMES: &[&str] = &[
     "cgear_queue",
     "cgear_thread_search",
     "cgear_thread_update",
+    "cgear_thread_organize",
+    "cgear_thread_group",
     "cgear_thread_configure",
     "cgear_thread_transfer",
     "cgear_thread_handoff",
@@ -1066,6 +1086,8 @@ impl OrchestratorMcpService {
             "cgear_queue" => self.cgear_queue(args).await,
             "cgear_thread_search" => self.cgear_thread_search(args),
             "cgear_thread_update" => self.cgear_thread_update(args).await,
+            "cgear_thread_organize" => self.cgear_thread_organize(args).await,
+            "cgear_thread_group" => self.cgear_thread_group(args).await,
             "cgear_thread_configure" => self.cgear_thread_configure(args).await,
             "cgear_thread_transfer" => self.cgear_thread_transfer(args).await,
             "cgear_thread_handoff" => self.cgear_thread_handoff(args).await,
@@ -4118,6 +4140,11 @@ pub fn all_tool_definitions() -> Vec<Value> {
         .position(|t| t.get("name").and_then(Value::as_str) == Some("link_pull_request"))
         .unwrap_or(defs.len());
     defs.splice(pr_insert..pr_insert, pr_tools::definitions());
+    let org_insert = defs
+        .iter()
+        .position(|t| t.get("name").and_then(Value::as_str) == Some("cgear_thread_update"))
+        .map_or(defs.len(), |i| i + 1);
+    defs.splice(org_insert..org_insert, organize_tools::definitions());
     defs
 }
 
@@ -4575,3 +4602,6 @@ mod workspace_tools;
 
 #[path = "mcp/pr_tools.rs"]
 mod pr_tools;
+
+#[path = "mcp/organize_tools.rs"]
+mod organize_tools;

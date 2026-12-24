@@ -6,7 +6,7 @@ use cgear_contracts::{
     IsoDateTime, LimitRecoveryState, LinkOrigin, ModelSelection, OrchestrationEvent, OutboxEffect, ProjectId,
     ProjectShell, ProviderDriverKind, ProviderInstanceId, PullRequestInfo, PullRequestLinkSource,
     PullRequestState, RequestId, RunId, RunRecord, RunStatus, RuntimeMode, RuntimeRequest,
-    SessionId, ThreadHandoffRecord, ThreadId, ThreadItemsPage, ThreadLineage,
+    SessionId, ThreadGroup, ThreadHandoffRecord, ThreadId, ThreadItemsPage, ThreadLineage,
     ThreadPullRequestLink, ThreadPullRequestWatch, ThreadRelationship, ThreadSearchResult,
     ThreadShell, ThreadStatus, TurnItem, TurnItemId, WorkspaceBinding,
 };
@@ -382,7 +382,8 @@ impl ProjectionStore {
                     pending_request_count, item_count, last_error, latest_message_preview,
                     created_at, updated_at, archived_at,
                     workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
-                    queue_held, limit_recovery_json, settled_override, settled_at, unsettled_at
+                    queue_held, limit_recovery_json, settled_override, settled_at, unsettled_at,
+                    snoozed_until, last_visited_at, unread_override, tags_json, group_json
              FROM threads LEFT JOIN thread_settlements ON thread_settlements.thread_id = threads.id ORDER BY updated_at DESC"
         } else {
             "SELECT id, project_id, title, created_by, creation_source, provider_instance_id,
@@ -392,7 +393,8 @@ impl ProjectionStore {
                     pending_request_count, item_count, last_error, latest_message_preview,
                     created_at, updated_at, archived_at,
                     workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
-                    queue_held, limit_recovery_json, settled_override, settled_at, unsettled_at
+                    queue_held, limit_recovery_json, settled_override, settled_at, unsettled_at,
+                    snoozed_until, last_visited_at, unread_override, tags_json, group_json
              FROM threads LEFT JOIN thread_settlements ON thread_settlements.thread_id = threads.id WHERE archived_at IS NULL ORDER BY updated_at DESC"
         };
         let mut stmt = conn.prepare(sql)?;
@@ -428,7 +430,8 @@ impl ProjectionStore {
                     pending_request_count, item_count, last_error, latest_message_preview,
                     created_at, updated_at, archived_at,
                     workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
-                    queue_held, limit_recovery_json, settled_override, settled_at, unsettled_at
+                    queue_held, limit_recovery_json, settled_override, settled_at, unsettled_at,
+                    snoozed_until, last_visited_at, unread_override, tags_json, group_json
              FROM threads LEFT JOIN thread_settlements ON thread_settlements.thread_id = threads.id WHERE id = ?1",
             [thread_id.as_str()],
             map_thread_row,
@@ -446,7 +449,8 @@ impl ProjectionStore {
                     pending_request_count, item_count, last_error, latest_message_preview,
                     created_at, updated_at, archived_at,
                     workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
-                    queue_held, limit_recovery_json, settled_override, settled_at, unsettled_at
+                    queue_held, limit_recovery_json, settled_override, settled_at, unsettled_at,
+                    snoozed_until, last_visited_at, unread_override, tags_json, group_json
              FROM threads LEFT JOIN thread_settlements ON thread_settlements.thread_id = threads.id
              WHERE limit_recovery_json IS NOT NULL
              ORDER BY updated_at ASC",
@@ -498,6 +502,14 @@ impl ProjectionStore {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
+        let snoozed_until = thread.snoozed_until.as_ref().map(IsoDateTime::as_str);
+        let last_visited_at = thread.last_visited_at.as_ref().map(IsoDateTime::as_str);
+        let tags_json = serde_json::to_string(&thread.tags)?;
+        let group_json = thread
+            .group
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
 
         tx.execute(
             "INSERT INTO threads (
@@ -508,8 +520,9 @@ impl ProjectionStore {
                 pending_request_count, item_count, last_error, latest_message_preview,
                 created_at, updated_at, archived_at,
                 workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
-                queue_held, limit_recovery_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)
+                queue_held, limit_recovery_json,
+                snoozed_until, last_visited_at, unread_override, tags_json, group_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 provider_instance_id = excluded.provider_instance_id,
@@ -532,7 +545,12 @@ impl ProjectionStore {
                 pinned_at = excluded.pinned_at,
                 goal_json = excluded.goal_json,
                 queue_held = excluded.queue_held,
-                limit_recovery_json = excluded.limit_recovery_json",
+                limit_recovery_json = excluded.limit_recovery_json,
+                snoozed_until = excluded.snoozed_until,
+                last_visited_at = excluded.last_visited_at,
+                unread_override = excluded.unread_override,
+                tags_json = excluded.tags_json,
+                group_json = excluded.group_json",
             params![
                 thread.id.as_str(),
                 thread.project_id.as_str(),
@@ -564,6 +582,11 @@ impl ProjectionStore {
                 goal_json,
                 if thread.queue_held { 1i64 } else { 0i64 },
                 limit_recovery_json,
+                snoozed_until,
+                last_visited_at,
+                if thread.unread_override { 1i64 } else { 0i64 },
+                tags_json,
+                group_json,
             ],
         )?;
         if thread.settled_at.is_none() || thread.archived_at.is_some() {
@@ -2704,6 +2727,25 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadShell> {
         .transpose()
         .map_err(|e| from_sql_err(e.into()))?;
 
+    let settled_override = row
+        .get::<_, Option<String>>(30)?
+        .as_deref()
+        .map(enum_from_str)
+        .transpose()
+        .map_err(from_sql_err)?;
+    let settled_at = row.get::<_, Option<String>>(31)?.map(IsoDateTime::new);
+    let unsettled_at = row.get::<_, Option<String>>(32)?.map(IsoDateTime::new);
+    let snoozed_until = row.get::<_, Option<String>>(33)?.map(IsoDateTime::new);
+    let last_visited_at = row.get::<_, Option<String>>(34)?.map(IsoDateTime::new);
+    let unread_override = row.get::<_, i64>(35)? != 0;
+    let tags_json: String = row.get(36)?;
+    let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+    let group_json: Option<String> = row.get(37)?;
+    let group: Option<ThreadGroup> = group_json
+        .map(|raw| serde_json::from_str(&raw))
+        .transpose()
+        .map_err(|e| from_sql_err(e.into()))?;
+
     Ok(ThreadShell {
         id: ThreadId::new(row.get::<_, String>(0)?),
         project_id: ProjectId::new(row.get::<_, String>(1)?),
@@ -2731,10 +2773,14 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadShell> {
         updated_at: IsoDateTime::new(row.get::<_, String>(21)?),
         archived_at: archived_at.map(IsoDateTime::new),
         pinned_at: pinned_at.map(IsoDateTime::new),
-        settled_override: row.get::<_, Option<String>>(30)?.as_deref()
-            .map(enum_from_str).transpose().map_err(from_sql_err)?,
-        settled_at: row.get::<_, Option<String>>(31)?.map(IsoDateTime::new),
-        unsettled_at: row.get::<_, Option<String>>(32)?.map(IsoDateTime::new),
+        settled_override,
+        settled_at,
+        unsettled_at,
+        snoozed_until,
+        last_visited_at,
+        unread_override,
+        tags,
+        group,
         workspace,
         link_origin,
         handoff,

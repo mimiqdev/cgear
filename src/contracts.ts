@@ -999,6 +999,13 @@ export interface LimitRecoveryState {
   reason: string;
 }
 
+export interface ThreadGroup {
+  id: string;
+  name: string;
+  icon?: string;
+  color?: string;
+}
+
 export interface ThreadShell {
   id: ThreadId;
   projectId: ProjectId;
@@ -1025,6 +1032,11 @@ export interface ThreadShell {
   settledOverride?: "settled" | "active";
   settledAt?: IsoDateTime;
   unsettledAt?: IsoDateTime;
+  snoozedUntil?: IsoDateTime;
+  lastVisitedAt?: IsoDateTime;
+  unreadOverride?: boolean;
+  tags?: string[];
+  group?: ThreadGroup;
   workspace?: WorkspaceBinding;
   linkOrigin?: LinkOrigin;
   handoff?: ThreadHandoffRecord;
@@ -1317,6 +1329,40 @@ export type OrchestrationCommand =
       type: "threadUnsettle";
       commandId: CommandId;
       threadId: ThreadId;
+    }
+  | {
+      type: "threadSnooze";
+      commandId: CommandId;
+      threadId: ThreadId;
+      until: IsoDateTime;
+    }
+  | {
+      type: "threadUnsnooze";
+      commandId: CommandId;
+      threadId: ThreadId;
+    }
+  | {
+      type: "threadVisit";
+      commandId: CommandId;
+      threadId: ThreadId;
+    }
+  | {
+      type: "threadMarkUnread";
+      commandId: CommandId;
+      threadId: ThreadId;
+    }
+  | {
+      type: "threadTagSet";
+      commandId: CommandId;
+      threadId: ThreadId;
+      tags: string[];
+    }
+  | {
+      type: "threadGroupSet";
+      commandId: CommandId;
+      threadId: ThreadId;
+      group: ThreadGroup | null;
+      expectedGroupId?: string;
     }
   | {
       type: "threadArchive";
