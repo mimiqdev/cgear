@@ -1,5 +1,19 @@
 import { Text, View } from "nsh";
-import { Select } from "nsh/base";
+import {
+  Alert,
+  AlertDescription,
+  Badge,
+  Button,
+  CardContent,
+  Field,
+  FieldContent,
+  FieldDescription,
+  FieldLabel,
+  Progress,
+  Select,
+  Separator,
+  Spinner,
+} from "nsh-shadcn";
 
 import type {
   DesktopUpdateChannel,
@@ -8,7 +22,6 @@ import type {
 } from "../runtime/desktopUpdater";
 import { UiIcon } from "./icons";
 import type { Tone } from "./logic";
-import { SelectTrigger, UiBadge, UiButton, UiErrorBanner } from "./primitives";
 
 const UPDATE_CHANNEL_ITEMS: Array<{ value: DesktopUpdateChannel; title: string }> = [
   { value: "stable", title: "Stable" },
@@ -46,6 +59,34 @@ export function updateStatusBadge(state: DesktopUpdateState): { label: string; t
   }
 }
 
+function badgeVariantForTone(tone: Tone): "default" | "secondary" | "destructive" | "outline" {
+  switch (tone) {
+    case "danger":
+      return "destructive";
+    case "accent":
+      return "default";
+    case "success":
+    case "warning":
+    case "info":
+      return "outline";
+    case "neutral":
+      return "secondary";
+  }
+}
+
+function badgeToneClass(tone: Tone): string | undefined {
+  switch (tone) {
+    case "success":
+      return "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:border-emerald-400/30 dark:text-emerald-300";
+    case "warning":
+      return "border-amber-500/30 bg-amber-500/10 text-amber-800 dark:border-amber-400/30 dark:text-amber-300";
+    case "info":
+      return "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:border-sky-400/30 dark:text-sky-300";
+    default:
+      return undefined;
+  }
+}
+
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 1024) return `${Math.max(0, Math.round(bytes))} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -68,67 +109,72 @@ export function DesktopUpdatesCard(props: DesktopUpdatesCardProps) {
   const badge = () => updateStatusBadge(state());
   const isBusy = () => state().status === "checking" || state().status === "downloading";
   const isUnsupported = () => state().status === "unsupported";
-  const bannerTone = (): "error" | "info" | "success" => {
-    if (state().errorContext !== null || state().status === "error") return "error";
-    if (state().status === "ready") return "success";
-    return "info";
-  };
+  const isErrorBanner = () => state().errorContext !== null || state().status === "error";
 
   return (
-    <View testID="settings-desktop-updates">
+    <CardContent class="gap-4" testID="settings-desktop-updates">
       {/* Version & status row */}
-      <View class="gap-3 border-b border-border/50 px-3.5 py-3">
-        <View class="flex-row items-center justify-between gap-4">
+      <View class="gap-3">
+        <View class="flex-row flex-wrap items-center justify-between gap-4">
           <View class="flex-1 min-w-0 gap-1">
             <View class="flex-row flex-wrap items-center gap-2">
               <Text class="text-sm font-medium text-foreground">c-gear Desktop</Text>
-              <UiBadge label={`v${state().currentVersion}`} tone="neutral" mono />
+              <Badge
+                label={`v${state().currentVersion}`}
+                variant="secondary"
+                class="font-mono"
+              />
               <If when={state().nshVersion}>
                 {(nshVersion) => (
-                  <UiBadge label={`NSH ${nshVersion()}`} tone="neutral" mono />
+                  <Badge
+                    label={`NSH ${nshVersion()}`}
+                    variant="secondary"
+                    class="font-mono"
+                  />
                 )}
               </If>
-              <UiBadge
+              <Badge
                 label={badge().label}
-                tone={badge().tone}
+                variant={badgeVariantForTone(badge().tone)}
+                class={badgeToneClass(badge().tone)}
                 testID="settings-updates-status-badge"
               />
             </View>
-            <Text class="text-xs text-muted-foreground">
+            <Text class="text-sm text-muted-foreground">
               {formatCheckedAt(state().checkedAt)}
             </Text>
           </View>
 
-          <View class="shrink-0 flex-row items-center gap-2">
+          <View class="shrink-0 flex-row flex-wrap items-center gap-2">
             <If when={state().status === "downloading"}>
-              <UiButton
-                size="xs"
-                variant="secondary"
+              <Button
+                size="sm"
+                variant="outline"
                 label="Cancel"
                 onPress={() => props.updater.cancelDownload()}
                 testID="settings-updates-cancel"
               />
             </If>
             <If when={state().status === "available" && state().canInstall}>
-              <UiButton
-                size="xs"
-                variant="primary"
+              <Button
+                size="sm"
+                variant="default"
                 label="Download Update"
                 onPress={() => void props.updater.downloadUpdate()}
                 testID="settings-updates-download"
               />
             </If>
             <If when={state().status === "ready"}>
-              <UiButton
-                size="xs"
-                variant="secondary"
+              <Button
+                size="sm"
+                variant="outline"
                 label="Install on Quit"
                 onPress={() => void props.updater.installOnQuit()}
                 testID="settings-updates-install-on-quit"
               />
-              <UiButton
-                size="xs"
-                variant="primary"
+              <Button
+                size="sm"
+                variant="default"
                 label="Install & Restart"
                 onPress={() => void props.updater.installAndRestart()}
                 testID="settings-updates-install-restart"
@@ -143,12 +189,14 @@ export function DesktopUpdatesCard(props: DesktopUpdatesCardProps) {
                 state().status === "unsupported"
               }
             >
-              <UiButton
-                size="xs"
-                variant={state().status === "available" ? "secondary" : "primary"}
+              <Button
+                size="sm"
+                variant={state().status === "available" ? "outline" : "default"}
                 label={state().status === "checking" ? "Checking…" : "Check for Updates"}
-                busy={state().status === "checking"}
                 disabled={isUnsupported() || state().status === "checking"}
+                leading={
+                  state().status === "checking" ? <Spinner class="size-3.5" /> : undefined
+                }
                 onPress={() => void props.updater.checkForUpdates({ quiet: false })}
                 testID="settings-updates-check"
               />
@@ -158,14 +206,10 @@ export function DesktopUpdatesCard(props: DesktopUpdatesCardProps) {
 
         <If when={state().status === "downloading"}>
           <View class="gap-1.5" testID="settings-updates-progress">
-            <View class="h-1.5 w-full overflow-hidden rounded-full bg-muted">
-              <View
-                class="h-full rounded-full bg-primary transition-all"
-                style={{
-                  width: `${state().downloadPercent ?? 35}%`,
-                }}
-              />
-            </View>
+            <Progress
+              value={state().downloadPercent ?? 35}
+              accessibilityLabel="Update download progress"
+            />
             <View class="flex-row items-center justify-between">
               <Text class="text-xs text-muted-foreground">
                 {state().totalBytes !== null
@@ -174,23 +218,43 @@ export function DesktopUpdatesCard(props: DesktopUpdatesCardProps) {
               </Text>
               <If when={state().downloadPercent !== null}>
                 {(percent) => (
-                  <Text class="text-xs font-mono text-muted-foreground">{percent()}%</Text>
+                  <Text class="font-mono text-xs text-muted-foreground">{percent()}%</Text>
                 )}
               </If>
             </View>
           </View>
         </If>
 
-        <UiErrorBanner message={state().message} tone={bannerTone()} />
+        <If when={state().message}>
+          {(message) => (
+            <Alert
+              variant={isErrorBanner() ? "destructive" : "default"}
+              icon={
+                isErrorBanner()
+                  ? "octagon-x"
+                  : state().status === "ready"
+                    ? "circle-check"
+                    : "info"
+              }
+              class={
+                !isErrorBanner() && state().status === "ready"
+                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:border-emerald-400/30 dark:text-emerald-300"
+                  : undefined
+              }
+            >
+              <AlertDescription description={message()} />
+            </Alert>
+          )}
+        </If>
 
         <If when={state().releaseNotes}>
           {(notes) => (
             <View
-              class="gap-1 rounded-lg border border-border/60 bg-muted/40 p-2.5"
+              class="gap-1.5 rounded-lg border border-border bg-muted/40 p-3"
               testID="settings-updates-release-notes"
             >
               <View class="flex-row items-center gap-1.5">
-                <UiIcon name="sparkles" class="size-3 shrink-0 tint-muted-foreground" />
+                <UiIcon name="sparkles" class="size-3.5 shrink-0 tint-muted-foreground" />
                 <Text class="text-xs font-medium text-foreground">
                   Release notes{state().availableVersion ? ` · v${state().availableVersion}` : ""}
                 </Text>
@@ -203,38 +267,28 @@ export function DesktopUpdatesCard(props: DesktopUpdatesCardProps) {
         </If>
       </View>
 
+      <Separator />
+
       {/* Channel selector row */}
-      <View class="flex-row items-center justify-between gap-4 px-3.5 py-3">
-        <View class="flex-1 min-w-0 gap-0.5">
-          <Text class="text-sm font-medium text-foreground">Update channel</Text>
-          <Text class="text-xs text-muted-foreground">
-            Choose between Stable releases and Nightly preview builds on this device.
-          </Text>
-        </View>
-        <View class="shrink-0">
-          <Select
-            items={UPDATE_CHANNEL_ITEMS}
-            value={state().channel}
-            disabled={isBusy() || isUnsupported()}
-            onChange={({ value }) => {
-              if (value === "stable" || value === "nightly") {
-                void props.updater.setChannel(value);
-              }
-            }}
-            accessibilityLabel="Update channel"
-            testID="settings-updates-channel"
-            trigger={
-              <SelectTrigger
-                label={updateChannelLabel(state().channel)}
-                minWidth={100}
-                maxWidth={140}
-              />
+      <Field orientation="horizontal">
+        <FieldContent>
+          <FieldLabel label="Update channel" />
+          <FieldDescription label="Choose between Stable releases and Nightly preview builds on this device." />
+        </FieldContent>
+        <Select
+          items={UPDATE_CHANNEL_ITEMS}
+          value={state().channel}
+          disabled={isBusy() || isUnsupported()}
+          onValueChange={({ value }) => {
+            if (value === "stable" || value === "nightly") {
+              void props.updater.setChannel(value);
             }
-            popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
-            itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
-          />
-        </View>
-      </View>
-    </View>
+          }}
+          accessibilityLabel="Update channel"
+          testID="settings-updates-channel"
+          class="w-[140px] shrink-0"
+        />
+      </Field>
+    </CardContent>
   );
 }

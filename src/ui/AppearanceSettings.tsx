@@ -1,6 +1,7 @@
 import type { ViewRef } from "nsh";
 import { Text, View } from "nsh";
-import { Button } from "nsh/base";
+import { Button as BaseButton } from "nsh/base";
+import { Alert, AlertDescription, Badge, Button, Spinner } from "nsh-shadcn";
 
 import type { ThemePreference } from "../runtime";
 import {
@@ -21,7 +22,6 @@ import {
   type WireframePalette,
 } from "./appearanceSettingsLogic";
 import { UiIcon } from "./icons";
-import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
 
 function WireframePane(props: { palette: WireframePalette }) {
   const p = () => props.palette;
@@ -324,7 +324,7 @@ export function AppearanceSettings(props: AppearanceSettingsProps) {
       <View
         testID="settings-theme-mode-group"
         accessibilityLabel="Appearance mode"
-        class="flex-row gap-2.5"
+        class="flex-row gap-3"
       >
         <Each of={THEME_MODE_OPTIONS} key={(option) => option.value}>
           {(option) => {
@@ -348,7 +348,7 @@ export function AppearanceSettings(props: AppearanceSettingsProps) {
                   }
                 }}
               >
-                <Button
+                <BaseButton
                   ref={(el) => registerTileRef(mode, el)}
                   disabled={props.state.saving}
                   selected={isActive()}
@@ -358,14 +358,14 @@ export function AppearanceSettings(props: AppearanceSettingsProps) {
                     focusTile(mode);
                     props.onPreview(mode);
                   }}
-                  class="w-full flex-col items-stretch gap-2 rounded-xl border p-2 text-left transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-60"
+                  class="w-full flex-col items-stretch gap-2 rounded-xl border p-2.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-60"
                   classList={{
                     "border-ring bg-accent/35 ring-1 ring-inset ring-ring": isActive(),
-                    "border-border/70 bg-background/70 hover:bg-accent/20": !isActive(),
+                    "border-border bg-card hover:bg-accent/20": !isActive(),
                   }}
                 >
                   <ThemeModeWireframe mode={mode} />
-                  <View class="flex-row items-center justify-between gap-1.5 px-0.5">
+                  <View class="flex-row items-center justify-between gap-2 px-0.5">
                     <View class="flex-row items-center gap-1.5 min-w-0">
                       <UiIcon
                         name={option().icon}
@@ -373,29 +373,31 @@ export function AppearanceSettings(props: AppearanceSettingsProps) {
                           isActive() ? "tint-foreground" : "tint-muted-foreground"
                         }`}
                       />
-                      <View class="min-w-0">
-                        <Text
-                          class="truncate text-xs font-medium"
-                          classList={{
-                            "text-foreground": isActive(),
-                            "text-muted-foreground": !isActive(),
-                          }}
-                        >
-                          {option().label}
-                        </Text>
-                      </View>
+                      <Text
+                        class="truncate text-sm font-medium"
+                        classList={{
+                          "text-foreground": isActive(),
+                          "text-muted-foreground": !isActive(),
+                        }}
+                      >
+                        {option().label}
+                      </Text>
                     </View>
                     <If when={isPreviewed()}>
-                      <UiBadge label="Preview" tone="warning" />
+                      <Badge
+                        label="Preview"
+                        variant="outline"
+                        class="border-amber-500/35 bg-amber-500/10 text-amber-800 dark:border-amber-400/30 dark:text-amber-300"
+                      />
                     </If>
                     <If when={!isPreviewed() && isSaved()}>
-                      <UiBadge
+                      <Badge
                         label={previewing() ? "Saved" : "Active"}
-                        tone={previewing() ? "neutral" : "accent"}
+                        variant={previewing() ? "secondary" : "default"}
                       />
                     </If>
                   </View>
-                </Button>
+                </BaseButton>
               </View>
             );
           }}
@@ -406,15 +408,19 @@ export function AppearanceSettings(props: AppearanceSettingsProps) {
       <If when={previewing()}>
         <View
           testID="settings-theme-preview-bar"
-          class="flex-row flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2"
+          class="flex-row flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5"
         >
           <View class="flex-1 min-w-0 flex-row flex-wrap items-center gap-2">
-            <UiBadge label="Previewing" tone="warning" />
-            <Text class="text-xs font-medium text-foreground">{statusSummary()}</Text>
+            <Badge
+              label="Previewing"
+              variant="outline"
+              class="border-amber-500/40 bg-amber-500/15 text-amber-800 dark:border-amber-400/30 dark:text-amber-300"
+            />
+            <Text class="text-sm font-medium text-foreground">{statusSummary()}</Text>
           </View>
-          <View class="shrink-0 flex-row items-center gap-1.5">
-            <UiButton
-              size="xs"
+          <View class="shrink-0 flex-row items-center gap-2">
+            <Button
+              size="sm"
               variant="ghost"
               label="Revert"
               disabled={props.state.saving}
@@ -424,12 +430,12 @@ export function AppearanceSettings(props: AppearanceSettingsProps) {
               }}
               testID="settings-theme-revert"
             />
-            <UiButton
-              size="xs"
-              variant="primary"
+            <Button
+              size="sm"
+              variant="default"
               label={props.state.saving ? "Applying…" : "Apply"}
-              busy={props.state.saving}
               disabled={props.state.saving}
+              leading={props.state.saving ? <Spinner class="size-3.5" /> : undefined}
               onPress={() => {
                 const target = props.state.previewTheme;
                 if (target !== null) props.onApply(target);
@@ -441,11 +447,23 @@ export function AppearanceSettings(props: AppearanceSettingsProps) {
       </If>
 
       {/* Save error with Retry */}
-      <UiErrorBanner
-        message={props.state.error}
-        actionLabel={props.state.failedTheme !== null ? "Retry" : undefined}
-        onAction={props.state.failedTheme !== null ? props.onRetry : undefined}
-      />
+      <If when={props.state.error}>
+        {(error) => (
+          <Alert variant="destructive" icon="octagon-x">
+            <View class="flex-row items-center justify-between gap-3">
+              <AlertDescription description={error()} class="flex-1" />
+              <If when={props.state.failedTheme !== null}>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  label="Retry"
+                  onPress={props.onRetry}
+                />
+              </If>
+            </View>
+          </Alert>
+        )}
+      </If>
 
       {/* Undo / Reset & live status line */}
       <If when={!previewing()}>
@@ -455,15 +473,15 @@ export function AppearanceSettings(props: AppearanceSettingsProps) {
         >
           <Text
             testID="settings-theme-status-text"
-            class="flex-1 min-w-0 text-xs text-muted-foreground"
+            class="flex-1 min-w-0 text-sm text-muted-foreground"
           >
             {undoFeedback() ?? statusSummary()}
           </Text>
-          <View class="shrink-0 flex-row items-center gap-1.5">
+          <View class="shrink-0 flex-row items-center gap-2">
             <If when={undoAvailable()}>
-              <UiButton
-                size="xs"
-                variant="secondary"
+              <Button
+                size="sm"
+                variant="outline"
                 label={`Undo (${themeModeLabel(props.state.undoTheme!)})`}
                 disabled={props.state.saving}
                 onPress={() => {
@@ -475,8 +493,8 @@ export function AppearanceSettings(props: AppearanceSettingsProps) {
               />
             </If>
             <If when={shouldShowThemeReset(props.state)}>
-              <UiButton
-                size="xs"
+              <Button
+                size="sm"
                 variant="ghost"
                 label="Reset to Auto"
                 disabled={props.state.saving}
@@ -491,13 +509,13 @@ export function AppearanceSettings(props: AppearanceSettingsProps) {
         </View>
       </If>
 
-      {/* A10 device-scope linkage note */}
+      {/* Device-scope linkage note */}
       <View
         testID="settings-theme-scope-note"
-        class="flex-row items-center gap-2 rounded-lg border border-border/50 bg-muted/35 px-2.5 py-1.5"
+        class="flex-row items-center gap-2 rounded-lg border border-border/60 bg-muted/40 px-3 py-2"
       >
-        <UiIcon name="monitor" class="size-3 shrink-0 tint-muted-foreground" />
-        <Text class="flex-1 min-w-0 text-[11px] text-muted-foreground">
+        <UiIcon name="monitor" class="size-3.5 shrink-0 tint-muted-foreground" />
+        <Text class="flex-1 min-w-0 text-xs text-muted-foreground">
           {scopeNote()}
         </Text>
       </View>

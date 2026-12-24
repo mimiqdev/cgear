@@ -3,7 +3,40 @@ import { createNotificationSettings, type NotificationSettings } from "./threadN
 import type { InputRef, JSX, ViewRef } from "nsh";
 import { cleanup, colorScheme, computed, effect, Scroll, setColorScheme, signal, Text, View } from "nsh";
 import { isAvailable as isDesktopAvailable } from "nsh/desktop";
-import { Button, Dialog, Input, Select, Switch, Tab, Tabs } from "nsh/base";
+import { Button as BaseButton, Dialog, Input as BaseInput } from "nsh/base";
+import {
+  Alert,
+  AlertDescription,
+  Badge,
+  Button,
+  Card,
+  CardAction,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+  Empty,
+  EmptyContent,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+  Field,
+  FieldContent,
+  FieldDescription,
+  FieldLabel,
+  Input,
+  Select,
+  Separator,
+  Spinner,
+  Switch,
+  Tabs,
+  TabsList,
+  TabsTrigger,
+  Textarea,
+  toast,
+  type IconName as ShadcnIconName,
+} from "nsh-shadcn";
 
 import type {
   AdvertisedEndpoint,
@@ -40,6 +73,7 @@ import {
   runtimeModeDescription,
   runtimeModeLabel,
   type StatusMeta,
+  type Tone,
 } from "./logic";
 import { AppearanceSettings } from "./AppearanceSettings";
 import {
@@ -66,14 +100,8 @@ import { LocalServerSettingsCard } from "./LocalServerSettingsCard";
 import { DesktopUpdatesCard } from "./DesktopUpdatesCard";
 import { McpSettingsPanel } from "./McpSettingsPanel";
 import { ProjectProfilePanel } from "./ProjectProfilePanel";
-import { UiIcon, UiIconButton } from "./icons";
+import { UiIcon } from "./icons";
 import type { IconName } from "./icons";
-import {
-  SelectTrigger,
-  UiBadge,
-  UiButton,
-  UiErrorBanner,
-} from "./primitives";
 import {
   SETTINGS_SEARCH_ITEMS,
   SETTINGS_SECTION_LABELS,
@@ -226,10 +254,6 @@ const THEME_ITEMS = [
   { value: "light", title: "Light" },
 ];
 
-function themeLabel(theme: ThemePreference): string {
-  return themeModeLabel(theme);
-}
-
 const RUNTIME_MODE_ITEMS = RUNTIME_MODES.map((mode) => ({
   value: mode,
   title: runtimeModeLabel(mode),
@@ -260,13 +284,6 @@ function autoCompactValue(tokens: number | null): string {
   return String(tokens);
 }
 
-function autoCompactLabel(tokens: number | null): string {
-  if (tokens === null || tokens <= 0) return "Off";
-  const match = AUTO_COMPACT_ITEMS.find((item) => item.value === String(tokens));
-  if (match !== undefined) return match.title;
-  return `${Math.round(tokens / 1000)}k tokens`;
-}
-
 const AUTO_COMPACT_IDLE_ITEMS = [
   { value: "off", title: "Off" },
   { value: "5", title: "5 min" },
@@ -280,21 +297,10 @@ function autoCompactIdleValue(minutes: number | null): string {
   return String(minutes);
 }
 
-function autoCompactIdleLabel(minutes: number | null): string {
-  if (minutes === null || minutes <= 0) return "Off";
-  const match = AUTO_COMPACT_IDLE_ITEMS.find((item) => item.value === String(minutes));
-  if (match !== undefined) return match.title;
-  return `${minutes} min`;
-}
-
 const SCHEDULED_THREAD_STRATEGY_ITEMS = [
   { value: "reuse", title: "Reuse thread" },
   { value: "new_thread", title: "New thread per run" },
 ];
-
-function threadStrategyLabel(strategy: ScheduledThreadStrategy): string {
-  return strategy === "new_thread" ? "New thread per run" : "Reuse thread";
-}
 
 function threadStrategyBadgeLabel(strategy: ScheduledThreadStrategy | undefined): string {
   return strategy === "new_thread" ? "New thread" : "Reuse thread";
@@ -312,14 +318,6 @@ const OPTIONAL_WORKSPACE_MODE_ITEMS = [
   ...WORKSPACE_MODE_ITEMS,
 ];
 
-function optionalRuntimeModeLabel(mode: RuntimeMode | null): string {
-  return mode === null ? "Server default" : runtimeModeLabel(mode);
-}
-
-function optionalWorkspaceModeLabel(mode: WorkspaceMode | null): string {
-  return mode === null ? "Server default" : workspaceModeLabel(mode);
-}
-
 const DEFAULT_SETTINGS: ServerSettings = {
   defaultRuntimeMode: "approval-required",
   defaultWorkspaceMode: "shared",
@@ -334,10 +332,6 @@ const DEFAULT_SETTINGS: ServerSettings = {
   autoCompactThresholdTokens: null,
   autoCompactIdleMinutes: null,
 };
-
-function workspaceModeLabel(mode: WorkspaceMode): string {
-  return mode === "worktree" ? "Isolated git worktree" : "Shared workspace";
-}
 
 function normalizeOptionalString(value: string): string | null {
   const trimmed = value.trim();
@@ -370,6 +364,107 @@ function formatTimestamp(iso: string | null | undefined): string {
   return date.toLocaleString();
 }
 
+const SHADCN_INPUT_CLASS =
+  "shrink h-9 w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs transition outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30";
+
+const SHADCN_TEXTAREA_CLASS =
+  "w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-2 text-sm shadow-xs transition outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30";
+
+function badgeVariantForTone(tone: Tone): "default" | "secondary" | "destructive" | "outline" {
+  switch (tone) {
+    case "danger":
+      return "destructive";
+    case "accent":
+      return "default";
+    case "success":
+    case "warning":
+    case "info":
+      return "outline";
+    case "neutral":
+      return "secondary";
+  }
+}
+
+function badgeToneClass(tone: Tone): string | undefined {
+  switch (tone) {
+    case "success":
+      return "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:border-emerald-400/30 dark:text-emerald-300";
+    case "warning":
+      return "border-amber-500/30 bg-amber-500/10 text-amber-800 dark:border-amber-400/30 dark:text-amber-300";
+    case "info":
+      return "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:border-sky-400/30 dark:text-sky-300";
+    default:
+      return undefined;
+  }
+}
+
+function shadcnNavIcon(id: SettingsSection): ShadcnIconName {
+  switch (id) {
+    case "general":
+      return "settings-2";
+    case "projects":
+      return "folder";
+    case "providers":
+      return "sparkles";
+    case "mcp":
+      return "terminal";
+    case "environments":
+      return "lock";
+    case "scheduler":
+      return "clock";
+    case "diagnostics":
+      return "command";
+  }
+}
+
+function ToneAlert(props: {
+  message: string | null | undefined;
+  tone?: "error" | "warning" | "info" | "success";
+  actionLabel?: string;
+  onAction?: () => void;
+}) {
+  return (
+    <If when={props.message}>
+      {(message) => {
+        const tone = props.tone ?? "error";
+        const icon: ShadcnIconName =
+          tone === "error"
+            ? "octagon-x"
+            : tone === "warning"
+              ? "triangle-alert"
+              : tone === "success"
+                ? "circle-check"
+                : "info";
+        const cls =
+          tone === "warning"
+            ? "border-amber-500/35 bg-amber-500/10 text-amber-800 dark:border-amber-400/30 dark:text-amber-300"
+            : tone === "success"
+              ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:border-emerald-400/30 dark:text-emerald-300"
+              : undefined;
+        return (
+          <Alert
+            variant={tone === "error" ? "destructive" : "default"}
+            icon={icon}
+            class={cls}
+          >
+            <View class="flex-row items-center justify-between gap-3">
+              <AlertDescription description={message()} class="flex-1" />
+              <If when={props.actionLabel && props.onAction}>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  label={props.actionLabel}
+                  onPress={() => props.onAction?.()}
+                />
+              </If>
+            </View>
+          </Alert>
+        );
+      }}
+    </If>
+  );
+}
+
 interface SettingsFieldProps {
   label?: string;
   value: string;
@@ -386,13 +481,11 @@ interface SettingsFieldProps {
 
 function SettingsField(props: SettingsFieldProps) {
   return (
-    <View class="gap-1 min-w-0">
+    <View class="gap-1.5 min-w-0">
       <If when={props.label}>
-        {(label) => (
-          <Text class="text-xs font-medium text-muted-foreground">{label()}</Text>
-        )}
+        {(label) => <FieldLabel label={label()} />}
       </If>
-      <Input
+      <BaseInput
         ref={(el) => props.onInputRef?.(el)}
         testID={props.testID}
         value={props.value}
@@ -405,14 +498,13 @@ function SettingsField(props: SettingsFieldProps) {
         autoCorrect={false}
         style={
           props.multiline
-            ? { minHeight: props.minHeight ?? 76 }
+            ? { minHeight: props.minHeight ?? 84 }
             : undefined
         }
-        class="w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
-        classList={{ "font-mono": props.mono === true }}
+        class={`${props.multiline ? SHADCN_TEXTAREA_CLASS : SHADCN_INPUT_CLASS}${props.mono ? " font-mono" : ""}`}
       />
       <If when={props.hint}>
-        {(hint) => <Text class="text-xs text-muted-foreground">{hint()}</Text>}
+        {(hint) => <FieldDescription label={hint()} />}
       </If>
     </View>
   );
@@ -427,11 +519,9 @@ function SettingsSwitch(props: {
   return (
     <Switch
       checked={props.checked}
-      onChange={({ checked }) => props.onChange(checked)}
+      onCheckedChange={({ checked }) => props.onChange(checked)}
       accessibilityLabel={props.accessibilityLabel}
       testID={props.testID}
-      trackClass="h-5 w-9 rounded-full border border-border bg-muted transition-colors checked:border-primary checked:bg-primary"
-      thumbClass="size-4 rounded-full bg-background shadow-sm translate-x-0.5 checked:translate-x-4 transition-transform"
     />
   );
 }
@@ -446,8 +536,8 @@ function SettingsShortInput(props: {
   onInputRef?: (el: InputRef | null) => void;
 }) {
   return (
-    <View style={{ width: props.width ?? 236 }}>
-      <Input
+    <View style={{ width: props.width ?? 248 }}>
+      <BaseInput
         ref={(el) => props.onInputRef?.(el)}
         value={props.value}
         onChange={({ value }) => props.onChange(value)}
@@ -456,8 +546,7 @@ function SettingsShortInput(props: {
         autoCorrect={false}
         submitBehavior="submit"
         testID={props.testID}
-        class="w-full h-7 rounded-md border border-input bg-background px-2.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
-        classList={{ "font-mono": props.mono === true }}
+        class={`${SHADCN_INPUT_CLASS}${props.mono ? " font-mono" : ""}`}
       />
     </View>
   );
@@ -472,28 +561,25 @@ interface SettingsGroupProps {
 
 function SettingsGroup(props: SettingsGroupProps) {
   return (
-    <View class="gap-2">
+    <Card class="gap-0 overflow-hidden pb-0">
       <If when={props.label}>
         {(label) => (
-          <View class="flex-row items-center justify-between gap-2 px-1">
-            <View class="flex-1 min-w-0 gap-0.5">
-              <Text class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                {label()}
-              </Text>
+          <View>
+            <CardHeader
+              action={props.action ? <CardAction>{props.action}</CardAction> : undefined}
+              class="pb-4"
+            >
+              <CardTitle title={label()} />
               <If when={props.description}>
-                {(description) => (
-                  <Text class="text-xs text-muted-foreground">{description()}</Text>
-                )}
+                {(description) => <CardDescription description={description()} />}
               </If>
-            </View>
-            {props.action}
+            </CardHeader>
+            <Separator />
           </View>
         )}
       </If>
-      <View class="overflow-hidden rounded-xl border border-border/70 bg-card">
-        {props.children}
-      </View>
-    </View>
+      {props.children}
+    </Card>
   );
 }
 
@@ -517,32 +603,31 @@ function SettingsRow(props: SettingsRowProps) {
         if (props.targetId) props.onTargetRef?.(props.targetId, el);
       }}
       testID={props.testID ?? (props.targetId ? `settings-row-${props.targetId}` : undefined)}
-      class="gap-3 border-b border-border/50 px-3.5 py-3 last:border-b-0 transition-colors"
+      class="gap-3 border-b border-border/60 px-6 py-4 last:border-b-0 transition-colors"
       classList={{
         "bg-accent/55 ring-2 ring-inset ring-ring": props.highlighted === true,
       }}
     >
-      <View class="flex-row items-center justify-between gap-4">
-        <View class="flex-1 min-w-0 gap-0.5">
-          <View class="flex-row flex-wrap items-center gap-1.5">
-            <Text class="text-sm font-medium text-foreground">{props.title}</Text>
+      <Field orientation="horizontal">
+        <FieldContent>
+          <View class="flex-row flex-wrap items-center gap-2">
+            <FieldLabel label={props.title} />
             <If when={props.showScopeBadge === true && props.scope !== undefined}>
-              <UiBadge
+              <Badge
                 label={settingsScopeBadgeLabel(props.scope!)}
-                tone={settingsScopeBadgeTone(props.scope!)}
+                variant={badgeVariantForTone(settingsScopeBadgeTone(props.scope!))}
+                class={badgeToneClass(settingsScopeBadgeTone(props.scope!))}
               />
             </If>
           </View>
           <If when={props.description}>
-            {(description) => (
-              <Text class="text-xs text-muted-foreground">{description()}</Text>
-            )}
+            {(description) => <FieldDescription label={description()} />}
           </If>
-        </View>
+        </FieldContent>
         <If when={props.control !== undefined}>
           <View class="shrink-0 flex-row items-center gap-2">{props.control}</View>
         </If>
-      </View>
+      </Field>
       {props.children}
     </View>
   );
@@ -578,7 +663,7 @@ function SettingsScopeBanner(props: {
   return (
     <View
       testID="settings-scope-banner"
-      class="flex-row flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/45 px-3 py-2"
+      class="flex-row flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3.5 py-2.5"
     >
       <Text class="flex-1 min-w-0 text-xs text-muted-foreground">
         {props.scopedProject !== null
@@ -588,16 +673,16 @@ function SettingsScopeBanner(props: {
             : `Applying settings for All projects on ${props.environmentName}.`}
       </Text>
       <If when={props.scopedProject !== null}>
-        <View class="shrink-0 flex-row items-center gap-1.5">
-          <UiButton
-            size="xs"
-            variant="secondary"
+        <View class="shrink-0 flex-row items-center gap-2">
+          <Button
+            size="sm"
+            variant="outline"
             label="Project profile"
             onPress={props.onOpenProjectProfile}
             testID="settings-scope-open-project"
           />
-          <UiButton
-            size="xs"
+          <Button
+            size="sm"
             variant="ghost"
             label="All projects"
             onPress={props.onClearProjectScope}
@@ -619,18 +704,18 @@ function SettingsSectionHeading(props: {
   actionTestID?: string;
 }) {
   return (
-    <View class="flex-row items-start justify-between gap-3 px-1">
-      <View class="flex-1 min-w-0 gap-0.5">
-        <Text class="text-base font-semibold text-foreground">{props.title}</Text>
-        <Text class="text-xs text-muted-foreground">{props.description}</Text>
+    <View class="flex-row items-start justify-between gap-3 px-0.5">
+      <View class="flex-1 min-w-0 gap-1">
+        <Text class="text-lg font-semibold tracking-tight text-foreground">{props.title}</Text>
+        <Text class="text-sm text-muted-foreground">{props.description}</Text>
       </View>
       <If when={props.actionLabel && props.onAction}>
-        <UiButton
-          size="xs"
-          variant="secondary"
+        <Button
+          size="default"
+          variant="outline"
           label={props.actionLabel}
-          busy={props.actionBusy}
-          disabled={props.actionDisabled}
+          disabled={props.actionDisabled || props.actionBusy}
+          leading={props.actionBusy ? <Spinner class="size-3.5" /> : undefined}
           onPress={() => props.onAction?.()}
           testID={props.actionTestID}
         />
@@ -641,24 +726,26 @@ function SettingsSectionHeading(props: {
 
 function NoServerNotice(props: { onOpenPairing?: () => void }) {
   return (
-    <View class="gap-2.5 rounded-xl border border-border/70 bg-card p-4">
-      <Text class="text-sm font-medium text-foreground">No active server selected</Text>
-      <Text class="text-xs text-muted-foreground">
-        Pair or select an cgear-server environment to edit server settings, manage providers, configure MCP
-        servers, and schedule tasks.
-      </Text>
-      <If when={props.onOpenPairing !== undefined}>
-        <View class="flex-row">
-          <UiButton
-            size="sm"
-            variant="primary"
-            label="Pair a server"
-            onPress={() => props.onOpenPairing?.()}
-            testID="settings-empty-pair"
-          />
-        </View>
-      </If>
-    </View>
+    <Card>
+      <Empty>
+        <EmptyHeader>
+          <EmptyMedia variant="icon" icon="info" />
+          <EmptyTitle title="No active server selected" />
+          <EmptyDescription description="Pair or select a cgear-server environment to edit server settings, manage providers, configure MCP servers, and schedule tasks." />
+        </EmptyHeader>
+        <If when={props.onOpenPairing !== undefined}>
+          <EmptyContent>
+            <Button
+              size="default"
+              variant="default"
+              label="Pair a server"
+              onPress={() => props.onOpenPairing?.()}
+              testID="settings-empty-pair"
+            />
+          </EmptyContent>
+        </If>
+      </Empty>
+    </Card>
   );
 }
 
@@ -981,7 +1068,10 @@ export function SettingsDialog(props: SettingsDialogProps) {
     resetEndpointCopyStatus();
     try {
       const ok = await copyTextToClipboard(url);
-      if (ok) copiedEndpointUrl.set(url);
+      if (ok) {
+        copiedEndpointUrl.set(url);
+        toast.success("Endpoint URL copied");
+      }
     } catch {
       copiedEndpointUrl.set(null);
     }
@@ -1234,10 +1324,10 @@ export function SettingsDialog(props: SettingsDialogProps) {
         return;
       }
       pendingModelReset.set(null);
-      modelInheritanceSuccess.set(
-        `Removed the default model override for “${project.title}”.`,
-      );
+      const resetMsg = `Removed the default model override for “${project.title}”.`;
+      modelInheritanceSuccess.set(resetMsg);
       flashSavedPill();
+      toast.success(resetMsg);
     } catch (error) {
       if (!shouldApplyScopedModelResult(props.open, loadGeneration, activeEnvironmentId(), captured)) {
         return;
@@ -1370,6 +1460,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
         if (!shouldApplyThemeResult(themeSeq, seq)) return;
         appearanceState.update((state) => completeThemeSave(state, theme, kind));
         flashSavedPill();
+        toast.success(`Theme updated to ${themeModeLabel(theme)}`);
         focusThemeTileIfGeneral();
       })
       .catch((error) => {
@@ -1426,7 +1517,10 @@ export function SettingsDialog(props: SettingsDialogProps) {
         const saved = await props.registry.saveServerSettings(envId, payload);
         if (!sameEnvironment()) return;
         settingsBase.set(saved);
-        if (seq === generalSaveSeq) flashSavedPill();
+        if (seq === generalSaveSeq) {
+          flashSavedPill();
+          toast.success("Settings saved");
+        }
       } catch (error) {
         if (seq === generalSaveSeq && sameEnvironment()) {
           const savedMs = settingsBase().automaticGitFetchInterval;
@@ -1470,6 +1564,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
         if (seq === instructionsSaveSeq) {
           generalSuccess.set("Custom instructions saved.");
           flashSavedPill();
+          toast.success("Custom instructions saved");
         }
       } catch (error) {
         if (seq === instructionsSaveSeq) generalError.set(describeError(error));
@@ -1489,7 +1584,9 @@ export function SettingsDialog(props: SettingsDialogProps) {
     providersSuccess.set(null);
     try {
       const list = await props.registry.refreshProviders(envId);
-      providersSuccess.set(`Refreshed ${list.length} ${list.length === 1 ? "provider" : "providers"}.`);
+      const msg = `Refreshed ${list.length} ${list.length === 1 ? "provider" : "providers"}.`;
+      providersSuccess.set(msg);
+      toast.success(msg);
     } catch (error) {
       providersError.set(describeError(error));
     } finally {
@@ -1506,9 +1603,9 @@ export function SettingsDialog(props: SettingsDialogProps) {
     try {
       const updated = await props.registry.refreshProvider(envId, provider.instanceId);
       const count = updated.models.length;
-      providersSuccess.set(
-        `Refreshed ${updated.displayName}: ${count} ${count === 1 ? "model" : "models"}.`,
-      );
+      const msg = `Refreshed ${updated.displayName}: ${count} ${count === 1 ? "model" : "models"}.`;
+      providersSuccess.set(msg);
+      toast.success(msg);
     } catch (error) {
       providersError.set(describeError(error));
     } finally {
@@ -1542,6 +1639,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
         if (seq === pathsSaveSeq) {
           pathsSuccess.set("Provider paths saved.");
           flashSavedPill();
+          toast.success("Provider paths saved");
         }
       } catch (error) {
         if (seq === pathsSaveSeq) pathsError.set(describeError(error));
@@ -1591,8 +1689,11 @@ export function SettingsDialog(props: SettingsDialogProps) {
     try {
       const ok = await copyTextToClipboard(payload);
       inviteCopyStatus.set(ok ? "copied" : "failed");
+      if (ok) toast.success("Invite JSON payload copied");
+      else toast.error("Failed to copy invite payload");
     } catch {
       inviteCopyStatus.set("failed");
+      toast.error("Failed to copy invite payload");
     }
     inviteCopyTimer = setTimeout(() => {
       inviteCopyTimer = null;
@@ -1614,7 +1715,9 @@ export function SettingsDialog(props: SettingsDialogProps) {
           entry.sessionId === session.sessionId ? { ...entry, revokedAt } : entry,
         ),
       );
-      sessionsSuccess.set(`Revoked session "${session.label}".`);
+      const msg = `Revoked session "${session.label}".`;
+      sessionsSuccess.set(msg);
+      toast.success(msg);
     } catch (error) {
       sessionsError.set(describeError(error));
     } finally {
@@ -1635,7 +1738,9 @@ export function SettingsDialog(props: SettingsDialogProps) {
       scheduledTasks.update((list) =>
         list.map((item) => (item.id === updated.id ? updated : item)),
       );
-      tasksSuccess.set(`${updated.name} ${updated.enabled ? "enabled" : "paused"}.`);
+      const msg = `${updated.name} ${updated.enabled ? "enabled" : "paused"}.`;
+      tasksSuccess.set(msg);
+      toast.success(msg);
     } catch (error) {
       tasksError.set(describeError(error));
     } finally {
@@ -1654,9 +1759,9 @@ export function SettingsDialog(props: SettingsDialogProps) {
       scheduledTasks.update((list) =>
         list.map((item) => (item.id === response.task.id ? response.task : item)),
       );
-      tasksSuccess.set(
-        `Started "${task.name}" (thread ${response.threadId.slice(0, 8)}).`,
-      );
+      const msg = `Started "${task.name}" (thread ${response.threadId.slice(0, 8)}).`;
+      tasksSuccess.set(msg);
+      toast.success(msg);
     } catch (error) {
       tasksError.set(describeError(error));
     } finally {
@@ -1674,7 +1779,9 @@ export function SettingsDialog(props: SettingsDialogProps) {
       await props.registry.deleteScheduledTask(envId, task.id);
       scheduledTasks.update((list) => list.filter((item) => item.id !== task.id));
       if (editingTaskId() === task.id) editingTaskId.set(null);
-      tasksSuccess.set(`Deleted "${task.name}".`);
+      const msg = `Deleted "${task.name}".`;
+      tasksSuccess.set(msg);
+      toast.success(msg);
     } catch (error) {
       tasksError.set(describeError(error));
     } finally {
@@ -1738,7 +1845,9 @@ export function SettingsDialog(props: SettingsDialogProps) {
         list.map((item) => (item.id === updated.id ? updated : item)),
       );
       editingTaskId.set(null);
-      tasksSuccess.set(`Updated "${updated.name}".`);
+      const msg = `Updated "${updated.name}".`;
+      tasksSuccess.set(msg);
+      toast.success(msg);
     } catch (error) {
       tasksError.set(describeError(error));
     } finally {
@@ -1787,7 +1896,9 @@ export function SettingsDialog(props: SettingsDialogProps) {
       taskNewThreadStrategy.set("reuse");
       taskNewRuntimeMode.set(null);
       taskNewWorkspaceMode.set(null);
-      tasksSuccess.set(`Created "${created.name}".`);
+      const msg = `Created "${created.name}".`;
+      tasksSuccess.set(msg);
+      toast.success(msg);
     } catch (error) {
       tasksError.set(describeError(error));
     } finally {
@@ -1839,16 +1950,16 @@ export function SettingsDialog(props: SettingsDialogProps) {
       class="m-auto w-full max-w-5xl overflow-hidden rounded-2xl border border-border/80 bg-background text-foreground shadow-2xl"
     >
       <View class="flex-row" style={{ height: 680 }}>
-        {/* Left SettingsSidebarNav (1:1 T3 AppRouteModal layout) */}
+        {/* Left SettingsSidebarNav */}
         <View
           class="shrink-0 border-r border-sidebar-border bg-sidebar"
-          style={{ width: 240 }}
+          style={{ width: 256 }}
         >
-          <View class="gap-2.5 p-2.5 pb-2">
+          <View class="gap-3 p-3 pb-2">
             {/* Search bar */}
-            <View class="h-8 shrink-0 flex-row items-center gap-2 rounded-md border border-sidebar-border/80 bg-background/70 px-2">
-              <UiIcon name="search" class="size-3.5 shrink-0 tint-muted-foreground" />
-              <Input
+            <View class="h-9 shrink-0 flex-row items-center gap-2 rounded-md border border-input bg-background px-2.5 shadow-xs focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/50">
+              <UiIcon name="search" class="size-4 shrink-0 tint-muted-foreground" />
+              <BaseInput
                 ref={(el) => {
                   searchInputRef = el ?? undefined;
                 }}
@@ -1893,12 +2004,13 @@ export function SettingsDialog(props: SettingsDialogProps) {
                 autoCorrect={false}
                 submitBehavior="submit"
                 testID="settings-search-input"
-                class="flex-1 min-w-0 bg-transparent text-xs text-foreground placeholder:text-muted-foreground focus:outline-none"
+                class="flex-1 min-w-0 bg-transparent text-sm text-foreground placeholder:text-muted-foreground focus:outline-none"
               />
               <If when={searchQuery() !== ""}>
-                <UiIconButton
+                <Button
+                  size="icon-xs"
+                  variant="ghost"
                   icon="x"
-                  size="xs"
                   accessibilityLabel="Clear settings search"
                   onPress={() => clearSearch(true)}
                   testID="settings-search-clear"
@@ -1907,105 +2019,82 @@ export function SettingsDialog(props: SettingsDialogProps) {
             </View>
 
             {/* Settings Scope Switcher */}
-            <View class="gap-1.5 rounded-lg border border-sidebar-border/70 bg-background/40 p-2">
+            <View class="gap-2 rounded-lg border border-sidebar-border/80 bg-background/60 p-2.5">
               <If
                 when={environments().length > 1}
                 else={
-                  <View class="flex-row items-center gap-1.5 px-1 py-0.5">
+                  <View class="flex-row items-center gap-2 px-1 py-0.5">
                     <UiIcon name="monitor" class="size-3.5 shrink-0 tint-muted-foreground" />
                     <Text class="flex-1 min-w-0 truncate text-xs font-medium text-foreground">
                       {activeEnvironment()?.displayName ?? "No environment"}
                     </Text>
                     <If when={activeEnvironment() !== null}>
-                      <UiBadge
+                      <Badge
                         label={connectionStatus().label}
-                        tone={connectionStatus().tone}
+                        variant={badgeVariantForTone(connectionStatus().tone)}
+                        class={badgeToneClass(connectionStatus().tone)}
                       />
                     </If>
                   </View>
                 }
               >
-                <View class="gap-0.5">
+                <View class="gap-1">
                   <Text class="px-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
                     Environment
                   </Text>
                   <Select
                     items={environmentScopeItems()}
                     value={activeEnvironmentId()}
-                    onChange={({ value }) => {
+                    size="sm"
+                    onValueChange={({ value }) => {
                       if (value !== null) {
                         props.registry.selectEnvironment(value as EnvironmentId);
                         selectProjectScope(null);
                       }
                     }}
+                    placeholder="Select environment"
                     accessibilityLabel="Environment scope"
                     testID="settings-scope-environment"
-                    trigger={
-                      <View class="h-7 flex-row items-center gap-1.5 rounded-md border border-border/60 bg-background px-2 hover:bg-accent/60">
-                        <UiIcon name="monitor" class="size-3 shrink-0 tint-muted-foreground" />
-                        <Text class="flex-1 min-w-0 truncate text-xs font-medium text-foreground">
-                          {activeEnvironment()?.displayName ?? "Select environment"}
-                        </Text>
-                        <UiIcon
-                          name="chevronDown"
-                          class="size-3 shrink-0 tint-muted-foreground"
-                        />
-                      </View>
-                    }
-                    popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
-                    itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+                    class="w-full"
                   />
                 </View>
               </If>
 
               <If when={activeEnvironmentId() !== null}>
-                <View class="gap-0.5">
+                <View class="gap-1">
                   <Text class="px-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
                     Project scope
                   </Text>
                   <Select
                     items={projectScopeItems()}
                     value={scopedProject()?.id ?? ALL_PROJECTS_SCOPE_VALUE}
-                    onChange={({ value }) => {
+                    size="sm"
+                    onValueChange={({ value }) => {
                       if (value === null || value === ALL_PROJECTS_SCOPE_VALUE) {
                         selectProjectScope(null);
                       } else {
                         selectProjectScope(value as ProjectId);
                       }
                     }}
+                    placeholder={projectScopeLabel()}
                     accessibilityLabel="Project scope"
                     testID="settings-scope-project"
-                    trigger={
-                      <View class="h-7 flex-row items-center gap-1.5 rounded-md border border-border/60 bg-background px-2 hover:bg-accent/60">
-                        <UiIcon
-                          name={scopedProject() !== null ? "folderOpen" : "folder"}
-                          class="size-3 shrink-0 tint-muted-foreground"
-                        />
-                        <Text class="flex-1 min-w-0 truncate text-xs font-medium text-foreground">
-                          {projectScopeLabel()}
-                        </Text>
-                        <UiIcon
-                          name="chevronDown"
-                          class="size-3 shrink-0 tint-muted-foreground"
-                        />
-                      </View>
-                    }
-                    popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
-                    itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+                    class="w-full"
                   />
                 </View>
               </If>
             </View>
           </View>
 
-          <Scroll class="flex-1 min-h-0" contentClass="gap-4 px-2.5 pb-3 pt-1">
+          <Scroll class="flex-1 min-h-0" contentClass="gap-4 px-3 pb-3 pt-1">
             <If
               when={isSearching()}
               else={
                 <Tabs
                   orientation="vertical"
-                  class="gap-4"
-                  accessibilityLabel="Settings sections"
+                  value={section()}
+                  onValueChange={({ value }) => section.set(value as SettingsSection)}
+                  class="w-full gap-4"
                 >
                   <Each of={navGroups()} key={(group) => group.id}>
                     {(group) => (
@@ -2015,52 +2104,37 @@ export function SettingsDialog(props: SettingsDialogProps) {
                             {group().heading}
                           </Text>
                         </If>
-                        <View class="gap-0.5">
+                        <TabsList
+                          variant="default"
+                          accessibilityLabel={group().heading}
+                          class="h-auto w-full flex-col items-stretch gap-0.5 bg-transparent p-0"
+                        >
                           <Each of={group().entries} key={(item) => item.id}>
                             {(item) => (
-                              <Tab
-                                selected={section() === item().id}
-                                onPress={() => section.set(item().id)}
+                              <TabsTrigger
+                                value={item().id}
+                                label={item().label}
+                                icon={shadcnNavIcon(item().id)}
                                 testID={
                                   item().id === "projects"
                                     ? "settings-tab-projects"
                                     : `settings-nav-${item().id}`
                                 }
-                                class="w-full rounded-md px-2 py-1.5 text-left transition hover:bg-accent/60"
-                                classList={{
-                                  "bg-accent text-foreground": section() === item().id,
-                                }}
+                                class="h-9 w-full justify-start rounded-md px-2.5 text-sm font-medium"
                               >
-                                <View class="flex-row items-center gap-2">
-                                  <UiIcon
-                                    name={item().icon}
-                                    class={`size-4 shrink-0 ${
-                                      section() === item().id
-                                        ? "tint-foreground"
-                                        : "tint-muted-foreground"
-                                    }`}
-                                  />
-                                  <Text
-                                    class="flex-1 min-w-0 truncate text-xs font-medium"
-                                    classList={{
-                                      "text-foreground": section() === item().id,
-                                      "text-muted-foreground": section() !== item().id,
-                                    }}
-                                  >
-                                    {item().label}
-                                  </Text>
-                                  <If when={navBadgeFor(item().id)}>
-                                    {(count) => (
-                                      <Text class="rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-mono leading-none text-muted-foreground">
-                                        {count()}
-                                      </Text>
-                                    )}
-                                  </If>
-                                </View>
-                              </Tab>
+                                <If when={navBadgeFor(item().id)}>
+                                  {(count) => (
+                                    <Badge
+                                      label={count()}
+                                      variant="secondary"
+                                      class="ml-auto font-mono text-[10px]"
+                                    />
+                                  )}
+                                </If>
+                              </TabsTrigger>
                             )}
                           </Each>
-                        </View>
+                        </TabsList>
                       </View>
                     )}
                   </Each>
@@ -2072,7 +2146,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                 else={
                   <Text
                     testID="settings-search-empty"
-                    class="px-2 py-6 text-center text-xs text-muted-foreground"
+                    class="px-2 py-6 text-center text-sm text-muted-foreground"
                   >
                     No settings found
                   </Text>
@@ -2091,13 +2165,13 @@ export function SettingsDialog(props: SettingsDialogProps) {
                           else resultRefs.delete(entry().item.id);
                         }}
                       >
-                        <Button
+                        <BaseButton
                           onPress={() => {
                             activeResultIndex.set(index());
                             jumpToSearchResult(entry().item);
                           }}
                           testID={`settings-search-result-${entry().item.id}`}
-                          class="w-full rounded-md px-2 py-1.5 text-left transition hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                          class="w-full rounded-md px-2.5 py-2 text-left transition hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                           classList={{
                             "bg-accent text-foreground": activeResultIndex() === index(),
                           }}
@@ -2113,7 +2187,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                             />
                             <View class="flex-1 min-w-0 gap-0.5">
                               <Text
-                                class="truncate text-xs font-medium"
+                                class="truncate text-sm font-medium"
                                 classList={{
                                   "text-foreground": activeResultIndex() === index(),
                                   "text-muted-foreground": activeResultIndex() !== index(),
@@ -2121,12 +2195,12 @@ export function SettingsDialog(props: SettingsDialogProps) {
                               >
                                 {entry().item.title}
                               </Text>
-                              <Text class="truncate text-[10px] text-muted-foreground">
+                              <Text class="truncate text-xs text-muted-foreground">
                                 {`${SETTINGS_SECTION_LABELS[entry().item.section]} · ${settingsScopeBadgeLabel(entry().item.scope)}`}
                               </Text>
                             </View>
                           </View>
-                        </Button>
+                        </BaseButton>
                       </View>
                     )}
                   </Each>
@@ -2136,17 +2210,17 @@ export function SettingsDialog(props: SettingsDialogProps) {
           </Scroll>
 
           <If when={activeEnvironment() !== null}>
-            <View class="shrink-0 border-t border-sidebar-border/70 px-3 py-2">
-              <Text class="truncate font-mono text-[11px] text-muted-foreground">
+            <View class="shrink-0 border-t border-sidebar-border/80 px-3.5 py-2.5">
+              <Text class="truncate font-mono text-xs text-muted-foreground">
                 {formatHostPort(activeEnvironment()!)}
               </Text>
             </View>
           </If>
         </View>
 
-        {/* Right content column: h-12 SettingsBreadcrumb header + scrollable content */}
+        {/* Right content column: header + scrollable content */}
         <View class="flex-1 min-w-0 min-h-0 bg-background">
-          <View class="h-12 shrink-0 border-b border-border/60 px-5 flex-row items-center justify-between gap-3">
+          <View class="h-14 shrink-0 border-b border-border px-6 flex-row items-center justify-between gap-3">
             {/* SettingsBreadcrumb */}
             <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
               <Text class="shrink-0 text-sm text-muted-foreground">Settings</Text>
@@ -2164,14 +2238,12 @@ export function SettingsDialog(props: SettingsDialogProps) {
               >
                 <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
                   <Button
+                    size="sm"
+                    variant="ghost"
+                    label="Projects"
                     onPress={() => selectProjectScope(null)}
                     testID="settings-breadcrumb-projects"
-                    class="shrink-0 rounded px-1 py-0.5 transition hover:bg-accent/70"
-                  >
-                    <Text class="text-sm text-muted-foreground hover:text-foreground">
-                      Projects
-                    </Text>
-                  </Button>
+                  />
                   <Text class="shrink-0 text-sm text-muted-foreground/60">/</Text>
                   <Text
                     class="flex-1 min-w-0 truncate text-sm font-medium text-foreground"
@@ -2185,11 +2257,17 @@ export function SettingsDialog(props: SettingsDialogProps) {
 
             <View class="shrink-0 flex-row items-center gap-2">
               <If when={savedPill()}>
-                <UiBadge label="Saved" tone="success" testID="settings-saved-pill" />
+                <Badge
+                  label="Saved"
+                  variant="outline"
+                  class="border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:border-emerald-400/30 dark:text-emerald-300"
+                  testID="settings-saved-pill"
+                />
               </If>
-              <UiIconButton
+              <Button
+                size="icon-sm"
+                variant="ghost"
                 icon="x"
-                size="sm"
                 accessibilityLabel="Close settings dialog"
                 onPress={() => props.onOpenChange(false)}
                 testID="settings-close"
@@ -2238,22 +2316,14 @@ export function SettingsDialog(props: SettingsDialogProps) {
                       <Select
                         items={THEME_ITEMS}
                         value={currentTheme()}
-                        onChange={({ value }) => {
+                        onValueChange={({ value }) => {
                           if (value === "system" || value === "dark" || value === "light") {
                             selectTheme(value);
                           }
                         }}
                         accessibilityLabel="Theme"
                         testID="settings-theme"
-                        trigger={
-                          <SelectTrigger
-                            label={themeLabel(currentTheme())}
-                            minWidth={120}
-                            maxWidth={150}
-                          />
-                        }
-                        popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
-                        itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+                        class="w-[140px]"
                       />
                     }
                   >
@@ -2323,7 +2393,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                   else={<NoServerNotice onOpenPairing={props.onOpenPairing ? openPairing : undefined} />}
                 >
                   <View class="gap-5">
-                    <UiErrorBanner
+                    <ToneAlert
                       message={settingsError()}
                       actionLabel="Retry"
                       onAction={() => {
@@ -2331,8 +2401,8 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         if (envId !== null) void loadSettings(envId, ++loadGeneration);
                       }}
                     />
-                    <UiErrorBanner message={generalError()} />
-                    <UiErrorBanner message={generalSuccess()} tone="success" />
+                    <ToneAlert message={generalError()} />
+                    <ToneAlert message={generalSuccess()} tone="success" />
 
                     <SettingsGroup
                       label="Server Defaults"
@@ -2354,7 +2424,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                           <Select
                             items={RUNTIME_MODE_ITEMS}
                             value={defaultRuntimeMode()}
-                            onChange={({ value }) => {
+                            onValueChange={({ value }) => {
                               if (value !== null && RUNTIME_MODES.includes(value as RuntimeMode)) {
                                 defaultRuntimeMode.set(value as RuntimeMode);
                                 saveGeneralDefaults();
@@ -2362,15 +2432,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                             }}
                             accessibilityLabel="Default runtime mode"
                             testID="settings-default-runtime-mode"
-                            trigger={
-                              <SelectTrigger
-                                label={runtimeModeLabel(defaultRuntimeMode())}
-                                minWidth={180}
-                                maxWidth={260}
-                              />
-                            }
-                            popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
-                            itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+                            class="w-[220px]"
                           />
                         }
                       />
@@ -2386,7 +2448,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                           <Select
                             items={WORKSPACE_MODE_ITEMS}
                             value={defaultWorkspaceMode()}
-                            onChange={({ value }) => {
+                            onValueChange={({ value }) => {
                               if (
                                 value !== null &&
                                 WORKSPACE_MODES.includes(value as WorkspaceMode)
@@ -2397,15 +2459,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                             }}
                             accessibilityLabel="Default workspace mode"
                             testID="settings-default-workspace-mode"
-                            trigger={
-                              <SelectTrigger
-                                label={workspaceModeLabel(defaultWorkspaceMode())}
-                                minWidth={180}
-                                maxWidth={260}
-                              />
-                            }
-                            popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
-                            itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+                            class="w-[220px]"
                           />
                         }
                       />
@@ -2458,30 +2512,36 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         title="Git fetch interval"
                         description="Refresh remote branches while Changes is open. Set to 0 to disable background fetch."
                         control={
-                          <View class="flex-row items-center gap-1">
+                          <View class="flex-row items-center gap-1.5">
                             <Button
+                              size="icon"
+                              variant="outline"
+                              icon="minus"
                               testID="settings-fetch-decrease"
                               accessibilityLabel="Decrease Git fetch interval"
-                              class="h-7 w-7 items-center justify-center rounded-md border border-input"
                               onPress={() => commitFetchInterval(-5)}
-                            ><Text class="text-foreground">−</Text></Button>
-                            <Input
-                              ref={(el) => registerControlRef("git-fetch-interval", el)}
-                              class="h-7 w-16 rounded-md border border-input bg-background px-2 text-xs text-foreground focus:border-ring"
-                              testID="settings-fetch-seconds"
-                              accessibilityLabel="Git fetch interval in seconds"
-                              value={fetchDraft()}
-                              onChange={({ value }) => fetchDraft.set(value)}
-                              onSubmit={() => commitFetchInterval()}
-                              onBlur={() => commitFetchInterval()}
-                              submitBehavior="submit"
                             />
+                            <View style={{ width: 72 }}>
+                              <BaseInput
+                                ref={(el) => registerControlRef("git-fetch-interval", el)}
+                                class={`${SHADCN_INPUT_CLASS} text-center font-mono`}
+                                testID="settings-fetch-seconds"
+                                accessibilityLabel="Git fetch interval in seconds"
+                                value={fetchDraft()}
+                                onChange={({ value }) => fetchDraft.set(value)}
+                                onSubmit={() => commitFetchInterval()}
+                                onBlur={() => commitFetchInterval()}
+                                submitBehavior="submit"
+                              />
+                            </View>
                             <Button
+                              size="icon"
+                              variant="outline"
+                              icon="plus"
                               testID="settings-fetch-increase"
                               accessibilityLabel="Increase Git fetch interval"
-                              class="h-7 w-7 items-center justify-center rounded-md border border-input"
                               onPress={() => commitFetchInterval(5)}
-                            ><Text class="text-foreground">+</Text></Button>
+                            />
                             <Text class="text-xs text-muted-foreground">seconds</Text>
                           </View>
                         }
@@ -2498,7 +2558,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                           <Select
                             items={AUTO_COMPACT_ITEMS}
                             value={autoCompactValue(autoCompactThresholdTokens())}
-                            onChange={({ value }) => {
+                            onValueChange={({ value }) => {
                               if (value === null) return;
                               if (value === "off") {
                                 autoCompactThresholdTokens.set(null);
@@ -2513,15 +2573,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                             }}
                             accessibilityLabel="Auto-compact threshold"
                             testID="settings-auto-compact-threshold"
-                            trigger={
-                              <SelectTrigger
-                                label={autoCompactLabel(autoCompactThresholdTokens())}
-                                minWidth={140}
-                                maxWidth={190}
-                              />
-                            }
-                            popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
-                            itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+                            class="w-[168px]"
                           />
                         }
                       />
@@ -2537,7 +2589,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                           <Select
                             items={AUTO_COMPACT_IDLE_ITEMS}
                             value={autoCompactIdleValue(autoCompactIdleMinutes())}
-                            onChange={({ value }) => {
+                            onValueChange={({ value }) => {
                               if (value === null) return;
                               if (value === "off") {
                                 autoCompactIdleMinutes.set(null);
@@ -2552,15 +2604,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                             }}
                             accessibilityLabel="Auto-compact idle window"
                             testID="settings-auto-compact-idle"
-                            trigger={
-                              <SelectTrigger
-                                label={autoCompactIdleLabel(autoCompactIdleMinutes())}
-                                minWidth={140}
-                                maxWidth={190}
-                              />
-                            }
-                            popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
-                            itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+                            class="w-[168px]"
                           />
                         }
                       />
@@ -2590,31 +2634,32 @@ export function SettingsDialog(props: SettingsDialogProps) {
                               : `Provider default: ${modelInheritance().providerDefaultLabel}`
                         }
                         control={
-                          <View class="flex-row items-center gap-1.5">
-                            <UiBadge
+                          <View class="flex-row items-center gap-2">
+                            <Badge
                               label={modelInheritance().badgeLabel}
-                              tone={modelInheritance().badgeTone}
+                              variant={badgeVariantForTone(modelInheritance().badgeTone)}
+                              class={badgeToneClass(modelInheritance().badgeTone)}
                               testID="settings-project-model-badge"
                             />
-                            <Button
+                            <BaseButton
                               ref={(el) => registerControlRef("project-default-model", el)}
                               onPress={() => inheritanceExpanded.update((open) => !open)}
                               accessibilityLabel="Show default model inheritance details"
                               testID="settings-inheritance-toggle-default-model"
-                              class="h-6 flex-row items-center gap-1 rounded-md border border-border/70 bg-background px-2 text-xs font-medium text-foreground transition hover:bg-accent/80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                              class="h-8 flex-row items-center gap-1 rounded-md border border-input bg-background px-3 text-xs font-medium text-foreground shadow-xs transition hover:bg-accent/80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                             >
-                              <Text class="text-xs">
+                              <Text class="text-xs font-medium">
                                 {inheritanceExpanded() ? "Hide sources" : "Sources"}
                               </Text>
-                            </Button>
+                            </BaseButton>
                             <If
                               when={
                                 scopedProject() !== null &&
                                 scopedProject()!.defaultModelSelection !== null
                               }
                             >
-                              <UiButton
-                                size="xs"
+                              <Button
+                                size="sm"
                                 variant="ghost"
                                 label={
                                   resettingModelKeys()[
@@ -2626,14 +2671,6 @@ export function SettingsDialog(props: SettingsDialogProps) {
                                     ? "Resetting…"
                                     : "Reset to inherit"
                                 }
-                                busy={
-                                  resettingModelKeys()[
-                                    projectResetScopeKey(
-                                      activeEnvironmentId()!,
-                                      scopedProject()!.id,
-                                    )
-                                  ] === true
-                                }
                                 disabled={
                                   resettingModelKeys()[
                                     projectResetScopeKey(
@@ -2641,6 +2678,16 @@ export function SettingsDialog(props: SettingsDialogProps) {
                                       scopedProject()!.id,
                                     )
                                   ] === true
+                                }
+                                leading={
+                                  resettingModelKeys()[
+                                    projectResetScopeKey(
+                                      activeEnvironmentId()!,
+                                      scopedProject()!.id,
+                                    )
+                                  ] === true ? (
+                                    <Spinner class="size-3.5" />
+                                  ) : undefined
                                 }
                                 onPress={() => {
                                   const project = scopedProject();
@@ -2650,9 +2697,9 @@ export function SettingsDialog(props: SettingsDialogProps) {
                               />
                             </If>
                             <If when={scopedProject() !== null}>
-                              <UiButton
-                                size="xs"
-                                variant="secondary"
+                              <Button
+                                size="sm"
+                                variant="outline"
                                 label="Open in Projects"
                                 onPress={() => {
                                   const project = scopedProject();
@@ -2666,7 +2713,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                       >
                         <If when={modelInheritanceError() !== null || modelInheritanceSuccess() !== null}>
                           <View class="gap-2">
-                            <UiErrorBanner
+                            <ToneAlert
                               message={modelInheritanceError()}
                               actionLabel={
                                 pendingModelReset() !== null &&
@@ -2684,20 +2731,20 @@ export function SettingsDialog(props: SettingsDialogProps) {
                                 }
                               }}
                             />
-                            <UiErrorBanner message={modelInheritanceSuccess()} tone="success" />
+                            <ToneAlert message={modelInheritanceSuccess()} tone="success" />
                           </View>
                         </If>
 
                         <If when={inheritanceExpanded()}>
                           <View
                             testID="settings-inheritance-panel-default-model"
-                            class="gap-2.5 rounded-lg border border-border/70 bg-muted/30 p-3"
+                            class="gap-2.5 rounded-lg border border-border bg-muted/30 p-3.5"
                           >
                             <View class="gap-1">
                               <Each of={modelInheritance().layers} key={(layer) => layer.key}>
                                 {(layer) => (
                                   <View
-                                    class="flex-row items-center justify-between gap-3 rounded-md px-2 py-1"
+                                    class="flex-row items-center justify-between gap-3 rounded-md px-2.5 py-1.5"
                                     classList={{
                                       "bg-accent/70": layer().effective,
                                     }}
@@ -2711,7 +2758,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                                     >
                                       {layer().label}
                                     </Text>
-                                    <View class="shrink-0 flex-row items-center gap-1.5">
+                                    <View class="shrink-0 flex-row items-center gap-2">
                                       <Text
                                         class="text-xs font-mono"
                                         classList={{
@@ -2722,7 +2769,11 @@ export function SettingsDialog(props: SettingsDialogProps) {
                                         {layer().value}
                                       </Text>
                                       <If when={layer().effective}>
-                                        <UiBadge label="Active" tone="success" />
+                                        <Badge
+                                          label="Active"
+                                          variant="outline"
+                                          class="border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:border-emerald-400/30 dark:text-emerald-300"
+                                        />
                                       </If>
                                     </View>
                                   </View>
@@ -2731,8 +2782,9 @@ export function SettingsDialog(props: SettingsDialogProps) {
                             </View>
 
                             <If when={modelInheritance().mode === "environment"}>
-                              <View class="gap-1.5 border-t border-border/60 pt-2">
-                                <Text class="px-2 text-[11px] font-medium text-muted-foreground">
+                              <Separator />
+                              <View class="gap-1.5">
+                                <Text class="px-2 text-xs font-medium text-muted-foreground">
                                   Overridden by
                                 </Text>
                                 <If
@@ -2754,23 +2806,22 @@ export function SettingsDialog(props: SettingsDialogProps) {
                                       >
                                         <View class="flex-1 min-w-0 flex-row items-center gap-2">
                                           <Button
+                                            size="xs"
+                                            variant="link"
+                                            label={entry().project.title}
                                             onPress={() => openProjectInProjects(entry().project.id)}
                                             testID={`settings-override-open-${entry().project.id}`}
-                                            class="min-w-0 rounded px-1 py-0.5 transition hover:bg-accent/70 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                                          >
-                                            <Text class="truncate text-xs font-medium text-foreground">
-                                              {entry().project.title}
-                                            </Text>
-                                          </Button>
+                                            class="px-0"
+                                          />
                                           <If when={entry().isArchived}>
-                                            <UiBadge label="Archived" tone="neutral" />
+                                            <Badge label="Archived" variant="secondary" />
                                           </If>
-                                          <Text class="truncate font-mono text-[11px] text-muted-foreground">
+                                          <Text class="truncate font-mono text-xs text-muted-foreground">
                                             {entry().modelLabel}
                                           </Text>
                                         </View>
-                                        <UiButton
-                                          size="xs"
+                                        <Button
+                                          size="sm"
                                           variant="ghost"
                                           label={
                                             resettingModelKeys()[
@@ -2781,14 +2832,6 @@ export function SettingsDialog(props: SettingsDialogProps) {
                                             ]
                                               ? "Resetting…"
                                               : "Reset"
-                                          }
-                                          busy={
-                                            resettingModelKeys()[
-                                              projectResetScopeKey(
-                                                activeEnvironmentId()!,
-                                                entry().project.id,
-                                              )
-                                            ] === true
                                           }
                                           disabled={
                                             resettingModelKeys()[
@@ -2822,23 +2865,23 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         title="Custom instructions"
                         description="Optional instructions prepended to agent sessions on this server."
                       >
-                        <View class="gap-2">
+                        <View class="gap-3">
                           <SettingsField
                             onInputRef={(el) => registerControlRef("custom-instructions", el)}
                             value={customInstructions()}
                             onChange={customInstructions.set}
                             placeholder="Optional instructions prepended to agent sessions on this server…"
                             multiline
-                            minHeight={96}
+                            minHeight={104}
                             testID="settings-custom-instructions"
                           />
                           <View class="flex-row items-center justify-end gap-2">
-                            <UiButton
-                              variant="primary"
-                              size="xs"
+                            <Button
+                              variant="default"
+                              size="default"
                               label={instructionsSaving() ? "Saving…" : "Save instructions"}
-                              busy={instructionsSaving()}
                               disabled={instructionsSaving() || settingsLoading()}
+                              leading={instructionsSaving() ? <Spinner class="size-3.5" /> : undefined}
                               onPress={() => void saveCustomInstructions()}
                               testID="settings-save-instructions"
                             />
@@ -2900,8 +2943,8 @@ export function SettingsDialog(props: SettingsDialogProps) {
                   else={<NoServerNotice onOpenPairing={props.onOpenPairing ? openPairing : undefined} />}
                 >
                   <View class="gap-5">
-                    <UiErrorBanner message={providersError()} />
-                    <UiErrorBanner message={providersSuccess()} tone="success" />
+                    <ToneAlert message={providersError()} />
+                    <ToneAlert message={providersSuccess()} tone="success" />
 
                     <TargetAnchor
                       id="providers-registered"
@@ -2912,67 +2955,81 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         label={`Registered Providers (${providers().length})`}
                         description="Pi, Codex, and Antigravity instances reported by the active server."
                       >
-                      <If
-                        when={providers().length > 0}
-                        else={
-                          <View class="px-3.5 py-3">
-                            <Text class="text-xs text-muted-foreground">
-                              No providers reported yet. Try refreshing the provider list.
-                            </Text>
-                          </View>
-                        }
-                      >
-                        <Each of={providers()} key={(provider) => provider.instanceId}>
-                          {(provider) => (
-                            <View class="flex-row items-center justify-between gap-3 border-b border-border/50 px-3.5 py-3 last:border-b-0">
-                              <View class="flex-1 min-w-0 gap-1">
-                                <View class="flex-row flex-wrap items-center gap-1.5">
-                                  <Text class="text-sm font-medium text-foreground truncate">
-                                    {provider().displayName}
-                                  </Text>
-                                  <UiBadge label={provider().driver} tone="neutral" mono />
-                                  <UiBadge
-                                    label={providerStatusMeta(provider().status).label}
-                                    tone={providerStatusMeta(provider().status).tone}
-                                  />
-                                  <If when={!provider().enabled}>
-                                    <UiBadge label="Disabled" tone="neutral" />
-                                  </If>
-                                </View>
-                                <View class="flex-row flex-wrap items-center gap-2">
-                                  <Text class="text-xs text-muted-foreground font-mono">
-                                    {`${provider().models.length} ${provider().models.length === 1 ? "model" : "models"}`}
-                                  </Text>
-                                  <Text class="text-xs text-muted-foreground font-mono">
-                                    {provider().instanceId}
-                                  </Text>
-                                </View>
-                                <If when={providerStatusDetail(provider().status)}>
-                                  {(detail) => (
-                                    <Text class="text-xs text-amber-700 dark:text-amber-300 select-text">
-                                      {detail()}
-                                    </Text>
-                                  )}
+                        <If
+                          when={providers().length > 0}
+                          else={
+                            <CardContent class="py-6">
+                              <Text class="text-sm text-muted-foreground">
+                                No providers reported yet. Try refreshing the provider list.
+                              </Text>
+                            </CardContent>
+                          }
+                        >
+                          <Each of={providers()} key={(provider) => provider.instanceId}>
+                            {(provider, index) => (
+                              <View>
+                                <If when={index() > 0}>
+                                  <Separator />
                                 </If>
+                                <View class="flex-row items-center justify-between gap-4 px-6 py-4">
+                                  <View class="flex-1 min-w-0 gap-1">
+                                    <View class="flex-row flex-wrap items-center gap-2">
+                                      <Text class="text-sm font-medium text-foreground truncate">
+                                        {provider().displayName}
+                                      </Text>
+                                      <Badge
+                                        label={provider().driver}
+                                        variant="secondary"
+                                        class="font-mono"
+                                      />
+                                      <Badge
+                                        label={providerStatusMeta(provider().status).label}
+                                        variant={badgeVariantForTone(providerStatusMeta(provider().status).tone)}
+                                        class={badgeToneClass(providerStatusMeta(provider().status).tone)}
+                                      />
+                                      <If when={!provider().enabled}>
+                                        <Badge label="Disabled" variant="secondary" />
+                                      </If>
+                                    </View>
+                                    <View class="flex-row flex-wrap items-center gap-2">
+                                      <Text class="font-mono text-xs text-muted-foreground">
+                                        {`${provider().models.length} ${provider().models.length === 1 ? "model" : "models"}`}
+                                      </Text>
+                                      <Text class="font-mono text-xs text-muted-foreground">
+                                        {provider().instanceId}
+                                      </Text>
+                                    </View>
+                                    <If when={providerStatusDetail(provider().status)}>
+                                      {(detail) => (
+                                        <Text class="text-xs text-amber-700 dark:text-amber-300 select-text">
+                                          {detail()}
+                                        </Text>
+                                      )}
+                                    </If>
+                                  </View>
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    label={
+                                      refreshingProviderId() === provider().instanceId
+                                        ? "Refreshing…"
+                                        : "Refresh models"
+                                    }
+                                    disabled={refreshingProviderId() !== null}
+                                    leading={
+                                      refreshingProviderId() === provider().instanceId ? (
+                                        <Spinner class="size-3.5" />
+                                      ) : undefined
+                                    }
+                                    onPress={() => void refreshSingleProvider(provider())}
+                                    testID={`settings-provider-refresh-${provider().instanceId}`}
+                                  />
+                                </View>
                               </View>
-                              <UiButton
-                                size="xs"
-                                variant="secondary"
-                                label={
-                                  refreshingProviderId() === provider().instanceId
-                                    ? "Refreshing…"
-                                    : "Refresh models"
-                                }
-                                busy={refreshingProviderId() === provider().instanceId}
-                                disabled={refreshingProviderId() !== null}
-                                onPress={() => void refreshSingleProvider(provider())}
-                                testID={`settings-provider-refresh-${provider().instanceId}`}
-                              />
-                            </View>
-                          )}
-                        </Each>
-                      </If>
-                    </SettingsGroup>
+                            )}
+                          </Each>
+                        </If>
+                      </SettingsGroup>
                     </TargetAnchor>
 
                     <SettingsGroup
@@ -3055,17 +3112,17 @@ export function SettingsDialog(props: SettingsDialogProps) {
                           />
                         }
                       />
-                      <View class="flex-row items-center justify-between gap-3 px-3.5 py-2.5">
+                      <View class="flex-row items-center justify-between gap-3 px-6 py-4">
                         <View class="flex-1 min-w-0 gap-1">
-                          <UiErrorBanner message={pathsError()} />
-                          <UiErrorBanner message={pathsSuccess()} tone="success" />
+                          <ToneAlert message={pathsError()} />
+                          <ToneAlert message={pathsSuccess()} tone="success" />
                         </View>
-                        <UiButton
-                          variant="primary"
-                          size="xs"
+                        <Button
+                          variant="default"
+                          size="default"
                           label={pathsSaving() ? "Saving…" : "Save paths"}
-                          busy={pathsSaving()}
                           disabled={pathsSaving() || settingsLoading()}
+                          leading={pathsSaving() ? <Spinner class="size-3.5" /> : undefined}
                           onPress={() => void saveProviderPaths()}
                           testID="settings-save-paths"
                         />
@@ -3135,12 +3192,12 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         label={`Advertised Endpoints (${endpoints().length})`}
                         description="Direct-IP, LAN, and Tailscale addresses advertised by this server."
                         action={
-                          <UiButton
-                            size="xs"
-                            variant="secondary"
+                          <Button
+                            size="sm"
+                            variant="outline"
                             label={endpointsLoading() ? "Refreshing…" : "Refresh"}
-                            busy={endpointsLoading()}
                             disabled={endpointsLoading()}
+                            leading={endpointsLoading() ? <Spinner class="size-3.5" /> : undefined}
                             onPress={() => {
                               const envId = activeEnvironmentId();
                               if (envId !== null) void loadEndpoints(envId, loadGeneration);
@@ -3150,47 +3207,64 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         }
                       >
                         <If when={endpointsError() !== null}>
-                          <View class="border-b border-border/50 px-3.5 py-2.5">
-                            <UiErrorBanner message={endpointsError()} />
+                          <View class="border-b border-border/60 px-6 py-3">
+                            <ToneAlert message={endpointsError()} />
                           </View>
                         </If>
                         <If
                           when={endpoints().length > 0}
                           else={
-                            <View class="px-3.5 py-3">
-                              <Text class="text-xs text-muted-foreground">
+                            <CardContent class="py-6">
+                              <Text class="text-sm text-muted-foreground">
                                 {endpointsLoading()
                                   ? "Discovering endpoints…"
                                   : "No advertised endpoints returned by this server."}
                               </Text>
-                            </View>
+                            </CardContent>
                           }
                         >
                           <Each of={endpoints()} key={(ep) => ep.url}>
-                            {(ep) => (
-                              <View class="flex-row items-center justify-between gap-3 border-b border-border/50 px-3.5 py-2.5 last:border-b-0">
-                                <View class="min-w-0 flex-1 gap-0.5">
-                                  <View class="flex-row items-center gap-2">
-                                    <Text class="text-xs font-medium text-foreground">{ep().label}</Text>
-                                    <UiBadge
-                                      label={ep().kind === "tailscale" ? "Tailscale" : ep().kind === "lan" ? "LAN" : "Loopback"}
-                                      tone={ep().kind === "tailscale" ? "info" : ep().kind === "lan" ? "success" : "neutral"}
-                                    />
-                                    <If when={ep().tls}>
-                                      <UiBadge label="TLS" tone="success" />
-                                    </If>
+                            {(ep, index) => (
+                              <View>
+                                <If when={index() > 0}>
+                                  <Separator />
+                                </If>
+                                <View class="flex-row items-center justify-between gap-4 px-6 py-3.5">
+                                  <View class="min-w-0 flex-1 gap-1">
+                                    <View class="flex-row items-center gap-2">
+                                      <Text class="text-sm font-medium text-foreground">{ep().label}</Text>
+                                      <Badge
+                                        label={ep().kind === "tailscale" ? "Tailscale" : ep().kind === "lan" ? "LAN" : "Loopback"}
+                                        variant={ep().kind === "loopback" ? "secondary" : "outline"}
+                                        class={
+                                          ep().kind === "tailscale"
+                                            ? badgeToneClass("info")
+                                            : ep().kind === "lan"
+                                              ? badgeToneClass("success")
+                                              : undefined
+                                        }
+                                      />
+                                      <If when={ep().tls}>
+                                        <Badge
+                                          label="TLS"
+                                          variant="outline"
+                                          class={badgeToneClass("success")}
+                                        />
+                                      </If>
+                                    </View>
+                                    <Text class="font-mono text-xs text-muted-foreground select-text">
+                                      {ep().url}
+                                    </Text>
                                   </View>
-                                  <Text class="font-mono text-xs text-muted-foreground select-text">
-                                    {ep().url}
-                                  </Text>
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    icon={copiedEndpointUrl() === ep().url ? "check" : "copy"}
+                                    label={copiedEndpointUrl() === ep().url ? "Copied" : "Copy"}
+                                    onPress={() => void copyEndpointUrl(ep().url)}
+                                    testID={`settings-endpoint-copy-${ep().kind}`}
+                                  />
                                 </View>
-                                <UiButton
-                                  size="xs"
-                                  variant="secondary"
-                                  label={copiedEndpointUrl() === ep().url ? "Copied" : "Copy"}
-                                  onPress={() => void copyEndpointUrl(ep().url)}
-                                  testID={`settings-endpoint-copy-${ep().kind}`}
-                                />
                               </View>
                             )}
                           </Each>
@@ -3222,7 +3296,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                               onChange={inviteLabel.set}
                               placeholder="e.g. Laptop"
                               testID="settings-invite-label"
-                              width={200}
+                              width={220}
                             />
                           }
                         />
@@ -3241,7 +3315,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                               onChange={inviteTtl.set}
                               placeholder="600"
                               testID="settings-invite-ttl"
-                              width={100}
+                              width={112}
                               mono
                             />
                           }
@@ -3254,112 +3328,106 @@ export function SettingsDialog(props: SettingsDialogProps) {
                           onTargetRef={registerTargetRef}
                           title="Max runtime mode"
                           description="Permission ceiling for the paired client."
-                        control={
-                          <Select
-                            items={RUNTIME_MODE_ITEMS}
-                            value={inviteMaxMode()}
-                            onChange={({ value }) => {
-                              if (value !== null && RUNTIME_MODES.includes(value as RuntimeMode)) {
-                                inviteMaxMode.set(value as RuntimeMode);
-                              }
-                            }}
-                            accessibilityLabel="Invite max runtime mode"
-                            testID="settings-invite-max-mode"
-                            trigger={
-                              <SelectTrigger
-                                label={runtimeModeLabel(inviteMaxMode())}
-                                minWidth={172}
-                                maxWidth={230}
-                              />
-                            }
-                            popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
-                            itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
-                          />
-                        }
-                      />
-                      <View class="flex-row items-center justify-between gap-3 px-3.5 py-2.5">
-                        <View class="flex-1 min-w-0">
-                          <UiErrorBanner message={inviteError()} />
-                        </View>
-                        <UiButton
-                          variant="primary"
-                          size="xs"
-                          label={inviteBusy() ? "Generating…" : "Generate invite"}
-                          busy={inviteBusy()}
-                          disabled={inviteBusy()}
-                          onPress={() => void generateInvite()}
-                          testID="settings-invite-generate"
+                          control={
+                            <Select
+                              items={RUNTIME_MODE_ITEMS}
+                              value={inviteMaxMode()}
+                              onValueChange={({ value }) => {
+                                if (value !== null && RUNTIME_MODES.includes(value as RuntimeMode)) {
+                                  inviteMaxMode.set(value as RuntimeMode);
+                                }
+                              }}
+                              accessibilityLabel="Invite max runtime mode"
+                              testID="settings-invite-max-mode"
+                              class="w-[220px]"
+                            />
+                          }
                         />
-                      </View>
-
-                      <If when={generatedInvite()}>
-                        {(invite) => (
-                          <View class="px-3.5 py-3">
-                            <View
-                              testID="settings-invite-result"
-                              class="gap-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 p-3.5"
-                            >
-                              <View class="flex-row items-center justify-between gap-2">
-                                <Text class="text-xs font-medium text-emerald-800 dark:text-emerald-300">
-                                  One-time pairing invite code
-                                </Text>
-                                <UiBadge
-                                  label={runtimeModeLabel(invite().maxRuntimeMode)}
-                                  tone="success"
-                                />
-                              </View>
-                              <Text class="rounded-md border border-emerald-500/25 bg-background px-3 py-2 font-mono text-lg font-semibold tracking-wider text-foreground select-text">
-                                {invite().code}
-                              </Text>
-                              <If when={formatInvitePairingPayload(invite())}>
-                                {(payload) => (
-                                  <View class="gap-1.5 pt-1">
-                                    <Text class="text-xs font-medium text-emerald-800 dark:text-emerald-300">
-                                      Server public key (E2E)
-                                    </Text>
-                                    <Text
-                                      testID="settings-invite-server-public-key"
-                                      class="rounded-md border border-emerald-500/25 bg-background px-3 py-1.5 font-mono text-xs text-foreground select-text"
-                                    >
-                                      {invite().serverPublicKey?.trim() ?? ""}
-                                    </Text>
-                                    <View class="flex-row items-center justify-between gap-2 pt-0.5">
-                                      <Text class="text-xs font-medium text-emerald-800 dark:text-emerald-300">
-                                        Full JSON payload (paste into pairing code field)
-                                      </Text>
-                                      <UiButton
-                                        size="xs"
-                                        variant="secondary"
-                                        label={
-                                          inviteCopyStatus() === "copied"
-                                            ? "Copied"
-                                            : inviteCopyStatus() === "failed"
-                                              ? "Copy failed"
-                                              : "Copy JSON"
-                                        }
-                                        onPress={() => void copyInvitePayload(payload())}
-                                        testID="settings-invite-copy-json"
-                                      />
-                                    </View>
-                                    <Text
-                                      testID="settings-invite-json-payload"
-                                      class="rounded-md border border-emerald-500/25 bg-background px-3 py-1.5 font-mono text-xs text-foreground select-text"
-                                    >
-                                      {payload()}
-                                    </Text>
-                                  </View>
-                                )}
-                              </If>
-                              <Text class="text-xs text-muted-foreground select-text">
-                                {`Expires: ${formatTimestamp(invite().expiresAt)}${
-                                  invite().label ? ` · Label: ${invite().label}` : ""
-                                }`}
-                              </Text>
-                            </View>
+                        <View class="flex-row items-center justify-between gap-3 px-6 py-4">
+                          <View class="flex-1 min-w-0">
+                            <ToneAlert message={inviteError()} />
                           </View>
-                        )}
-                      </If>
-                    </SettingsGroup>
+                          <Button
+                            variant="default"
+                            size="default"
+                            label={inviteBusy() ? "Generating…" : "Generate invite"}
+                            disabled={inviteBusy()}
+                            leading={inviteBusy() ? <Spinner class="size-3.5" /> : undefined}
+                            onPress={() => void generateInvite()}
+                            testID="settings-invite-generate"
+                          />
+                        </View>
+
+                        <If when={generatedInvite()}>
+                          {(invite) => (
+                            <View class="px-6 pb-5">
+                              <View
+                                testID="settings-invite-result"
+                                class="gap-2.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 p-4"
+                              >
+                                <View class="flex-row items-center justify-between gap-2">
+                                  <Text class="text-xs font-medium text-emerald-800 dark:text-emerald-300">
+                                    One-time pairing invite code
+                                  </Text>
+                                  <Badge
+                                    label={runtimeModeLabel(invite().maxRuntimeMode)}
+                                    variant="outline"
+                                    class={badgeToneClass("success")}
+                                  />
+                                </View>
+                                <Text class="rounded-md border border-emerald-500/25 bg-background px-3 py-2 font-mono text-lg font-semibold tracking-wider text-foreground select-text">
+                                  {invite().code}
+                                </Text>
+                                <If when={formatInvitePairingPayload(invite())}>
+                                  {(payload) => (
+                                    <View class="gap-1.5 pt-1">
+                                      <Text class="text-xs font-medium text-emerald-800 dark:text-emerald-300">
+                                        Server public key (E2E)
+                                      </Text>
+                                      <Text
+                                        testID="settings-invite-server-public-key"
+                                        class="rounded-md border border-emerald-500/25 bg-background px-3 py-1.5 font-mono text-xs text-foreground select-text"
+                                      >
+                                        {invite().serverPublicKey?.trim() ?? ""}
+                                      </Text>
+                                      <View class="flex-row items-center justify-between gap-2 pt-0.5">
+                                        <Text class="text-xs font-medium text-emerald-800 dark:text-emerald-300">
+                                          Full JSON payload (paste into pairing code field)
+                                        </Text>
+                                        <Button
+                                          size="sm"
+                                          variant="outline"
+                                          icon={inviteCopyStatus() === "copied" ? "check" : "copy"}
+                                          label={
+                                            inviteCopyStatus() === "copied"
+                                              ? "Copied"
+                                              : inviteCopyStatus() === "failed"
+                                                ? "Copy failed"
+                                                : "Copy JSON"
+                                          }
+                                          onPress={() => void copyInvitePayload(payload())}
+                                          testID="settings-invite-copy-json"
+                                        />
+                                      </View>
+                                      <Text
+                                        testID="settings-invite-json-payload"
+                                        class="rounded-md border border-emerald-500/25 bg-background px-3 py-1.5 font-mono text-xs text-foreground select-text"
+                                      >
+                                        {payload()}
+                                      </Text>
+                                    </View>
+                                  )}
+                                </If>
+                                <Text class="text-xs text-muted-foreground select-text">
+                                  {`Expires: ${formatTimestamp(invite().expiresAt)}${
+                                    invite().label ? ` · Label: ${invite().label}` : ""
+                                  }`}
+                                </Text>
+                              </View>
+                            </View>
+                          )}
+                        </If>
+                      </SettingsGroup>
                     </TargetAnchor>
 
                     <TargetAnchor
@@ -3370,89 +3438,99 @@ export function SettingsDialog(props: SettingsDialogProps) {
                       <SettingsGroup
                         label={`Authorized Sessions (${sessions().length})`}
                         description="Active and revoked client sessions authorized on this server."
-                      action={
-                        <UiButton
-                          size="xs"
-                          variant="secondary"
-                          label={sessionsLoading() ? "Refreshing…" : "Refresh"}
-                          busy={sessionsLoading()}
-                          disabled={sessionsLoading()}
-                          onPress={() => {
-                            const envId = activeEnvironmentId();
-                            if (envId !== null) void loadSessions(envId, loadGeneration);
-                          }}
-                          testID="settings-sessions-refresh"
-                        />
-                      }
-                    >
-                      <If when={sessionsError() !== null || sessionsSuccess() !== null}>
-                        <View class="gap-2 border-b border-border/50 px-3.5 py-2.5">
-                          <UiErrorBanner message={sessionsError()} />
-                          <UiErrorBanner message={sessionsSuccess()} tone="success" />
-                        </View>
-                      </If>
-                      <If
-                        when={sessions().length > 0}
-                        else={
-                          <View class="px-3.5 py-3">
-                            <Text class="text-xs text-muted-foreground">
-                              {sessionsLoading()
-                                ? "Loading authorized sessions…"
-                                : "No authorized sessions returned by this server."}
-                            </Text>
-                          </View>
+                        action={
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            label={sessionsLoading() ? "Refreshing…" : "Refresh"}
+                            disabled={sessionsLoading()}
+                            leading={sessionsLoading() ? <Spinner class="size-3.5" /> : undefined}
+                            onPress={() => {
+                              const envId = activeEnvironmentId();
+                              if (envId !== null) void loadSessions(envId, loadGeneration);
+                            }}
+                            testID="settings-sessions-refresh"
+                          />
                         }
                       >
-                        <Each of={sessions()} key={(entry) => entry.sessionId}>
-                          {(entry) => (
-                            <View class="flex-row items-center justify-between gap-3 border-b border-border/50 px-3.5 py-3 last:border-b-0">
-                              <View class="flex-1 min-w-0 gap-1">
-                                <View class="flex-row flex-wrap items-center gap-1.5">
-                                  <Text class="text-sm font-medium text-foreground truncate">
-                                    {entry().label}
-                                  </Text>
-                                  <UiBadge
-                                    label={entry().revokedAt !== null ? "Revoked" : "Active"}
-                                    tone={entry().revokedAt !== null ? "neutral" : "success"}
-                                  />
-                                  <If when={activeEnvironment()?.sessionId === entry().sessionId}>
-                                    <UiBadge label="This device" tone="accent" />
-                                  </If>
-                                </View>
-                                <Text class="text-xs text-muted-foreground">
-                                  {`Max permission: ${runtimeModeLabel(entry().maxRuntimeMode)}`}
-                                </Text>
-                                <Text class="text-xs text-muted-foreground">
-                                  {`Created: ${formatTimestamp(entry().createdAt)} · Last seen: ${
-                                    entry().lastSeenAt !== null
-                                      ? formatTimestamp(entry().lastSeenAt)
-                                      : "Never"
-                                  }`}
-                                </Text>
-                                <If when={entry().scopes.length > 0}>
-                                  <Text class="text-xs font-mono text-muted-foreground truncate">
-                                    {entry().scopes.join(", ")}
-                                  </Text>
+                        <If when={sessionsError() !== null || sessionsSuccess() !== null}>
+                          <View class="gap-2 border-b border-border/60 px-6 py-3">
+                            <ToneAlert message={sessionsError()} />
+                            <ToneAlert message={sessionsSuccess()} tone="success" />
+                          </View>
+                        </If>
+                        <If
+                          when={sessions().length > 0}
+                          else={
+                            <CardContent class="py-6">
+                              <Text class="text-sm text-muted-foreground">
+                                {sessionsLoading()
+                                  ? "Loading authorized sessions…"
+                                  : "No authorized sessions returned by this server."}
+                              </Text>
+                            </CardContent>
+                          }
+                        >
+                          <Each of={sessions()} key={(entry) => entry.sessionId}>
+                            {(entry, index) => (
+                              <View>
+                                <If when={index() > 0}>
+                                  <Separator />
                                 </If>
+                                <View class="flex-row items-center justify-between gap-4 px-6 py-4">
+                                  <View class="flex-1 min-w-0 gap-1">
+                                    <View class="flex-row flex-wrap items-center gap-2">
+                                      <Text class="text-sm font-medium text-foreground truncate">
+                                        {entry().label}
+                                      </Text>
+                                      <Badge
+                                        label={entry().revokedAt !== null ? "Revoked" : "Active"}
+                                        variant={entry().revokedAt !== null ? "secondary" : "outline"}
+                                        class={entry().revokedAt !== null ? undefined : badgeToneClass("success")}
+                                      />
+                                      <If when={activeEnvironment()?.sessionId === entry().sessionId}>
+                                        <Badge label="This device" variant="default" />
+                                      </If>
+                                    </View>
+                                    <Text class="text-xs text-muted-foreground">
+                                      {`Max permission: ${runtimeModeLabel(entry().maxRuntimeMode)}`}
+                                    </Text>
+                                    <Text class="text-xs text-muted-foreground">
+                                      {`Created: ${formatTimestamp(entry().createdAt)} · Last seen: ${
+                                        entry().lastSeenAt !== null
+                                          ? formatTimestamp(entry().lastSeenAt)
+                                          : "Never"
+                                      }`}
+                                    </Text>
+                                    <If when={entry().scopes.length > 0}>
+                                      <Text class="truncate font-mono text-xs text-muted-foreground">
+                                        {entry().scopes.join(", ")}
+                                      </Text>
+                                    </If>
+                                  </View>
+                                  <Button
+                                    size="sm"
+                                    variant="destructive"
+                                    label={
+                                      revokingSessionId() === entry().sessionId ? "Revoking…" : "Revoke"
+                                    }
+                                    disabled={
+                                      revokingSessionId() !== null || entry().revokedAt !== null
+                                    }
+                                    leading={
+                                      revokingSessionId() === entry().sessionId ? (
+                                        <Spinner class="size-3.5" />
+                                      ) : undefined
+                                    }
+                                    onPress={() => void revokeSession(entry())}
+                                    testID={`settings-session-revoke-${entry().sessionId}`}
+                                  />
+                                </View>
                               </View>
-                              <UiButton
-                                size="xs"
-                                variant="danger"
-                                label={
-                                  revokingSessionId() === entry().sessionId ? "Revoking…" : "Revoke"
-                                }
-                                busy={revokingSessionId() === entry().sessionId}
-                                disabled={
-                                  revokingSessionId() !== null || entry().revokedAt !== null
-                                }
-                                onPress={() => void revokeSession(entry())}
-                                testID={`settings-session-revoke-${entry().sessionId}`}
-                              />
-                            </View>
-                          )}
-                        </Each>
-                      </If>
-                    </SettingsGroup>
+                            )}
+                          </Each>
+                        </If>
+                      </SettingsGroup>
                     </TargetAnchor>
                   </View>
                 </If>
@@ -3480,8 +3558,8 @@ export function SettingsDialog(props: SettingsDialogProps) {
                   else={<NoServerNotice onOpenPairing={props.onOpenPairing ? openPairing : undefined} />}
                 >
                   <View class="gap-5">
-                    <UiErrorBanner message={tasksError()} />
-                    <UiErrorBanner message={tasksSuccess()} tone="success" />
+                    <ToneAlert message={tasksError()} />
+                    <ToneAlert message={tasksSuccess()} tone="success" />
 
                     <TargetAnchor
                       id="scheduled-tasks"
@@ -3492,291 +3570,276 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         label={`Tasks (${scheduledTasks().length})`}
                         description="Enable, trigger immediately, or delete scheduled prompts."
                       >
-                      <If
-                        when={scheduledTasks().length > 0}
-                        else={
-                          <View class="px-3.5 py-3">
-                            <Text class="text-xs text-muted-foreground">
-                              {tasksLoading()
-                                ? "Loading scheduled tasks…"
-                                : "No scheduled tasks yet. Create one below."}
-                            </Text>
-                          </View>
-                        }
-                      >
-                        <Each of={scheduledTasks()} key={(task) => task.id}>
-                          {(task) => (
-                            <View class="gap-2 border-b border-border/50 px-3.5 py-3 last:border-b-0">
-                              <View class="flex-row items-start justify-between gap-3">
-                                <View class="flex-1 min-w-0 gap-1">
-                                  <View class="flex-row flex-wrap items-center gap-1.5">
-                                    <Text class="text-sm font-medium text-foreground truncate">
-                                      {task().name}
-                                    </Text>
-                                    <UiBadge
-                                      label={projectTitleFor(task().projectId)}
-                                      tone="neutral"
-                                    />
-                                    <If when={task().cronExpression}>
-                                      {(cron) => (
-                                        <UiBadge label={cron()} tone="info" mono />
-                                      )}
-                                    </If>
-                                    <If when={!task().cronExpression}>
-                                      <If when={task().runAt}>
-                                        {(runAt) => (
-                                          <UiBadge
-                                            label={`At ${formatTimestamp(runAt())}`}
-                                            tone="info"
-                                          />
+                        <If
+                          when={scheduledTasks().length > 0}
+                          else={
+                            <CardContent class="py-6">
+                              <Text class="text-sm text-muted-foreground">
+                                {tasksLoading()
+                                  ? "Loading scheduled tasks…"
+                                  : "No scheduled tasks yet. Create one below."}
+                              </Text>
+                            </CardContent>
+                          }
+                        >
+                          <Each of={scheduledTasks()} key={(task) => task.id}>
+                            {(task, index) => (
+                              <View>
+                                <If when={index() > 0}>
+                                  <Separator />
+                                </If>
+                                <View class="gap-3 px-6 py-4">
+                                  <View class="flex-row items-start justify-between gap-4">
+                                    <View class="flex-1 min-w-0 gap-1.5">
+                                      <View class="flex-row flex-wrap items-center gap-2">
+                                        <Text class="text-sm font-medium text-foreground truncate">
+                                          {task().name}
+                                        </Text>
+                                        <Badge
+                                          label={projectTitleFor(task().projectId)}
+                                          variant="secondary"
+                                        />
+                                        <If when={task().cronExpression}>
+                                          {(cron) => (
+                                            <Badge
+                                              label={cron()}
+                                              variant="outline"
+                                              class={`font-mono ${badgeToneClass("info")}`}
+                                            />
+                                          )}
+                                        </If>
+                                        <If when={!task().cronExpression}>
+                                          <If when={task().runAt}>
+                                            {(runAt) => (
+                                              <Badge
+                                                label={`At ${formatTimestamp(runAt())}`}
+                                                variant="outline"
+                                                class={badgeToneClass("info")}
+                                              />
+                                            )}
+                                          </If>
+                                        </If>
+                                        <Badge
+                                          label={threadStrategyBadgeLabel(task().threadStrategy)}
+                                          variant="secondary"
+                                        />
+                                        <If when={task().runtimeMode}>
+                                          {(mode) => (
+                                            <Badge
+                                              label={mode()}
+                                              variant="secondary"
+                                              class="font-mono"
+                                            />
+                                          )}
+                                        </If>
+                                        <If when={task().workspaceMode}>
+                                          {(mode) => (
+                                            <Badge
+                                              label={mode()}
+                                              variant="secondary"
+                                              class="font-mono"
+                                            />
+                                          )}
+                                        </If>
+                                      </View>
+                                      <Text class="text-sm text-foreground/90 select-text">
+                                        {task().prompt}
+                                      </Text>
+                                      <Text class="text-xs text-muted-foreground">
+                                        {`Last run: ${formatTimestamp(task().lastRunAt)} · Next run: ${formatTimestamp(task().nextRunAt)}`}
+                                      </Text>
+                                      <If when={task().lastError}>
+                                        {(err) => (
+                                          <Text class="text-xs text-destructive select-text">
+                                            {`Last error: ${err()}`}
+                                          </Text>
                                         )}
                                       </If>
-                                    </If>
-                                    <UiBadge
-                                      label={threadStrategyBadgeLabel(task().threadStrategy)}
-                                      tone="neutral"
-                                    />
-                                    <If when={task().runtimeMode}>
-                                      {(mode) => (
-                                        <UiBadge label={mode()} tone="neutral" mono />
-                                      )}
-                                    </If>
-                                    <If when={task().workspaceMode}>
-                                      {(mode) => (
-                                        <UiBadge label={mode()} tone="neutral" mono />
-                                      )}
-                                    </If>
+                                    </View>
+                                    <View class="shrink-0 flex-row items-center gap-2">
+                                      <Button
+                                        size="icon-sm"
+                                        variant={editingTaskId() === task().id ? "secondary" : "ghost"}
+                                        icon="square-pen"
+                                        accessibilityLabel={`Edit ${task().name}`}
+                                        onPress={() => toggleEditTask(task())}
+                                        testID={`schedule-edit-${task().id}`}
+                                      />
+                                      <SettingsSwitch
+                                        checked={task().enabled}
+                                        onChange={(checked) => void toggleScheduledTask(task(), checked)}
+                                        accessibilityLabel={`Toggle ${task().name}`}
+                                        testID={`settings-task-toggle-${task().id}`}
+                                      />
+                                    </View>
                                   </View>
-                                  <Text class="text-xs text-foreground/90 select-text">
-                                    {task().prompt}
-                                  </Text>
-                                  <Text class="text-xs text-muted-foreground">
-                                    {`Last run: ${formatTimestamp(task().lastRunAt)} · Next run: ${formatTimestamp(task().nextRunAt)}`}
-                                  </Text>
-                                  <If when={task().lastError}>
-                                    {(err) => (
-                                      <Text class="text-xs text-red-700 dark:text-red-300 select-text">
-                                        {`Last error: ${err()}`}
-                                      </Text>
-                                    )}
+
+                                  <View class="flex-row items-center gap-2">
+                                    <Button
+                                      size="sm"
+                                      variant="outline"
+                                      label={taskRunningId() === task().id ? "Running…" : "Run now"}
+                                      disabled={taskRunningId() !== null}
+                                      leading={
+                                        taskRunningId() === task().id ? (
+                                          <Spinner class="size-3.5" />
+                                        ) : undefined
+                                      }
+                                      onPress={() => void runTaskNow(task())}
+                                      testID={`settings-task-run-${task().id}`}
+                                    />
+                                    <Button
+                                      size="sm"
+                                      variant="destructive"
+                                      label={taskBusyId() === task().id ? "Deleting…" : "Delete"}
+                                      disabled={taskBusyId() !== null}
+                                      leading={
+                                        taskBusyId() === task().id ? (
+                                          <Spinner class="size-3.5" />
+                                        ) : undefined
+                                      }
+                                      onPress={() => void removeScheduledTask(task())}
+                                      testID={`settings-task-delete-${task().id}`}
+                                    />
+                                  </View>
+
+                                  <If when={editingTaskId() === task().id}>
+                                    <View class="mt-1 gap-3 rounded-lg border border-border bg-muted/30 p-4">
+                                      <View class="flex-row flex-wrap items-start gap-3">
+                                        <View class="flex-1 min-w-0 gap-1.5">
+                                          <FieldLabel label="Task name" />
+                                          <Input
+                                            value={editTaskName()}
+                                            onChange={({ value }) => editTaskName.set(value)}
+                                            placeholder="e.g. Daily repo triage"
+                                            testID={`schedule-edit-name-${task().id}`}
+                                          />
+                                        </View>
+                                        <View class="gap-1.5">
+                                          <FieldLabel label="Schedule mode" />
+                                          <Select
+                                            items={SCHEDULE_KIND_ITEMS}
+                                            value={editTaskScheduleKind()}
+                                            onValueChange={({ value }) => {
+                                              if (value === "cron" || value === "one-shot") {
+                                                editTaskScheduleKind.set(value);
+                                              }
+                                            }}
+                                            accessibilityLabel="Edit schedule mode"
+                                            class="w-[172px]"
+                                          />
+                                        </View>
+                                      </View>
+
+                                      <View class="gap-1.5">
+                                        <FieldLabel
+                                          label={
+                                            editTaskScheduleKind() === "cron"
+                                              ? "Cron expression"
+                                              : "Run at (ISO timestamp)"
+                                          }
+                                        />
+                                        <Input
+                                          value={editTaskScheduleValue()}
+                                          onChange={({ value }) => editTaskScheduleValue.set(value)}
+                                          placeholder={
+                                            editTaskScheduleKind() === "cron"
+                                              ? "0 9 * * *"
+                                              : "2026-12-24T09:00:00Z"
+                                          }
+                                          class="font-mono"
+                                          testID={`schedule-edit-value-${task().id}`}
+                                        />
+                                      </View>
+
+                                      <View class="flex-row flex-wrap items-start gap-3">
+                                        <View class="gap-1.5">
+                                          <FieldLabel label="Thread strategy" />
+                                          <Select
+                                            items={SCHEDULED_THREAD_STRATEGY_ITEMS}
+                                            value={editTaskThreadStrategy()}
+                                            onValueChange={({ value }) => {
+                                              if (value === "reuse" || value === "new_thread") {
+                                                editTaskThreadStrategy.set(value);
+                                              }
+                                            }}
+                                            accessibilityLabel="Edit thread strategy"
+                                            class="w-[180px]"
+                                          />
+                                        </View>
+                                        <View class="gap-1.5">
+                                          <FieldLabel label="Runtime mode" />
+                                          <Select
+                                            items={OPTIONAL_RUNTIME_MODE_ITEMS}
+                                            value={editTaskRuntimeMode() ?? DEFAULT_OVERRIDE_VALUE}
+                                            onValueChange={({ value }) => {
+                                              if (value === null || value === DEFAULT_OVERRIDE_VALUE) {
+                                                editTaskRuntimeMode.set(null);
+                                              } else if (RUNTIME_MODES.includes(value as RuntimeMode)) {
+                                                editTaskRuntimeMode.set(value as RuntimeMode);
+                                              }
+                                            }}
+                                            accessibilityLabel="Edit runtime mode"
+                                            class="w-[196px]"
+                                          />
+                                        </View>
+                                        <View class="gap-1.5">
+                                          <FieldLabel label="Workspace mode" />
+                                          <Select
+                                            items={OPTIONAL_WORKSPACE_MODE_ITEMS}
+                                            value={editTaskWorkspaceMode() ?? DEFAULT_OVERRIDE_VALUE}
+                                            onValueChange={({ value }) => {
+                                              if (value === null || value === DEFAULT_OVERRIDE_VALUE) {
+                                                editTaskWorkspaceMode.set(null);
+                                              } else if (
+                                                WORKSPACE_MODES.includes(value as WorkspaceMode)
+                                              ) {
+                                                editTaskWorkspaceMode.set(value as WorkspaceMode);
+                                              }
+                                            }}
+                                            accessibilityLabel="Edit workspace mode"
+                                            class="w-[196px]"
+                                          />
+                                        </View>
+                                      </View>
+
+                                      <View class="gap-1.5">
+                                        <FieldLabel label="Prompt" />
+                                        <Textarea
+                                          value={editTaskPrompt()}
+                                          onChange={({ value }) => editTaskPrompt.set(value)}
+                                          placeholder="Summarize failing checks and open PRs…"
+                                          class="min-h-[84px]"
+                                          testID={`schedule-edit-prompt-${task().id}`}
+                                        />
+                                      </View>
+
+                                      <View class="flex-row items-center justify-end gap-2 pt-1">
+                                        <Button
+                                          size="default"
+                                          variant="ghost"
+                                          label="Cancel"
+                                          disabled={editTaskSaving()}
+                                          onPress={() => editingTaskId.set(null)}
+                                        />
+                                        <Button
+                                          size="default"
+                                          variant="default"
+                                          label={editTaskSaving() ? "Saving…" : "Save changes"}
+                                          disabled={editTaskSaving()}
+                                          leading={editTaskSaving() ? <Spinner class="size-3.5" /> : undefined}
+                                          onPress={() => void saveEditTask(task())}
+                                          testID={`schedule-edit-save-${task().id}`}
+                                        />
+                                      </View>
+                                    </View>
                                   </If>
                                 </View>
-                                <View class="shrink-0 flex-row items-center gap-2">
-                                  <UiIconButton
-                                    icon="pencil"
-                                    size="xs"
-                                    active={editingTaskId() === task().id}
-                                    accessibilityLabel={`Edit ${task().name}`}
-                                    onPress={() => toggleEditTask(task())}
-                                    testID={`schedule-edit-${task().id}`}
-                                  />
-                                  <SettingsSwitch
-                                    checked={task().enabled}
-                                    onChange={(checked) => void toggleScheduledTask(task(), checked)}
-                                    accessibilityLabel={`Toggle ${task().name}`}
-                                    testID={`settings-task-toggle-${task().id}`}
-                                  />
-                                </View>
                               </View>
-
-                              <View class="flex-row items-center gap-2">
-                                <UiButton
-                                  size="xs"
-                                  variant="secondary"
-                                  label={taskRunningId() === task().id ? "Running…" : "Run now"}
-                                  busy={taskRunningId() === task().id}
-                                  disabled={taskRunningId() !== null}
-                                  onPress={() => void runTaskNow(task())}
-                                  testID={`settings-task-run-${task().id}`}
-                                />
-                                <UiButton
-                                  size="xs"
-                                  variant="danger"
-                                  label={taskBusyId() === task().id ? "Deleting…" : "Delete"}
-                                  busy={taskBusyId() === task().id}
-                                  disabled={taskBusyId() !== null}
-                                  onPress={() => void removeScheduledTask(task())}
-                                  testID={`settings-task-delete-${task().id}`}
-                                />
-                              </View>
-
-                              <If when={editingTaskId() === task().id}>
-                                <View class="mt-1 gap-2.5 rounded-lg border border-border/70 bg-muted/25 p-3">
-                                  <View class="flex-row flex-wrap items-start gap-2.5">
-                                    <View class="flex-1 min-w-0">
-                                      <SettingsField
-                                        label="Task name"
-                                        value={editTaskName()}
-                                        onChange={editTaskName.set}
-                                        placeholder="e.g. Daily repo triage"
-                                        testID={`schedule-edit-name-${task().id}`}
-                                      />
-                                    </View>
-                                    <View class="gap-1">
-                                      <Text class="text-xs font-medium text-muted-foreground">
-                                        Schedule mode
-                                      </Text>
-                                      <Select
-                                        items={SCHEDULE_KIND_ITEMS}
-                                        value={editTaskScheduleKind()}
-                                        onChange={({ value }) => {
-                                          if (value === "cron" || value === "one-shot") {
-                                            editTaskScheduleKind.set(value);
-                                          }
-                                        }}
-                                        accessibilityLabel="Edit schedule mode"
-                                        trigger={
-                                          <SelectTrigger
-                                            label={
-                                              editTaskScheduleKind() === "cron"
-                                                ? "Cron expression"
-                                                : "One-shot ISO"
-                                            }
-                                            minWidth={140}
-                                            maxWidth={176}
-                                          />
-                                        }
-                                        popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
-                                        itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
-                                      />
-                                    </View>
-                                  </View>
-
-                                  <SettingsField
-                                    label={
-                                      editTaskScheduleKind() === "cron"
-                                        ? "Cron expression"
-                                        : "Run at (ISO timestamp)"
-                                    }
-                                    value={editTaskScheduleValue()}
-                                    onChange={editTaskScheduleValue.set}
-                                    placeholder={
-                                      editTaskScheduleKind() === "cron"
-                                        ? "0 9 * * *"
-                                        : "2026-12-24T09:00:00Z"
-                                    }
-                                    mono
-                                    testID={`schedule-edit-value-${task().id}`}
-                                  />
-
-                                  <View class="flex-row flex-wrap items-start gap-2.5">
-                                    <View class="gap-1">
-                                      <Text class="text-xs font-medium text-muted-foreground">
-                                        Thread strategy
-                                      </Text>
-                                      <Select
-                                        items={SCHEDULED_THREAD_STRATEGY_ITEMS}
-                                        value={editTaskThreadStrategy()}
-                                        onChange={({ value }) => {
-                                          if (value === "reuse" || value === "new_thread") {
-                                            editTaskThreadStrategy.set(value);
-                                          }
-                                        }}
-                                        accessibilityLabel="Edit thread strategy"
-                                        trigger={
-                                          <SelectTrigger
-                                            label={threadStrategyLabel(editTaskThreadStrategy())}
-                                            minWidth={148}
-                                            maxWidth={190}
-                                          />
-                                        }
-                                        popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
-                                        itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
-                                      />
-                                    </View>
-                                    <View class="gap-1">
-                                      <Text class="text-xs font-medium text-muted-foreground">
-                                        Runtime mode
-                                      </Text>
-                                      <Select
-                                        items={OPTIONAL_RUNTIME_MODE_ITEMS}
-                                        value={editTaskRuntimeMode() ?? DEFAULT_OVERRIDE_VALUE}
-                                        onChange={({ value }) => {
-                                          if (value === null || value === DEFAULT_OVERRIDE_VALUE) {
-                                            editTaskRuntimeMode.set(null);
-                                          } else if (RUNTIME_MODES.includes(value as RuntimeMode)) {
-                                            editTaskRuntimeMode.set(value as RuntimeMode);
-                                          }
-                                        }}
-                                        accessibilityLabel="Edit runtime mode"
-                                        trigger={
-                                          <SelectTrigger
-                                            label={optionalRuntimeModeLabel(editTaskRuntimeMode())}
-                                            minWidth={148}
-                                            maxWidth={210}
-                                          />
-                                        }
-                                        popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
-                                        itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
-                                      />
-                                    </View>
-                                    <View class="gap-1">
-                                      <Text class="text-xs font-medium text-muted-foreground">
-                                        Workspace mode
-                                      </Text>
-                                      <Select
-                                        items={OPTIONAL_WORKSPACE_MODE_ITEMS}
-                                        value={editTaskWorkspaceMode() ?? DEFAULT_OVERRIDE_VALUE}
-                                        onChange={({ value }) => {
-                                          if (value === null || value === DEFAULT_OVERRIDE_VALUE) {
-                                            editTaskWorkspaceMode.set(null);
-                                          } else if (
-                                            WORKSPACE_MODES.includes(value as WorkspaceMode)
-                                          ) {
-                                            editTaskWorkspaceMode.set(value as WorkspaceMode);
-                                          }
-                                        }}
-                                        accessibilityLabel="Edit workspace mode"
-                                        trigger={
-                                          <SelectTrigger
-                                            label={optionalWorkspaceModeLabel(
-                                              editTaskWorkspaceMode(),
-                                            )}
-                                            minWidth={148}
-                                            maxWidth={210}
-                                          />
-                                        }
-                                        popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
-                                        itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
-                                      />
-                                    </View>
-                                  </View>
-
-                                  <SettingsField
-                                    label="Prompt"
-                                    value={editTaskPrompt()}
-                                    onChange={editTaskPrompt.set}
-                                    placeholder="Summarize failing checks and open PRs…"
-                                    multiline
-                                    minHeight={72}
-                                    testID={`schedule-edit-prompt-${task().id}`}
-                                  />
-
-                                  <View class="flex-row items-center justify-end gap-2 pt-0.5">
-                                    <UiButton
-                                      size="xs"
-                                      variant="ghost"
-                                      label="Cancel"
-                                      disabled={editTaskSaving()}
-                                      onPress={() => editingTaskId.set(null)}
-                                    />
-                                    <UiButton
-                                      size="xs"
-                                      variant="primary"
-                                      label={editTaskSaving() ? "Saving…" : "Save changes"}
-                                      busy={editTaskSaving()}
-                                      disabled={editTaskSaving()}
-                                      onPress={() => void saveEditTask(task())}
-                                      testID={`schedule-edit-save-${task().id}`}
-                                    />
-                                  </View>
-                                </View>
-                              </If>
-                            </View>
-                          )}
-                        </Each>
-                      </If>
-                    </SettingsGroup>
+                            )}
+                          </Each>
+                        </If>
+                      </SettingsGroup>
                     </TargetAnchor>
 
                     <TargetAnchor
@@ -3788,223 +3851,182 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         label="New Scheduled Task"
                         description="Schedule a prompt using a cron expression or a single ISO timestamp."
                       >
-                      <SettingsRow
-                        title="Project"
-                        description="Project context for the scheduled run."
-                        control={
-                          <Select
-                            items={projectItems()}
-                            value={taskNewProjectId()}
-                            onChange={({ value }) => taskNewProjectId.set(value)}
-                            disabled={projectItems().length === 0}
-                            accessibilityLabel="Task project"
-                            testID="settings-task-new-project"
-                            trigger={
-                              <SelectTrigger
-                                label={selectedProjectLabel()}
-                                minWidth={160}
-                                maxWidth={220}
-                              />
-                            }
-                            popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
-                            itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
-                          />
-                        }
-                      />
-                      <SettingsRow
-                        title="Task name"
-                        description="Shown in the task list and notifications."
-                        control={
-                          <SettingsShortInput
-                            value={taskNewName()}
-                            onChange={taskNewName.set}
-                            placeholder="e.g. Daily repo triage"
-                            testID="settings-task-new-name"
-                            width={240}
-                          />
-                        }
-                      />
-                      <SettingsRow
-                        title="Schedule mode"
-                        description="Choose a recurring cron expression or a one-shot timestamp."
-                        control={
-                          <Select
-                            items={SCHEDULE_KIND_ITEMS}
-                            value={taskNewScheduleKind()}
-                            onChange={({ value }) => {
-                              if (value === "cron" || value === "one-shot") {
-                                taskNewScheduleKind.set(value);
-                              }
-                            }}
-                            accessibilityLabel="Schedule mode"
-                            testID="settings-task-new-schedule-kind"
-                            trigger={
-                              <SelectTrigger
-                                label={
-                                  taskNewScheduleKind() === "cron"
-                                    ? "Cron expression"
-                                    : "One-shot ISO"
-                                }
-                                minWidth={148}
-                                maxWidth={180}
-                              />
-                            }
-                            popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
-                            itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
-                          />
-                        }
-                      />
-                      <SettingsRow
-                        title={
-                          taskNewScheduleKind() === "cron"
-                            ? "Cron expression"
-                            : "Run at (ISO timestamp)"
-                        }
-                        description={
-                          taskNewScheduleKind() === "cron"
-                            ? "Five-field cron expression in UTC."
-                            : "ISO-8601 timestamp for the one-shot run."
-                        }
-                        control={
-                          <SettingsShortInput
-                            value={taskNewScheduleValue()}
-                            onChange={taskNewScheduleValue.set}
-                            placeholder={
-                              taskNewScheduleKind() === "cron"
-                                ? "0 9 * * *"
-                                : "2026-12-24T09:00:00Z"
-                            }
-                            testID="settings-task-new-schedule-value"
-                            width={220}
-                            mono
-                          />
-                        }
-                      />
-                      <SettingsRow
-                        title="Thread strategy"
-                        description="Reuse the same thread across runs or create a fresh thread each time."
-                        control={
-                          <Select
-                            items={SCHEDULED_THREAD_STRATEGY_ITEMS}
-                            value={taskNewThreadStrategy()}
-                            onChange={({ value }) => {
-                              if (value === "reuse" || value === "new_thread") {
-                                taskNewThreadStrategy.set(value);
-                              }
-                            }}
-                            accessibilityLabel="Task thread strategy"
-                            testID="settings-task-new-thread-strategy"
-                            trigger={
-                              <SelectTrigger
-                                label={threadStrategyLabel(taskNewThreadStrategy())}
-                                minWidth={160}
-                                maxWidth={220}
-                              />
-                            }
-                            popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
-                            itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
-                          />
-                        }
-                      />
-                      <SettingsRow
-                        targetId="scheduled-task-runtime-mode"
-                        scope="project-or-environment"
-                        showScopeBadge
-                        highlighted={highlightedTargetId() === "scheduled-task-runtime-mode"}
-                        onTargetRef={registerTargetRef}
-                        title="Runtime mode"
-                        description="Optional permission mode override for scheduled runs."
-                        control={
-                          <Select
-                            items={OPTIONAL_RUNTIME_MODE_ITEMS}
-                            value={taskNewRuntimeMode() ?? DEFAULT_OVERRIDE_VALUE}
-                            onChange={({ value }) => {
-                              if (value === null || value === DEFAULT_OVERRIDE_VALUE) {
-                                taskNewRuntimeMode.set(null);
-                              } else if (RUNTIME_MODES.includes(value as RuntimeMode)) {
-                                taskNewRuntimeMode.set(value as RuntimeMode);
-                              }
-                            }}
-                            accessibilityLabel="Task runtime mode"
-                            testID="settings-task-new-runtime-mode"
-                            trigger={
-                              <SelectTrigger
-                                label={optionalRuntimeModeLabel(taskNewRuntimeMode())}
-                                minWidth={160}
-                                maxWidth={220}
-                              />
-                            }
-                            popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
-                            itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
-                          />
-                        }
-                      />
-                      <SettingsRow
-                        targetId="scheduled-task-workspace-mode"
-                        scope="project-or-environment"
-                        showScopeBadge
-                        highlighted={highlightedTargetId() === "scheduled-task-workspace-mode"}
-                        onTargetRef={registerTargetRef}
-                        title="Workspace mode"
-                        description="Optional workspace isolation override for scheduled runs."
-                        control={
-                          <Select
-                            items={OPTIONAL_WORKSPACE_MODE_ITEMS}
-                            value={taskNewWorkspaceMode() ?? DEFAULT_OVERRIDE_VALUE}
-                            onChange={({ value }) => {
-                              if (value === null || value === DEFAULT_OVERRIDE_VALUE) {
-                                taskNewWorkspaceMode.set(null);
-                              } else if (WORKSPACE_MODES.includes(value as WorkspaceMode)) {
-                                taskNewWorkspaceMode.set(value as WorkspaceMode);
-                              }
-                            }}
-                            accessibilityLabel="Task workspace mode"
-                            testID="settings-task-new-workspace-mode"
-                            trigger={
-                              <SelectTrigger
-                                label={optionalWorkspaceModeLabel(taskNewWorkspaceMode())}
-                                minWidth={160}
-                                maxWidth={220}
-                              />
-                            }
-                            popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
-                            itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
-                          />
-                        }
-                      />
-                      <SettingsRow
-                        targetId="scheduled-task-prompt"
-                        scope="environment"
-                        showScopeBadge={scopedProject() !== null}
-                        highlighted={highlightedTargetId() === "scheduled-task-prompt"}
-                        onTargetRef={registerTargetRef}
-                        title="Prompt"
-                        description="What the agent should do when the task runs."
-                      >
-                        <View class="gap-2">
-                          <SettingsField
-                            onInputRef={(el) => registerControlRef("scheduled-task-prompt", el)}
-                            value={taskNewPrompt()}
-                            onChange={taskNewPrompt.set}
-                            placeholder="Summarize failing checks and open PRs…"
-                            multiline
-                            minHeight={72}
-                            testID="settings-task-new-prompt"
-                          />
-                          <View class="flex-row items-center justify-end gap-2">
-                            <UiButton
-                              variant="primary"
-                              size="xs"
-                              label={taskCreating() ? "Creating…" : "Create task"}
-                              busy={taskCreating()}
-                              disabled={taskCreating()}
-                              onPress={() => void createTask()}
-                              testID="settings-task-create"
+                        <SettingsRow
+                          title="Project"
+                          description="Project context for the scheduled run."
+                          control={
+                            <Select
+                              items={projectItems()}
+                              value={taskNewProjectId()}
+                              onValueChange={({ value }) => taskNewProjectId.set(value)}
+                              disabled={projectItems().length === 0}
+                              placeholder={selectedProjectLabel()}
+                              accessibilityLabel="Task project"
+                              testID="settings-task-new-project"
+                              class="w-[220px]"
                             />
+                          }
+                        />
+                        <SettingsRow
+                          title="Task name"
+                          description="Shown in the task list and notifications."
+                          control={
+                            <View style={{ width: 248 }}>
+                              <Input
+                                value={taskNewName()}
+                                onChange={({ value }) => taskNewName.set(value)}
+                                placeholder="e.g. Daily repo triage"
+                                testID="settings-task-new-name"
+                              />
+                            </View>
+                          }
+                        />
+                        <SettingsRow
+                          title="Schedule mode"
+                          description="Choose a recurring cron expression or a one-shot timestamp."
+                          control={
+                            <Select
+                              items={SCHEDULE_KIND_ITEMS}
+                              value={taskNewScheduleKind()}
+                              onValueChange={({ value }) => {
+                                if (value === "cron" || value === "one-shot") {
+                                  taskNewScheduleKind.set(value);
+                                }
+                              }}
+                              accessibilityLabel="Schedule mode"
+                              testID="settings-task-new-schedule-kind"
+                              class="w-[180px]"
+                            />
+                          }
+                        />
+                        <SettingsRow
+                          title={
+                            taskNewScheduleKind() === "cron"
+                              ? "Cron expression"
+                              : "Run at (ISO timestamp)"
+                          }
+                          description={
+                            taskNewScheduleKind() === "cron"
+                              ? "Five-field cron expression in UTC."
+                              : "ISO-8601 timestamp for the one-shot run."
+                          }
+                          control={
+                            <View style={{ width: 228 }}>
+                              <Input
+                                value={taskNewScheduleValue()}
+                                onChange={({ value }) => taskNewScheduleValue.set(value)}
+                                placeholder={
+                                  taskNewScheduleKind() === "cron"
+                                    ? "0 9 * * *"
+                                    : "2026-12-24T09:00:00Z"
+                                }
+                                class="font-mono"
+                                testID="settings-task-new-schedule-value"
+                              />
+                            </View>
+                          }
+                        />
+                        <SettingsRow
+                          title="Thread strategy"
+                          description="Reuse the same thread across runs or create a fresh thread each time."
+                          control={
+                            <Select
+                              items={SCHEDULED_THREAD_STRATEGY_ITEMS}
+                              value={taskNewThreadStrategy()}
+                              onValueChange={({ value }) => {
+                                if (value === "reuse" || value === "new_thread") {
+                                  taskNewThreadStrategy.set(value);
+                                }
+                              }}
+                              accessibilityLabel="Task thread strategy"
+                              testID="settings-task-new-thread-strategy"
+                              class="w-[220px]"
+                            />
+                          }
+                        />
+                        <SettingsRow
+                          targetId="scheduled-task-runtime-mode"
+                          scope="project-or-environment"
+                          showScopeBadge
+                          highlighted={highlightedTargetId() === "scheduled-task-runtime-mode"}
+                          onTargetRef={registerTargetRef}
+                          title="Runtime mode"
+                          description="Optional permission mode override for scheduled runs."
+                          control={
+                            <Select
+                              items={OPTIONAL_RUNTIME_MODE_ITEMS}
+                              value={taskNewRuntimeMode() ?? DEFAULT_OVERRIDE_VALUE}
+                              onValueChange={({ value }) => {
+                                if (value === null || value === DEFAULT_OVERRIDE_VALUE) {
+                                  taskNewRuntimeMode.set(null);
+                                } else if (RUNTIME_MODES.includes(value as RuntimeMode)) {
+                                  taskNewRuntimeMode.set(value as RuntimeMode);
+                                }
+                              }}
+                              accessibilityLabel="Task runtime mode"
+                              testID="settings-task-new-runtime-mode"
+                              class="w-[220px]"
+                            />
+                          }
+                        />
+                        <SettingsRow
+                          targetId="scheduled-task-workspace-mode"
+                          scope="project-or-environment"
+                          showScopeBadge
+                          highlighted={highlightedTargetId() === "scheduled-task-workspace-mode"}
+                          onTargetRef={registerTargetRef}
+                          title="Workspace mode"
+                          description="Optional workspace isolation override for scheduled runs."
+                          control={
+                            <Select
+                              items={OPTIONAL_WORKSPACE_MODE_ITEMS}
+                              value={taskNewWorkspaceMode() ?? DEFAULT_OVERRIDE_VALUE}
+                              onValueChange={({ value }) => {
+                                if (value === null || value === DEFAULT_OVERRIDE_VALUE) {
+                                  taskNewWorkspaceMode.set(null);
+                                } else if (WORKSPACE_MODES.includes(value as WorkspaceMode)) {
+                                  taskNewWorkspaceMode.set(value as WorkspaceMode);
+                                }
+                              }}
+                              accessibilityLabel="Task workspace mode"
+                              testID="settings-task-new-workspace-mode"
+                              class="w-[220px]"
+                            />
+                          }
+                        />
+                        <SettingsRow
+                          targetId="scheduled-task-prompt"
+                          scope="environment"
+                          showScopeBadge={scopedProject() !== null}
+                          highlighted={highlightedTargetId() === "scheduled-task-prompt"}
+                          onTargetRef={registerTargetRef}
+                          title="Prompt"
+                          description="What the agent should do when the task runs."
+                        >
+                          <View class="gap-3">
+                            <SettingsField
+                              onInputRef={(el) => registerControlRef("scheduled-task-prompt", el)}
+                              value={taskNewPrompt()}
+                              onChange={taskNewPrompt.set}
+                              placeholder="Summarize failing checks and open PRs…"
+                              multiline
+                              minHeight={84}
+                              testID="settings-task-new-prompt"
+                            />
+                            <View class="flex-row items-center justify-end gap-2">
+                              <Button
+                                variant="default"
+                                size="default"
+                                label={taskCreating() ? "Creating…" : "Create task"}
+                                disabled={taskCreating()}
+                                leading={taskCreating() ? <Spinner class="size-3.5" /> : undefined}
+                                onPress={() => void createTask()}
+                                testID="settings-task-create"
+                              />
+                            </View>
                           </View>
-                        </View>
-                      </SettingsRow>
-                    </SettingsGroup>
+                        </SettingsRow>
+                      </SettingsGroup>
                     </TargetAnchor>
                   </View>
                 </If>

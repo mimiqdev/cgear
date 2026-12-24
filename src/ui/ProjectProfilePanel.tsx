@@ -1,6 +1,33 @@
 import type { InputRef, JSX } from "nsh";
 import { cleanup, computed, effect, signal, Text, View } from "nsh";
-import { Button, Input, Select } from "nsh/base";
+import { Button as BaseButton, Input as BaseInput } from "nsh/base";
+import {
+  Alert,
+  AlertDescription,
+  Badge,
+  Button,
+  Card,
+  CardAction,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+  Empty,
+  EmptyContent,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+  Field,
+  FieldContent,
+  FieldDescription,
+  FieldLabel,
+  Input,
+  Select,
+  Separator,
+  Spinner,
+  toast,
+} from "nsh-shadcn";
 
 import type {
   EnvironmentId,
@@ -26,15 +53,15 @@ import {
   modelLabelForSelection,
   modelSelectItems,
 } from "./logic";
-import {
-  SelectTrigger,
-  UiBadge,
-  UiButton,
-  UiErrorBanner,
-} from "./primitives";
 
 export const PROJECT_TITLE_MAX_LENGTH = 120;
 const DEFAULT_OVERRIDE_VALUE = "__default__";
+
+const SHADCN_INPUT_CLASS =
+  "shrink h-9 w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs transition outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30";
+
+const SHADCN_INPUT_INVALID_CLASS =
+  "shrink h-9 w-full min-w-0 rounded-md border border-destructive bg-transparent px-3 py-1 text-sm shadow-xs transition outline-none placeholder:text-muted-foreground focus-visible:border-destructive focus-visible:ring-[3px] focus-visible:ring-destructive/30 disabled:opacity-50 dark:bg-input/30";
 
 export interface ProjectProfileValidation {
   readonly ok: boolean;
@@ -284,64 +311,84 @@ function ProjectFolders(props: {
   }
 
   return (
-    <ProfileGroup
-      label="Repositories"
-      description="Scan this checkout for repositories and folders listed in a .code-workspace file. Scanning does not change agent access."
-      action={<UiButton label={busy() ? "Scanning…" : error() ? "Retry" : result() ? "Refresh" : "Scan"}
-        variant="secondary" size="xs" disabled={busy()} onPress={() => void scan()}
-        testID="settings-project-scan" />}
-    >
+    <Card class="gap-0 overflow-hidden pb-0">
+      <CardHeader
+        action={
+          <CardAction>
+            <Button
+              label={busy() ? "Scanning…" : error() ? "Retry" : result() ? "Refresh" : "Scan"}
+              variant="outline"
+              size="sm"
+              disabled={busy()}
+              leading={busy() ? <Spinner class="size-3.5" /> : undefined}
+              onPress={() => void scan()}
+              testID="settings-project-scan"
+            />
+          </CardAction>
+        }
+        class="pb-4"
+      >
+        <CardTitle title="Repositories" />
+        <CardDescription description="Scan this checkout for repositories and folders listed in a .code-workspace file. Scanning does not change agent access." />
+      </CardHeader>
       <If when={error()}>{(message) => (
-        <View role="alert" class="p-3"><Text class="text-xs text-red-700 dark:text-red-300">{message()}</Text></View>
-      )}</If>
-      <If when={result()}>{(data) => (
-        <View class="gap-2 p-3" testID="settings-project-folders">
-          <Text class="text-xs text-muted-foreground">
-            {`${data().isGitRepository ? "Git repository" : "Folder"} · ${data().folders.length} nested folders${data().folders.length === 128 ? " (scan limit)" : ""}`}
-          </Text>
-          <Each of={data().folders} key={(folder) => folder.path}>{(folder) => (
-            <View class="gap-1">
-              <Text class="text-xs font-medium">{folder().name}</Text>
-              <Text class="text-xs text-muted-foreground select-text">
-                {`${folder().isGitRepository ? (folder().hasCommits ? "Git repository" : "Git repository · No commits") : "Folder"} · ${folder().source} · ${folder().path}`}
-              </Text>
-            </View>
-          )}</Each>
+        <View>
+          <Separator />
+          <CardContent class="py-4" role="alert">
+            <Alert variant="destructive" icon="octagon-x">
+              <AlertDescription description={message()} />
+            </Alert>
+          </CardContent>
         </View>
       )}</If>
-    </ProfileGroup>
+      <If when={result()}>{(data) => (
+        <View>
+          <Separator />
+          <CardContent class="gap-3 py-4" testID="settings-project-folders">
+            <Text class="text-xs text-muted-foreground">
+              {`${data().isGitRepository ? "Git repository" : "Folder"} · ${data().folders.length} nested folders${data().folders.length === 128 ? " (scan limit)" : ""}`}
+            </Text>
+            <Each of={data().folders} key={(folder) => folder.path}>{(folder) => (
+              <View class="gap-0.5">
+                <Text class="text-sm font-medium text-foreground">{folder().name}</Text>
+                <Text class="font-mono text-xs text-muted-foreground select-text">
+                  {`${folder().isGitRepository ? (folder().hasCommits ? "Git repository" : "Git repository · No commits") : "Folder"} · ${folder().source} · ${folder().path}`}
+                </Text>
+              </View>
+            )}</Each>
+          </CardContent>
+        </View>
+      )}</If>
+    </Card>
   );
 }
 
-function ProfileGroup(props: {
-  label?: string;
+function ProfileCard(props: {
+  title?: string;
   description?: string;
   action?: JSX.Element;
   children?: JSX.Element;
 }) {
   return (
-    <View class="gap-2">
-      <If when={props.label}>
-        {(label) => (
-          <View class="flex-row items-center justify-between gap-2 px-1">
-            <View class="flex-1 min-w-0 gap-0.5">
-              <Text class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                {label()}
-              </Text>
+    <Card class="gap-0 overflow-hidden pb-0">
+      <If when={props.title}>
+        {(title) => (
+          <View>
+            <CardHeader
+              action={props.action ? <CardAction>{props.action}</CardAction> : undefined}
+              class="pb-4"
+            >
+              <CardTitle title={title()} />
               <If when={props.description}>
-                {(description) => (
-                  <Text class="text-xs text-muted-foreground">{description()}</Text>
-                )}
+                {(description) => <CardDescription description={description()} />}
               </If>
-            </View>
-            {props.action}
+            </CardHeader>
+            <Separator />
           </View>
         )}
       </If>
-      <View class="overflow-hidden rounded-xl border border-border/70 bg-card">
-        {props.children}
-      </View>
-    </View>
+      {props.children}
+    </Card>
   );
 }
 
@@ -353,23 +400,18 @@ function ProfileRow(props: {
   testID?: string;
 }) {
   return (
-    <View
-      testID={props.testID}
-      class="gap-2.5 border-b border-border/50 px-3.5 py-3 last:border-b-0"
-    >
-      <View class="flex-row items-center justify-between gap-4">
-        <View class="flex-1 min-w-0 gap-0.5">
-          <Text class="text-sm font-medium text-foreground">{props.title}</Text>
+    <View testID={props.testID} class="gap-2.5 px-6 py-4">
+      <Field orientation="horizontal">
+        <FieldContent>
+          <FieldLabel label={props.title} />
           <If when={props.description}>
-            {(description) => (
-              <Text class="text-xs text-muted-foreground">{description()}</Text>
-            )}
+            {(description) => <FieldDescription label={description()} />}
           </If>
-        </View>
+        </FieldContent>
         <If when={props.control !== undefined}>
           <View class="shrink-0 flex-row items-center gap-2">{props.control}</View>
         </If>
-      </View>
+      </Field>
       {props.children}
     </View>
   );
@@ -382,12 +424,12 @@ function MetadataReadonlyRow(props: {
   testID?: string;
 }) {
   return (
-    <View class="flex-row items-center justify-between gap-4 border-b border-border/50 px-3.5 py-2 last:border-b-0">
-      <Text class="text-xs text-muted-foreground">{props.label}</Text>
+    <View class="flex-row items-center justify-between gap-4 px-6 py-2.5">
+      <Text class="text-sm text-muted-foreground">{props.label}</Text>
       <Text
         testID={props.testID}
-        class="truncate text-xs font-medium text-foreground select-text"
-        classList={{ "font-mono": props.mono === true }}
+        class="truncate text-sm font-medium text-foreground select-text"
+        classList={{ "font-mono text-xs": props.mono === true }}
       >
         {props.value}
       </Text>
@@ -397,23 +439,26 @@ function MetadataReadonlyRow(props: {
 
 function NoServerPanelNotice(props: { onOpenPairing?: () => void }) {
   return (
-    <View class="gap-2.5 rounded-xl border border-border/70 bg-card p-4">
-      <Text class="text-sm font-medium text-foreground">No active server selected</Text>
-      <Text class="text-xs text-muted-foreground">
-        Pair or select a cgear-server environment to inspect and edit project profiles.
-      </Text>
-      <If when={props.onOpenPairing !== undefined}>
-        <View class="flex-row">
-          <UiButton
-            size="sm"
-            variant="primary"
-            label="Pair a server"
-            onPress={() => props.onOpenPairing?.()}
-            testID="settings-empty-pair"
-          />
-        </View>
-      </If>
-    </View>
+    <Card>
+      <Empty>
+        <EmptyHeader>
+          <EmptyMedia variant="icon" icon="folder" />
+          <EmptyTitle title="No active server selected" />
+          <EmptyDescription description="Pair or select a cgear-server environment to inspect and edit project profiles." />
+        </EmptyHeader>
+        <If when={props.onOpenPairing !== undefined}>
+          <EmptyContent>
+            <Button
+              size="default"
+              variant="default"
+              label="Pair a server"
+              onPress={() => props.onOpenPairing?.()}
+              testID="settings-empty-pair"
+            />
+          </EmptyContent>
+        </If>
+      </Empty>
+    </Card>
   );
 }
 
@@ -665,12 +710,6 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
     return encodeModelValue(selection.instanceId, selection.model);
   });
 
-  const defaultModelLabel = computed(() => {
-    const selection = scopedProject()?.defaultModelSelection ?? null;
-    if (selection === null) return "None (server default)";
-    return modelLabelForSelection(envStore(), selection);
-  });
-
   const modelUnlisted = computed(
     () => !isProjectModelListed(envStore(), scopedProject()?.defaultModelSelection ?? null),
   );
@@ -765,7 +804,9 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
       failedCommand.set(null);
       failedErrorObj.set(null);
       titleTouched.set(false);
-      successMessage.set(`Renamed project to “${validation.trimmed}”.`);
+      const msg = `Renamed project to “${validation.trimmed}”.`;
+      successMessage.set(msg);
+      toast.success(msg);
       props.onFlashSavedPill(envId);
     } catch (error) {
       if (!isStillCurrent(captured)) return;
@@ -835,11 +876,12 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
       if (!isStillCurrent(captured)) return;
       failedCommand.set(null);
       failedErrorObj.set(null);
-      successMessage.set(
+      const msg =
         target.kind === "clear"
           ? `Reset default model for “${project.title}” to server default.`
-          : `Updated default model for “${project.title}”.`,
-      );
+          : `Updated default model for “${project.title}”.`;
+      successMessage.set(msg);
+      toast.success(msg);
       props.onFlashSavedPill(envId);
     } catch (error) {
       if (!isStillCurrent(captured)) return;
@@ -889,9 +931,13 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
     const result = await copyProjectText(value);
     if (!props.open) return;
     if (result.ok) {
-      successMessage.set(`Copied ${label}.`);
+      const msg = `Copied ${label}.`;
+      successMessage.set(msg);
+      toast.success(msg);
     } else {
-      errorMessage.set(`Could not copy ${label}: ${result.error}`);
+      const msg = `Could not copy ${label}: ${result.error}`;
+      errorMessage.set(msg);
+      toast.error(msg);
     }
   };
 
@@ -951,7 +997,9 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
       failedErrorObj.set(null);
       deleteConfirmKey.set(null);
       props.onSelectProjectScope(null);
-      successMessage.set(`Deleted project “${project.title}”.`);
+      const msg = `Deleted project “${project.title}”.`;
+      successMessage.set(msg);
+      toast.success(msg);
     } catch (error) {
       if (!isStillCurrent(captured)) return;
       failedCommand.set({
@@ -1006,22 +1054,39 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
           <If when={errorMessage()}>
             {(msg) => (
               <View role="alert" testID="settings-project-error">
-                <UiErrorBanner
-                  message={
-                    isTransientError() && canRetryError()
-                      ? `${msg()} Your input is preserved — retry when ready.`
-                      : msg()
-                  }
-                  actionLabel={canRetryError() ? "Retry" : undefined}
-                  onAction={canRetryError() ? retryFailedCommand : undefined}
-                />
+                <Alert variant="destructive" icon="octagon-x">
+                  <View class="flex-row items-center justify-between gap-3">
+                    <AlertDescription
+                      description={
+                        isTransientError() && canRetryError()
+                          ? `${msg()} Your input is preserved — retry when ready.`
+                          : msg()
+                      }
+                      class="flex-1"
+                    />
+                    <If when={canRetryError()}>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        label="Retry"
+                        onPress={retryFailedCommand}
+                      />
+                    </If>
+                  </View>
+                </Alert>
               </View>
             )}
           </If>
           <If when={successMessage()}>
             {(msg) => (
               <View role="status" testID="settings-project-success">
-                <UiErrorBanner message={msg()} tone="success" />
+                <Alert
+                  variant="default"
+                  icon="circle-check"
+                  class="border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:border-emerald-400/30 dark:text-emerald-300"
+                >
+                  <AlertDescription description={msg()} />
+                </Alert>
               </View>
             )}
           </If>
@@ -1032,78 +1097,68 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
               <If
                 when={scopedProject()}
                 else={
-                  <View class="gap-4">
-                    <View class="mx-auto w-full max-w-lg items-center gap-2.5 py-1">
-                      <View class="size-9 items-center justify-center rounded-xl border border-border/70 bg-muted/40">
-                        <UiIcon
-                          name="folderOpen"
-                          class="size-4 shrink-0 tint-muted-foreground"
+                  <View class="gap-5">
+                    <Empty>
+                      <EmptyHeader>
+                        <EmptyMedia variant="icon" icon="folder" />
+                        <EmptyTitle title="Choose a project" />
+                        <EmptyDescription
+                          description={`Choose a project on ${props.environmentName} to edit its title, default model, metadata, and actions.`}
                         />
-                      </View>
-                      <View class="max-w-md items-center gap-1">
-                        <Text class="text-sm font-semibold text-foreground">
-                          Choose a project
-                        </Text>
-                        <Text class="text-center text-xs text-muted-foreground">
-                          Choose a project on {props.environmentName} to edit its title, default model, metadata, and actions.
-                        </Text>
-                      </View>
-                      <UiButton
-                        size="sm"
-                        variant="secondary"
-                        disabled={props.onOpenAddProject === undefined}
-                        onPress={() => {
-                          props.onCloseDialog();
-                          props.onOpenAddProject?.();
-                        }}
-                        testID="settings-projects-add"
-                      >
-                        <UiIcon name="plus" class="size-3.5 shrink-0 tint-foreground" />
-                        <Text class="text-xs font-medium text-foreground">Add project</Text>
-                      </UiButton>
-                    </View>
+                      </EmptyHeader>
+                      <EmptyContent>
+                        <Button
+                          size="default"
+                          variant="outline"
+                          icon="plus"
+                          label="Add project"
+                          disabled={props.onOpenAddProject === undefined}
+                          onPress={() => {
+                            props.onCloseDialog();
+                            props.onOpenAddProject?.();
+                          }}
+                          testID="settings-projects-add"
+                        />
+                      </EmptyContent>
+                    </Empty>
 
                     <If when={projects().length > 0}>
                       <View class="gap-3">
-                        <View class="h-8 flex-row items-center gap-2 rounded-md border border-input bg-background px-2.5">
-                          <UiIcon name="search" class="size-3.5 shrink-0 tint-muted-foreground" />
+                        <View class="flex-row items-center gap-2">
                           <Input
                             value={listSearchQuery()}
                             onChange={({ value }) => listSearchQuery.set(value)}
                             placeholder="Filter projects by name, path, or ID…"
                             accessibilityLabel="Filter projects"
-                            autoCapitalize="none"
-                            autoCorrect={false}
-                            submitBehavior="submit"
                             testID="settings-project-search"
-                            class="flex-1 min-w-0 bg-transparent text-xs text-foreground placeholder:text-muted-foreground focus:outline-none"
+                            class="flex-1"
                           />
                           <If when={listSearchQuery() !== ""}>
                             <Button
+                              size="icon"
+                              variant="ghost"
+                              icon="x"
                               accessibilityLabel="Clear project filter"
                               onPress={() => listSearchQuery.set("")}
-                              class="rounded p-0.5 hover:bg-accent"
-                            >
-                              <UiIcon name="x" class="size-3 shrink-0 tint-muted-foreground" />
-                            </Button>
+                            />
                           </If>
                         </View>
 
                         <If
                           when={filteredProjects().length > 0}
                           else={
-                            <ProfileGroup label="Your projects">
-                              <View class="px-3.5 py-4 items-center gap-1">
-                                <Text class="text-xs text-muted-foreground">
+                            <ProfileCard title="Your projects">
+                              <CardContent class="py-6 items-center">
+                                <Text class="text-sm text-muted-foreground">
                                   No projects match “{listSearchQuery().trim()}”.
                                 </Text>
-                              </View>
-                            </ProfileGroup>
+                              </CardContent>
+                            </ProfileCard>
                           }
                         >
-                          <ProfileGroup label="Your projects">
+                          <ProfileCard title="Your projects">
                             <Each of={filteredProjects()} key={(project) => project.id}>
-                              {(project) => {
+                              {(project, index) => {
                                 const count = computed(() =>
                                   threadCountForProject(project().id),
                                 );
@@ -1111,65 +1166,76 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                                   () => sameTitleMap().get(project().id) ?? null,
                                 );
                                 return (
-                                  <Button
-                                    onPress={() => openProjectDetail(project().id)}
-                                    accessibilityLabel={
-                                      pathHint() !== null
-                                        ? `${project().title} (${pathHint()})`
-                                        : project().title
-                                    }
-                                    testID={`settings-project-item-${project().id}`}
-                                    class="w-full flex-row items-center gap-3 border-b border-border/50 px-3.5 py-2.5 text-left last:border-b-0 transition hover:bg-accent/50"
-                                  >
-                                    <UiIcon
-                                      name="folder"
-                                      class="size-4 shrink-0 tint-muted-foreground"
-                                    />
-                                    <View class="flex-1 min-w-0 gap-0.5">
-                                      <View class="flex-row items-center gap-1.5 min-w-0">
-                                        <Text class="truncate text-sm font-medium text-foreground">
-                                          {project().title}
+                                  <View>
+                                    <If when={index() > 0}>
+                                      <Separator />
+                                    </If>
+                                    <BaseButton
+                                      onPress={() => openProjectDetail(project().id)}
+                                      accessibilityLabel={
+                                        pathHint() !== null
+                                          ? `${project().title} (${pathHint()})`
+                                          : project().title
+                                      }
+                                      testID={`settings-project-item-${project().id}`}
+                                      class="w-full flex-row items-center gap-3 px-6 py-3.5 text-left transition hover:bg-accent/50"
+                                    >
+                                      <UiIcon
+                                        name="folder"
+                                        class="size-4 shrink-0 tint-muted-foreground"
+                                      />
+                                      <View class="flex-1 min-w-0 gap-0.5">
+                                        <View class="flex-row items-center gap-2 min-w-0">
+                                          <Text class="truncate text-sm font-medium text-foreground">
+                                            {project().title}
+                                          </Text>
+                                          <If when={pathHint()}>
+                                            {(hint) => (
+                                              <Badge
+                                                label={hint()}
+                                                variant="secondary"
+                                                class="font-mono"
+                                              />
+                                            )}
+                                          </If>
+                                          <If when={project().archivedAt !== null}>
+                                            <Badge
+                                              label="Archived"
+                                              variant="outline"
+                                              class="border-amber-500/35 bg-amber-500/10 text-amber-800 dark:border-amber-400/30 dark:text-amber-300"
+                                            />
+                                          </If>
+                                        </View>
+                                        <Text class="truncate font-mono text-xs text-muted-foreground">
+                                          {project().workspaceRoot}
                                         </Text>
-                                        <If when={pathHint()}>
-                                          {(hint) => (
-                                            <Text class="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                                              {hint()}
-                                            </Text>
-                                          )}
-                                        </If>
-                                        <If when={project().archivedAt !== null}>
-                                          <UiBadge label="Archived" tone="warning" />
-                                        </If>
                                       </View>
-                                      <Text class="truncate font-mono text-xs text-muted-foreground">
-                                        {project().workspaceRoot}
-                                      </Text>
-                                    </View>
-                                    <UiBadge
-                                      label={`${count()} ${count() === 1 ? "thread" : "threads"}`}
-                                      tone="neutral"
-                                    />
-                                    <UiIcon
-                                      name="chevronRight"
-                                      class="size-3.5 shrink-0 tint-muted-foreground"
-                                    />
-                                  </Button>
+                                      <Badge
+                                        label={`${count()} ${count() === 1 ? "thread" : "threads"}`}
+                                        variant="secondary"
+                                      />
+                                      <UiIcon
+                                        name="chevronRight"
+                                        class="size-4 shrink-0 tint-muted-foreground"
+                                      />
+                                    </BaseButton>
+                                  </View>
                                 );
                               }}
                             </Each>
-                          </ProfileGroup>
+                          </ProfileCard>
                         </If>
                       </View>
                     </If>
 
                     <If when={projects().length === 0}>
-                      <ProfileGroup label="Your projects">
-                        <View class="px-3.5 py-4 items-center gap-2">
-                          <Text class="text-xs text-muted-foreground">
+                      <ProfileCard title="Your projects">
+                        <CardContent class="py-6 items-center">
+                          <Text class="text-sm text-muted-foreground">
                             No projects registered on this environment yet.
                           </Text>
-                        </View>
-                      </ProfileGroup>
+                        </CardContent>
+                      </ProfileCard>
                     </If>
                   </View>
                 }
@@ -1185,8 +1251,8 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                   );
                   return (
                     <View class="gap-5">
-                      <ProfileGroup
-                        label="Project Profile"
+                      <ProfileCard
+                        title="Project Profile"
                         description={`Editing “${project().title}” on ${props.environmentName}.`}
                       >
                         <ProfileRow
@@ -1195,7 +1261,7 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                           control={
                             <View class="flex-row items-center gap-2">
                               <View style={{ width: 220 }}>
-                                <Input
+                                <BaseInput
                                   ref={(el) => {
                                     titleInputRef = el;
                                   }}
@@ -1216,35 +1282,33 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                                   autoCorrect={false}
                                   submitBehavior="submit"
                                   testID="settings-project-title"
-                                  class="w-full h-7 rounded-md border bg-background px-2.5 text-xs text-foreground placeholder:text-muted-foreground focus:ring-2"
-                                  classList={{
-                                    "border-red-500 focus:border-red-500 focus:ring-red-500/30":
-                                      visibleTitleError() !== null,
-                                    "border-input focus:border-ring focus:ring-ring":
-                                      visibleTitleError() === null,
-                                  }}
+                                  class={
+                                    visibleTitleError() !== null
+                                      ? SHADCN_INPUT_INVALID_CLASS
+                                      : SHADCN_INPUT_CLASS
+                                  }
                                 />
                               </View>
                               <If when={titleDirty()}>
-                                <UiButton
+                                <Button
                                   variant="ghost"
-                                  size="xs"
+                                  size="default"
                                   label="Revert"
                                   disabled={isTitleSaving()}
                                   onPress={revertTitleDraft}
                                   testID="settings-project-title-revert"
                                 />
                               </If>
-                              <UiButton
-                                variant="primary"
-                                size="xs"
+                              <Button
+                                variant="default"
+                                size="default"
                                 label={isTitleSaving() ? "Saving…" : "Save"}
-                                busy={isTitleSaving()}
                                 disabled={
                                   isTitleSaving() ||
                                   !titleValidation().ok ||
                                   !titleNeedsSave()
                                 }
+                                leading={isTitleSaving() ? <Spinner class="size-3.5" /> : undefined}
                                 onPress={() => void saveProjectTitle(project())}
                                 testID="settings-project-save-title"
                               />
@@ -1254,9 +1318,7 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                           <If when={visibleTitleError()}>
                             {(err) => (
                               <View role="alert" testID="settings-project-title-error">
-                                <Text class="text-xs text-red-700 dark:text-red-300">
-                                  {err()}
-                                </Text>
+                                <Text class="text-xs text-destructive">{err()}</Text>
                               </View>
                             )}
                           </If>
@@ -1268,11 +1330,13 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                             </View>
                           </If>
                           <If when={titleDirty() && visibleTitleError() === null}>
-                            <Text class="text-[11px] text-muted-foreground">
+                            <Text class="text-xs text-muted-foreground">
                               {`${titleValidation().trimmed.length}/${PROJECT_TITLE_MAX_LENGTH} characters · Unsaved change`}
                             </Text>
                           </If>
                         </ProfileRow>
+
+                        <Separator />
 
                         <ProfileRow
                           title="Workspace path"
@@ -1280,7 +1344,7 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                           control={
                             <View class="flex-row items-center gap-2">
                               <View
-                                class="h-7 justify-center rounded-md border border-input bg-muted/40 px-2.5"
+                                class="h-9 justify-center rounded-md border border-input bg-muted/40 px-3"
                                 style={{ width: 220 }}
                               >
                                 <Text
@@ -1290,10 +1354,11 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                                   {project().workspaceRoot}
                                 </Text>
                               </View>
-                              <UiButton
-                                variant="secondary"
-                                size="xs"
+                              <Button
+                                variant="outline"
+                                size="default"
                                 label="Copy"
+                                icon="copy"
                                 onPress={() =>
                                   void copyField("workspace path", project().workspaceRoot)
                                 }
@@ -1303,13 +1368,15 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                           }
                         />
 
+                        <Separator />
+
                         <ProfileRow
                           title="Project ID"
                           description="Stable identifier used across commands and links on this environment."
                           control={
                             <View class="flex-row items-center gap-2">
                               <View
-                                class="h-7 justify-center rounded-md border border-input bg-muted/40 px-2.5"
+                                class="h-9 justify-center rounded-md border border-input bg-muted/40 px-3"
                                 style={{ width: 220 }}
                               >
                                 <Text
@@ -1319,10 +1386,11 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                                   {project().id}
                                 </Text>
                               </View>
-                              <UiButton
-                                variant="secondary"
-                                size="xs"
+                              <Button
+                                variant="outline"
+                                size="default"
                                 label="Copy"
+                                icon="copy"
                                 onPress={() => void copyField("project ID", project().id)}
                                 testID="settings-project-copy-id"
                               />
@@ -1330,15 +1398,17 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                           }
                         />
 
+                        <Separator />
+
                         <ProfileRow
                           title="Default model"
                           description="Used when creating new threads in this project."
                           control={
                             <View class="flex-row items-center gap-2">
                               <If when={project().defaultModelSelection !== null}>
-                                <UiButton
+                                <Button
                                   variant="ghost"
-                                  size="xs"
+                                  size="sm"
                                   label="Reset"
                                   disabled={isModelSaving()}
                                   onPress={() =>
@@ -1354,20 +1424,12 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                                 items={defaultModelItems()}
                                 value={defaultModelValue()}
                                 disabled={isModelSaving()}
-                                onChange={({ value }) =>
+                                onValueChange={({ value }) =>
                                   handleDefaultModelChange(project(), value)
                                 }
                                 accessibilityLabel="Project default model"
                                 testID="settings-project-default-model"
-                                trigger={
-                                  <SelectTrigger
-                                    label={defaultModelLabel()}
-                                    minWidth={200}
-                                    maxWidth={260}
-                                  />
-                                }
-                                popupClass="rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
-                                itemClass="rounded-md px-2 py-1.5 text-xs focus:bg-accent focus:text-accent-foreground disabled:opacity-50"
+                                class="w-[240px]"
                               />
                             </View>
                           }
@@ -1380,43 +1442,52 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                             </View>
                           </If>
                         </ProfileRow>
-                      </ProfileGroup>
+                      </ProfileCard>
 
-                      <ProjectFolders registry={props.registry} project={project()}
-                        environmentId={props.environmentId} open={props.open} />
-                      <ProfileGroup label="Metadata">
+                      <ProjectFolders
+                        registry={props.registry}
+                        project={project()}
+                        environmentId={props.environmentId}
+                        open={props.open}
+                      />
+
+                      <ProfileCard title="Metadata">
                         <MetadataReadonlyRow
                           label="Status"
                           value={project().archivedAt !== null ? "Archived" : "Active"}
                           testID="settings-project-meta-status"
                         />
+                        <Separator />
                         <MetadataReadonlyRow
                           label="Threads"
                           value={`${threadCountForProject(project().id)}`}
                           mono
                           testID="settings-project-meta-threads"
                         />
+                        <Separator />
                         <MetadataReadonlyRow
                           label="Created"
                           value={formatProjectTimestamp(project().createdAt)}
                           testID="settings-project-meta-created"
                         />
+                        <Separator />
                         <MetadataReadonlyRow
                           label="Updated"
                           value={formatProjectTimestamp(project().updatedAt)}
                           testID="settings-project-meta-updated"
                         />
                         <If when={project().archivedAt !== null}>
+                          <Separator />
                           <MetadataReadonlyRow
                             label="Archived"
                             value={formatProjectTimestamp(project().archivedAt)}
                             testID="settings-project-meta-archived"
                           />
                         </If>
-                      </ProfileGroup>
+                      </ProfileCard>
 
-                      <ProfileGroup
-                        label="Danger Zone"
+                      <ProfileCard
+                        title="Danger Zone"
                         description="Destructive actions for this project record. Files on disk are never deleted."
                       >
                         <ProfileRow
@@ -1426,9 +1497,9 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                             <If
                               when={isConfirmingDelete()}
                               else={
-                                <UiButton
-                                  variant="danger"
-                                  size="xs"
+                                <Button
+                                  variant="destructive"
+                                  size="default"
                                   label="Delete project"
                                   disabled={isDeleting()}
                                   onPress={() => {
@@ -1441,20 +1512,20 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                               }
                             >
                               <View class="flex-row items-center gap-2">
-                                <UiButton
+                                <Button
                                   variant="ghost"
-                                  size="xs"
+                                  size="default"
                                   label="Cancel"
                                   disabled={isDeleting()}
                                   onPress={() => deleteConfirmKey.set(null)}
                                   testID="settings-project-delete-cancel"
                                 />
-                                <UiButton
-                                  variant="danger"
-                                  size="xs"
+                                <Button
+                                  variant="destructive"
+                                  size="default"
                                   label={isDeleting() ? "Deleting…" : "Confirm delete?"}
-                                  busy={isDeleting()}
                                   disabled={isDeleting()}
+                                  leading={isDeleting() ? <Spinner class="size-3.5" /> : undefined}
                                   onPress={() => void deleteProject(project())}
                                   testID="settings-project-delete-confirm"
                                 />
@@ -1462,33 +1533,30 @@ export function ProjectProfilePanel(props: ProjectProfilePanelProps) {
                             </If>
                           }
                         />
-                      </ProfileGroup>
+                      </ProfileCard>
                     </View>
                   );
                 }}
               </If>
             }
           >
-            <View
-              testID="settings-project-unavailable"
-              class="gap-3 rounded-xl border border-border/70 bg-card p-5"
-            >
-              <Text class="text-sm font-semibold text-foreground">
-                This project is no longer available
-              </Text>
-              <Text class="text-xs text-muted-foreground">
-                The selected project could not be found on {props.environmentName}. It may have been deleted or belongs to a different environment.
-              </Text>
-              <View class="flex-row">
-                <UiButton
-                  size="sm"
-                  variant="secondary"
+            <Card testID="settings-project-unavailable">
+              <CardHeader>
+                <CardTitle title="This project is no longer available" />
+                <CardDescription
+                  description={`The selected project could not be found on ${props.environmentName}. It may have been deleted or belongs to a different environment.`}
+                />
+              </CardHeader>
+              <CardContent>
+                <Button
+                  size="default"
+                  variant="outline"
                   label="Show all projects"
                   onPress={() => props.onSelectProjectScope(null)}
                   testID="settings-project-back-all"
                 />
-              </View>
-            </View>
+              </CardContent>
+            </Card>
           </If>
         </View>
       </If>
