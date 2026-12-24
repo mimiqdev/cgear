@@ -267,6 +267,17 @@ pub struct LimitRecoveryState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ThreadGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ThreadShell {
     pub id: ThreadId,
     pub project_id: ProjectId,
@@ -297,6 +308,16 @@ pub struct ThreadShell {
     pub settled_at: Option<IsoDateTime>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unsettled_at: Option<IsoDateTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed_until: Option<IsoDateTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_visited_at: Option<IsoDateTime>,
+    #[serde(default)]
+    pub unread_override: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<ThreadGroup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<WorkspaceBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -720,6 +741,41 @@ pub enum OrchestrationCommand {
         thread_id: ThreadId,
     },
     #[serde(rename_all = "camelCase")]
+    ThreadSnooze {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        until: IsoDateTime,
+    },
+    #[serde(rename_all = "camelCase")]
+    ThreadUnsnooze {
+        command_id: CommandId,
+        thread_id: ThreadId,
+    },
+    #[serde(rename_all = "camelCase")]
+    ThreadVisit {
+        command_id: CommandId,
+        thread_id: ThreadId,
+    },
+    #[serde(rename_all = "camelCase")]
+    ThreadMarkUnread {
+        command_id: CommandId,
+        thread_id: ThreadId,
+    },
+    #[serde(rename_all = "camelCase")]
+    ThreadTagSet {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        tags: Vec<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    ThreadGroupSet {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        group: Option<ThreadGroup>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_group_id: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
     ThreadArchive {
         command_id: CommandId,
         thread_id: ThreadId,
@@ -913,6 +969,12 @@ impl OrchestrationCommand {
             | Self::ThreadMergeFork { command_id, .. }
             | Self::ThreadSettle { command_id, .. }
             | Self::ThreadUnsettle { command_id, .. }
+            | Self::ThreadSnooze { command_id, .. }
+            | Self::ThreadUnsnooze { command_id, .. }
+            | Self::ThreadVisit { command_id, .. }
+            | Self::ThreadMarkUnread { command_id, .. }
+            | Self::ThreadTagSet { command_id, .. }
+            | Self::ThreadGroupSet { command_id, .. }
             | Self::ThreadArchive { command_id, .. }
             | Self::ThreadUnarchive { command_id, .. }
             | Self::ThreadDelete { command_id, .. }
@@ -949,6 +1011,12 @@ impl OrchestrationCommand {
             Self::ThreadMergeFork { .. } => "threadMergeFork",
             Self::ThreadSettle { .. } => "threadSettle",
             Self::ThreadUnsettle { .. } => "threadUnsettle",
+            Self::ThreadSnooze { .. } => "threadSnooze",
+            Self::ThreadUnsnooze { .. } => "threadUnsnooze",
+            Self::ThreadVisit { .. } => "threadVisit",
+            Self::ThreadMarkUnread { .. } => "threadMarkUnread",
+            Self::ThreadTagSet { .. } => "threadTagSet",
+            Self::ThreadGroupSet { .. } => "threadGroupSet",
             Self::ThreadArchive { .. } => "threadArchive",
             Self::ThreadUnarchive { .. } => "threadUnarchive",
             Self::ThreadDelete { .. } => "threadDelete",

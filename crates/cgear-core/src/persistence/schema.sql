@@ -50,7 +50,12 @@ CREATE TABLE IF NOT EXISTS threads (
     pinned_at TEXT,
     goal_json TEXT,
     queue_held INTEGER NOT NULL DEFAULT 0,
-    limit_recovery_json TEXT
+    limit_recovery_json TEXT,
+    snoozed_until TEXT,
+    last_visited_at TEXT,
+    unread_override INTEGER NOT NULL DEFAULT 0,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    group_json TEXT
 );
 
 CREATE TABLE IF NOT EXISTS thread_settlements (

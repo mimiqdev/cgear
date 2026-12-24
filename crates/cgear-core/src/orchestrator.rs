@@ -1915,6 +1915,11 @@ impl Orchestrator {
                     settled_override: None,
                     settled_at: None,
                     unsettled_at: None,
+                    snoozed_until: None,
+                    last_visited_at: None,
+                    unread_override: false,
+                    tags: Vec::new(),
+                    group: None,
                     workspace: adopted_workspace,
                     link_origin: effective_origin,
                     handoff: Some(handoff_record.clone()),
@@ -4705,6 +4710,12 @@ impl CommandReceiptExpectation {
             | OrchestrationCommand::ThreadUpdate { thread_id, .. }
             | OrchestrationCommand::ThreadSettle { thread_id, .. }
             | OrchestrationCommand::ThreadUnsettle { thread_id, .. }
+            | OrchestrationCommand::ThreadSnooze { thread_id, .. }
+            | OrchestrationCommand::ThreadUnsnooze { thread_id, .. }
+            | OrchestrationCommand::ThreadVisit { thread_id, .. }
+            | OrchestrationCommand::ThreadMarkUnread { thread_id, .. }
+            | OrchestrationCommand::ThreadTagSet { thread_id, .. }
+            | OrchestrationCommand::ThreadGroupSet { thread_id, .. }
             | OrchestrationCommand::ThreadArchive { thread_id, .. }
             | OrchestrationCommand::ThreadUnarchive { thread_id, .. }
             | OrchestrationCommand::ThreadDelete { thread_id, .. }
@@ -5055,6 +5066,49 @@ fn reopen_settled_thread(thread: &mut ThreadShell, now: &IsoDateTime) {
         thread.settled_at = None;
         thread.unsettled_at = Some(now.clone());
     }
+    thread.snoozed_until = None;
+}
+
+fn normalize_thread_tags(tags: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for raw in tags {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_owned()) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
+fn normalize_thread_group(
+    group: cgear_contracts::ThreadGroup,
+) -> std::result::Result<cgear_contracts::ThreadGroup, String> {
+    let id = group.id.trim().to_owned();
+    let name = group.name.trim().to_owned();
+    if id.is_empty() {
+        return Err("group id must be non-empty".to_owned());
+    }
+    if name.is_empty() {
+        return Err("group name must be non-empty".to_owned());
+    }
+    let icon = group
+        .icon
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let color = group
+        .color
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    Ok(cgear_contracts::ThreadGroup {
+        id,
+        name,
+        icon,
+        color,
+    })
 }
 
 fn build_command(
@@ -5347,6 +5401,11 @@ fn build_command(
                 settled_override: None,
                 settled_at: None,
                 unsettled_at: None,
+                snoozed_until: None,
+                last_visited_at: None,
+                unread_override: false,
+                tags: Vec::new(),
+                group: None,
                 workspace,
                 link_origin: effective_link_origin,
                 handoff: None,
@@ -5606,6 +5665,11 @@ fn build_command(
                 settled_override: None,
                 settled_at: None,
                 unsettled_at: None,
+                snoozed_until: None,
+                last_visited_at: None,
+                unread_override: false,
+                tags: Vec::new(),
+                group: source.group.clone(),
                 workspace,
                 link_origin: fork_link_origin,
                 handoff: None,
@@ -6057,6 +6121,7 @@ fn build_command(
                 match target {
                     Settled => {
                         thread.pinned_at = None;
+                        thread.snoozed_until = None;
                         thread.settled_at = Some(now);
                         thread.limit_recovery = None;
                         // Only project settings written with access:write can authorize execution.
@@ -6079,6 +6144,7 @@ fn build_command(
                     }
                     Active => {
                         thread.settled_at = None;
+                        thread.snoozed_until = None;
                         thread.unsettled_at = Some(now);
                     }
                 }
@@ -6090,6 +6156,261 @@ fn build_command(
                 aggregate_id: thread_id.to_string(),
                 command_type,
                 events,
+                effects: Vec::new(),
+                notifications: Vec::new(),
+            }))
+        }
+        OrchestrationCommand::ThreadSnooze {
+            command_id,
+            thread_id,
+            until,
+        } => {
+            let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!("thread {thread_id} not found"),
+                });
+            };
+            if let Some(err) = check_link_origin_for_thread(fencing_origin, &thread)
+                .or_else(|| check_thread_not_archived(&thread))
+            {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
+            let trimmed_until = until.as_str().trim();
+            if trimmed_until.is_empty()
+                || chrono::DateTime::parse_from_rfc3339(trimmed_until).is_err()
+            {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!("invalid snooze timestamp: {trimmed_until}"),
+                });
+            }
+            thread.snoozed_until = Some(IsoDateTime::new(trimmed_until));
+            thread.updated_at = now;
+            Ok(CommandDecision::Commit(CommandCommit {
+                command_id,
+                aggregate_kind: AggregateKind::Thread,
+                aggregate_id: thread_id.to_string(),
+                command_type,
+                events: vec![thread_event(
+                    &thread_id,
+                    OrchestrationEvent::ThreadUpdated { thread },
+                )],
+                effects: Vec::new(),
+                notifications: Vec::new(),
+            }))
+        }
+        OrchestrationCommand::ThreadUnsnooze {
+            command_id,
+            thread_id,
+        } => {
+            let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!("thread {thread_id} not found"),
+                });
+            };
+            if let Some(err) = check_link_origin_for_thread(fencing_origin, &thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
+            thread.snoozed_until = None;
+            thread.updated_at = now;
+            Ok(CommandDecision::Commit(CommandCommit {
+                command_id,
+                aggregate_kind: AggregateKind::Thread,
+                aggregate_id: thread_id.to_string(),
+                command_type,
+                events: vec![thread_event(
+                    &thread_id,
+                    OrchestrationEvent::ThreadUpdated { thread },
+                )],
+                effects: Vec::new(),
+                notifications: Vec::new(),
+            }))
+        }
+        OrchestrationCommand::ThreadVisit {
+            command_id,
+            thread_id,
+        } => {
+            let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!("thread {thread_id} not found"),
+                });
+            };
+            if let Some(err) = check_link_origin_for_thread(fencing_origin, &thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
+            thread.last_visited_at = Some(now.clone());
+            thread.unread_override = false;
+            thread.updated_at = now;
+            Ok(CommandDecision::Commit(CommandCommit {
+                command_id,
+                aggregate_kind: AggregateKind::Thread,
+                aggregate_id: thread_id.to_string(),
+                command_type,
+                events: vec![thread_event(
+                    &thread_id,
+                    OrchestrationEvent::ThreadUpdated { thread },
+                )],
+                effects: Vec::new(),
+                notifications: Vec::new(),
+            }))
+        }
+        OrchestrationCommand::ThreadMarkUnread {
+            command_id,
+            thread_id,
+        } => {
+            let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!("thread {thread_id} not found"),
+                });
+            };
+            if let Some(err) = check_link_origin_for_thread(fencing_origin, &thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
+            thread.unread_override = true;
+            thread.updated_at = now;
+            Ok(CommandDecision::Commit(CommandCommit {
+                command_id,
+                aggregate_kind: AggregateKind::Thread,
+                aggregate_id: thread_id.to_string(),
+                command_type,
+                events: vec![thread_event(
+                    &thread_id,
+                    OrchestrationEvent::ThreadUpdated { thread },
+                )],
+                effects: Vec::new(),
+                notifications: Vec::new(),
+            }))
+        }
+        OrchestrationCommand::ThreadTagSet {
+            command_id,
+            thread_id,
+            tags,
+        } => {
+            let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!("thread {thread_id} not found"),
+                });
+            };
+            if let Some(err) = check_link_origin_for_thread(fencing_origin, &thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
+            thread.tags = normalize_thread_tags(tags);
+            thread.updated_at = now;
+            Ok(CommandDecision::Commit(CommandCommit {
+                command_id,
+                aggregate_kind: AggregateKind::Thread,
+                aggregate_id: thread_id.to_string(),
+                command_type,
+                events: vec![thread_event(
+                    &thread_id,
+                    OrchestrationEvent::ThreadUpdated { thread },
+                )],
+                effects: Vec::new(),
+                notifications: Vec::new(),
+            }))
+        }
+        OrchestrationCommand::ThreadGroupSet {
+            command_id,
+            thread_id,
+            group,
+            expected_group_id,
+        } => {
+            let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!("thread {thread_id} not found"),
+                });
+            };
+            if let Some(err) = check_link_origin_for_thread(fencing_origin, &thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
+            if let Some(expected_id) = expected_group_id {
+                let current_id = thread.group.as_ref().map(|g| g.id.as_str());
+                if current_id != Some(expected_id.as_str()) {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: thread_id.to_string(),
+                        command_type,
+                        error: format!(
+                            "group conflict: expected group id '{expected_id}', but current group id is {}",
+                            current_id.map_or("none".to_owned(), |id| format!("'{id}'"))
+                        ),
+                    });
+                }
+            }
+            thread.group = match group {
+                Some(raw) => match normalize_thread_group(raw) {
+                    Ok(normalized) => Some(normalized),
+                    Err(err) => {
+                        return Ok(CommandDecision::Reject {
+                            aggregate_kind: AggregateKind::Thread,
+                            aggregate_id: thread_id.to_string(),
+                            command_type,
+                            error: err,
+                        });
+                    }
+                },
+                None => None,
+            };
+            thread.updated_at = now;
+            Ok(CommandDecision::Commit(CommandCommit {
+                command_id,
+                aggregate_kind: AggregateKind::Thread,
+                aggregate_id: thread_id.to_string(),
+                command_type,
+                events: vec![thread_event(
+                    &thread_id,
+                    OrchestrationEvent::ThreadUpdated { thread },
+                )],
                 effects: Vec::new(),
                 notifications: Vec::new(),
             }))
@@ -6254,6 +6575,7 @@ fn build_command(
                 thread.status = ThreadStatus::Idle;
             }
             thread.archived_at = None;
+            thread.snoozed_until = None;
             thread.updated_at = now;
             events.push(thread_event(
                 &thread_id,
@@ -8520,6 +8842,11 @@ fn build_command(
                 settled_override: None,
                 settled_at: None,
                 unsettled_at: None,
+                snoozed_until: None,
+                last_visited_at: None,
+                unread_override: false,
+                tags: Vec::new(),
+                group: None,
                 workspace,
                 link_origin: child_link_origin,
                 handoff: None,

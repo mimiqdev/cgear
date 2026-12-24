@@ -8,6 +8,9 @@ use crate::provider::ModelSelection;
 use crate::rpc::AuthScope;
 use crate::workspace::WorkspaceMode;
 
+/// Sentinel ISO timestamp used when a thread is snoozed indefinitely.
+pub const INDEFINITE_SNOOZE_UNTIL: &str = "9999-12-31T23:59:59.000Z";
+
 fn default_full_access_runtime_mode() -> RuntimeMode {
     RuntimeMode::FullAccess
 }
