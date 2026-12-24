@@ -1,4 +1,4 @@
-import { cleanup, computed, effect, Scroll, signal, View } from "nsh";
+import { cleanup, computed, effect, Scroll, signal, Text, View } from "nsh";
 import { Terminal, type TerminalRef } from "nsh/base";
 import {
   Alert,
@@ -268,19 +268,29 @@ export function TerminalTab(props: TerminalTabProps) {
                 const tabTitle = titlesById()[item.id]?.trim() || item.id.slice(0, 8);
                 return (
                   <View
-                    class="flex-row items-center gap-0.5 rounded-md border px-1 py-0.5"
+                    class="max-w-52 shrink-0 flex-row items-center gap-0.5 overflow-hidden rounded-md border px-1 py-0.5"
                     classList={{
                       "border-border bg-accent/70": selected,
                       "border-transparent hover:bg-muted/60": !selected,
                     }}
                   >
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      label={tabTitle}
-                      onPress={() => selectTerminal(item.id)}
-                      class="h-5 max-w-36 px-1.5 font-mono text-xs"
-                    />
+                    <Tooltip
+                      trigger={
+                        <View
+                          role="button"
+                          focusable
+                          accessibilityLabel={tabTitle}
+                          onPress={() => selectTerminal(item.id)}
+                          class="h-5 max-w-44 min-w-0 flex-row items-center overflow-hidden rounded px-1.5 hover:bg-accent/50"
+                        >
+                          <Text class="min-w-0 flex-1 truncate font-mono text-xs text-foreground">
+                            {tabTitle}
+                          </Text>
+                        </View>
+                      }
+                    >
+                      <TooltipContent text={tabTitle} />
+                    </Tooltip>
                     {canOperate() ? (
                       <Tooltip
                         trigger={
@@ -291,7 +301,7 @@ export function TerminalTab(props: TerminalTabProps) {
                             disabled={busy()}
                             accessibilityLabel="Close terminal"
                             onPress={() => void closeTerminal(item.id)}
-                            class="size-4"
+                            class="size-4 shrink-0"
                           />
                         }
                       >
@@ -371,7 +381,7 @@ export function TerminalTab(props: TerminalTabProps) {
             ) : null}
           </Empty>
         ) : (
-          <View class="flex-1 min-h-0 flex-col bg-background p-2">
+          <View class="flex-1 min-h-0 flex-col bg-background">
             <Terminal
               ref={(el) => {
                 terminalRef.set(el);
@@ -407,7 +417,7 @@ export function TerminalTab(props: TerminalTabProps) {
                   prev[id] === title ? prev : { ...prev, [id]: title },
                 );
               }}
-              class="flex-1 min-h-0 w-full bg-background text-foreground"
+              class="flex-1 min-h-0 w-full bg-background px-3 py-2 text-foreground"
             />
           </View>
         )
