@@ -75,6 +75,12 @@ interface ModelCatalogEntry {
   searchText: string;
 }
 
+interface ModelCatalogGroup {
+  instanceId: string;
+  providerName: string;
+  entries: ModelCatalogEntry[];
+}
+
 interface ProviderFilterOption {
   id: string;
   label: string;
@@ -376,10 +382,60 @@ export function ModelPicker(props: ModelPickerProps) {
     return resolved;
   });
 
+  const showProviderGroups = computed(
+    () =>
+      searching() ||
+      providerFilter() === "all" ||
+      providerFilter() === "favorites",
+  );
+
+  const groupedFilteredEntries = computed<ModelCatalogGroup[]>(() => {
+    const entries = filteredEntries();
+    if (entries.length === 0) return [];
+    if (!showProviderGroups()) {
+      const first = entries[0]!;
+      return [
+        {
+          instanceId: first.instanceId,
+          providerName: first.providerName,
+          entries,
+        },
+      ];
+    }
+    const byInstance = new Map<string, ModelCatalogGroup>();
+    const ordered: ModelCatalogGroup[] = [];
+    for (const entry of entries) {
+      let group = byInstance.get(entry.instanceId);
+      if (group === undefined) {
+        group = {
+          instanceId: entry.instanceId,
+          providerName: entry.providerName,
+          entries: [],
+        };
+        byInstance.set(entry.instanceId, group);
+        ordered.push(group);
+      }
+      group.entries.push(entry);
+    }
+    return ordered;
+  });
+
   const navigableEntries = computed<ModelCatalogEntry[]>(() => [
     ...recentEntries(),
-    ...filteredEntries(),
+    ...groupedFilteredEntries().flatMap((group) => group.entries),
   ]);
+
+  const entryNavIndex = computed(() => {
+    const map = new Map<string, number>();
+    let offset = recentEntries().length;
+    for (const group of groupedFilteredEntries()) {
+      for (const entry of group.entries) {
+        map.set(entry.key, offset);
+        offset += 1;
+      }
+    }
+    return map;
+  });
 
   const activeModelInfo = computed<ProviderModelInfo | null>(() => {
     const sel = props.selection;
@@ -467,6 +523,14 @@ export function ModelPicker(props: ModelPickerProps) {
   const catalogLoading = computed(() => activeCatalogStatus().phase === "loading");
 
   const effortSuffix = computed(() => optionsState().effortSuffix);
+
+  const selectModelOptions = computed(() =>
+    optionsState().options.filter((opt) => opt.kind === "select"),
+  );
+
+  const booleanModelOptions = computed(() =>
+    optionsState().options.filter((opt) => opt.kind === "boolean"),
+  );
 
   const showPermissionsSection = computed(
     () =>
@@ -680,78 +744,13 @@ export function ModelPicker(props: ModelPickerProps) {
           showCloseButton={false}
           accessibilityLabel="Select model"
           testID="model-picker-dialog"
-          class="m-auto w-full max-w-3xl gap-0 overflow-hidden rounded-xl border-border/80 bg-popover p-0 text-popover-foreground shadow-xl"
+          class="m-auto w-full max-w-[480px] sm:max-w-[500px] gap-0 overflow-hidden rounded-xl border-border/80 bg-popover p-0 text-popover-foreground shadow-xl"
         >
-        <View style={{ height: 460 }} class="flex-row" onKeyDown={handleDialogKeyDown}>
-          <If when={!searching()}>
-            <View
-              style={{ width: 48 }}
-              class="shrink-0 border-r border-border/60 bg-muted/30 py-2 items-center gap-1.5"
-              testID="model-picker-rail"
-            >
-              <RailItem
-                active={providerFilter() === "favorites"}
-                accessibilityLabel="Favorites"
-                onPress={() => providerFilter.set("favorites")}
-                testID="model-picker-filter-favorites"
-              >
-                <UiIcon
-                  name="star"
-                  class={
-                    providerFilter() === "favorites"
-                      ? "size-4 shrink-0 tint-foreground"
-                      : "size-4 shrink-0 tint-muted-foreground"
-                  }
-                />
-              </RailItem>
-
-              <RailItem
-                active={providerFilter() === "all"}
-                accessibilityLabel="All providers"
-                onPress={() => providerFilter.set("all")}
-                testID="model-picker-filter-all"
-              >
-                <Text
-                  class="text-xs font-semibold"
-                  classList={{
-                    "text-foreground": providerFilter() === "all",
-                    "text-muted-foreground": providerFilter() !== "all",
-                  }}
-                >
-                  All
-                </Text>
-              </RailItem>
-
-              <If when={providerOnlyFilters().length > 0}>
-                <Separator class="my-0.5 w-6 bg-border/60" />
-              </If>
-
-              <Scroll class="flex-1 min-h-0 w-full" contentClass="items-center gap-1.5">
-                <Each of={providerOnlyFilters()} key={(tab) => tab.id}>
-                  {(tab) => (
-                    <RailItem
-                      active={providerFilter() === tab().id}
-                      accessibilityLabel={tab().label}
-                      onPress={() => providerFilter.set(tab().id)}
-                      testID={`model-picker-filter-${tab().id}`}
-                    >
-                      <Text
-                        class="text-xs font-semibold"
-                        classList={{
-                          "text-foreground": providerFilter() === tab().id,
-                          "text-muted-foreground": providerFilter() !== tab().id,
-                        }}
-                      >
-                        {tab().monogram}
-                      </Text>
-                    </RailItem>
-                  )}
-                </Each>
-              </Scroll>
-            </View>
-          </If>
-
-          <View class="flex-1 min-w-0 min-h-0">
+          <View
+            style={{ height: 500 }}
+            class="flex-col min-w-0 min-h-0"
+            onKeyDown={handleDialogKeyDown}
+          >
             <View class="shrink-0 flex-row items-center gap-2 border-b border-border/60 px-3 py-1.5">
               <UiIcon name="search" class="size-3.5 shrink-0 tint-muted-foreground" />
               <Input
@@ -765,8 +764,16 @@ export function ModelPicker(props: ModelPickerProps) {
                 autoCorrect={false}
                 submitBehavior="submit"
                 testID="model-picker-search"
-                class="h-7 flex-1 min-w-0 bg-transparent text-xs text-foreground placeholder:text-muted-foreground focus:outline-none"
+                class="h-8 flex-1 min-w-0 bg-transparent text-xs text-foreground placeholder:text-muted-foreground focus:outline-none"
               />
+              <If when={catalogLoading()}>
+                <View
+                  class="shrink-0 items-center justify-center px-0.5"
+                  testID="model-picker-loading"
+                >
+                  <Spinner class="size-3.5 shrink-0 text-muted-foreground" />
+                </View>
+              </If>
               <UiIconButton
                 icon="refresh"
                 size="xs"
@@ -788,17 +795,48 @@ export function ModelPicker(props: ModelPickerProps) {
               />
             </View>
 
-            <If when={catalogLoading()}>
+            <If when={!searching()}>
               <View
-                class="shrink-0 flex-row items-center gap-2 border-b border-border/50 bg-muted/20 px-3 py-1.5"
-                testID="model-picker-loading"
+                class="shrink-0 border-b border-border/60 bg-muted/25 px-2.5 py-1.5"
+                testID="model-picker-rail"
               >
-                <Spinner class="size-3 shrink-0 text-muted-foreground" />
-                <Text class="text-xs text-muted-foreground">
-                  {activeCatalogStatus().refreshing
-                    ? "Refreshing models…"
-                    : "Loading models…"}
-                </Text>
+                <Scroll
+                  horizontal
+                  scrollbar={false}
+                  class="w-full"
+                  contentClass="flex-row items-center gap-1"
+                >
+                  <FilterPill
+                    active={providerFilter() === "all"}
+                    label="All"
+                    accessibilityLabel="All providers"
+                    onPress={() => providerFilter.set("all")}
+                    testID="model-picker-filter-all"
+                  />
+                  <FilterPill
+                    active={providerFilter() === "favorites"}
+                    label="Favorites"
+                    icon="star"
+                    accessibilityLabel="Favorites"
+                    onPress={() => providerFilter.set("favorites")}
+                    testID="model-picker-filter-favorites"
+                  />
+                  <If when={providerOnlyFilters().length > 0}>
+                    <View class="mx-0.5 h-3.5 w-px shrink-0 bg-border/70" />
+                  </If>
+                  <Each of={providerOnlyFilters()} key={(tab) => tab.id}>
+                    {(tab) => (
+                      <FilterPill
+                        active={providerFilter() === tab().id}
+                        label={tab().label}
+                        monogram={tab().monogram}
+                        accessibilityLabel={tab().label}
+                        onPress={() => providerFilter.set(tab().id)}
+                        testID={`model-picker-filter-${tab().id}`}
+                      />
+                    )}
+                  </Each>
+                </Scroll>
               </View>
             </If>
 
@@ -832,7 +870,7 @@ export function ModelPicker(props: ModelPickerProps) {
 
             <Scroll class="flex-1 min-h-0" contentClass="p-1.5 gap-0.5">
               <If when={recentEntries().length > 0}>
-                <Text class="px-2.5 pb-0.5 pt-1 text-xs font-medium text-muted-foreground">
+                <Text class="px-2.5 pb-0.5 pt-0.5 text-[11px] font-medium text-muted-foreground">
                   Recent
                 </Text>
                 <Each of={recentEntries()} key={(entry) => `recent:${entry.key}`}>
@@ -842,20 +880,25 @@ export function ModelPicker(props: ModelPickerProps) {
                       active={isSelected(entry())}
                       highlighted={highlightedIndex() === index()}
                       favorite={isFavorite(entry().key)}
-                      showProvider={providerFilter() === "all" || searching()}
+                      showProvider={providerFilter() === "all"}
                       onSelect={() => selectEntry(entry())}
                       onToggleFavorite={() => toggleFavorite(entry().key)}
                       testID={`model-picker-recent-${entry().instanceId}-${entry().modelId}`}
                     />
                   )}
                 </Each>
-                <Text class="px-2.5 pb-0.5 pt-2 text-xs font-medium text-muted-foreground">
-                  Models
-                </Text>
+                <If when={showProviderGroups()}>
+                  <Separator class="mx-2 my-1.5 bg-border/50" />
+                </If>
+                <If when={!showProviderGroups()}>
+                  <Text class="px-2.5 pb-0.5 pt-2 text-[11px] font-medium text-muted-foreground">
+                    Models
+                  </Text>
+                </If>
               </If>
 
-              <If when={filteredEntries().length === 0}>
-                <Empty class="border-0 px-4 py-12">
+              <If when={groupedFilteredEntries().length === 0}>
+                <Empty class="border-0 px-4 py-10">
                   <EmptyHeader>
                     <EmptyTitle
                       title={
@@ -897,38 +940,54 @@ export function ModelPicker(props: ModelPickerProps) {
                 </Empty>
               </If>
 
-              <Each of={filteredEntries()} key={(entry) => entry.key}>
-                {(entry, index) => (
-                  <ModelListRow
-                    entry={entry}
-                    active={isSelected(entry())}
-                    highlighted={highlightedIndex() === recentEntries().length + index()}
-                    favorite={isFavorite(entry().key)}
-                    showProvider={
-                      providerFilter() === "all" ||
-                      providerFilter() === "favorites" ||
-                      searching()
-                    }
-                    onSelect={() => selectEntry(entry())}
-                    onToggleFavorite={() => toggleFavorite(entry().key)}
-                  />
+              <Each of={groupedFilteredEntries()} key={(group) => group.instanceId}>
+                {(group, groupIndex) => (
+                  <View class={groupIndex() > 0 ? "pt-1.5" : ""}>
+                    <If when={showProviderGroups()}>
+                      <View class="flex-row items-center gap-1.5 px-2.5 pb-0.5 pt-0.5">
+                        <View class="size-3.5 shrink-0 items-center justify-center rounded-sm bg-muted/90">
+                          <Text class="text-[9px] font-semibold leading-none text-muted-foreground">
+                            {monogramOf(group().providerName)}
+                          </Text>
+                        </View>
+                        <Text class="text-[11px] font-medium text-muted-foreground">
+                          {group().providerName}
+                        </Text>
+                      </View>
+                    </If>
+                    <View class="gap-0.5">
+                      <Each of={group().entries} key={(entry) => entry.key}>
+                        {(entry) => (
+                          <ModelListRow
+                            entry={entry}
+                            active={isSelected(entry())}
+                            highlighted={
+                              highlightedIndex() === entryNavIndex().get(entry().key)
+                            }
+                            favorite={isFavorite(entry().key)}
+                            showProvider={false}
+                            onSelect={() => selectEntry(entry())}
+                            onToggleFavorite={() => toggleFavorite(entry().key)}
+                          />
+                        )}
+                      </Each>
+                    </View>
+                  </View>
                 )}
               </Each>
             </Scroll>
-          </View>
 
-          <If when={showEffortColumn()}>
-            <View
-              style={{ width: 204 }}
-              class="shrink-0 flex-col justify-between gap-2 border-l border-border/60 bg-muted/20 p-2.5"
-              testID="model-picker-effort-column"
-            >
-              <View class="flex-1 min-h-0 gap-1.5">
+            <If when={showEffortColumn()}>
+              <Separator class="bg-border/60" />
+              <View
+                class="shrink-0 gap-2 bg-muted/20 px-3 py-2.5"
+                testID="model-picker-effort-column"
+              >
                 <If when={optionsState().providerNotice}>
                   {(notice) => (
                     <Alert
                       testID="model-picker-provider-notice"
-                      class="flex shrink-0 rounded-md border-amber-500/30 bg-amber-500/10 px-2 py-1"
+                      class="flex shrink-0 rounded-md border-amber-500/30 bg-amber-500/10 px-2.5 py-1"
                     >
                       <AlertDescription
                         description={notice()}
@@ -940,7 +999,7 @@ export function ModelPicker(props: ModelPickerProps) {
                 <If when={optionsState().modelIsUnavailable}>
                   <Alert
                     testID="model-picker-model-unavailable-notice"
-                    class="flex shrink-0 rounded-md border-border/70 bg-muted/50 px-2 py-1"
+                    class="flex shrink-0 rounded-md border-border/70 bg-muted/50 px-2.5 py-1"
                   >
                     <AlertDescription
                       description="Model unavailable — saved options kept"
@@ -948,276 +1007,365 @@ export function ModelPicker(props: ModelPickerProps) {
                     />
                   </Alert>
                 </If>
-                <If when={optionsState().options.length > 0}>
-                  <Scroll class="flex-1 min-h-0" contentClass="gap-2.5">
-                    <Each of={optionsState().options} key={(opt) => `${optionsState().scopeKey}:${opt.id}`}>
+
+                <Each
+                  of={selectModelOptions()}
+                  key={(opt) => `${optionsState().scopeKey}:${opt.id}`}
+                >
+                  {(opt) => {
+                    const scopeKey = optionsState().scopeKey;
+                    const defaultChoice = () =>
+                      opt().choices.find((choice) => choice.isDefault) ?? null;
+                    const compactRow = () => opt().choices.length <= 6;
+                    return (
+                      <View class="gap-1">
+                        <View class="flex-row items-center justify-between gap-2">
+                          <Text class="text-[11px] font-medium text-muted-foreground">
+                            {opt().label}
+                          </Text>
+                          <View class="flex-row items-center gap-2 min-w-0">
+                            <If when={defaultChoice()}>
+                              {(def) => (
+                                <Text
+                                  class="shrink-0 text-[10px] text-muted-foreground/80"
+                                  testID={`model-picker-option-default-${opt().id}-${String(def().value)}`}
+                                >
+                                  {`Default: ${def().label}`}
+                                </Text>
+                              )}
+                            </If>
+                            <If when={opt().savedValueInvalid && opt().savedValueDisplay !== null}>
+                              <Text
+                                class="truncate text-[10px] text-amber-700 dark:text-amber-300"
+                                testID={`model-picker-option-invalid-${opt().id}`}
+                              >
+                                {`Saved: ${opt().savedValueDisplay} (unsupported)`}
+                              </Text>
+                            </If>
+                          </View>
+                        </View>
+                        <View
+                          class="flex-row items-center gap-0.5 rounded-md bg-muted/70 p-0.5"
+                          classList={{
+                            "flex-wrap": !compactRow(),
+                          }}
+                        >
+                          <Each
+                            of={opt().choices}
+                            key={(choice) => `${scopeKey}:${opt().id}:${String(choice.value)}`}
+                          >
+                            {(choice) => (
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                disabled={
+                                  props.disabled === true ||
+                                  props.onChangeModelOption === undefined
+                                }
+                                accessibilityState={{
+                                  selected: choice().selected,
+                                  disabled:
+                                    props.disabled === true ||
+                                    props.onChangeModelOption === undefined,
+                                }}
+                                onPress={() =>
+                                  handleModelOptionChange(
+                                    scopeKey,
+                                    opt().id,
+                                    choice().value,
+                                  )
+                                }
+                                testID={`model-picker-option-${opt().id}-${String(choice().value)}`}
+                                class="h-6 min-w-0 justify-center rounded px-2 text-xs transition"
+                                classList={{
+                                  "flex-1": compactRow(),
+                                  "shrink-0": !compactRow(),
+                                  "bg-background text-foreground shadow-xs font-medium hover:bg-background":
+                                    choice().selected,
+                                  "text-muted-foreground hover:text-foreground hover:bg-background/40":
+                                    !choice().selected,
+                                }}
+                              >
+                                <View class="flex-row items-center justify-center gap-1 min-w-0">
+                                  <Text
+                                    class="truncate text-xs"
+                                    classList={{
+                                      "font-medium text-foreground": choice().selected,
+                                      "text-muted-foreground": !choice().selected,
+                                    }}
+                                  >
+                                    {choice().label}
+                                  </Text>
+                                  <If when={choice().isDefault && !choice().selected}>
+                                    <View class="size-1 shrink-0 rounded-full bg-muted-foreground/50" />
+                                  </If>
+                                </View>
+                              </Button>
+                            )}
+                          </Each>
+                        </View>
+                      </View>
+                    );
+                  }}
+                </Each>
+
+                <If when={booleanModelOptions().length > 0}>
+                  <View class="flex-row flex-wrap items-center gap-x-4 gap-y-1.5">
+                    <Each
+                      of={booleanModelOptions()}
+                      key={(opt) => `${optionsState().scopeKey}:bool:${opt.id}`}
+                    >
                       {(opt) => {
                         const scopeKey = optionsState().scopeKey;
                         return (
-                          <View class="gap-1">
-                            <If when={opt().kind === "boolean"}>
-                              <View class="gap-0.5 px-1">
-                                <View class="h-7 flex-row items-center justify-between gap-2">
-                                  <View class="min-w-0 flex-1 flex-row items-center gap-1">
-                                    <Text class="min-w-0 truncate text-xs font-medium text-muted-foreground">
-                                      {opt().label}
-                                    </Text>
-                                    <If when={opt().hasValidDefault}>
-                                      <Badge
-                                        variant="outline"
-                                        label={`Def: ${opt().defaultValue === true || String(opt().defaultValue).toLowerCase() === "true" ? "On" : "Off"}`}
-                                        class="h-4 shrink-0 rounded border-border/60 bg-background/70 px-1 py-0 text-[10px] font-normal text-muted-foreground"
-                                        testID={`model-picker-option-default-${opt().id}`}
-                                      />
-                                    </If>
-                                  </View>
-                                  <Switch
-                                    size="sm"
-                                    checked={opt().checked}
-                                    disabled={
-                                      props.disabled === true ||
-                                      props.onChangeModelOption === undefined
-                                    }
-                                    onCheckedChange={({ checked }) =>
-                                      handleModelOptionChange(scopeKey, opt().id, checked)
-                                    }
-                                    accessibilityLabel={opt().label}
-                                    testID={`model-picker-option-${opt().id}`}
-                                  />
-                                </View>
-                                <If when={opt().savedValueInvalid && opt().savedValueDisplay !== null}>
-                                  <Text
-                                    class="truncate text-[11px] text-amber-700 dark:text-amber-300"
-                                    testID={`model-picker-option-invalid-${opt().id}`}
-                                  >
-                                    {`Saved: ${opt().savedValueDisplay} (unsupported)`}
-                                  </Text>
-                                </If>
-                              </View>
-                            </If>
-                            <If when={opt().kind === "select"}>
-                              <View class="gap-1 px-1">
-                                <Text class="text-xs font-medium text-muted-foreground">
-                                  {opt().label}
+                          <View class="gap-0.5">
+                            <View class="h-6 flex-row items-center gap-2">
+                              <Text class="text-[11px] font-medium text-muted-foreground">
+                                {opt().label}
+                              </Text>
+                              <If when={opt().hasValidDefault}>
+                                <Text
+                                  class="text-[10px] text-muted-foreground/75"
+                                  testID={`model-picker-option-default-${opt().id}`}
+                                >
+                                  {`(${opt().defaultValue === true || String(opt().defaultValue).toLowerCase() === "true" ? "On" : "Off"})`}
                                 </Text>
-                                <View class="flex-row flex-wrap gap-1">
-                                  <Each
-                                    of={opt().choices}
-                                    key={(choice) => `${scopeKey}:${opt().id}:${String(choice.value)}`}
-                                  >
-                                    {(choice) => (
-                                      <Button
-                                        variant={choice().selected ? "secondary" : "outline"}
-                                        size="xs"
-                                        disabled={
-                                          props.disabled === true ||
-                                          props.onChangeModelOption === undefined
-                                        }
-                                        accessibilityState={{
-                                          selected: choice().selected,
-                                          disabled:
-                                            props.disabled === true ||
-                                            props.onChangeModelOption === undefined,
-                                        }}
-                                        onPress={() =>
-                                          handleModelOptionChange(
-                                            scopeKey,
-                                            opt().id,
-                                            choice().value,
-                                          )
-                                        }
-                                        testID={`model-picker-option-${opt().id}-${String(choice().value)}`}
-                                        class="h-6 gap-1 rounded-md px-2 text-xs"
-                                        classList={{
-                                          "border-primary/50 bg-accent font-medium text-foreground":
-                                            choice().selected,
-                                          "border-border/60 bg-background/60 text-muted-foreground hover:text-foreground":
-                                            !choice().selected,
-                                        }}
-                                      >
-                                        <View class="flex-row items-center gap-1">
-                                          <Text class="text-xs">{choice().label}</Text>
-                                          <If when={choice().isDefault}>
-                                            <Badge
-                                              variant="outline"
-                                              label="Default"
-                                              class="h-3.5 rounded border-border/60 bg-muted/60 px-1 py-0 text-[10px] font-normal leading-tight text-muted-foreground"
-                                              testID={`model-picker-option-default-${opt().id}-${String(choice().value)}`}
-                                            />
-                                          </If>
-                                        </View>
-                                      </Button>
-                                    )}
-                                  </Each>
-                                </View>
-                                <If when={opt().savedValueInvalid && opt().savedValueDisplay !== null}>
-                                  <Text
-                                    class="truncate text-[11px] text-amber-700 dark:text-amber-300"
-                                    testID={`model-picker-option-invalid-${opt().id}`}
-                                  >
-                                    {`Saved: ${opt().savedValueDisplay} (unsupported)`}
-                                  </Text>
-                                </If>
-                              </View>
+                              </If>
+                              <Switch
+                                size="sm"
+                                checked={opt().checked}
+                                disabled={
+                                  props.disabled === true ||
+                                  props.onChangeModelOption === undefined
+                                }
+                                onCheckedChange={({ checked }) =>
+                                  handleModelOptionChange(scopeKey, opt().id, checked)
+                                }
+                                accessibilityLabel={opt().label}
+                                testID={`model-picker-option-${opt().id}`}
+                              />
+                            </View>
+                            <If when={opt().savedValueInvalid && opt().savedValueDisplay !== null}>
+                              <Text
+                                class="truncate text-[10px] text-amber-700 dark:text-amber-300"
+                                testID={`model-picker-option-invalid-${opt().id}`}
+                              >
+                                {`Saved: ${opt().savedValueDisplay} (unsupported)`}
+                              </Text>
                             </If>
                           </View>
                         );
                       }}
                     </Each>
-                  </Scroll>
+                  </View>
                 </If>
+
                 <If when={optionsState().options.length === 0 && optionsState().legacyEffort !== null}>
-                  <Text class="px-2 pt-0.5 text-xs font-medium text-muted-foreground">
-                    {optionsState().legacyEffort!.label}
-                  </Text>
-                  <Scroll class="flex-1 min-h-0" contentClass="gap-0.5">
-                    <Each
-                      of={optionsState().legacyEffort!.values}
-                      key={(level) => `${optionsState().scopeKey}:legacy:${level}`}
+                  <View class="gap-1">
+                    <View class="flex-row items-center justify-between gap-2">
+                      <Text class="text-[11px] font-medium text-muted-foreground">
+                        {optionsState().legacyEffort!.label}
+                      </Text>
+                      <If
+                        when={
+                          optionsState().legacyEffort!.savedValueInvalid &&
+                          optionsState().legacyEffort!.savedValueDisplay !== null
+                        }
+                      >
+                        <Text
+                          class="truncate text-[10px] text-amber-700 dark:text-amber-300"
+                          testID="model-picker-effort-invalid"
+                        >
+                          {`Saved: ${optionsState().legacyEffort!.savedValueDisplay} (unsupported)`}
+                        </Text>
+                      </If>
+                    </View>
+                    <View
+                      class="flex-row items-center gap-0.5 rounded-md bg-muted/70 p-0.5"
+                      classList={{
+                        "flex-wrap": optionsState().legacyEffort!.values.length > 6,
+                      }}
                     >
-                      {(level) => {
-                        const scopeKey = optionsState().scopeKey;
-                        const active = () => optionsState().legacyEffort?.currentValue === level();
-                        return (
-                          <Button
-                            variant={active() ? "secondary" : "ghost"}
-                            size="sm"
-                            disabled={props.disabled === true || props.onSelectEffort === undefined}
-                            accessibilityState={{
-                              selected: active(),
-                              disabled: props.disabled === true || props.onSelectEffort === undefined,
-                            }}
-                            onPress={() => handleLegacyEffortSelect(scopeKey, level())}
-                            testID={`model-picker-effort-${level()}`}
-                            class="h-7 w-full justify-between rounded-md px-2 text-xs"
-                            classList={{
-                              "bg-accent font-medium text-foreground": active(),
-                              "text-muted-foreground hover:text-foreground": !active(),
-                            }}
-                          >
-                            <View class="flex-1 min-w-0 flex-row items-center justify-between gap-2">
-                              <Text class="truncate text-xs">
+                      <Each
+                        of={optionsState().legacyEffort!.values}
+                        key={(level) => `${optionsState().scopeKey}:legacy:${level}`}
+                      >
+                        {(level) => {
+                          const scopeKey = optionsState().scopeKey;
+                          const active = () =>
+                            optionsState().legacyEffort?.currentValue === level();
+                          const compactRow = () =>
+                            (optionsState().legacyEffort?.values.length ?? 0) <= 6;
+                          return (
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              disabled={props.disabled === true || props.onSelectEffort === undefined}
+                              accessibilityState={{
+                                selected: active(),
+                                disabled:
+                                  props.disabled === true || props.onSelectEffort === undefined,
+                              }}
+                              onPress={() => handleLegacyEffortSelect(scopeKey, level())}
+                              testID={`model-picker-effort-${level()}`}
+                              class="h-6 min-w-0 justify-center rounded px-2 text-xs transition"
+                              classList={{
+                                "flex-1": compactRow(),
+                                "shrink-0": !compactRow(),
+                                "bg-background text-foreground shadow-xs font-medium hover:bg-background":
+                                  active(),
+                                "text-muted-foreground hover:text-foreground hover:bg-background/40":
+                                  !active(),
+                              }}
+                            >
+                              <Text
+                                class="truncate text-xs"
+                                classList={{
+                                  "font-medium text-foreground": active(),
+                                  "text-muted-foreground": !active(),
+                                }}
+                              >
                                 {thinkingLabel(level())}
                               </Text>
-                              <If when={active()}>
-                                <UiIcon name="check" class="size-3.5 shrink-0 tint-foreground" />
-                              </If>
-                            </View>
-                          </Button>
-                        );
-                      }}
-                    </Each>
-                  </Scroll>
-                  <If
-                    when={
-                      optionsState().legacyEffort!.savedValueInvalid &&
-                      optionsState().legacyEffort!.savedValueDisplay !== null
-                    }
-                  >
-                    <Text
-                      class="px-2 truncate text-[11px] text-amber-700 dark:text-amber-300"
-                      testID="model-picker-effort-invalid"
-                    >
-                      {`Saved: ${optionsState().legacyEffort!.savedValueDisplay} (unsupported)`}
-                    </Text>
-                  </If>
+                            </Button>
+                          );
+                        }}
+                      </Each>
+                    </View>
+                  </View>
                 </If>
+
                 <If when={optionsState().savedUnknownOptions.length > 0}>
                   <View
-                    class="shrink-0 gap-0.5 px-1 pt-1"
+                    class="flex-row flex-wrap items-center gap-x-2 gap-y-0.5"
                     testID="model-picker-saved-options"
                   >
-                    <Separator class="mb-1 bg-border/50" />
                     <Text class="text-[10px] font-medium uppercase tracking-wide text-muted-foreground/80">
-                      Saved options
+                      Saved:
                     </Text>
                     <Each of={optionsState().savedUnknownOptions} key={(entry) => entry.key}>
                       {(entry) => (
                         <Text class="truncate text-[11px] text-muted-foreground">
-                          {`Saved: ${entry().key}=${entry().display}`}
+                          {`${entry().key}=${entry().display}`}
                         </Text>
                       )}
                     </Each>
                   </View>
                 </If>
+
                 <If when={optionsState().modelSwitchRequiresRestart}>
                   <Text
-                    class="shrink-0 px-1 text-[11px] leading-snug text-muted-foreground"
+                    class="text-[11px] leading-snug text-muted-foreground"
                     testID="model-picker-model-switch-note"
                   >
                     Model change starts a new session
                   </Text>
                 </If>
-              </View>
 
-              <If when={showPermissionsSection()}>
-                <View class="shrink-0 gap-1.5 pt-1">
-                  <Separator class="mb-1 bg-border/60" />
-                  <View class="flex-row items-center gap-1 px-1">
-                    <UiIcon name="shield" class="size-3 shrink-0 tint-muted-foreground" />
-                    <Text class="text-xs font-medium text-muted-foreground">Permissions</Text>
+                <If when={showPermissionsSection()}>
+                  <View class="flex-row items-center gap-2 pt-0.5">
+                    <View class="shrink-0 flex-row items-center gap-1.5">
+                      <UiIcon name="shield" class="size-3.5 shrink-0 tint-muted-foreground" />
+                      <Text class="text-xs font-medium text-muted-foreground">Permissions</Text>
+                    </View>
+                    <Select
+                      size="sm"
+                      items={runtimeSelectItems()}
+                      value={props.runtimeMode ?? "approval-required"}
+                      disabled={props.disabled === true}
+                      onValueChange={({ value }) => handleRuntimeModeChange(value)}
+                      accessibilityLabel="Permissions"
+                      testID="model-picker-permissions-trigger"
+                      class="h-7 w-[176px] shrink-0 text-xs"
+                      contentClass="rounded-lg border-border/80 bg-popover p-1 text-popover-foreground shadow-md"
+                    />
+                    <If when={optionsState().runtimeModeSwitchRequiresRestart}>
+                      <Text
+                        class="min-w-0 flex-1 truncate text-[11px] text-muted-foreground"
+                        testID="model-picker-runtime-switch-note"
+                      >
+                        Starts new session
+                      </Text>
+                    </If>
                   </View>
-                  <Select
-                    size="sm"
-                    items={runtimeSelectItems()}
-                    value={props.runtimeMode ?? "approval-required"}
-                    disabled={props.disabled === true}
-                    onValueChange={({ value }) => handleRuntimeModeChange(value)}
-                    accessibilityLabel="Permissions"
-                    testID="model-picker-permissions-trigger"
-                    class="h-7 w-full text-xs"
-                    contentClass="rounded-lg border-border/80 bg-popover p-1 text-popover-foreground shadow-md"
-                  />
-                  <If when={optionsState().runtimeModeSwitchRequiresRestart}>
-                    <Text
-                      class="px-1 text-[11px] leading-snug text-muted-foreground"
-                      testID="model-picker-runtime-switch-note"
-                    >
-                      Permission change starts a new session
-                    </Text>
-                  </If>
-                </View>
-              </If>
-            </View>
-          </If>
-        </View>
+                </If>
+              </View>
+            </If>
+          </View>
         </DialogContent>
       </Dialog>
     </>
   );
 }
 
-function RailItem(props: {
+function FilterPill(props: {
   active: boolean;
+  label: string;
+  monogram?: string;
+  icon?: "star";
   accessibilityLabel: string;
   onPress: () => void;
   testID?: string;
-  children: unknown;
 }) {
   return (
-    <View class="relative w-full items-center justify-center">
-      <If when={props.active}>
-        <View
-          class="absolute left-0 h-5 w-0.5 rounded-r-full bg-primary"
-          style={{ left: 0 }}
-        />
-      </If>
-      <Button
-        variant={props.active ? "secondary" : "ghost"}
-        size="icon-sm"
-        accessibilityState={{ selected: props.active }}
-        accessibilityLabel={props.accessibilityLabel}
-        onPress={props.onPress}
-        testID={props.testID}
-        class="size-8 items-center justify-center rounded-lg"
-        classList={{
-          "bg-background shadow-sm": props.active,
-          "hover:bg-accent/60": !props.active,
-        }}
-      >
-        <View class="items-center justify-center">{props.children as never}</View>
-      </Button>
-    </View>
+    <Button
+      variant="ghost"
+      size="xs"
+      accessibilityState={{ selected: props.active }}
+      accessibilityLabel={props.accessibilityLabel}
+      onPress={props.onPress}
+      testID={props.testID}
+      class="h-6 shrink-0 flex-row items-center gap-1 rounded-md border px-2 text-xs transition"
+      classList={{
+        "border-border/70 bg-background text-foreground shadow-xs font-medium hover:bg-background":
+          props.active,
+        "border-transparent text-muted-foreground hover:bg-accent/60 hover:text-foreground":
+          !props.active,
+      }}
+    >
+      <View class="flex-row items-center gap-1.5">
+        <If when={props.icon === "star"}>
+          <UiIcon
+            name="star"
+            class={
+              props.active
+                ? "size-3 shrink-0 tint-foreground"
+                : "size-3 shrink-0 tint-muted-foreground"
+            }
+          />
+        </If>
+        <If when={props.monogram}>
+          {(initial) => (
+            <View
+              class="size-3.5 shrink-0 items-center justify-center rounded-sm"
+              classList={{
+                "bg-muted": props.active,
+                "bg-muted/80": !props.active,
+              }}
+            >
+              <Text
+                class="text-[9px] font-semibold leading-none"
+                classList={{
+                  "text-foreground": props.active,
+                  "text-muted-foreground": !props.active,
+                }}
+              >
+                {initial()}
+              </Text>
+            </View>
+          )}
+        </If>
+        <Text
+          class="text-xs leading-none"
+          classList={{
+            "font-medium text-foreground": props.active,
+            "text-muted-foreground": !props.active,
+          }}
+        >
+          {props.label}
+        </Text>
+      </View>
+    </Button>
   );
 }
 
@@ -1250,7 +1398,7 @@ function ModelListRow(props: {
           {props.entry().label}
         </Text>
         <If when={props.showProvider === true}>
-          <Text class="shrink-0 text-xs text-muted-foreground/70">
+          <Text class="shrink-0 text-[11px] text-muted-foreground/70">
             {props.entry().providerName}
           </Text>
         </If>
@@ -1272,7 +1420,7 @@ function ModelListRow(props: {
           )}
         </If>
         <If when={props.active}>
-          <UiIcon name="check" class="size-3.5 shrink-0 tint-foreground" />
+          <UiIcon name="check" class="size-3.5 shrink-0 tint-primary" />
         </If>
       </View>
       <UiIconButton
