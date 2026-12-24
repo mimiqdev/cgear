@@ -6,6 +6,18 @@ import type { SettingsTargetId } from "./settingsSearch";
 import { type Accessor, type InputRef, cleanup, computed, effect, keymap, signal, Text, untracked, View, windowSize } from "nsh";
 import { Button, ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { currentWindow, isAvailable, type TitleBarArea, type WindowRef } from "nsh/desktop";
+import {
+  Alert,
+  AlertDescription,
+  Button as ShadcnButton,
+  Empty,
+  EmptyContent,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+  Spinner,
+} from "nsh-shadcn";
 
 import type { EnvironmentId, ProjectId, ThreadId, ThreadShell, TurnItemId } from "../contracts";
 import type { ClientRegistry, DesktopUpdater, LocalBackendManager } from "../runtime";
@@ -1350,11 +1362,16 @@ export function Workspace(props: WorkspaceProps) {
     >
       <If when={initError()}>
         {(error) => (
-          <View class="shrink-0 border-b border-red-500/30 bg-red-500/10 px-4 py-2">
-            <Text class="text-xs text-red-700 dark:text-red-300">
-              {`Failed to initialize workspace state: ${error()}`}
-            </Text>
-          </View>
+          <Alert
+            variant="destructive"
+            icon="circle-alert"
+            class="shrink-0 rounded-none border-x-0 border-t-0 border-b border-destructive/30 bg-destructive/10 px-3 py-1.5"
+          >
+            <AlertDescription
+              description={`Failed to initialize workspace state: ${error()}`}
+              class="text-xs"
+            />
+          </Alert>
         )}
       </If>
 
@@ -1468,40 +1485,45 @@ export function Workspace(props: WorkspaceProps) {
             />
 
             <If when={updater.bannerVisible()}>
-              <View
-                class="shrink-0 flex-row items-center justify-between gap-2 border-b border-border/70 bg-primary/8 px-4 py-1.5"
+              <Alert
+                icon="download"
                 testID="workspace-update-banner"
+                class="shrink-0 flex-row items-center justify-between gap-2 rounded-none border-x-0 border-t-0 border-b border-border/70 bg-primary/8 px-3 py-1"
               >
                 <View class="flex-1 min-w-0 flex-row items-center gap-2">
-                  <UiIcon name="download" class="size-3.5 shrink-0 tint-primary" />
                   <UiBadge
                     label={`v${updater.state().availableVersion ?? ""}`}
                     tone={updater.state().status === "ready" ? "success" : "accent"}
                     mono
                   />
-                  <Text class="flex-1 min-w-0 truncate text-xs text-foreground">
-                    {updater.state().status === "ready"
-                      ? "Update downloaded and ready to install."
-                      : "A new version of c-gear is available."}
-                  </Text>
+                  <AlertDescription
+                    description={
+                      updater.state().status === "ready"
+                        ? "Update downloaded and ready to install."
+                        : "A new version of c-gear is available."
+                    }
+                    class="flex-1 min-w-0 truncate text-xs text-foreground"
+                  />
                 </View>
-                <View class="shrink-0 flex-row items-center gap-1.5">
+                <View class="shrink-0 flex-row items-center gap-1">
                   <If when={updater.state().status === "available" && updater.state().canInstall}>
-                    <UiButton
+                    <ShadcnButton
                       size="xs"
-                      variant="primary"
+                      variant="default"
                       label="Download"
                       onPress={() => void updater.downloadUpdate()}
                       testID="workspace-update-banner-download"
+                      class="h-6 px-2 text-xs"
                     />
                   </If>
                   <If when={updater.state().status === "ready"}>
-                    <UiButton
+                    <ShadcnButton
                       size="xs"
-                      variant="primary"
+                      variant="default"
                       label="Restart to Update"
                       onPress={() => void updater.installAndRestart()}
                       testID="workspace-update-banner-restart"
+                      class="h-6 px-2 text-xs"
                     />
                   </If>
                   <UiIconButton
@@ -1512,49 +1534,56 @@ export function Workspace(props: WorkspaceProps) {
                     testID="workspace-update-banner-dismiss"
                   />
                 </View>
-              </View>
+              </Alert>
             </If>
 
             <If when={skippedNavBanner()}>
               {(message) => (
-                <View
-                  class="shrink-0 flex-row items-center justify-between gap-2 border-b border-border bg-muted/60 px-4 py-1.5"
+                <Alert
                   testID="workspace-nav-skipped-banner"
+                  class="shrink-0 flex-row items-center justify-between gap-2 rounded-none border-x-0 border-t-0 border-b border-border bg-muted/60 px-3 py-1"
                 >
-                  <Text class="text-xs text-muted-foreground">{message()}</Text>
+                  <AlertDescription
+                    description={message()}
+                    class="flex-1 min-w-0 truncate text-xs text-muted-foreground"
+                  />
                   <UiIconButton
                     icon="x"
-                    size="sm"
+                    size="xs"
                     accessibilityLabel="Dismiss navigation notice"
                     onPress={dismissSkippedNavBanner}
                     testID="workspace-nav-skipped-dismiss"
                   />
-                </View>
+                </Alert>
               )}
             </If>
 
             <If when={!registry.initialized()}>
-              <View class="flex-1 items-center justify-center p-8">
-                <Text class="text-sm text-muted-foreground">Starting workspace…</Text>
+              <View class="flex-1 flex-row items-center justify-center gap-2 p-8">
+                <Spinner class="size-4 text-muted-foreground" accessibilityLabel="Starting workspace" />
+                <Text class="text-xs text-muted-foreground">Starting workspace…</Text>
               </View>
             </If>
 
             <If when={registry.initialized() && activeThread() !== null}>
               <If when={sideChatErrorBanner() !== null}>
-                <View
+                <Alert
+                  variant="destructive"
+                  icon="circle-alert"
                   testID="workspace-side-chat-error"
-                  class="shrink-0 flex-row items-center justify-between gap-2 border-b border-red-500/30 bg-red-500/10 px-4 py-1.5"
+                  class="shrink-0 flex-row items-center justify-between gap-2 rounded-none border-x-0 border-t-0 border-b border-destructive/30 bg-destructive/10 px-3 py-1"
                 >
-                  <Text class="flex-1 text-xs text-red-700 dark:text-red-300">
-                    {sideChatErrorBanner() ?? ""}
-                  </Text>
+                  <AlertDescription
+                    description={sideChatErrorBanner() ?? ""}
+                    class="flex-1 min-w-0 text-xs"
+                  />
                   <UiIconButton
                     icon="x"
                     size="xs"
                     accessibilityLabel="Dismiss side chat error"
                     onPress={() => sideChatErrorBanner.set(null)}
                   />
-                </View>
+                </Alert>
               </If>
               <Timeline
                 registry={registry}
@@ -1935,57 +1964,65 @@ function WorkspaceEmpty(props: WorkspaceEmptyProps) {
 
   return (
     <View class="flex-1 min-h-0 items-center justify-center bg-background p-8">
-      <View class="w-full max-w-sm items-center gap-3 px-6 py-8">
+      <Empty class="w-full max-w-sm border-0">
         <If when={environments().length === 0}>
-          <Text class="text-base font-medium tracking-tight text-foreground">
-            Pair an cgear-server
-          </Text>
-          <Text class="text-center text-sm text-muted-foreground">
-            Connect to a server by direct IP and one-time invite code. For this machine, loopback
-            127.0.0.1:7319 works out of the box.
-          </Text>
-          <View class="pt-1">
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <UiIcon name="server" class="size-5 shrink-0 tint-muted-foreground" />
+            </EmptyMedia>
+            <EmptyTitle title="Pair an cgear-server" />
+            <EmptyDescription description="Connect to a server by direct IP and one-time invite code. For this machine, loopback 127.0.0.1:7319 works out of the box." />
+          </EmptyHeader>
+          <EmptyContent>
             <UiButton
               variant="primary"
-              size="md"
+              size="sm"
               label="Pair server"
               onPress={props.onOpenPairing}
               testID="empty-pair-server"
             />
-          </View>
+          </EmptyContent>
         </If>
 
         <If when={environments().length > 0 && projects().length === 0}>
-          <Text class="text-base font-medium tracking-tight text-foreground">
-            {connectionState() === "connected" ? "No projects yet" : "Waiting for server…"}
-          </Text>
-          <Text class="text-center text-sm text-muted-foreground">
-            {connectionState() === "connected"
-              ? "Add a project in the sidebar with its title and workspace path, then start a thread."
-              : "The workspace will load projects and threads once the environment connects."}
-          </Text>
-          <UiBadge label={connectionStatus().label} tone={connectionStatus().tone} />
-          <View class="pt-1">
+          <EmptyHeader>
+            <EmptyMedia variant="icon" icon="folder" />
+            <EmptyTitle
+              title={connectionState() === "connected" ? "No projects yet" : "Waiting for server…"}
+            />
+            <EmptyDescription
+              description={
+                connectionState() === "connected"
+                  ? "Add a project in the sidebar with its title and workspace path, then start a thread."
+                  : "The workspace will load projects and threads once the environment connects."
+              }
+            />
+          </EmptyHeader>
+          <EmptyContent class="items-center gap-2">
+            <UiBadge label={connectionStatus().label} tone={connectionStatus().tone} />
             <UiButton
               variant="secondary"
-              size="md"
+              size="sm"
               label="Environments"
               onPress={props.onOpenPairing}
             />
-          </View>
+          </EmptyContent>
         </If>
 
         <If when={projects().length > 0}>
-          <Text class="text-base font-medium tracking-tight text-foreground">
-            {activeProjectTitle() !== null
-              ? `Select a thread in ${activeProjectTitle()}`
-              : "Select a thread"}
-          </Text>
-          <Text class="text-center text-sm text-muted-foreground">
-            Choose a thread from the sidebar, or start a fresh conversation from any project.
-          </Text>
+          <EmptyHeader>
+            <EmptyMedia variant="icon" icon="message-square" />
+            <EmptyTitle
+              title={
+                activeProjectTitle() !== null
+                  ? `Select a thread in ${activeProjectTitle()}`
+                  : "Select a thread"
+              }
+            />
+            <EmptyDescription description="Choose a thread from the sidebar, or start a fresh conversation from any project." />
+          </EmptyHeader>
         </If>
-      </View>
+      </Empty>
     </View>
   );
 }

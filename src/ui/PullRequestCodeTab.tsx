@@ -1,5 +1,26 @@
 import { cleanup, computed, effect, Scroll, signal, Text, untracked, View } from "nsh";
-import { Button, Input } from "nsh/base";
+import { DiffView, type DiffLayout } from "nsh/base";
+import {
+  Alert,
+  AlertDescription,
+  Badge,
+  Button,
+  Card,
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+  Empty,
+  EmptyContent,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+  Input,
+  Separator,
+  Spinner,
+  Tooltip,
+  TooltipContent,
+} from "nsh-shadcn";
 
 import type {
   PullRequestDiffFile,
@@ -8,14 +29,13 @@ import type {
   PullRequestInfo,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import { UiIcon } from "./icons";
+import { UiIcon, UiIconButton } from "./icons";
 import { describeError } from "./logic";
-import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
+import { UiBadge, UiErrorBanner } from "./primitives";
 import {
   filterDiffFiles,
   formatDiffFileStatus,
   parseUnifiedPatch,
-  type ParsedDiffLineKind,
 } from "./pullRequestDiff";
 
 export interface PullRequestCodeTabProps {
@@ -24,44 +44,12 @@ export interface PullRequestCodeTabProps {
   revision: number;
 }
 
+const DIFF_ROW_HEIGHT = 20;
+const DIFF_MAX_CARD_HEIGHT = 560;
+const DIFF_MIN_CARD_HEIGHT = 40;
+
 function diffFileKey(file: PullRequestDiffFile): string {
   return file.previousPath ? `${file.previousPath}->${file.path}` : file.path;
-}
-
-function diffLineRowClassList(kind: ParsedDiffLineKind): Record<string, boolean> {
-  return {
-    "bg-emerald-500/12": kind === "add",
-    "bg-rose-500/12": kind === "del",
-    "bg-muted/30": kind === "meta",
-  };
-}
-
-function diffLineMarker(kind: ParsedDiffLineKind): string {
-  switch (kind) {
-    case "add":
-      return "+";
-    case "del":
-      return "-";
-    case "context":
-      return " ";
-    case "meta":
-      return "";
-  }
-}
-
-function diffLineMarkerClassList(kind: ParsedDiffLineKind): Record<string, boolean> {
-  return {
-    "text-emerald-600 dark:text-emerald-400": kind === "add",
-    "text-rose-600 dark:text-rose-400": kind === "del",
-    "text-muted-foreground/50": kind === "context" || kind === "meta",
-  };
-}
-
-function diffLineTextClassList(kind: ParsedDiffLineKind): Record<string, boolean> {
-  return {
-    "text-foreground": kind === "context" || kind === "add" || kind === "del",
-    "text-muted-foreground italic": kind === "meta",
-  };
 }
 
 function fileStatusBadge(status: PullRequestDiffFileStatus) {
@@ -72,63 +60,90 @@ function fileDisplayPath(file: PullRequestDiffFile): string {
   return file.previousPath ? `${file.previousPath} → ${file.path}` : file.path;
 }
 
+function normalizeSingleFilePatch(file: PullRequestDiffFile): string {
+  const raw = file.patch ?? "";
+  if (raw.startsWith("diff --git ") || raw.startsWith("--- ")) {
+    return raw;
+  }
+  const oldHeader =
+    file.status === "added" ? "/dev/null" : `a/${file.previousPath ?? file.path}`;
+  const newHeader = file.status === "removed" ? "/dev/null" : `b/${file.path}`;
+  return `--- ${oldHeader}\n+++ ${newHeader}\n${raw}`;
+}
+
+function estimatePatchCardHeight(patch: string): number {
+  const hunks = parseUnifiedPatch(patch);
+  if (hunks.length === 0) return DIFF_MIN_CARD_HEIGHT;
+  let rows = 0;
+  for (const hunk of hunks) {
+    rows += 1 + hunk.lines.length;
+  }
+  return Math.max(DIFF_MIN_CARD_HEIGHT, Math.min(DIFF_MAX_CARD_HEIGHT, rows * DIFF_ROW_HEIGHT + 8));
+}
+
 interface PullRequestDiffFileCardProps {
   file: () => PullRequestDiffFile;
   collapsed: () => boolean;
+  layout: () => DiffLayout;
   onToggle: () => void;
 }
 
 function PullRequestDiffFileCard(props: PullRequestDiffFileCardProps) {
   const statusMeta = computed(() => fileStatusBadge(props.file().status));
-  const hunks = computed(() => {
+  const hasPatch = computed(() => {
     const file = props.file();
-    if (file.patchOmitted || !file.patch) return [];
-    return parseUnifiedPatch(file.patch).map((hunk, hunkIndex) => ({
-      key: `${hunkIndex}:${hunk.oldStart}:${hunk.newStart}`,
-      header: hunk.header,
-      lines: hunk.lines.map((line, lineIndex) => ({
-        key: `${lineIndex}:${line.kind}:${line.oldLine ?? ""}:${line.newLine ?? ""}`,
-        ...line,
-      })),
-    }));
+    return file.patchOmitted !== true && Boolean(file.patch);
+  });
+  const hasHunks = computed(() => {
+    const file = props.file();
+    if (!hasPatch() || !file.patch) return false;
+    return parseUnifiedPatch(file.patch).length > 0;
+  });
+  const normalizedPatch = computed(() => normalizeSingleFilePatch(props.file()));
+  const cardDiffHeight = computed(() => {
+    const file = props.file();
+    if (!file.patch) return DIFF_MIN_CARD_HEIGHT;
+    return estimatePatchCardHeight(file.patch);
   });
 
   return (
-    <View
-      class="overflow-hidden rounded-lg border border-border/60 bg-background"
+    <Card
+      class="gap-0 overflow-hidden rounded-lg border border-border/60 bg-background py-0 shadow-none"
       testID={`pr-code-file-${props.file().path}`}
     >
-      <Button
-        onPress={props.onToggle}
-        accessibilityLabel={`${props.collapsed() ? "Expand" : "Collapse"} diff for ${props.file().path}`}
-        testID={`pr-code-file-toggle-${props.file().path}`}
-        class="w-full flex-row items-center gap-2 bg-muted/25 px-2.5 py-2 transition hover:bg-muted/45 active:opacity-80"
+      <Collapsible
+        open={!props.collapsed()}
+        onOpenChange={() => props.onToggle()}
       >
-        <UiIcon
-          name={props.collapsed() ? "chevronRight" : "chevronDown"}
-          class="size-3.5 shrink-0 tint-muted-foreground"
-        />
-        <UiBadge label={statusMeta().badge} tone={statusMeta().tone} mono />
-        <Text class="flex-1 min-w-0 truncate text-xs font-mono text-foreground select-text">
-          {fileDisplayPath(props.file())}
-        </Text>
-        <View class="shrink-0 flex-row items-center gap-1.5">
-          <If when={props.file().additions > 0 || props.file().deletions === 0}>
-            <Text class="text-[11px] font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
-              {`+${props.file().additions}`}
-            </Text>
-          </If>
-          <If when={props.file().deletions > 0}>
-            <Text class="text-[11px] font-mono tabular-nums text-rose-600 dark:text-rose-400">
-              {`-${props.file().deletions}`}
-            </Text>
-          </If>
-        </View>
-      </Button>
+        <CollapsibleTrigger
+          accessibilityLabel={`${props.collapsed() ? "Expand" : "Collapse"} diff for ${props.file().path}`}
+          testID={`pr-code-file-toggle-${props.file().path}`}
+          class="h-8 w-full flex-row items-center gap-2 bg-muted/25 px-2.5 py-0 transition hover:bg-muted/45 active:opacity-80"
+        >
+          <UiIcon
+            name={props.collapsed() ? "chevronRight" : "chevronDown"}
+            class="size-3.5 shrink-0 tint-muted-foreground"
+          />
+          <UiBadge label={statusMeta().badge} tone={statusMeta().tone} mono />
+          <Text class="flex-1 min-w-0 truncate text-xs font-mono text-foreground select-text">
+            {fileDisplayPath(props.file())}
+          </Text>
+          <View class="shrink-0 flex-row items-center gap-1.5">
+            <If when={props.file().additions > 0 || props.file().deletions === 0}>
+              <Text class="text-[11px] font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                {`+${props.file().additions}`}
+              </Text>
+            </If>
+            <If when={props.file().deletions > 0}>
+              <Text class="text-[11px] font-mono tabular-nums text-rose-600 dark:text-rose-400">
+                {`-${props.file().deletions}`}
+              </Text>
+            </If>
+          </View>
+        </CollapsibleTrigger>
 
-      <If when={!props.collapsed()}>
-        <View class="border-t border-border/50">
-          <If when={props.file().patchOmitted === true || !props.file().patch}>
+        <CollapsibleContent contentClass="border-t border-border/50">
+          <If when={!hasPatch()}>
             <View class="px-3 py-2.5">
               <Text class="text-xs text-muted-foreground">
                 Diff omitted for this file (binary or too large). Open on host to view.
@@ -136,57 +151,32 @@ function PullRequestDiffFileCard(props: PullRequestDiffFileCardProps) {
             </View>
           </If>
 
-          <If when={props.file().patchOmitted !== true && Boolean(props.file().patch)}>
-            <If when={hunks().length === 0}>
-              <View class="px-3 py-2.5">
-                <Text class="text-xs text-muted-foreground">
-                  No textual changes in this file.
-                </Text>
-              </View>
-            </If>
-
-            <Each of={hunks()} key={(hunk) => hunk.key}>
-              {(hunk) => (
-                <View>
-                  <View class="border-y border-border/50 bg-muted/50 px-2.5 py-1">
-                    <Text class="font-mono text-[11px] text-muted-foreground select-text">
-                      {hunk().header}
-                    </Text>
-                  </View>
-                  <Each of={hunk().lines} key={(line) => line.key}>
-                    {(line) => (
-                      <View
-                        class="flex-row items-start px-1.5"
-                        classList={diffLineRowClassList(line().kind)}
-                      >
-                        <Text class="w-9 shrink-0 pr-1.5 text-right font-mono text-[11px] leading-5 tabular-nums text-muted-foreground/70">
-                          {line().oldLine === null ? "" : String(line().oldLine)}
-                        </Text>
-                        <Text class="w-9 shrink-0 pr-1.5 text-right font-mono text-[11px] leading-5 tabular-nums text-muted-foreground/70">
-                          {line().newLine === null ? "" : String(line().newLine)}
-                        </Text>
-                        <Text
-                          class="w-3.5 shrink-0 text-center font-mono text-[11px] leading-5"
-                          classList={diffLineMarkerClassList(line().kind)}
-                        >
-                          {diffLineMarker(line().kind)}
-                        </Text>
-                        <Text
-                          class="flex-1 min-w-0 font-mono text-[11px] leading-5 select-text"
-                          classList={diffLineTextClassList(line().kind)}
-                        >
-                          {line().text === "" ? " " : line().text}
-                        </Text>
-                      </View>
-                    )}
-                  </Each>
-                </View>
-              )}
-            </Each>
+          <If when={hasPatch() && !hasHunks()}>
+            <View class="px-3 py-2.5">
+              <Text class="text-xs text-muted-foreground">
+                No textual changes in this file.
+              </Text>
+            </View>
           </If>
-        </View>
-      </If>
-    </View>
+
+          <If when={hasPatch() && hasHunks()}>
+            <View style={{ height: cardDiffHeight() }} class="w-full min-h-0">
+              <DiffView
+                patch={normalizedPatch()}
+                language={props.file().path}
+                layout={props.layout()}
+                inline="wordAlt"
+                indicators="classic"
+                softWrap
+                fontSize={11}
+                lineHeight={DIFF_ROW_HEIGHT}
+                class="flex-1 min-h-0 w-full"
+              />
+            </View>
+          </If>
+        </CollapsibleContent>
+      </Collapsible>
+    </Card>
   );
 }
 
@@ -195,6 +185,7 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
   const loading = signal(false);
   const error = signal<string | null>(null);
   const filterQuery = signal("");
+  const splitView = signal(false);
   const collapsedKeys = signal<ReadonlySet<string>>(new Set());
 
   const prIdentity = computed(
@@ -274,6 +265,7 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
   const filteredFiles = computed(() => filterDiffFiles(allFiles(), filterQuery()));
   const totalAdditions = computed(() => diff()?.totalAdditions ?? 0);
   const totalDeletions = computed(() => diff()?.totalDeletions ?? 0);
+  const diffLayout = computed<DiffLayout>(() => (splitView() ? "split" : "unified"));
   const fileCountLabel = computed(() => {
     const count = allFiles().length;
     return `${count} ${count === 1 ? "file" : "files"}`;
@@ -308,12 +300,14 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
 
   return (
     <View class="flex-1 min-h-0 flex-col gap-2" testID="pr-code-tab">
-      <View class="shrink-0 gap-2 border-b border-border/60 pb-2">
+      <View class="shrink-0 gap-2 pb-2">
         <View class="flex-row flex-wrap items-center justify-between gap-2">
           <View class="flex-row items-center gap-2 min-w-0">
-            <Text class="text-xs font-medium text-muted-foreground tabular-nums">
-              {diff() === null ? "Changed files" : fileCountLabel()}
-            </Text>
+            <Badge
+              variant="secondary"
+              label={diff() === null ? "Changed files" : fileCountLabel()}
+              class="h-5 px-1.5 text-[11px] font-medium tabular-nums"
+            />
             <If when={diff() !== null}>
               <View class="flex-row items-center gap-1.5">
                 <Text class="text-[11px] font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
@@ -325,14 +319,32 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
               </View>
             </If>
           </View>
-          <UiButton
-            size="xs"
-            variant="ghost"
-            label={allCollapsed() ? "Expand all" : "Collapse all"}
-            disabled={filteredFiles().length === 0}
-            testID="pr-code-toggle-all"
-            onPress={toggleAllFiles}
-          />
+          <View class="flex-row items-center gap-1">
+            <Tooltip
+              trigger={
+                <UiIconButton
+                  icon="columns"
+                  size="xs"
+                  active={splitView()}
+                  accessibilityLabel={
+                    splitView() ? "Switch to unified diff view" : "Switch to split diff view"
+                  }
+                  onPress={() => splitView.update((value) => !value)}
+                />
+              }
+            >
+              <TooltipContent text={splitView() ? "Unified diff" : "Split diff"} />
+            </Tooltip>
+            <Button
+              size="xs"
+              variant="ghost"
+              label={allCollapsed() ? "Expand all" : "Collapse all"}
+              disabled={filteredFiles().length === 0}
+              testID="pr-code-toggle-all"
+              onPress={toggleAllFiles}
+              class="h-6 px-2 text-xs"
+            />
+          </View>
         </View>
 
         <Input
@@ -340,18 +352,25 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
           value={filterQuery()}
           onChange={({ value }) => filterQuery.set(value)}
           placeholder="Filter files…"
-          autoCapitalize="none"
-          autoCorrect={false}
-          class="h-7 w-full rounded-md border border-border/60 bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
+          accessibilityLabel="Filter changed files"
+          class="h-7 w-full text-xs"
         />
 
         <If when={diff()?.truncated === true}>
-          <UiErrorBanner
-            tone="warning"
-            message="Diff truncated at 100 changed files. Open on host to view the remaining files."
-          />
+          <Alert
+            variant="default"
+            icon="triangle-alert"
+            class="border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5"
+          >
+            <AlertDescription
+              description="Diff truncated at 100 changed files. Open on host to view the remaining files."
+              class="text-xs text-amber-800 dark:text-amber-300"
+            />
+          </Alert>
         </If>
       </View>
+
+      <Separator />
 
       <If when={error() !== null}>
         <View class="shrink-0 gap-2">
@@ -365,31 +384,45 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
 
       <Scroll class="flex-1 min-h-0" contentClass="gap-2 pb-4">
         <If when={loading() && diff() === null}>
-          <View class="items-center py-8">
+          <View class="flex-row items-center justify-center gap-2 py-8">
+            <Spinner class="size-4 text-muted-foreground" />
             <Text class="text-xs text-muted-foreground">Loading diff…</Text>
           </View>
         </If>
 
         <If when={!loading() && error() === null && diff() !== null && allFiles().length === 0}>
-          <View class="items-center py-8">
-            <Text class="text-xs text-muted-foreground">
-              No changed files in this pull request.
-            </Text>
-          </View>
+          <Empty class="py-8">
+            <EmptyHeader>
+              <EmptyMedia variant="icon" icon="file-code" />
+              <EmptyTitle title="No changed files" class="text-xs font-medium" />
+              <EmptyDescription
+                description="No changed files in this pull request."
+                class="text-xs"
+              />
+            </EmptyHeader>
+          </Empty>
         </If>
 
         <If when={allFiles().length > 0 && filteredFiles().length === 0}>
-          <View class="items-center gap-2 py-8">
-            <Text class="text-xs text-muted-foreground">
-              No files match your filter.
-            </Text>
-            <UiButton
-              size="xs"
-              variant="ghost"
-              label="Clear filter"
-              onPress={() => filterQuery.set("")}
-            />
-          </View>
+          <Empty class="py-8">
+            <EmptyHeader>
+              <EmptyMedia variant="icon" icon="search" />
+              <EmptyTitle title="No matching files" class="text-xs font-medium" />
+              <EmptyDescription
+                description="No files match your filter."
+                class="text-xs"
+              />
+            </EmptyHeader>
+            <EmptyContent>
+              <Button
+                size="xs"
+                variant="outline"
+                label="Clear filter"
+                onPress={() => filterQuery.set("")}
+                class="h-6 px-2 text-xs"
+              />
+            </EmptyContent>
+          </Empty>
         </If>
 
         <Each of={filteredFiles()} key={(file) => diffFileKey(file)}>
@@ -397,6 +430,7 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
             <PullRequestDiffFileCard
               file={file}
               collapsed={() => collapsedKeys().has(diffFileKey(file()))}
+              layout={diffLayout}
               onToggle={() => toggleFile(file())}
             />
           )}

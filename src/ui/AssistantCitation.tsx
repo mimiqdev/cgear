@@ -1,6 +1,18 @@
 import type { Bounds, JSX, ViewRef } from "nsh";
 import { cleanup, computed, effect, Overlay, signal, Text, View } from "nsh";
-import { Button, Dialog, Input, Popover, type Align, type Placement } from "nsh/base";
+import { Dialog, Input, Popover, type Align, type Placement } from "nsh/base";
+import {
+  Alert,
+  AlertDescription,
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  Separator,
+  Tooltip,
+  TooltipContent,
+  toast,
+} from "nsh-shadcn";
 
 import {
   ASSISTANT_CITATION_MAX_COMMENT_LENGTH,
@@ -127,31 +139,50 @@ export function AssistantCitationCommentEditor(props: AssistantCitationCommentEd
       testID="citation-comment-editor"
     >
       <If when={!compact}>
-        <View class="flex-row items-center justify-between gap-2 border-b border-border/60 pb-2">
-          <View class="min-w-0 flex-1 flex-row items-center gap-2">
-            <UiIcon name="quote" class="size-3.5 shrink-0 tint-muted-foreground" />
-            <Text class="truncate text-sm font-medium text-foreground">
-              {props.citation.comment ? "Edit citation comment" : "Add comment to citation"}
-            </Text>
+        <View class="gap-2">
+          <View class="flex-row items-center justify-between gap-2">
+            <View class="min-w-0 flex-1 flex-row items-center gap-2">
+              <UiIcon name="quote" class="size-3.5 shrink-0 tint-muted-foreground" />
+              <Text class="truncate text-sm font-medium text-foreground">
+                {props.citation.comment ? "Edit citation comment" : "Add comment to citation"}
+              </Text>
+            </View>
+            <Tooltip
+              side="bottom"
+              delayDuration={400}
+              trigger={
+                <UiIconButton
+                  icon="x"
+                  size="xs"
+                  accessibilityLabel="Close citation comment editor"
+                  onPress={requestCancel}
+                  testID="citation-comment-close"
+                />
+              }
+            >
+              <TooltipContent text="Close" />
+            </Tooltip>
           </View>
-          <UiIconButton
-            icon="x"
-            size="xs"
-            accessibilityLabel="Close citation comment editor"
-            onPress={requestCancel}
-            testID="citation-comment-close"
-          />
+          <Separator class="bg-border/60" />
         </View>
       </If>
 
-      <View class={compact ? "rounded-md bg-muted/40 px-2 py-1.5" : "rounded-lg border border-border/60 bg-muted/40 px-3 py-2"}>
-        <Text
-          class={compact ? "line-clamp-2 text-xs leading-relaxed text-muted-foreground" : "text-xs leading-relaxed text-muted-foreground"}
-          testID="citation-comment-excerpt"
-        >
-          {excerpt()}
-        </Text>
-      </View>
+      <Card
+        class={
+          compact
+            ? "gap-0 rounded-md border-border/60 bg-muted/40 py-0 shadow-none"
+            : "gap-0 rounded-lg border-border/60 bg-muted/40 py-0 shadow-none"
+        }
+      >
+        <CardContent class={compact ? "px-2 py-1.5" : "px-3 py-2"}>
+          <Text
+            class={compact ? "line-clamp-2 text-xs leading-relaxed text-muted-foreground" : "text-xs leading-relaxed text-muted-foreground"}
+            testID="citation-comment-excerpt"
+          >
+            {excerpt()}
+          </Text>
+        </CardContent>
+      </Card>
 
       <View class="gap-1.5">
         <Input
@@ -191,13 +222,16 @@ export function AssistantCitationCommentEditor(props: AssistantCitationCommentEd
 
         <View class="flex-row items-center justify-between gap-2">
           <If when={validation().error !== null}>
-            <Text
-              role="alert"
+            <Alert
+              variant="destructive"
               testID="citation-comment-error"
-              class="flex-1 text-xs text-red-700 dark:text-red-300"
+              class="flex-1 rounded-md border-red-500/30 bg-red-500/10 px-2 py-1"
             >
-              {validation().error}
-            </Text>
+              <AlertDescription
+                description={validation().error ?? ""}
+                class="text-xs text-red-700 dark:text-red-300"
+              />
+            </Alert>
           </If>
           <If when={validation().error === null}>
             <Text class="flex-1 text-xs text-muted-foreground">
@@ -223,13 +257,12 @@ export function AssistantCitationCommentEditor(props: AssistantCitationCommentEd
 
       <View class="flex-row flex-wrap items-center justify-end gap-1.5 pt-0.5">
         <If when={confirmingDiscard()}>
-          <Text
-            role="status"
+          <Badge
+            variant="outline"
             testID="citation-comment-discard-prompt"
-            class="mr-auto text-xs text-muted-foreground"
-          >
-            Discard your comment?
-          </Text>
+            label="Discard your comment?"
+            class="mr-auto border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-xs font-normal text-amber-800 dark:text-amber-300"
+          />
           <UiButton
             variant="danger"
             size="xs"
@@ -386,6 +419,7 @@ export function AssistantCitationChip(props: AssistantCitationChipProps) {
       () => {
         if (disposed || generation !== copyGeneration) return;
         copied.set(true);
+        toast.success("Citation copied");
         copyTimer = setTimeout(() => {
           copyTimer = null;
           if (!disposed) copied.set(false);
@@ -403,12 +437,14 @@ export function AssistantCitationChip(props: AssistantCitationChipProps) {
       testID={props.testID ?? "assistant-citation-chip"}
     >
       <Button
+        variant="ghost"
+        size="xs"
         onPress={() => props.onJumpToSource(props.citation)}
         accessibilityLabel={`View cited assistant text: ${label()}`}
         testID="citation-chip-jump"
-        class="min-w-0 flex-1 flex-row items-center gap-1 rounded-sm px-1 py-0.5 hover:bg-accent/70 active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
+        leading={<UiIcon name="quote" class="size-3 shrink-0 tint-muted-foreground" />}
+        class="h-6 min-w-0 flex-1 justify-start gap-1 rounded-sm px-1 py-0.5 hover:bg-accent/70 active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
       >
-        <UiIcon name="quote" class="size-3 shrink-0 tint-muted-foreground" />
         <Text
           class="min-w-0 flex-1 truncate text-xs font-medium text-foreground"
           testID="citation-chip-label"
@@ -442,32 +478,56 @@ export function AssistantCitationChip(props: AssistantCitationChipProps) {
         onSaveAndSend={props.onSaveAndSendComment}
         onRestoreFocus={props.onRestoreFocus}
         trigger={
-          <UiIconButton
-            icon="pencil"
-            size="xs"
-            accessibilityLabel={hasComment() ? "Edit citation comment" : "Add comment to citation"}
-            onPress={() => props.onEditorOpenChange(!props.editorOpen)}
-            testID="citation-chip-edit-comment"
-          />
+          <Tooltip
+            side="top"
+            delayDuration={400}
+            trigger={
+              <UiIconButton
+                icon="pencil"
+                size="xs"
+                accessibilityLabel={hasComment() ? "Edit citation comment" : "Add comment to citation"}
+                onPress={() => props.onEditorOpenChange(!props.editorOpen)}
+                testID="citation-chip-edit-comment"
+              />
+            }
+          >
+            <TooltipContent text={hasComment() ? "Edit comment" : "Add comment"} />
+          </Tooltip>
         }
       />
 
       <If when={props.onCopyCitation !== undefined}>
-        <UiIconButton
-          icon={copied() ? "check" : "copy"}
-          size="xs"
-          accessibilityLabel={copied() ? "Citation copied" : "Copy citation"}
-          onPress={copyCitation}
-          testID="citation-chip-copy"
-        />
+        <Tooltip
+          side="top"
+          delayDuration={400}
+          trigger={
+            <UiIconButton
+              icon={copied() ? "check" : "copy"}
+              size="xs"
+              accessibilityLabel={copied() ? "Citation copied" : "Copy citation"}
+              onPress={copyCitation}
+              testID="citation-chip-copy"
+            />
+          }
+        >
+          <TooltipContent text={copied() ? "Copied" : "Copy citation"} />
+        </Tooltip>
       </If>
-      <UiIconButton
-        icon="x"
-        size="xs"
-        accessibilityLabel="Remove citation"
-        onPress={props.onRemove}
-        testID="citation-chip-remove"
-      />
+      <Tooltip
+        side="top"
+        delayDuration={400}
+        trigger={
+          <UiIconButton
+            icon="x"
+            size="xs"
+            accessibilityLabel="Remove citation"
+            onPress={props.onRemove}
+            testID="citation-chip-remove"
+          />
+        }
+      >
+        <TooltipContent text="Remove citation" />
+      </Tooltip>
     </View>
   );
 }
@@ -501,8 +561,8 @@ export function PendingAssistantCitationsBar(props: PendingAssistantCitationsBar
   return (
     <If when={props.citations.length > 0}>
       <View class="shrink-0 px-5 pb-1" testID="citation-bar-container">
-        <View
-          class="w-full self-center flex-row flex-wrap items-center gap-1.5"
+        <Card
+          class="w-full self-center flex-row flex-wrap items-center gap-1.5 rounded-xl border-border/60 bg-muted/25 px-2 py-1.5 shadow-none"
           style={{ maxWidth: 736 }}
           testID="assistant-citations-bar"
         >
@@ -533,7 +593,7 @@ export function PendingAssistantCitationsBar(props: PendingAssistantCitationsBar
               />
             )}
           </Each>
-        </View>
+        </Card>
       </View>
     </If>
   );
@@ -602,10 +662,11 @@ export function AssistantCitationEmbed(props: AssistantCitationEmbedProps) {
       }}
     >
       <Button
+        variant="ghost"
         onPress={() => props.onJumpToCitation?.(props.citation)}
         accessibilityLabel={label()}
         testID="assistant-citation-embed-link"
-        class="w-full min-w-0 rounded-lg bg-black/10 px-2.5 py-1.5 text-left hover:bg-black/15 active:opacity-85 focus-visible:ring-2 focus-visible:ring-ring dark:bg-black/35 dark:hover:bg-black/50"
+        class="h-auto w-full min-w-0 justify-start rounded-lg bg-black/10 px-2.5 py-1.5 text-left hover:bg-black/15 active:opacity-85 focus-visible:ring-2 focus-visible:ring-ring dark:bg-black/35 dark:hover:bg-black/50"
       >
         <If when={wholeResponse()}>
           <Text class="line-clamp-2 text-xs leading-relaxed text-muted-foreground">
@@ -664,38 +725,40 @@ export function AssistantSelectionToolbar(props: AssistantSelectionToolbarProps)
         testID="assistant-selection-toolbar"
         onMouseEnter={() => props.onPointerInsideChange?.(true)}
         onMouseLeave={() => props.onPointerInsideChange?.(false)}
-        class="flex-row items-center gap-0.5 rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg"
       >
-        <UiButton
-          size="xs"
-          variant="ghost"
-          disabled={tooLong()}
-          accessibilityLabel={tooLong() ? "Selection is too long to cite" : "Cite selection in composer"}
-          onPress={() => {
-            if (!tooLong()) props.onCite(props.citation);
-          }}
-          testID="assistant-selection-cite"
-        >
-          <UiIcon name="quote" class="size-3 shrink-0 tint-foreground" />
-          <Text class="text-xs font-medium text-foreground">
-            {tooLong() ? "Shorten selection" : "Cite"}
-          </Text>
-        </UiButton>
-        <If when={props.onAskInSideChat !== undefined}>
+        <Card class="flex-row items-center gap-0.5 rounded-lg border-border bg-popover p-1 text-popover-foreground shadow-lg">
           <UiButton
             size="xs"
             variant="ghost"
             disabled={tooLong()}
-            accessibilityLabel="Ask in side chat"
+            accessibilityLabel={tooLong() ? "Selection is too long to cite" : "Cite selection in composer"}
             onPress={() => {
-              if (!tooLong()) props.onAskInSideChat?.(props.citation);
+              if (!tooLong()) props.onCite(props.citation);
             }}
-            testID="assistant-selection-ask-side-chat"
+            testID="assistant-selection-cite"
           >
-            <UiIcon name="messageSquare" class="size-3 shrink-0 tint-foreground" />
-            <Text class="text-xs font-medium text-foreground">Ask in side chat</Text>
+            <UiIcon name="quote" class="size-3 shrink-0 tint-foreground" />
+            <Text class="text-xs font-medium text-foreground">
+              {tooLong() ? "Shorten selection" : "Cite"}
+            </Text>
           </UiButton>
-        </If>
+          <If when={props.onAskInSideChat !== undefined}>
+            <Separator orientation="vertical" class="mx-0.5 h-4" />
+            <UiButton
+              size="xs"
+              variant="ghost"
+              disabled={tooLong()}
+              accessibilityLabel="Ask in side chat"
+              onPress={() => {
+                if (!tooLong()) props.onAskInSideChat?.(props.citation);
+              }}
+              testID="assistant-selection-ask-side-chat"
+            >
+              <UiIcon name="messageSquare" class="size-3 shrink-0 tint-foreground" />
+              <Text class="text-xs font-medium text-foreground">Ask in side chat</Text>
+            </UiButton>
+          </If>
+        </Card>
       </View>
     </Overlay>
   );

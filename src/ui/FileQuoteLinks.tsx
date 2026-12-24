@@ -1,5 +1,5 @@
-import { computed, Scroll, Text } from "nsh";
-import { Button } from "nsh/base";
+import { computed, Scroll } from "nsh";
+import { Button, Tooltip, TooltipContent } from "nsh-shadcn";
 import { fileQuoteTargets } from "./filesSelection";
 import { UiIcon } from "./icons";
 
@@ -14,15 +14,24 @@ export function FileQuoteLinks(props: {
       <Scroll horizontal scrollbar={false} class="h-7 shrink-0 max-w-full" contentClass="flex-row gap-1 items-center">
         <Each of={targets()} key={(target) => target}>
           {(target, index) => (
-            <Button
-              class="h-6 max-w-60 flex-row items-center gap-1 rounded-md border border-border/60 bg-muted/40 px-2 hover:bg-accent focus-visible:ring-1 focus-visible:ring-ring"
-              testID={`${props.testPrefix}-${index()}`}
-              accessibilityLabel={`Open ${target()} in current workspace`}
-              onPress={() => props.onOpenFile?.(target())}
+            <Tooltip
+              side="top"
+              delayDuration={400}
+              trigger={
+                <Button
+                  variant="outline"
+                  size="xs"
+                  leading={<UiIcon name="fileCode" class="size-3 shrink-0 tint-muted-foreground" />}
+                  label={target()}
+                  class="h-6 max-w-60 justify-start gap-1 rounded-md border-border/60 bg-muted/40 px-2 font-mono text-xs text-foreground hover:bg-accent"
+                  testID={`${props.testPrefix}-${index()}`}
+                  accessibilityLabel={`Open ${target()} in current workspace`}
+                  onPress={() => props.onOpenFile?.(target())}
+                />
+              }
             >
-              <UiIcon name="fileCode" class="size-3 shrink-0 tint-muted-foreground" />
-              <Text class="min-w-0 truncate text-xs font-mono text-foreground">{target()}</Text>
-            </Button>
+              <TooltipContent text={target()} />
+            </Tooltip>
           )}
         </Each>
       </Scroll>
