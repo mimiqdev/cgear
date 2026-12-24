@@ -1,6 +1,8 @@
 import { cleanup, computed, effect, Scroll, signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import {
+  Alert,
+  AlertDescription,
   Button,
   Card,
   CardContent,
@@ -159,9 +161,60 @@ export function openExternalUrl(url: string): void {
   }
 }
 
+export interface TargetPullRequestRequest {
+  readonly reference: string;
+  readonly url?: string;
+  readonly nonce: number;
+}
+
 export interface PullRequestPanelProps {
   registry: ClientRegistry;
   onCreatePullRequest?: () => void;
+  targetPullRequest?: TargetPullRequestRequest | null;
+  onClearTargetPullRequest?: () => void;
+}
+
+function isHttpUrl(url: string | undefined): url is string {
+  return typeof url === "string" && /^https?:\/\//i.test(url.trim());
+}
+
+function normalizePrUrl(url: string | undefined): string {
+  if (!url) return "";
+  return url.trim().replace(/\/+$/, "").toLowerCase();
+}
+
+function parseNumericPrReference(reference: string): number | null {
+  const match = /^#?(\d+)$/.exec(reference.trim());
+  if (!match) return null;
+  const num = Number(match[1]);
+  return Number.isSafeInteger(num) && num > 0 ? num : null;
+}
+
+function extractPrNumberFromReference(reference: string): number | null {
+  const numeric = parseNumericPrReference(reference);
+  if (numeric !== null) return numeric;
+  const urlMatch = /\/(?:pull|pulls|merge_requests)\/(\d+)(?:[/?#]|$)/i.exec(reference.trim());
+  if (!urlMatch) return null;
+  const num = Number(urlMatch[1]);
+  return Number.isSafeInteger(num) && num > 0 ? num : null;
+}
+
+function pullRequestMatchesTarget(
+  pr: PullRequestInfo | null,
+  target: TargetPullRequestRequest,
+): boolean {
+  if (pr === null) return false;
+  const prUrl = normalizePrUrl(pr.url);
+  const targetUrl = normalizePrUrl(target.url);
+  const refUrl = normalizePrUrl(target.reference);
+  if (prUrl !== "" && (prUrl === targetUrl || prUrl === refUrl)) {
+    return true;
+  }
+  if (targetUrl !== "" && prUrl !== "" && targetUrl !== prUrl) {
+    return false;
+  }
+  const refNum = parseNumericPrReference(target.reference);
+  return refNum !== null && pr.number === refNum;
 }
 
 type MainTab = "summary" | "code" | "artifacts" | "checks";
@@ -246,14 +299,26 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
   const mergeConfirmArmed = signal(false);
   const mergeBusy = signal(false);
   const prActionFeedback = signal<{ ok: boolean; message: string } | null>(null);
+  const resolvedTargetPr = signal<PullRequestInfo | null>(null);
+  const targetLoading = signal(false);
+  const targetError = signal<string | null>(null);
 
   let lastThreadScope = "";
+  let lastTargetKey = "";
   let previousPrUrl: string | undefined;
   let previousBranch: string | undefined;
   let prGeneration = 0;
   let linkedPrGeneration = 0;
   let ciLogsGeneration = 0;
+  let targetGeneration = 0;
+  let targetAbort: AbortController | undefined;
   let mergeConfirmTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const abortTargetLookup = () => {
+    targetGeneration += 1;
+    targetAbort?.abort();
+    targetAbort = undefined;
+  };
 
   const clearMergeConfirmTimer = () => {
     if (mergeConfirmTimer !== null) {
@@ -266,6 +331,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
     prGeneration += 1;
     linkedPrGeneration += 1;
     ciLogsGeneration += 1;
+    abortTargetLookup();
     clearMergeConfirmTimer();
   });
 
@@ -289,7 +355,22 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
     if (envId === null || threadId === null) return null;
     return props.registry.getThreadPullRequest(envId, threadId);
   });
-  const pullRequest = computed(() => prSnapshot()?.pullRequest ?? null);
+  const pullRequest = computed(() => resolvedTargetPr() ?? prSnapshot()?.pullRequest ?? null);
+
+  const viewingLinkedPr = computed(
+    () =>
+      props.targetPullRequest != null &&
+      (resolvedTargetPr() !== null || targetLoading() || targetError() !== null),
+  );
+
+  const targetBannerLabel = computed(() => {
+    if (targetLoading()) return "Resolving PR…";
+    const resolved = resolvedTargetPr();
+    if (resolved !== null) return `Viewing PR #${resolved.number}`;
+    const target = props.targetPullRequest;
+    const refNum = target ? extractPrNumberFromReference(target.reference) : null;
+    return refNum !== null ? `PR #${refNum}` : "Linked PR";
+  });
 
   const artifactsAvailable = computed(() => {
     const pr = pullRequest();
@@ -343,9 +424,16 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
     () => sortedChecks().find((check) => check.status === "failing") ?? null,
   );
 
-  const resetUiState = () => {
+  const resetUiState = (options?: { keepTarget?: boolean }) => {
     prGeneration += 1;
     ciLogsGeneration += 1;
+    if (!options?.keepTarget) {
+      abortTargetLookup();
+      lastTargetKey = "";
+      resolvedTargetPr.set(null);
+      targetLoading.set(false);
+      targetError.set(null);
+    }
     clearMergeConfirmTimer();
     updatingReview.set(false);
     seenHead.set(undefined);
@@ -605,6 +693,90 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
     }
   };
 
+  const resolveTargetPullRequest = async (target: TargetPullRequestRequest) => {
+    const envId = props.registry.activeEnvironmentId();
+    const projectId = untracked(
+      () => activeThread()?.projectId ?? props.registry.activeProjectId(),
+    );
+    if (envId === null || projectId === null) {
+      abortTargetLookup();
+      resolvedTargetPr.set(null);
+      targetLoading.set(false);
+      targetError.set("No active project to resolve pull request.");
+      return;
+    }
+    abortTargetLookup();
+    const mine = targetGeneration;
+    const controller = new AbortController();
+    targetAbort = controller;
+    targetLoading.set(true);
+    targetError.set(null);
+    try {
+      const info = await props.registry.resolveProjectPullRequest(
+        envId,
+        projectId,
+        target.reference,
+        controller.signal,
+      );
+      if (mine !== targetGeneration || controller.signal.aborted) return;
+      resolvedTargetPr.set(info);
+      if (info.headSha) seenHead.set(info.headSha);
+    } catch (err) {
+      if (mine !== targetGeneration || controller.signal.aborted) return;
+      targetError.set(describeError(err));
+    } finally {
+      if (targetAbort === controller) targetAbort = undefined;
+      if (mine === targetGeneration) targetLoading.set(false);
+    }
+  };
+
+  const clearTargetPullRequest = () => {
+    abortTargetLookup();
+    lastTargetKey = "";
+    resolvedTargetPr.set(null);
+    targetLoading.set(false);
+    targetError.set(null);
+    props.onClearTargetPullRequest?.();
+  };
+
+  effect(() => {
+    const envId = props.registry.activeEnvironmentId();
+    const threadId = props.registry.activeThreadId();
+    const projectId = activeThread()?.projectId ?? props.registry.activeProjectId();
+    const target = props.targetPullRequest ?? null;
+    const key =
+      target === null
+        ? ""
+        : JSON.stringify([
+            envId,
+            threadId,
+            projectId,
+            target.reference,
+            target.url ?? "",
+            target.nonce,
+          ]);
+    if (key === lastTargetKey) return;
+    lastTargetKey = key;
+    untracked(() => {
+      if (target === null) {
+        abortTargetLookup();
+        resolvedTargetPr.set(null);
+        targetLoading.set(false);
+        targetError.set(null);
+        return;
+      }
+      if (pullRequestMatchesTarget(prSnapshot()?.pullRequest ?? null, target)) {
+        abortTargetLookup();
+        resolvedTargetPr.set(null);
+        targetLoading.set(false);
+        targetError.set(null);
+        return;
+      }
+      resolvedTargetPr.set(null);
+      void resolveTargetPullRequest(target);
+    });
+  });
+
   effect(() => {
     const branch = prSnapshot()?.branch;
     const url = pullRequest()?.url;
@@ -612,13 +784,30 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
       (previousBranch !== undefined && branch !== previousBranch) ||
       (previousPrUrl && previousPrUrl !== url)
     ) {
-      resetUiState();
+      resetUiState({ keepTarget: true });
     }
     previousPrUrl = url;
     previousBranch = branch;
   });
 
   const refreshPullRequest = async (force = false) => {
+    const target = props.targetPullRequest ?? null;
+    if (target !== null && viewingLinkedPr()) {
+      const generation = prGeneration;
+      if (force) {
+        prRefreshing.set(true);
+        prActionError.set(null);
+      }
+      try {
+        await resolveTargetPullRequest(target);
+        if (force && generation === prGeneration) {
+          activityRevision.set(activityRevision() + 1);
+        }
+      } finally {
+        if (force && generation === prGeneration) prRefreshing.set(false);
+      }
+      return;
+    }
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
     if (envId === null || threadId === null) return;
@@ -747,6 +936,61 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
 
   return (
     <View class="flex-1 min-h-0 flex-col bg-background" testID="pull-request-panel">
+      <If when={viewingLinkedPr()}>
+        <View
+          testID="pr-linked-banner"
+          class="shrink-0 gap-1.5 border-b border-border/60 bg-muted/35 px-3 py-1.5"
+        >
+          <View class="flex-row items-center justify-between gap-2">
+            <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
+              <If
+                when={targetLoading()}
+                else={
+                  <UiIcon
+                    name="gitPullRequest"
+                    class="size-3 shrink-0 tint-muted-foreground"
+                  />
+                }
+              >
+                <Spinner class="size-3 shrink-0" accessibilityLabel="Resolving pull request" />
+              </If>
+              <Text class="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
+                {targetBannerLabel()}
+              </Text>
+            </View>
+            <Button
+              size="xs"
+              variant="ghost"
+              label="Back to thread PR"
+              testID="pr-linked-back"
+              class="h-6 shrink-0 px-2 text-xs"
+              onPress={clearTargetPullRequest}
+            />
+          </View>
+          <If when={targetError() !== null}>
+            <Alert
+              variant="destructive"
+              class="flex-row items-center justify-between gap-2 px-2.5 py-2"
+            >
+              <AlertDescription
+                description={targetError()}
+                class="min-w-0 flex-1 text-xs leading-relaxed select-text"
+              />
+              <If when={isHttpUrl(props.targetPullRequest?.url)}>
+                <Button
+                  size="xs"
+                  variant="outline"
+                  label="Open in browser"
+                  testID="pr-linked-open-browser"
+                  class="h-6 shrink-0 px-2 text-xs"
+                  onPress={() => openExternalUrl(props.targetPullRequest?.url ?? "")}
+                />
+              </If>
+            </Alert>
+          </If>
+        </View>
+      </If>
+
       {/* Linked PR pills strip (visible whenever this thread has linked PRs) */}
       <If when={linkedPullRequests().length > 0}>
         <View
@@ -1642,7 +1886,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
         }}
       </If>
 
-      <If when={pullRequest() === null}>
+      <If when={pullRequest() === null && !targetLoading() && targetError() === null}>
         <If when={prActionError() !== null || prActionFeedback() !== null}>
           <View class="shrink-0 gap-1.5 border-b border-border/60 px-3 py-1.5">
             <UiErrorBanner message={prActionError()} />

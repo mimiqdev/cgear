@@ -93,6 +93,12 @@ export interface RequestedSideChat {
   readonly nonce: number;
 }
 
+export interface RequestedPullRequest {
+  readonly nonce: number;
+  readonly reference?: string;
+  readonly url?: string;
+}
+
 export interface RightPanelProps {
   registry: ClientRegistry;
   onClose?: () => void;
@@ -118,7 +124,7 @@ export interface RightPanelProps {
   sideChatAvailable?: boolean;
   sideChatDisabledReason?: string | null;
   onAddSideChatToParent?: (thread: ThreadShell) => void;
-  requestedPullRequest?: { nonce: number } | null;
+  requestedPullRequest?: RequestedPullRequest | null;
   onClearRequestedPullRequest?: () => void;
   requestedChanges?: { nonce: number } | null;
   onClearRequestedChanges?: () => void;
@@ -280,12 +286,18 @@ export function RightPanel(props: RightPanelProps) {
   };
 
   const changedFileCount = signal(0);
+  const requestedPrTarget = signal<{
+    readonly reference: string;
+    readonly url?: string;
+    readonly nonce: number;
+  } | null>(null);
   effect(() => {
     const key = contextKey();
     if (key !== loadedKey) {
       const next = untracked(() => loadState(key));
       loadedKey = key;
       changedFileCount.set(0);
+      requestedPrTarget.set(null);
       hoveredTabId.set(null);
       focusedTabId.set(null);
       clearSelections();
@@ -939,6 +951,16 @@ export function RightPanel(props: RightPanelProps) {
     const requested = props.requestedPullRequest ?? null;
     if (requested !== null) {
       untracked(() => {
+        const reference = requested.reference?.trim();
+        if (reference !== undefined && reference !== "") {
+          requestedPrTarget.set({
+            reference,
+            ...(requested.url !== undefined ? { url: requested.url } : {}),
+            nonce: requested.nonce,
+          });
+        } else {
+          requestedPrTarget.set(null);
+        }
         openOrActivateSurface({ id: "pull-request", kind: "pull-request" });
         props.onClearRequestedPullRequest?.();
       });
@@ -1538,6 +1560,8 @@ export function RightPanel(props: RightPanelProps) {
             <PullRequestPanel
               registry={props.registry}
               onCreatePullRequest={props.onCreatePullRequest}
+              targetPullRequest={requestedPrTarget()}
+              onClearTargetPullRequest={() => requestedPrTarget.set(null)}
             />
           </If>
           <If when={activeThreadSurfaceId()}>
