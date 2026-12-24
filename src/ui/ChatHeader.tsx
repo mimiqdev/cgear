@@ -2303,6 +2303,7 @@ export function ChatHeader(props: ChatHeaderProps) {
       </Dialog>
 
       <ProjectScriptEditorDialog
+        canPreview={url => !!props.onOpenScriptPreview && scriptPreviewRequest(props.registry, url) !== null}
         request={scriptEditor()}
         scripts={projectScripts()}
         busy={scriptsSaving()}

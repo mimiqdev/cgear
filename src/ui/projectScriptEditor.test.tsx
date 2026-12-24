@@ -211,6 +211,7 @@ test("adds a script from an empty thread menu, saves settings, re-reads, and kee
     await app.press("id:project-script-stop-on-settle");
     await app.type("id:project-script-preview-url", "http://localhost:4173");
     await app.press("id:project-script-auto-open-preview");
+    await app.waitFor("id:project-script-preview-unavailable");
     await app.press("id:project-script-save");
     await app.waitFor("id:project-script-editor-dialog", { state: "gone" });
 
@@ -529,6 +530,32 @@ test("editor dialog fits a 390px narrow screen", async () => {
     expect(option).not.toBeNull();
     expect(option!.x).toBeGreaterThanOrEqual(-0.5);
     expect(option!.x + option!.width).toBeLessThanOrEqual(390.5);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("preview hint tracks the paired server without executing the draft", async () => {
+  const mock = makeNetwork();
+  const app = await open("./projectScriptEditor.fixture.tsx", {
+    platform: "linux", width: 390, height: 700, network: mock.network,
+  });
+  try {
+    await app.waitUntil(() => app.texts().includes("ready"));
+    await app.press("id:fixture-preview-connected");
+    await app.press("id:header-project-scripts");
+    await app.press("id:project-script-add");
+    const input = "id:project-script-preview-url";
+    const notice = "id:project-script-preview-unavailable";
+    await app.type(input, "https://other.test:5173");
+    await app.press("id:project-script-auto-open-preview");
+    await app.waitFor(notice);
+    await app.clear(input);
+    await app.type(input, "localhost:5173");
+    await app.waitFor(notice, { state: "gone" });
+    expect(app.texts().includes("Running this script opens the paired server’s URL in Preview.")).toBe(true);
+    expect(mock.terminals.length).toBe(0);
+    expect(mock.saves.length).toBe(0);
   } finally {
     app.dispose();
   }

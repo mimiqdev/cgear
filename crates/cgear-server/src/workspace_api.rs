@@ -25,7 +25,7 @@ use cgear_contracts::{
     VcsDiffSnapshot,
 };
 use cgear_core::{CheckpointEngine, ProjectionStore, SettingsStore};
-use cgear_workspace::{checkpoint, filesystem, forge, vcs};
+use cgear_workspace::{checkpoint, filesystem, forge, pty::PtyLocation, vcs};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -80,6 +80,14 @@ impl WorkspaceWrite {
 }
 
 pub(crate) fn writable_root(state: &AppState, id: &ThreadId) -> Result<(WorkspaceWrite, String), ApiError> {
+    let (write, _) = writable_thread(state, id)?;
+    Ok((write, resolve_thread_workspace_root(state, id)?))
+}
+
+fn writable_thread(
+    state: &AppState,
+    id: &ThreadId,
+) -> Result<(WorkspaceWrite, cgear_contracts::ThreadShell), ApiError> {
     let permit = state
         .workspace_gates
         .gate(id)
@@ -105,10 +113,7 @@ pub(crate) fn writable_root(state: &AppState, id: &ThreadId) -> Result<(Workspac
             false,
         ));
     }
-    Ok((
-        WorkspaceWrite(permit),
-        resolve_thread_workspace_root(state, id)?,
-    ))
+    Ok((WorkspaceWrite(permit), thread))
 }
 
 #[cfg(test)]
@@ -1523,6 +1528,31 @@ pub(crate) async fn save_project_scripts(
     Ok(Json(next))
 }
 
+fn terminal_location(
+    state: &AppState,
+    tid: &ThreadId,
+) -> Result<(WorkspaceWrite, PtyLocation), ApiError> {
+    let (write, thread) = writable_thread(state, tid)?;
+    let project = state.orchestrator.get_project_shell(&thread.project_id)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .ok_or_else(|| ApiError::not_found("Project not found"))?;
+    let project_root = project.workspace_root.trim();
+    if project_root.is_empty() {
+        return Err(ApiError::bad_request("Project root is unavailable."));
+    }
+    let is_worktree = thread.workspace.as_ref()
+        .is_some_and(|ws| ws.mode == cgear_contracts::WorkspaceMode::Worktree);
+    let cwd = thread.workspace.as_ref().map_or(project_root, |ws| ws.root_path.trim());
+    if cwd.is_empty() {
+        return Err(ApiError::bad_request("Terminal workspace is unavailable."));
+    }
+    Ok((write, PtyLocation {
+        cwd: PathBuf::from(cwd),
+        project_root: PathBuf::from(project_root),
+        is_worktree,
+    }))
+}
+
 pub(crate) async fn post_terminal_create(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1532,11 +1562,11 @@ pub(crate) async fn post_terminal_create(
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let Json(req) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
     let tid = ThreadId::new(thread_id);
-    let (write, root) = writable_root(&state, &tid)?;
+    let (write, location) = terminal_location(&state, &tid)?;
     let pty = state.pty_manager.clone();
     let orchestrator = state.orchestrator.clone();
     let info = write.spawn(move || {
-        pty.create_session_if(&tid, root, req, || {
+        pty.create_session_if(&tid, location, req, || {
             Ok(orchestrator.get_thread_shell(&tid)?.is_some_and(|thread| thread.archived_at.is_none()))
         })
     })
@@ -1590,11 +1620,11 @@ pub(crate) async fn post_terminal_restart(
     Query(expected): Query<TerminalGeneration>,
 ) -> ApiResult<TerminalSessionInfo> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
-    let (write, root) = writable_root(&state, &ThreadId::new(thread_id.clone()))?;
+    let (write, location) = terminal_location(&state, &ThreadId::new(thread_id.clone()))?;
     let id = owned_terminal_id(&state, thread_id, terminal_id)?;
     let pty = state.pty_manager.clone();
     let info = write.spawn(move || {
-        pty.restart_exited(&id, &expected.session_generation, &PathBuf::from(root))
+        pty.restart_exited(&id, &expected.session_generation, &location)
     }).await.map_err(|err| ApiError::internal(err.to_string()))?
         .map_err(|err| map_workspace_err("terminal_error", err))?;
     Ok(Json(info))

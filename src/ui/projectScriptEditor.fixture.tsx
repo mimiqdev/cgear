@@ -124,6 +124,13 @@ export function ProjectScriptEditorFixture() {
       <Text testID="fixture-thread">{threadSummary()}</Text>
       <Text testID="fixture-events">{events().join(",")}</Text>
       <View class="flex-row flex-wrap items-center gap-2">
+        <Button testID="fixture-preview-connected" onPress={() => {
+          const store = registry.getStore("env-local")!;
+          store.connectionState.set("connected");
+          store.sessionScopes.set(["orchestration:read", "orchestration:operate", "preview:operate"]);
+        }}>
+          <Text class="text-xs">Connect preview</Text>
+        </Button>
         <Button testID="fixture-switch-a" onPress={() => switchTo(projectA.id, "t-a")}>
           <Text class="text-xs">Switch A</Text>
         </Button>
@@ -134,7 +141,7 @@ export function ProjectScriptEditorFixture() {
           <Text class="text-xs">Switch on save</Text>
         </Button>
       </View>
-      <ChatHeader registry={registry} />
+      <ChatHeader registry={registry} onOpenScriptPreview={() => { throw new Error("Editing must not launch Preview"); }} />
     </View>
   );
 }

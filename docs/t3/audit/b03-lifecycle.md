@@ -117,3 +117,14 @@
 - 本批仅新增本文件，未修改业务代码、schema、共享契约、依赖、共用文档、`verify` 或其他模块；未启动项目脚本、服务、真实配置、数据库或重启进程。
 - 验证：`git diff --check` 通过；`node scripts/check-repo.mjs` 只读结构检查通过（5 项）；`git status --short` 仅包含本文件。未运行 cargo 测试（本批无 Rust 代码变更，且按约束只做最小相关隔离验证）。
 - 剩余缺口：本地尚无 `ProjectSetupScriptRunner`、`WorktreeSetupTracker`、`ThreadSettlementService`、`PendingSettleScripts`、终端 `stopOnSettle`/子进程检查、工作树 restore/pending setup marker、准备失败重试和 setup 快照；这些是后续实现依赖，需按上面的最小方案分批落地并用对应隔离用例验收。上游的数据模型、安全策略与边界已记录，但本工作树尚未实现任何生命周期自动行为。
+
+## 2026-12-24 主线增补 · 手动运行环境与预览提示
+
+上游 `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 `packages/shared/src/projectScripts.ts` 定义了 `projectScriptRuntimeEnv`，普通终端也会经 `apps/web/src/components/terminal/useThreadTerminalActions.ts` 和 `PersistentThreadTerminals.tsx` 获取这组路径。`projectScriptEditor.tsx` 在填写地址后允许开启自动预览。
+
+C-Gear 在 `workspace_api::terminal_location` 取得交接写入许可，按线程投影和登记项目解析路径，首次创建与显式重启走同一路径。PTY 启动前去掉服务进程继承的两个同名变量，再设置 `T3CODE_PROJECT_ROOT`。仅独立工作树设置 `T3CODE_WORKTREE_PATH`。没有拼接 shell 命令或开放任意环境变量传入。现有进程的环境不会改变。
+
+脚本编辑器复用手动运行的 `scriptPreviewRequest` 检查连接、权限和地址。开启自动预览但当前不可用时给出提示，仍可保存设置。运行前仍会重新读取脚本并检查会话。此处修正了旧文案把手动启动时的自动预览列为未实现的问题。自动初始化、结算和进程清理不在本批。
+
+- 设置两个同名环境变量为 `wrong` 后运行 `cargo test --offline -p cgear-server --test peer_handoff_integration -- --test-threads=1`，11 项通过。独立工作树和共享检出分别通过 HTTP 新建并重启真实 /bin/sh，确认空格、美元符号、中文路径及共享检出变量缺省。另测 PTY 重连和交接许可。
+- `nsh check`、`nsh test --offline`（718 项）、临时目录 Web 打包通过。390px 无头测试覆盖无效地址改为有效地址，编辑期间没有创建终端或打开预览。未在物理设备或生产服务测试。

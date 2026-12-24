@@ -326,6 +326,7 @@ export type ProjectScriptEditorResult =
     };
 
 export interface ProjectScriptEditorDialogProps {
+  readonly canPreview: (url: string) => boolean;
   readonly request: ProjectScriptEditorRequest | null;
   readonly scripts: readonly ProjectScript[];
   readonly busy: boolean;
@@ -387,6 +388,10 @@ export function ProjectScriptEditorDialog(props: ProjectScriptEditorDialogProps)
   const stopOnSettle = signal(initial.stopOnSettle);
   const previewUrl = signal(initial.previewUrl);
   const autoOpenPreview = signal(initial.autoOpenPreview);
+  const previewUnavailable = computed(() => {
+    const url = previewUrl().trim();
+    return !!url && autoOpenPreview() && !props.canPreview(url);
+  });
   const error = signal<string | null>(props.request?.initialError ?? null);
   const conflict = signal(props.request?.initialConflict === true);
   const notice = signal<string | null>(null);
@@ -728,14 +733,23 @@ export function ProjectScriptEditorDialog(props: ProjectScriptEditorDialogProps)
               disabled={busy()}
               class="w-full h-8 rounded-md border border-input bg-background px-2.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
             />
-            <Text class="text-[11px] leading-snug text-muted-foreground">
-              Choose this URL in the Preview panel to open it manually.
-            </Text>
+            <If when={previewUnavailable()} else={
+              <Text class="text-[11px] leading-snug text-muted-foreground">
+                {autoOpenPreview() && previewUrl().trim()
+                  ? "Running this script opens the paired server’s URL in Preview."
+                  : "Use localhost with a port on the paired server, for example localhost:5173."}
+              </Text>
+            }>
+              <Text testID="project-script-preview-unavailable" role="status"
+                class="text-[11px] leading-snug text-amber-600">
+                Auto-open unavailable here. Check the address, connection and preview permission. You can still save this script.
+              </Text>
+            </If>
           </View>
 
           <View class="gap-2">
             <Text class="text-[11px] leading-snug text-muted-foreground">
-              These preferences are saved for the project. Automatic start, stop and preview are not yet available.
+              Worktree setup and settlement options are saved only. Start and stop scripts manually.
             </Text>
             <ScriptOptionToggle
               label="Run automatically on worktree creation"

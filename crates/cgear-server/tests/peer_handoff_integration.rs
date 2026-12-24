@@ -2556,3 +2556,57 @@ async fn terminal_cleanup_follows_committed_owner_lifecycle() -> Result<()> {
     assert!(pty.attach(&sibling.id, None, 0).is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn terminal_project_paths_follow_checkout_on_create_and_restart() -> Result<()> {
+    let tmp = TempDir::new("cgear-script-env");
+    let repo = tmp.path().join("project $x 中文");
+    init_git_repo(&repo);
+    let srv = spawn_test_server(&tmp.path().join("server"), "Script paths").await?;
+    let client = PeerHttpClient::default();
+    let project = create_project(&client, &srv, &repo, "Shells").await?;
+    let (linked, root) = create_worktree_thread(&client, &srv, &project, "Linked").await?;
+    let shared = ThreadId::generate();
+    let receipt: Value = client.post(&format!("{}/api/rpc/dispatch", srv.base_url))
+        .bearer_auth(&srv.admin_token)
+        .json(&json!({
+            "type":"threadCreate", "commandId":CommandId::generate(), "threadId":shared,
+            "projectId":project, "title":"Shared", "workspaceMode":"shared",
+            "modelSelection":{"instanceId":"pi","model":"inherit","options":[]},
+            "runtimeMode":"full-access","interactionMode":"default","createdBy":"user","creationSource":"client"
+        })).send().await?.json()?;
+    assert_eq!(receipt["status"], "accepted", "{receipt}");
+    for (thread, expected) in [(linked, root), (shared.to_string(), "unset".to_owned())] {
+        let url = format!("{}/api/threads/{thread}/terminals", srv.base_url);
+        let info: cgear_contracts::TerminalSessionInfo = client.post(&url)
+            .bearer_auth(&srv.admin_token)
+            .json(&json!({"cols":240,"rows":24,"shell":"/bin/sh"}))
+            .send().await?.error_for_status()?.json()?;
+        let pty = &srv.state.pty_manager;
+        let mut generation = info.id.to_string();
+        for attempt in 0..2 {
+            if attempt == 1 {
+                client.post(&format!("{url}/{}/restart?sessionGeneration={generation}", info.id))
+                    .bearer_auth(&srv.admin_token).send().await?.error_for_status()?;
+                let previous = generation;
+                generation = pty.attach(&info.id, None, 0)?.0.generation;
+                assert_ne!(previous, generation);
+            }
+            let (_, mut events) = pty.attach(&info.id, None, 0)?;
+            pty.write_input(&info.id, &generation,
+                "printf 'ROOT=<%s> TREE=<%s>\\n' \"$T3CODE_PROJECT_ROOT\" \"${T3CODE_WORKTREE_PATH-unset}\"; exit 0\r")?;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let cgear_workspace::PtyEvent::Exit(code) = events.recv().await.unwrap() {
+                        assert_eq!(code, Some(0));
+                        break;
+                    }
+                }
+            }).await?;
+            let output = pty.attach(&info.id, None, 4096)?.0.data;
+            assert!(output.contains(&format!("ROOT=<{}> TREE=<{expected}>", repo.display())), "{output:?}");
+        }
+    }
+    srv.task.abort();
+    Ok(())
+}

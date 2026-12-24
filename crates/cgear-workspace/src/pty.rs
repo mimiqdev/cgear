@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -356,18 +356,48 @@ fn reader_loop(fd: libc::c_int, session: Arc<PtySession>) {
     let _ = session.tx.send(PtyEvent::Exit(exit_code));
 }
 
-fn build_env(shell: &str) -> Vec<CString> {
-    let mut values: Vec<(String, String)> = std::env::vars().collect();
-    if !values.iter().any(|(key, _)| key == "TERM") {
-        values.push(("TERM".to_owned(), "xterm-256color".to_owned()));
+/// Server-resolved launch context. A linked checkout has a separate project root.
+pub struct PtyLocation {
+    pub cwd: PathBuf,
+    pub project_root: PathBuf,
+    pub is_worktree: bool,
+}
+
+fn build_env(shell: &str, location: &PtyLocation) -> Result<Vec<CString>> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut values = Vec::new();
+    let mut has_term = false;
+    let mut has_shell = false;
+    for (key, value) in std::env::vars_os() {
+        // A server started inside another terminal may inherit unrelated paths.
+        if key == "T3CODE_PROJECT_ROOT" || key == "T3CODE_WORKTREE_PATH" {
+            continue;
+        }
+        has_term |= key == "TERM";
+        has_shell |= key == "SHELL";
+        let mut entry = key;
+        entry.push("=");
+        entry.push(&value);
+        values.push(CString::new(entry.as_bytes())?);
     }
-    if !values.iter().any(|(key, _)| key == "SHELL") {
-        values.push(("SHELL".to_owned(), shell.to_owned()));
+    if !has_term {
+        values.push(CString::new("TERM=xterm-256color")?);
     }
-    values
-        .into_iter()
-        .filter_map(|(key, value)| CString::new(format!("{key}={value}")).ok())
-        .collect()
+    if !has_shell {
+        values.push(CString::new(format!("SHELL={shell}"))?);
+    }
+    let mut add_path = |key: &str, path: &Path| -> Result<()> {
+        let mut entry = std::ffi::OsString::from(key);
+        entry.push(path);
+        values.push(CString::new(entry.as_bytes())?);
+        Ok(())
+    };
+    add_path("T3CODE_PROJECT_ROOT=", &location.project_root)?;
+    if location.is_worktree {
+        add_path("T3CODE_WORKTREE_PATH=", &location.cwd)?;
+    }
+    Ok(values)
 }
 
 /// Manages live Unix PTY sessions keyed by `TerminalId` and scoped to `ThreadId`.
@@ -399,7 +429,12 @@ impl PtyManager {
         cwd: impl AsRef<Path>,
         req: TerminalCreateRequest,
     ) -> Result<TerminalSessionInfo> {
-        self.create_session_if(thread_id, cwd, req, || Ok(true))?
+        let location = PtyLocation {
+            cwd: cwd.as_ref().to_owned(),
+            project_root: cwd.as_ref().to_owned(),
+            is_worktree: false,
+        };
+        self.create_session_if(thread_id, location, req, || Ok(true))?
             .context("terminal owner unavailable")
     }
 
@@ -407,7 +442,7 @@ impl PtyManager {
     pub fn create_session_if(
         &self,
         thread_id: &ThreadId,
-        cwd: impl AsRef<Path>,
+        location: PtyLocation,
         req: TerminalCreateRequest,
         active: impl FnOnce() -> Result<bool>,
     ) -> Result<Option<TerminalSessionInfo>> {
@@ -416,14 +451,14 @@ impl PtyManager {
             return Ok(None);
         }
         let id = TerminalId::generate();
-        let session = Self::spawn_session(thread_id, cwd.as_ref(), req, id.clone(), id.to_string())?;
+        let session = Self::spawn_session(thread_id, &location, req, id.clone(), id.to_string())?;
         let info = session.info();
         sessions.insert(id, session);
         Ok(Some(info))
     }
 
     /// Only an explicit request for the observed, exited generation can start a shell.
-    pub fn restart_exited(&self, id: &TerminalId, generation: &str, cwd: &Path) -> Result<TerminalSessionInfo> {
+    pub fn restart_exited(&self, id: &TerminalId, generation: &str, location: &PtyLocation) -> Result<TerminalSessionInfo> {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let old = sessions.get(id).cloned().ok_or_else(|| anyhow!("terminal not found"))?;
         let state = lock_state(&old.state);
@@ -433,7 +468,7 @@ impl PtyManager {
         let req = TerminalCreateRequest {
             cols: state.cols, rows: state.rows, shell: Some(old.shell.clone()),
         };
-        let next = Self::spawn_session(&old.thread_id, cwd, req, id.clone(), TerminalId::generate().to_string())?;
+        let next = Self::spawn_session(&old.thread_id, location, req, id.clone(), TerminalId::generate().to_string())?;
         let info = next.info();
         sessions.insert(id.clone(), next);
         let _ = old.tx.send(PtyEvent::Replaced);
@@ -441,9 +476,10 @@ impl PtyManager {
     }
 
     fn spawn_session(
-        thread_id: &ThreadId, cwd: &Path, req: TerminalCreateRequest,
+        thread_id: &ThreadId, location: &PtyLocation, req: TerminalCreateRequest,
         id: TerminalId, generation: String,
     ) -> Result<Arc<PtySession>> {
+        let cwd = &location.cwd;
         let cwd_path = std::fs::canonicalize(cwd).with_context(|| {
             format!(
                 "terminal working directory does not exist: {}",
@@ -466,7 +502,7 @@ impl PtyManager {
         let cwd_c = CString::new(cwd_string.clone()).map_err(|_| anyhow!("invalid cwd"))?;
         let interactive = CString::new("-i").expect("static string contains no NUL");
         let argv_storage: Vec<CString> = vec![shell_c.clone(), interactive];
-        let env_storage = build_env(&shell);
+        let env_storage = build_env(&shell, location)?;
         let mut argv: Vec<*const libc::c_char> =
             argv_storage.iter().map(|value| value.as_ptr()).collect();
         argv.push(std::ptr::null());
