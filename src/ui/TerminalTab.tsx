@@ -1,11 +1,28 @@
 import { computed, effect, Scroll, signal, Text, View } from "nsh";
-import { Button, Input } from "nsh/base";
+import {
+  Alert,
+  AlertDescription,
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  Empty,
+  EmptyContent,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+  Input,
+  Separator,
+  Spinner,
+  Tooltip,
+  TooltipContent,
+  toast,
+} from "nsh-shadcn";
 
 import type { TerminalId, TerminalSessionInfo } from "../contracts";
 import type { ClientRegistry } from "../runtime/registry";
-import { UiIcon } from "./icons";
 import { describeError } from "./logic";
-import { UiButton, UiErrorBanner } from "./primitives";
 
 export interface TerminalTabProps {
   registry: ClientRegistry;
@@ -102,7 +119,9 @@ export function TerminalTab(props: TerminalTabProps) {
       activeId.set(created.id);
       void props.registry.attachTerminal(env, tid, created.id);
     } catch (err) {
-      error.set(describeError(err));
+      const message = describeError(err);
+      error.set(message);
+      toast.error(message);
     } finally {
       busy.set(false);
     }
@@ -122,7 +141,9 @@ export function TerminalTab(props: TerminalTabProps) {
         activeId.set(nextList[0]?.id ?? null);
       }
     } catch (err) {
-      error.set(describeError(err));
+      const message = describeError(err);
+      error.set(message);
+      toast.error(message);
     } finally {
       busy.set(false);
     }
@@ -139,7 +160,7 @@ export function TerminalTab(props: TerminalTabProps) {
 
   return (
     <View testID="terminal-tab" class="flex-1 min-h-0 flex-col bg-background">
-      <View class="flex-row items-center gap-1.5 border-b border-border/60 px-3 py-2">
+      <View class="shrink-0 flex-row items-center gap-1.5 border-b border-border/60 px-2.5 py-1.5">
         <Scroll horizontal scrollbar={false} class="flex-1 min-w-0">
           <View class="flex-row items-center gap-1">
             {() =>
@@ -147,13 +168,16 @@ export function TerminalTab(props: TerminalTabProps) {
                 const selected = activeId() === item.id;
                 return (
                   <View
-                    class="flex-row items-center gap-1 rounded-md border px-2 py-1"
+                    class="flex-row items-center gap-0.5 rounded-md border px-1 py-0.5"
                     classList={{
                       "border-border bg-accent/70": selected,
                       "border-transparent hover:bg-muted/60": !selected,
                     }}
                   >
                     <Button
+                      variant="ghost"
+                      size="xs"
+                      label={item.id.slice(0, 8)}
                       onPress={() => {
                         const env = environmentId();
                         const tid = threadId();
@@ -162,18 +186,24 @@ export function TerminalTab(props: TerminalTabProps) {
                           void props.registry.attachTerminal(env, tid, item.id);
                         }
                       }}
-                      class="h-5 px-0 text-xs font-mono text-foreground"
-                    >
-                      {item.id.slice(0, 8)}
-                    </Button>
+                      class="h-5 px-1.5 font-mono text-xs"
+                    />
                     {canOperate() ? (
-                      <Button
-                        accessibilityLabel="Close terminal"
-                        onPress={() => void closeTerminal(item.id)}
-                        class="size-4 items-center justify-center rounded hover:bg-accent"
+                      <Tooltip
+                        trigger={
+                          <Button
+                            variant="ghost"
+                            size="icon-xs"
+                            icon="x"
+                            disabled={busy()}
+                            accessibilityLabel="Close terminal"
+                            onPress={() => void closeTerminal(item.id)}
+                            class="size-4"
+                          />
+                        }
                       >
-                        <UiIcon name="x" class="size-3 tint-muted-foreground" />
-                      </Button>
+                        <TooltipContent text="Close terminal" />
+                      </Tooltip>
                     ) : null}
                   </View>
                 );
@@ -181,69 +211,104 @@ export function TerminalTab(props: TerminalTabProps) {
             }
           </View>
         </Scroll>
+        <If when={activeSession() !== null}>
+          <Badge
+            variant="outline"
+            label="libghostty pending"
+            class="h-5 shrink-0 px-1.5 text-[10px] font-normal text-muted-foreground"
+          />
+        </If>
+        <If when={busy()}>
+          <Spinner class="size-3.5 shrink-0 text-muted-foreground" />
+        </If>
         {() =>
           canOperate() ? (
-            <Button
-              disabled={busy()}
-              accessibilityLabel="New terminal"
-              onPress={() => void spawnTerminal()}
-              testID="terminal-new"
-              class="size-7 items-center justify-center rounded-md hover:bg-accent"
+            <Tooltip
+              trigger={
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  icon="plus"
+                  disabled={busy()}
+                  accessibilityLabel="New terminal"
+                  onPress={() => void spawnTerminal()}
+                  testID="terminal-new"
+                />
+              }
             >
-              <UiIcon name="plus" class="size-3.5 tint-muted-foreground" />
-            </Button>
+              <TooltipContent text="New terminal" />
+            </Tooltip>
           ) : null
         }
       </View>
 
       {() =>
         error() !== null ? (
-          <View class="px-3 pt-2">
-            <UiErrorBanner message={error()} />
+          <View class="shrink-0 px-2.5 pt-2">
+            <Alert variant="destructive" icon="circle-alert" class="py-2">
+              <AlertDescription description={error()} />
+            </Alert>
           </View>
         ) : null
       }
 
       {() =>
         activeSession() === null ? (
-          <View class="flex-1 items-center justify-center gap-2 p-6">
-            <UiIcon name="terminal" class="size-6 tint-muted-foreground" />
-            <Text class="text-sm font-medium text-foreground">No active terminal</Text>
-            <Text class="text-center text-xs text-muted-foreground">
-              Minimal PTY shell (libghostty integration pending).
-            </Text>
+          <Empty class="flex-1 p-6">
+            <EmptyHeader>
+              <EmptyMedia variant="icon" icon="terminal" />
+              <EmptyTitle title="No active terminal" />
+              <EmptyDescription description="Minimal PTY shell (libghostty integration pending)." />
+            </EmptyHeader>
             {canOperate() ? (
-              <UiButton variant="secondary" size="sm" onPress={() => void spawnTerminal()}>
-                New terminal
-              </UiButton>
-            ) : null}
-          </View>
-        ) : (
-          <View class="flex-1 min-h-0 flex-col">
-            <Scroll class="flex-1 min-h-0 px-3 py-2">
-              <Text
-                testID="terminal-output"
-                class="font-mono text-xs leading-relaxed text-foreground"
-              >
-                {activeBuffer() || "(waiting for output…)"}
-              </Text>
-            </Scroll>
-            {canOperate() ? (
-              <View class="flex-row items-center gap-2 border-t border-border/60 px-3 py-2">
-                <Input
-                  value={commandInput()}
-                  onChange={(e: { value: string }) => commandInput.set(e.value)}
-                  onSubmit={sendLine}
-                  placeholder="Send command to PTY…"
-                  testID="terminal-input"
-                  class="flex-1 font-mono text-xs"
+              <EmptyContent>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon="plus"
+                  label="New terminal"
+                  disabled={busy()}
+                  onPress={() => void spawnTerminal()}
                 />
-                <UiButton variant="secondary" size="sm" onPress={sendLine}>
-                  Send
-                </UiButton>
-              </View>
+              </EmptyContent>
             ) : null}
-          </View>
+          </Empty>
+        ) : (
+          <Card class="flex-1 min-h-0 gap-0 rounded-none border-0 bg-background py-0 shadow-none">
+            <CardContent class="flex-1 min-h-0 flex-col p-0">
+              <Scroll class="flex-1 min-h-0 px-3 py-2">
+                <Text
+                  testID="terminal-output"
+                  class="font-mono text-xs leading-relaxed text-foreground select-text"
+                >
+                  {activeBuffer() || "(waiting for output…)"}
+                </Text>
+              </Scroll>
+              {canOperate() ? (
+                <View class="shrink-0">
+                  <Separator />
+                  <View class="flex-row items-center gap-1.5 px-2.5 py-1.5">
+                    <Input
+                      value={commandInput()}
+                      onChange={({ value }) => commandInput.set(value)}
+                      onSubmit={sendLine}
+                      placeholder="Send command to PTY…"
+                      accessibilityLabel="Terminal command input"
+                      testID="terminal-input"
+                      class="h-7 flex-1 min-w-0 font-mono text-xs"
+                    />
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      label="Send"
+                      onPress={sendLine}
+                      class="h-7 shrink-0 text-xs"
+                    />
+                  </View>
+                </View>
+              ) : null}
+            </CardContent>
+          </Card>
         )
       }
     </View>
