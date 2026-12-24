@@ -32,6 +32,7 @@ import type { ClientRegistry } from "../runtime";
 import { resolveAttachmentImageUrl } from "./attachmentMedia";
 import { UiIcon, UiIconButton, type IconName } from "./icons";
 import {
+  classifyNonUserTimelineMessage,
   describeError,
   formatBytes,
   formatClock,
@@ -39,6 +40,7 @@ import {
   formatPayload,
   requestKindLabel,
   requestStatusMeta,
+  type NonUserTimelineMessageMeta,
 } from "./logic";
 import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
 import {
@@ -938,20 +940,22 @@ export function Timeline(props: TimelineProps) {
         };
       }
 
-      const isUser =
-        entry.item.type === "user_message" && !isSubagentReturnMessage(entry.item) && !isImportContinuation(entry.item);
+      const isHumanUserMessage = (item: TurnItem): boolean =>
+        item.type === "user_message" &&
+        item.createdBy === "user" &&
+        !isSubagentReturnMessage(item) &&
+        !isImportContinuation(item);
+      const isUser = isHumanUserMessage(entry.item);
       const groupedWithPrevious =
         isUser &&
         prev !== undefined &&
         prev.kind === "item" &&
-        prev.item.type === "user_message" &&
-        !isSubagentReturnMessage(prev.item) && !isImportContinuation(prev.item);
+        isHumanUserMessage(prev.item);
       const groupedWithNext =
         isUser &&
         next !== undefined &&
         next.kind === "item" &&
-        next.item.type === "user_message" &&
-        !isSubagentReturnMessage(next.item) && !isImportContinuation(next.item);
+        isHumanUserMessage(next.item);
       const continuation = next?.kind === "item" && next.item.type === "assistant_message" &&
         next.item.runId && entry.item.runId && folds.targetByRunId.has(next.item.runId) &&
         folds.targetByRunId.get(next.item.runId) === (folds.targetByRunId.get(entry.item.runId) ?? entry.item.runId);
@@ -2802,16 +2806,37 @@ function NonWorkTimelineItem(props: {
   return (
     <>
       <If when={props.item().type === "user_message"}>
-        <UserMessageRow
-          item={props.item as Accessor<UserMessageItem>}
-          groupedWithPrevious={props.groupedWithPrevious}
-          groupedWithNext={props.groupedWithNext}
-          onOpenFile={props.onOpenFile}
-          onQuoteText={props.onQuoteText}
-          onJumpToCitation={props.onJumpToCitation}
-          resolveImageSrc={props.resolveImageSrc}
-          onPreviewImage={props.onPreviewImage}
-        />
+        {() => {
+          const msgItem = computed(() => props.item() as UserMessageItem);
+          const nonUserMeta = computed(() => classifyNonUserTimelineMessage(msgItem()));
+          return (
+            <>
+              <If when={nonUserMeta()}>
+                {(meta) => (
+                  <NonUserPromptRow
+                    item={msgItem}
+                    meta={meta}
+                    onOpenFile={props.onOpenFile}
+                    resolveImageSrc={props.resolveImageSrc}
+                    onPreviewImage={props.onPreviewImage}
+                  />
+                )}
+              </If>
+              <If when={nonUserMeta() === null}>
+                <UserMessageRow
+                  item={msgItem}
+                  groupedWithPrevious={props.groupedWithPrevious}
+                  groupedWithNext={props.groupedWithNext}
+                  onOpenFile={props.onOpenFile}
+                  onQuoteText={props.onQuoteText}
+                  onJumpToCitation={props.onJumpToCitation}
+                  resolveImageSrc={props.resolveImageSrc}
+                  onPreviewImage={props.onPreviewImage}
+                />
+              </If>
+            </>
+          );
+        }}
       </If>
       <If when={props.item().type === "assistant_message"}>
         <AssistantMessageRow
@@ -2851,6 +2876,181 @@ function NonWorkTimelineItem(props: {
   );
 }
 
+function MessageAttachments(props: {
+  attachments: Accessor<readonly ChatAttachment[]>;
+  onOpenFile: ((path: string) => void) | undefined;
+  resolveImageSrc: (attachment: ChatAttachment) => string | null;
+  onPreviewImage: (attachment: ChatAttachment, src: string) => void;
+}) {
+  const imageAttachments = computed(() =>
+    props
+      .attachments()
+      .map((attachment) => {
+        const src = props.resolveImageSrc(attachment);
+        return src !== null ? { attachment, src } : null;
+      })
+      .filter((entry): entry is { attachment: ChatAttachment; src: string } => entry !== null),
+  );
+  const nonImageAttachments = computed(() =>
+    props.attachments().filter((attachment) => props.resolveImageSrc(attachment) === null),
+  );
+
+  return (
+    <>
+      <If when={imageAttachments().length > 0}>
+        <View class="flex-row flex-wrap items-start gap-2" testID="timeline-image-attachments">
+          <Each of={imageAttachments()} key={(entry) => entry.attachment.id}>
+            {(entry) => (
+              <Button
+                onPress={() => props.onPreviewImage(entry().attachment, entry().src)}
+                accessibilityLabel={`Preview ${entry().attachment.name}`}
+                testID={`timeline-image-thumb-${entry().attachment.id}`}
+                class="overflow-hidden rounded-lg border border-border/70 bg-background/85 hover:border-border active:opacity-85"
+              >
+                <View class="gap-1 p-1">
+                  <Image
+                    src={entry().src}
+                    style={{ width: 136, height: 92 }}
+                    class="rounded-md bg-muted/40 object-cover"
+                  />
+                  <View class="flex-row items-center justify-between gap-1.5 px-1">
+                    <Text class="max-w-24 truncate text-xs font-mono text-foreground">
+                      {entry().attachment.name}
+                    </Text>
+                    <If when={entry().attachment.sizeBytes !== undefined}>
+                      <Text class="text-xs font-mono text-muted-foreground">
+                        {formatBytes(entry().attachment.sizeBytes ?? 0)}
+                      </Text>
+                    </If>
+                  </View>
+                </View>
+              </Button>
+            )}
+          </Each>
+        </View>
+      </If>
+      <If when={nonImageAttachments().length > 0}>
+        <View class="flex-row flex-wrap items-center gap-1.5">
+          <Each of={nonImageAttachments()} key={(att) => att.id}>
+            {(att) => (
+              <If when={att().filePath !== undefined && props.onOpenFile !== undefined}>
+                <Button
+                  onPress={() => {
+                    const path = att().filePath;
+                    if (path !== undefined) props.onOpenFile?.(path);
+                  }}
+                  class="flex-row items-center gap-1.5 rounded-full bg-background/75 px-2.5 py-1 hover:bg-background"
+                >
+                  <UiIcon name="fileCode" class="size-3 shrink-0 tint-muted-foreground" />
+                  <Text class="max-w-48 truncate text-xs font-mono text-foreground">
+                    {att().name}
+                  </Text>
+                </Button>
+              </If>
+            )}
+          </Each>
+          <Each of={nonImageAttachments()} key={(att) => `static:${att.id}`}>
+            {(att) => (
+              <If when={att().filePath === undefined || props.onOpenFile === undefined}>
+                <View class="flex-row items-center gap-1.5 rounded-full bg-background/75 px-2.5 py-1">
+                  <UiIcon
+                    name={att().filePath !== undefined ? "fileCode" : "paperclip"}
+                    class="size-3 shrink-0 tint-muted-foreground"
+                  />
+                  <Text class="max-w-48 truncate text-xs font-mono text-foreground">
+                    {att().name}
+                  </Text>
+                  <If when={att().sizeBytes !== undefined}>
+                    <Text class="text-xs font-mono text-muted-foreground">
+                      {formatBytes(att().sizeBytes ?? 0)}
+                    </Text>
+                  </If>
+                </View>
+              </If>
+            )}
+          </Each>
+        </View>
+      </If>
+    </>
+  );
+}
+
+function NonUserPromptRow(props: {
+  item: Accessor<UserMessageItem>;
+  meta: Accessor<NonUserTimelineMessageMeta>;
+  onOpenFile: ((path: string) => void) | undefined;
+  resolveImageSrc: (attachment: ChatAttachment) => string | null;
+  onPreviewImage: (attachment: ChatAttachment, src: string) => void;
+}) {
+  const expanded = signal(false);
+  const attachments = computed(() => props.item().attachments ?? []);
+  const timestampText = computed(() => formatRelativeTimestamp(props.item().createdAt));
+
+  return (
+    <View testID={`timeline-system-prompt-${props.item().id}`} class="rounded-md">
+      <Collapsible
+        open={expanded()}
+        reveal
+        content={
+          <View
+            testID={`timeline-system-prompt-body-${props.item().id}`}
+            class="pl-6 pt-1 pb-0.5 gap-2"
+          >
+            <If when={props.item().text !== ""}>
+              <Text class="text-xs leading-relaxed font-mono text-muted-foreground select-text">
+                {props.item().text}
+              </Text>
+            </If>
+            <If when={attachments().length > 0}>
+              <MessageAttachments
+                attachments={attachments}
+                onOpenFile={props.onOpenFile}
+                resolveImageSrc={props.resolveImageSrc}
+                onPreviewImage={props.onPreviewImage}
+              />
+            </If>
+          </View>
+        }
+      >
+        <View
+          role="button"
+          accessibilityLabel={`${expanded() ? "Collapse" : "Expand"} ${props.meta().title}`}
+          accessibilityState={{ expanded: expanded() }}
+          onPress={() => expanded.update((value) => !value)}
+          testID={`timeline-system-prompt-toggle-${props.item().id}`}
+          class="min-h-6 w-full flex-row items-center gap-2 rounded-md px-1 py-0.5 hover:bg-accent/35 active:opacity-70"
+        >
+          <If when={props.meta().badge !== null}>
+            <View class="shrink-0 rounded border border-border/70 bg-muted/40 px-1 py-0">
+              <Text class="text-[10px] font-mono font-semibold tracking-tight text-muted-foreground">
+                {props.meta().badge!}
+              </Text>
+            </View>
+          </If>
+          <If when={props.meta().badge === null && props.meta().icon !== null}>
+            <UiIcon
+              name={props.meta().icon!}
+              class="size-3.5 shrink-0 tint-muted-foreground"
+            />
+          </If>
+          <Text class="min-w-0 flex-1 truncate text-xs font-medium text-muted-foreground">
+            {props.meta().title}
+          </Text>
+          <If when={timestampText() !== ""}>
+            <Text class="shrink-0 text-[11px] font-mono text-muted-foreground/70">
+              {timestampText()}
+            </Text>
+          </If>
+          <UiIcon
+            name={expanded() ? "chevronDown" : "chevronRight"}
+            class="size-3 shrink-0 tint-muted-foreground"
+          />
+        </View>
+      </Collapsible>
+    </View>
+  );
+}
+
 function UserMessageRow(props: {
   item: Accessor<UserMessageItem>;
   groupedWithPrevious: Accessor<boolean>;
@@ -2863,19 +3063,7 @@ function UserMessageRow(props: {
 }) {
   const hovered = signal(false);
   const attachments = computed(() => props.item().attachments ?? []);
-  const imageAttachments = computed(() =>
-    attachments()
-      .map((attachment) => {
-        const src = props.resolveImageSrc(attachment);
-        return src !== null ? { attachment, src } : null;
-      })
-      .filter((entry): entry is { attachment: ChatAttachment; src: string } => entry !== null),
-  );
-  const nonImageAttachments = computed(() =>
-    attachments().filter((attachment) => props.resolveImageSrc(attachment) === null),
-  );
   const author = computed(() => userMessageAuthor(props.item()));
-  const isExternalAuthor = computed(() => props.item().createdBy !== "user");
   const textSegments = computed(() => splitTextWithAssistantCitations(props.item().text));
   const hasCitations = computed(() =>
     textSegments().some((seg) => seg.kind === "citation"),
@@ -2888,9 +3076,6 @@ function UserMessageRow(props: {
       onMouseEnter={() => hovered.set(true)}
       onMouseLeave={() => hovered.set(false)}
     >
-      <If when={isExternalAuthor() && !props.groupedWithPrevious}>
-        <Text class="self-end pr-1 text-xs text-muted-foreground">{author()}</Text>
-      </If>
       <View class="flex-row items-center justify-end gap-1.5">
         <If when={props.onQuoteText !== undefined}>
           <View
@@ -2923,10 +3108,8 @@ function UserMessageRow(props: {
           style={{ maxWidth: "80%" }}
           selectable
         >
-          <If when={!isExternalAuthor()}>
-            <FileQuoteLinks text={props.item().text} testPrefix={`timeline-file-quote-${props.item().id}`}
-              onOpenFile={props.onOpenFile} />
-          </If>
+          <FileQuoteLinks text={props.item().text} testPrefix={`timeline-file-quote-${props.item().id}`}
+            onOpenFile={props.onOpenFile} />
           <If when={props.item().text !== "" && !hasCitations()}>
             <Text class="text-sm leading-relaxed text-message-foreground">
               {props.item().text}
@@ -2978,80 +3161,12 @@ function UserMessageRow(props: {
               </Each>
             </View>
           </If>
-          <If when={imageAttachments().length > 0}>
-            <View class="flex-row flex-wrap items-start gap-2" testID="timeline-image-attachments">
-              <Each of={imageAttachments()} key={(entry) => entry.attachment.id}>
-                {(entry) => (
-                  <Button
-                    onPress={() => props.onPreviewImage(entry().attachment, entry().src)}
-                    accessibilityLabel={`Preview ${entry().attachment.name}`}
-                    testID={`timeline-image-thumb-${entry().attachment.id}`}
-                    class="overflow-hidden rounded-lg border border-border/70 bg-background/85 hover:border-border active:opacity-85"
-                  >
-                    <View class="gap-1 p-1">
-                      <Image
-                        src={entry().src}
-                        style={{ width: 136, height: 92 }}
-                        class="rounded-md bg-muted/40 object-cover"
-                      />
-                      <View class="flex-row items-center justify-between gap-1.5 px-1">
-                        <Text class="max-w-24 truncate text-xs font-mono text-foreground">
-                          {entry().attachment.name}
-                        </Text>
-                        <If when={entry().attachment.sizeBytes !== undefined}>
-                          <Text class="text-xs font-mono text-muted-foreground">
-                            {formatBytes(entry().attachment.sizeBytes ?? 0)}
-                          </Text>
-                        </If>
-                      </View>
-                    </View>
-                  </Button>
-                )}
-              </Each>
-            </View>
-          </If>
-          <If when={nonImageAttachments().length > 0}>
-            <View class="flex-row flex-wrap items-center gap-1.5">
-              <Each of={nonImageAttachments()} key={(att) => att.id}>
-                {(att) => (
-                  <If when={att().filePath !== undefined && props.onOpenFile !== undefined}>
-                    <Button
-                      onPress={() => {
-                        const path = att().filePath;
-                        if (path !== undefined) props.onOpenFile?.(path);
-                      }}
-                      class="flex-row items-center gap-1.5 rounded-full bg-background/75 px-2.5 py-1 hover:bg-background"
-                    >
-                      <UiIcon name="fileCode" class="size-3 shrink-0 tint-muted-foreground" />
-                      <Text class="max-w-48 truncate text-xs font-mono text-foreground">
-                        {att().name}
-                      </Text>
-                    </Button>
-                  </If>
-                )}
-              </Each>
-              <Each of={nonImageAttachments()} key={(att) => `static:${att.id}`}>
-                {(att) => (
-                  <If when={att().filePath === undefined || props.onOpenFile === undefined}>
-                    <View class="flex-row items-center gap-1.5 rounded-full bg-background/75 px-2.5 py-1">
-                      <UiIcon
-                        name={att().filePath !== undefined ? "fileCode" : "paperclip"}
-                        class="size-3 shrink-0 tint-muted-foreground"
-                      />
-                      <Text class="max-w-48 truncate text-xs font-mono text-foreground">
-                        {att().name}
-                      </Text>
-                      <If when={att().sizeBytes !== undefined}>
-                        <Text class="text-xs font-mono text-muted-foreground">
-                          {formatBytes(att().sizeBytes ?? 0)}
-                        </Text>
-                      </If>
-                    </View>
-                  </If>
-                )}
-              </Each>
-            </View>
-          </If>
+          <MessageAttachments
+            attachments={attachments}
+            onOpenFile={props.onOpenFile}
+            resolveImageSrc={props.resolveImageSrc}
+            onPreviewImage={props.onPreviewImage}
+          />
         </View>
       </View>
     </View>

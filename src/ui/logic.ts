@@ -1,7 +1,9 @@
 import {
   RUNTIME_MODE_RANK,
   narrowRuntimeMode,
+  type Actor,
   type CheckpointStatus,
+  type CreationSource,
   type GitChangeStatus,
   type GitStatusSnapshot,
   type LimitRecoveryState,
@@ -14,10 +16,12 @@ import {
   type RequestStatus,
   type ThreadHandoffMode,
   type ThreadHandoffStatus,
+  type ThreadId,
   type ThreadShell,
   type ThreadStatus,
   type ToolCallStatus,
 } from "../contracts";
+import type { IconName } from "./icons";
 import type {
   ClientRegistry,
   ConnectionState,
@@ -966,5 +970,99 @@ export function formatLimitRecoveryNotice(
         ? `Retry #${recovery.retryCount}`
         : null,
     readyToResume,
+  };
+}
+
+export type NonUserTimelineMessageKind =
+  | "restart"
+  | "pr_watch"
+  | "scheduled_task"
+  | "goal"
+  | "agent_message"
+  | "system";
+
+export interface NonUserTimelineMessageMeta {
+  readonly kind: NonUserTimelineMessageKind;
+  readonly badge: string | null;
+  readonly icon: IconName | null;
+  readonly title: string;
+}
+
+function firstNonEmptyLine(text: string): string | null {
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed !== "") return trimmed;
+  }
+  return null;
+}
+
+export function classifyNonUserTimelineMessage(item: {
+  readonly createdBy: Actor;
+  readonly creationSource: CreationSource | "scheduler";
+  readonly senderThreadId?: ThreadId;
+  readonly text: string;
+}): NonUserTimelineMessageMeta | null {
+  if (item.createdBy === "user") return null;
+  const text = item.text;
+  const trimmedStart = text.trimStart();
+  if (
+    text.includes("cgear-server restarted") ||
+    trimmedStart.startsWith("Continue where you left off.")
+  ) {
+    return {
+      kind: "restart",
+      badge: "CG",
+      icon: null,
+      title: "C-Gear restarted and resumed this turn",
+    };
+  }
+  if (
+    trimmedStart.startsWith("Update on pull request") ||
+    text.includes("which C-Gear is watching") ||
+    text.includes("which T3 Code is watching")
+  ) {
+    return {
+      kind: "pr_watch",
+      badge: null,
+      icon: "gitPullRequest",
+      title: firstNonEmptyLine(text) ?? "Pull request update",
+    };
+  }
+  if (
+    item.creationSource === "scheduler" ||
+    trimmedStart.startsWith("[Triggered by schedule") ||
+    trimmedStart.startsWith("Scheduled task")
+  ) {
+    return {
+      kind: "scheduled_task",
+      badge: null,
+      icon: "clock",
+      title: firstNonEmptyLine(text) ?? "Scheduled task",
+    };
+  }
+  if (text.includes("Goal objective:") || text.includes("Continue working toward")) {
+    return {
+      kind: "goal",
+      badge: "CG",
+      icon: null,
+      title: "C-Gear continued goal iteration",
+    };
+  }
+  if (
+    (item.senderThreadId !== undefined && item.senderThreadId.trim() !== "") ||
+    item.creationSource === "mcp"
+  ) {
+    return {
+      kind: "agent_message",
+      badge: null,
+      icon: "messageSquare",
+      title: firstNonEmptyLine(text) ?? "Message from another agent",
+    };
+  }
+  return {
+    kind: "system",
+    badge: "CG",
+    icon: null,
+    title: firstNonEmptyLine(text) ?? "Sent by C-Gear",
   };
 }
