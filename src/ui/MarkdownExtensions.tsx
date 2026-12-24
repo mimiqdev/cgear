@@ -1,6 +1,6 @@
 import type { JSX } from "nsh";
 import { cleanup, computed, effect, Scroll, signal, Text, View } from "nsh";
-import { Button, Dialog, TextView } from "nsh/base";
+import { TextView } from "nsh/base";
 import type {
   TextViewClasses,
   TextViewCodeBlock,
@@ -9,6 +9,28 @@ import type {
   TextViewRef,
   TextViewSelectionEvent,
 } from "nsh/base";
+import {
+  Alert,
+  AlertDescription,
+  Badge,
+  Button,
+  ButtonGroup,
+  Card,
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  Empty,
+  EmptyContent,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+  Separator,
+  Tooltip,
+  TooltipContent,
+  toast,
+} from "nsh-shadcn";
 
 import { UiIcon, UiIconButton } from "./icons";
 import {
@@ -36,7 +58,7 @@ export interface MarkdownCodeBlockProps {
   onCopyText?: CopyTextFn;
 }
 
-function useTransientCopied(onCopyText?: CopyTextFn) {
+function useTransientCopied(onCopyText?: CopyTextFn, toastMessage = "Copied to clipboard") {
   const copied = signal(false);
   let resetTimer: ReturnType<typeof setTimeout> | null = null;
   let generation = 0;
@@ -66,6 +88,7 @@ function useTransientCopied(onCopyText?: CopyTextFn) {
         if (disposed || currentGen !== generation) return;
         clearTimer();
         copied.set(true);
+        toast.success(toastMessage);
         resetTimer = setTimeout(() => {
           resetTimer = null;
           if (!disposed) copied.set(false);
@@ -80,7 +103,7 @@ function useTransientCopied(onCopyText?: CopyTextFn) {
 
 export function MarkdownCodeBlock(props: MarkdownCodeBlockProps) {
   const wrapped = signal(props.block.wrap === true);
-  const { copied, copy } = useTransientCopied(props.onCopyText);
+  const { copied, copy } = useTransientCopied(props.onCopyText, "Code copied");
   const meta = computed(() => resolveCodeBlockDisplayMeta(props.block, props.streaming));
   const codeDoc = computed(() => ({
     blocks: [
@@ -105,13 +128,13 @@ export function MarkdownCodeBlock(props: MarkdownCodeBlockProps) {
   };
 
   return (
-    <View
+    <Card
       testID={`markdown-code-block-${meta().language}`}
-      class="my-1.5 overflow-hidden rounded-lg border border-border/70 bg-muted/35"
+      class="my-1.5 gap-0 overflow-hidden rounded-lg border-border/70 bg-muted/35 py-0 shadow-none"
     >
       <View
         selectable={false}
-        class="flex-row items-center justify-between gap-2 border-b border-border/50 bg-muted/45 px-2.5 py-1"
+        class="flex-row items-center justify-between gap-2 bg-muted/45 px-2.5 py-1"
       >
         <View selectable={false} class="min-w-0 flex-1 flex-row items-center gap-1.5">
           <If when={meta().fenceTitle !== null}>
@@ -133,61 +156,90 @@ export function MarkdownCodeBlock(props: MarkdownCodeBlockProps) {
             <UiBadge label="Source only" tone="warning" testID="markdown-code-svg-badge" />
           </If>
         </View>
-        <View class="shrink-0 flex-row items-center gap-0.5">
+        <ButtonGroup accessibilityLabel="Code block actions" class="shrink-0 items-center gap-0.5">
           <If when={meta().canPreviewHtml && props.onOpenHtmlPreview !== undefined}>
-            <UiButton
-              size="xs"
-              variant="secondary"
-              label="Preview"
-              accessibilityLabel="Preview HTML"
-              onPress={openPreview}
-              testID="markdown-code-preview"
-            />
+            <Tooltip
+              side="top"
+              delayDuration={400}
+              trigger={
+                <Button
+                  size="xs"
+                  variant="outline"
+                  label="Preview"
+                  accessibilityLabel="Preview HTML"
+                  onPress={openPreview}
+                  testID="markdown-code-preview"
+                  class="h-6 px-2 text-xs"
+                />
+              }
+            >
+              <TooltipContent text="Open isolated HTML preview" />
+            </Tooltip>
           </If>
-          <UiIconButton
-            icon="wrapText"
-            size="xs"
-            active={wrapped()}
-            accessibilityLabel={wrapped() ? "Disable line wrap" : "Wrap lines"}
-            onPress={() => wrapped.update((value) => !value)}
-            testID={`markdown-code-wrap-${meta().language}`}
-          />
-          <UiIconButton
-            icon={copied() ? "check" : "copy"}
-            size="xs"
-            accessibilityLabel={copied() ? "Copied code" : "Copy code"}
-            onPress={() => copy(meta().codeForCopy)}
-            testID={`markdown-code-copy-${meta().language}`}
-          />
-        </View>
+          <Tooltip
+            side="top"
+            delayDuration={400}
+            trigger={
+              <UiIconButton
+                icon="wrapText"
+                size="xs"
+                active={wrapped()}
+                accessibilityLabel={wrapped() ? "Disable line wrap" : "Wrap lines"}
+                onPress={() => wrapped.update((value) => !value)}
+                testID={`markdown-code-wrap-${meta().language}`}
+              />
+            }
+          >
+            <TooltipContent text={wrapped() ? "Disable line wrap" : "Wrap lines"} />
+          </Tooltip>
+          <Tooltip
+            side="top"
+            delayDuration={400}
+            trigger={
+              <UiIconButton
+                icon={copied() ? "check" : "copy"}
+                size="xs"
+                accessibilityLabel={copied() ? "Copied code" : "Copy code"}
+                onPress={() => copy(meta().codeForCopy)}
+                testID={`markdown-code-copy-${meta().language}`}
+              />
+            }
+          >
+            <TooltipContent text={copied() ? "Copied" : "Copy code"} />
+          </Tooltip>
+        </ButtonGroup>
       </View>
 
+      <Separator class="bg-border/50" />
+
       <If when={meta().kind === "mermaid"}>
-        <View
+        <Alert
           testID="markdown-code-mermaid-notice"
-          selectable={false}
-          class="flex-row items-center gap-1.5 border-b border-border/40 bg-muted/25 px-2.5 py-1"
+          icon="info"
+          class="rounded-none border-x-0 border-t-0 border-b border-border/40 bg-muted/25 px-2.5 py-1.5"
         >
-          <UiIcon name="alertCircle" class="size-3 shrink-0 tint-muted-foreground" />
-          <Text class="flex-1 select-none text-xs text-muted-foreground">
-            {props.streaming
-              ? "Streaming Mermaid diagram source…"
-              : "Mermaid diagram rendering is unavailable in this build; showing source."}
-          </Text>
-        </View>
+          <AlertDescription
+            description={
+              props.streaming
+                ? "Streaming Mermaid diagram source…"
+                : "Mermaid diagram rendering is unavailable in this build; showing source."
+            }
+            class="select-none text-xs text-muted-foreground"
+          />
+        </Alert>
       </If>
 
       <If when={meta().kind === "svg"}>
-        <View
+        <Alert
           testID="markdown-code-svg-notice"
-          selectable={false}
-          class="flex-row items-center gap-1.5 border-b border-border/40 bg-amber-500/10 px-2.5 py-1"
+          icon="triangle-alert"
+          class="rounded-none border-x-0 border-t-0 border-b border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5"
         >
-          <UiIcon name="shield" class="size-3 shrink-0 tint-amber-600 dark:tint-amber-400" />
-          <Text class="flex-1 select-none text-xs text-amber-800 dark:text-amber-200">
-            SVG rendering is disabled to isolate untrusted content; showing source.
-          </Text>
-        </View>
+          <AlertDescription
+            description="SVG rendering is disabled to isolate untrusted content; showing source."
+            class="select-none text-xs text-amber-800 dark:text-amber-200"
+          />
+        </Alert>
       </If>
 
       <View class="min-w-0">
@@ -203,7 +255,7 @@ export function MarkdownCodeBlock(props: MarkdownCodeBlockProps) {
           }}
         />
       </View>
-    </View>
+    </Card>
   );
 }
 
@@ -253,15 +305,15 @@ export function TimelineMarkdown(props: TimelineMarkdownProps) {
   });
 
   const renderBlockedImage = (image: TextViewImage) => (
-    <View
-      testID="markdown-blocked-image"
-      selectable={false}
-      class="my-0.5 flex-row items-center gap-1 rounded border border-border/60 bg-muted/40 px-1.5 py-0.5"
-    >
-      <UiIcon name="shield" class="size-3 shrink-0 tint-muted-foreground" />
-      <Text class="select-none text-xs font-mono text-muted-foreground">
-        {formatBlockedImagePlaceholder(image.alt, image.src)}
-      </Text>
+    <View selectable={false} class="my-0.5 flex-row">
+      <Badge
+        variant="outline"
+        testID="markdown-blocked-image"
+        label={formatBlockedImagePlaceholder(image.alt, image.src)}
+        class="gap-1 rounded border-border/60 bg-muted/40 px-1.5 py-0.5 font-mono text-xs text-muted-foreground"
+      >
+        <UiIcon name="shield" class="size-3 shrink-0 tint-muted-foreground" />
+      </Badge>
     </View>
   );
 
@@ -301,7 +353,7 @@ export interface HtmlPreviewDialogProps {
 export function HtmlPreviewDialog(props: HtmlPreviewDialogProps) {
   const zoom = signal(HTML_PREVIEW_DEFAULT_ZOOM);
   const mode = signal<"preview" | "source">("preview");
-  const { copied, copy } = useTransientCopied(props.onCopyText);
+  const { copied, copy } = useTransientCopied(props.onCopyText, "HTML source copied");
   let lastRequestKey: string | null = null;
 
   const sanitized = computed(() => {
@@ -352,186 +404,206 @@ export function HtmlPreviewDialog(props: HtmlPreviewDialogProps) {
   return (
     <Dialog
       open={props.request !== null}
-      animation="fade"
-      role="dialog"
-      accessibilityLabel={props.request?.title ?? "HTML Preview"}
-      closeOnEscape
-      closeOnBackdropPress
       onOpenChange={({ open }) => {
         if (!open) props.onClose();
       }}
-      backdropClass="bg-black/65"
-      testID="html-preview-dialog"
-      class="m-auto w-full max-w-4xl overflow-hidden rounded-xl border border-border/80 bg-popover text-popover-foreground shadow-2xl"
     >
-      <If when={props.request}>
-        {(req) => (
-          <View class="flex-col" style={{ height: 560 }}>
-            <View class="shrink-0 flex-row items-center justify-between gap-2 border-b border-border/60 px-4 py-2.5">
-              <View class="min-w-0 flex-1 flex-row items-center gap-2">
-                <UiIcon name="fileCode" class="size-4 shrink-0 tint-muted-foreground" />
-                <Text
-                  testID="html-preview-title"
-                  class="truncate text-sm font-medium text-foreground"
-                >
-                  {req().title}
+      <DialogContent
+        showCloseButton={false}
+        class="w-full max-w-4xl gap-0 overflow-hidden border-border/80 bg-popover p-0 shadow-2xl sm:max-w-4xl"
+      >
+        <If when={props.request}>
+          {(req) => (
+            <View testID="html-preview-dialog" class="flex-col" style={{ height: 560 }}>
+              <View class="shrink-0 flex-row items-center justify-between gap-2 px-4 py-2.5">
+                <DialogHeader class="min-w-0 flex-1 flex-row items-center gap-2">
+                  <UiIcon name="fileCode" class="size-4 shrink-0 tint-muted-foreground" />
+                  <DialogTitle
+                    testID="html-preview-title"
+                    text={req().title}
+                    class="truncate text-sm font-medium text-foreground"
+                  />
+                  <UiBadge label="Isolated" tone="warning" testID="html-preview-isolated-badge" />
+                </DialogHeader>
+                <View class="shrink-0 flex-row items-center gap-1.5">
+                  <ButtonGroup accessibilityLabel="Preview mode">
+                    <UiButton
+                      size="xs"
+                      variant={mode() === "preview" ? "primary" : "ghost"}
+                      label="Preview"
+                      selected={mode() === "preview"}
+                      onPress={() => mode.set("preview")}
+                      testID="html-preview-tab-preview"
+                    />
+                    <UiButton
+                      size="xs"
+                      variant={mode() === "source" ? "primary" : "ghost"}
+                      label="Source"
+                      selected={mode() === "source"}
+                      onPress={() => mode.set("source")}
+                      testID="html-preview-tab-source"
+                    />
+                  </ButtonGroup>
+                  <Separator orientation="vertical" class="mx-0.5 h-4" />
+                  <Tooltip
+                    side="bottom"
+                    delayDuration={400}
+                    trigger={
+                      <UiIconButton
+                        icon={copied() ? "check" : "copy"}
+                        size="sm"
+                        accessibilityLabel={copied() ? "Copied HTML source" : "Copy HTML source"}
+                        onPress={() => copy(req().code)}
+                        testID="html-preview-copy"
+                      />
+                    }
+                  >
+                    <TooltipContent text={copied() ? "Copied" : "Copy HTML source"} />
+                  </Tooltip>
+                  <Tooltip
+                    side="bottom"
+                    delayDuration={400}
+                    trigger={
+                      <UiIconButton
+                        icon="x"
+                        size="sm"
+                        accessibilityLabel="Close HTML preview"
+                        onPress={props.onClose}
+                        testID="html-preview-close"
+                      />
+                    }
+                  >
+                    <TooltipContent text="Close" />
+                  </Tooltip>
+                </View>
+              </View>
+
+              <Separator />
+
+              <Alert
+                testID="html-preview-isolation-banner"
+                icon="triangle-alert"
+                class="shrink-0 rounded-none border-x-0 border-t-0 border-b border-border/50 bg-amber-500/10 px-4 py-1.5"
+              >
+                <AlertDescription
+                  description={isolationSummary()}
+                  class="text-xs text-amber-800 dark:text-amber-200"
+                />
+              </Alert>
+
+              <Scroll class="flex-1 min-h-0" contentClass="p-4">
+                <If when={mode() === "preview"}>
+                  <View class="w-full items-center">
+                    <If when={sanitized()?.hasVisibleContent === true}>
+                      <View
+                        testID="html-preview-surface"
+                        style={{ width: layout().width }}
+                        class="max-w-full rounded-lg border border-border/60 bg-background p-4"
+                      >
+                        <TextView
+                          document={sanitized()!.document}
+                          codeBlockLanguageLabel={false}
+                          selectable
+                          onLinkPress={() => undefined}
+                          renderImage={(image) => (
+                            <Text class="font-mono text-xs text-muted-foreground">
+                              {formatBlockedImagePlaceholder(image.alt, image.src)}
+                            </Text>
+                          )}
+                          class="text-foreground"
+                          styles={{
+                            root: {
+                              fontSize: layout().fontSize,
+                              lineHeight: layout().lineHeight,
+                            },
+                          }}
+                        />
+                      </View>
+                    </If>
+                    <If when={sanitized()?.hasVisibleContent !== true}>
+                      <Empty
+                        testID="html-preview-empty"
+                        class="w-full rounded-lg border border-border/60 bg-muted/30 px-4 py-10"
+                      >
+                        <EmptyHeader>
+                          <EmptyMedia variant="icon" icon="file-warning" />
+                          <EmptyTitle title="No safe static content to preview" />
+                          <EmptyDescription description="Active elements, scripts, styles, and external resources were removed." />
+                        </EmptyHeader>
+                        <EmptyContent>
+                          <UiButton
+                            size="xs"
+                            variant="secondary"
+                            label="View source"
+                            onPress={() => mode.set("source")}
+                            testID="html-preview-view-source"
+                          />
+                        </EmptyContent>
+                      </Empty>
+                    </If>
+                  </View>
+                </If>
+
+                <If when={mode() === "source"}>
+                  <View
+                    testID="html-preview-source"
+                    class="w-full overflow-hidden rounded-lg border border-border/60 bg-muted/30"
+                  >
+                    <TextView
+                      document={sourceDoc()!}
+                      codeBlockLanguageLabel={false}
+                      selectable
+                      classes={{
+                        codeBlock: "border-0 rounded-none bg-transparent",
+                        codeBlockCode: "px-3 py-2 font-mono text-xs leading-relaxed",
+                      }}
+                    />
+                  </View>
+                </If>
+              </Scroll>
+
+              <Separator />
+
+              <View class="shrink-0 flex-row items-center justify-between gap-2 bg-muted/25 px-4 py-2">
+                <Text class="min-w-0 flex-1 truncate text-xs text-muted-foreground">
+                  No scripts · No network · No host files
                 </Text>
-                <UiBadge label="Isolated" tone="warning" testID="html-preview-isolated-badge" />
-              </View>
-              <View class="shrink-0 flex-row items-center gap-1.5">
-                <UiButton
-                  size="xs"
-                  variant={mode() === "preview" ? "primary" : "ghost"}
-                  label="Preview"
-                  selected={mode() === "preview"}
-                  onPress={() => mode.set("preview")}
-                  testID="html-preview-tab-preview"
-                />
-                <UiButton
-                  size="xs"
-                  variant={mode() === "source" ? "primary" : "ghost"}
-                  label="Source"
-                  selected={mode() === "source"}
-                  onPress={() => mode.set("source")}
-                  testID="html-preview-tab-source"
-                />
-                <UiIconButton
-                  icon={copied() ? "check" : "copy"}
-                  size="sm"
-                  accessibilityLabel={copied() ? "Copied HTML source" : "Copy HTML source"}
-                  onPress={() => copy(req().code)}
-                  testID="html-preview-copy"
-                />
-                <UiIconButton
-                  icon="x"
-                  size="sm"
-                  accessibilityLabel="Close HTML preview"
-                  onPress={props.onClose}
-                  testID="html-preview-close"
-                />
+                <If when={mode() === "preview"}>
+                  <ButtonGroup accessibilityLabel="Preview zoom">
+                    <UiButton
+                      size="xs"
+                      variant="ghost"
+                      label="−"
+                      accessibilityLabel="Zoom out"
+                      disabled={zoom() <= HTML_PREVIEW_MIN_ZOOM}
+                      onPress={() => zoom.update((value) => stepHtmlPreviewZoom(value, -1))}
+                      testID="html-preview-zoom-out"
+                    />
+                    <UiButton
+                      size="xs"
+                      variant="secondary"
+                      label={zoomPercent()}
+                      accessibilityLabel="Reset zoom"
+                      onPress={() => zoom.set(HTML_PREVIEW_DEFAULT_ZOOM)}
+                      testID="html-preview-zoom-reset"
+                      mono
+                    />
+                    <UiButton
+                      size="xs"
+                      variant="ghost"
+                      label="+"
+                      accessibilityLabel="Zoom in"
+                      disabled={zoom() >= HTML_PREVIEW_MAX_ZOOM}
+                      onPress={() => zoom.update((value) => stepHtmlPreviewZoom(value, 1))}
+                      testID="html-preview-zoom-in"
+                    />
+                  </ButtonGroup>
+                </If>
               </View>
             </View>
-
-            <View
-              testID="html-preview-isolation-banner"
-              class="shrink-0 flex-row items-center gap-2 border-b border-border/50 bg-amber-500/10 px-4 py-1.5"
-            >
-              <UiIcon name="shield" class="size-3.5 shrink-0 tint-amber-600 dark:tint-amber-400" />
-              <Text class="flex-1 text-xs text-amber-800 dark:text-amber-200">
-                {isolationSummary()}
-              </Text>
-            </View>
-
-            <Scroll class="flex-1 min-h-0" contentClass="p-4">
-              <If when={mode() === "preview"}>
-                <View class="w-full items-center">
-                  <If when={sanitized()?.hasVisibleContent === true}>
-                    <View
-                      testID="html-preview-surface"
-                      style={{ width: layout().width }}
-                      class="max-w-full rounded-lg border border-border/60 bg-background p-4"
-                    >
-                      <TextView
-                        document={sanitized()!.document}
-                        codeBlockLanguageLabel={false}
-                        selectable
-                        onLinkPress={() => undefined}
-                        renderImage={(image) => (
-                          <Text class="font-mono text-xs text-muted-foreground">
-                            {formatBlockedImagePlaceholder(image.alt, image.src)}
-                          </Text>
-                        )}
-                        class="text-foreground"
-                        styles={{
-                          root: {
-                            fontSize: layout().fontSize,
-                            lineHeight: layout().lineHeight,
-                          },
-                        }}
-                      />
-                    </View>
-                  </If>
-                  <If when={sanitized()?.hasVisibleContent !== true}>
-                    <View
-                      testID="html-preview-empty"
-                      class="w-full items-center gap-2 rounded-lg border border-border/60 bg-muted/30 px-4 py-10"
-                    >
-                      <UiIcon name="shield" class="size-5 shrink-0 tint-muted-foreground" />
-                      <Text class="text-sm font-medium text-foreground">
-                        No safe static content to preview
-                      </Text>
-                      <Text class="text-xs text-muted-foreground">
-                        Active elements, scripts, styles, and external resources were removed.
-                      </Text>
-                      <UiButton
-                        size="xs"
-                        variant="secondary"
-                        label="View source"
-                        onPress={() => mode.set("source")}
-                        testID="html-preview-view-source"
-                      />
-                    </View>
-                  </If>
-                </View>
-              </If>
-
-              <If when={mode() === "source"}>
-                <View
-                  testID="html-preview-source"
-                  class="w-full overflow-hidden rounded-lg border border-border/60 bg-muted/30"
-                >
-                  <TextView
-                    document={sourceDoc()!}
-                    codeBlockLanguageLabel={false}
-                    selectable
-                    classes={{
-                      codeBlock: "border-0 rounded-none bg-transparent",
-                      codeBlockCode: "px-3 py-2 font-mono text-xs leading-relaxed",
-                    }}
-                  />
-                </View>
-              </If>
-            </Scroll>
-
-            <View class="shrink-0 flex-row items-center justify-between gap-2 border-t border-border/60 bg-muted/25 px-4 py-2">
-              <Text class="min-w-0 flex-1 truncate text-xs text-muted-foreground">
-                No scripts · No network · No host files
-              </Text>
-              <If when={mode() === "preview"}>
-                <View class="shrink-0 flex-row items-center gap-1">
-                  <UiButton
-                    size="xs"
-                    variant="ghost"
-                    label="−"
-                    accessibilityLabel="Zoom out"
-                    disabled={zoom() <= HTML_PREVIEW_MIN_ZOOM}
-                    onPress={() => zoom.update((value) => stepHtmlPreviewZoom(value, -1))}
-                    testID="html-preview-zoom-out"
-                  />
-                  <UiButton
-                    size="xs"
-                    variant="secondary"
-                    label={zoomPercent()}
-                    accessibilityLabel="Reset zoom"
-                    onPress={() => zoom.set(HTML_PREVIEW_DEFAULT_ZOOM)}
-                    testID="html-preview-zoom-reset"
-                    mono
-                  />
-                  <UiButton
-                    size="xs"
-                    variant="ghost"
-                    label="+"
-                    accessibilityLabel="Zoom in"
-                    disabled={zoom() >= HTML_PREVIEW_MAX_ZOOM}
-                    onPress={() => zoom.update((value) => stepHtmlPreviewZoom(value, 1))}
-                    testID="html-preview-zoom-in"
-                  />
-                </View>
-              </If>
-            </View>
-          </View>
-        )}
-      </If>
+          )}
+        </If>
+      </DialogContent>
     </Dialog>
   );
 }

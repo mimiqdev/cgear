@@ -1,7 +1,40 @@
 import { FileQuoteLinks } from "./FileQuoteLinks";
 import type { InputRef, ScrollRef } from "nsh";
 import { cleanup, computed, effect, Image, keymap, Picker, Scroll, signal, Text, untracked, View } from "nsh";
-import { Button, Input, Select } from "nsh/base";
+import { Input } from "nsh/base";
+import {
+  Alert,
+  AlertDescription,
+  AlertTitle,
+  Attachment,
+  AttachmentAction,
+  AttachmentActions,
+  AttachmentContent,
+  AttachmentDescription,
+  AttachmentGroup,
+  AttachmentMedia,
+  AttachmentTitle,
+  AttachmentTrigger,
+  Badge,
+  Button,
+  ButtonGroup,
+  Card,
+  CardContent,
+  Empty,
+  EmptyDescription,
+  EmptyHeader,
+  Kbd,
+  Select,
+  Separator,
+  Spinner,
+  Tabs,
+  TabsList,
+  TabsTrigger,
+  Tooltip,
+  TooltipContent,
+  toast,
+  type AttachmentState,
+} from "nsh-shadcn";
 
 import type {
   ChatAttachment,
@@ -262,6 +295,19 @@ function hasImagePreview(attachment: ChatAttachment): boolean {
     attachment.dataBase64 !== undefined &&
     attachment.dataBase64.trim() !== ""
   );
+}
+
+function toAttachmentState(status: AttachmentUploadStatus | undefined): AttachmentState {
+  switch (status?.status) {
+    case "uploading":
+      return "uploading";
+    case "failed":
+      return "error";
+    case "ready":
+      return "done";
+    default:
+      return "idle";
+  }
 }
 
 function extractClipboardImageFiles(event: WebPasteEventLike): WebFileLike[] {
@@ -1543,6 +1589,7 @@ export function ChatComposer(props: ChatComposerProps) {
         });
       } else {
         setSnapshotStashNotice(originKey, null);
+        toast.success("Draft stashed");
       }
     } finally {
       stashInFlightKeys.delete(inflightKey);
@@ -3537,11 +3584,14 @@ export function ChatComposer(props: ChatComposerProps) {
         style={props.embedded === true ? undefined : { maxWidth: 736 }}
       >
         <If when={mentionMenuOpen()}>
-          <View
+          <Card
             testID="composer-mention-list"
-            class="gap-0.5 rounded-xl border border-border/80 bg-popover p-1 shadow-md"
+            class="gap-0.5 rounded-xl border-border/80 bg-popover p-1 shadow-md"
           >
             <View class="flex-row items-center gap-2 px-2 py-1">
+              <If when={activeTrigger()?.kind !== "slash-command" && mentionLoading()}>
+                <Spinner class="size-3 shrink-0 text-muted-foreground" />
+              </If>
               <Text class="text-xs font-medium text-muted-foreground">
                 {activeTrigger()?.kind === "slash-command"
                   ? "Commands"
@@ -3557,6 +3607,7 @@ export function ChatComposer(props: ChatComposerProps) {
                 onPress={dismissCompletion}
               />
             </View>
+            <Separator class="bg-border/50" />
             <Scroll ref={mentionScroll} style={{ maxHeight: 176 }} contentClass="gap-0.5">
               <Each of={completionItems()} key={(entry) => entry.id}>
                 {(entry, index) => (
@@ -3593,11 +3644,11 @@ export function ChatComposer(props: ChatComposerProps) {
                               {cmd.item.description}
                             </Text>
                             <If when={cmd.item.scopeHint !== undefined}>
-                              <View class="shrink-0 rounded bg-muted px-1.5 py-0.5">
-                                <Text class="text-[10px] font-medium text-muted-foreground">
-                                  {cmd.item.scopeHint ?? ""}
-                                </Text>
-                              </View>
+                              <Badge
+                                variant="secondary"
+                                label={cmd.item.scopeHint ?? ""}
+                                class="shrink-0 rounded px-1.5 py-0 text-[10px] font-medium text-muted-foreground"
+                              />
                             </If>
                           </>
                         );
@@ -3624,52 +3675,44 @@ export function ChatComposer(props: ChatComposerProps) {
                 )}
               </Each>
             </Scroll>
-          </View>
+          </Card>
         </If>
 
         <If when={attachPanelOpen()}>
-          <View
+          <Card
             testID="composer-attach-panel"
-            class="gap-2 rounded-xl border border-border/80 bg-popover p-2.5 shadow-sm"
+            class="gap-2 rounded-xl border-border/80 bg-popover p-2.5 shadow-sm"
           >
             <View class="flex-row items-center gap-1">
-              <Button
-                selected={attachTab() === "file"}
-                onPress={() => {
-                  attachTab.set("file");
-                  attachError.set(null);
-                }}
-                class="h-6 rounded-md px-2 text-xs font-medium transition"
-                classList={{
-                  "bg-accent text-foreground": attachTab() === "file",
-                  "text-muted-foreground hover:bg-accent/60 hover:text-foreground":
-                    attachTab() !== "file",
+              <Tabs
+                value={attachTab()}
+                onValueChange={({ value }) => {
+                  if (value === "file" || value === "image") {
+                    attachTab.set(value);
+                    attachError.set(null);
+                  }
                 }}
               >
-                <Text class="text-xs font-medium">Workspace file</Text>
-              </Button>
-              <Button
-                selected={attachTab() === "image"}
-                onPress={() => {
-                  attachTab.set("image");
-                  attachError.set(null);
-                }}
-                class="h-6 rounded-md px-2 text-xs font-medium transition"
-                classList={{
-                  "bg-accent text-foreground": attachTab() === "image",
-                  "text-muted-foreground hover:bg-accent/60 hover:text-foreground":
-                    attachTab() !== "image",
-                }}
-              >
-                <Text class="text-xs font-medium">Image data URL / base64</Text>
-              </Button>
+                <TabsList class="h-7 p-0.5" accessibilityLabel="Attachment source">
+                  <TabsTrigger value="file" label="Workspace file" class="h-6 px-2 text-xs" />
+                  <TabsTrigger value="image" label="Image data URL / base64" class="h-6 px-2 text-xs" />
+                </TabsList>
+              </Tabs>
               <View class="flex-1" />
-              <UiIconButton
-                icon="x"
-                size="xs"
-                accessibilityLabel="Close attach panel"
-                onPress={() => attachPanelOpen.set(false)}
-              />
+              <Tooltip
+                side="top"
+                delayDuration={400}
+                trigger={
+                  <UiIconButton
+                    icon="x"
+                    size="xs"
+                    accessibilityLabel="Close attach panel"
+                    onPress={() => attachPanelOpen.set(false)}
+                  />
+                }
+              >
+                <TooltipContent text="Close" />
+              </Tooltip>
             </View>
 
             <If when={attachTab() === "file"}>
@@ -3763,7 +3806,7 @@ export function ChatComposer(props: ChatComposerProps) {
             </If>
 
             <UiErrorBanner message={attachError()} />
-          </View>
+          </Card>
         </If>
 
         <If when={error()}>
@@ -3791,24 +3834,22 @@ export function ChatComposer(props: ChatComposerProps) {
             queueError() !== null
           }
         >
-          <View
+          <Card
             testID="composer-queued-strip"
-            class="gap-1.5 rounded-xl border border-border/70 bg-muted/30 px-2.5 py-2"
+            class="gap-1.5 rounded-xl border-border/70 bg-muted/30 px-2.5 py-2 shadow-none"
           >
             <If when={queueError()}>
               {(qErr) => (
-                <View
-                  role="alert"
+                <Alert
+                  variant="destructive"
+                  icon="circle-alert"
                   testID="composer-queue-error"
-                  class="flex-row items-center gap-2 rounded-lg border border-red-500/35 bg-red-500/10 px-2 py-1"
+                  class="flex-row items-center gap-2 rounded-lg border-red-500/35 bg-red-500/10 px-2 py-1"
                 >
-                  <UiIcon
-                    name="alertCircle"
-                    class="size-3.5 shrink-0 tint-red-600 dark:tint-red-400"
+                  <AlertDescription
+                    description={qErr()}
+                    class="flex-1 min-w-0 text-xs text-red-700 dark:text-red-300"
                   />
-                  <Text class="flex-1 min-w-0 text-xs text-red-700 dark:text-red-300">
-                    {qErr()}
-                  </Text>
                   <UiIconButton
                     icon="x"
                     size="xs"
@@ -3819,20 +3860,21 @@ export function ChatComposer(props: ChatComposerProps) {
                       if (key !== null) setQueueError(key, null);
                     }}
                   />
-                </View>
+                </Alert>
               )}
             </If>
 
             <If when={queueUndoOffer() !== null}>
-              <View
+              <Alert
                 role="status"
+                icon="check"
                 testID="queued-edit-undo-banner"
-                class="flex-row items-center gap-2 rounded-lg border border-border/70 bg-background/80 px-2 py-1"
+                class="flex-row items-center gap-2 rounded-lg border-border/70 bg-background/80 px-2 py-1"
               >
-                <UiIcon name="check" class="size-3 shrink-0 tint-muted-foreground" />
-                <Text class="flex-1 min-w-0 text-xs text-foreground">
-                  Queued message updated.
-                </Text>
+                <AlertDescription
+                  description="Queued message updated."
+                  class="flex-1 min-w-0 text-xs text-foreground"
+                />
                 <UiButton
                   size="xs"
                   variant="secondary"
@@ -3851,35 +3893,27 @@ export function ChatComposer(props: ChatComposerProps) {
                     if (key !== null) setQueueUndoOffer(key, null);
                   }}
                 />
-              </View>
+              </Alert>
             </If>
 
             <If when={queueRecoveryNotice()}>
               {(notice) => (
-                <View
+                <Alert
                   role="status"
+                  icon={notice().tone === "warning" ? "triangle-alert" : "info"}
                   testID="queued-recovery-notice"
-                  class="flex-row items-start gap-2 rounded-lg border px-2 py-1.5"
+                  class="flex-row items-start gap-2 rounded-lg px-2 py-1.5"
                   classList={{
                     "border-amber-500/35 bg-amber-500/10": notice().tone === "warning",
                     "border-border/70 bg-background/80": notice().tone === "info",
                   }}
                 >
-                  <UiIcon
-                    name="alertCircle"
-                    class={
-                      notice().tone === "warning"
-                        ? "mt-0.5 size-3.5 shrink-0 tint-amber-600 dark:tint-amber-400"
-                        : "mt-0.5 size-3.5 shrink-0 tint-muted-foreground"
-                    }
-                  />
                   <View class="min-w-0 flex-1 gap-0.5">
-                    <Text class="text-xs font-medium text-foreground">
-                      {notice().title}
-                    </Text>
-                    <Text class="text-xs text-muted-foreground">
-                      {notice().description}
-                    </Text>
+                    <AlertTitle title={notice().title} class="text-xs font-medium text-foreground" />
+                    <AlertDescription
+                      description={notice().description}
+                      class="text-xs text-muted-foreground"
+                    />
                   </View>
                   <If when={notice().kind === "draft-conflict"}>
                     <UiButton
@@ -3900,43 +3934,45 @@ export function ChatComposer(props: ChatComposerProps) {
                       if (key !== null) setQueueRecoveryNotice(key, null);
                     }}
                   />
-                </View>
+                </Alert>
               )}
             </If>
 
             <If when={queueHeld()}>
-              <View
+              <Alert
                 testID="composer-queue-paused-banner"
-                class="flex-row items-center justify-between gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-2 py-1"
+                class="flex-row items-center justify-between gap-2 rounded-lg border-amber-500/25 bg-amber-500/10 px-2 py-1"
               >
                 <View class="flex-row items-center gap-1.5">
                   <View class="size-1.5 shrink-0 rounded-full bg-amber-500" />
-                  <Text class="text-xs font-medium text-foreground">Queue paused</Text>
+                  <AlertTitle title="Queue paused" class="text-xs font-medium text-foreground" />
                 </View>
                 <Button
+                  variant="outline"
+                  size="xs"
+                  leading={<UiIcon name="play" class="size-3 shrink-0 tint-foreground" />}
+                  label="Resume queue"
                   accessibilityLabel="Resume queue"
                   disabled={busyQueuedRunId() !== null}
                   testID="queued-resume-all"
                   onPress={() => void resumeQueuedRuns()}
-                  class="h-6 flex-row items-center gap-1 rounded-md border border-border/70 bg-background/80 px-2 text-xs text-foreground transition hover:bg-accent active:opacity-80 disabled:opacity-40"
-                >
-                  <UiIcon name="play" class="size-3 shrink-0 tint-foreground" />
-                  <Text class="text-xs font-medium">Resume queue</Text>
-                </Button>
-              </View>
+                  class="h-6 gap-1 rounded-md border-border/70 bg-background/80 px-2 text-xs font-medium text-foreground"
+                />
+              </Alert>
             </If>
 
             <If when={queuedSavedDraftEntries().length > 0}>
               <View class="gap-1">
                 <Each of={queuedSavedDraftEntries()} key={(item) => item.runId}>
                   {(item) => (
-                    <View
+                    <Alert
                       testID={`queued-saved-draft-${item().runId}`}
-                      class="flex-row items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2 py-1"
+                      class="flex-row items-center gap-1.5 rounded-lg border-amber-500/30 bg-amber-500/10 px-2 py-1"
                     >
-                      <Text class="min-w-0 flex-1 truncate text-xs text-foreground">
-                        {`Unsaved edit: ${item().preview}`}
-                      </Text>
+                      <AlertDescription
+                        description={`Unsaved edit: ${item().preview}`}
+                        class="min-w-0 flex-1 truncate text-xs text-foreground"
+                      />
                       <UiButton
                         size="xs"
                         variant="secondary"
@@ -3955,7 +3991,7 @@ export function ChatComposer(props: ChatComposerProps) {
                         testID={`queued-discard-edit-${item().runId}`}
                         onPress={() => discardSavedQueuedEdit(item().runId)}
                       />
-                    </View>
+                    </Alert>
                   )}
                 </Each>
               </View>
@@ -3970,9 +4006,7 @@ export function ChatComposer(props: ChatComposerProps) {
                   </Text>
                 </View>
                 <If when={canPromoteHeadQueued()}>
-                  <Text class="text-xs font-mono text-muted-foreground">
-                    {QUEUE_PROMOTE_SHORTCUT_LABEL}
-                  </Text>
+                  <Kbd key={QUEUE_PROMOTE_SHORTCUT_LABEL} class="h-4 px-1 font-mono text-[10px]" />
                 </If>
               </View>
             </If>
@@ -4014,9 +4048,10 @@ export function ChatComposer(props: ChatComposerProps) {
                           class="h-6 flex-1 min-w-0 rounded-md border border-input bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-1 focus:ring-ring"
                         />
                         <If when={busyQueuedRunId() === entry().run.id}>
-                          <Text class="shrink-0 text-xs text-muted-foreground">
-                            Saving…
-                          </Text>
+                          <View class="shrink-0 flex-row items-center gap-1">
+                            <Spinner class="size-3 text-muted-foreground" />
+                            <Text class="text-xs text-muted-foreground">Saving…</Text>
+                          </View>
                         </If>
                         <UiIconButton
                           icon="check"
@@ -4043,48 +4078,75 @@ export function ChatComposer(props: ChatComposerProps) {
                           {entry().preview}
                         </Text>
                         <If when={entry().run.followsThreadSelection === false}>
-                          <Text
+                          <Badge
+                            variant="secondary"
                             testID={`queued-model-badge-${entry().run.id}`}
-                            class="shrink-0 max-w-28 truncate rounded border border-border/70 bg-muted/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
-                          >
-                            {resolveQueuedRunModelDisplay(entry().run, props.registry.activeStore()).label}
-                          </Text>
+                            label={resolveQueuedRunModelDisplay(entry().run, props.registry.activeStore()).label}
+                            class="shrink-0 max-w-28 truncate rounded border border-border/70 bg-muted/50 px-1.5 py-0 text-[10px] font-medium text-muted-foreground"
+                          />
                         </If>
                         <If when={busyQueuedRunId() === entry().run.id}>
-                          <Text class="shrink-0 text-xs text-muted-foreground">
-                            Working…
-                          </Text>
+                          <View class="shrink-0 flex-row items-center gap-1">
+                            <Spinner class="size-3 text-muted-foreground" />
+                            <Text class="text-xs text-muted-foreground">Working…</Text>
+                          </View>
                         </If>
                         <If when={queuedEntries().length >= 2}>
-                          <UiIconButton
-                            icon="chevronUp"
-                            size="xs"
-                            accessibilityLabel="Move queued message up"
-                            disabled={busyQueuedRunId() !== null || index() === 0}
-                            testID={`queued-up-${entry().run.id}`}
-                            onPress={() => void moveQueuedRun(entry().run.id, -1)}
-                          />
-                          <UiIconButton
-                            icon="chevronDown"
-                            size="xs"
-                            accessibilityLabel="Move queued message down"
-                            disabled={
-                              busyQueuedRunId() !== null ||
-                              index() === queuedEntries().length - 1
-                            }
-                            testID={`queued-down-${entry().run.id}`}
-                            onPress={() => void moveQueuedRun(entry().run.id, 1)}
-                          />
+                          <ButtonGroup accessibilityLabel="Reorder queued message">
+                            <Tooltip
+                              side="top"
+                              delayDuration={400}
+                              trigger={
+                                <UiIconButton
+                                  icon="chevronUp"
+                                  size="xs"
+                                  accessibilityLabel="Move queued message up"
+                                  disabled={busyQueuedRunId() !== null || index() === 0}
+                                  testID={`queued-up-${entry().run.id}`}
+                                  onPress={() => void moveQueuedRun(entry().run.id, -1)}
+                                />
+                              }
+                            >
+                              <TooltipContent text="Move up" />
+                            </Tooltip>
+                            <Tooltip
+                              side="top"
+                              delayDuration={400}
+                              trigger={
+                                <UiIconButton
+                                  icon="chevronDown"
+                                  size="xs"
+                                  accessibilityLabel="Move queued message down"
+                                  disabled={
+                                    busyQueuedRunId() !== null ||
+                                    index() === queuedEntries().length - 1
+                                  }
+                                  testID={`queued-down-${entry().run.id}`}
+                                  onPress={() => void moveQueuedRun(entry().run.id, 1)}
+                                />
+                              }
+                            >
+                              <TooltipContent text="Move down" />
+                            </Tooltip>
+                          </ButtonGroup>
                         </If>
                         <If when={activeRunningRunId() === null}>
-                          <UiIconButton
-                            icon="play"
-                            size="xs"
-                            accessibilityLabel="Start now"
-                            disabled={busyQueuedRunId() !== null}
-                            testID={`queued-start-${entry().run.id}`}
-                            onPress={() => void startQueuedNow(entry().run.id)}
-                          />
+                          <Tooltip
+                            side="top"
+                            delayDuration={400}
+                            trigger={
+                              <UiIconButton
+                                icon="play"
+                                size="xs"
+                                accessibilityLabel="Start now"
+                                disabled={busyQueuedRunId() !== null}
+                                testID={`queued-start-${entry().run.id}`}
+                                onPress={() => void startQueuedNow(entry().run.id)}
+                              />
+                            }
+                          >
+                            <TooltipContent text="Start now" />
+                          </Tooltip>
                         </If>
                         <If
                           when={
@@ -4094,37 +4156,56 @@ export function ChatComposer(props: ChatComposerProps) {
                           }
                         >
                           <Button
+                            variant="ghost"
+                            size="xs"
+                            leading={
+                              <UiIcon
+                                name="cornerUpRight"
+                                class="size-3 shrink-0 tint-muted-foreground"
+                              />
+                            }
+                            label="Steer now"
                             accessibilityLabel="Steer now"
                             disabled={busyQueuedRunId() !== null}
                             testID={`queued-steer-${entry().run.id}`}
                             onPress={() => void steerQueuedNow(entry().run.id)}
-                            class="h-6 flex-row items-center gap-1 rounded-md px-1.5 text-xs text-muted-foreground transition hover:bg-accent hover:text-foreground active:opacity-80 disabled:opacity-35"
-                          >
-                            <UiIcon
-                              name="cornerUpRight"
-                              class="size-3 shrink-0 tint-muted-foreground"
-                            />
-                            <Text class="text-xs font-medium">Steer now</Text>
-                          </Button>
+                            class="h-6 gap-1 rounded-md px-1.5 text-xs font-medium text-muted-foreground hover:text-foreground"
+                          />
                         </If>
-                        <UiIconButton
-                          icon="pencil"
-                          size="xs"
-                          accessibilityLabel="Edit queued message"
-                          disabled={busyQueuedRunId() !== null}
-                          testID={`queued-edit-${entry().run.id}`}
-                          onPress={() =>
-                            startEditQueuedRun(entry().run.id, entry().rawText)
+                        <Tooltip
+                          side="top"
+                          delayDuration={400}
+                          trigger={
+                            <UiIconButton
+                              icon="pencil"
+                              size="xs"
+                              accessibilityLabel="Edit queued message"
+                              disabled={busyQueuedRunId() !== null}
+                              testID={`queued-edit-${entry().run.id}`}
+                              onPress={() =>
+                                startEditQueuedRun(entry().run.id, entry().rawText)
+                              }
+                            />
                           }
-                        />
-                        <UiIconButton
-                          icon="x"
-                          size="xs"
-                          accessibilityLabel="Cancel queued message"
-                          disabled={busyQueuedRunId() !== null}
-                          testID={`composer-cancel-queued-${entry().run.id}`}
-                          onPress={() => void cancelQueuedRun(entry().run.id)}
-                        />
+                        >
+                          <TooltipContent text="Edit" />
+                        </Tooltip>
+                        <Tooltip
+                          side="top"
+                          delayDuration={400}
+                          trigger={
+                            <UiIconButton
+                              icon="x"
+                              size="xs"
+                              accessibilityLabel="Cancel queued message"
+                              disabled={busyQueuedRunId() !== null}
+                              testID={`composer-cancel-queued-${entry().run.id}`}
+                              onPress={() => void cancelQueuedRun(entry().run.id)}
+                            />
+                          }
+                        >
+                          <TooltipContent text="Remove" />
+                        </Tooltip>
                       </If>
                     </View>
                     <If when={editingQueuedRunId() === entry().run.id}>
@@ -4134,10 +4215,12 @@ export function ChatComposer(props: ChatComposerProps) {
                             Model:
                           </Text>
                           <Select
+                            size="sm"
                             items={queuedEditModelSelectItems()}
                             value={queuedEditModelValue()}
+                            placeholder={queuedEditModelLabel()}
                             disabled={busyQueuedRunId() !== null}
-                            onChange={({ value }) => {
+                            onValueChange={({ value }) => {
                               if (value === null || value === "__follow_thread__") {
                                 editingQueuedModelSelection.set(null);
                                 return;
@@ -4151,20 +4234,8 @@ export function ChatComposer(props: ChatComposerProps) {
                               }
                             }}
                             accessibilityLabel="Queued message model"
-                            trigger={
-                              <View
-                                testID={`queued-edit-model-${entry().run.id}`}
-                                class="h-6 max-w-48 flex-row items-center gap-1 rounded-md border border-border/70 bg-background px-2 text-xs text-foreground hover:bg-accent/70"
-                              >
-                                <Text class="truncate text-[11px] font-medium">
-                                  {queuedEditModelLabel()}
-                                </Text>
-                                <UiIcon
-                                  name="chevronDown"
-                                  class="size-2.5 shrink-0 tint-muted-foreground"
-                                />
-                              </View>
-                            }
+                            testID={`queued-edit-model-${entry().run.id}`}
+                            class="h-6 max-w-48 text-[11px]"
                           />
                         </View>
                         <Text
@@ -4176,52 +4247,46 @@ export function ChatComposer(props: ChatComposerProps) {
                       </View>
                     </If>
                     <If when={entry().attachments.length > 0}>
-                      <View class="flex-row flex-wrap items-center gap-1.5 pl-0.5">
+                      <AttachmentGroup class="flex-row flex-wrap items-center gap-1.5 pl-0.5">
                         <Each of={entry().attachments} key={(att) => att.id}>
                           {(att) => (
                             <>
                               <If when={isImageAttachment(att())}>
-                                <Button
-                                  accessibilityLabel={`Preview ${att().name}`}
-                                  testID={`queued-preview-image-${entry().run.id}-${att().id}`}
-                                  onPress={() =>
-                                    openQueuedImagePreview(entry().run.id, att().id)
-                                  }
-                                  class="flex-row items-center gap-1 rounded-md border border-border/60 bg-background/70 px-1.5 py-0.5 transition hover:bg-accent/60 active:opacity-80"
-                                >
+                                <Attachment size="xs" state="done" class="max-w-48">
                                   <If when={resolveAttachmentPreviewSrc(att()) !== null}>
-                                    <Image
+                                    <AttachmentMedia
+                                      variant="image"
                                       src={resolveAttachmentPreviewSrc(att()) ?? ""}
-                                      accessibilityLabel={att().name}
-                                      class="size-5 shrink-0 rounded-sm bg-muted/40 object-cover"
+                                      alt={att().name}
                                     />
                                   </If>
                                   <If when={resolveAttachmentPreviewSrc(att()) === null}>
-                                    <UiIcon
-                                      name="file"
-                                      class="size-3 shrink-0 tint-muted-foreground"
-                                    />
+                                    <AttachmentMedia variant="icon" icon="file" />
                                   </If>
-                                  <Text class="max-w-36 truncate text-xs text-muted-foreground">
-                                    {att().name}
-                                  </Text>
-                                </Button>
+                                  <AttachmentContent>
+                                    <AttachmentTitle text={att().name} />
+                                  </AttachmentContent>
+                                  <AttachmentTrigger
+                                    accessibilityLabel={`Preview ${att().name}`}
+                                    testID={`queued-preview-image-${entry().run.id}-${att().id}`}
+                                    onPress={() =>
+                                      openQueuedImagePreview(entry().run.id, att().id)
+                                    }
+                                  />
+                                </Attachment>
                               </If>
                               <If when={!isImageAttachment(att())}>
-                                <View class="flex-row items-center gap-1 rounded-md border border-border/60 bg-background/70 px-1.5 py-0.5">
-                                  <UiIcon
-                                    name="paperclip"
-                                    class="size-3 shrink-0 tint-muted-foreground"
-                                  />
-                                  <Text class="max-w-36 truncate text-xs text-muted-foreground">
-                                    {att().name}
-                                  </Text>
-                                </View>
+                                <Attachment size="xs" state="done" class="max-w-48">
+                                  <AttachmentMedia variant="icon" icon="paperclip" />
+                                  <AttachmentContent>
+                                    <AttachmentTitle text={att().name} />
+                                  </AttachmentContent>
+                                </Attachment>
                               </If>
                             </>
                           )}
                         </Each>
-                      </View>
+                      </AttachmentGroup>
                     </If>
                   </View>
                 )}
@@ -4231,6 +4296,13 @@ export function ChatComposer(props: ChatComposerProps) {
             <If when={queuedVisible().collapsible}>
               <View class="flex-row justify-end">
                 <Button
+                  variant="ghost"
+                  size="xs"
+                  label={
+                    queuedVisible().effectiveShowAll
+                      ? "Show fewer"
+                      : `Show all ${queuedEntries().length} queued`
+                  }
                   accessibilityLabel={
                     queuedVisible().effectiveShowAll
                       ? "Show fewer queued messages"
@@ -4238,62 +4310,46 @@ export function ChatComposer(props: ChatComposerProps) {
                   }
                   testID="queued-toggle-show-all"
                   onPress={() => queueShowAll.update((v) => !v)}
-                  class="flex-row items-center gap-1 rounded-md px-1.5 py-0.5 text-xs text-muted-foreground transition hover:bg-accent/70 hover:text-foreground"
-                >
-                  <Text class="text-xs font-medium">
-                    {queuedVisible().effectiveShowAll
-                      ? "Show fewer"
-                      : `Show all ${queuedEntries().length} queued`}
-                  </Text>
-                </Button>
+                  class="h-6 px-1.5 text-xs font-medium text-muted-foreground hover:text-foreground"
+                />
               </View>
             </If>
-          </View>
+          </Card>
         </If>
 
         <If when={stashNotice()}>
           {(notice) => (
-            <View
+            <Alert
+              variant={notice().tone === "error" ? "destructive" : "default"}
+              icon={notice().tone === "info" ? "info" : "triangle-alert"}
               testID="composer-stash-notice"
-              class="flex-row items-start gap-2 rounded-lg border px-2.5 py-1.5"
+              class="flex-row items-start gap-2 rounded-lg px-2.5 py-1.5"
               classList={{
                 "border-red-500/35 bg-red-500/10": notice().tone === "error",
                 "border-amber-500/35 bg-amber-500/10": notice().tone === "warning",
                 "border-border/70 bg-muted/40": notice().tone === "info",
               }}
             >
-              <UiIcon
-                name="alertCircle"
-                class={
-                  notice().tone === "error"
-                    ? "mt-0.5 size-3.5 shrink-0 tint-red-600 dark:tint-red-400"
-                    : notice().tone === "warning"
-                      ? "mt-0.5 size-3.5 shrink-0 tint-amber-600 dark:tint-amber-400"
-                      : "mt-0.5 size-3.5 shrink-0 tint-muted-foreground"
-                }
-              />
               <View class="min-w-0 flex-1 gap-0.5">
-                <Text
+                <AlertTitle
+                  title={notice().title}
                   class="text-xs font-medium"
                   classList={{
                     "text-red-700 dark:text-red-300": notice().tone === "error",
                     "text-amber-800 dark:text-amber-300": notice().tone === "warning",
                     "text-foreground": notice().tone === "info",
                   }}
-                >
-                  {notice().title}
-                </Text>
+                />
                 <If when={notice().description !== undefined}>
-                  <Text
+                  <AlertDescription
+                    description={notice().description ?? ""}
                     class="text-xs"
                     classList={{
                       "text-red-700/90 dark:text-red-300/90": notice().tone === "error",
                       "text-amber-800/90 dark:text-amber-300/90": notice().tone === "warning",
                       "text-muted-foreground": notice().tone === "info",
                     }}
-                  >
-                    {notice().description ?? ""}
-                  </Text>
+                  />
                 </If>
               </View>
               <UiIconButton
@@ -4316,14 +4372,14 @@ export function ChatComposer(props: ChatComposerProps) {
                   }
                 }}
               />
-            </View>
+            </Alert>
           )}
         </If>
 
         <If when={stashPanelOpen()}>
-          <View
+          <Card
             testID="composer-stashed-drafts"
-            class="gap-1.5 rounded-xl border border-border/70 bg-muted/30 px-2.5 py-2"
+            class="gap-1.5 rounded-xl border-border/70 bg-muted/30 px-2.5 py-2 shadow-none"
           >
             <View class="flex-row items-center justify-between gap-2">
               <View class="flex-row items-center gap-1.5">
@@ -4351,9 +4407,11 @@ export function ChatComposer(props: ChatComposerProps) {
               </View>
             </View>
             <If when={stashedDrafts().length === 0}>
-              <Text class="px-1 py-1 text-xs text-muted-foreground">
-                Nothing stashed yet.
-              </Text>
+              <Empty class="py-2">
+                <EmptyHeader>
+                  <EmptyDescription description="Nothing stashed yet." class="text-xs" />
+                </EmptyHeader>
+              </Empty>
             </If>
             <If when={stashedDrafts().length > 0}>
               <Scroll
@@ -4372,24 +4430,30 @@ export function ChatComposer(props: ChatComposerProps) {
                       }}
                     >
                       <Button
+                        variant="ghost"
+                        size="xs"
                         onPress={() => void restoreStashedDraft(entry().id)}
                         accessibilityLabel={`Restore stashed draft: ${stashEntrySnippet(entry())}`}
                         accessibilityState={{ selected: activeStashIndex() === index() }}
                         testID={`composer-stashed-draft-${index()}`}
-                        class="min-w-0 flex-1 flex-row items-center gap-1.5 rounded-sm py-0.5 hover:opacity-85"
+                        class="h-6 min-w-0 flex-1 justify-start gap-1.5 rounded-sm px-1 py-0.5 hover:bg-transparent hover:opacity-85"
                       >
                         <Text class="min-w-0 flex-1 truncate text-xs text-foreground">
                           {stashEntrySnippet(entry())}
                         </Text>
                         <If when={(entry().pendingImageCount ?? 0) > 0}>
-                          <Text class="shrink-0 text-xs text-muted-foreground">
-                            {`saving ${entry().pendingImageCount} ${entry().pendingImageCount === 1 ? "image" : "images"}…`}
-                          </Text>
+                          <Badge
+                            variant="secondary"
+                            label={`saving ${entry().pendingImageCount} ${entry().pendingImageCount === 1 ? "image" : "images"}…`}
+                            class="shrink-0 px-1.5 py-0 text-[10px]"
+                          />
                         </If>
                         <If when={!(entry().pendingImageCount ?? 0) && stashEntryMissingImageCount(entry()) > 0}>
-                          <Text class="shrink-0 text-xs font-medium text-amber-700 dark:text-amber-300">
-                            {`${stashEntryMissingImageCount(entry())} ${stashEntryMissingImageCount(entry()) === 1 ? "image" : "images"} dropped`}
-                          </Text>
+                          <Badge
+                            variant="outline"
+                            label={`${stashEntryMissingImageCount(entry())} ${stashEntryMissingImageCount(entry()) === 1 ? "image" : "images"} dropped`}
+                            class="shrink-0 border-amber-500/30 bg-amber-500/10 px-1.5 py-0 text-[10px] font-medium text-amber-700 dark:text-amber-300"
+                          />
                         </If>
                         <If
                           when={
@@ -4398,9 +4462,11 @@ export function ChatComposer(props: ChatComposerProps) {
                             entry().environmentId !== props.registry.activeEnvironmentId()
                           }
                         >
-                          <Text class="shrink-0 text-xs font-medium text-red-700 dark:text-red-300">
-                            Other env
-                          </Text>
+                          <Badge
+                            variant="destructive"
+                            label="Other env"
+                            class="shrink-0 px-1.5 py-0 text-[10px] font-medium"
+                          />
                         </If>
                         <If when={entry().attachments.some((att) => att.kind === "image")}>
                           <View class="flex-row items-center gap-0.5 shrink-0">
@@ -4429,236 +4495,208 @@ export function ChatComposer(props: ChatComposerProps) {
                           </View>
                         </If>
                         <If when={stashEntryFileCount(entry()) > 0}>
-                          <View class="flex-row items-center gap-0.5 shrink-0 rounded bg-muted/60 px-1 py-0.5">
-                            <UiIcon
-                              name="file"
-                              class="size-3 shrink-0 tint-muted-foreground"
-                            />
-                            <Text class="text-xs font-mono text-muted-foreground">
-                              {`${stashEntryFileCount(entry())}`}
-                            </Text>
-                          </View>
+                          <Badge
+                            variant="secondary"
+                            icon="file"
+                            label={`${stashEntryFileCount(entry())}`}
+                            class="shrink-0 gap-0.5 rounded px-1 py-0 font-mono text-[10px]"
+                          />
                         </If>
                       </Button>
-                      <UiIconButton
-                        icon="x"
-                        size="xs"
-                        accessibilityLabel="Delete stashed draft"
-                        testID={`composer-delete-stashed-${index()}`}
-                        onPress={() => void deleteStashedDraft(entry().id)}
-                      />
+                      <Tooltip
+                        side="top"
+                        delayDuration={400}
+                        trigger={
+                          <UiIconButton
+                            icon="x"
+                            size="xs"
+                            accessibilityLabel="Delete stashed draft"
+                            testID={`composer-delete-stashed-${index()}`}
+                            onPress={() => void deleteStashedDraft(entry().id)}
+                          />
+                        }
+                      >
+                        <TooltipContent text="Delete" />
+                      </Tooltip>
                     </View>
                   )}
                 </Each>
               </Scroll>
             </If>
-          </View>
+          </Card>
         </If>
 
-        <View
-          class="rounded-2xl border border-border/80 bg-card px-3.5 pb-2.5 pt-3 shadow-sm"
-          onFocusIn={() => composerFocusWithin.set(true)}
-          onFocusOut={() => composerFocusWithin.set(false)}
-          onKeyDown={(event) => {
-            if (isImeComposingKeyEvent(event, imeComposing())) return;
-            if (event.key === "ArrowUp") navigateHistory("up");
-            else if (event.key === "ArrowDown") navigateHistory("down");
-          }}
+        <Card
+          class={
+            props.embedded === true
+              ? "gap-0 rounded-xl border-border/80 bg-card py-0 shadow-sm"
+              : "gap-0 rounded-2xl border-border/80 bg-card py-0 shadow-sm"
+          }
         >
-          <FileQuoteLinks text={draft()} testPrefix="composer-file-quote" onOpenFile={props.onOpenFile} />
-          <If when={(props.pendingQuote ?? null) !== null || attachments().length > 0}>
-            <View class="mb-2 gap-1.5">
-              <If when={props.pendingQuote ?? null}>
-                {(quote) => (
-                  <View
-                    testID="composer-quote-preview"
-                    class="flex-row items-center gap-2 rounded-lg border border-border/60 bg-muted/40 px-2.5 py-1.5"
-                  >
-                    <UiIcon name="quote" class="size-3 shrink-0 tint-muted-foreground" />
-                    <View class="flex-1 min-w-0 gap-0.5">
-                      <Text class="text-xs font-medium text-muted-foreground">
-                        {`Quoting ${quote().author}`}
-                      </Text>
-                      <Text class="truncate text-xs text-foreground">
-                        {quote().text.replace(/\s+/g, " ").trim()}
-                      </Text>
-                    </View>
-                    <UiIconButton
-                      icon="x"
-                      size="xs"
-                      accessibilityLabel="Clear quoted text"
-                      onPress={() => props.onClearQuote?.()}
-                      testID="composer-quote-dismiss"
-                    />
-                  </View>
-                )}
-              </If>
+          <View
+            class={props.embedded === true ? "px-2.5 pb-2 pt-2.5" : "px-3.5 pb-2.5 pt-3"}
+            onFocusIn={() => composerFocusWithin.set(true)}
+            onFocusOut={() => composerFocusWithin.set(false)}
+            onKeyDown={(event) => {
+              if (isImeComposingKeyEvent(event, imeComposing())) return;
+              if (event.key === "ArrowUp") navigateHistory("up");
+              else if (event.key === "ArrowDown") navigateHistory("down");
+            }}
+          >
+            <FileQuoteLinks text={draft()} testPrefix="composer-file-quote" onOpenFile={props.onOpenFile} />
+            <If when={(props.pendingQuote ?? null) !== null || attachments().length > 0}>
+              <View class="mb-2 gap-1.5">
+                <If when={props.pendingQuote ?? null}>
+                  {(quote) => (
+                    <Card
+                      testID="composer-quote-preview"
+                      class="gap-0 rounded-lg border-border/60 bg-muted/40 py-0 shadow-none"
+                    >
+                      <CardContent class="flex-row items-center gap-2 px-2.5 py-1.5">
+                        <UiIcon name="quote" class="size-3 shrink-0 tint-muted-foreground" />
+                        <View class="flex-1 min-w-0 gap-0.5">
+                          <Text class="text-xs font-medium text-muted-foreground">
+                            {`Quoting ${quote().author}`}
+                          </Text>
+                          <Text class="truncate text-xs text-foreground">
+                            {quote().text.replace(/\s+/g, " ").trim()}
+                          </Text>
+                        </View>
+                        <UiIconButton
+                          icon="x"
+                          size="xs"
+                          accessibilityLabel="Clear quoted text"
+                          onPress={() => props.onClearQuote?.()}
+                          testID="composer-quote-dismiss"
+                        />
+                      </CardContent>
+                    </Card>
+                  )}
+                </If>
 
-              <If when={attachments().length > 0}>
-                <View class="flex-row flex-wrap items-center gap-2" testID="composer-attachments">
-                  <Each of={attachments()} key={(item) => item.id}>
-                    {(item) => (
-                      <>
-                        <If
-                          when={
-                            attachmentImageSrc(item()) ??
-                            (hasImagePreview(item())
-                              ? `data:${item().mimeType};base64,${item().dataBase64 ?? ""}`
-                              : null)
-                          }
-                        >
-                          {(src) => (
-                            <View
-                              class="h-11 flex-row items-center gap-2 rounded-lg border p-1 pr-1.5"
-                              classList={{
-                                "border-red-500/40 bg-red-500/10":
-                                  attachmentStatuses()[item().id]?.status === "failed",
-                                "border-border/70 bg-muted/40":
-                                  attachmentStatuses()[item().id]?.status !== "failed",
-                              }}
-                            >
-                              <Button
-                                accessibilityLabel={`Preview ${item().name}`}
-                                testID={`composer-preview-image-${item().id}`}
-                                onPress={() => openImagePreview(item().id)}
-                                class="size-9 shrink-0 overflow-hidden rounded-md transition hover:opacity-85 active:opacity-75"
+                <If when={attachments().length > 0}>
+                  <AttachmentGroup
+                    class="flex-row flex-wrap items-center gap-1.5"
+                    testID="composer-attachments"
+                  >
+                    <Each of={attachments()} key={(item) => item.id}>
+                      {(item) => (
+                        <>
+                          <If
+                            when={
+                              attachmentImageSrc(item()) ??
+                              (hasImagePreview(item())
+                                ? `data:${item().mimeType};base64,${item().dataBase64 ?? ""}`
+                                : null)
+                            }
+                          >
+                            {(src) => (
+                              <Attachment
+                                size="sm"
+                                state={toAttachmentState(attachmentStatuses()[item().id])}
+                                class="max-w-60"
                               >
-                                <Image
+                                <AttachmentMedia
+                                  variant="image"
                                   src={src()}
-                                  class="size-9 shrink-0 rounded-md object-cover"
+                                  alt={item().name}
                                 />
-                              </Button>
-                              <View class="min-w-0 max-w-40 gap-0.5">
-                                <View class="flex-row items-center gap-1">
+                                <AttachmentContent>
+                                  <AttachmentTitle text={item().name} />
+                                  <If
+                                    when={attachmentStatusLabel(
+                                      attachmentStatuses()[item().id],
+                                      item().sizeBytes,
+                                    )}
+                                  >
+                                    {(label) => <AttachmentDescription text={label()} />}
+                                  </If>
+                                </AttachmentContent>
+                                <AttachmentActions>
                                   <If when={attachmentStatuses()[item().id]?.status === "failed"}>
-                                    <UiIcon
-                                      name="alertCircle"
-                                      class="size-3 shrink-0 tint-red-600 dark:tint-red-400"
+                                    <AttachmentAction
+                                      icon="refresh-cw"
+                                      accessibilityLabel={`Retry upload for ${item().name}`}
+                                      onPress={() => retryAttachmentUpload(item().id)}
+                                      testID={`composer-retry-attachment-${item().id}`}
                                     />
                                   </If>
-                                  <Text class="truncate text-xs font-medium text-foreground">
-                                    {item().name}
-                                  </Text>
-                                </View>
+                                  <AttachmentAction
+                                    icon="x"
+                                    accessibilityLabel={`Remove ${item().name}`}
+                                    onPress={() => removeAttachment(item().id)}
+                                  />
+                                </AttachmentActions>
+                                <AttachmentTrigger
+                                  accessibilityLabel={`Preview ${item().name}`}
+                                  testID={`composer-preview-image-${item().id}`}
+                                  onPress={() => openImagePreview(item().id)}
+                                />
+                              </Attachment>
+                            )}
+                          </If>
+                          <If
+                            when={
+                              attachmentImageSrc(item()) === null &&
+                              !hasImagePreview(item())
+                            }
+                          >
+                            <Attachment
+                              size="xs"
+                              state={toAttachmentState(attachmentStatuses()[item().id])}
+                              class="max-w-60"
+                            >
+                              <AttachmentMedia
+                                variant="icon"
+                                icon={
+                                  attachmentStatuses()[item().id]?.status === "uploading"
+                                    ? null
+                                    : attachmentStatuses()[item().id]?.status === "failed"
+                                      ? "circle-alert"
+                                      : item().filePath !== undefined
+                                        ? "file-code"
+                                        : "file"
+                                }
+                              >
+                                <If when={attachmentStatuses()[item().id]?.status === "uploading"}>
+                                  <Spinner class="size-3.5 text-muted-foreground" />
+                                </If>
+                              </AttachmentMedia>
+                              <AttachmentContent>
+                                <AttachmentTitle text={item().name} />
                                 <If
                                   when={attachmentStatusLabel(
                                     attachmentStatuses()[item().id],
                                     item().sizeBytes,
                                   )}
                                 >
-                                  {(label) => (
-                                    <Text
-                                      class="truncate text-xs font-mono"
-                                      classList={{
-                                        "text-red-700 dark:text-red-300":
-                                          attachmentStatuses()[item().id]?.status === "failed",
-                                        "text-muted-foreground":
-                                          attachmentStatuses()[item().id]?.status !== "failed",
-                                      }}
-                                    >
-                                      {label()}
-                                    </Text>
-                                  )}
+                                  {(label) => <AttachmentDescription text={label()} />}
                                 </If>
-                              </View>
-                              <If when={attachmentStatuses()[item().id]?.status === "failed"}>
-                                <UiIconButton
-                                  icon="refresh"
-                                  size="xs"
-                                  accessibilityLabel={`Retry upload for ${item().name}`}
-                                  onPress={() => retryAttachmentUpload(item().id)}
-                                  testID={`composer-retry-attachment-${item().id}`}
+                              </AttachmentContent>
+                              <AttachmentActions>
+                                <If when={attachmentStatuses()[item().id]?.status === "failed"}>
+                                  <AttachmentAction
+                                    icon="refresh-cw"
+                                    accessibilityLabel={`Retry upload for ${item().name}`}
+                                    onPress={() => retryAttachmentUpload(item().id)}
+                                    testID={`composer-retry-attachment-${item().id}`}
+                                  />
+                                </If>
+                                <AttachmentAction
+                                  icon="x"
+                                  accessibilityLabel={`Remove ${item().name}`}
+                                  onPress={() => removeAttachment(item().id)}
                                 />
-                              </If>
-                              <UiIconButton
-                                icon="x"
-                                size="xs"
-                                accessibilityLabel={`Remove ${item().name}`}
-                                onPress={() => removeAttachment(item().id)}
-                              />
-                            </View>
-                          )}
-                        </If>
-                        <If
-                          when={
-                            attachmentImageSrc(item()) === null &&
-                            !hasImagePreview(item())
-                          }
-                        >
-                          <View
-                            class="h-9 max-w-full flex-row items-center gap-2 rounded-lg border px-2 pr-1"
-                            classList={{
-                              "border-red-500/40 bg-red-500/10":
-                                attachmentStatuses()[item().id]?.status === "failed",
-                              "border-border/70 bg-muted/40":
-                                attachmentStatuses()[item().id]?.status !== "failed",
-                            }}
-                          >
-                            <View class="size-6 shrink-0 items-center justify-center rounded-md bg-background/80">
-                              <UiIcon
-                                name={
-                                  attachmentStatuses()[item().id]?.status === "failed"
-                                    ? "alertCircle"
-                                    : item().filePath !== undefined
-                                      ? "fileCode"
-                                      : "file"
-                                }
-                                class={
-                                  attachmentStatuses()[item().id]?.status === "failed"
-                                    ? "size-3.5 shrink-0 tint-red-600 dark:tint-red-400"
-                                    : "size-3.5 shrink-0 tint-muted-foreground"
-                                }
-                              />
-                            </View>
-                            <View class="min-w-0 max-w-44 gap-0.5">
-                              <Text class="truncate text-xs font-mono text-foreground">
-                                {item().name}
-                              </Text>
-                              <If
-                                when={attachmentStatusLabel(
-                                  attachmentStatuses()[item().id],
-                                  item().sizeBytes,
-                                )}
-                              >
-                                {(label) => (
-                                  <Text
-                                    class="truncate text-xs font-mono"
-                                    classList={{
-                                      "text-red-700 dark:text-red-300":
-                                        attachmentStatuses()[item().id]?.status === "failed",
-                                      "text-muted-foreground":
-                                        attachmentStatuses()[item().id]?.status !== "failed",
-                                    }}
-                                  >
-                                    {label()}
-                                  </Text>
-                                )}
-                              </If>
-                            </View>
-                            <If when={attachmentStatuses()[item().id]?.status === "failed"}>
-                              <UiIconButton
-                                icon="refresh"
-                                size="xs"
-                                accessibilityLabel={`Retry upload for ${item().name}`}
-                                onPress={() => retryAttachmentUpload(item().id)}
-                                testID={`composer-retry-attachment-${item().id}`}
-                              />
-                            </If>
-                            <UiIconButton
-                              icon="x"
-                              size="xs"
-                              accessibilityLabel={`Remove ${item().name}`}
-                              onPress={() => removeAttachment(item().id)}
-                            />
-                          </View>
-                        </If>
-                      </>
-                    )}
-                  </Each>
-                </View>
-              </If>
-            </View>
-          </If>
+                              </AttachmentActions>
+                            </Attachment>
+                          </If>
+                        </>
+                      )}
+                    </Each>
+                  </AttachmentGroup>
+                </If>
+              </View>
+            </If>
 
           <Each of={activeContextRows()} key={(row) => row.key}>
             {(row) => {
@@ -4837,69 +4875,83 @@ export function ChatComposer(props: ChatComposerProps) {
           </Each>
 
           <View class="mt-2 flex-row items-center gap-1.5">
-            <UiIconButton
-              icon="paperclip"
-              size="sm"
-              active={attachPanelOpen()}
-              accessibilityLabel={
-                attachments().length > 0
-                  ? `Attach files (${attachments().length} attached)`
-                  : "Attach files"
-              }
-              onPress={() => attachPanelOpen.update((open) => !open)}
-              testID="composer-attach"
-            />
-            <If when={stashedDrafts().length > 0 || stashPanelOpen()}>
-              <Button
-                selected={stashPanelOpen()}
-                accessibilityLabel={
-                  stashPanelOpen() ? "Hide stashed drafts" : "Show stashed drafts"
-                }
-                onPress={toggleStashPanel}
-                testID="composer-stash-draft"
-                class="h-7 flex-row items-center gap-1 rounded-md px-1.5 transition active:opacity-80"
-                classList={{
-                  "bg-accent text-foreground": stashPanelOpen(),
-                  "bg-transparent text-muted-foreground hover:bg-accent/80 hover:text-foreground":
-                    !stashPanelOpen(),
-                }}
-              >
-                <UiIcon
-                  name="bookmark"
-                  class={
-                    stashPanelOpen()
-                      ? "size-3.5 shrink-0 tint-foreground"
-                      : "size-3.5 shrink-0 tint-muted-foreground"
+            <Tooltip
+              side="top"
+              delayDuration={400}
+              trigger={
+                <UiIconButton
+                  icon="paperclip"
+                  size="sm"
+                  active={attachPanelOpen()}
+                  accessibilityLabel={
+                    attachments().length > 0
+                      ? `Attach files (${attachments().length} attached)`
+                      : "Attach files"
                   }
+                  onPress={() => attachPanelOpen.update((open) => !open)}
+                  testID="composer-attach"
                 />
-                <If when={stashedDrafts().length > 0}>
-                  <Text
-                    testID="composer-stash-count"
-                    class="text-xs font-mono tabular-nums"
-                    classList={{
-                      "text-foreground": stashPanelOpen(),
-                      "text-muted-foreground": !stashPanelOpen(),
-                    }}
+              }
+            >
+              <TooltipContent text="Attach files" />
+            </Tooltip>
+            <If when={stashedDrafts().length > 0 || stashPanelOpen()}>
+              <Tooltip
+                side="top"
+                delayDuration={400}
+                trigger={
+                  <Button
+                    variant={stashPanelOpen() ? "secondary" : "ghost"}
+                    size="xs"
+                    leading={
+                      <UiIcon
+                        name="bookmark"
+                        class={
+                          stashPanelOpen()
+                            ? "size-3.5 shrink-0 tint-foreground"
+                            : "size-3.5 shrink-0 tint-muted-foreground"
+                        }
+                      />
+                    }
+                    accessibilityLabel={
+                      stashPanelOpen() ? "Hide stashed drafts" : "Show stashed drafts"
+                    }
+                    accessibilityState={{ selected: stashPanelOpen() }}
+                    onPress={toggleStashPanel}
+                    testID="composer-stash-draft"
+                    class="h-7 gap-1 rounded-md px-1.5"
                   >
-                    {`${stashedDrafts().length}`}
-                  </Text>
-                </If>
-              </Button>
+                    <If when={stashedDrafts().length > 0}>
+                      <Text
+                        testID="composer-stash-count"
+                        class="text-xs font-mono tabular-nums"
+                        classList={{
+                          "text-foreground": stashPanelOpen(),
+                          "text-muted-foreground": !stashPanelOpen(),
+                        }}
+                      >
+                        {`${stashedDrafts().length}`}
+                      </Text>
+                    </If>
+                  </Button>
+                }
+              >
+                <TooltipContent text={stashPanelOpen() ? "Hide stashed drafts" : "Stashed drafts"} />
+              </Tooltip>
             </If>
             <If when={runtimeWarningLabel()}>
               {(label) => (
-                <View
+                <Badge
+                  variant="outline"
                   testID="composer-permission-pill"
-                  class="h-6 flex-row items-center gap-1 rounded-full bg-amber-500/10 px-2"
+                  label={label()}
+                  class="h-6 gap-1 rounded-full border-amber-500/30 bg-amber-500/10 px-2 text-xs font-medium text-amber-800 dark:text-amber-300"
                 >
                   <UiIcon
                     name="shield"
                     class="size-3 shrink-0 tint-amber-700 dark:tint-amber-400"
                   />
-                  <Text class="text-xs font-medium text-amber-800 dark:text-amber-300">
-                    {label()}
-                  </Text>
-                </View>
+                </Badge>
               )}
             </If>
 
@@ -4923,26 +4975,41 @@ export function ChatComposer(props: ChatComposerProps) {
             />
 
             <If when={running() && hasContent() && supportsActiveSteering()}>
-              <Button
-                accessibilityLabel={
-                  effectiveRunningMode() === "steer"
-                    ? "Switch to queue mode"
-                    : "Switch to steer mode"
+              <Tooltip
+                side="top"
+                delayDuration={400}
+                trigger={
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    leading={
+                      <UiIcon
+                        name={effectiveRunningMode() === "steer" ? "cornerUpRight" : "listPlus"}
+                        class="size-3 shrink-0 tint-muted-foreground"
+                      />
+                    }
+                    label={effectiveRunningMode() === "steer" ? "Steer" : "Queue"}
+                    accessibilityLabel={
+                      effectiveRunningMode() === "steer"
+                        ? "Switch to queue mode"
+                        : "Switch to steer mode"
+                    }
+                    onPress={() =>
+                      runningSendMode.update((m) => (m === "steer" ? "queue" : "steer"))
+                    }
+                    testID="composer-run-mode-toggle"
+                    class="h-6 gap-1 rounded-full border-border/70 bg-muted/50 px-2 text-xs font-medium text-muted-foreground hover:bg-accent/70 hover:text-foreground"
+                  />
                 }
-                onPress={() =>
-                  runningSendMode.update((m) => (m === "steer" ? "queue" : "steer"))
-                }
-                testID="composer-run-mode-toggle"
-                class="h-6 flex-row items-center gap-1 rounded-full border border-border/70 bg-muted/50 px-2 text-xs text-muted-foreground transition hover:bg-accent/70 hover:text-foreground active:opacity-80"
               >
-                <UiIcon
-                  name={effectiveRunningMode() === "steer" ? "cornerUpRight" : "listPlus"}
-                  class="size-3 shrink-0 tint-muted-foreground"
+                <TooltipContent
+                  text={
+                    effectiveRunningMode() === "steer"
+                      ? "Switch to queue mode"
+                      : "Switch to steer mode"
+                  }
                 />
-                <Text class="text-xs font-medium">
-                  {effectiveRunningMode() === "steer" ? "Steer" : "Queue"}
-                </Text>
-              </Button>
+              </Tooltip>
             </If>
 
             <If when={running() && hasContent()}>
@@ -4963,44 +5030,60 @@ export function ChatComposer(props: ChatComposerProps) {
                   testID="composer-force-stop"
                 />
               </If>
-              <UiIconButton
-                icon="square"
-                size="sm"
-                tone="danger"
-                accessibilityLabel="Stop generation"
-                disabled={busyAction() !== null}
-                onPress={() => void stopRun()}
-                testID="composer-stop"
-              />
-              <Button
-                disabled={
-                  busyAction() !== null ||
-                  pendingImages() > 0 ||
-                  promptLengthValidation().level === "error" ||
-                  (effectiveRunningMode() === "steer"
-                    ? draft().trim() === "" && (props.pendingCitations?.length ?? 0) === 0
-                    : !hasContent())
-                }
-                accessibilityLabel={sendHint().primaryLabel}
-                onPress={() => {
-                  if (attachments().length === 0 && parseSideChatCommand(draft().trim()) !== null) {
-                    void runAction("send");
-                    return;
-                  }
-                  void runAction(effectiveRunningMode() === "steer" ? "steer" : "queue");
-                }}
-                testID={
-                  effectiveRunningMode() === "steer" ? "composer-steer" : "composer-queue"
-                }
-                class="size-8 shrink-0 items-center justify-center rounded-full bg-primary shadow-sm transition hover:bg-primary/90 active:opacity-80 disabled:opacity-35"
-              >
-                <View class="items-center justify-center">
-                  <UiIcon
-                    name={effectiveRunningMode() === "steer" ? "cornerUpRight" : "listPlus"}
-                    class="size-4 shrink-0 tint-primary-foreground"
+              <Tooltip
+                side="top"
+                delayDuration={400}
+                trigger={
+                  <UiIconButton
+                    icon="square"
+                    size="sm"
+                    tone="danger"
+                    accessibilityLabel="Stop generation"
+                    disabled={busyAction() !== null}
+                    onPress={() => void stopRun()}
+                    testID="composer-stop"
                   />
-                </View>
-              </Button>
+                }
+              >
+                <TooltipContent text="Stop generation" />
+              </Tooltip>
+              <Tooltip
+                side="top"
+                delayDuration={400}
+                trigger={
+                  <Button
+                    variant="default"
+                    size="icon-sm"
+                    disabled={
+                      busyAction() !== null ||
+                      pendingImages() > 0 ||
+                      promptLengthValidation().level === "error" ||
+                      (effectiveRunningMode() === "steer"
+                        ? draft().trim() === "" && (props.pendingCitations?.length ?? 0) === 0
+                        : !hasContent())
+                    }
+                    accessibilityLabel={sendHint().primaryLabel}
+                    onPress={() => {
+                      if (attachments().length === 0 && parseSideChatCommand(draft().trim()) !== null) {
+                        void runAction("send");
+                        return;
+                      }
+                      void runAction(effectiveRunningMode() === "steer" ? "steer" : "queue");
+                    }}
+                    testID={
+                      effectiveRunningMode() === "steer" ? "composer-steer" : "composer-queue"
+                    }
+                    class="size-7 shrink-0 rounded-full shadow-sm"
+                  >
+                    <UiIcon
+                      name={effectiveRunningMode() === "steer" ? "cornerUpRight" : "listPlus"}
+                      class="size-3.5 shrink-0 tint-primary-foreground"
+                    />
+                  </Button>
+                }
+              >
+                <TooltipContent text={sendHint().primaryLabel} />
+              </Tooltip>
             </If>
 
             <If when={running() && !hasContent()}>
@@ -5021,51 +5104,84 @@ export function ChatComposer(props: ChatComposerProps) {
                   testID="composer-force-stop"
                 />
               </If>
-              <Button
-                disabled={busyAction() !== null}
-                accessibilityLabel="Stop generation"
-                onPress={() => void stopRun()}
-                testID="composer-stop"
-                class="size-8 shrink-0 items-center justify-center rounded-full bg-red-600/90 shadow-sm transition hover:bg-red-600 active:opacity-80 disabled:opacity-40 dark:bg-red-500/90 dark:hover:bg-red-500"
+              <Tooltip
+                side="top"
+                delayDuration={400}
+                trigger={
+                  <Button
+                    variant="destructive"
+                    size="icon-sm"
+                    disabled={busyAction() !== null}
+                    accessibilityLabel="Stop generation"
+                    onPress={() => void stopRun()}
+                    testID="composer-stop"
+                    class="size-7 shrink-0 rounded-full bg-red-600/90 shadow-sm hover:bg-red-600 dark:bg-red-500/90 dark:hover:bg-red-500"
+                  >
+                    <UiIcon name="square" class="size-3 shrink-0 tint-white" />
+                  </Button>
+                }
               >
-                <View class="items-center justify-center">
-                  <UiIcon name="square" class="size-3 shrink-0 tint-white" />
-                </View>
-              </Button>
+                <TooltipContent text="Stop generation" />
+              </Tooltip>
             </If>
 
             <If when={!running()}>
-              <Button
-                disabled={!canSend()}
-                busy={busyAction() === "send"}
-                accessibilityLabel={sendHint().primaryLabel}
-                onPress={() => void runAction("send")}
-                testID="composer-send"
-                class="size-8 shrink-0 items-center justify-center rounded-full bg-primary shadow-sm transition hover:bg-primary/90 active:opacity-80 disabled:opacity-35"
+              <Tooltip
+                side="top"
+                delayDuration={400}
+                trigger={
+                  <Button
+                    variant="default"
+                    size="icon-sm"
+                    disabled={!canSend()}
+                    accessibilityLabel={sendHint().primaryLabel}
+                    accessibilityState={{
+                      busy: busyAction() === "send",
+                      disabled: !canSend(),
+                    }}
+                    onPress={() => void runAction("send")}
+                    testID="composer-send"
+                    class="size-7 shrink-0 rounded-full shadow-sm"
+                  >
+                    <If when={busyAction() === "send"}>
+                      <Spinner class="size-3.5 text-primary-foreground" />
+                    </If>
+                    <If when={busyAction() !== "send"}>
+                      <UiIcon name="arrowUp" class="size-3.5 shrink-0 tint-primary-foreground" />
+                    </If>
+                  </Button>
+                }
               >
-                <View class="items-center justify-center">
-                  <UiIcon name="arrowUp" class="size-4 shrink-0 tint-primary-foreground" />
-                </View>
-              </Button>
+                <TooltipContent text={sendHint().primaryLabel} />
+              </Tooltip>
             </If>
           </View>
 
           <If when={promptLengthValidation().message !== null}>
-            <View
-              role={promptLengthValidation().level === "error" ? "alert" : "status"}
-              testID="composer-prompt-length-validation"
-              class="mt-1.5 flex-row items-center gap-1.5"
-            >
-              <Text
-                class={
-                  promptLengthValidation().level === "error"
-                    ? "text-xs text-red-700 dark:text-red-300"
-                    : "text-xs text-amber-800 dark:text-amber-300"
-                }
+            <If when={promptLengthValidation().level === "error"}>
+              <Alert
+                variant="destructive"
+                role="alert"
+                testID="composer-prompt-length-validation"
+                class="mt-1.5 rounded-md border-red-500/30 bg-red-500/10 px-2 py-1"
               >
-                {promptLengthValidation().message ?? ""}
-              </Text>
-            </View>
+                <AlertDescription
+                  description={promptLengthValidation().message ?? ""}
+                  class="text-xs text-red-700 dark:text-red-300"
+                />
+              </Alert>
+            </If>
+            <If when={promptLengthValidation().level !== "error"}>
+              <View
+                role="status"
+                testID="composer-prompt-length-validation"
+                class="mt-1.5 flex-row items-center gap-1.5"
+              >
+                <Text class="text-xs text-amber-800 dark:text-amber-300">
+                  {promptLengthValidation().message ?? ""}
+                </Text>
+              </View>
+            </If>
           </If>
 
           <If
@@ -5086,7 +5202,8 @@ export function ChatComposer(props: ChatComposerProps) {
               </Text>
             </View>
           </If>
-        </View>
+          </View>
+        </Card>
 
         <If when={props.embedded !== true}>
           <BranchToolbar registry={props.registry} />
