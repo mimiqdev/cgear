@@ -1,7 +1,13 @@
 import { expect, test } from "nsh/test";
 
 import type { PullRequestDiffFile } from "../contracts";
-import { filterDiffFiles, formatDiffFileStatus, parseUnifiedPatch } from "./pullRequestDiff";
+import {
+  buildCombinedPullRequestPatch,
+  buildPrDiffTree,
+  filterDiffFiles,
+  formatDiffFileStatus,
+  parseUnifiedPatch,
+} from "./pullRequestDiff";
 
 test("parseUnifiedPatch parses hunk headers and tracks context, add, and del line numbers", () => {
   const patch = [
@@ -180,4 +186,76 @@ test("formatDiffFileStatus returns badge, tone, and label for every status", () 
     tone: "neutral",
     label: "Changed",
   });
+});
+
+test("buildCombinedPullRequestPatch combines multi-file hunks, renames, and omitted files into one unified patch", () => {
+  expect(buildCombinedPullRequestPatch([])).toBe("");
+
+  const combined = buildCombinedPullRequestPatch([
+    {
+      path: "src/app.ts",
+      status: "modified",
+      additions: 1,
+      deletions: 1,
+      patch: "@@ -1,2 +1,2 @@\n const a = 1;\n-const b = 2;\n+const b = 3;",
+    },
+    {
+      path: "src/new.ts",
+      previousPath: "src/old.ts",
+      status: "renamed",
+      additions: 1,
+      deletions: 0,
+      patch:
+        "diff --git a/src/old.ts b/src/new.ts\n--- a/src/old.ts\n+++ b/src/new.ts\n@@ -1,1 +1,2 @@\n export const x = 1;\n+export const y = 2;\n",
+    },
+    {
+      path: "assets/logo.png",
+      status: "added",
+      additions: 0,
+      deletions: 0,
+      patchOmitted: true,
+    },
+  ]);
+
+  expect(combined).toContain(
+    "diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1,2 +1,2 @@",
+  );
+  expect(combined).toContain(
+    "rename from src/old.ts\nrename to src/new.ts\n--- a/src/old.ts\n+++ b/src/new.ts\n@@ -1,1 +1,2 @@",
+  );
+  expect(combined).toContain(
+    "diff --git a/assets/logo.png b/assets/logo.png\nnew file mode 100644\nBinary files /dev/null and b/assets/logo.png differ",
+  );
+  expect(combined.endsWith("\n")).toBe(true);
+
+  const repaired = buildCombinedPullRequestPatch([
+    {
+      path: "src/truncated.rs",
+      status: "modified",
+      additions: 2,
+      deletions: 1,
+      patch: "@@ -1,9 +1,12 @@ fn main()\n fn main() {\n-  old();\n+  new1();\n+  new2();\n }",
+    },
+  ]);
+  expect(repaired).toContain("@@ -1,3 +1,4 @@ fn main()\n fn main() {");
+});
+
+test("buildPrDiffTree flattens single-child directory chains and sorts directories before files", () => {
+  const tree = buildPrDiffTree([
+    { path: "README.md", status: "modified", additions: 1, deletions: 0 },
+    { path: "src/ui/PullRequestPanel.tsx", status: "modified", additions: 20, deletions: 5 },
+    { path: "src/ui/PullRequestCodeTab.tsx", status: "added", additions: 80, deletions: 0 },
+    { path: "crates/cgear-server/src/main.rs", status: "modified", additions: 3, deletions: 1 },
+  ]);
+
+  expect(tree.dirIds).toEqual(["dir:crates/cgear-server/src", "dir:src/ui"]);
+  expect(tree.items.map((node) => `${node.kind}:${node.label}`)).toEqual([
+    "dir:crates/cgear-server/src",
+    "dir:src/ui",
+    "file:README.md",
+  ]);
+  expect(tree.items[1]!.children?.map((node) => node.label)).toEqual([
+    "PullRequestCodeTab.tsx",
+    "PullRequestPanel.tsx",
+  ]);
 });

@@ -166,3 +166,170 @@ export function formatDiffFileStatus(status: PullRequestDiffFileStatus): DiffFil
       return { badge: "M", tone: "neutral", label: "Changed" };
   }
 }
+
+function formatSanitizedPatchHunks(rawPatch: string): string {
+  const hunks = parseUnifiedPatch(rawPatch);
+  if (hunks.length === 0) return "";
+  const out: string[] = [];
+  for (const hunk of hunks) {
+    let oldCount = 0;
+    let newCount = 0;
+    const bodyLines: string[] = [];
+    for (const line of hunk.lines) {
+      if (line.kind === "context") {
+        oldCount += 1;
+        newCount += 1;
+        bodyLines.push(` ${line.text}`);
+      } else if (line.kind === "del") {
+        oldCount += 1;
+        bodyLines.push(`-${line.text}`);
+      } else if (line.kind === "add") {
+        newCount += 1;
+        bodyLines.push(`+${line.text}`);
+      } else if (line.text.startsWith("\\")) {
+        bodyLines.push(line.text);
+      }
+    }
+    if (bodyLines.length === 0) continue;
+    const suffixMatch = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@(.*)$/.exec(hunk.header);
+    const suffix = suffixMatch?.[1] ?? "";
+    out.push(`@@ -${hunk.oldStart},${oldCount} +${hunk.newStart},${newCount} @@${suffix}`);
+    out.push(...bodyLines);
+  }
+  return out.join("\n");
+}
+
+function formatSinglePullRequestFilePatch(file: PullRequestDiffFile): string {
+  const oldPath = file.previousPath ?? file.path;
+  const newPath = file.path;
+  const headerLines = [`diff --git a/${oldPath} b/${newPath}`];
+
+  if (file.status === "added") {
+    headerLines.push("new file mode 100644");
+  } else if (file.status === "removed") {
+    headerLines.push("deleted file mode 100644");
+  } else if (file.status === "renamed" && file.previousPath) {
+    headerLines.push(`rename from ${file.previousPath}`);
+    headerLines.push(`rename to ${file.path}`);
+  } else if (file.status === "copied" && file.previousPath) {
+    headerLines.push(`copy from ${file.previousPath}`);
+    headerLines.push(`copy to ${file.path}`);
+  }
+
+  const sanitizedHunks =
+    file.patchOmitted !== true && typeof file.patch === "string"
+      ? formatSanitizedPatchHunks(file.patch)
+      : "";
+
+  if (sanitizedHunks === "") {
+    const oldMarker = file.status === "added" ? "/dev/null" : `a/${oldPath}`;
+    const newMarker = file.status === "removed" ? "/dev/null" : `b/${newPath}`;
+    headerLines.push(`Binary files ${oldMarker} and ${newMarker} differ`);
+    return headerLines.join("\n");
+  }
+
+  const oldHeader = file.status === "added" ? "/dev/null" : `a/${oldPath}`;
+  const newHeader = file.status === "removed" ? "/dev/null" : `b/${newPath}`;
+  headerLines.push(`--- ${oldHeader}`);
+  headerLines.push(`+++ ${newHeader}`);
+  headerLines.push(sanitizedHunks);
+  return headerLines.join("\n");
+}
+
+export function buildCombinedPullRequestPatch(files: readonly PullRequestDiffFile[]): string {
+  if (files.length === 0) return "";
+  return `${files.map(formatSinglePullRequestFilePatch).join("\n")}\n`;
+}
+
+export interface PrDiffTreeNode {
+  readonly id: string;
+  readonly label: string;
+  readonly kind: "dir" | "file";
+  readonly file?: PullRequestDiffFile;
+  readonly children?: readonly PrDiffTreeNode[];
+}
+
+export interface BuiltPrDiffTree {
+  readonly items: readonly PrDiffTreeNode[];
+  readonly dirIds: readonly string[];
+}
+
+interface MutableDirNode {
+  name: string;
+  fullPath: string;
+  dirs: Map<string, MutableDirNode>;
+  files: { name: string; file: PullRequestDiffFile }[];
+}
+
+export function buildPrDiffTree(files: readonly PullRequestDiffFile[]): BuiltPrDiffTree {
+  const root: MutableDirNode = {
+    name: "",
+    fullPath: "",
+    dirs: new Map(),
+    files: [],
+  };
+
+  for (const file of files) {
+    const parts = file.path.split("/").filter((segment) => segment.length > 0);
+    if (parts.length === 0) continue;
+    let cursor = root;
+    for (let i = 0; i < parts.length - 1; i++) {
+      const part = parts[i]!;
+      let next = cursor.dirs.get(part);
+      if (next === undefined) {
+        next = {
+          name: part,
+          fullPath: cursor.fullPath ? `${cursor.fullPath}/${part}` : part,
+          dirs: new Map(),
+          files: [],
+        };
+        cursor.dirs.set(part, next);
+      }
+      cursor = next;
+    }
+    cursor.files.push({ name: parts[parts.length - 1]!, file });
+  }
+
+  const dirIds: string[] = [];
+
+  const finalize = (dir: MutableDirNode): PrDiffTreeNode[] => {
+    const sortedDirs = Array.from(dir.dirs.values()).sort((a, b) => a.name.localeCompare(b.name));
+    const sortedFiles = dir.files.slice().sort((a, b) => a.name.localeCompare(b.name));
+    const nodes: PrDiffTreeNode[] = [];
+
+    for (const childDir of sortedDirs) {
+      // Flatten single-child directory chains (matches T3 DiffFileTree flattenEmptyDirectories).
+      let current = childDir;
+      let label = childDir.name;
+      while (current.dirs.size === 1 && current.files.length === 0) {
+        const onlyChild = current.dirs.values().next().value!;
+        label = `${label}/${onlyChild.name}`;
+        current = onlyChild;
+      }
+      const id = `dir:${current.fullPath}`;
+      dirIds.push(id);
+      nodes.push({
+        id,
+        label,
+        kind: "dir",
+        children: finalize(current),
+      });
+    }
+
+    for (const entry of sortedFiles) {
+      nodes.push({
+        id: `file:${entry.file.path}`,
+        label: entry.name,
+        kind: "file",
+        file: entry.file,
+      });
+    }
+
+    return nodes;
+  };
+
+  return {
+    items: finalize(root),
+    dirIds,
+  };
+}
