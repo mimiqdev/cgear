@@ -143,6 +143,7 @@ async fn setup_thread(
             worktree_repositories: Vec::new(),
             workspace_mode: Some(WorkspaceMode::Shared),
             link_origin: None,
+            output_schema: None,
         })
         .await
         .expect("thread create");
@@ -588,6 +589,7 @@ exit 1
             worktree_repositories: Vec::new(),
             workspace_mode: Some(WorkspaceMode::Shared),
             link_origin: None,
+            output_schema: None,
         })
         .await
         .expect("create quiet thread");

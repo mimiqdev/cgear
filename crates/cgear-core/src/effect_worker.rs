@@ -2465,15 +2465,26 @@ async fn execute_effect(
                         "[Context handoff from merged fork]\n{merge_note}"
                     ));
                 }
-                let effective_prompt = if sections.is_empty() {
+                let output_note = run
+                    .output_schema
+                    .as_ref()
+                    .map(crate::run_output::output_instructions);
+                let effective_prompt = if sections.is_empty() && output_note.is_none() {
                     prompt.clone()
                 } else {
-                    let request_header = if is_fork_first_turn && !acquisition.is_provider_switch {
-                        "[New request]"
+                    if !sections.is_empty() {
+                        let request_header = if is_fork_first_turn && !acquisition.is_provider_switch {
+                            "[New request]"
+                        } else {
+                            "[Current request]"
+                        };
+                        sections.push(format!("{request_header}\n{prompt}"));
                     } else {
-                        "[Current request]"
-                    };
-                    sections.push(format!("{request_header}\n{prompt}"));
+                        sections.push(prompt.clone());
+                    }
+                    if let Some(note) = output_note {
+                        sections.push(note);
+                    }
                     sections.join("\n\n")
                 };
 
@@ -2628,6 +2639,7 @@ async fn execute_effect(
                         model_selection: None,
                         queue_if_running: true,
                         attachments: Vec::new(),
+                        output_schema: None,
                     }, notification)
                     .await?;
                 if receipt.status == CommandReceiptStatus::Rejected {
@@ -2860,7 +2872,9 @@ async fn execute_effect(
                 )
             };
 
-            if let Some(req) = request.filter(|r| r.status == RequestStatus::Pending) {
+            if let Some(req) = request.filter(|r| r.status == RequestStatus::Pending)
+                && task.as_ref().is_none_or(|t| !t.status.is_terminal())
+            {
                 let wake_text = format_delegated_question_wake(&req, task.as_ref(), task_id);
                 let sender_thread_id = task
                     .as_ref()
@@ -2886,6 +2900,7 @@ async fn execute_effect(
                         model_selection: None,
                         queue_if_running: true,
                         attachments: Vec::new(),
+                        output_schema: None,
                     }, notification)
                     .await?;
                 anyhow::ensure!(receipt.status == CommandReceiptStatus::Accepted,

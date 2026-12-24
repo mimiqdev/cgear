@@ -416,6 +416,7 @@ impl Orchestrator {
             model_selection: None,
             queue_if_running: false,
             attachments: Vec::new(),
+            output_schema: None,
         };
         self.dispatch_internal(command, self.config.host_max_runtime_mode, None, Some(failed_run_id), None).await
     }
@@ -2127,6 +2128,8 @@ impl Orchestrator {
                 usage: None,
                 queue_order: None,
                 follows_thread_selection: true,
+                output_schema: None,
+                structured_output: None,
             };
             let user_item = TurnItem::UserMessage {
                 id: TurnItemId::generate(),
@@ -2658,6 +2661,8 @@ impl Orchestrator {
                     usage: None,
                     queue_order: None,
                     follows_thread_selection: true,
+                    output_schema: None,
+                    structured_output: None,
                 };
                 let user_item = TurnItem::UserMessage {
                     id: TurnItemId::generate(),
@@ -3413,6 +3418,8 @@ impl Orchestrator {
                                     usage: None,
                                     queue_order: None,
                                     follows_thread_selection: true,
+                                    output_schema: None,
+                                    structured_output: None,
                                 };
                                 let cont_item = TurnItem::UserMessage {
                                     id: TurnItemId::generate(),
@@ -3548,6 +3555,15 @@ impl Orchestrator {
                         task.has_pending_question = false;
                         task.updated_at = completed_at.clone();
                         task.completed_at = Some(completed_at.clone());
+                        cancel_queued_question_wakes(
+                            tx,
+                            &task.parent_thread_id,
+                            None,
+                            Some(&task.task_id),
+                            "delegated task settled",
+                            &completed_at,
+                            &mut events,
+                        )?;
                         events.push(thread_event(
                             &task.parent_thread_id,
                             OrchestrationEvent::DelegatedTaskUpdated { task: task.clone() },
@@ -3699,6 +3715,15 @@ impl Orchestrator {
                         task.has_pending_question = false;
                         task.updated_at = failed_at.clone();
                         task.completed_at = Some(failed_at.clone());
+                        cancel_queued_question_wakes(
+                            tx,
+                            &task.parent_thread_id,
+                            None,
+                            Some(&task.task_id),
+                            "delegated task failed",
+                            &failed_at,
+                            &mut events,
+                        )?;
                         events.push(thread_event(
                             &task.parent_thread_id,
                             OrchestrationEvent::DelegatedTaskUpdated { task: task.clone() },
@@ -4684,6 +4709,9 @@ enum ExpectedAggregate {
         fork_thread_id: String,
         target_thread_id: Option<String>,
     },
+    DelegatedTask {
+        task_id: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -4720,6 +4748,7 @@ impl CommandReceiptExpectation {
             | OrchestrationCommand::ThreadUnarchive { thread_id, .. }
             | OrchestrationCommand::ThreadDelete { thread_id, .. }
             | OrchestrationCommand::RunSendMessage { thread_id, .. }
+            | OrchestrationCommand::RunSubmitOutput { thread_id, .. }
             | OrchestrationCommand::RunSteer { thread_id, .. }
             | OrchestrationCommand::RunInterrupt { thread_id, .. }
             | OrchestrationCommand::ThreadForceStop { thread_id, .. }
@@ -4769,6 +4798,12 @@ impl CommandReceiptExpectation {
                 ExpectedAggregate::Exact {
                     kind: AggregateKind::Thread,
                     id: parent_thread_id.to_string(),
+                },
+                None,
+            ),
+            OrchestrationCommand::DelegatedTaskAcknowledgeCompletion { task_id, .. } => (
+                ExpectedAggregate::DelegatedTask {
+                    task_id: task_id.to_string(),
                 },
                 None,
             ),
@@ -4892,6 +4927,22 @@ fn verify_existing_command_receipt(
                         && existing.aggregate_id == *fork_thread_id)
             }
         }
+        ExpectedAggregate::DelegatedTask { task_id } => {
+            if existing.aggregate_kind != AggregateKind::Thread {
+                false
+            } else {
+                let parent_id = ProjectionStore::get_delegated_task(
+                    conn,
+                    &DelegatedTaskId::new(task_id.clone()),
+                )?
+                .map(|t| t.parent_thread_id);
+                parent_id
+                    .as_ref()
+                    .is_some_and(|parent| existing.aggregate_id == parent.as_str())
+                    || (existing.status == CommandReceiptStatus::Rejected
+                        && existing.aggregate_id == *task_id)
+            }
+        }
     };
 
     if !aggregate_ok {
@@ -4909,6 +4960,9 @@ fn verify_existing_command_receipt(
                 Some(target) => format!("thread {}", target),
                 None => format!("thread (fork {})", fork_thread_id),
             },
+            ExpectedAggregate::DelegatedTask { task_id } => {
+                format!("delegated task {}", task_id)
+            }
         };
         return Err(CommandIdConflict(format!(
             "Command {} was already handled for {} {} and cannot be replayed for {}.",
@@ -4985,6 +5039,7 @@ fn append_initial_turn(
     mut thread: ThreadShell,
     text: String,
     message_id: TurnItemId,
+    output_schema: Option<serde_json::Value>,
     now: IsoDateTime,
     events: &mut Vec<PendingEvent>,
     effects: &mut Vec<PendingEffect>,
@@ -5017,6 +5072,8 @@ fn append_initial_turn(
         usage: None,
         queue_order: None,
         follows_thread_selection: false,
+        output_schema,
+        structured_output: None,
     };
     let user_item = TurnItem::UserMessage {
         id: message_id,
@@ -5305,7 +5362,18 @@ fn build_command(
             worktree_repositories,
             workspace_mode,
             link_origin,
+            output_schema,
         } => {
+            if let Some(ref schema) = output_schema
+                && let Err(error) = crate::run_output::validate_output_schema(schema)
+            {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error,
+                });
+            }
             let Some(project) = ProjectionStore::get_project_shell(tx, &project_id)? else {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
@@ -5424,7 +5492,13 @@ fn build_command(
 
             if let Some(text) = initial_text {
                 append_initial_turn(
-                    thread, text, TurnItemId::generate(), now, &mut events, &mut effects,
+                    thread,
+                    text,
+                    TurnItemId::generate(),
+                    output_schema,
+                    now,
+                    &mut events,
+                    &mut effects,
                 );
             }
 
@@ -6685,7 +6759,18 @@ fn build_command(
             model_selection,
             queue_if_running,
             attachments,
+            output_schema,
         } => {
+            if let Some(ref schema) = output_schema
+                && let Err(error) = crate::run_output::validate_output_schema(schema)
+            {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error,
+                });
+            }
             let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
@@ -6972,6 +7057,8 @@ fn build_command(
                 usage: None,
                 queue_order: None,
                 follows_thread_selection,
+                output_schema,
+                structured_output: None,
             };
             let user_item = TurnItem::UserMessage {
                 id: TurnItemId::generate(),
@@ -7035,6 +7122,90 @@ fn build_command(
                 command_type,
                 events,
                 effects,
+                notifications: Vec::new(),
+            }))
+        }
+        OrchestrationCommand::RunSubmitOutput {
+            command_id,
+            thread_id,
+            run_id,
+            output,
+        } => {
+            let Some(thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!("thread {thread_id} not found"),
+                });
+            };
+            if let Some(err) = check_link_origin_for_thread(fencing_origin, &thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
+            if let Some(err) = check_thread_not_archived(&thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
+            if let Some(err) = check_handoff_mutation_lock(&thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
+            let Some(mut run) = ProjectionStore::get_run(tx, &run_id)? else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!("run {run_id} not found"),
+                });
+            };
+            if run.thread_id != thread_id {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!("run {run_id} does not belong to thread {thread_id}"),
+                });
+            }
+            let Some(ref schema) = run.output_schema else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!("run {run_id} does not declare an outputSchema"),
+                });
+            };
+            if let Err(error) = crate::run_output::validate_output_against_schema(schema, &output) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error,
+                });
+            }
+            run.structured_output = Some(output);
+            Ok(CommandDecision::Commit(CommandCommit {
+                command_id,
+                aggregate_kind: AggregateKind::Thread,
+                aggregate_id: thread_id.to_string(),
+                command_type,
+                events: vec![thread_event(
+                    &thread_id,
+                    OrchestrationEvent::RunUpdated { run },
+                )],
+                effects: Vec::new(),
                 notifications: Vec::new(),
             }))
         }
@@ -8513,8 +8684,17 @@ fn build_command(
                 task.has_pending_approval = pending
                     .iter()
                     .any(|r| r.kind != RuntimeRequestKind::UserInput);
-                task.updated_at = now;
+                task.updated_at = now.clone();
                 let parent_id = task.parent_thread_id.clone();
+                cancel_queued_question_wakes(
+                    tx,
+                    &parent_id,
+                    Some(&request_id),
+                    None,
+                    "delegated question already resolved",
+                    &now,
+                    &mut events,
+                )?;
                 events.push(thread_event(
                     &parent_id,
                     OrchestrationEvent::DelegatedTaskUpdated { task },
@@ -8675,8 +8855,17 @@ fn build_command(
                 task.has_pending_approval = pending
                     .iter()
                     .any(|r| r.kind != RuntimeRequestKind::UserInput);
-                task.updated_at = now;
+                task.updated_at = now.clone();
                 let parent_id = task.parent_thread_id.clone();
+                cancel_queued_question_wakes(
+                    tx,
+                    &parent_id,
+                    Some(&request_id),
+                    None,
+                    "delegated question dismissed",
+                    &now,
+                    &mut events,
+                )?;
                 events.push(thread_event(
                     &parent_id,
                     OrchestrationEvent::DelegatedTaskUpdated { task },
@@ -8875,6 +9064,8 @@ fn build_command(
                 usage: None,
                 queue_order: None,
                 follows_thread_selection: false,
+                output_schema: None,
+                structured_output: None,
             };
             let child_prompt_item = TurnItem::UserMessage {
                 id: TurnItemId::generate(),
@@ -9188,6 +9379,75 @@ fn build_command(
             )?;
             events.push(thread_event(&parent_thread_id,
                 OrchestrationEvent::DelegatedTaskUpdated { task }));
+            Ok(CommandDecision::Commit(CommandCommit {
+                command_id,
+                aggregate_kind: AggregateKind::Thread,
+                aggregate_id: parent_thread_id.to_string(),
+                command_type,
+                events,
+                effects: Vec::new(),
+                notifications: Vec::new(),
+            }))
+        }
+        OrchestrationCommand::DelegatedTaskAcknowledgeCompletion {
+            command_id,
+            task_id,
+        } => {
+            let Some(mut task) = ProjectionStore::get_delegated_task(tx, &task_id)? else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: task_id.to_string(),
+                    command_type,
+                    error: format!("delegated task {task_id} not found"),
+                });
+            };
+            let parent_thread_id = task.parent_thread_id.clone();
+            if let Some(parent_thread) = ProjectionStore::get_thread_shell(tx, &parent_thread_id)?
+                && let Some(err) = check_link_origin_for_thread(fencing_origin, &parent_thread)
+            {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: parent_thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
+            let mut events = Vec::new();
+            match task.completion_delivery.clone() {
+                Some(CompletionDelivery::Delivered { run_id }) => {
+                    task.completion_delivery = Some(CompletionDelivery::Acknowledged {
+                        observed_by_run_id: Some(run_id.clone()),
+                    });
+                    if task.work_state == DelegatedTaskWorkState::ResultAvailable {
+                        task.work_state = DelegatedTaskWorkState::Completed;
+                    }
+                    if task.observed_by_parent_run_id.is_none() {
+                        task.observed_by_parent_run_id = Some(run_id);
+                    }
+                    task.updated_at = now;
+                    ProjectionStore::dismiss_notifications_for_source(
+                        tx,
+                        &parent_thread_id,
+                        "delegated_task",
+                        task.task_id.as_str(),
+                    )?;
+                    events.push(thread_event(
+                        &parent_thread_id,
+                        OrchestrationEvent::DelegatedTaskUpdated { task },
+                    ));
+                }
+                Some(CompletionDelivery::Acknowledged { .. }) => {}
+                other => {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: parent_thread_id.to_string(),
+                        command_type,
+                        error: format!(
+                            "delegated task {task_id} completion is not delivered (state: {other:?})"
+                        ),
+                    });
+                }
+            }
             Ok(CommandDecision::Commit(CommandCommit {
                 command_id,
                 aggregate_kind: AggregateKind::Thread,
@@ -9555,11 +9815,108 @@ fn stop_delegated_task(
     task.has_pending_question = false;
     task.updated_at = now.clone();
     task.completed_at = Some(now.clone());
+    cancel_queued_question_wakes(
+        tx,
+        &task.parent_thread_id,
+        None,
+        Some(&task.task_id),
+        "delegated task cancelled",
+        now,
+        events,
+    )?;
     events.push(thread_event(
         &task.parent_thread_id,
         OrchestrationEvent::DelegatedTaskUpdated { task: task.clone() },
     ));
     Ok(())
+}
+
+/// Cancels queued, unstarted parent question-wake runs for a resolved child request
+/// or terminated delegated task, and dismisses any undelivered mailbox entries for them.
+fn cancel_queued_question_wakes(
+    tx: &Transaction<'_>,
+    parent_thread_id: &ThreadId,
+    request_id: Option<&cgear_contracts::RequestId>,
+    task_id: Option<&DelegatedTaskId>,
+    reason: &str,
+    now: &IsoDateTime,
+    events: &mut Vec<PendingEvent>,
+) -> Result<usize> {
+    if request_id.is_none() && task_id.is_none() {
+        return Ok(0);
+    }
+    if let Some(req_id) = request_id {
+        ProjectionStore::dismiss_notifications_for_source(
+            tx,
+            parent_thread_id,
+            "delegated_question",
+            req_id.as_str(),
+        )?;
+    }
+    if let Some(tid) = task_id {
+        tx.execute(
+            "UPDATE notification_mailbox SET status = 'dismissed'
+             WHERE thread_id = ?1 AND source_kind = 'delegated_question'
+               AND status IN ('pending', 'claimed')
+               AND json_extract(payload_json, '$.taskId') = ?2",
+            params![parent_thread_id.as_str(), tid.as_str()],
+        )?;
+    }
+    let active_run_id = ProjectionStore::get_thread_shell(tx, parent_thread_id)?
+        .and_then(|t| t.active_run_id);
+    let run_ids: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT DISTINCT r.id FROM runs r
+             JOIN turn_items i ON i.run_id = r.id AND i.thread_id = r.thread_id
+             WHERE r.thread_id = ?1
+               AND r.status = 'queued'
+               AND r.started_at IS NULL
+               AND r.id IS NOT ?2
+               AND r.created_by = 'agent'
+               AND r.creation_source = 'server'
+               AND i.item_type = 'user_message'
+               AND json_extract(i.payload_json, '$.notification.kind') = 'delegated_question'
+               AND (?3 IS NULL OR json_extract(i.payload_json, '$.notification.requestId') = ?3)
+               AND (?4 IS NULL OR json_extract(i.payload_json, '$.notification.taskId') = ?4)
+               AND NOT EXISTS (
+                 SELECT 1 FROM effect_outbox e
+                 WHERE e.thread_id = r.thread_id
+                   AND e.effect_type = 'startTurn'
+                   AND e.status != 'failed'
+                   AND json_extract(e.payload_json, '$.runId') = r.id
+               )",
+        )?;
+        stmt.query_map(
+            params![
+                parent_thread_id.as_str(),
+                active_run_id.as_ref().map(RunId::as_str),
+                request_id.map(cgear_contracts::RequestId::as_str),
+                task_id.map(DelegatedTaskId::as_str),
+            ],
+            |row| row.get(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut cancelled = 0usize;
+    for raw_id in run_ids {
+        let rid = RunId::new(raw_id);
+        let Some(mut run) = ProjectionStore::get_run(tx, &rid)? else {
+            continue;
+        };
+        if run.status != RunStatus::Queued || run.started_at.is_some() {
+            continue;
+        }
+        run.status = RunStatus::Cancelled;
+        run.completed_at = Some(now.clone());
+        run.queue_order = None;
+        run.error = Some(reason.to_owned());
+        events.push(thread_event(
+            parent_thread_id,
+            OrchestrationEvent::RunUpdated { run },
+        ));
+        cancelled += 1;
+    }
+    Ok(cancelled)
 }
 
 fn queued_run_model_selection(thread: &ThreadShell, run: &RunRecord) -> ModelSelection {

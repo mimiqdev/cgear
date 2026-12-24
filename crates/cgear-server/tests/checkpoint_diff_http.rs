@@ -224,6 +224,7 @@ async fn create_shared_thread(
             worktree_repositories: Vec::new(),
             workspace_mode: Some(WorkspaceMode::Shared),
             link_origin: None,
+            output_schema: None,
         })
         .send()
         .await?;
@@ -279,6 +280,8 @@ fn seed_turn(
             usage: None,
             queue_order: None,
             follows_thread_selection: false,
+            output_schema: None,
+            structured_output: None,
         },
     )?;
     if let Some(checkpoint) = checkpoint {

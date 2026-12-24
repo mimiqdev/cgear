@@ -366,6 +366,7 @@ async fn end_to_end_turn_streams_snapshots_deltas_and_mcp_env() {
             worktree_repositories: Vec::new(),
             workspace_mode: None,
             link_origin: None,
+            output_schema: None,
         })
         .await
         .unwrap();
@@ -392,6 +393,7 @@ async fn end_to_end_turn_streams_snapshots_deltas_and_mcp_env() {
             model_selection: None,
             queue_if_running: false,
             attachments: Vec::new(),
+            output_schema: None,
         })
         .await
         .unwrap();
@@ -517,6 +519,7 @@ async fn idempotent_command_and_single_approval_consumption() {
         worktree_repositories: Vec::new(),
         workspace_mode: None,
         link_origin: None,
+        output_schema: None,
     })
     .await
     .unwrap();
@@ -535,6 +538,7 @@ async fn idempotent_command_and_single_approval_consumption() {
         model_selection: None,
         queue_if_running: false,
         attachments: Vec::new(),
+        output_schema: None,
     };
     let r1 = orch.dispatch(send_cmd.clone()).await.unwrap();
     let r2 = orch.dispatch(send_cmd).await.unwrap();
@@ -657,6 +661,7 @@ async fn delegation_wakes_parent_and_startup_recovery_marks_interrupted() {
         worktree_repositories: Vec::new(),
         workspace_mode: None,
         link_origin: None,
+        output_schema: None,
     })
     .await
     .unwrap();
@@ -680,6 +685,7 @@ async fn delegation_wakes_parent_and_startup_recovery_marks_interrupted() {
         model_selection: None,
         queue_if_running: false,
         attachments: Vec::new(),
+        output_schema: None,
     })
     .await
     .unwrap();
@@ -769,6 +775,7 @@ async fn delegation_wakes_parent_and_startup_recovery_marks_interrupted() {
         model_selection: None,
         queue_if_running: false,
         attachments: Vec::new(),
+        output_schema: None,
     })
     .await
     .unwrap();
@@ -849,6 +856,7 @@ async fn thread_update_pin_fork_and_run_attachments() {
             worktree_repositories: Vec::new(),
             workspace_mode: None,
             link_origin: None,
+            output_schema: None,
         })
         .await
         .unwrap();
@@ -935,6 +943,7 @@ async fn thread_update_pin_fork_and_run_attachments() {
             model_selection: None,
             queue_if_running: false,
             attachments: vec![attachment.clone()],
+            output_schema: None,
         })
         .await
         .unwrap();
@@ -962,6 +971,7 @@ async fn thread_update_pin_fork_and_run_attachments() {
             model_selection: None,
             queue_if_running: false,
             attachments: Vec::new(),
+            output_schema: None,
         })
         .await
         .unwrap();

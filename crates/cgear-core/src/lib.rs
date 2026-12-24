@@ -5,6 +5,7 @@ pub mod orchestrator;
 pub mod peer_store;
 pub mod persistence;
 pub mod projection;
+pub mod run_output;
 pub mod settings_store;
 pub mod streams;
 mod thread_search;
@@ -37,6 +38,10 @@ pub use projection::{
     OLDER_THREAD_HISTORY_POLICY, ProjectionStore, ProviderSessionRecord, RestartRecoveryState,
     ShellSnapshotData, StoredEvent, StoredOutboxEffect, THREAD_HISTORY_MAX_RAW_TURNS,
     ThreadHistoryPagePolicy,
+};
+pub use run_output::{
+    MAX_OUTPUT_SCHEMA_BYTES, output_instructions, validate_output_against_schema,
+    validate_output_schema,
 };
 pub use settings_store::SettingsStore;
 pub use streams::{

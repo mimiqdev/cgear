@@ -846,7 +846,8 @@ impl ProjectionStore {
             "SELECT id, thread_id, ordinal, status, provider_instance_id, model_selection_json,
                     runtime_mode, interaction_mode, created_by, creation_source,
                     parent_run_id, delegated_task_id, requested_at, started_at, completed_at, error,
-                    attachments_json, usage_json, queue_order, follows_thread_selection
+                    attachments_json, usage_json, queue_order, follows_thread_selection,
+                    output_schema_json, structured_output_json
              FROM runs WHERE thread_id = ?1 ORDER BY ordinal ASC",
         )?;
         let rows = stmt.query_map([thread_id.as_str()], map_run_row)?;
@@ -862,7 +863,8 @@ impl ProjectionStore {
             "SELECT id, thread_id, ordinal, status, provider_instance_id, model_selection_json,
                     runtime_mode, interaction_mode, created_by, creation_source,
                     parent_run_id, delegated_task_id, requested_at, started_at, completed_at, error,
-                    attachments_json, usage_json, queue_order, follows_thread_selection
+                    attachments_json, usage_json, queue_order, follows_thread_selection,
+                    output_schema_json, structured_output_json
              FROM runs WHERE status IN ('queued', 'running') ORDER BY requested_at ASC",
         )?;
         let rows = stmt.query_map([], map_run_row)?;
@@ -878,7 +880,8 @@ impl ProjectionStore {
             "SELECT id, thread_id, ordinal, status, provider_instance_id, model_selection_json,
                     runtime_mode, interaction_mode, created_by, creation_source,
                     parent_run_id, delegated_task_id, requested_at, started_at, completed_at, error,
-                    attachments_json, usage_json, queue_order, follows_thread_selection
+                    attachments_json, usage_json, queue_order, follows_thread_selection,
+                    output_schema_json, structured_output_json
              FROM runs WHERE id = ?1",
             [run_id.as_str()],
             map_run_row,
@@ -904,14 +907,25 @@ impl ProjectionStore {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
+        let output_schema_json = run
+            .output_schema
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let structured_output_json = run
+            .structured_output
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
 
         tx.execute(
             "INSERT INTO runs (
                 id, thread_id, ordinal, status, provider_instance_id, model_selection_json,
                 runtime_mode, interaction_mode, created_by, creation_source,
                 parent_run_id, delegated_task_id, requested_at, started_at, completed_at, error,
-                attachments_json, usage_json, queue_order, follows_thread_selection
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+                attachments_json, usage_json, queue_order, follows_thread_selection,
+                output_schema_json, structured_output_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
              ON CONFLICT(id) DO UPDATE SET
                 status = excluded.status,
                 provider_instance_id = excluded.provider_instance_id,
@@ -924,7 +938,9 @@ impl ProjectionStore {
                 attachments_json = excluded.attachments_json,
                 usage_json = excluded.usage_json,
                 queue_order = excluded.queue_order,
-                follows_thread_selection = excluded.follows_thread_selection",
+                follows_thread_selection = excluded.follows_thread_selection,
+                output_schema_json = excluded.output_schema_json,
+                structured_output_json = excluded.structured_output_json",
             params![
                 run.id.as_str(),
                 run.thread_id.as_str(),
@@ -946,6 +962,8 @@ impl ProjectionStore {
                 usage_json,
                 run.queue_order,
                 run.follows_thread_selection as i64,
+                output_schema_json,
+                structured_output_json,
             ],
         )?;
         Ok(())
@@ -2835,6 +2853,16 @@ fn map_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         .map_err(|error| from_sql_err(error.into()))?;
     let queue_order: Option<i64> = row.get(18)?;
     let follows_thread_selection: bool = row.get::<_, i64>(19)? != 0;
+    let output_schema_json: Option<String> = row.get(20)?;
+    let output_schema = output_schema_json
+        .map(|raw| serde_json::from_str(&raw))
+        .transpose()
+        .map_err(|error| from_sql_err(error.into()))?;
+    let structured_output_json: Option<String> = row.get(21)?;
+    let structured_output = structured_output_json
+        .map(|raw| serde_json::from_str(&raw))
+        .transpose()
+        .map_err(|error| from_sql_err(error.into()))?;
 
     Ok(RunRecord {
         id: RunId::new(row.get::<_, String>(0)?),
@@ -2857,6 +2885,8 @@ fn map_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         usage,
         queue_order,
         follows_thread_selection,
+        output_schema,
+        structured_output,
     })
 }
 

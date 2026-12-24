@@ -238,6 +238,7 @@ async fn create_worktree_thread(
             worktree_repositories: Vec::new(),
             workspace_mode: Some(WorkspaceMode::Worktree),
             link_origin: None,
+            output_schema: None,
         })
         .send()
         .await?;
@@ -626,6 +627,8 @@ async fn workspace_vcs_checkpoint_fs_and_pty() -> Result<()> {
                 usage: None,
                 queue_order: None,
                 follows_thread_selection: false,
+                output_schema: None,
+                structured_output: None,
             },
         )?;
         ProjectionStore::upsert_checkpoint(
@@ -1090,6 +1093,7 @@ async fn peer_link_fencing_relay_delegation_and_handoff() -> Result<()> {
             model_selection: None,
             queue_if_running: false,
             attachments: Vec::new(),
+            output_schema: None,
         })
         .send()
         .await?
@@ -1383,6 +1387,7 @@ async fn peer_link_fencing_relay_delegation_and_handoff() -> Result<()> {
             model_selection: None,
             queue_if_running: false,
             attachments: Vec::new(),
+            output_schema: None,
         })
         .send()
         .await?
@@ -2426,6 +2431,7 @@ async fn dual_loopback_workspace_handoff_and_failure_boundaries() -> Result<()> 
             model_selection: None,
             queue_if_running: false,
             attachments: Vec::new(),
+            output_schema: None,
         })
         .send()
         .await?
@@ -2473,6 +2479,7 @@ async fn dual_loopback_workspace_handoff_and_failure_boundaries() -> Result<()> 
             model_selection: None,
             queue_if_running: false,
             attachments: Vec::new(),
+            output_schema: None,
         })
         .send()
         .await?

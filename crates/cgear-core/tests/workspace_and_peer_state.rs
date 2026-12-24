@@ -386,6 +386,7 @@ async fn worktree_thread_binds_workspace_and_passes_root_path_to_provider() {
             worktree_repositories: Vec::new(),
             workspace_mode: Some(WorkspaceMode::Worktree),
             link_origin: None,
+            output_schema: None,
         })
         .await
         .unwrap();
@@ -495,6 +496,7 @@ async fn checkpoint_capture_and_safe_rollback() {
         worktree_repositories: Vec::new(),
         workspace_mode: None,
         link_origin: None,
+        output_schema: None,
     })
     .await
     .unwrap();
@@ -510,6 +512,7 @@ async fn checkpoint_capture_and_safe_rollback() {
         model_selection: None,
         queue_if_running: false,
         attachments: Vec::new(),
+        output_schema: None,
     })
     .await
     .unwrap();
@@ -624,6 +627,7 @@ async fn checkpoint_capture_and_safe_rollback() {
         model_selection: None,
         queue_if_running: false,
         attachments: Vec::new(),
+        output_schema: None,
     })
     .await
     .unwrap();
@@ -695,6 +699,7 @@ async fn fenced_link_origin_blocks_projects_and_cross_origin_and_stamps_children
         worktree_repositories: Vec::new(),
         workspace_mode: None,
         link_origin: None,
+        output_schema: None,
     })
     .await
     .unwrap();
@@ -797,6 +802,7 @@ async fn fenced_link_origin_blocks_projects_and_cross_origin_and_stamps_children
                 workspace_mode: None,
                 // Attempt to spoof None origin; fencing must overwrite it.
                 link_origin: None,
+                output_schema: None,
             },
             RuntimeMode::Auto,
             Some(fenced_a.clone()),
@@ -916,6 +922,7 @@ async fn thread_handoff_state_machine_and_handback() {
             worktree_repositories: Vec::new(),
             workspace_mode: Some(WorkspaceMode::Worktree),
             link_origin: None,
+            output_schema: None,
         })
         .await
         .unwrap();
@@ -940,6 +947,7 @@ async fn thread_handoff_state_machine_and_handback() {
             model_selection: None,
             queue_if_running: false,
             attachments: Vec::new(),
+            output_schema: None,
         })
         .await
         .unwrap();
@@ -1086,6 +1094,7 @@ async fn thread_handoff_state_machine_and_handback() {
             model_selection: None,
             queue_if_running: false,
             attachments: Vec::new(),
+            output_schema: None,
         })
         .await
         .unwrap();
@@ -1173,6 +1182,7 @@ async fn thread_handoff_state_machine_and_handback() {
             model_selection: None,
             queue_if_running: false,
             attachments: Vec::new(),
+            output_schema: None,
         })
         .await
         .unwrap();
@@ -1308,6 +1318,7 @@ async fn explicit_repositories_never_fall_back_to_a_shared_or_single_checkout() 
             worktree_repositories: (0..count).map(|i| format!("packages/{i}")).collect(),
             workspace_mode: Some(mode),
             link_origin: None,
+            output_schema: None,
         };
         let receipt = orch.dispatch(command.clone()).await.unwrap();
         assert_eq!(receipt.status, CommandReceiptStatus::Rejected);
@@ -1344,6 +1355,7 @@ async fn slow_pr_lookup_does_not_block_dispatch_or_bind_an_unrelated_checkout() 
         worktree_repositories: Vec::new(),
         workspace_mode: Some(WorkspaceMode::Worktree),
         link_origin: None,
+        output_schema: None,
     };
     let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
         tokio::join!(orch.dispatch(command.clone()), async {

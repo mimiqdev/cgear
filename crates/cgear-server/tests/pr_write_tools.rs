@@ -146,6 +146,7 @@ async fn setup_thread(
             worktree_repositories: Vec::new(),
             workspace_mode: Some(WorkspaceMode::Shared),
             link_origin,
+            output_schema: None,
         })
         .await
         .expect("thread create");
@@ -654,6 +655,7 @@ async fn pr_list_update_respond_review_merge_and_ci_tools() {
             worktree_repositories: Vec::new(),
             workspace_mode: Some(WorkspaceMode::Shared),
             link_origin: None,
+            output_schema: None,
         })
         .await
         .expect("create close thread");

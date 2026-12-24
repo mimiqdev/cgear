@@ -1066,6 +1066,8 @@ export interface RunRecord {
   usage?: TokenUsage;
   queueOrder?: number;
   followsThreadSelection?: boolean;
+  outputSchema?: unknown;
+  structuredOutput?: unknown;
 }
 
 export type DelegatedNotification =
@@ -1291,6 +1293,7 @@ export type OrchestrationCommand =
       worktreeRepositories?: string[];
       workspaceMode?: WorkspaceMode;
       linkOrigin?: LinkOrigin;
+      outputSchema?: unknown;
     }
   | {
       type: "threadUpdate";
@@ -1391,6 +1394,14 @@ export type OrchestrationCommand =
       modelSelection?: ModelSelection;
       queueIfRunning?: boolean;
       attachments?: ChatAttachment[];
+      outputSchema?: unknown;
+    }
+  | {
+      type: "runSubmitOutput";
+      commandId: CommandId;
+      threadId: ThreadId;
+      runId: RunId;
+      output: unknown;
     }
   | {
       type: "runSteer";
@@ -1505,6 +1516,11 @@ export type OrchestrationCommand =
       type: "delegatedTaskDisposeNotification";
       commandId: CommandId;
       parentThreadId: ThreadId;
+      taskId: DelegatedTaskId;
+    }
+  | {
+      type: "delegatedTaskAcknowledgeCompletion";
+      commandId: CommandId;
       taskId: DelegatedTaskId;
     }
   | {

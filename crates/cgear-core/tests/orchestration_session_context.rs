@@ -81,6 +81,7 @@ async fn create_thread(
             worktree_repositories: Vec::new(),
             workspace_mode: None,
             link_origin: None,
+            output_schema: None,
         })
         .await
         .expect("thread create");
@@ -107,6 +108,7 @@ async fn send_message(
             model_selection: selection,
             queue_if_running: true,
             attachments: Vec::new(),
+            output_schema: None,
         })
         .await
         .expect("send message");

@@ -872,6 +872,7 @@ impl OrchestratorMcpService {
                 model_selection: None,
                 queue_if_running: true,
                 attachments: Vec::new(),
+                output_schema: None,
             };
             let forward = PeerForwardHeaders {
                 mode_limit: narrow_runtime_mode(
