@@ -21,7 +21,13 @@ import {
   View,
   WebView,
 } from "nsh";
-import { Dialog } from "nsh/base";
+import {
+  DataTable,
+  Dialog,
+  type DataTableClasses,
+  type DataTableColumn,
+  type DataTableSort,
+} from "nsh/base";
 import {
   Alert,
   AlertDescription,
@@ -222,6 +228,86 @@ export interface ParsedDelimitedTable {
   readonly truncated: boolean;
 }
 
+export interface DelimitedDataTableModel {
+  readonly columns: DataTableColumn[];
+  readonly data: Record<string, string>[];
+}
+
+export const DELIMITED_TABLE_CLASSES: DataTableClasses = {
+  root: "border-0 bg-background",
+  header: "border-b border-border/70 bg-muted/60",
+  headerCell: "border-r border-border/40 px-2.5 font-mono text-xs font-semibold text-foreground",
+  headerCellSorted: "bg-accent/50",
+  headerCellSelected: "bg-accent/40",
+  row: "border-b border-border/40",
+  rowOdd: "bg-muted/20",
+  rowHover: "bg-muted/40",
+  rowSelected: "bg-primary/10",
+  cell: "border-r border-border/30 px-2.5 font-mono text-xs text-foreground",
+  cellSelected: "bg-primary/15",
+  rowHeader:
+    "border-r border-border/40 bg-muted/30 font-mono text-[11px] tabular-nums text-muted-foreground/80",
+  rowHeaderHighlighted: "bg-accent/60 text-foreground",
+  rowHeaderCorner: "border-r border-border/40 bg-muted/60",
+};
+
+function compareDelimitedCells(a: string, b: string): number {
+  const ta = a.trim();
+  const tb = b.trim();
+  if (ta === tb) return 0;
+  if (ta === "") return 1;
+  if (tb === "") return -1;
+  const na = Number(ta);
+  const nb = Number(tb);
+  if (Number.isFinite(na) && Number.isFinite(nb)) {
+    return na - nb;
+  }
+  return ta.localeCompare(tb, undefined, { numeric: true, sensitivity: "base" });
+}
+
+export function buildDelimitedDataTable(
+  table: ParsedDelimitedTable,
+  sort: DataTableSort | null = null,
+): DelimitedDataTableModel {
+  let colCount = table.headers.length;
+  for (const row of table.rows) {
+    if (row.length > colCount) colCount = row.length;
+  }
+  if (colCount === 0) {
+    return { columns: [], data: [] };
+  }
+
+  const columns: DataTableColumn[] = [];
+  for (let i = 0; i < colCount; i += 1) {
+    const header = i < table.headers.length ? table.headers[i]! : `Column ${i + 1}`;
+    columns.push({
+      key: `c${i}`,
+      title: header === "" ? `Column ${i + 1}` : header,
+      width: 140,
+      minWidth: 64,
+      maxWidth: 640,
+      sortable: true,
+      resizable: true,
+    });
+  }
+
+  const data: Record<string, string>[] = table.rows.map((row) => {
+    const record: Record<string, string> = {};
+    for (let i = 0; i < colCount; i += 1) {
+      record[`c${i}`] = row[i] ?? "";
+    }
+    return record;
+  });
+
+  if (sort !== null && columns.some((col) => col.key === sort.key)) {
+    const key = sort.key;
+    const factor = sort.direction === "descending" ? -1 : 1;
+    data.sort((a, b) => compareDelimitedCells(a[key] ?? "", b[key] ?? "") * factor);
+  }
+
+  return { columns, data };
+}
+
 export function parseDelimitedRows(
   text: string,
   delimiter: "," | "\t",
@@ -397,6 +483,7 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
     error: string | null;
   } | null>(null);
   const tableMode = signal<"table" | "raw">("table");
+  const tableSort = signal<DataTableSort | null>(null);
   const mediaDataUri = signal<{ key: string; url: string } | null>(null);
 
   let scrollRef: ScrollRef | undefined;
@@ -420,6 +507,7 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
     naturalSize.set(null);
     copyState.set("idle");
     tableMode.set("table");
+    tableSort.set(null);
     clearCopyTimer();
     scrollRef?.zoomTo({ scale: IMAGE_PREVIEW_MIN_ZOOM, animated: false });
     scrollRef?.scrollTo({ x: 0, y: 0, animated: false });
@@ -603,6 +691,12 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
       item.name.toLowerCase().endsWith(".tsv") ||
       (item.mimeType ?? "").toLowerCase().includes("tab-separated-values");
     return parseDelimitedRows(text.text, isTsv ? "\t" : ",");
+  });
+
+  const delimitedDataTable = computed(() => {
+    const table = delimitedTable();
+    if (table === null) return null;
+    return buildDelimitedDataTable(table, tableSort());
   });
 
   const imageUnavailable = computed(() => {
@@ -1224,58 +1318,37 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
                         </Scroll>
                       }
                     >
-                      <Scroll
+                      <View
+                        class="flex-col"
                         style={{
                           width: viewportSize().width,
                           height: viewportSize().height - (activeTextState()?.truncated ? 28 : 0),
                         }}
-                        contentClass="p-2"
-                        testID="attachment-preview-table-scroll"
                       >
-                        <View class="min-w-full gap-0 rounded-md border border-border/60">
-                          <View class="flex-row border-b border-border/70 bg-muted/60">
-                            <Each of={delimitedTable()!.headers} key={(_, i) => `h-${i}`}>
-                              {(header) => (
-                                <View
-                                  class="border-r border-border/40 px-2.5 py-1.5"
-                                  style={{ minWidth: 120 }}
-                                >
-                                  <Text class="truncate font-mono text-xs font-semibold text-foreground">
-                                    {header()}
-                                  </Text>
-                                </View>
-                              )}
-                            </Each>
-                          </View>
-                          <Each of={delimitedTable()!.rows} key={(_, i) => `r-${i}`}>
-                            {(row, rowIndex) => (
-                              <View
-                                class="flex-row border-b border-border/40"
-                                classList={{ "bg-muted/20": rowIndex() % 2 === 1 }}
-                              >
-                                <Each of={row()} key={(_, ci) => `c-${ci}`}>
-                                  {(cell) => (
-                                    <View
-                                      class="border-r border-border/30 px-2.5 py-1"
-                                      style={{ minWidth: 120 }}
-                                      selectable
-                                    >
-                                      <Text class="font-mono text-xs text-foreground">
-                                        {cell()}
-                                      </Text>
-                                    </View>
-                                  )}
-                                </Each>
-                              </View>
-                            )}
-                          </Each>
-                        </View>
+                        <DataTable
+                          testID="attachment-preview-table-scroll"
+                          accessibilityLabel={`${item().name} table`}
+                          columns={delimitedDataTable()?.columns ?? []}
+                          data={delimitedDataTable()?.data ?? []}
+                          sort={tableSort()}
+                          onSortChange={({ sort }) => tableSort.set(sort)}
+                          rowHeader
+                          stripe
+                          resizableColumns
+                          cellSelectable
+                          cellRangeSelectable
+                          fontSize={12}
+                          rowHeight={26}
+                          headerHeight={28}
+                          classes={DELIMITED_TABLE_CLASSES}
+                          class="flex-1 min-h-0 w-full"
+                        />
                         <If when={delimitedTable()!.truncated}>
-                          <Text class="px-2 pt-2 text-xs text-muted-foreground">
+                          <Text class="shrink-0 border-t border-border/50 px-3 py-1.5 text-xs text-muted-foreground">
                             {`Showing first ${MAX_TABLE_PREVIEW_ROWS} rows. Switch to Raw or download to view all data.`}
                           </Text>
                         </If>
-                      </Scroll>
+                      </View>
                     </If>
                   </View>
                 </If>

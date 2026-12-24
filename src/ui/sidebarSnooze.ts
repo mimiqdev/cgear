@@ -452,6 +452,44 @@ export function resolveCustomSnooze(input: CustomSnoozeInput, now: Date): string
   return result.ok ? result.snoozedUntil : null;
 }
 
+/** Extracts an ISO `"YYYY-MM-DD"` date string from an NSH `DatePickerValue`. */
+export function extractDatePickerDate(value: unknown): string {
+  if (typeof value === "string") {
+    const match = /^(\d{4}-\d{2}-\d{2})/.exec(value.trim());
+    return match ? match[1]! : "";
+  }
+  return "";
+}
+
+/** Normalizes an NSH `TimeField` string (`"HH:MM"` or `"HH:MM:SS"`) to `"HH:MM"`. */
+export function normalizeTimeFieldValue(value: string): string {
+  const match = /^(\d{2}:\d{2})/.exec(value.trim());
+  return match ? match[1]! : "";
+}
+
+/** Formats an ISO `"YYYY-MM-DD"` date for the `DatePicker` trigger button. */
+export function formatSnoozeDateTriggerLabel(dateText: string, locale?: string): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateText.trim());
+  if (!match) return "Pick a date";
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const parsed = new Date(year, month - 1, day, 12, 0, 0);
+  if (!Number.isFinite(parsed.getTime()) || localSnoozeDate(parsed) !== dateText.trim()) {
+    return dateText.trim();
+  }
+  try {
+    return parsed.toLocaleDateString(locale, {
+      weekday: "short",
+      month: "short",
+      day: "numeric",
+      year: "numeric",
+    });
+  } catch {
+    return dateText.trim();
+  }
+}
+
 export function snoozeWakeLabel(snoozedUntil: string, nowMs: number): string {
   if (isIndefiniteSnooze(snoozedUntil)) return "∞";
   const wakeMs = parseFiniteIso(snoozedUntil);
