@@ -27,15 +27,12 @@ import type {
 } from "../contracts";
 import type { ClientRegistry, EnvironmentStore } from "../runtime";
 import { ApprovalBar } from "./ApprovalBar";
-import { PendingAssistantCitationsBar } from "./AssistantCitation";
 import {
-  resolveAssistantCitationSourceStatus,
   serializeAssistantCitation,
-  withAssistantCitationComment,
   type AssistantCitation,
   type AssistantCitationJumpRequest,
 } from "./assistantCitations";
-import { ChatComposer } from "./ChatComposer";
+import { ChatComposer, type CitationInsertRequest } from "./ChatComposer";
 import { SubagentStatusBar } from "./SubagentStatusBar";
 import { Timeline } from "./Timeline";
 import { UiIcon, type IconName } from "./icons";
@@ -940,13 +937,12 @@ export function SideThreadPane(props: SideThreadPaneProps) {
   const deleteConfirmOpen = signal(false);
   const deleting = signal(false);
   const sideChatError = signal<string | null>(null);
-  const sideCitations = signal<AssistantCitation[]>([]);
-  const sideCitationEditorIndex = signal<number | null>(null);
-  const sideCitationAnchorBounds = signal<Bounds | null>(null);
-  const sideFreshCitationIndex = signal<number | null>(null);
+  const sideCitationEditorOpen = signal(false);
+  const sideCitationInsertRequest = signal<CitationInsertRequest | null>(null);
   const sideComposerSendNonce = signal(0);
   const sideRequestedCitation = signal<AssistantCitationJumpRequest | null>(null);
   let sideCitationActivation = 0;
+  let sideCitationInsertNonce = 0;
   let lastSeededDraftKey = "";
   let lastSeededCitationKey = "";
 
@@ -954,24 +950,13 @@ export function SideThreadPane(props: SideThreadPaneProps) {
     citation: AssistantCitation,
     options?: { openComment?: boolean; sourceBounds?: Bounds },
   ) => {
-    const serialized = serializeAssistantCitation(citation);
-    let targetIdx = 0;
-    let insertedNew = false;
-    sideCitations.update((prev) => {
-      const dupIdx = prev.findIndex((entry) => serializeAssistantCitation(entry) === serialized);
-      if (dupIdx !== -1) {
-        targetIdx = dupIdx;
-        return prev;
-      }
-      targetIdx = prev.length;
-      insertedNew = true;
-      return [...prev, citation];
+    sideCitationInsertNonce += 1;
+    sideCitationInsertRequest.set({
+      citation,
+      ...(options?.openComment !== undefined ? { openComment: options.openComment } : {}),
+      ...(options?.sourceBounds !== undefined ? { sourceBounds: options.sourceBounds } : {}),
+      nonce: sideCitationInsertNonce,
     });
-    if (options?.openComment === true) {
-      sideFreshCitationIndex.set(insertedNew ? targetIdx : null);
-      sideCitationAnchorBounds.set(options.sourceBounds ?? null);
-      sideCitationEditorIndex.set(targetIdx);
-    }
   };
 
   effect(() => {
@@ -993,7 +978,12 @@ export function SideThreadPane(props: SideThreadPaneProps) {
       const citKey = `${envId}:${subId}:${serializeAssistantCitation(initialCitation)}`;
       if (citKey !== lastSeededCitationKey) {
         lastSeededCitationKey = citKey;
-        addSideCitation(initialCitation);
+        const link = `${serializeAssistantCitation(initialCitation)} `;
+        if (props.registry.getDraft(envId, subId) === "") {
+          props.registry.setDraft(envId, subId, link);
+        } else {
+          addSideCitation(initialCitation);
+        }
       }
       props.onInitialDraftConsumed?.();
     } else if (initialDraft !== null && initialDraft !== "") {
@@ -1006,20 +996,6 @@ export function SideThreadPane(props: SideThreadPaneProps) {
     if (shell === null || isSideChatUnused(shell)) return;
     props.onAddToParentChat?.(shell);
   };
-
-  const sideCitationStatuses = computed(() => {
-    const statuses: Record<string, ReturnType<typeof resolveAssistantCitationSourceStatus>> = {};
-    for (const citation of sideCitations()) {
-      const targetStore = props.registry.getStore(citation.environmentId) ?? store();
-      const detail = targetStore?.getThreadDetail(citation.threadId) ?? null;
-      statuses[serializeAssistantCitation(citation)] = resolveAssistantCitationSourceStatus(
-        citation,
-        detail?.items ?? [],
-        detail?.hasEarlierItems === true,
-      );
-    }
-    return statuses;
-  });
 
   const confirmDeleteSideChat = async () => {
     const envId = environmentId();
@@ -1246,7 +1222,7 @@ export function SideThreadPane(props: SideThreadPaneProps) {
         threadId={subagentId()}
         embedded
         onOpenFile={props.onOpenFile}
-        citationEditorOpen={sideCitationEditorIndex() !== null}
+        citationEditorOpen={sideCitationEditorOpen()}
         onQuoteCitation={addSideCitation}
         requestedCitation={sideRequestedCitation()}
         onClearRequestedCitation={() => sideRequestedCitation.set(null)}
@@ -1261,76 +1237,17 @@ export function SideThreadPane(props: SideThreadPaneProps) {
         <StatusStrip state={state} />
       </If>
       <ApprovalBar registry={props.registry} threadId={subagentId()} />
-      <If when={sideCitations().length > 0}>
-        <PendingAssistantCitationsBar
-          citations={sideCitations()}
-          sourceStatuses={sideCitationStatuses()}
-          activeEditorIndex={sideCitationEditorIndex()}
-          activeEditorAnchorBounds={sideCitationAnchorBounds()}
-          removeOnCancelIndex={sideFreshCitationIndex()}
-          onActiveEditorIndexChange={(idx) => {
-            sideCitationEditorIndex.set(idx);
-            if (idx === null || idx !== sideFreshCitationIndex()) {
-              sideCitationAnchorBounds.set(null);
-            }
-            if (idx !== sideFreshCitationIndex()) sideFreshCitationIndex.set(null);
-          }}
-          onJumpToSource={(citation) => {
-            if (citation.threadId === subagentId()) {
-              sideCitationActivation += 1;
-              sideRequestedCitation.set({ citation, activation: sideCitationActivation });
-            }
-          }}
-          onSaveComment={(index, comment) => {
-            if (sideFreshCitationIndex() === index) sideFreshCitationIndex.set(null);
-            sideCitationAnchorBounds.set(null);
-            sideCitations.update((prev) => {
-              const target = prev[index];
-              if (target === undefined) return prev;
-              const next = prev.slice();
-              next[index] = withAssistantCitationComment(target, comment);
-              return next;
-            });
-          }}
-          onSaveAndSendComment={(index, comment) => {
-            if (sideFreshCitationIndex() === index) sideFreshCitationIndex.set(null);
-            sideCitationAnchorBounds.set(null);
-            sideCitations.update((prev) => {
-              const target = prev[index];
-              if (target === undefined) return prev;
-              const next = prev.slice();
-              next[index] = withAssistantCitationComment(target, comment);
-              return next;
-            });
-            sideCitationEditorIndex.set(null);
-            sideComposerSendNonce.update((n) => n + 1);
-          }}
-          onRemove={(index) => {
-            sideCitations.update((prev) => prev.filter((_, idx) => idx !== index));
-            const openIdx = sideCitationEditorIndex();
-            if (openIdx === index) {
-              sideCitationEditorIndex.set(null);
-              sideCitationAnchorBounds.set(null);
-            } else if (openIdx !== null && openIdx > index) {
-              sideCitationEditorIndex.set(openIdx - 1);
-            }
-            const freshIdx = sideFreshCitationIndex();
-            if (freshIdx === index) sideFreshCitationIndex.set(null);
-            else if (freshIdx !== null && freshIdx > index) sideFreshCitationIndex.set(freshIdx - 1);
-          }}
-        />
-      </If>
       <ChatComposer
         registry={props.registry}
         threadId={subagentId()}
         embedded
-        pendingCitations={sideCitations()}
-        onCitationsConsumed={(consumed) => {
-          const consumedSet = new Set(consumed.map(serializeAssistantCitation));
-          sideCitations.update((prev) =>
-            prev.filter((entry) => !consumedSet.has(serializeAssistantCitation(entry))),
-          );
-          sideCitationEditorIndex.set(null);
+        citationInsertRequest={sideCitationInsertRequest()}
+        onCitationEditorOpenChange={(open) => sideCitationEditorOpen.set(open)}
+        onJumpToCitation={(citation) => {
+          if (citation.threadId === subagentId()) {
+            sideCitationActivation += 1;
+            sideRequestedCitation.set({ citation, activation: sideCitationActivation });
+          }
         }}
         sendRequestNonce={sideComposerSendNonce()}
       />

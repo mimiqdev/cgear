@@ -1,7 +1,20 @@
 import { FileQuoteLinks } from "./FileQuoteLinks";
-import type { InputRef, ScrollRef } from "nsh";
+import type { Bounds, ScrollRef } from "nsh";
 import { cleanup, computed, effect, Image, keymap, Picker, Scroll, signal, Text, untracked, View } from "nsh";
-import { Input } from "nsh/base";
+import {
+  Input,
+  RichEditor,
+  RichEditorPlugin,
+  command,
+  createRichEditor,
+  deleteRange,
+  keymap as richKeymap,
+  setNodeAttribute,
+  setTextSelection,
+  type RichEditorRef,
+  type RichNodeJSON,
+  type RichNodeViewProps,
+} from "nsh/base";
 import {
   Alert,
   AlertDescription,
@@ -96,7 +109,6 @@ import {
   isImageAttachment,
   isSupportedRasterImageMimeType,
   normalizeNativeFileDropEvent,
-  normalizeNativePasteEvent,
   parseDataUrlBase64,
   readLocalFileUris,
   resolveFileAttachmentMimeType,
@@ -132,7 +144,6 @@ import {
   detectComposerCompletionTrigger,
   dismissedCompletionToken,
   getAvailableSlashCommands,
-  inferCursorAfterTextChange,
   resolveCompletionActiveIndex,
 } from "./composerCompletion";
 import {
@@ -164,12 +175,54 @@ import {
   toStashedAttachment,
 } from "./composerDraftState";
 import { ImagePreviewDialog, type ImagePreviewItem } from "./ImagePreviewDialog";
+import { AssistantCitationCommentEditor } from "./AssistantCitation";
 import {
-  formatAssistantCitationsForPrompt,
+  assistantCitationLabel,
   type AssistantCitation,
 } from "./assistantCitations";
+import {
+  createAssistantCitationNode,
+  createComposerExtensions,
+  deserializeDraftToComposerDoc,
+  extractComposerDocCitations,
+  getComposerDocEndPos,
+  hasComposerDocContent,
+  nodeAttrsToAssistantCitation,
+  normalizeRichEditorPasteFiles,
+  selectionPosToTextOffset,
+  serializeComposerDocToDraft,
+  shouldInsertLeadingSpaceBeforeCitation,
+  textOffsetToSelectionPos,
+} from "./composerRichEditor";
 import { UiButton, UiErrorBanner } from "./primitives";
 import { parseSideChatCommand } from "./sideChat";
+
+export interface CitationInsertRequest {
+  citation: AssistantCitation;
+  openComment?: boolean;
+  sourceBounds?: Bounds;
+  nonce: number;
+}
+
+interface ComposerEditorHandle {
+  focus(): void;
+  blur(): void;
+  setSelection(start: number, end: number): void;
+  commitComposition(): void;
+  insertCitation(
+    citation: AssistantCitation,
+    options?: { openComment?: boolean; sourceBounds?: Bounds },
+  ): void;
+}
+
+interface InlineCitationEditorState {
+  contextKey: string;
+  citation: AssistantCitation;
+  anchorBounds: Bounds | null;
+  removeOnCancel: boolean;
+  updateAttributes: (attrs: Record<string, unknown>) => void;
+  deleteNode: () => void;
+}
 
 export interface ChatComposerProps {
   onOpenFile?: (path: string) => void;
@@ -178,8 +231,9 @@ export interface ChatComposerProps {
   embedded?: boolean;
   pendingQuote?: { text: string; author: string; onConsumed?: () => void } | null;
   onClearQuote?: () => void;
-  pendingCitations?: readonly AssistantCitation[];
-  onCitationsConsumed?: (citations: readonly AssistantCitation[]) => void;
+  citationInsertRequest?: CitationInsertRequest | null;
+  onCitationEditorOpenChange?: (open: boolean) => void;
+  onJumpToCitation?: (citation: AssistantCitation) => void;
   onSideChat?: (input: {
     prompt: string;
     citations?: readonly AssistantCitation[];
@@ -187,7 +241,7 @@ export interface ChatComposerProps {
   sideChatAvailable?: boolean;
   sideChatDisabledReason?: string | null;
   sendRequestNonce?: number;
-  onEditorFocus?: (editor: InputRef | null) => void;
+  onEditorFocus?: (editor: { focus: () => void } | null) => void;
 }
 
 function formatQuotedPrefix(text: string): string {
@@ -426,10 +480,14 @@ export function ChatComposer(props: ChatComposerProps) {
   let mentionGeneration = 0;
   let lastMentionContext: string | null = null;
   let historyKeyGate = false;
-  let composerInput: InputRef | undefined;
+  let composerInput: ComposerEditorHandle | undefined;
   let activeRowKey: string | null = null;
   let activeRowSyncSelection: ((range: SelectionRange | null) => void) | null = null;
   let activeRowSetDraft: ((value: string) => void) | null = null;
+  const inlineCitationEditor = signal<InlineCitationEditorState | null>(null);
+  effect(() => {
+    props.onCitationEditorOpenChange?.(inlineCitationEditor() !== null);
+  });
   const webHost = globalThis as unknown as WebHostGlobals;
   let filePickerInput: WebFileInputLike | null = null;
 
@@ -652,6 +710,7 @@ export function ChatComposer(props: ChatComposerProps) {
       stopRequestedForRunId.set(null);
       forceStopping.set(false);
       imagePreviewState.set(null);
+      inlineCitationEditor.set(null);
       if (contextKey !== null) {
         const snapshot = getComposerSnapshot(props.registry, contextKey);
         const qState = getQueuedContextState(props.registry, contextKey);
@@ -935,17 +994,13 @@ export function ChatComposer(props: ChatComposerProps) {
   });
   const hasContent = computed(
     () =>
-      draft().trim() !== "" ||
       attachments().length > 0 ||
-      (props.pendingCitations?.length ?? 0) > 0,
+      hasComposerDocContent(deserializeDraftToComposerDoc(draft())),
   );
   const promptLengthValidation = computed(() => {
     const quote = props.pendingQuote?.text;
     const baseText = (quote?.trim() ? formatQuotedPrefix(quote) : "") + draft().trim();
-    const citations = props.pendingCitations ?? [];
-    const combined =
-      citations.length > 0 ? formatAssistantCitationsForPrompt(citations, baseText) : baseText;
-    return getPromptLengthValidation(combined);
+    return getPromptLengthValidation(baseText);
   });
   const composerAttachmentBlockReason = computed(() => {
     const list = attachments();
@@ -1190,7 +1245,7 @@ export function ChatComposer(props: ChatComposerProps) {
         attachmentCount: attachments().length,
         hasPendingQuote:
           (pendingQuote !== null && pendingQuote.text.trim() !== "") ||
-          (props.pendingCitations?.length ?? 0) > 0,
+          extractComposerDocCitations(deserializeDraftToComposerDoc(draft())).length > 0,
         effectiveRunningMode: effectiveRunningMode(),
         sideChatAvailable: props.sideChatAvailable,
         sideChatDisabledReason: props.sideChatDisabledReason,
@@ -1254,6 +1309,7 @@ export function ChatComposer(props: ChatComposerProps) {
         : null;
     draft.set(value);
     draftKey.set(key);
+    activeRowSetDraft?.(value);
     if (environmentId !== null && threadId !== null) {
       void props.registry
         .setDraft(environmentId, threadId, value)
@@ -1429,12 +1485,7 @@ export function ChatComposer(props: ChatComposerProps) {
     // Preserve leading code indentation; drop trailing whitespace only (mirrors upstream).
     const quote = props.pendingQuote;
     const prefix = quote?.text.trim() ? formatQuotedPrefix(quote.text) : "";
-    const citations = props.pendingCitations ?? [];
-    const combinedPrompt =
-      citations.length > 0
-        ? formatAssistantCitationsForPrompt(citations, prefix + rawPrompt)
-        : prefix + rawPrompt;
-    const prompt = combinedPrompt.trimEnd();
+    const prompt = (prefix + rawPrompt).trimEnd();
     const currentAttachments = snapshot.attachments.slice();
     const currentStatuses = { ...snapshot.attachmentStatuses };
     const currentPendingImages = snapshot.pendingImages;
@@ -2643,7 +2694,6 @@ export function ChatComposer(props: ChatComposerProps) {
     contextKey: string;
     clearDraftText: boolean;
     consumedQuote: ChatComposerProps["pendingQuote"];
-    consumedCitations?: readonly AssistantCitation[];
   }) => {
     const environmentId = target?.environmentId ?? props.registry.activeEnvironmentId();
     const threadId = target?.threadId ?? targetThreadId();
@@ -2700,8 +2750,8 @@ export function ChatComposer(props: ChatComposerProps) {
     const consumed = target?.consumedQuote;
     if (consumed?.onConsumed) consumed.onConsumed();
     else if (isCurrent && consumed && props.pendingQuote === consumed) props.onClearQuote?.();
-    if (target?.consumedCitations && target.consumedCitations.length > 0) {
-      props.onCitationsConsumed?.(target.consumedCitations);
+    if (isCurrent && shouldClearDraftText) {
+      inlineCitationEditor.set(null);
     }
 
     if (shouldClearDraftText && environmentId !== null && threadId !== null) {
@@ -2787,14 +2837,9 @@ export function ChatComposer(props: ChatComposerProps) {
     const text = draft().trim();
     if (pendingImages() > 0) return;
     const currentAttachments = attachments();
-    const currentCitations = (props.pendingCitations ?? []).slice();
-    if (kind === "steer" && text === "" && currentCitations.length === 0) return;
-    if (
-      kind !== "steer" &&
-      text === "" &&
-      currentAttachments.length === 0 &&
-      currentCitations.length === 0
-    ) {
+    const docHasContent = hasComposerDocContent(deserializeDraftToComposerDoc(text));
+    if (kind === "steer" && !docHasContent) return;
+    if (kind !== "steer" && !docHasContent && currentAttachments.length === 0) {
       return;
     }
 
@@ -2817,12 +2862,15 @@ export function ChatComposer(props: ChatComposerProps) {
             ? formatQuotedPrefix(pendingQuote.text)
             : "";
         const sidePrompt = `${quotePrefix}${sideChatCommand.prompt}`.trim();
+        const sideCitations = extractComposerDocCitations(
+          deserializeDraftToComposerDoc(sidePrompt),
+        );
         error.set(null);
         setContextBusy(originKey, "send");
         try {
           const started = await props.onSideChat({
             prompt: sidePrompt,
-            ...(currentCitations.length > 0 ? { citations: currentCitations } : {}),
+            ...(sideCitations.length > 0 ? { citations: sideCitations } : {}),
           });
           if (started) {
             const draftUnchanged =
@@ -2835,7 +2883,6 @@ export function ChatComposer(props: ChatComposerProps) {
               contextKey: originKey,
               clearDraftText: draftUnchanged,
               consumedQuote: pendingQuote,
-              consumedCitations: currentCitations,
             });
           }
         } catch (actionError) {
@@ -2885,11 +2932,7 @@ export function ChatComposer(props: ChatComposerProps) {
       pendingQuote !== null && pendingQuote.text.trim() !== ""
         ? formatQuotedPrefix(pendingQuote.text)
         : "";
-    const baseOutgoingText = `${quotePrefix}${text}`;
-    const outgoingText =
-      currentCitations.length > 0
-        ? formatAssistantCitationsForPrompt(currentCitations, baseOutgoingText)
-        : baseOutgoingText;
+    const outgoingText = `${quotePrefix}${text}`;
     error.set(null);
     setContextBusy(originKey, kind);
     try {
@@ -2915,7 +2958,6 @@ export function ChatComposer(props: ChatComposerProps) {
           contextKey: originKey,
           clearDraftText: draftUnchanged,
           consumedQuote: pendingQuote,
-          consumedCitations: currentCitations,
         });
       } else if (kind === "steer") {
         const targetRunId =
@@ -2944,7 +2986,6 @@ export function ChatComposer(props: ChatComposerProps) {
           contextKey: originKey,
           clearDraftText: draftUnchanged,
           consumedQuote: pendingQuote,
-          consumedCitations: currentCitations,
         });
       } else {
         await dispatchChecked(props.registry, environmentId, {
@@ -2968,7 +3009,6 @@ export function ChatComposer(props: ChatComposerProps) {
           contextKey: originKey,
           clearDraftText: draftUnchanged,
           consumedQuote: pendingQuote,
-          consumedCitations: currentCitations,
         });
       }
     } catch (actionError) {
@@ -3555,7 +3595,7 @@ export function ChatComposer(props: ChatComposerProps) {
     }
     if (running()) {
       const mode = effectiveRunningMode();
-      if (mode === "steer" && (draft().trim() !== "" || (props.pendingCitations?.length ?? 0) > 0)) {
+      if (mode === "steer" && hasComposerDocContent(deserializeDraftToComposerDoc(draft()))) {
         void runAction("steer");
       } else {
         void runAction("queue");
@@ -3564,6 +3604,28 @@ export function ChatComposer(props: ChatComposerProps) {
       void runAction("send");
     }
   };
+
+  let lastHandledCitationNonce = props.citationInsertRequest?.nonce ?? 0;
+  effect(() => {
+    const req = props.citationInsertRequest ?? null;
+    if (req === null || req.nonce <= lastHandledCitationNonce) return;
+    lastHandledCitationNonce = req.nonce;
+    const editor = composerInput;
+    if (editor !== undefined) {
+      editor.insertCitation(req.citation, {
+        openComment: req.openComment,
+        sourceBounds: req.sourceBounds,
+      });
+    } else {
+      // Editor ref not yet mounted; wait one microtask so the active row finishes mounting.
+      queueMicrotask(() => {
+        composerInput?.insertCitation(req.citation, {
+          openComment: req.openComment,
+          sourceBounds: req.sourceBounds,
+        });
+      });
+    }
+  });
 
   let lastHandledSendNonce = props.sendRequestNonce ?? 0;
   effect(() => {
@@ -4776,7 +4838,7 @@ export function ChatComposer(props: ChatComposerProps) {
               const rowEnvId = rowMeta.environmentId;
               const rowThreadId = rowMeta.threadId;
               const rowIme = createImeCompositionTracker();
-              let rowInput: InputRef | undefined;
+              let rowEditorRef: RichEditorRef | undefined;
               let disposed = false;
               let selectionReady = false;
               let latestRowDraft =
@@ -4788,21 +4850,302 @@ export function ChatComposer(props: ChatComposerProps) {
                   ? getComposerSnapshot(props.registry, rowKey)
                   : null;
               let pendingRestoreFocus = rowSnapshot?.focused === true;
+
+              const renderCitationNodeView = (nodeProps: RichNodeViewProps) => {
+                const citation = computed(() =>
+                  nodeAttrsToAssistantCitation(nodeProps.node.attrs),
+                );
+                const label = computed(() => {
+                  const current = citation();
+                  return current !== null ? assistantCitationLabel(current) : "Quote";
+                });
+                const hasComment = computed(() =>
+                  Boolean(citation()?.comment?.trim()),
+                );
+                const openEditor = () => {
+                  const current = citation();
+                  if (current === null) return;
+                  inlineCitationEditor.set({
+                    contextKey: rowKey,
+                    citation: current,
+                    anchorBounds: null,
+                    removeOnCancel: false,
+                    updateAttributes: (attrs) => {
+                      nodeProps.updateAttributes(attrs);
+                      queueMicrotask(() => syncFromEditor());
+                    },
+                    deleteNode: () => {
+                      nodeProps.deleteNode();
+                      queueMicrotask(() => {
+                        syncFromEditor();
+                        rowEditor.focus();
+                      });
+                    },
+                  });
+                };
+
+                return (
+                  <View
+                    testID="composer-inline-citation"
+                    class="mx-0.5 inline-flex flex-row items-center gap-1 rounded-md border border-border/70 bg-muted/70 px-1.5 py-0.5 align-middle"
+                    classList={{
+                      "ring-2 ring-primary/60 border-primary/50": nodeProps.selected,
+                    }}
+                  >
+                    <View
+                      role="button"
+                      focusable
+                      accessibilityLabel={`Edit citation: ${label()}`}
+                      testID="composer-inline-citation-edit"
+                      onPress={openEditor}
+                      class="flex-row items-center gap-1 rounded-sm hover:opacity-85 active:opacity-75"
+                    >
+                      <UiIcon name="quote" class="size-3 shrink-0 tint-muted-foreground" />
+                      <Text
+                        class="max-w-44 truncate text-xs font-medium text-foreground"
+                        testID="composer-inline-citation-label"
+                      >
+                        {label()}
+                      </Text>
+                      <If when={hasComment()}>
+                        <View
+                          class="size-1.5 shrink-0 rounded-full bg-primary"
+                          testID="composer-inline-citation-comment-dot"
+                        />
+                      </If>
+                    </View>
+                    <View
+                      role="button"
+                      focusable
+                      accessibilityLabel="Remove citation"
+                      testID="composer-inline-citation-remove"
+                      onPress={() => {
+                        nodeProps.deleteNode();
+                        queueMicrotask(() => {
+                          syncFromEditor();
+                          rowEditor.focus();
+                        });
+                      }}
+                      class="ml-0.5 items-center justify-center rounded-sm p-0.5 text-muted-foreground hover:bg-accent/80 hover:text-foreground"
+                    >
+                      <UiIcon name="x" class="size-2.5 shrink-0 tint-muted-foreground" />
+                    </View>
+                  </View>
+                );
+              };
+
+              const keyPlugin = new RichEditorPlugin("composerKeys");
+              keyPlugin.capturing = true;
+              keyPlugin.captureKeys(
+                ["Enter", "ArrowUp", "ArrowDown", "Tab", "Escape"],
+                (key) => {
+                  if (disposed || rowIme.isComposing() || untracked(() => imeComposing())) {
+                    return false;
+                  }
+                  if (key === "Enter") {
+                    if (untracked(() => stashMenuOpen())) {
+                      const idx = untracked(() => activeStashIndex());
+                      if (idx >= 0) void restoreStashedDraft(idx);
+                      return true;
+                    }
+                    if (untracked(() => mentionMenuOpen())) {
+                      acceptMention();
+                      return true;
+                    }
+                    submitFromKeyboard(rowKey);
+                    return true;
+                  }
+                  if (key === "ArrowUp") {
+                    if (untracked(() => stashMenuOpen())) {
+                      moveStashHighlight(-1);
+                      return true;
+                    }
+                    if (untracked(() => mentionMenuOpen())) {
+                      moveMention(-1);
+                      return true;
+                    }
+                    if (untracked(() => historyUpArmed())) {
+                      return navigateHistory("up");
+                    }
+                    return false;
+                  }
+                  if (key === "ArrowDown") {
+                    if (untracked(() => stashMenuOpen())) {
+                      moveStashHighlight(1);
+                      return true;
+                    }
+                    if (untracked(() => mentionMenuOpen())) {
+                      moveMention(1);
+                      return true;
+                    }
+                    if (untracked(() => historyDownArmed())) {
+                      return navigateHistory("down");
+                    }
+                    return false;
+                  }
+                  if (key === "Tab") {
+                    if (untracked(() => mentionMenuOpen())) {
+                      acceptMention();
+                      return true;
+                    }
+                    return false;
+                  }
+                  if (key === "Escape") {
+                    if (untracked(() => stashMenuOpen())) {
+                      closeStashPanel(true);
+                      return true;
+                    }
+                    if (untracked(() => mentionMenuOpen())) {
+                      dismissCompletion();
+                      return true;
+                    }
+                    return false;
+                  }
+                  return false;
+                },
+              );
+
+              const rowEditor = createRichEditor({
+                extensions: createComposerExtensions({
+                  renderCitationNodeView,
+                }),
+                plugins: [
+                  keyPlugin,
+                  richKeymap({ "Shift-Enter": command("splitBlock") }),
+                ],
+                doc: deserializeDraftToComposerDoc(latestRowDraft),
+              });
+
+              const syncFromEditor = () => {
+                if (disposed || rowEnvId === null || rowThreadId === null) return;
+                const doc = rowEditor.getJSON();
+                const value = serializeComposerDocToDraft(doc);
+                if (value === latestRowDraft) return;
+                const sel = rowEditor.selection;
+                const headPos = typeof sel.head === "number" ? sel.head : getComposerDocEndPos(doc);
+                const cursorOffset = selectionPosToTextOffset(doc, headPos);
+                latestRowDraft = value;
+                if (currentComposerKey() === rowKey) {
+                  if (untracked(() => stashPanelOpen())) {
+                    stashPanelOpen.set(false);
+                    getComposerSnapshot(props.registry, rowKey).stashPanelOpen = false;
+                  }
+                  dismissedCompletionKey.set(null);
+                  if (untracked(() => historyIndex()) !== -1) {
+                    resetHistoryNavigation();
+                  }
+                  composerSelection.set({ start: cursorOffset, end: cursorOffset });
+                  draft.set(value);
+                  draftKey.set(rowKey);
+                }
+                if (!rowIme.isComposing()) {
+                  void props.registry
+                    .setDraft(rowEnvId, rowThreadId, value)
+                    .catch((persistError) => {
+                      if (currentComposerKey() === rowKey) {
+                        error.set(describeError(persistError));
+                      }
+                    });
+                }
+              };
+
               const applyRowSelection = (range: SelectionRange | null) => {
-                if (disposed || rowInput === undefined || range === null) return;
+                if (disposed || range === null) return;
+                const doc = rowEditor.getJSON();
                 const currentText =
                   currentComposerKey() === rowKey ? untracked(() => draft()) : latestRowDraft;
                 const clamped = clampSelectionRange(range, currentText.length);
                 if (currentComposerKey() === rowKey) {
                   composerSelection.set(clamped);
                 }
-                rowInput.setSelection(clamped.start, clamped.end);
+                const anchor = textOffsetToSelectionPos(doc, clamped.start);
+                const head = textOffsetToSelectionPos(doc, clamped.end);
+                rowEditor.run(setTextSelection(anchor, head));
               };
+
+              const setRowDraftContent = (value: string) => {
+                if (disposed) return;
+                if (value === latestRowDraft) return;
+                latestRowDraft = value;
+                rowEditor.setContent(deserializeDraftToComposerDoc(value));
+              };
+
+              const rowHandle: ComposerEditorHandle = {
+                focus: () => {
+                  if (!disposed) {
+                    rowEditorRef?.focus();
+                    rowEditor.focus();
+                  }
+                },
+                blur: () => {
+                  if (!disposed) {
+                    rowEditorRef?.blur();
+                    rowEditor.blur();
+                  }
+                },
+                setSelection: (start, end) => {
+                  applyRowSelection({ start, end });
+                },
+                commitComposition: () => {
+                  // NSH RichEditor manages IME commit state natively; clear local tracker.
+                  rowIme.reset();
+                  if (currentComposerKey() === rowKey) imeComposing.set(false);
+                },
+                insertCitation: (citation, options) => {
+                  if (disposed || rowEnvId === null || rowThreadId === null) return;
+                  const beforeDoc = rowEditor.getJSON();
+                  const selFrom =
+                    typeof rowEditor.selection.from === "number"
+                      ? rowEditor.selection.from
+                      : getComposerDocEndPos(beforeDoc);
+                  const needsLeadingSpace = shouldInsertLeadingSpaceBeforeCitation(
+                    beforeDoc,
+                    selFrom,
+                  );
+                  const insertedPos = selFrom + (needsLeadingSpace ? 1 : 0);
+                  const nodes: RichNodeJSON[] = [];
+                  if (needsLeadingSpace) nodes.push({ type: "text", text: " " });
+                  nodes.push(createAssistantCitationNode(citation));
+                  nodes.push({ type: "text", text: " " });
+                  rowEditor.insertContent(nodes);
+                  syncFromEditor();
+                  rowEditor.focus();
+                  rowEditorRef?.focus();
+
+                  if (options?.openComment === true) {
+                    const liveCitation = citation;
+                    inlineCitationEditor.set({
+                      contextKey: rowKey,
+                      citation: liveCitation,
+                      anchorBounds: options.sourceBounds ?? null,
+                      removeOnCancel: true,
+                      updateAttributes: (attrs) => {
+                        if (disposed) return;
+                        const nextComment =
+                          typeof attrs.comment === "string" && attrs.comment.trim() !== ""
+                            ? attrs.comment.trim()
+                            : null;
+                        rowEditor.run(setNodeAttribute(insertedPos, "comment", nextComment));
+                        queueMicrotask(() => syncFromEditor());
+                      },
+                      deleteNode: () => {
+                        if (disposed) return;
+                        rowEditor.run(deleteRange({ from: insertedPos, to: insertedPos + 1 }));
+                        queueMicrotask(() => {
+                          syncFromEditor();
+                          rowEditor.focus();
+                        });
+                      },
+                    });
+                  }
+                },
+              };
+
+              composerInput = rowHandle;
               activeRowKey = rowKey;
               activeRowSyncSelection = applyRowSelection;
-              activeRowSetDraft = (value: string) => {
-                latestRowDraft = value;
-              };
+              activeRowSetDraft = setRowDraftContent;
+
               queueMicrotask(() => {
                 if (disposed) return;
                 if (rowSnapshot !== null) {
@@ -4811,15 +5154,18 @@ export function ChatComposer(props: ChatComposerProps) {
                   }
                   if (pendingRestoreFocus && currentComposerKey() === rowKey) {
                     pendingRestoreFocus = false;
-                    rowInput?.focus();
+                    rowHandle.focus();
                   }
                 }
                 selectionReady = true;
               });
+
               cleanup(() => {
                 disposed = true;
                 rowIme.reset();
-                if (composerInput === rowInput) {
+                keyPlugin.dispose();
+                rowEditor.dispose();
+                if (composerInput === rowHandle) {
                   props.onEditorFocus?.(null);
                   composerInput = undefined;
                 }
@@ -4833,27 +5179,37 @@ export function ChatComposer(props: ChatComposerProps) {
               });
 
               return (
-                <Input
+                <RichEditor
                   ref={(el) => {
-                    rowInput = el;
-                    if (!disposed) composerInput = el;
+                    rowEditorRef = el;
                   }}
+                  editor={rowEditor}
+                  placeholder={sendHint().placeholder}
+                  showOnlyCurrent={false}
+                  autoCorrect={false}
+                  autoCapitalize="sentences"
+                  pasteMaxSize={MAX_ATTACHMENT_BYTES}
                   onFocus={() => {
                     if (disposed) return;
-                    props.onEditorFocus?.(rowInput ?? null);
+                    props.onEditorFocus?.(rowHandle);
                     if (rowSnapshot !== null) rowSnapshot.focused = true;
                     if (currentComposerKey() === rowKey) composerFocusWithin.set(true);
                   }}
                   onBlur={() => {
-                    if (!disposed && composerInput === rowInput) props.onEditorFocus?.(null);
+                    if (!disposed && composerInput === rowHandle) props.onEditorFocus?.(null);
                     if (!disposed && rowSnapshot !== null && currentComposerKey() === rowKey) {
                       rowSnapshot.focused = false;
                     }
                     if (currentComposerKey() === rowKey) composerFocusWithin.set(false);
                   }}
-                  onSelectionChange={({ start, end }) => {
-                    if (disposed || rowSnapshot === null) return;
-                    if (!selectionReady) return;
+                  onChange={() => {
+                    syncFromEditor();
+                  }}
+                  onSelectionChange={({ selection }) => {
+                    if (disposed || rowSnapshot === null || !selectionReady) return;
+                    const doc = rowEditor.getJSON();
+                    const start = selectionPosToTextOffset(doc, selection.from);
+                    const end = selectionPosToTextOffset(doc, selection.to);
                     if (
                       !rowSnapshot.selectionLoaded &&
                       !rowSnapshot.selectionDirty &&
@@ -4867,53 +5223,14 @@ export function ChatComposer(props: ChatComposerProps) {
                     }
                     persistComposerSelection(props.registry, rowKey, { start, end });
                   }}
-                  value={
-                    rowEnvId === null || rowThreadId === null
-                      ? ""
-                      : currentComposerKey() === rowKey && draftKey() === rowKey
-                        ? draft()
-                        : latestRowDraft
-                  }
-                  onChange={({ value }) => {
-                    if (disposed || rowEnvId === null || rowThreadId === null) return;
-                    const inferredCursor = inferCursorAfterTextChange(
-                      latestRowDraft,
-                      value,
-                      currentComposerKey() === rowKey
-                        ? untracked(() => composerSelection())
-                        : null,
-                    );
-                    latestRowDraft = value;
-                    if (currentComposerKey() === rowKey) {
-                      if (stashPanelOpen()) {
-                        stashPanelOpen.set(false);
-                        getComposerSnapshot(props.registry, rowKey).stashPanelOpen = false;
-                      }
-                      dismissedCompletionKey.set(null);
-                      if (historyIndex() !== -1) {
-                        resetHistoryNavigation();
-                      }
-                      composerSelection.set({ start: inferredCursor, end: inferredCursor });
-                      draft.set(value);
-                      draftKey.set(rowKey);
-                    }
-                    if (!rowIme.isComposing()) {
-                      void props.registry
-                        .setDraft(rowEnvId, rowThreadId, value)
-                        .catch((persistError) => {
-                          if (currentComposerKey() === rowKey) {
-                            error.set(describeError(persistError));
-                          }
-                        });
-                    }
-                  }}
-                  onCompositionChange={({ composing, text }) => {
+                  onCompositionChange={({ composing }) => {
                     if (disposed) return;
-                    const { ended } = rowIme.update({ composing, text });
+                    const { ended } = rowIme.update({ composing, text: "" });
                     if (currentComposerKey() === rowKey) {
                       imeComposing.set(rowIme.isComposing());
                     }
                     if (ended && rowEnvId !== null && rowThreadId !== null) {
+                      syncFromEditor();
                       void props.registry
                         .setDraft(rowEnvId, rowThreadId, latestRowDraft)
                         .catch((persistError) => {
@@ -4923,22 +5240,9 @@ export function ChatComposer(props: ChatComposerProps) {
                         });
                     }
                   }}
-                  onSubmit={() => {
-                    if (disposed || rowIme.isComposing() || imeComposing()) return;
-                    submitFromKeyboard(rowKey);
-                  }}
-                  onKeyDown={(event) => {
-                    if (disposed || isImeComposingKeyEvent(event, rowIme.isComposing())) return;
-                    if (event.key === "ArrowUp") navigateHistory("up");
-                    else if (event.key === "ArrowDown") navigateHistory("down");
-                  }}
-                  placeholder={sendHint().placeholder}
-                  multiline
-                  submitBehavior="submit"
-                  pasteMaxSize={MAX_ATTACHMENT_BYTES}
-                  onPaste={(event) => {
+                  onPasteFiles={({ paste }) => {
                     if (disposed) return;
-                    const normalized = normalizeNativePasteEvent(event);
+                    const normalized = normalizeRichEditorPasteFiles(paste);
                     if (
                       normalized.files.length === 0 &&
                       normalized.errors.length === 0 &&
@@ -4951,11 +5255,16 @@ export function ChatComposer(props: ChatComposerProps) {
                     const envId = rowEnvId ?? props.registry.activeEnvironmentId();
                     void handleNormalizedAttachmentEvent(originKey, envId, normalized);
                   }}
-                  autoCapitalize="sentences"
-                  autoCorrect={false}
-                  testID="composer-input"
-                  class="w-full bg-transparent text-sm leading-relaxed text-foreground placeholder:text-muted-foreground focus:outline-none"
+                  classes={{
+                    root: "w-full bg-transparent text-sm leading-relaxed text-foreground focus:outline-none",
+                    content: "min-h-10 p-0",
+                    placeholder: "text-sm text-muted-foreground",
+                    nodes: {
+                      paragraph: "m-0 text-sm leading-relaxed text-foreground",
+                    },
+                  }}
                   style={{ minHeight: 40, maxHeight: 160 }}
+                  testID="composer-input"
                 />
               );
             }}
@@ -5146,7 +5455,7 @@ export function ChatComposer(props: ChatComposerProps) {
                       pendingImages() > 0 ||
                       promptLengthValidation().level === "error" ||
                       (effectiveRunningMode() === "steer"
-                        ? draft().trim() === "" && (props.pendingCitations?.length ?? 0) === 0
+                        ? !hasComposerDocContent(deserializeDraftToComposerDoc(draft()))
                         : !hasContent())
                     }
                     accessibilityLabel={sendHint().primaryLabel}
@@ -5296,6 +5605,44 @@ export function ChatComposer(props: ChatComposerProps) {
           <BranchToolbar registry={props.registry} />
         </If>
       </View>
+
+      <If when={inlineCitationEditor()}>
+        {(editorState) => (
+          <AssistantCitationCommentEditor
+            citation={editorState().citation}
+            open={true}
+            mode={editorState().anchorBounds !== null ? "popover" : "dialog"}
+            anchorBounds={editorState().anchorBounds}
+            onOpenChange={(open) => {
+              if (!open) inlineCitationEditor.set(null);
+            }}
+            onSave={(comment) => {
+              const trimmed = comment.trim();
+              editorState().updateAttributes({
+                comment: trimmed !== "" ? trimmed : null,
+              });
+              inlineCitationEditor.set(null);
+            }}
+            onSaveAndSend={(comment) => {
+              const trimmed = comment.trim();
+              editorState().updateAttributes({
+                comment: trimmed !== "" ? trimmed : null,
+              });
+              inlineCitationEditor.set(null);
+              queueMicrotask(() => submitFromKeyboard(editorState().contextKey));
+            }}
+            onCancel={
+              editorState().removeOnCancel
+                ? () => {
+                    editorState().deleteNode();
+                    inlineCitationEditor.set(null);
+                  }
+                : undefined
+            }
+            onRestoreFocus={() => composerInput?.focus()}
+          />
+        )}
+      </If>
 
       <AttachmentPreviewDialog
         open={activeImagePreview() !== null}
