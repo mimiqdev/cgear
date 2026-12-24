@@ -270,6 +270,8 @@ async fn output_schema_validation_rejects_non_object_and_oversized() {
                 sender_thread_id: None,
                 model_selection: None,
                 queue_if_running: false,
+                fresh_context: false,
+                restart_active: false,
                 attachments: Vec::new(),
                 output_schema: Some(bad_schema.clone()),
             })
@@ -325,6 +327,8 @@ async fn output_schema_validation_rejects_non_object_and_oversized() {
             sender_thread_id: None,
             model_selection: None,
             queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
             attachments: Vec::new(),
             output_schema: Some(oversized),
         })
@@ -474,6 +478,8 @@ async fn run_submit_output_validates_and_persists_across_reopen() {
                 sender_thread_id: None,
                 model_selection: None,
                 queue_if_running: false,
+                fresh_context: false,
+                restart_active: false,
                 attachments: Vec::new(),
                 output_schema: None,
             })
@@ -547,6 +553,8 @@ async fn effect_worker_injects_output_schema_instructions() {
             sender_thread_id: None,
             model_selection: None,
             queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
             attachments: Vec::new(),
             output_schema: Some(schema),
         })
@@ -589,6 +597,8 @@ async fn delegated_task_acknowledge_completion_transitions_delivered_to_acknowle
             sender_thread_id: None,
             model_selection: None,
             queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
             attachments: Vec::new(),
             output_schema: None,
         })
@@ -740,6 +750,8 @@ async fn stale_queued_question_wake_cancelled_on_answer_dismiss_and_settle() {
             sender_thread_id: None,
             model_selection: None,
             queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
             attachments: Vec::new(),
             output_schema: None,
         })

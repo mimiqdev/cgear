@@ -84,6 +84,7 @@ async fn setup_thread(orch: &Orchestrator, title: &str) -> (ProjectId, ThreadId)
             worktree_repositories: Vec::new(),
             workspace_mode: None,
             link_origin: None,
+            output_schema: None,
         })
         .await
         .expect("thread create");
@@ -173,7 +174,10 @@ async fn snooze_unsnooze_and_auto_unsnooze_on_user_message_and_reopen() {
             sender_thread_id: None,
             model_selection: None,
             queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
             attachments: Vec::new(),
+            output_schema: None,
         })
         .await
         .expect("send message");
@@ -403,6 +407,7 @@ async fn group_set_enforces_expected_group_id_and_forks_inherit_group() {
             up_to_run_id: None,
             title: Some("Forked".to_owned()),
             workspace_mode: None,
+            side_chat: false,
         })
         .await
         .expect("fork thread");

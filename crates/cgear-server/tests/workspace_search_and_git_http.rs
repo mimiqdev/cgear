@@ -228,6 +228,8 @@ async fn workspace_search_and_git_http_routes() {
             sender_thread_id: None,
             model_selection: None,
             queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
             attachments: Vec::new(),
             output_schema: None,
         })

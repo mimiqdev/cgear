@@ -102,6 +102,8 @@ async fn send_message(
             sender_thread_id: None,
             model_selection: None,
             queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
             attachments: Vec::new(),
             output_schema: None,
         })
@@ -905,6 +907,8 @@ async fn goal_wait_preserves_user_queue_and_respects_failure_disposal() {
                 sender_thread_id: None,
                 model_selection: None,
                 queue_if_running: true,
+                fresh_context: false,
+                restart_active: false,
                 attachments: Vec::new(),
                 output_schema: None,
             })
@@ -985,4 +989,157 @@ async fn settled_only_delivers_late_result_during_a_different_parent_run() {
     assert_eq!(task.observed_by_parent_run_id, Some(later));
     assert_eq!(task.work_state, DelegatedTaskWorkState::Completed);
     worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn restart_continuation_skips_delegated_child_when_parent_was_stopped() {
+    let orch = make_orchestrator();
+    let project = create_project(&orch).await;
+    let parent = create_thread(&orch, &project, "Parent").await;
+    let registry = ProviderRegistry::new();
+    registry.register(
+        Arc::new(TestProviderAdapter::new("mock", false)),
+        "Mock",
+        true,
+    );
+    let worker = EffectWorker::start(orch.clone(), registry);
+
+    let parent_run = RunId::generate();
+    assert_eq!(
+        send_message(&orch, &parent, parent_run.clone(), "Coordinate").await,
+        CommandReceiptStatus::Accepted
+    );
+    let child = delegate_for_goal(&orch, &parent, &parent_run, DelegatedWakePolicy::OnComplete).await;
+    wait_until(Duration::from_secs(5), || {
+        orch.get_thread_detail(&child.child_thread_id)
+            .ok()
+            .flatten()
+            .is_some_and(|d| d.runs.iter().any(|r| r.status == RunStatus::Running))
+    })
+    .await;
+
+    // Simulate the user manually stopping the parent thread before restart.
+    let stop_receipt = orch
+        .dispatch(OrchestrationCommand::RunInterrupt {
+            command_id: CommandId::generate(),
+            thread_id: parent.clone(),
+            run_id: Some(parent_run),
+            reason: Some("Stopped by user".to_owned()),
+            hold_queue: Some(true),
+        })
+        .await
+        .expect("interrupt parent");
+    assert_eq!(stop_receipt.status, CommandReceiptStatus::Accepted);
+
+    worker.shutdown().await;
+
+    let recovery = ProviderRuntimeRecoveryService::recover_on_startup(&orch)
+        .await
+        .expect("recover on startup");
+    assert_eq!(
+        recovery.continued_threads, 0,
+        "delegated child must not auto-continue when parent was manually stopped"
+    );
+
+    let child_detail = orch.get_thread_detail(&child.child_thread_id).unwrap().unwrap();
+    assert_eq!(child_detail.runs.len(), 1);
+    assert_eq!(child_detail.thread.status, ThreadStatus::Interrupted);
+}
+
+#[tokio::test]
+async fn restart_continuation_includes_interrupted_child_task_note_for_parent_goal() {
+    let orch = make_orchestrator();
+    let project = create_project(&orch).await;
+    let parent = create_thread(&orch, &project, "Goal Parent").await;
+    let registry = ProviderRegistry::new();
+    registry.register(
+        Arc::new(TestProviderAdapter::new("mock", false)),
+        "Mock",
+        true,
+    );
+    let worker = EffectWorker::start(orch.clone(), registry);
+
+    let goal_receipt = orch
+        .dispatch(OrchestrationCommand::ThreadGoalUpdate {
+            command_id: CommandId::generate(),
+            thread_id: parent.clone(),
+            action: ThreadGoalAction::Set {
+                objective: "Complete audit and ship".to_owned(),
+            },
+        })
+        .await
+        .expect("set goal");
+    assert_eq!(goal_receipt.status, CommandReceiptStatus::Accepted);
+
+    let parent_run = RunId::generate();
+    assert_eq!(
+        send_message(&orch, &parent, parent_run.clone(), "Start goal").await,
+        CommandReceiptStatus::Accepted
+    );
+    let child_task_id = cgear_contracts::DelegatedTaskId::generate();
+    let (child, child_receipt) = orch
+        .create_delegated_task(CreateDelegatedTaskInput {
+            command_id: None,
+            task_id: Some(child_task_id.clone()),
+            parent_thread_id: parent.clone(),
+            parent_run_id: parent_run.clone(),
+            title: "Audit auth boundary".to_owned(),
+            task: "Check auth invariants".to_owned(),
+            role: Some("reviewer".to_owned()),
+            model_selection: model_selection(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            wake_policy: DelegatedWakePolicy::OnComplete,
+        })
+        .await
+        .expect("create delegated child");
+    assert_eq!(child_receipt.status, CommandReceiptStatus::Accepted);
+
+    wait_until(Duration::from_secs(5), || {
+        orch.get_thread_detail(&parent)
+            .ok()
+            .flatten()
+            .is_some_and(|d| d.runs.iter().any(|r| r.id == parent_run && r.status == RunStatus::Running))
+            && orch
+                .get_thread_detail(&child.child_thread_id)
+                .ok()
+                .flatten()
+                .is_some_and(|d| d.runs.iter().any(|r| r.status == RunStatus::Running))
+    })
+    .await;
+
+    worker.shutdown().await;
+
+    let recovery = ProviderRuntimeRecoveryService::recover_on_startup(&orch)
+        .await
+        .expect("recover on startup");
+    assert!(
+        recovery.continued_threads >= 1,
+        "parent goal thread should be auto-continued"
+    );
+
+    let parent_detail = orch.get_thread_detail(&parent).unwrap().unwrap();
+    let cont_prompt = parent_detail
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            TurnItem::UserMessage {
+                created_by: Actor::Agent,
+                creation_source: CreationSource::Server,
+                text,
+                ..
+            } => Some(text.as_str()),
+            _ => None,
+        })
+        .last()
+        .expect("restart continuation prompt on parent");
+    assert!(
+        cont_prompt.contains("Audit auth boundary"),
+        "expected interrupted child title in continuation prompt: {cont_prompt}"
+    );
+    assert!(
+        cont_prompt.contains(child_task_id.as_str()),
+        "expected interrupted child task ID in continuation prompt: {cont_prompt}"
+    );
 }

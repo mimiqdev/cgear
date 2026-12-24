@@ -511,6 +511,8 @@ async fn checkpoint_capture_and_safe_rollback() {
         sender_thread_id: None,
         model_selection: None,
         queue_if_running: false,
+        fresh_context: false,
+        restart_active: false,
         attachments: Vec::new(),
         output_schema: None,
     })
@@ -626,6 +628,8 @@ async fn checkpoint_capture_and_safe_rollback() {
         sender_thread_id: None,
         model_selection: None,
         queue_if_running: false,
+        fresh_context: false,
+        restart_active: false,
         attachments: Vec::new(),
         output_schema: None,
     })
@@ -946,6 +950,8 @@ async fn thread_handoff_state_machine_and_handback() {
             sender_thread_id: None,
             model_selection: None,
             queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
             attachments: Vec::new(),
             output_schema: None,
         })
@@ -1093,6 +1099,8 @@ async fn thread_handoff_state_machine_and_handback() {
             sender_thread_id: None,
             model_selection: None,
             queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
             attachments: Vec::new(),
             output_schema: None,
         })
@@ -1181,6 +1189,8 @@ async fn thread_handoff_state_machine_and_handback() {
             sender_thread_id: None,
             model_selection: None,
             queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
             attachments: Vec::new(),
             output_schema: None,
         })

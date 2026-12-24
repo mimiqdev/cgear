@@ -695,6 +695,7 @@ impl OrchestratorMcpService {
                         up_to_run_id: source_run_id,
                         title,
                         workspace_mode: None,
+                        side_chat: false,
                     })
                     .await
                     .map_err(|e| McpToolError::internal(e.to_string()))?;
@@ -871,6 +872,8 @@ impl OrchestratorMcpService {
                 sender_thread_id: Some(self.scope.parent_thread_id.clone()),
                 model_selection: None,
                 queue_if_running: true,
+                fresh_context: false,
+                restart_active: false,
                 attachments: Vec::new(),
                 output_schema: None,
             };

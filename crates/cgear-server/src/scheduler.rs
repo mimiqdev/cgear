@@ -339,6 +339,8 @@ async fn execute_task(
             sender_thread_id: None,
             model_selection: None,
             queue_if_running: true,
+            fresh_context: false,
+            restart_active: false,
             attachments: Vec::new(),
             output_schema: None,
         })

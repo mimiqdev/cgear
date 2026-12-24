@@ -1631,6 +1631,7 @@ mod tests {
                         link_origin: None,
                         handoff: None,
                         goal: None,
+                        side_chat: false,
                         queue_held: false,
                         limit_recovery: None,
                     },

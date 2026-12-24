@@ -419,6 +419,8 @@ async fn setup_server(
             sender_thread_id: None,
             model_selection: None,
             queue_if_running: true,
+            fresh_context: false,
+            restart_active: false,
             attachments: Vec::new(),
             output_schema: None,
         })
@@ -686,6 +688,8 @@ async fn mcp_queue_thread_peer_project_and_worktree_tools() {
             sender_thread_id: None,
             model_selection: None,
             queue_if_running: true,
+            fresh_context: false,
+            restart_active: false,
             attachments: Vec::new(),
             output_schema: None,
         })
@@ -986,6 +990,8 @@ async fn mcp_force_stop_thread_wait_and_background_wait_tools() {
             sender_thread_id: None,
             model_selection: None,
             queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
             attachments: Vec::new(),
             output_schema: None,
         })
@@ -1041,6 +1047,8 @@ async fn mcp_force_stop_thread_wait_and_background_wait_tools() {
             sender_thread_id: None,
             model_selection: None,
             queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
             attachments: Vec::new(),
             output_schema: None,
         })

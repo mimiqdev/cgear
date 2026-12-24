@@ -627,6 +627,7 @@ async fn workspace_vcs_checkpoint_fs_and_pty() -> Result<()> {
                 usage: None,
                 queue_order: None,
                 follows_thread_selection: false,
+                fresh_context: false,
                 output_schema: None,
                 structured_output: None,
             },
@@ -1092,6 +1093,8 @@ async fn peer_link_fencing_relay_delegation_and_handoff() -> Result<()> {
             sender_thread_id: None,
             model_selection: None,
             queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
             attachments: Vec::new(),
             output_schema: None,
         })
@@ -1386,6 +1389,8 @@ async fn peer_link_fencing_relay_delegation_and_handoff() -> Result<()> {
             sender_thread_id: None,
             model_selection: None,
             queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
             attachments: Vec::new(),
             output_schema: None,
         })
@@ -2430,6 +2435,8 @@ async fn dual_loopback_workspace_handoff_and_failure_boundaries() -> Result<()> 
             sender_thread_id: None,
             model_selection: None,
             queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
             attachments: Vec::new(),
             output_schema: None,
         })
@@ -2478,6 +2485,8 @@ async fn dual_loopback_workspace_handoff_and_failure_boundaries() -> Result<()> 
             sender_thread_id: None,
             model_selection: None,
             queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
             attachments: Vec::new(),
             output_schema: None,
         })

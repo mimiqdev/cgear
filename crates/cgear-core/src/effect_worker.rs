@@ -382,9 +382,9 @@ fn resolve_resume_native_thread_id_from_parts(
     target_driver: ProviderDriverKind,
     target_instance_id: &ProviderInstanceId,
     transition: &ProviderSessionTransition,
-    has_pending_compaction: bool,
+    force_fresh: bool,
 ) -> Option<String> {
-    if has_pending_compaction {
+    if force_fresh {
         return None;
     }
     match transition {
@@ -407,7 +407,7 @@ fn resolve_resume_native_thread_id(
     target_driver: ProviderDriverKind,
     target_instance_id: &ProviderInstanceId,
     transition: &ProviderSessionTransition,
-    has_pending_compaction: bool,
+    force_fresh: bool,
 ) -> Option<String> {
     let session = latest_session?;
     resolve_resume_native_thread_id_from_parts(
@@ -417,7 +417,7 @@ fn resolve_resume_native_thread_id(
         target_driver,
         target_instance_id,
         transition,
-        has_pending_compaction,
+        force_fresh,
     )
 }
 
@@ -868,6 +868,7 @@ pub struct SessionAcquisition {
 struct TurnTransitionContext<'a> {
     run_id: &'a RunId,
     fallback_model_selection: &'a ModelSelection,
+    fresh_context: bool,
 }
 
 enum PersistSessionOutcome {
@@ -1046,6 +1047,7 @@ impl ProviderSessionManager {
         provider_instance_id: &ProviderInstanceId,
         run_id: &RunId,
         fallback_model_selection: &ModelSelection,
+        fresh_context: bool,
         target_registered: Option<RegisteredProvider>,
         input: ProviderOpenSessionInput,
     ) -> Result<Option<SessionAcquisition>> {
@@ -1057,6 +1059,7 @@ impl ProviderSessionManager {
             Some(TurnTransitionContext {
                 run_id,
                 fallback_model_selection,
+                fresh_context,
             }),
         )
         .await
@@ -1082,7 +1085,7 @@ impl ProviderSessionManager {
         let target_available = target_registered.as_ref().is_some_and(|r| r.enabled);
         let target_driver_hint = target_registered.as_ref().map(|r| r.adapter.driver());
 
-        let (stale, stale_session_id, transition, is_provider_switch, resume_native_thread_id, pending_compaction_note, has_pending_compaction, target_driver) = {
+        let (stale, stale_session_id, transition, is_provider_switch, resume_native_thread_id, pending_compaction_note, force_fresh, target_driver) = {
             let mut map = self.sessions.lock().await;
             let live_exists = map.contains_key(thread_id);
             let (thread_check, run_active, latest_db_session, pending_compaction_note) = {
@@ -1136,6 +1139,8 @@ impl ProviderSessionManager {
             }
 
             let has_pending_compaction = pending_compaction_note.is_some();
+            let force_fresh = has_pending_compaction
+                || turn_context.as_ref().is_some_and(|ctx| ctx.fresh_context);
             let (transition, is_provider_switch, resume_native_thread_id, target_driver) =
                 if let Some(existing) = map.get(thread_id) {
                     let driver_for_target = target_driver_hint.unwrap_or(existing.driver);
@@ -1175,7 +1180,7 @@ impl ProviderSessionManager {
                         driver_for_target,
                         provider_instance_id,
                         &transition,
-                        has_pending_compaction,
+                        force_fresh,
                     );
                     (
                         transition,
@@ -1231,7 +1236,7 @@ impl ProviderSessionManager {
                         driver_for_target,
                         provider_instance_id,
                         &transition,
-                        has_pending_compaction,
+                        force_fresh,
                     );
                     (
                         transition,
@@ -1245,7 +1250,7 @@ impl ProviderSessionManager {
                 ProviderSessionTransition::Reject { reason } => {
                     anyhow::bail!("{reason}");
                 }
-                ProviderSessionTransition::Reuse if live_exists && !has_pending_compaction => {
+                ProviderSessionTransition::Reuse if live_exists && !force_fresh => {
                     let existing = map.get(thread_id).expect("live session checked above");
                     return Ok(Some(SessionAcquisition {
                         session_id: existing.session_id.clone(),
@@ -1258,7 +1263,7 @@ impl ProviderSessionManager {
                     }));
                 }
                 ProviderSessionTransition::SwitchModelInSession
-                    if live_exists && !has_pending_compaction =>
+                    if live_exists && !force_fresh =>
                 {
                     let (session_id, adapter) = {
                         let existing = map.get(thread_id).expect("live session checked above");
@@ -1306,7 +1311,7 @@ impl ProviderSessionManager {
                 is_provider_switch,
                 resume_native_thread_id,
                 pending_compaction_note,
-                has_pending_compaction,
+                force_fresh,
                 target_driver,
             )
         };
@@ -1328,7 +1333,7 @@ impl ProviderSessionManager {
             && !registered.adapter.capabilities().sessions.can_resume_after_restart;
         let is_provider_switch = is_provider_switch || needs_handoff;
         let resume_native_thread_id = if needs_handoff { None } else { resume_native_thread_id };
-        let force_fresh_session = has_pending_compaction
+        let force_fresh_session = force_fresh
             || is_provider_switch
             || matches!(transition, ProviderSessionTransition::CreateWithHandoff);
         if force_fresh_session {
@@ -1349,7 +1354,7 @@ impl ProviderSessionManager {
 
         let mut map = self.sessions.lock().await;
         if let Some(existing) = map.get(thread_id) {
-            let can_adopt = !has_pending_compaction
+            let can_adopt = !force_fresh
                 && stale_session_id.as_ref() != Some(&existing.session_id)
                 && active_session_matches_request(
                     existing,
@@ -1674,19 +1679,84 @@ enum RecoveryTrigger {
     Startup,
 }
 
+const MAX_RESTART_NOTE_ENTRIES: usize = 10;
+
 struct RestartContinuationCandidate {
     thread_id: ThreadId,
     goal_objective: Option<String>,
     delegated_task_id: Option<DelegatedTaskId>,
+    interrupted_children: Vec<(DelegatedTaskId, String)>,
 }
 
-fn build_restart_continuation_text(goal_objective: Option<&str>) -> String {
-    match goal_objective {
-        Some(objective) => format!(
-            "{RESTART_CONTINUATION_TEXT}\n\nActive goal: {objective}\n\nContinue working toward the active goal and emit <!-- GOAL_COMPLETE --> once every deliverable is verified."
-        ),
-        None => RESTART_CONTINUATION_TEXT.to_owned(),
+/// Returns true when the parent thread of a delegated child task was manually stopped
+/// (as opposed to interrupted by the server restart itself), so the child must not
+/// auto-continue on startup.
+pub(crate) fn is_delegated_parent_stopped(
+    conn: &rusqlite::Connection,
+    task: &cgear_contracts::DelegatedTaskRecord,
+) -> Result<bool> {
+    let Some(parent) = ProjectionStore::get_thread_shell(conn, &task.parent_thread_id)? else {
+        return Ok(false);
+    };
+    if parent.queue_held {
+        return Ok(true);
     }
+    if parent.status == ThreadStatus::Interrupted
+        && parent.last_error.as_deref() != Some(RESTART_INTERRUPTED_REASON)
+    {
+        return Ok(true);
+    }
+    if let Some(parent_run) = ProjectionStore::get_run(conn, &task.parent_run_id)?
+        && parent_run.status == RunStatus::Interrupted
+        && parent_run.error.as_deref() != Some(RESTART_INTERRUPTED_REASON)
+    {
+        return Ok(true);
+    }
+    let parent_runs = ProjectionStore::list_runs(conn, &task.parent_thread_id)?;
+    if let Some(latest) = parent_runs
+        .iter()
+        .filter(|r| r.status != RunStatus::Queued)
+        .max_by_key(|r| r.ordinal)
+        && latest.status == RunStatus::Interrupted
+        && latest.error.as_deref() != Some(RESTART_INTERRUPTED_REASON)
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn build_restart_continuation_text(
+    goal_objective: Option<&str>,
+    interrupted_children: &[(DelegatedTaskId, String)],
+) -> String {
+    let mut parts = vec![RESTART_CONTINUATION_TEXT.to_owned()];
+    if !interrupted_children.is_empty() {
+        let mut lines = vec![
+            "Note: the cgear server restarted and these delegated child tasks were interrupted before they finished. Check their status and resume or restart what you still need:".to_owned(),
+        ];
+        for (task_id, title) in interrupted_children.iter().take(MAX_RESTART_NOTE_ENTRIES) {
+            let clean_title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+            let label = if clean_title.is_empty() {
+                format!("delegated task (task {task_id})")
+            } else {
+                format!("{clean_title} (task {task_id})")
+            };
+            lines.push(format!("- {label}"));
+        }
+        let omitted = interrupted_children
+            .len()
+            .saturating_sub(MAX_RESTART_NOTE_ENTRIES);
+        if omitted > 0 {
+            lines.push(format!("- and {omitted} more"));
+        }
+        parts.push(lines.join("\n"));
+    }
+    if let Some(objective) = goal_objective {
+        parts.push(format!(
+            "Active goal: {objective}\n\nContinue working toward the active goal and emit <!-- GOAL_COMPLETE --> once every deliverable is verified."
+        ));
+    }
+    parts.join("\n\n")
 }
 
 /// Startup/shutdown recovery service: marks runs, tasks, requests, sessions, and unsettled
@@ -1983,6 +2053,9 @@ async fn continue_interrupted_threads_on_startup(orchestrator: &Orchestrator) ->
                     {
                         continue;
                     }
+                    if is_delegated_parent_stopped(conn, &task)? {
+                        continue;
+                    }
                     Some(task.task_id)
                 }
                 None => None,
@@ -1990,6 +2063,15 @@ async fn continue_interrupted_threads_on_startup(orchestrator: &Orchestrator) ->
             if thread.goal.is_none() && delegated_task_id.is_none() {
                 continue;
             }
+            let interrupted_children = ProjectionStore::list_delegated_tasks(conn, &thread.id)?
+                .into_iter()
+                .filter(|task| {
+                    (task.status == RunStatus::Interrupted
+                        || task.work_state == DelegatedTaskWorkState::Failed)
+                        && task.summary.as_deref() == Some(RESTART_INTERRUPTED_REASON)
+                })
+                .map(|task| (task.task_id, task.title))
+                .collect::<Vec<_>>();
             candidates.push(RestartContinuationCandidate {
                 thread_id: thread.id,
                 goal_objective: thread
@@ -1998,6 +2080,7 @@ async fn continue_interrupted_threads_on_startup(orchestrator: &Orchestrator) ->
                     .filter(|goal| goal.status == ThreadGoalStatus::Active)
                     .map(|goal| goal.objective.clone()),
                 delegated_task_id,
+                interrupted_children,
             });
         }
         candidates
@@ -2005,7 +2088,10 @@ async fn continue_interrupted_threads_on_startup(orchestrator: &Orchestrator) ->
 
     let mut continued = 0usize;
     for candidate in candidates {
-        let text = build_restart_continuation_text(candidate.goal_objective.as_deref());
+        let text = build_restart_continuation_text(
+            candidate.goal_objective.as_deref(),
+            &candidate.interrupted_children,
+        );
         let run_id = RunId::generate();
         match orchestrator
             .enqueue_restart_continuation(
@@ -2377,6 +2463,7 @@ async fn execute_effect(
                         &run.provider_instance_id,
                         run_id,
                         &thread.model_selection,
+                        run.fresh_context,
                         target_registered,
                         open_input,
                     )
@@ -2638,6 +2725,8 @@ async fn execute_effect(
                         sender_thread_id,
                         model_selection: None,
                         queue_if_running: true,
+                        fresh_context: false,
+                        restart_active: false,
                         attachments: Vec::new(),
                         output_schema: None,
                     }, notification)
@@ -2899,6 +2988,8 @@ async fn execute_effect(
                         sender_thread_id,
                         model_selection: None,
                         queue_if_running: true,
+                        fresh_context: false,
+                        restart_active: false,
                         attachments: Vec::new(),
                         output_schema: None,
                     }, notification)

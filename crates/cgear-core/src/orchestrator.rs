@@ -9,7 +9,7 @@ use cgear_contracts::{
     HandoffWorkspaceSummary, InteractionMode, IsoDateTime, LinkOrigin, ModelSelection,
     OrchestrationCommand, OrchestrationEvent, OutboxEffect, PeerLinkId, ProjectId, ProjectShell,
     ProviderEvent, RequestStatus, RunId, RunRecord, RunStatus, RuntimeMode, RuntimeRequest,
-    RuntimeRequestKind, SessionId, SystemNoteLevel, ThreadDetail, ThreadGoal, ThreadGoalAction,
+    RuntimeRequestKind, SessionId, SettlementOverride, SystemNoteLevel, ThreadDetail, ThreadGoal, ThreadGoalAction,
     ThreadGoalStatus, ThreadHandoffMode, ThreadHandoffRecord, ThreadHandoffStatus, ThreadId,
     ThreadItemsPage, ThreadLineage, ThreadRelationship, ThreadSearchResult, ThreadShell,
     ThreadStatus, ToolCallStatus, TurnItem, TurnItemId, WorkspaceBackend, WorkspaceBackendKind,
@@ -415,6 +415,8 @@ impl Orchestrator {
             sender_thread_id: None,
             model_selection: None,
             queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
             attachments: Vec::new(),
             output_schema: None,
         };
@@ -862,6 +864,20 @@ impl Orchestrator {
                     return Ok(None);
                 };
                 if check_link_origin_for_thread(fencing_origin, &source).is_some() {
+                    return Ok(None);
+                }
+                if let OrchestrationCommand::ThreadFork { side_chat: true, .. } = &command
+                    && (source.side_chat
+                        || source.lineage.relationship_to_parent == Some(ThreadRelationship::Subagent)
+                        || (source.lineage.parent_thread_id.is_some()
+                            && ProjectionStore::find_delegated_task_by_child_thread(
+                                conn,
+                                source_thread_id,
+                            )
+                            .ok()
+                            .flatten()
+                            .is_some()))
+                {
                     return Ok(None);
                 }
                 let Some(project) = ProjectionStore::get_project_shell(conn, &source.project_id)
@@ -1925,6 +1941,7 @@ impl Orchestrator {
                     link_origin: effective_origin,
                     handoff: Some(handoff_record.clone()),
                     goal: None,
+                    side_chat: false,
                     queue_held: false,
                     limit_recovery: None,
                 };
@@ -2093,6 +2110,16 @@ impl Orchestrator {
                         error: format!("delegated task {task_id} is already settled"),
                     });
                 }
+                if crate::effect_worker::is_delegated_parent_stopped(tx, &task)? {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: thread_id.to_string(),
+                        command_type: "runRestartContinue".to_owned(),
+                        error: format!(
+                            "delegated task {task_id} skipped because parent thread was stopped"
+                        ),
+                    });
+                }
                 Some(task)
             } else {
                 None
@@ -2128,6 +2155,7 @@ impl Orchestrator {
                 usage: None,
                 queue_order: None,
                 follows_thread_selection: true,
+                fresh_context: false,
                 output_schema: None,
                 structured_output: None,
             };
@@ -2661,6 +2689,7 @@ impl Orchestrator {
                     usage: None,
                     queue_order: None,
                     follows_thread_selection: true,
+                    fresh_context: false,
                     output_schema: None,
                     structured_output: None,
                 };
@@ -2767,6 +2796,9 @@ impl Orchestrator {
                     t.status == ThreadStatus::Idle
                         && t.active_run_id.is_none()
                         && t.pending_request_count == 0
+                        && t.snoozed_until.is_none()
+                        && t.settled_override != Some(SettlementOverride::Settled)
+                        && t.settled_at.is_none()
                         && check_handoff_mutation_lock(t).is_none()
                 })
                 .map(|t| t.id)
@@ -3418,6 +3450,7 @@ impl Orchestrator {
                                     usage: None,
                                     queue_order: None,
                                     follows_thread_selection: true,
+                                    fresh_context: false,
                                     output_schema: None,
                                     structured_output: None,
                                 };
@@ -4505,9 +4538,26 @@ fn compaction_blocker_reason(
         )));
     }
     if matches!(trigger, CompactionTrigger::Auto | CompactionTrigger::Idle) {
+        if thread.snoozed_until.is_some() {
+            return Ok(Some(format!("thread {} is snoozed", thread.id)));
+        }
+        if thread.settled_override == Some(SettlementOverride::Settled)
+            || thread.settled_at.is_some()
+        {
+            return Ok(Some(format!("thread {} is settled", thread.id)));
+        }
         if ProjectionStore::expects_delegated_wake(tx, &thread.id)? {
             return Ok(Some(format!(
                 "thread {} has pending delegated wakes",
+                thread.id
+            )));
+        }
+        if ProjectionStore::list_delegated_tasks(tx, &thread.id)?
+            .iter()
+            .any(|task| task.status.is_active())
+        {
+            return Ok(Some(format!(
+                "thread {} has active delegated child tasks",
                 thread.id
             )));
         }
@@ -5072,6 +5122,7 @@ fn append_initial_turn(
         usage: None,
         queue_order: None,
         follows_thread_selection: false,
+        fresh_context: false,
         output_schema,
         structured_output: None,
     };
@@ -5478,6 +5529,7 @@ fn build_command(
                 link_origin: effective_link_origin,
                 handoff: None,
                 goal: None,
+                side_chat: false,
                 queue_held: false,
                 limit_recovery: None,
             };
@@ -5601,6 +5653,7 @@ fn build_command(
             up_to_run_id,
             title,
             workspace_mode,
+            side_chat,
         } => {
             let Some(source) = ProjectionStore::get_thread_shell(tx, &source_thread_id)? else {
                 return Ok(CommandDecision::Reject {
@@ -5617,6 +5670,32 @@ fn build_command(
                     command_type,
                     error: err,
                 });
+            }
+            if side_chat {
+                if source.side_chat {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: source_thread_id.to_string(),
+                        command_type,
+                        error: "A side chat cannot start another side chat.".to_owned(),
+                    });
+                }
+                let is_delegated_child =
+                    source.lineage.relationship_to_parent == Some(ThreadRelationship::Subagent)
+                        || (source.lineage.parent_thread_id.is_some()
+                            && ProjectionStore::find_delegated_task_by_child_thread(
+                                tx,
+                                &source_thread_id,
+                            )?
+                            .is_some());
+                if is_delegated_child {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: source_thread_id.to_string(),
+                        command_type,
+                        error: "A subagent cannot start a side chat.".to_owned(),
+                    });
+                }
             }
             if ProjectionStore::get_thread_shell(tx, &new_thread_id)?.is_some() {
                 return Ok(CommandDecision::Reject {
@@ -5743,11 +5822,16 @@ fn build_command(
                 last_visited_at: None,
                 unread_override: false,
                 tags: Vec::new(),
-                group: source.group.clone(),
+                group: if side_chat {
+                    None
+                } else {
+                    source.group.clone()
+                },
                 workspace,
                 link_origin: fork_link_origin,
                 handoff: None,
                 goal: None,
+                side_chat,
                 queue_held: false,
                 limit_recovery: None,
             };
@@ -6758,6 +6842,8 @@ fn build_command(
             sender_thread_id,
             model_selection,
             queue_if_running,
+            fresh_context,
+            restart_active,
             attachments,
             output_schema,
         } => {
@@ -6960,11 +7046,70 @@ fn build_command(
                 }
             }
 
-            let has_active = thread.active_run_id.is_some()
+            let mut has_active = thread.active_run_id.is_some()
                 && matches!(
                     thread.status,
                     ThreadStatus::Running | ThreadStatus::WaitingApproval
                 );
+            let mut pre_events = Vec::new();
+            let mut pre_effects = Vec::new();
+            if has_active && restart_active {
+                if let Some(active_rid) = thread.active_run_id.clone()
+                    && let Some(mut active_run) = ProjectionStore::get_run(tx, &active_rid)?
+                    && active_run.status.is_active()
+                {
+                    if let Some(DelegatedNotification::DelegatedTask { task_ids, .. }) =
+                        ProjectionStore::run_input_origin(tx, &thread_id, &active_rid)?.1
+                    {
+                        for id in task_ids {
+                            let Some(mut task) = ProjectionStore::get_delegated_task(tx, &id)?
+                            else {
+                                continue;
+                            };
+                            if task.parent_thread_id == thread_id
+                                && matches!(
+                                    &task.completion_delivery,
+                                    Some(CompletionDelivery::Claimed { run_id }) if run_id == &active_rid
+                                )
+                            {
+                                task.completion_delivery = Some(CompletionDelivery::Disposed);
+                                task.notification_disposed_at = Some(now.clone());
+                                task.observed_by_parent_run_id = None;
+                                task.updated_at = now.clone();
+                                pre_events.push(thread_event(
+                                    &thread_id,
+                                    OrchestrationEvent::DelegatedTaskUpdated { task },
+                                ));
+                            }
+                        }
+                    }
+                    active_run.status = RunStatus::Interrupted;
+                    active_run.completed_at = Some(now.clone());
+                    active_run.error = Some("Superseded by new message".to_owned());
+                    ProjectionStore::upsert_run(tx, &active_run)?;
+                    pre_events.push(thread_event(
+                        &thread_id,
+                        OrchestrationEvent::RunUpdated { run: active_run },
+                    ));
+                    if let Some(session) =
+                        ProjectionStore::get_active_provider_session(tx, &thread_id)?
+                    {
+                        pre_effects.push(PendingEffect::new(
+                            thread_id.clone(),
+                            OutboxEffect::InterruptTurn {
+                                session_id: session.session_id,
+                                thread_id: thread_id.clone(),
+                                run_id: active_rid,
+                            },
+                        ));
+                    }
+                }
+                cancel_pending_requests_for_thread(tx, &thread_id, &now, &mut pre_events)?;
+                thread.pending_request_count = 0;
+                thread.active_run_id = None;
+                thread.queue_held = false;
+                has_active = false;
+            }
             if has_active && !queue_if_running {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
@@ -6974,7 +7119,6 @@ fn build_command(
                 });
             }
 
-            let mut pre_events = Vec::new();
             // A failed inline steer transfers its claim to the fallback run.
             // An intervening read or dismissal must not recreate the wake.
             if let Some(DelegatedNotification::DelegatedTask { task_ids, .. }) = &notification {
@@ -7057,6 +7201,7 @@ fn build_command(
                 usage: None,
                 queue_order: None,
                 follows_thread_selection,
+                fresh_context,
                 output_schema,
                 structured_output: None,
             };
@@ -7073,7 +7218,7 @@ fn build_command(
                 created_at: now.clone(),
             };
 
-            let mut effects = Vec::new();
+            let mut effects = pre_effects;
             if !has_active && !(delegated_return && thread.queue_held) {
                 thread.status = ThreadStatus::Running;
                 thread.active_run_id = Some(run_id.clone());
@@ -9040,6 +9185,7 @@ fn build_command(
                 link_origin: child_link_origin,
                 handoff: None,
                 goal: None,
+                side_chat: false,
                 queue_held: false,
                 limit_recovery: None,
             };
@@ -9064,6 +9210,7 @@ fn build_command(
                 usage: None,
                 queue_order: None,
                 follows_thread_selection: false,
+                fresh_context: false,
                 output_schema: None,
                 structured_output: None,
             };

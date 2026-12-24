@@ -108,6 +108,8 @@ async fn send_message(
         sender_thread_id: None,
         model_selection: None,
         queue_if_running,
+        fresh_context: false,
+        restart_active: false,
         attachments: Vec::new(),
         output_schema: None,
     })
