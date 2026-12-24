@@ -42,8 +42,6 @@ import {
   Tabs,
   TabsList,
   TabsTrigger,
-  Tooltip,
-  TooltipContent,
   toast,
 } from "nsh-shadcn";
 
