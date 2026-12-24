@@ -18,6 +18,8 @@ import {
   DiffView,
   Editor,
   Input as BaseInput,
+  ResizablePanel,
+  ResizablePanelGroup,
   Tree,
   type EditorPosition,
   type EditorRef,
@@ -40,7 +42,6 @@ import {
   EmptyTitle,
   Input,
   Select,
-  Separator,
   Spinner,
   Tabs,
   TabsList,
@@ -502,6 +503,20 @@ export function FilesTab(props: FilesTabProps) {
   const conflict = signal<FileWriteResult | null>(null);
   const conflictDiffOpen = signal(false);
   const conflictDiscardConfirm = signal(false);
+  const treePaneSize = signal(320);
+  const editorPaneSize = signal(680);
+  const hasEditorPane = computed(
+    () => fileLoading() || fileError() !== null || openedFile() !== null,
+  );
+  const canSave = computed(
+    () =>
+      draftDirty() &&
+      !saving() &&
+      !fileLoading() &&
+      openedFile() !== null &&
+      openedFile()?.binary !== true &&
+      openedFile()?.truncated !== true,
+  );
   const revealLine = signal<number | null>(null);
   const revealEndLine = signal<number | null>(null);
   const quoteOpen = signal(false);
@@ -1981,6 +1996,9 @@ export function FilesTab(props: FilesTabProps) {
     const diff = conflictDiff();
     return diff === null ? "" : formatFileConflictDiffSummary(diff);
   });
+  const conflictDiffActive = computed(
+    () => conflict() !== null && conflictDiffOpen() && conflictDiff() !== null,
+  );
 
   const renderTreeItem = (entry: TreeEntry) => {
     if (entry.id.startsWith(TREE_NOTE_PREFIX)) {
@@ -2082,30 +2100,27 @@ export function FilesTab(props: FilesTabProps) {
               <TooltipContent text="Clear search" />
             </Tooltip>
           </If>
-          <Tooltip
-            trigger={
-              <Button
-                variant="ghost"
-                size="icon-xs"
-                icon="search"
-                accessibilityLabel={
-                  searching()
-                    ? "Searching files"
-                    : searchMode() === "ignored"
-                      ? "List ignored files"
-                      : "Search files"
-                }
-                disabled={
-                  searching() ||
-                  (searchQuery().trim() === "" && searchMode() !== "ignored")
-                }
-                onPress={() => void runSearch()}
-                testID="files-search-submit"
-              />
-            }
-          >
-            <TooltipContent text={searchMode() === "ignored" ? "List ignored" : "Search"} />
-          </Tooltip>
+          <If when={searchQuery().trim() !== "" || searchMode() === "ignored"}>
+            <Button
+              variant="ghost"
+              size="xs"
+              label={searching() ? "…" : searchMode() === "ignored" ? "List" : "Search"}
+              accessibilityLabel={
+                searching()
+                  ? "Searching files"
+                  : searchMode() === "ignored"
+                    ? "List ignored files"
+                    : "Search files"
+              }
+              disabled={
+                searching() ||
+                (searchQuery().trim() === "" && searchMode() !== "ignored")
+              }
+              onPress={() => void runSearch()}
+              testID="files-search-submit"
+              class="h-5 shrink-0 px-1.5 text-[11px]"
+            />
+          </If>
           <Tooltip
             trigger={
               <Button
@@ -2290,6 +2305,31 @@ export function FilesTab(props: FilesTabProps) {
         </View>
       </If>
 
+      <ResizablePanelGroup
+        axis="vertical"
+        class="flex-1 min-h-0 w-full"
+        handleClass="bg-border group-hover:bg-ring group-active:bg-primary"
+        handleAccessibilityLabel="Resize file tree and editor"
+        onResize={({ sizes }) => {
+          if (!hasEditorPane() || sizes.length !== 2) return;
+          const top = sizes[0];
+          const bottom = sizes[1];
+          if (
+            top !== undefined &&
+            bottom !== undefined &&
+            top > 0 &&
+            bottom > 0
+          ) {
+            treePaneSize.set(Math.round(top));
+            editorPaneSize.set(Math.round(bottom));
+          }
+        }}
+      >
+        <ResizablePanel
+          size={hasEditorPane() ? treePaneSize() : undefined}
+          minSize={120}
+          class="w-full min-h-0 flex-col"
+        >
       <If when={searchActive()}>
         <Scroll
           class="flex-1 min-h-0"
@@ -2780,15 +2820,16 @@ export function FilesTab(props: FilesTabProps) {
           }
         />
       </If>
+        </ResizablePanel>
 
-      <If when={fileLoading() || fileError() !== null || openedFile() !== null}>
-        <Separator />
-        <View
-          class="shrink-0 gap-1.5 bg-background p-2"
-          style={{
-            maxHeight: conflictDiffOpen() ? 600 : conflict() !== null ? 480 : 400,
-          }}
+        <ResizablePanel
+          size={editorPaneSize()}
+          minSize={120}
+          visible={hasEditorPane()}
+          class="w-full min-h-0 flex-col"
         >
+      <If when={hasEditorPane()}>
+        <View class="flex-1 min-h-0 flex-col gap-1.5 bg-background p-2">
           <If when={fileError() !== null}>
             <Alert variant="destructive" icon="circle-alert" testID="files-file-error" class="py-1.5">
               <AlertDescription description={fileError()} />
@@ -2853,14 +2894,9 @@ export function FilesTab(props: FilesTabProps) {
               </If>
               <Button
                 size="xs"
-                variant="default"
+                variant={canSave() ? "default" : "outline"}
                 label={saving() ? "Saving…" : "Save"}
-                disabled={
-                  saving() ||
-                  fileLoading() ||
-                  openedFile()?.binary === true ||
-                  openedFile()?.truncated === true
-                }
+                disabled={!canSave()}
                 onPress={() => void save()}
                 testID="files-save"
               />
@@ -2972,11 +3008,25 @@ export function FilesTab(props: FilesTabProps) {
             </If>
 
             <If when={conflict() !== null}>
-              <Alert
-                icon="triangle-alert"
-                testID="files-conflict"
-                class="gap-1.5 border-amber-500/30 bg-amber-500/10 py-2"
+              <View
+                class="min-h-0 flex-col"
+                classList={{
+                  "flex-1": conflictDiffActive(),
+                  "shrink-0": !conflictDiffActive(),
+                }}
               >
+                <Scroll
+                  class="min-h-0"
+                  classList={{
+                    "flex-1": conflictDiffActive(),
+                  }}
+                  style={conflictDiffActive() ? undefined : { maxHeight: 240 }}
+                >
+                  <Alert
+                    icon="triangle-alert"
+                    testID="files-conflict"
+                    class="gap-1.5 border-amber-500/30 bg-amber-500/10 py-2"
+                  >
                 <AlertTitle title="External edit conflict" class="text-xs text-amber-800 dark:text-amber-200" />
                 <AlertDescription
                   description={
@@ -3114,7 +3164,7 @@ export function FilesTab(props: FilesTabProps) {
                       layout="unified"
                       fontSize={11}
                       lineHeight={18}
-                      style={{ height: 132 }}
+                      style={{ height: 160 }}
                       class="w-full rounded border border-border/50"
                     />
                     <If when={conflictDiff()?.truncated === true}>
@@ -3129,7 +3179,9 @@ export function FilesTab(props: FilesTabProps) {
                     </If>
                   </View>
                 </If>
-              </Alert>
+                  </Alert>
+                </Scroll>
+              </View>
             </If>
 
             <If when={openedFile()?.binary === true}>
@@ -3189,13 +3241,14 @@ export function FilesTab(props: FilesTabProps) {
                 }}
                 accessibilityLabel={editorLabel()}
                 testID="files-editor"
-                class="w-full rounded-md border border-border/60 bg-background"
-                style={{ height: conflictDiffOpen() ? 140 : 228 }}
+                class="flex-1 min-h-0 w-full rounded-md border border-border/60 bg-background"
               />
             </If>
           </If>
         </View>
       </If>
+        </ResizablePanel>
+      </ResizablePanelGroup>
 
       <If when={floatingSelection()}>
         {(snap) => (
