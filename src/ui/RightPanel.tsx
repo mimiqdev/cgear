@@ -37,8 +37,6 @@ import {
   EmptyTitle,
   Separator,
   Spinner,
-  Tooltip,
-  TooltipContent,
 } from "nsh-shadcn";
 
 import type { ThreadId, ThreadShell } from "../contracts";
@@ -47,6 +45,7 @@ import type { AssistantCitation } from "./assistantCitations";
 import { ChangesTab } from "./ChangesTab";
 import { FilesTab } from "./FilesTab";
 import { UiIcon, UiIconButton, type IconName } from "./icons";
+import { UiTooltip } from "./primitives";
 import { describeError, runtimeModeLabel } from "./logic";
 import { isSideChatUnused } from "./sideChat";
 import {
@@ -228,6 +227,7 @@ export function RightPanel(props: RightPanelProps) {
   const focusedTabId = signal<string | null>(null);
   const selection = signal<RightPanelSelection | null>(null);
   const touchSelection = signal<string[] | null>(null);
+  const addMenuOpen = signal(false);
   const tabMenuId = signal<string | null>(null);
   const panelWidth = signal(0);
   const dragState = signal<{
@@ -1278,21 +1278,28 @@ export function RightPanel(props: RightPanelProps) {
                   }}
                 </Each>
               </Tabs>
-              <DropdownMenu
-                align="end"
-                sideOffset={4}
-                contentClass="w-56 rounded-lg border-border bg-popover p-1 text-popover-foreground shadow-lg"
+              <UiTooltip
+                text="Add panel"
+                side="bottom"
+                open={addMenuOpen() ? false : null}
                 trigger={
-                  <DropdownMenuTrigger
-                    variant="ghost"
-                    size="icon-xs"
-                    icon="plus"
-                    accessibilityLabel="Add panel surface"
-                    testID="right-panel-add-surface"
-                    class="size-6 rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
-                  />
-                }
-              >
+                  <DropdownMenu
+                    open={addMenuOpen()}
+                    onOpenChange={({ open }) => addMenuOpen.set(open)}
+                    align="end"
+                    sideOffset={4}
+                    contentClass="w-56 rounded-lg border-border bg-popover p-1 text-popover-foreground shadow-lg"
+                    trigger={
+                      <DropdownMenuTrigger
+                        variant="ghost"
+                        size="icon-xs"
+                        icon="plus"
+                        accessibilityLabel="Add panel surface"
+                        testID="right-panel-add-surface"
+                        class="size-6 rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+                      />
+                    }
+                  >
                 <If when={props.onAddSideChat !== undefined}>
                   <DropdownMenuItem
                     label="New side chat"
@@ -1357,7 +1364,9 @@ export function RightPanel(props: RightPanelProps) {
                     onSelect={() => props.onResetWidth?.()}
                   />
                 </If>
-              </DropdownMenu>
+                  </DropdownMenu>
+                }
+              />
             </View>
           </Scroll>
           <If when={hasOverflow()}>
@@ -1366,7 +1375,8 @@ export function RightPanel(props: RightPanelProps) {
               role="group"
               accessibilityLabel="Scroll panel tabs"
             >
-              <Tooltip
+              <UiTooltip
+                text="Scroll tabs left"
                 side="bottom"
                 trigger={
                   <Button
@@ -1386,10 +1396,9 @@ export function RightPanel(props: RightPanelProps) {
                     </View>
                   </Button>
                 }
-              >
-                <TooltipContent text="Scroll tabs left" />
-              </Tooltip>
-              <Tooltip
+              />
+              <UiTooltip
+                text="Scroll tabs right"
                 side="bottom"
                 trigger={
                   <Button
@@ -1407,17 +1416,17 @@ export function RightPanel(props: RightPanelProps) {
                     />
                   </Button>
                 }
-              >
-                <TooltipContent text="Scroll tabs right" />
-              </Tooltip>
+              />
             </View>
           </If>
         </View>
         <View class="shrink-0 flex-row items-center gap-0.5">
           <Separator orientation="vertical" class="mx-0.5 h-4" />
           <If when={props.onToggleMaximize !== undefined}>
-            <Tooltip
+            <UiTooltip
+              text={props.maximized ? "Restore panel width" : "Maximize panel"}
               side="bottom"
+              align="end"
               trigger={
                 <UiIconButton
                   icon={props.maximized ? "minimize2" : "maximize2"}
@@ -1427,15 +1436,13 @@ export function RightPanel(props: RightPanelProps) {
                   testID="right-panel-maximize"
                 />
               }
-            >
-              <TooltipContent
-                text={props.maximized ? "Restore panel width" : "Maximize panel"}
-              />
-            </Tooltip>
+            />
           </If>
           <If when={props.onClose !== undefined}>
-            <Tooltip
+            <UiTooltip
+              text="Close inspector"
               side="bottom"
+              align="end"
               trigger={
                 <UiIconButton
                   icon="x"
@@ -1445,9 +1452,7 @@ export function RightPanel(props: RightPanelProps) {
                   testID="inspector-close"
                 />
               }
-            >
-              <TooltipContent text="Close inspector" />
-            </Tooltip>
+            />
           </If>
         </View>
       </View>
@@ -1626,8 +1631,10 @@ function PeersPanel(props: { registry: ClientRegistry }) {
             {`Peers (${peers().length})`}
           </Text>
         </View>
-        <Tooltip
+        <UiTooltip
+          text="Refresh peer links"
           side="bottom"
+          align="end"
           trigger={
             <UiIconButton
               icon="refresh"
@@ -1638,9 +1645,7 @@ function PeersPanel(props: { registry: ClientRegistry }) {
               testID="peers-refresh"
             />
           }
-        >
-          <TooltipContent text="Refresh peer links" />
-        </Tooltip>
+        />
       </View>
 
       <Scroll class="flex-1 min-h-0" contentClass="p-1.5 gap-1">

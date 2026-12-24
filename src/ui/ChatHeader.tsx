@@ -24,8 +24,6 @@ import {
   FieldLabel,
   Select,
   Textarea,
-  Tooltip,
-  TooltipContent,
 } from "nsh-shadcn";
 
 import type {
@@ -46,7 +44,7 @@ import { resolveCommandShortcutLabel } from "./commandPaletteLogic";
 import { ThreadDetailsPanel } from "./ThreadDetailsPanel";
 import { type IconName, UiIcon, UiIconButton } from "./icons";
 import { describeError, dispatchChecked } from "./logic";
-import { UiButton, UiErrorBanner, UiField, UiToggle } from "./primitives";
+import { UiButton, UiErrorBanner, UiField, UiToggle, UiTooltip } from "./primitives";
 import {
   EMPTY_PROJECT_SCRIPT_DRAFT,
   PROJECT_SCRIPT_CONFLICT_MESSAGE,
@@ -1394,28 +1392,33 @@ export function ChatHeader(props: ChatHeaderProps) {
           </If>
 
           <If when={showScriptMenu()}>
-            <DropdownMenu
-              open={scriptsMenuOpen()}
-              onOpenChange={({ open }) => {
-                if (open && (scriptsBusy() || scriptsSaving())) return;
-                scriptsMenuOpen.set(open);
-              }}
-              align="end"
-              sideOffset={4}
-              contentClass="w-72 rounded-lg border-border bg-popover p-1 text-popover-foreground shadow-lg"
+            <UiTooltip
+              text="Run project script"
+              side="bottom"
+              open={scriptsMenuOpen() ? false : null}
               trigger={
-                <DropdownMenuTrigger
-                  variant="ghost"
-                  size="icon-sm"
-                  accessibilityLabel="Run project script"
-                  testID="header-project-scripts"
-                  class="size-7 rounded-md"
-                  classList={{ "opacity-40": scriptsBusy() || scriptsSaving() }}
+                <DropdownMenu
+                  open={scriptsMenuOpen()}
+                  onOpenChange={({ open }) => {
+                    if (open && (scriptsBusy() || scriptsSaving())) return;
+                    scriptsMenuOpen.set(open);
+                  }}
+                  align="end"
+                  sideOffset={4}
+                  contentClass="w-72 rounded-lg border-border bg-popover p-1 text-popover-foreground shadow-lg"
+                  trigger={
+                    <DropdownMenuTrigger
+                      variant="ghost"
+                      size="icon-sm"
+                      accessibilityLabel="Run project script"
+                      testID="header-project-scripts"
+                      class="size-7 rounded-md"
+                      classList={{ "opacity-40": scriptsBusy() || scriptsSaving() }}
+                    >
+                      <UiIcon name="play" class="size-3.5 shrink-0 tint-foreground" />
+                    </DropdownMenuTrigger>
+                  }
                 >
-                  <UiIcon name="play" class="size-3.5 shrink-0 tint-foreground" />
-                </DropdownMenuTrigger>
-              }
-            >
               <If when={scriptsLoading() && projectScripts().length === 0}>
                 <Text class="px-2 py-1.5 text-xs text-muted-foreground">Loading project scripts…</Text>
               </If>
@@ -1532,12 +1535,14 @@ export function ChatHeader(props: ChatHeaderProps) {
                   />
                 </View>
               </If>
-            </DropdownMenu>
+                </DropdownMenu>
+              }
+            />
           </If>
           <If when={activeThread() !== null && props.onOpenHandoff !== undefined}>
-            <Tooltip
+            <UiTooltip
+              text="Handoff to peer"
               side="bottom"
-              delayDuration={400}
               trigger={
                 <UiIconButton
                   icon="arrowRightLeft"
@@ -1547,13 +1552,11 @@ export function ChatHeader(props: ChatHeaderProps) {
                   testID="header-open-handoff"
                 />
               }
-            >
-              <TooltipContent text="Handoff to peer" />
-            </Tooltip>
+            />
           </If>
-          <Tooltip
+          <UiTooltip
+            text="Command palette"
             side="bottom"
-            delayDuration={400}
             trigger={
               <UiIconButton
                 icon="command"
@@ -1563,9 +1566,7 @@ export function ChatHeader(props: ChatHeaderProps) {
                 testID="header-command-palette"
               />
             }
-          >
-            <TooltipContent text="Command palette" />
-          </Tooltip>
+          />
           <If when={activeThread() !== null && props.onOpenSubagent !== undefined}>
             <ThreadDetailsPanel
               registry={props.registry}
@@ -1576,9 +1577,10 @@ export function ChatHeader(props: ChatHeaderProps) {
               onOpenProjectScripts={openAddScriptEditor}
             />
           </If>
-          <Tooltip
+          <UiTooltip
+            text="Toggle inspector"
             side="bottom"
-            delayDuration={400}
+            align={props.inspectorOpen === true ? "center" : "end"}
             trigger={
               <UiIconButton
                 icon="panelRight"
@@ -1589,9 +1591,7 @@ export function ChatHeader(props: ChatHeaderProps) {
                 testID="toggle-inspector"
               />
             }
-          >
-            <TooltipContent text="Toggle inspector" />
-          </Tooltip>
+          />
         </View>
       </View>
 

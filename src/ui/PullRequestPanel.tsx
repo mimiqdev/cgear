@@ -42,7 +42,7 @@ import type {
 import { UiIcon, UiIconButton } from "./icons";
 import { describeError, type Tone } from "./logic";
 import { TimelineMarkdown } from "./MarkdownExtensions";
-import { UiBadge, UiErrorBanner } from "./primitives";
+import { UiBadge, UiErrorBanner, UiTooltip } from "./primitives";
 import { PullRequestActivityList } from "./PullRequestActivityList";
 import { PullRequestCodeTab } from "./PullRequestCodeTab";
 import { PullRequestDiscussions } from "./PullRequestDiscussions";
@@ -850,7 +850,9 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                     </If>
                   </View>
                   <View class="shrink-0 flex-row items-center gap-0.5">
-                    <Tooltip
+                    <UiTooltip
+                      text={activeWatching() ? "Stop watching" : "Watch PR"}
+                      side="bottom"
                       trigger={
                         <UiIconButton
                           icon={activeWatching() ? "eyeOff" : "eye"}
@@ -871,10 +873,11 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                           testID="pr-header-watch-toggle"
                         />
                       }
-                    >
-                      <TooltipContent text={activeWatching() ? "Stop watching" : "Watch PR"} />
-                    </Tooltip>
-                    <Tooltip
+                    />
+                    <UiTooltip
+                      text="Open in browser"
+                      side="bottom"
+                      align="end"
                       trigger={
                         <UiIconButton
                           icon="externalLink"
@@ -884,10 +887,11 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                           testID="pr-open-browser"
                         />
                       }
-                    >
-                      <TooltipContent text="Open in browser" />
-                    </Tooltip>
-                    <Tooltip
+                    />
+                    <UiTooltip
+                      text="Refresh PR"
+                      side="bottom"
+                      align="end"
                       trigger={
                         <UiIconButton
                           icon="refresh"
@@ -898,9 +902,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                           testID="pr-refresh"
                         />
                       }
-                    >
-                      <TooltipContent text="Refresh PR" />
-                    </Tooltip>
+                    />
                   </View>
                 </View>
 

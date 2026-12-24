@@ -728,7 +728,7 @@ export function ProjectScriptEditorDialog(props: ProjectScriptEditorDialogProps)
                       testID="project-script-icon-trigger"
                       accessibilityLabel="Choose icon"
                       accessibilityState={{ disabled: busy(), expanded: iconPickerOpen() }}
-                      class="size-8 shrink-0 cursor-pointer items-center justify-center rounded-md border border-border bg-background shadow-xs transition hover:bg-accent active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
+                      class="size-8 shrink-0 cursor-pointer items-center justify-center rounded-md border border-border bg-background shadow-xs transition hover:bg-accent dark:border-input dark:bg-input/30 dark:hover:bg-input/50 active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
                       classList={{ "pointer-events-none opacity-50": busy() }}
                     >
                       <ScriptIcon icon={icon()} class="size-3.5 tint-foreground" />
