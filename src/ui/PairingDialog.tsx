@@ -42,6 +42,7 @@ import type {
   RuntimeMode,
 } from "../contracts";
 import type { ClientRegistry, SavedEnvironment } from "../runtime";
+import { UiIcon } from "./icons";
 import {
   RUNTIME_MODES,
   connectionMeta,
@@ -745,7 +746,11 @@ export function PairingDialog(props: PairingDialogProps) {
                   label={peerLinksLoading() ? "Refreshing…" : "Refresh"}
                   disabled={peerLinksLoading()}
                   leading={
-                    peerLinksLoading() ? <Spinner class="size-3.5" /> : undefined
+                    <UiIcon
+                      name="refresh"
+                      motion={peerLinksLoading() ? "spin" : undefined}
+                      class="size-3.5 shrink-0 tint-foreground"
+                    />
                   }
                   onPress={() => {
                     const env = props.registry.activeEnvironmentId();
@@ -881,9 +886,11 @@ export function PairingDialog(props: PairingDialogProps) {
                                     probingId() !== null || link().revokedAt !== undefined
                                   }
                                   leading={
-                                    probingId() === link().id ? (
-                                      <Spinner class="size-3.5" />
-                                    ) : undefined
+                                    <UiIcon
+                                      name="refresh"
+                                      motion={probingId() === link().id ? "spin" : undefined}
+                                      class="size-3.5 shrink-0 tint-foreground"
+                                    />
                                   }
                                   onPress={() => void probePeerLinkRow(link())}
                                   testID={`peer-probe-${link().id}`}

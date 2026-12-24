@@ -4785,6 +4785,11 @@ export function ChatComposer(props: ChatComposerProps) {
                                     name={mediaKindIconName(
                                       classifyMediaKind(item().mimeType, item().name),
                                     )}
+                                    motion={
+                                      attachmentStatuses()[item().id]?.status === "ready"
+                                        ? "pop"
+                                        : undefined
+                                    }
                                     class="size-3.5 shrink-0 tint-muted-foreground"
                                   />
                                 </If>
@@ -5431,6 +5436,7 @@ export function ChatComposer(props: ChatComposerProps) {
                 trigger={
                   <UiIconButton
                     icon="square"
+                    iconMotion="pulse"
                     size="sm"
                     tone="danger"
                     accessibilityLabel="Stop generation"
@@ -5512,7 +5518,7 @@ export function ChatComposer(props: ChatComposerProps) {
                     testID="composer-stop"
                     class="size-7 shrink-0 rounded-full bg-red-600/90 shadow-sm hover:bg-red-600 dark:bg-red-500/90 dark:hover:bg-red-500"
                   >
-                    <UiIcon name="square" class="size-3 shrink-0 tint-white" />
+                    <UiIcon name="square" motion="pulse" class="size-3 shrink-0 tint-white" />
                   </Button>
                 }
               >

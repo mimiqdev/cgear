@@ -552,7 +552,11 @@ function SubagentsListView(props: {
                   >
                     <View class="pt-0.5">
                       <If when={active() && entry().attentionKind === null}>
-                        <Spinner class="size-3.5 shrink-0 text-sky-500" accessibilityLabel="Running" />
+                        <UiIcon
+                          name="bot"
+                          motion="breathe"
+                          class="size-3.5 shrink-0 tint-sky-500"
+                        />
                       </If>
                       <If when={!active() || entry().attentionKind !== null}>
                         <UiIcon
@@ -1152,10 +1156,13 @@ export function SideThreadPane(props: SideThreadPaneProps) {
           </If>
           <UiIcon
             name={attentionKind() !== null ? "alertCircle" : "bot"}
+            motion={active() && attentionKind() === null ? "breathe" : undefined}
             class={
               attentionKind() !== null
                 ? "size-3.5 shrink-0 tint-amber-600 dark:tint-amber-400"
-                : "size-3.5 shrink-0 tint-muted-foreground"
+                : active()
+                  ? "size-3.5 shrink-0 tint-sky-500"
+                  : "size-3.5 shrink-0 tint-muted-foreground"
             }
           />
           <Text class="min-w-0 flex-1 truncate text-xs font-medium text-foreground">

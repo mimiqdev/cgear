@@ -222,11 +222,17 @@ export interface UiIconProps {
   class?: string;
   motion?: IconMotionPreset;
   rotateDeg?: number | Accessor<number>;
+  recycleKey?: string | Accessor<string>;
 }
 
 const DEFAULT_ICON_CLASS = "size-3.5 shrink-0 tint-muted-foreground";
 
 function resolveRotateDeg(value: number | Accessor<number> | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  return typeof value === "function" ? value() : value;
+}
+
+function resolveRecycleKey(value: string | Accessor<string> | undefined): string | undefined {
   if (value === undefined) return undefined;
   return typeof value === "function" ? value() : value;
 }
@@ -243,6 +249,7 @@ function seedSpringStart(motion: ReturnType<typeof createMotion>, spec: MotionSp
 export function UiIcon(props: UiIconProps) {
   const hasMotion = "motion" in props;
   const hasRotate = "rotateDeg" in props;
+  const hasRecycleKey = "recycleKey" in props;
   if (!hasMotion && !hasRotate) {
     return (
       <Image
@@ -289,10 +296,20 @@ export function UiIcon(props: UiIconProps) {
 
   if (hasRotate) {
     let initialized = false;
+    let lastRecycleKey = hasRecycleKey ? resolveRecycleKey(props.recycleKey) : undefined;
     effect(() => {
       const nextDeg = resolveRotateDeg(props.rotateDeg);
+      const nextKey = hasRecycleKey ? resolveRecycleKey(props.recycleKey) : undefined;
       if (!initialized) {
         initialized = true;
+        return;
+      }
+      if (hasRecycleKey && nextKey !== lastRecycleKey) {
+        lastRecycleKey = nextKey;
+        if (nextDeg !== undefined) {
+          motion.stop();
+          motion.rotate.set(nextDeg);
+        }
         return;
       }
       if (nextDeg === undefined || (hasMotion && props.motion !== undefined)) return;

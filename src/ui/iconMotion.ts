@@ -24,7 +24,7 @@ export const ICON_MOTION_SPECS: Readonly<Record<IconMotionPreset, MotionSpec>> =
     iterations: "infinite",
   },
   breathe: {
-    keyframes: { opacity: [0.65, 1], scale: [0.94, 1.06] },
+    keyframes: { opacity: [0.5, 1], scale: [0.9, 1.12] },
     duration: 1200,
     easing: "easeInOut",
     direction: "alternate",
@@ -38,7 +38,7 @@ export const ICON_MOTION_SPECS: Readonly<Record<IconMotionPreset, MotionSpec>> =
     iterations: "infinite",
   },
   wiggle: {
-    keyframes: { rotate: [-10, 10] },
+    keyframes: { rotate: [-14, 14] },
     duration: 650,
     easing: "easeInOut",
     direction: "alternate",

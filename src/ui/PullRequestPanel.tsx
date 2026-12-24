@@ -41,6 +41,7 @@ import type {
 } from "../runtime";
 import { classifyMarkdownLinkUrl } from "./chatMarkdownLinks";
 import { FileQuickPreviewDialog, type FileQuickPreviewTarget } from "./FileQuickPreviewDialog";
+import { resolveChevronRotateDeg } from "./iconMotion";
 import { UiIcon, UiIconButton, type IconName } from "./icons";
 import { describeError, type Tone } from "./logic";
 import { TimelineMarkdown } from "./MarkdownExtensions";
@@ -383,6 +384,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
   const targetLoading = signal(false);
   const targetError = signal<string | null>(null);
   const quickPreviewFile = signal<FileQuickPreviewTarget | null>(null);
+  const copiedKey = signal<"sha" | "branch" | null>(null);
 
   let lastThreadScope = "";
   let lastTargetKey = "";
@@ -394,6 +396,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
   let targetGeneration = 0;
   let targetAbort: AbortController | undefined;
   let mergeConfirmTimer: ReturnType<typeof setTimeout> | null = null;
+  let copiedKeyTimer: ReturnType<typeof setTimeout> | null = null;
 
   const abortTargetLookup = () => {
     targetGeneration += 1;
@@ -408,12 +411,20 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
     }
   };
 
+  const clearCopiedKeyTimer = () => {
+    if (copiedKeyTimer !== null) {
+      clearTimeout(copiedKeyTimer);
+      copiedKeyTimer = null;
+    }
+  };
+
   cleanup(() => {
     prGeneration += 1;
     linkedPrGeneration += 1;
     ciLogsGeneration += 1;
     abortTargetLookup();
     clearMergeConfirmTimer();
+    clearCopiedKeyTimer();
   });
 
   const store = computed(() => props.registry.activeStore());
@@ -1017,9 +1028,19 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
     }
   };
 
-  const copyToClipboard = (text: string, message: string) => {
+  const copyToClipboard = (text: string, message: string, key?: "sha" | "branch") => {
     void Clipboard.writeText(text).then(
-      () => toast.success(message),
+      () => {
+        if (key !== undefined) {
+          clearCopiedKeyTimer();
+          copiedKey.set(key);
+          copiedKeyTimer = setTimeout(() => {
+            copiedKeyTimer = null;
+            if (copiedKey() === key) copiedKey.set(null);
+          }, 2000);
+        }
+        toast.success(message);
+      },
       () => toast.error("Failed to copy to clipboard."),
     );
   };
@@ -1297,6 +1318,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                       trigger={
                         <UiIconButton
                           icon="refresh"
+                          iconMotion={prRefreshing() ? "spin" : undefined}
                           size="xs"
                           disabled={prRefreshing()}
                           accessibilityLabel="Refresh pull request"
@@ -1360,10 +1382,17 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                         align="end"
                         trigger={
                           <BaseButton
-                            onPress={() => copyToClipboard(sha(), "Commit SHA copied")}
+                            onPress={() => copyToClipboard(sha(), "Commit SHA copied", "sha")}
                             accessibilityLabel={`Copy pull request head ${sha()}`}
-                            class="shrink-0 rounded bg-muted/60 px-1.5 py-0.5 transition hover:bg-muted"
+                            class="shrink-0 flex-row items-center gap-1 rounded bg-muted/60 px-1.5 py-0.5 transition hover:bg-muted"
                           >
+                            <If when={copiedKey() === "sha"}>
+                              <UiIcon
+                                name="check"
+                                motion="pop"
+                                class="size-3 shrink-0 tint-emerald-600 dark:tint-emerald-400"
+                              />
+                            </If>
                             <Text
                               testID="pr-head-sha"
                               class="text-[11px] font-mono text-muted-foreground select-text"
@@ -1396,13 +1425,20 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                       align="start"
                       trigger={
                         <BaseButton
-                          onPress={() => copyToClipboard(pr().headBranch, "Branch name copied")}
+                          onPress={() => copyToClipboard(pr().headBranch, "Branch name copied", "branch")}
                           accessibilityLabel={`Copy head branch ${pr().headBranch}`}
-                          class="min-w-0 shrink rounded bg-muted/50 px-1.5 py-0.5 transition hover:bg-muted"
+                          class="min-w-0 shrink flex-row items-center gap-1 rounded bg-muted/50 px-1.5 py-0.5 transition hover:bg-muted"
                         >
                           <Text class="truncate font-mono text-[11px] text-foreground/80">
                             {pr().headBranch}
                           </Text>
+                          <If when={copiedKey() === "branch"}>
+                            <UiIcon
+                              name="check"
+                              motion="pop"
+                              class="size-3 shrink-0 tint-emerald-600 dark:tint-emerald-400"
+                            />
+                          </If>
                         </BaseButton>
                       }
                     />
@@ -1805,7 +1841,8 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                   class="h-6 shrink-0 gap-1.5 rounded-md px-2 text-xs"
                 >
                   <UiIcon
-                    name={ciVisual().icon}
+                    name={pr().ciStatus === "pending" ? "refresh" : ciVisual().icon}
+                    motion={pr().ciStatus === "pending" ? "spin" : undefined}
                     class={`size-3.5 shrink-0 ${ciVisual().iconTintClass}`}
                   />
                   <Text class={`text-xs font-medium tabular-nums ${ciVisual().textClass}`}>
@@ -1832,7 +1869,8 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                                 Description
                               </Text>
                               <UiIcon
-                                name={descriptionOpen() ? "chevronDown" : "chevronRight"}
+                                name="chevronRight"
+                                rotateDeg={() => resolveChevronRotateDeg(descriptionOpen())}
                                 class="size-3.5 shrink-0 tint-muted-foreground/70"
                               />
                             </CollapsibleTrigger>
@@ -1895,7 +1933,8 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                               Description
                             </Text>
                             <UiIcon
-                              name={descriptionOpen() ? "chevronDown" : "chevronRight"}
+                              name="chevronRight"
+                              rotateDeg={() => resolveChevronRotateDeg(descriptionOpen())}
                               class="size-3.5 shrink-0 tint-muted-foreground/70"
                             />
                           </CollapsibleTrigger>
@@ -2123,10 +2162,21 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                         >
                           {(check) => (
                             <View class="flex-row items-center gap-2 rounded-md px-2 py-1 hover:bg-accent/50">
-                              <View
-                                class="size-2 shrink-0 rounded-full"
-                                classList={ciStatusDotClass(check().status)}
-                              />
+                              <If
+                                when={check().status === "pending"}
+                                else={
+                                  <View
+                                    class="size-2 shrink-0 rounded-full"
+                                    classList={ciStatusDotClass(check().status)}
+                                  />
+                                }
+                              >
+                                <UiIcon
+                                  name="refresh"
+                                  motion="spin"
+                                  class="size-3 shrink-0 tint-amber-600 dark:tint-amber-400"
+                                />
+                              </If>
                               <Text class="flex-1 min-w-0 truncate text-xs font-medium text-foreground">
                                 {check().name}
                               </Text>

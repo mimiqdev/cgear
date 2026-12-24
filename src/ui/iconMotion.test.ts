@@ -45,8 +45,8 @@ test("preset specs match expected choreography", () => {
   expect(ICON_MOTION_SPECS.breathe.direction).toBe("alternate");
   expect(ICON_MOTION_SPECS.breathe.iterations).toBe("infinite");
   expect(ICON_MOTION_SPECS.breathe.keyframes).toEqual({
-    opacity: [0.65, 1],
-    scale: [0.94, 1.06],
+    opacity: [0.5, 1],
+    scale: [0.9, 1.12],
   });
 
   expect(ICON_MOTION_SPECS.pulse.direction).toBe("alternate");
@@ -55,7 +55,7 @@ test("preset specs match expected choreography", () => {
 
   expect(ICON_MOTION_SPECS.wiggle.direction).toBe("alternate");
   expect(ICON_MOTION_SPECS.wiggle.iterations).toBe("infinite");
-  expect(ICON_MOTION_SPECS.wiggle.keyframes).toEqual({ rotate: [-10, 10] });
+  expect(ICON_MOTION_SPECS.wiggle.keyframes).toEqual({ rotate: [-14, 14] });
 
   expect(ICON_MOTION_SPECS.pop.iterations).toBeUndefined();
   expect(ICON_MOTION_SPECS.pop.spring).toBeDefined();

@@ -60,6 +60,7 @@ import {
   ThreadNotificationsControl,
   ThreadNotificationToasts,
 } from "./ThreadNotificationsControl";
+import { resolveChevronRotateDeg } from "./iconMotion";
 import { CGearMark, UiIcon, UiIconButton } from "./icons";
 import {
   describeError,
@@ -3214,7 +3215,9 @@ export function Sidebar(props: SidebarProps) {
                         />
                       </View>
                       <UiIcon
-                        name={header().expanded ? "chevronDown" : "chevronRight"}
+                        name="chevronRight"
+                        rotateDeg={() => resolveChevronRotateDeg(header().expanded)}
+                        recycleKey={() => header().key}
                         class="size-3 shrink-0 tint-muted-foreground"
                       />
                     </Button>
@@ -3789,7 +3792,9 @@ function SidebarProjectHeaderRow(props: SidebarProjectHeaderRowProps) {
             </If>
             <View testID={`project-collapse-${project().id}`} class="shrink-0">
               <UiIcon
-                name={collapsed() ? "chevronRight" : "chevronDown"}
+                name="chevronRight"
+                rotateDeg={() => resolveChevronRotateDeg(!collapsed())}
+                recycleKey={() => props.row().key}
                 class="size-3 shrink-0 tint-muted-foreground"
               />
             </View>
@@ -3997,7 +4002,9 @@ function SidebarGroupHeaderRow(props: SidebarGroupHeaderRowProps) {
             </If>
             <View class="shrink-0">
               <UiIcon
-                name={collapsed() ? "chevronRight" : "chevronDown"}
+                name="chevronRight"
+                rotateDeg={() => resolveChevronRotateDeg(!collapsed())}
+                recycleKey={() => props.row().key}
                 class="size-3 shrink-0 tint-muted-foreground"
               />
             </View>
