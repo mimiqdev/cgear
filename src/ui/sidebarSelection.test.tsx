@@ -339,3 +339,25 @@ test("bulk bar stays usable at 280px mobile sidebar width", async () => {
     app.dispose();
   }
 });
+
+test("bulk settlement sends one command per environment for duplicate thread ids", async () => {
+  const net = makeNetwork();
+  const app = await open("./sidebarSelection.fixture.tsx", {
+    platform: "linux", width: 960, height: 760, network: net.handlers,
+  });
+  try {
+    await app.waitUntil(() => app.texts().includes("ready"));
+    await app.press("id:sidebar-project-scope");
+    await app.press("id:sidebar-scope-select-mode");
+    await app.press(`id:thread-select-${ALPHA_SHARED_DOM}`);
+    await app.press(`id:thread-select-${BETA_SHARED_DOM}`);
+    expect(app.shows("id:sidebar-bulk-unsettle")).toBe(false);
+    await app.press("id:sidebar-bulk-settle");
+    await app.waitFor("id:sidebar-bulk-feedback");
+    expect(net.calls.filter(call => call.body.type === "threadSettle")
+      .map(call => call.envId + "/" + call.body.threadId).sort())
+      .toEqual(["env-alpha/shared-thr", "env-beta/shared-thr"]);
+  } finally {
+    app.dispose();
+  }
+});

@@ -106,3 +106,5 @@
    - `rowMoveGuard` 仅覆盖键索引序列变化，未接入浏览器 DOM `offsetTop` 像素级位移检测（NSH 跨平台抽象限制，详见 `Sidebar.shiftGuard.ts` 对照）。
    - `localStorage` / Web 打包与真实读屏、Linux 原生窗口、以及 `cgear-server` E2E 联调未在本批执行。
 3. **本批未修改 Rust 代码**，未运行 `cargo test`；共享文档（`delivery-matrix.md`、`review-ui.md`、`ROADMAP.md`、`coverage.md`）留由协调者统一更新。
+
+2026-12-24 更新。侧栏现有[本机稍后提醒](a03-batch1.md)及[批量结算与重新打开](a43-settlement.md)，仍逐项派发。

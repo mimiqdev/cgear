@@ -1275,6 +1275,15 @@ export function Sidebar(props: SidebarProps) {
         onProgress: (progress) => bulkProgress.set(progress),
         executeOne: async (entry) => {
           switch (action) {
+            case "settle":
+            case "unsettle": {
+              await dispatchChecked(props.registry, entry.environmentId, {
+                type: action === "settle" ? "threadSettle" : "threadUnsettle",
+                threadId: entry.thread.id,
+              });
+              if (action === "settle" && effectiveSnoozedKeys().has(entry.key)) unsnoozeLocalKeys([entry.key]);
+              return;
+            }
             case "pin": {
               const receipt = await props.registry.togglePinThread(
                 entry.environmentId,
@@ -1585,6 +1594,8 @@ export function Sidebar(props: SidebarProps) {
       summary,
       visibleTotal: orderedVisibleKeys().length,
       busy: bulkProgress() !== null,
+      onSettle: () => void executeBulkAction("settle"),
+      onUnsettle: () => void executeBulkAction("unsettle"),
       onPin: () => void executeBulkAction("pin"),
       onUnpin: () => void executeBulkAction("unpin"),
       onSnooze: () => openSnoozeDialog(targets, "presets", bulkSnoozeButtonRef),
@@ -2299,6 +2310,26 @@ export function Sidebar(props: SidebarProps) {
                   accessibilityLabel={`Unpin ${bulkSummary().pinnedCount} selected threads`}
                   onPress={() => void executeBulkAction("unpin")}
                   testID="sidebar-bulk-unpin"
+                />
+              </If>
+              <If when={bulkSummary().settleCount > 0}>
+                <UiButton
+                  size="xs"
+                  variant="secondary"
+                  label={`Settle (${bulkSummary().settleCount})`}
+                  accessibilityLabel={`Settle ${bulkSummary().settleCount} selected threads`}
+                  onPress={() => void executeBulkAction("settle")}
+                  testID="sidebar-bulk-settle"
+                />
+              </If>
+              <If when={bulkSummary().unsettleCount > 0}>
+                <UiButton
+                  size="xs"
+                  variant="secondary"
+                  label={`Un-settle (${bulkSummary().unsettleCount})`}
+                  accessibilityLabel={`Un-settle ${bulkSummary().unsettleCount} selected threads`}
+                  onPress={() => void executeBulkAction("unsettle")}
+                  testID="sidebar-bulk-unsettle"
                 />
               </If>
               <If when={bulkSummary().snoozableCount > 0}>

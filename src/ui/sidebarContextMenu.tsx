@@ -169,6 +169,8 @@ export function buildThreadMenuEntries(input: SidebarThreadMenuInput): SidebarMe
 
 export interface SidebarBulkMenuSummary {
   total: number;
+  settleCount: number;
+  unsettleCount: number;
   unpinnedCount: number;
   pinnedCount: number;
   snoozableCount: number;
@@ -183,6 +185,8 @@ export interface SidebarBulkMenuInput {
   summary: SidebarBulkMenuSummary;
   visibleTotal: number;
   busy: boolean;
+  onSettle: () => void;
+  onUnsettle: () => void;
   onPin: () => void;
   onUnpin: () => void;
   onSnooze: () => void;
@@ -215,6 +219,24 @@ export function buildBulkMenuEntries(input: SidebarBulkMenuInput): SidebarMenuEn
       label: `Unpin (${summary.pinnedCount})`,
       disabled: input.busy,
       onSelect: input.onUnpin,
+    });
+  }
+  if (summary.settleCount > 0) {
+    entries.push({
+      kind: "action",
+      id: "bulk-settle",
+      label: `Settle (${summary.settleCount})`,
+      disabled: input.busy,
+      onSelect: input.onSettle,
+    });
+  }
+  if (summary.unsettleCount > 0) {
+    entries.push({
+      kind: "action",
+      id: "bulk-unsettle",
+      label: `Un-settle (${summary.unsettleCount})`,
+      disabled: input.busy,
+      onSelect: input.onUnsettle,
     });
   }
   if (summary.snoozableCount > 0) {

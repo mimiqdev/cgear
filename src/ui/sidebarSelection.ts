@@ -52,6 +52,8 @@ export const EMPTY_THREAD_SELECTION: ThreadSelectionState = {
 };
 
 export type BulkThreadAction =
+  | "settle"
+  | "unsettle"
   | "pin"
   | "unpin"
   | "archive"
@@ -62,6 +64,8 @@ export type BulkThreadAction =
 
 export interface BulkActionSummary {
   readonly total: number;
+  readonly settleCount: number;
+  readonly unsettleCount: number;
   readonly unpinnedCount: number;
   readonly pinnedCount: number;
   readonly archivableCount: number;
@@ -343,6 +347,10 @@ export function filterTargetsForBulkAction(
   targets: readonly SidebarVisibleThreadEntry[],
 ): SidebarVisibleThreadEntry[] {
   switch (action) {
+    case "settle":
+    case "unsettle":
+      return targets.filter(({ thread }) => thread.archivedAt === null &&
+        (thread.settledOverride === "settled") === (action === "unsettle"));
     case "pin":
       return targets.filter((entry) => !isPinnedThread(entry.thread));
     case "unpin":
@@ -392,6 +400,8 @@ export function summarizeBulkSelection(
 
   return {
     total: targets.length,
+    settleCount: filterTargetsForBulkAction("settle", targets).length,
+    unsettleCount: filterTargetsForBulkAction("unsettle", targets).length,
     unpinnedCount,
     pinnedCount,
     archivableCount,
@@ -426,6 +436,10 @@ function actionVerbs(action: BulkThreadAction): {
   readonly infinitive: string;
 } {
   switch (action) {
+    case "settle":
+      return { active: "Settling", past: "Settled", infinitive: "settle" };
+    case "unsettle":
+      return { active: "Un-settling", past: "Un-settled", infinitive: "un-settle" };
     case "pin":
       return { active: "Pinning", past: "Pinned", infinitive: "pin" };
     case "unpin":
@@ -600,7 +614,7 @@ export async function executeBulkThreadAction(
     }
 
     const liveEntry = getVisibleByKey().get(snapshotEntry.key);
-    if (liveEntry === undefined) {
+    if (liveEntry === undefined || filterTargetsForBulkAction(action, [liveEntry]).length === 0) {
       skippedKeys.push(snapshotEntry.key);
       emitProgress(i + 1);
       continue;

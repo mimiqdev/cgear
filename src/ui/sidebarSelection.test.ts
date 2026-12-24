@@ -426,3 +426,26 @@ describe("sidebarSelection", () => {
     expect(guard.shouldIgnorePress("a")).toBe(false);
   });
 });
+
+test("bulk settlement skips archived, matching and newly settled targets before dispatch", async () => {
+  const entry = (id: string, patch: Partial<ThreadShell> = {}) =>
+    makeEntry("env", "Local", "proj", makeThread(id, "proj", id, "2026-12-24T01:00:00Z", patch));
+  const rows = [entry("a"), entry("b"), entry("c", { settledOverride: "settled" }),
+    entry("d", { archivedAt: "2026-12-24T02:00:00Z" })];
+  const summary = summarizeBulkSelection(rows);
+  expect(summary.settleCount).toBe(2);
+  expect(summary.unsettleCount).toBe(1);
+  const live = new Map(rows.map(row => [row.key, row]));
+  const sent: string[] = [];
+  for (const action of ["settle", "unsettle"] as const) {
+    await executeBulkThreadAction({
+      action, candidateKeys: rows.map(row => row.key), getVisibleByKey: () => live,
+      cancelToken: createBulkCancelToken(),
+      executeOne: async row => {
+        sent.push(action + "/" + row.thread.id);
+        live.set(rows[1]!.key, entry("b", { settledOverride: "settled" }));
+      },
+    });
+  }
+  expect(sent).toEqual(["settle/a", "unsettle/b", "unsettle/c"]);
+});
