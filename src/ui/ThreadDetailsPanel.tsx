@@ -36,6 +36,13 @@ import type { ClientRegistry } from "../runtime";
 import { UiIcon } from "./icons";
 import { UiTooltip } from "./primitives";
 import {
+  cacheHitRatePercent,
+  formatCompactTurnUsage,
+  formatTokenCount,
+  formatUsageTooltipLines,
+  sumThreadTokenUsage,
+} from "./tokenUsageFormat";
+import {
   connectionMeta,
   findModelInfoForSelection,
   formatClock,
@@ -94,16 +101,6 @@ function isLocalHost(host: string): boolean {
     normalized === "::1" ||
     normalized === "[::1]"
   );
-}
-
-function formatTokenCount(count: number): string {
-  if (count >= 1_000_000) {
-    return `${(count / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
-  }
-  if (count >= 1_000) {
-    return `${(count / 1_000).toFixed(1).replace(/\.0$/, "")}k`;
-  }
-  return `${Math.max(0, Math.round(count))}`;
 }
 
 function prStateLabel(state: PullRequestState): string {
@@ -554,6 +551,8 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
     return latest?.usage ?? null;
   });
 
+  const threadUsage = computed<TokenUsage | null>(() => sumThreadTokenUsage(detail()?.runs ?? []));
+
   const contextInfo = computed(() => {
     const thread = activeThread();
     const s = store();
@@ -577,6 +576,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
       runtimeMode: runtimeModeLabel(thread.runtimeMode),
       interactionMode: thread.interactionMode === "plan" ? "Plan" : null,
       usage,
+      threadUsage: threadUsage(),
       maxTokens,
       usedTokens,
       usedPercent,
@@ -1165,12 +1165,73 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                   }
                 />
               </If>
-              <If when={info().usage !== null}>
-                <Text class="font-mono text-xs text-muted-foreground">
-                  {info().usage!.cacheReadTokens > 0
-                    ? `in ${formatTokenCount(info().usage!.inputTokens)} (${formatTokenCount(info().usage!.cacheReadTokens)} cached) · out ${formatTokenCount(info().usage!.outputTokens)}`
-                    : `in ${formatTokenCount(info().usage!.inputTokens)} · out ${formatTokenCount(info().usage!.outputTokens)}`}
-                </Text>
+              <If when={info().usage}>
+                {(usage) => {
+                  const hitRate = computed(() => cacheHitRatePercent(usage()));
+                  return (
+                    <View class="gap-1 pt-0.5" testID="thread-details-latest-usage">
+                      <View class="flex-row items-center justify-between gap-2">
+                        <Text class="text-xs text-muted-foreground">Input</Text>
+                        <Text class="font-mono text-xs text-foreground">
+                          {formatTokenCount(usage().inputTokens)}
+                        </Text>
+                      </View>
+                      <View class="flex-row items-center justify-between gap-2">
+                        <Text class="text-xs text-muted-foreground">Cache read</Text>
+                        <Text class="font-mono text-xs text-foreground">
+                          {formatTokenCount(usage().cacheReadTokens)}
+                        </Text>
+                      </View>
+                      <View class="flex-row items-center justify-between gap-2">
+                        <Text class="text-xs text-muted-foreground">Cache write</Text>
+                        <Text class="font-mono text-xs text-foreground">
+                          {formatTokenCount(usage().cacheWriteTokens)}
+                        </Text>
+                      </View>
+                      <View class="flex-row items-center justify-between gap-2">
+                        <Text class="text-xs text-muted-foreground">Output</Text>
+                        <Text class="font-mono text-xs text-foreground">
+                          {formatTokenCount(usage().outputTokens)}
+                        </Text>
+                      </View>
+                      <If when={hitRate() !== null}>
+                        <View class="flex-row items-center justify-between gap-2">
+                          <Text class="text-xs text-muted-foreground">Cache hit</Text>
+                          <Text class="font-mono text-xs font-medium text-foreground">
+                            {`${hitRate()}%`}
+                          </Text>
+                        </View>
+                      </If>
+                    </View>
+                  );
+                }}
+              </If>
+              <If when={info().threadUsage}>
+                {(total) => (
+                  <View
+                    class="mt-1 gap-0.5 border-t border-border/50 pt-1.5"
+                    testID="thread-details-thread-usage"
+                  >
+                    <View class="flex-row items-center justify-between gap-2">
+                      <Text class="text-xs text-muted-foreground">Thread total</Text>
+                      <Text class="font-mono text-xs font-medium text-foreground">
+                        {formatTokenCount(total().totalTokens)}
+                      </Text>
+                    </View>
+                    <UiTooltip
+                      lines={formatUsageTooltipLines(total())}
+                      side="left"
+                      sideOffset={8}
+                      trigger={
+                        <View focusable class="rounded px-0.5">
+                          <Text class="font-mono text-xs text-muted-foreground">
+                            {formatCompactTurnUsage(total())}
+                          </Text>
+                        </View>
+                      }
+                    />
+                  </View>
+                )}
               </If>
             </View>
           </If>

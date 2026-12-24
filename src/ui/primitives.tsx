@@ -276,7 +276,8 @@ export function UiToggle(props: UiToggleProps) {
 }
 
 export interface UiTooltipProps {
-  text: string;
+  text?: string;
+  lines?: readonly string[];
   side?: "top" | "bottom" | "left" | "right";
   align?: "start" | "center" | "end";
   delayDuration?: number;
@@ -296,7 +297,16 @@ export function UiTooltip(props: UiTooltipProps) {
       trigger={props.trigger}
     >
       <View class="z-50 w-fit rounded-md bg-foreground px-2.5 py-1 shadow-md">
-        <Text class="text-xs text-background">{props.text}</Text>
+        <If when={props.lines !== undefined && props.lines.length > 0}>
+          <View class="gap-0.5">
+            <Each of={props.lines ?? []} key={(_line, idx) => String(idx)}>
+              {(line) => <Text class="font-mono text-xs text-background">{line()}</Text>}
+            </Each>
+          </View>
+        </If>
+        <If when={props.lines === undefined || props.lines.length === 0}>
+          <Text class="text-xs text-background">{props.text ?? ""}</Text>
+        </If>
       </View>
     </Tooltip>
   );
