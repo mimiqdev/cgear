@@ -73,6 +73,16 @@ export const ICONS = {
     "<path d='m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48'/>",
   ),
   arrowUp: svgDataUri("<path d='m5 12 7-7 7 7'/><path d='M12 19V5'/>"),
+  arrowLeft: svgDataUri("<path d='m12 19-7-7 7-7'/><path d='M19 12H5'/>"),
+  fileDiff: svgDataUri(
+    "<path d='M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z'/><path d='M9 10h6'/><path d='M12 13V7'/><path d='M9 17h6'/>",
+  ),
+  checkCircle: svgDataUri(
+    "<circle cx='12' cy='12' r='10'/><path d='m9 12 2 2 4-4'/>",
+  ),
+  xCircle: svgDataUri(
+    "<circle cx='12' cy='12' r='10'/><path d='m15 9-6 6'/><path d='m9 9 6 6'/>",
+  ),
   square: svgDataUri("<rect width='14' height='14' x='5' y='5' rx='2'/>"),
   chevronDown: svgDataUri("<path d='m6 9 6 6 6-6'/>"),
   chevronRight: svgDataUri("<path d='m9 18 6-6-6-6'/>"),

@@ -353,8 +353,11 @@ const DEFAULT_MARKDOWN_CLASSES: TextViewClasses = {
 };
 
 const COMPACT_MARKDOWN_CLASSES: TextViewClasses = {
-  paragraph: "text-xs leading-relaxed",
-  code: "rounded bg-muted/60 px-1 py-0.5 font-mono text-xs",
+  paragraph: "text-xs leading-relaxed text-foreground/90",
+  code: "rounded bg-muted/70 px-1 py-0.5 font-mono text-xs",
+  heading1: "text-sm font-semibold text-foreground",
+  heading2: "text-xs font-semibold text-foreground",
+  heading3: "text-xs font-medium text-foreground",
 };
 
 export function TimelineMarkdown(props: TimelineMarkdownProps) {
@@ -430,7 +433,7 @@ export function TimelineMarkdown(props: TimelineMarkdownProps) {
           />
         );
       }}
-      class={props.compact === true ? "text-xs text-muted-foreground" : "text-sm text-foreground"}
+      class={props.compact === true ? "text-xs text-foreground/90" : "text-sm text-foreground"}
       classes={classes()}
     />
   );
