@@ -55,6 +55,7 @@ import {
   loadFilesContextState,
   parseFileLineReference,
   resolveLineRangeSelection,
+  resolveReferenceLineRange,
   saveFilesContextState,
   selectionLineRange,
   upsertStoredFileView,
@@ -80,6 +81,7 @@ export interface FilesTabProps {
 
 interface OpenFileOptions {
   readonly targetRange?: { readonly startLine: number; readonly endLine: number } | null;
+  readonly referenceRange?: boolean;
   readonly focusEditor?: boolean;
   readonly fromRestore?: boolean;
   readonly discardDraft?: boolean;
@@ -1137,7 +1139,28 @@ export function FilesTab(props: FilesTabProps) {
       let targetEndLine: number | null = null;
       if (effectiveRange !== null && file.binary !== true) {
         const totalLines = countTextLines(value);
-        if (file.truncated && effectiveRange.startLine > totalLines) {
+        if (options.referenceRange === true) {
+          const resolved = resolveReferenceLineRange(
+            value,
+            effectiveRange.startLine,
+            effectiveRange.endLine,
+          );
+          if (resolved?.status === "ok") {
+            targetSelection = resolved.selection;
+            targetStartLine = resolved.startLine;
+            targetEndLine = resolved.endLine;
+          } else if (resolved?.status === "outOfRange") {
+            const rangeLabel =
+              resolved.requestedStartLine === resolved.requestedEndLine
+                ? `L${resolved.requestedStartLine}`
+                : `L${resolved.requestedStartLine}-L${resolved.requestedEndLine}`;
+            targetLineError = file.truncated
+              ? `The referenced line range ${rangeLabel} is beyond the first 1 MiB of this file.`
+              : `The referenced line range ${rangeLabel} is beyond the end of this file (${resolved.totalLines} ${
+                  resolved.totalLines === 1 ? "line" : "lines"
+                }).`;
+          }
+        } else if (file.truncated && effectiveRange.startLine > totalLines) {
           targetLineError = "Match is beyond the first 1 MiB of this file.";
         } else {
           const resolved = resolveLineRangeSelection(
@@ -1593,6 +1616,7 @@ export function FilesTab(props: FilesTabProps) {
         startLine: reference.startLine,
         endLine: reference.endLine,
       },
+      referenceRange: true,
       focusEditor: true,
     });
   };
@@ -1793,6 +1817,9 @@ export function FilesTab(props: FilesTabProps) {
               endLine: reference.endLine,
             },
           }
+        : {}),
+      ...(reference !== null || props.requestedFileLine !== undefined
+        ? { referenceRange: true }
         : {}),
       focusEditor: true,
     }).finally(() => {
@@ -2763,7 +2790,11 @@ export function FilesTab(props: FilesTabProps) {
           class="shrink-0 gap-1.5 border-t border-border/60 bg-background p-2"
           style={{ maxHeight: 380 }}
         >
-          <UiErrorBanner message={fileError()} />
+          <If when={fileError() !== null}>
+            <View testID="files-file-error" role="alert">
+              <UiErrorBanner message={fileError()} />
+            </View>
+          </If>
 
           <If when={fileLoading() && openedFile() === null}>
             <Text class="text-xs text-muted-foreground">Opening file…</Text>

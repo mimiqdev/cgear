@@ -255,17 +255,36 @@ export function upsertStoredFileView(
   });
 }
 
+export interface ResolvedLineRangeSelection {
+  readonly selection: FileSelectionRange;
+  readonly startLine: number;
+  readonly endLine: number;
+}
+
+export type ReferenceLineRangeResolution =
+  | ({ readonly status: "ok"; readonly totalLines: number } & ResolvedLineRangeSelection)
+  | {
+      readonly status: "outOfRange";
+      readonly requestedStartLine: number;
+      readonly requestedEndLine: number;
+      readonly totalLines: number;
+    };
+
+function countTextLinesForRange(text: string): number {
+  let totalLines = 1;
+  for (let index = 0; index < text.length; index += 1) {
+    if (text.charCodeAt(index) === 10) totalLines += 1;
+  }
+  return totalLines;
+}
+
 export function resolveLineRangeSelection(
   text: string,
   startLine: number,
   endLine: number,
-): { selection: FileSelectionRange; startLine: number; endLine: number } | null {
+): ResolvedLineRangeSelection | null {
   if (!Number.isFinite(startLine) || !Number.isFinite(endLine)) return null;
-  let line = 1;
-  for (let index = 0; index < text.length; index += 1) {
-    if (text.charCodeAt(index) === 10) line += 1;
-  }
-  const totalLines = line;
+  const totalLines = countTextLinesForRange(text);
   let start = Math.min(totalLines, Math.max(1, Math.trunc(startLine)));
   let end = Math.min(totalLines, Math.max(1, Math.trunc(endLine)));
   if (start > end) {
@@ -296,6 +315,33 @@ export function resolveLineRangeSelection(
     startLine: start,
     endLine: end,
   };
+}
+
+export function resolveReferenceLineRange(
+  text: string,
+  startLine: number,
+  endLine: number,
+): ReferenceLineRangeResolution | null {
+  if (!Number.isFinite(startLine) || !Number.isFinite(endLine)) return null;
+  let start = Math.max(1, Math.trunc(startLine));
+  let end = Math.max(1, Math.trunc(endLine));
+  if (start > end) {
+    const swap = start;
+    start = end;
+    end = swap;
+  }
+  const totalLines = countTextLinesForRange(text);
+  if (start > totalLines) {
+    return {
+      status: "outOfRange",
+      requestedStartLine: start,
+      requestedEndLine: end,
+      totalLines,
+    };
+  }
+  const resolved = resolveLineRangeSelection(text, start, end);
+  if (resolved === null) return null;
+  return { status: "ok", ...resolved, totalLines };
 }
 
 export function selectionLineRange(
