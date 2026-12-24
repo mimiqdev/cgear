@@ -564,7 +564,7 @@ impl AcpRpcConnection {
         }
     }
 
-    async fn register_and_send(
+    pub(crate) async fn register_and_send(
         &self,
         method: &str,
         params: Value,
@@ -603,7 +603,7 @@ impl AcpRpcConnection {
         Ok((key, rx))
     }
 
-    async fn await_response(
+    pub(crate) async fn await_response(
         &self,
         _key: &str,
         rx: oneshot::Receiver<Result<Value, AcpRpcError>>,
