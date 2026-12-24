@@ -1935,6 +1935,42 @@ pub(crate) async fn get_thread_pr_activity(
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct PullRequestDiffQuery {
+    forge: cgear_contracts::ForgeKind,
+    repo: String,
+    number: u64,
+    #[serde(default)]
+    head_sha: Option<String>,
+}
+
+pub(crate) async fn get_thread_pr_diff(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    Query(query): Query<PullRequestDiffQuery>,
+) -> ApiResult<cgear_contracts::PullRequestDiffResponse> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    if query.number == 0 || query.repo.trim().is_empty() {
+        return Err(ApiError::bad_request("Invalid PR number or repository".to_owned()));
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        forge::fetch_pull_request_diff(
+            std::path::Path::new(&root),
+            query.forge,
+            &query.repo,
+            query.number,
+            query.head_sha.as_deref(),
+        )
+    })
+    .await
+    .map_err(|err| ApiError::internal(err.to_string()))?
+    .map_err(|err| map_workspace_err("forge_error", err))?;
+    Ok(Json(result))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct DiscussionQuery {
     number: u64,
     url: String,

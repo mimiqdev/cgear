@@ -1587,6 +1587,10 @@ fn build_inner_router(state: AppState) -> Router {
             get(workspace_api::get_thread_pr_activity),
         )
         .route(
+            "/api/threads/{thread_id}/pull-request/diff",
+            get(workspace_api::get_thread_pr_diff),
+        )
+        .route(
             "/api/threads/{thread_id}/pull-request/ci-logs",
             get(workspace_api::get_thread_pr_ci_logs),
         )

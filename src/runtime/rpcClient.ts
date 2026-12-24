@@ -80,6 +80,7 @@ import type {
   PullRequestInfo,
   PullRequestActivityKind,
   PullRequestActivityPage,
+  PullRequestDiffResponse,
   PullRequestDiscussionPage,
   RpcError,
   RunId,
@@ -1096,6 +1097,26 @@ export async function fetchPullRequestActivity(
     threadApiUrl(baseUrl, threadId, "/pull-request/activity" + query), getInit(token, signal),
   );
   return expectRecord<PullRequestActivityPage>(payload, "pull request activity");
+}
+
+export async function fetchPullRequestDiff(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  pr: PullRequestInfo,
+  signal: AbortSignal,
+): Promise<PullRequestDiffResponse> {
+  const query = encodeQuery([
+    ["forge", pr.forge],
+    ["repo", pr.repo],
+    ["number", String(pr.number)],
+    ["headSha", pr.headSha],
+  ]);
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/pull-request/diff" + query),
+    getInit(token, signal),
+  );
+  return expectRecord<PullRequestDiffResponse>(payload, "pull request diff");
 }
 
 export async function fetchThreadPullRequest(

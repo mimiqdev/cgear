@@ -1,4 +1,5 @@
 import { cleanup, computed, effect, Scroll, signal, Text, View } from "nsh";
+import { Button } from "nsh/base";
 
 import type {
   CiCheckStatus,
@@ -11,8 +12,10 @@ import type {
 import type { ClientRegistry } from "../runtime";
 import { UiIcon, UiIconButton } from "./icons";
 import { describeError, type Tone } from "./logic";
+import { TimelineMarkdown } from "./MarkdownExtensions";
 import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
 import { PullRequestActivityList } from "./PullRequestActivityList";
+import { PullRequestCodeTab } from "./PullRequestCodeTab";
 import { PullRequestDiscussions } from "./PullRequestDiscussions";
 
 export function prCiSummary(pr: PullRequestInfo): string | null {
@@ -132,10 +135,41 @@ export interface PullRequestPanelProps {
   onCreatePullRequest?: () => void;
 }
 
+type MainTab = "summary" | "code" | "artifacts" | "checks";
+type SummaryActivityTab = "threads" | "comments" | "reviews" | "commits";
+
 const ACTIVITY_TABS = ["comments", "reviews", "commits"] as const;
 
+function formatRelativeTime(iso: string | undefined): string {
+  if (!iso) return "";
+  const time = new Date(iso).getTime();
+  if (Number.isNaN(time)) return "";
+  const diff = Math.max(0, Date.now() - time);
+  if (diff < 60_000) return "just now";
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m ago`;
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h ago`;
+  return `${Math.floor(diff / 86_400_000)}d ago`;
+}
+
+function checksStatusLineText(pr: PullRequestInfo): string {
+  if (pr.checksFailed > 0) return `${pr.checksFailed} failed`;
+  if (pr.checksPending > 0) return `${pr.checksPending} pending`;
+  if (pr.checksPassed > 0) return `${pr.checksPassed} passed`;
+  if (pr.checks.length > 0) return `${pr.checks.length} checks`;
+  return "No checks";
+}
+
+function segmentedTabClass(active: boolean): Record<string, boolean> {
+  return {
+    "bg-background text-foreground shadow-sm": active,
+    "bg-transparent text-muted-foreground hover:text-foreground": !active,
+  };
+}
+
 export function PullRequestPanel(props: PullRequestPanelProps) {
-  const activityKind = signal<PullRequestActivityKind | "threads" | null>(null);
+  const mainTab = signal<MainTab>("summary");
+  const summaryActivityTab = signal<SummaryActivityTab>("threads");
+  const descriptionOpen = signal(true);
   const activityRevision = signal(0);
   const prRefreshing = signal(false);
   const prActionError = signal<string | null>(null);
@@ -182,6 +216,23 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
   });
   const pullRequest = computed(() => prSnapshot()?.pullRequest ?? null);
 
+  const artifactsAvailable = computed(() => {
+    const pr = pullRequest();
+    return pr !== null && pr.forge === "github" && Boolean(pr.headSha);
+  });
+
+  const effectiveMainTab = computed<MainTab>(() => {
+    const tab = mainTab();
+    if (tab === "artifacts" && !artifactsAvailable()) return "summary";
+    return tab;
+  });
+
+  const effectiveSummaryActivityTab = computed<SummaryActivityTab>(() => {
+    const tab = summaryActivityTab();
+    if (tab === "threads" && pullRequest()?.forge !== "github") return "comments";
+    return tab;
+  });
+
   const unseenHead = computed(() => {
     const pr = pullRequest();
     return pr?.state === "open" && seenHead() && pr.headSha !== seenHead() ? pr.headSha : undefined;
@@ -224,7 +275,9 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
     seenHead.set(undefined);
     prRefreshing.set(false);
     prActionError.set(null);
-    activityKind.set(null);
+    mainTab.set("summary");
+    summaryActivityTab.set("threads");
+    descriptionOpen.set(true);
     ciLogsOpen.set(false);
     ciLogsLoading.set(false);
     ciLogsOutput.set("");
@@ -321,7 +374,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
     if (envId === null || threadId === null) return;
     const mine = ++ciLogsGeneration;
     const targetCheck = options ?? firstFailingCheck();
-    activityKind.set(null);
+    mainTab.set("checks");
     ciLogsOpen.set(true);
     ciLogsLoading.set(true);
     ciLogsError.set(null);
@@ -386,55 +439,32 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
         {(pr) => {
           const stateBadge = () => prStateBadge(pr().state);
           const reviewBadge = () => prReviewBadge(pr().reviewState);
-          const ciBadge = () => prCiBadge(pr().ciStatus);
+          const updatedLabel = () => formatRelativeTime(pr().updatedAt);
+          const hasDiffStat = () =>
+            pr().changedFiles !== undefined ||
+            pr().additions !== undefined ||
+            pr().deletions !== undefined;
+          const codeTabLabel = () =>
+            pr().changedFiles !== undefined ? `Code (${pr().changedFiles})` : "Code";
+          const checksLabel = () => checksStatusLineText(pr());
+          const bodyText = () => pr().body?.trim() ?? "";
           return (
             <View class="flex-1 min-h-0 flex-col">
-              <View class="shrink-0 gap-2 border-b border-border/60 px-4 py-3">
-                <View class="flex-row items-start justify-between gap-2">
-                  <View class="flex-1 min-w-0 gap-1.5">
-                    <View class="flex-row items-center gap-1.5 min-w-0">
-                      <UiIcon
-                        name="gitPullRequest"
-                        class="size-4 shrink-0 tint-muted-foreground"
-                      />
-                      <Text class="shrink-0 text-sm font-mono font-medium text-muted-foreground">
-                        {`#${pr().number}`}
-                      </Text>
-                      <Text class="flex-1 min-w-0 truncate text-sm font-semibold text-foreground select-text">
-                        {pr().title}
-                      </Text>
-                    </View>
-                    <View class="flex-row flex-wrap items-center gap-1.5">
-                      <UiBadge label={stateBadge().label} tone={stateBadge().tone} />
-                      <If when={reviewBadge()}>
-                        {(badge) => <UiBadge label={badge().label} tone={badge().tone} />}
-                      </If>
-                      <If when={ciBadge()}>
-                        {(badge) => <UiBadge label={badge().label} tone={badge().tone} />}
-                      </If>
-                      <Text class="text-xs font-mono text-muted-foreground">
-                        {`${pr().headBranch} → ${pr().baseBranch}`}
-                      </Text>
-                      <If when={pr().isCrossRepository === true}>
-                        <Text
-                          testID="pr-source-repository"
-                          class="min-w-0 truncate text-xs text-muted-foreground"
-                        >
-                          {`Fork · ${pr().headRepositoryNameWithOwner ?? pr().headRepositoryOwnerLogin ?? "Source unavailable"}`}
-                        </Text>
-                      </If>
-                      <If when={pr().headSha}>
-                        {(sha) => (
-                          <Text
-                            testID="pr-head-sha"
-                            class="text-xs font-mono text-muted-foreground"
-                            accessibilityLabel={`Pull request head ${sha()}`}
-                          >
-                            {sha().slice(0, 8)}
-                          </Text>
-                        )}
-                      </If>
-                    </View>
+              {/* Header (PullRequestDetailHeaderBody style) */}
+              <View class="shrink-0 gap-2 px-4 pt-3 pb-3">
+                <View class="flex-row items-center justify-between gap-2">
+                  <View class="flex-1 min-w-0 flex-row flex-wrap items-center gap-1.5">
+                    <UiIcon
+                      name="gitPullRequest"
+                      class="size-4 shrink-0 tint-muted-foreground"
+                    />
+                    <UiBadge label={stateBadge().label} tone={stateBadge().tone} />
+                    <Text class="shrink-0 text-xs font-mono font-medium text-muted-foreground">
+                      {`#${pr().number}`}
+                    </Text>
+                    <If when={reviewBadge()}>
+                      {(badge) => <UiBadge label={badge().label} tone={badge().tone} />}
+                    </If>
                   </View>
                   <View class="shrink-0 flex-row items-center gap-1">
                     <UiIconButton
@@ -454,11 +484,78 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                     />
                   </View>
                 </View>
+
+                <Text class="text-base font-semibold leading-snug text-foreground select-text">
+                  {pr().title}
+                </Text>
+
+                <View class="flex-row flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+                  <If when={Boolean(pr().author)}>
+                    <Text class="text-xs font-medium text-foreground/85">
+                      {`@${pr().author}`}
+                    </Text>
+                  </If>
+                  <If when={updatedLabel() !== ""}>
+                    <Text class="text-xs text-muted-foreground">
+                      {`updated ${updatedLabel()}`}
+                    </Text>
+                  </If>
+                  <Text class="text-xs text-muted-foreground">
+                    {`${pr().forge} · ${pr().repo}`}
+                  </Text>
+                  <If when={pr().isCrossRepository === true}>
+                    <Text
+                      testID="pr-source-repository"
+                      class="min-w-0 truncate text-xs text-muted-foreground"
+                    >
+                      {`Fork · ${pr().headRepositoryNameWithOwner ?? pr().headRepositoryOwnerLogin ?? "Source unavailable"}`}
+                    </Text>
+                  </If>
+                  <If when={pr().headSha}>
+                    {(sha) => (
+                      <Text
+                        testID="pr-head-sha"
+                        class="text-xs font-mono text-muted-foreground"
+                        accessibilityLabel={`Pull request head ${sha()}`}
+                      >
+                        {sha().slice(0, 8)}
+                      </Text>
+                    )}
+                  </If>
+                </View>
+
+                <View class="mt-1 flex-row flex-wrap items-center justify-between gap-2">
+                  <Text
+                    class="flex-1 min-w-0 truncate text-xs font-mono text-muted-foreground"
+                    accessibilityLabel={`${pr().baseBranch} receives changes from ${pr().headBranch}`}
+                  >
+                    {`${pr().baseBranch} ← ${pr().headBranch}`}
+                  </Text>
+                  <If when={hasDiffStat()}>
+                    <View class="shrink-0 flex-row items-center gap-2">
+                      <If when={pr().changedFiles !== undefined}>
+                        <Text class="text-xs text-muted-foreground tabular-nums">
+                          {`${pr().changedFiles} ${pr().changedFiles === 1 ? "file" : "files"}`}
+                        </Text>
+                      </If>
+                      <If when={pr().additions !== undefined}>
+                        <Text class="text-xs font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                          {`+${pr().additions}`}
+                        </Text>
+                      </If>
+                      <If when={pr().deletions !== undefined}>
+                        <Text class="text-xs font-mono tabular-nums text-rose-600 dark:text-rose-400">
+                          {`-${pr().deletions}`}
+                        </Text>
+                      </If>
+                    </View>
+                  </If>
+                </View>
               </View>
 
               <If when={reviewTarget()}>
                 {(review) => (
-                  <View class="shrink-0 flex-row items-center gap-2 border-b border-border/60 px-4 py-2">
+                  <View class="shrink-0 flex-row items-center gap-2 border-t border-border/60 px-4 py-2">
                     <Text
                       role="status"
                       testID="pr-review-local"
@@ -491,7 +588,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
               <If when={unseenHead()}>
                 <View
                   testID="pr-new-head"
-                  class="shrink-0 flex-row items-center gap-2 border-b border-border/60 bg-muted/30 px-4 py-2"
+                  class="shrink-0 flex-row items-center gap-2 border-t border-border/60 bg-muted/30 px-4 py-2"
                 >
                   <Text role="status" class="flex-1 min-w-0 text-xs text-muted-foreground">
                     New commits available
@@ -507,40 +604,8 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                 </View>
               </If>
 
-              <View class="shrink-0 flex-row flex-wrap items-center justify-between gap-2 border-b border-border/60 px-4 py-2">
-                <Text class="min-w-0 truncate text-xs text-muted-foreground">
-                  {`${pr().forge} · ${pr().repo} · ${pr().checksPassed} passed, ${pr().checksFailed} failed, ${pr().checksPending} pending`}
-                </Text>
-                <View class="shrink-0 flex-row items-center gap-1.5">
-                  <UiButton
-                    size="xs"
-                    variant="secondary"
-                    label={
-                      ciLogsLoading()
-                        ? "Loading…"
-                        : pr().forge === "forgejo"
-                          ? "View CI tasks"
-                          : "View CI Logs"
-                    }
-                    busy={ciLogsLoading()}
-                    onPress={() => void loadCiLogs()}
-                    testID="pr-view-ci-logs"
-                  />
-                  <If when={pr().forge === "github"}>
-                    <UiButton
-                      size="xs"
-                      variant="primary"
-                      label={ciRerunBusy() ? "Rerunning…" : "Rerun failed CI"}
-                      busy={ciRerunBusy()}
-                      onPress={() => void rerunFailedCi()}
-                      testID="pr-rerun-ci"
-                    />
-                  </If>
-                </View>
-              </View>
-
               <If when={prActionError() !== null || ciRerunFeedback() !== null}>
-                <View class="shrink-0 gap-2 px-4 pt-2">
+                <View class="shrink-0 gap-2 border-t border-border/60 px-4 py-2">
                   <UiErrorBanner message={prActionError()} />
                   <If when={ciRerunFeedback()}>
                     {(fb) => (
@@ -553,149 +618,321 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                 </View>
               </If>
 
-              <View class="flex-1 min-h-0 flex-col gap-2 px-4 py-3">
-                <If when={ciLogsOpen()}>
-                  <View class="flex-1 min-h-0 gap-1.5">
-                    <View class="shrink-0 flex-row items-center justify-between gap-2">
-                      <Text class="min-w-0 flex-1 truncate text-xs font-medium text-muted-foreground">
-                        {ciLogsSummary() || "CI Logs"}
-                      </Text>
-                      <UiButton
-                        size="xs"
-                        variant="ghost"
-                        label="Back to checks"
-                        onPress={() => ciLogsOpen.set(false)}
-                      />
-                    </View>
-                    <UiErrorBanner message={ciLogsError()} />
-                    <Scroll
-                      testID="pr-ci-logs"
-                      class="flex-1 min-h-0 rounded-lg border border-border/70 bg-muted/40"
-                      contentClass="p-3"
+              {/* T3 Segmented Tab Bar (PullRequestDetailTabBar style) */}
+              <View class="shrink-0 flex-row flex-wrap items-center justify-between gap-2 border-y border-border/60 px-4 py-2">
+                <View class="flex-row flex-wrap items-center gap-0.5 rounded-lg bg-muted/60 p-0.5">
+                  <Button
+                    testID="pr-tab-summary"
+                    selected={effectiveMainTab() === "summary"}
+                    onPress={() => {
+                      mainTab.set("summary");
+                      ciLogsOpen.set(false);
+                    }}
+                    class="h-6 flex-row items-center justify-center rounded-md px-2.5 text-xs font-medium transition"
+                    classList={segmentedTabClass(effectiveMainTab() === "summary")}
+                  >
+                    <Text class="text-xs font-medium">Summary</Text>
+                  </Button>
+                  <Button
+                    testID="pr-tab-code"
+                    selected={effectiveMainTab() === "code"}
+                    onPress={() => {
+                      mainTab.set("code");
+                      ciLogsOpen.set(false);
+                    }}
+                    class="h-6 flex-row items-center justify-center rounded-md px-2.5 text-xs font-medium transition"
+                    classList={segmentedTabClass(effectiveMainTab() === "code")}
+                  >
+                    <Text class="text-xs font-medium tabular-nums">{codeTabLabel()}</Text>
+                  </Button>
+                  <If when={artifactsAvailable()}>
+                    <Button
+                      testID="pr-tab-artifacts"
+                      selected={effectiveMainTab() === "artifacts"}
+                      onPress={() => {
+                        mainTab.set("artifacts");
+                        ciLogsOpen.set(false);
+                      }}
+                      class="h-6 flex-row items-center justify-center rounded-md px-2.5 text-xs font-medium transition"
+                      classList={segmentedTabClass(effectiveMainTab() === "artifacts")}
                     >
-                      <Text class="font-mono text-xs leading-relaxed text-foreground select-text">
-                        {ciLogsLoading() ? "Fetching CI logs…" : ciLogsOutput()}
-                      </Text>
-                    </Scroll>
+                      <Text class="text-xs font-medium">Artifacts</Text>
+                    </Button>
+                  </If>
+                </View>
+
+                <Button
+                  testID="pr-tab-checks"
+                  selected={effectiveMainTab() === "checks"}
+                  accessibilityLabel={`Checks: ${checksLabel()}`}
+                  onPress={() => {
+                    if (effectiveMainTab() === "checks") {
+                      mainTab.set("summary");
+                      ciLogsOpen.set(false);
+                    } else {
+                      mainTab.set("checks");
+                    }
+                  }}
+                  class="h-6 flex-row items-center gap-1.5 rounded-md px-2 text-xs transition hover:bg-accent/70"
+                  classList={{
+                    "bg-accent/80 text-foreground": effectiveMainTab() === "checks",
+                    "text-muted-foreground": effectiveMainTab() !== "checks",
+                  }}
+                >
+                  <View
+                    class="size-2 shrink-0 rounded-full"
+                    classList={ciStatusDotClass(pr().ciStatus)}
+                  />
+                  <Text class="text-xs font-medium tabular-nums">{checksLabel()}</Text>
+                </Button>
+              </View>
+
+              {/* Tab Content */}
+              <View class="flex-1 min-h-0 flex-col px-4 py-3">
+                <If when={effectiveMainTab() === "summary"}>
+                  <View class="flex-1 min-h-0 flex-col gap-3">
+                    {/* PR Description card */}
+                    <View
+                      testID="pr-summary-body"
+                      class="shrink-0 overflow-hidden rounded-lg border border-border/60 bg-background/60"
+                    >
+                      <Button
+                        onPress={() => descriptionOpen.set(!descriptionOpen())}
+                        class="w-full flex-row items-center justify-between gap-2 bg-muted/25 px-3 py-1.5 transition hover:bg-muted/45"
+                      >
+                        <View class="flex-row items-center gap-1.5">
+                          <UiIcon
+                            name={descriptionOpen() ? "chevronDown" : "chevronRight"}
+                            class="size-3 shrink-0 tint-muted-foreground"
+                          />
+                          <Text class="text-xs font-medium text-muted-foreground">Description</Text>
+                        </View>
+                      </Button>
+                      <If when={descriptionOpen()}>
+                        <Scroll
+                          class="border-t border-border/50"
+                          style={{ maxHeight: 220 }}
+                          contentClass="px-3 py-2.5"
+                        >
+                          <If when={bodyText() !== ""}>
+                            <TimelineMarkdown
+                              markdown={bodyText()}
+                              streaming={false}
+                              compact
+                              onLinkPress={openExternalUrl}
+                            />
+                          </If>
+                          <If when={bodyText() === ""}>
+                            <Text class="text-xs italic text-muted-foreground">
+                              No description provided.
+                            </Text>
+                          </If>
+                        </Scroll>
+                      </If>
+                    </View>
+
+                    {/* Activity / Conversation sub-bar */}
+                    <View class="shrink-0 flex-row flex-wrap items-center gap-0.5 rounded-lg bg-muted/50 p-0.5 self-start">
+                      <If when={pr().forge === "github"}>
+                        <Button
+                          testID="pr-tab-threads"
+                          selected={effectiveSummaryActivityTab() === "threads"}
+                          onPress={() => summaryActivityTab.set("threads")}
+                          class="h-6 flex-row items-center justify-center rounded-md px-2 text-xs font-medium transition"
+                          classList={segmentedTabClass(effectiveSummaryActivityTab() === "threads")}
+                        >
+                          <Text class="text-xs font-medium">Threads</Text>
+                        </Button>
+                      </If>
+                      <Each of={ACTIVITY_TABS} key={(kind) => kind}>
+                        {(kind) => (
+                          <Button
+                            testID={`pr-tab-${kind()}`}
+                            selected={effectiveSummaryActivityTab() === kind()}
+                            onPress={() => summaryActivityTab.set(kind())}
+                            class="h-6 flex-row items-center justify-center rounded-md px-2 text-xs font-medium transition"
+                            classList={segmentedTabClass(effectiveSummaryActivityTab() === kind())}
+                          >
+                            <Text class="text-xs font-medium">
+                              {kind()[0]!.toUpperCase() + kind().slice(1)}
+                            </Text>
+                          </Button>
+                        )}
+                      </Each>
+                    </View>
+
+                    <If
+                      when={
+                        effectiveSummaryActivityTab() === "threads" && pr().forge === "github"
+                      }
+                    >
+                      <PullRequestDiscussions
+                        registry={props.registry}
+                        pr={pr()}
+                        revision={activityRevision()}
+                      />
+                    </If>
+                    <If when={effectiveSummaryActivityTab() !== "threads"}>
+                      <PullRequestActivityList
+                        registry={props.registry}
+                        pr={pr()}
+                        waitForHead={
+                          effectiveSummaryActivityTab() === "commits" && !!unseenHead()
+                        }
+                        kind={effectiveSummaryActivityTab() as PullRequestActivityKind}
+                        revision={activityRevision()}
+                      />
+                    </If>
                   </View>
                 </If>
 
-                <If when={!ciLogsOpen()}>
-                  <View class="shrink-0 flex-row flex-wrap gap-1">
-                    <UiButton
-                      size="xs"
-                      label="Checks"
-                      testID="pr-tab-checks"
-                      variant={activityKind() === null ? "secondary" : "ghost"}
-                      onPress={() => activityKind.set(null)}
-                    />
-                    <If when={pr().forge === "github"}>
-                      <UiButton
-                        size="xs"
-                        label="Threads"
-                        testID="pr-tab-threads"
-                        variant={activityKind() === "threads" ? "secondary" : "ghost"}
-                        onPress={() => activityKind.set("threads")}
-                      />
-                    </If>
-                    <If when={pr().forge === "github" && !!pr().headSha}>
-                      <UiButton
-                        size="xs"
-                        label="Artifacts"
-                        testID="pr-tab-artifacts"
-                        variant={activityKind() === "artifacts" ? "secondary" : "ghost"}
-                        onPress={() => activityKind.set("artifacts")}
-                      />
-                    </If>
-                    <Each of={ACTIVITY_TABS} key={(kind) => kind}>
-                      {(kind) => (
+                <If when={effectiveMainTab() === "code"}>
+                  <PullRequestCodeTab
+                    registry={props.registry}
+                    pr={pr()}
+                    revision={activityRevision()}
+                  />
+                </If>
+
+                <If when={effectiveMainTab() === "artifacts" && artifactsAvailable()}>
+                  <PullRequestActivityList
+                    registry={props.registry}
+                    pr={pr()}
+                    waitForHead={!!unseenHead()}
+                    kind="artifacts"
+                    revision={activityRevision()}
+                  />
+                </If>
+
+                <If when={effectiveMainTab() === "checks"}>
+                  <View class="flex-1 min-h-0 flex-col gap-2">
+                    <View class="shrink-0 flex-row flex-wrap items-center justify-between gap-2">
+                      <View class="flex-row items-center gap-2 min-w-0">
                         <UiButton
                           size="xs"
-                          label={kind()[0]!.toUpperCase() + kind().slice(1)}
-                          variant={activityKind() === kind() ? "secondary" : "ghost"}
-                          testID={`pr-tab-${kind()}`}
-                          onPress={() => activityKind.set(kind())}
+                          variant="ghost"
+                          label="Back to Summary"
+                          onPress={() => {
+                            mainTab.set("summary");
+                            ciLogsOpen.set(false);
+                          }}
                         />
-                      )}
-                    </Each>
-                  </View>
+                        <Text class="min-w-0 truncate text-xs text-muted-foreground tabular-nums">
+                          {`${pr().checksPassed} passed, ${pr().checksFailed} failed, ${pr().checksPending} pending`}
+                        </Text>
+                      </View>
+                      <View class="shrink-0 flex-row items-center gap-1.5">
+                        <UiButton
+                          size="xs"
+                          variant="secondary"
+                          label={
+                            ciLogsLoading()
+                              ? "Loading…"
+                              : pr().forge === "forgejo"
+                                ? "View CI tasks"
+                                : "View CI Logs"
+                          }
+                          busy={ciLogsLoading()}
+                          onPress={() => void loadCiLogs()}
+                          testID="pr-view-ci-logs"
+                        />
+                        <If when={pr().forge === "github"}>
+                          <UiButton
+                            size="xs"
+                            variant="primary"
+                            label={ciRerunBusy() ? "Rerunning…" : "Rerun failed CI"}
+                            busy={ciRerunBusy()}
+                            onPress={() => void rerunFailedCi()}
+                            testID="pr-rerun-ci"
+                          />
+                        </If>
+                      </View>
+                    </View>
 
-                  <If when={activityKind() === "threads" && pr().forge === "github"}>
-                    <PullRequestDiscussions
-                      registry={props.registry}
-                      pr={pr()}
-                      revision={activityRevision()}
-                    />
-                  </If>
-                  <If when={activityKind() !== null && activityKind() !== "threads"}>
-                    <PullRequestActivityList
-                      registry={props.registry}
-                      pr={pr()}
-                      waitForHead={
-                        (activityKind() === "commits" || activityKind() === "artifacts") &&
-                        !!unseenHead()
-                      }
-                      kind={activityKind() as PullRequestActivityKind}
-                      revision={activityRevision()}
-                    />
-                  </If>
-                  <If when={activityKind() === null}>
-                    <Scroll
-                      class="flex-1 min-h-0 rounded-lg border border-border/60 bg-background/50"
-                      contentClass="gap-1 p-2"
-                    >
-                      <If when={sortedChecks().length === 0}>
-                        <View class="items-center py-6">
-                          <Text class="text-xs text-muted-foreground">No checks reported.</Text>
+                    <If when={ciLogsOpen()}>
+                      <View class="flex-1 min-h-0 gap-1.5">
+                        <View class="shrink-0 flex-row items-center justify-between gap-2">
+                          <Text class="min-w-0 flex-1 truncate text-xs font-medium text-muted-foreground">
+                            {ciLogsSummary() || "CI Logs"}
+                          </Text>
+                          <UiButton
+                            size="xs"
+                            variant="ghost"
+                            label="Back to checks"
+                            onPress={() => ciLogsOpen.set(false)}
+                          />
                         </View>
-                      </If>
-                      <Each
-                        of={sortedChecks()}
-                        key={(check) => `${check.runId ?? ""}:${check.name}`}
+                        <UiErrorBanner message={ciLogsError()} />
+                        <Scroll
+                          testID="pr-ci-logs"
+                          class="flex-1 min-h-0 rounded-lg border border-border/70 bg-muted/40"
+                          contentClass="p-3"
+                        >
+                          <Text class="font-mono text-xs leading-relaxed text-foreground select-text">
+                            {ciLogsLoading() ? "Fetching CI logs…" : ciLogsOutput()}
+                          </Text>
+                        </Scroll>
+                      </View>
+                    </If>
+
+                    <If when={!ciLogsOpen()}>
+                      <Scroll
+                        class="flex-1 min-h-0 rounded-lg border border-border/60 bg-background/50"
+                        contentClass="gap-1 p-2"
                       >
-                        {(check) => (
-                          <View class="flex-row items-center gap-2 rounded-md px-2 py-1.5 hover:bg-accent/50">
-                            <View
-                              class="size-2 shrink-0 rounded-full"
-                              classList={ciStatusDotClass(check().status)}
-                            />
-                            <Text class="flex-1 min-w-0 truncate text-xs font-medium text-foreground">
-                              {check().name}
-                            </Text>
-                            <Text class="shrink-0 text-xs font-mono text-muted-foreground">
-                              {ciCheckStatusLabel(check())}
-                            </Text>
-                            <If
-                              when={
-                                pr().forge === "github" &&
-                                (Boolean(check().runId) || check().status === "failing")
-                              }
-                            >
-                              <UiButton
-                                size="xs"
-                                variant="ghost"
-                                label="Logs"
-                                onPress={() =>
-                                  void loadCiLogs({
-                                    ...(check().runId ? { runId: check().runId } : {}),
-                                    checkName: check().name,
-                                  })
-                                }
-                              />
-                            </If>
-                            <If when={Boolean(check().detailsUrl)}>
-                              <UiIconButton
-                                icon="externalLink"
-                                size="xs"
-                                accessibilityLabel={`Open ${check().name} details`}
-                                onPress={() => openExternalUrl(check().detailsUrl ?? "")}
-                              />
-                            </If>
+                        <If when={sortedChecks().length === 0}>
+                          <View class="items-center py-6">
+                            <Text class="text-xs text-muted-foreground">No checks reported.</Text>
                           </View>
-                        )}
-                      </Each>
-                    </Scroll>
-                  </If>
+                        </If>
+                        <Each
+                          of={sortedChecks()}
+                          key={(check) => `${check.runId ?? ""}:${check.name}`}
+                        >
+                          {(check) => (
+                            <View class="flex-row items-center gap-2 rounded-md px-2 py-1.5 hover:bg-accent/50">
+                              <View
+                                class="size-2 shrink-0 rounded-full"
+                                classList={ciStatusDotClass(check().status)}
+                              />
+                              <Text class="flex-1 min-w-0 truncate text-xs font-medium text-foreground">
+                                {check().name}
+                              </Text>
+                              <Text class="shrink-0 text-xs font-mono text-muted-foreground">
+                                {ciCheckStatusLabel(check())}
+                              </Text>
+                              <If
+                                when={
+                                  pr().forge === "github" &&
+                                  (Boolean(check().runId) || check().status === "failing")
+                                }
+                              >
+                                <UiButton
+                                  size="xs"
+                                  variant="ghost"
+                                  label="Logs"
+                                  onPress={() =>
+                                    void loadCiLogs({
+                                      ...(check().runId ? { runId: check().runId } : {}),
+                                      checkName: check().name,
+                                    })
+                                  }
+                                />
+                              </If>
+                              <If when={Boolean(check().detailsUrl)}>
+                                <UiIconButton
+                                  icon="externalLink"
+                                  size="xs"
+                                  accessibilityLabel={`Open ${check().name} details`}
+                                  onPress={() => openExternalUrl(check().detailsUrl ?? "")}
+                                />
+                              </If>
+                            </View>
+                          )}
+                        </Each>
+                      </Scroll>
+                    </If>
+                  </View>
                 </If>
               </View>
             </View>

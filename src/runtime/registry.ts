@@ -67,6 +67,7 @@ import type {
   PullRequestInfo,
   PullRequestActivityKind,
   PullRequestActivityPage,
+  PullRequestDiffResponse,
   PullRequestDiscussionPage,
   RequestId,
   RunId,
@@ -147,6 +148,7 @@ import {
   saveProjectScripts as saveProjectScriptsHttp,
   fetchProviders,
   fetchPullRequestActivity as fetchPullRequestActivityHttp,
+  fetchPullRequestDiff as fetchPullRequestDiffHttp,
   fetchPullRequestDiscussions as fetchPullRequestDiscussionsHttp,
   fetchPullRequestCiLogs as fetchPullRequestCiLogsHttp,
   fetchScheduledTasks as fetchScheduledTasksHttp,
@@ -1896,6 +1898,22 @@ export class ClientRegistry {
     return fetchPullRequestActivityHttp(
       buildHttpBaseUrl(targetOf(connection.saved)), connection.saved.token,
       threadId, pr, kind, page, signal,
+    );
+  }
+
+  async fetchPullRequestDiff(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    pr: PullRequestInfo,
+    signal: AbortSignal,
+  ): Promise<PullRequestDiffResponse> {
+    const connection = this.requireConnection(environmentId);
+    return fetchPullRequestDiffHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      pr,
+      signal,
     );
   }
 
