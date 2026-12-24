@@ -8,7 +8,7 @@ import { Button, ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { currentWindow, isAvailable, type TitleBarArea, type WindowRef } from "nsh/desktop";
 
 import type { ProjectId, ThreadId, TurnItemId } from "../contracts";
-import type { ClientRegistry } from "../runtime";
+import type { ClientRegistry, LocalBackendManager } from "../runtime";
 import { clientRegistry } from "../runtime";
 import {
   createNavigationFocusMemory,
@@ -105,6 +105,8 @@ export interface WorkspaceProps {
   keybindings?: KeybindingsStore;
   /** Optional reactive viewport width override (used by headless resize tests). */
   viewportWidthOverride?: Accessor<number | null>;
+  /** Optional managed local server controller (desktop only). */
+  localBackendManager?: LocalBackendManager;
   /** Optional desktop application menu action registrar. */
   onRegisterDesktopMenuActions?: (actions: DesktopMenuActions) => () => void;
 }
@@ -673,10 +675,10 @@ export function Workspace(props: WorkspaceProps) {
     settingsOpen.set(true);
   };
 
-  const openGeneralSettings = () => {
+  const openGeneralSettings = (target?: SettingsTargetId) => {
     closeOverlaysForDialog();
-    settingsInitialTarget.set(undefined);
-    settingsInitialSection.set(undefined);
+    settingsInitialTarget.set(target);
+    settingsInitialSection.set(target !== undefined ? "general" : undefined);
     settingsInitialProjectId.set(null);
     settingsOpen.set(true);
   };
@@ -859,6 +861,14 @@ export function Workspace(props: WorkspaceProps) {
         addProject: () => openAddProject(),
         openCommandPalette: () => openCommandPaletteDialog(),
         toggleSidebar: () => setSidebarOpen(!sidebarOpen()),
+        ...(props.localBackendManager !== undefined
+          ? {
+              restartLocalServer: () => {
+                void props.localBackendManager?.restart();
+              },
+              openLocalServerSettings: () => openGeneralSettings("local-server"),
+            }
+          : {}),
       }),
     );
   }
@@ -1573,6 +1583,7 @@ export function Workspace(props: WorkspaceProps) {
         initialTarget={settingsInitialTarget()}
         keybindings={activeKeybindings}
         registry={registry}
+        localBackendManager={props.localBackendManager}
         open={settingsOpen()}
         initialSection={settingsInitialSection()}
         initialProjectId={settingsInitialProjectId()}

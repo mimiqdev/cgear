@@ -26,6 +26,7 @@ export type SettingsFieldScope =
 export type SettingsTargetId =
   | "notifications"
   | "theme"
+  | "local-server"
   | "default-runtime-mode"
   | "default-workspace-mode"
   | "git-fetch-interval"

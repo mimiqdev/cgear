@@ -21,6 +21,7 @@ use cgear_provider_pi::{PI_INHERIT_MODEL_SLUG, PiAdapterConfig, PiProviderAdapte
 use cgear_server::auth::{
     create_invite, default_scopes, revoke_session, runtime_mode_from_str, runtime_mode_to_str,
 };
+use cgear_server::lock::ServerLock;
 use cgear_server::{AppState, start_server_with_shutdown};
 
 use crate::cli::CliOutcome;
@@ -214,6 +215,7 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
     let _ = tracing_subscriber::fmt().with_target(false).try_init();
     std::fs::create_dir_all(&data_dir)
         .with_context(|| format!("failed to create data dir {}", data_dir.display()))?;
+    let mut server_lock = ServerLock::acquire(&data_dir, &args.host, args.port)?;
     let db_path = data_dir.join("cgear.db");
     let db = Database::open(&db_path)?;
 
@@ -345,6 +347,7 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("failed to bind {}:{}", args.host, args.port))?;
     let addr = listener.local_addr()?;
+    server_lock.update_endpoint(&addr.ip().to_string(), addr.port())?;
     let state = AppState::new_with_worktrees_root(
         orchestrator.clone(),
         registry.clone(),
@@ -364,13 +367,23 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
     // Mark any still-active runs as interrupted before tearing down provider child processes.
     let _ = ProviderRuntimeRecoveryService::recover_on_shutdown(&orchestrator);
     worker.shutdown().await;
+    drop(server_lock);
     result?;
     Ok(())
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CliInviteOutput {
+    #[serde(flatten)]
+    invite: cgear_contracts::PairingInvite,
+    environment_id: cgear_contracts::EnvironmentId,
 }
 
 fn run_invite(data_dir: PathBuf, args: InviteArgs) -> anyhow::Result<()> {
     let db_path = data_dir.join("cgear.db");
     let mut db = Database::open(&db_path)?;
+    let meta = ProjectionStore::get_or_init_environment_meta(db.connection(), "c-gear")?;
     let (scopes, mode) = if args.read_only_with_terminals {
         use cgear_contracts::AuthScope;
         (
@@ -387,8 +400,15 @@ fn run_invite(data_dir: PathBuf, args: InviteArgs) -> anyhow::Result<()> {
         mode,
         args.ttl_secs,
     )?;
+    if invite.server_public_key.as_deref().is_none_or(str::is_empty) {
+        anyhow::bail!("failed to initialize server X25519 identity public key");
+    }
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&invite)?);
+        let output = CliInviteOutput {
+            invite,
+            environment_id: meta.environment_id,
+        };
+        println!("{}", serde_json::to_string_pretty(&output)?);
     } else {
         println!("{}", invite.code);
     }

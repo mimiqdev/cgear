@@ -290,4 +290,61 @@ describe("installDesktopLifecycle", () => {
     expect(unlistenCalls).toBe(1);
     expect(menuUpdates[1]).toBeNull();
   });
+
+  test("wires optional quit listener and Local Server submenu items", () => {
+    const calls: string[] = [];
+    let unlistenCalls = 0;
+    let quitHandler: (() => void | Promise<void>) | null = null;
+    const bridge = createDesktopMenuBridge({ includeLocalServer: true });
+    bridge.register({
+      ...createActionSpies().actions,
+      restartLocalServer: () => calls.push("restartLocalServer"),
+      openLocalServerSettings: () => calls.push("openLocalServerSettings"),
+    });
+
+    const menu = buildApplicationMenu(bridge.actions);
+    const appMenu = findSubmenu(menu, "c-gear").submenu ?? [];
+    const localServerItem = appMenu.find(
+      (item): item is SubmenuItem =>
+        item !== null && item !== undefined && item !== false && "label" in item && item.label === "Local Server",
+    );
+    expect(localServerItem).toBeDefined();
+    for (const sub of localServerItem!.submenu ?? []) {
+      if (sub && typeof sub === "object" && "onSelect" in sub && typeof sub.onSelect === "function") {
+        sub.onSelect();
+      }
+    }
+    expect(calls).toEqual(["restartLocalServer", "openLocalServerSettings"]);
+
+    const deps: DesktopLifecycleDeps = {
+      isAvailable: true,
+      application: {
+        setQuitMode: () => {},
+        on: ((event: string, listener: () => void | Promise<void>) => {
+          if (event === "quit") quitHandler = listener;
+          return () => {
+            unlistenCalls += 1;
+          };
+        }) as DesktopLifecycleDeps["application"]["on"],
+      },
+      menu: { setApplicationMenu: () => {} },
+      windowGet: () => null,
+    };
+
+    let quitCalls = 0;
+    const dispose = installDesktopLifecycle({
+      actions: bridge.actions,
+      setMainWindowOpen: () => {},
+      onQuit: () => {
+        quitCalls += 1;
+      },
+      deps,
+    });
+    expect(quitHandler).not.toBeNull();
+    quitHandler!();
+    expect(quitCalls).toBe(1);
+
+    dispose();
+    expect(unlistenCalls).toBe(2);
+  });
 });

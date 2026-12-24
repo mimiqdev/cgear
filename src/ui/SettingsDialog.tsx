@@ -20,7 +20,12 @@ import type {
   ServerSettings,
   WorkspaceMode,
 } from "../contracts";
-import { CommandRejectedError, type ClientRegistry, type ThemePreference } from "../runtime";
+import {
+  CommandRejectedError,
+  type ClientRegistry,
+  type LocalBackendManager,
+  type ThemePreference,
+} from "../runtime";
 import { shouldReusePendingAttempt } from "./AddProjectDialog";
 import {
   RUNTIME_MODES,
@@ -54,6 +59,7 @@ import { KeybindingsSettings } from "./KeybindingsSettings";
 import type { KeybindingsStore } from "./keybindings";
 import { copyTextToClipboard } from "./commandPaletteLogic";
 import { ConnectionDiagnostics } from "./ConnectionDiagnostics";
+import { LocalServerSettingsCard } from "./LocalServerSettingsCard";
 import { McpSettingsPanel } from "./McpSettingsPanel";
 import { ProjectProfilePanel } from "./ProjectProfilePanel";
 import { UiIcon, UiIconButton } from "./icons";
@@ -84,6 +90,7 @@ import {
 export interface SettingsDialogProps {
   keybindings?: KeybindingsStore;
   registry: ClientRegistry;
+  localBackendManager?: LocalBackendManager;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onOpenPairing?: () => void;
@@ -2280,6 +2287,16 @@ export function SettingsDialog(props: SettingsDialogProps) {
                     />
                   </View>
                 </TargetAnchor>
+
+                <If when={props.localBackendManager?.isSupported === true}>
+                  <TargetAnchor
+                    id="local-server"
+                    highlighted={highlightedTargetId() === "local-server"}
+                    onTargetRef={registerTargetRef}
+                  >
+                    <LocalServerSettingsCard manager={props.localBackendManager!} />
+                  </TargetAnchor>
+                </If>
 
                 <If
                   when={activeEnvironmentId() !== null}

@@ -8,6 +8,7 @@ mod vcs_stream;
 pub mod handoff;
 pub mod http_ws;
 pub mod keep_awake;
+pub mod lock;
 pub mod mcp;
 pub mod peer;
 pub mod peer_http;
