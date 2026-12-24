@@ -1,15 +1,20 @@
 import type { Accessor, InputRef, PressEvent } from "nsh";
-import { cleanup, computed, effect, keymap, lifecycle, Scroll, signal, Text, untracked, View } from "nsh";
+import { cleanup, Clipboard, computed, effect, keymap, lifecycle, Scroll, signal, Text, untracked, View } from "nsh";
 import {
   Button as BaseButton,
   DiffView,
   type DiffAnnotation,
+  type DiffFile,
   type DiffLayout,
   type DiffLine,
   type DiffLineRange,
   type DiffSide,
   type DiffViewRef,
   Input as BaseInput,
+  ResizablePanel,
+  ResizablePanelGroup,
+  Tree,
+  type TreeEntry,
 } from "nsh/base";
 import {
   Alert,
@@ -139,7 +144,17 @@ import {
   subscribeReviewSessionAnnotations,
   type ReviewSessionDraft,
 } from "./reviewSession";
-import { UiErrorBanner, UiTooltip } from "./primitives";
+import {
+  buildChangesDiffModel,
+  fileDisplayPath,
+  toNshTreeItems,
+  type ChangesDiffFileEntry,
+} from "./changesDiffModel";
+import {
+  buildPrDiffTree,
+  formatDiffFileStatus,
+} from "./pullRequestDiff";
+import { UiBadge, UiErrorBanner, UiTooltip } from "./primitives";
 
 export interface ChangesTabProps {
   registry: ClientRegistry;
@@ -163,12 +178,12 @@ const CHECKPOINT_MODE_ITEMS: ReadonlyArray<{ value: CheckpointDiffMode; label: s
 ];
 
 const DIFF_SCOPE_ITEMS: ReadonlyArray<{ value: GitDiffScope; title: string }> = [
-  { value: "working", title: "Working Tree" },
+  { value: "working", title: "Uncommitted" },
+  { value: "branch_base", title: "Changes" },
   { value: "staged", title: "Staged" },
   { value: "unstaged", title: "Unstaged" },
-  { value: "branch_base", title: "Branch vs Base" },
-  { value: "commit", title: "Commit" },
-  { value: "checkpoint", title: "Checkpoint" },
+  { value: "commit", title: "Commits" },
+  { value: "checkpoint", title: "Checkpoints" },
 ];
 
 const STACKED_ACTION_ITEMS: ReadonlyArray<{ value: GitStackedAction; title: string }> = [
@@ -180,17 +195,17 @@ const STACKED_ACTION_ITEMS: ReadonlyArray<{ value: GitStackedAction; title: stri
 function diffScopeLabel(scope: GitDiffScope): string {
   switch (scope) {
     case "working":
-      return "Working Tree";
+      return "Uncommitted";
     case "staged":
       return "Staged";
     case "unstaged":
       return "Unstaged";
     case "branch_base":
-      return "Branch vs Base";
+      return "Changes";
     case "commit":
-      return "Commit";
+      return "Commits";
     case "checkpoint":
-      return "Checkpoint";
+      return "Checkpoints";
   }
 }
 
@@ -769,7 +784,16 @@ export function ChangesTab(props: ChangesTabProps) {
   const effectiveWrapText = computed(() =>
     splitView() ? splitWrapText() : wrapText(),
   );
-  const filesOpen = signal(true);
+  const hideTestFiles = signal(false);
+  const expandedPaths = signal<ReadonlySet<string>>(new Set());
+  const fileTreeOpen = signal(false);
+  const fileTreeFilterQuery = signal("");
+  const collapsedTreeDirs = signal<ReadonlySet<string>>(new Set());
+  const selectedTreeId = signal<string | null>(null);
+  const diffPaneSize = signal(660);
+  const treePaneSize = signal(220);
+  const gitDrawerOpen = signal(false);
+  const reviewDrawerOpen = signal(false);
 
   const commits = signal<GitCommitSummary[]>([]);
   const commitsLoading = signal(false);
@@ -790,7 +814,7 @@ export function ChangesTab(props: ChangesTabProps) {
 
   const allFilesKey = "review-all";
   const completingReview = signal(false);
-  const selectedKey = signal<string | null>(null);
+  const selectedKey = signal<string | null>(allFilesKey);
   const patchCache = new ReviewPatchCache();
   const reviewWindow = signal<ReviewFileWindow | null>(null);
   const diff = signal<GitFilePatch | VcsDiffSnapshot | null>(null);
@@ -1084,7 +1108,7 @@ export function ChangesTab(props: ChangesTabProps) {
       }
     }
   };
-  const reviewPatchSections = computed(() => {
+  const rawReviewPatchSections = computed(() => {
     if (!diffIsCurrent()) return [];
     const base = diff();
     if (base === null) return [];
@@ -1102,12 +1126,32 @@ export function ChangesTab(props: ChangesTabProps) {
     }
     return [{ patch: expandedPatch() ?? base.patch, fallbackPath: base.path ?? null }];
   });
+  const changesModel = computed(() => {
+    const scope = diffScope();
+    const currentDiff = diffIsCurrent() ? (diff() as Partial<VcsDiffSnapshot> | null) : null;
+    const w = reviewWindow();
+    const windowFiles =
+      w?.key === expectedDiffKey()
+        ? (w.metadata.files ?? currentDiff?.files ?? null)
+        : (currentDiff?.files ?? null);
+    const statusRowsForList =
+      isFileListScope(scope) && selectedKey() === allFilesKey && !diffLoading()
+        ? visibleRows()
+        : null;
+    return buildChangesDiffModel({
+      sections: rawReviewPatchSections(),
+      metadataFiles: windowFiles,
+      statusRows: statusRowsForList,
+      hideTestFiles: hideTestFiles(),
+      filterQuery: fileTreeFilterQuery(),
+    });
+  });
+  const reviewPatchSections = computed(() => changesModel().reviewSections);
   const reviewDiffLines = computed(() =>
     parseReviewPatchSections(reviewPatchSections()),
   );
   const showDiffStats = computed(() => {
-    const current = displayDiff();
-    if (current === null || current.binary) return false;
+    if (changesModel().visibleEntries.length === 0) return false;
     if (
       diffScope() === "checkpoint" &&
       checkpointMode() !== "refs" &&
@@ -1117,14 +1161,43 @@ export function ChangesTab(props: ChangesTabProps) {
     }
     return true;
   });
-  const diffStats = computed(() => {
-    let additions = 0;
-    let deletions = 0;
-    for (const line of reviewDiffLines()) {
-      if (line.kind === "add") additions += 1;
-      else if (line.kind === "del") deletions += 1;
+  const diffStats = computed(() => ({
+    additions: changesModel().totalAdditions,
+    deletions: changesModel().totalDeletions,
+  }));
+  const diffEntriesByPath = computed(() => {
+    const map = new Map<string, ChangesDiffFileEntry>();
+    for (const entry of changesModel().visibleEntries) {
+      map.set(entry.path, entry);
     }
-    return { additions, deletions };
+    return map;
+  });
+  const statusRowsByPath = computed(() => {
+    const map = new Map<string, VcsEntryRow[]>();
+    for (const row of visibleRows()) {
+      const list = map.get(row.path);
+      if (list) list.push(row);
+      else map.set(row.path, [row]);
+    }
+    return map;
+  });
+  const builtTree = computed(() => buildPrDiffTree(changesModel().treeFiles));
+  const treeItems = computed(() => toNshTreeItems(builtTree().items));
+  const expandedTreeDirList = computed(() => {
+    const collapsed = collapsedTreeDirs();
+    return builtTree().dirIds.filter((id) => !collapsed.has(id));
+  });
+  const allTreeDirsCollapsed = computed(() => {
+    const dirs = builtTree().dirIds;
+    if (dirs.length === 0) return false;
+    const collapsed = collapsedTreeDirs();
+    return dirs.every((id) => collapsed.has(id));
+  });
+  const allDiffFilesCollapsed = computed(() => {
+    const visible = changesModel().visibleEntries;
+    if (visible.length === 0) return false;
+    const expanded = expandedPaths();
+    return visible.every((entry) => !expanded.has(entry.path));
   });
   const selectedStaged = computed(
     () => selectedKey()?.startsWith("staged:") === true,
@@ -1144,12 +1217,7 @@ export function ChangesTab(props: ChangesTabProps) {
       : null;
   });
   const diffViewIndex = computed(() => buildDiffViewIndex(reviewDiffLines()));
-  const diffViewPatch = computed(() =>
-    reviewPatchSections()
-      .map((section) => stripTruncatedMarker(section.patch))
-      .filter((patch) => patch.trim() !== "")
-      .join("\n"),
-  );
+  const diffViewPatch = computed(() => changesModel().combinedPatch);
   const diffViewLanguage = computed<string | null>(() => {
     if (isFileListScope(diffScope()) && selectedKey() !== allFilesKey) {
       return selectedPath();
@@ -1539,9 +1607,95 @@ export function ChangesTab(props: ChangesTabProps) {
       });
     });
   };
+  const applyCollapsedFiles = (ref: DiffViewRef | null) => {
+    if (!ref) return;
+    const expanded = untracked(() => expandedPaths());
+    for (const entry of untracked(() => changesModel().visibleEntries)) {
+      if (!expanded.has(entry.path)) {
+        ref.collapseFile(entry.path);
+      }
+    }
+  };
+
+  effect(() => {
+    const patch = diffViewPatch();
+    if (!patch) return;
+    queueMicrotask(() => applyCollapsedFiles(diffViewRef));
+  });
+
   const attachDiffView = (ref: DiffViewRef | null) => {
     diffViewRef = ref;
-    if (ref) untracked(revealDraft);
+    if (ref) {
+      applyCollapsedFiles(ref);
+      untracked(revealDraft);
+    }
+  };
+
+  const toggleAllDiffFiles = () => {
+    const visible = changesModel().visibleEntries;
+    if (visible.length === 0) return;
+    const shouldExpand = allDiffFilesCollapsed();
+    const next = new Set(expandedPaths());
+    for (const entry of visible) {
+      if (shouldExpand) {
+        next.add(entry.path);
+        diffViewRef?.expandFile(entry.path);
+      } else {
+        next.delete(entry.path);
+        diffViewRef?.collapseFile(entry.path);
+      }
+    }
+    expandedPaths.set(next);
+  };
+
+  const toggleAllTreeDirs = () => {
+    const dirs = builtTree().dirIds;
+    if (dirs.length === 0) return;
+    if (allTreeDirsCollapsed()) {
+      collapsedTreeDirs.set(new Set());
+    } else {
+      collapsedTreeDirs.set(new Set(dirs));
+    }
+  };
+
+  const handleTreeExpandedChange = (expanded: string[]) => {
+    const expandedSet = new Set(expanded);
+    const nextCollapsed = new Set<string>();
+    for (const id of builtTree().dirIds) {
+      if (!expandedSet.has(id)) nextCollapsed.add(id);
+    }
+    collapsedTreeDirs.set(nextCollapsed);
+  };
+
+  const jumpToFile = (filePath: string) => {
+    selectedTreeId.set(`file:${filePath}`);
+    if (!expandedPaths().has(filePath)) {
+      const next = new Set(expandedPaths());
+      next.add(filePath);
+      expandedPaths.set(next);
+      diffViewRef?.expandFile(filePath);
+    }
+    diffViewRef?.scrollToFile(filePath);
+  };
+
+  const handleTreeActivate = (id: string) => {
+    if (id.startsWith("file:")) {
+      jumpToFile(id.slice("file:".length));
+      return;
+    }
+    if (id.startsWith("dir:")) {
+      const next = new Set(collapsedTreeDirs());
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      collapsedTreeDirs.set(next);
+    }
+  };
+
+  const copyFilePath = (path: string) => {
+    void Clipboard.writeText(path).then(
+      () => toast.success("File path copied"),
+      () => toast.error("Failed to copy file path."),
+    );
   };
 
   const abortActiveDiffRequest = () => {
@@ -1782,7 +1936,7 @@ export function ChangesTab(props: ChangesTabProps) {
           });
           if (!current()) return;
           const full = completeReviewMetadata(metadata, response);
-          if (response.completionMode && result.end > start) {
+          if (response.completionMode === "unchanged" && result.end > start) {
             reviewWindow.set({ key: requestKey, metadata: full, start, end: result.end, previous: [] });
             return;
           }
@@ -1934,18 +2088,19 @@ export function ChangesTab(props: ChangesTabProps) {
   const reloadActiveDiff = () => {
     const scope = diffScope();
     if (isFileListScope(scope)) {
-      const key = selectedKey();
-      if (key === allFilesKey) {
-        void loadScopedDiff(scope);
+      if (visibleRows().length === 0) {
+        abortActiveDiffRequest();
+        reviewWindow.set(null);
+        diff.set(null);
+        diffLoadedKey.set(null);
+        diffError.set(null);
+        diffLoading.set(false);
         return;
       }
-      if (key === null) return;
-      const row = rows().find((entry) => entry.key === key);
-      if (row === undefined) {
-        clearSelectedDiff();
-        return;
+      if (selectedKey() !== allFilesKey) {
+        selectedKey.set(allFilesKey);
       }
-      void loadScopedDiff(scope, { path: row.path, staged: row.staged });
+      void loadScopedDiff(scope);
       return;
     }
     if (scope === "branch_base") {
@@ -2061,29 +2216,30 @@ export function ChangesTab(props: ChangesTabProps) {
   const setScope = (next: GitDiffScope) => {
     if (diffScope() === next) return;
     diffScope.set(next);
+    expandedPaths.set(new Set());
+    fileTreeFilterQuery.set("");
+    collapsedTreeDirs.set(new Set());
+    selectedTreeId.set(null);
     resetCommentTarget();
     diffError.set(null);
 
     if (isFileListScope(next)) {
-      const key = selectedKey();
-      if (key === allFilesKey) {
-        void loadScopedDiff(next);
-        return;
-      }
-      if (key === null) {
+      selectedKey.set(allFilesKey);
+      const nextRows =
+        next === "staged"
+          ? stagedRows()
+          : next === "unstaged"
+            ? unstagedRows()
+            : rows();
+      if (nextRows.length === 0) {
+        abortActiveDiffRequest();
+        reviewWindow.set(null);
         diff.set(null);
         diffLoadedKey.set(null);
+        diffLoading.set(false);
         return;
       }
-      const staged = key.startsWith("staged:");
-      if ((next === "staged" && !staged) || (next === "unstaged" && staged)) {
-        clearSelectedDiff();
-        return;
-      }
-      const row = rows().find((entry) => entry.key === key);
-      if (row !== undefined) {
-        void loadScopedDiff(next, { path: row.path, staged: row.staged });
-      }
+      void loadScopedDiff(next);
       return;
     }
 
@@ -2463,17 +2619,13 @@ export function ChangesTab(props: ChangesTabProps) {
         if (mode === "manual" && captured.length > 0) {
           reloadActiveDiff();
         }
-      } else if (mode === "manual" && hasDiffSelection()) {
+      } else if (mode === "manual") {
         reloadActiveDiff();
       }
 
       if (mode === "background" && isFileListScope(diffScope())) {
-        const selected = selectedKey();
-        if (
-          selected === allFilesKey ? branchHeadChanged :
-          selected !== null && !vcsEntryRows(nextStatus).some((row) => row.key === selected)
-        ) {
-          clearSelectedDiff();
+        if (branchHeadChanged || !sameGitStatus(previousStatus, nextStatus)) {
+          reloadActiveDiff();
         }
       }
       return true;
@@ -2584,9 +2736,16 @@ export function ChangesTab(props: ChangesTabProps) {
     checkpointCompareRef.set(WORKING_TREE_COMPARE_VALUE);
     checkpointTurnDiff.set(null);
     checkpointRepositoryKey.set(null);
-    filesOpen.set(true);
+    hideTestFiles.set(false);
+    expandedPaths.set(new Set());
+    fileTreeOpen.set(false);
+    fileTreeFilterQuery.set("");
+    collapsedTreeDirs.set(new Set());
+    selectedTreeId.set(null);
+    gitDrawerOpen.set(false);
+    reviewDrawerOpen.set(false);
     patchCache.clear();
-    selectedKey.set(null);
+    selectedKey.set(allFilesKey);
     reviewWindow.set(null);
     diff.set(null);
     diffLoadedKey.set(null);
@@ -3834,8 +3993,283 @@ export function ChangesTab(props: ChangesTabProps) {
     );
   };
 
+  const diffFileStatusFallback = (fileStatus: DiffFile["status"]) => {
+    switch (fileStatus) {
+      case "added":
+        return "added" as const;
+      case "deleted":
+        return "removed" as const;
+      case "renamed":
+        return "renamed" as const;
+      case "copied":
+        return "copied" as const;
+      case "modified":
+      default:
+        return "modified" as const;
+    }
+  };
+
+  const renderTreeItem = (entry: TreeEntry) => {
+    const isFile = entry.id.startsWith("file:");
+    const filePath = isFile ? entry.id.slice("file:".length) : null;
+    const fileMeta = filePath !== null ? diffEntriesByPath().get(filePath) : undefined;
+    const statusMeta = fileMeta ? formatDiffFileStatus(fileMeta.status) : null;
+    const isDirCollapsed = !isFile && collapsedTreeDirs().has(entry.id);
+    const indentPx = entry.depth * 12;
+
+    return (
+      <View
+        testID={filePath !== null ? `vcs-tree-file-${filePath}` : undefined}
+        style={{ paddingLeft: 6 + indentPx }}
+        class="h-7 w-full flex-row items-center gap-1.5 pr-2"
+      >
+        <If
+          when={isFile}
+          else={
+            <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
+              <UiIcon
+                name={isDirCollapsed ? "chevronRight" : "chevronDown"}
+                class="size-3 shrink-0 tint-muted-foreground/70"
+              />
+              <UiIcon
+                name={isDirCollapsed ? "folder" : "folderOpen"}
+                class="size-3.5 shrink-0 tint-muted-foreground"
+              />
+              <Text class="min-w-0 flex-1 truncate text-xs text-muted-foreground">
+                {entry.label}
+              </Text>
+            </View>
+          }
+        >
+          <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
+            <If when={statusMeta !== null}>
+              <UiBadge label={statusMeta!.badge} tone={statusMeta!.tone} mono />
+            </If>
+            <Text class="min-w-0 flex-1 truncate font-mono text-xs text-foreground">
+              {entry.label}
+            </Text>
+            <If when={fileMeta !== undefined}>
+              <View class="shrink-0 flex-row items-center gap-1">
+                <If when={fileMeta!.additions > 0}>
+                  <Text class="font-mono text-[10px] tabular-nums text-emerald-600 dark:text-emerald-400">
+                    {`+${fileMeta!.additions}`}
+                  </Text>
+                </If>
+                <If when={fileMeta!.deletions > 0}>
+                  <Text class="font-mono text-[10px] tabular-nums text-rose-600 dark:text-rose-400">
+                    {`-${fileMeta!.deletions}`}
+                  </Text>
+                </If>
+              </View>
+            </If>
+          </View>
+        </If>
+      </View>
+    );
+  };
+
+  const renderFileHeader = (diffFile: DiffFile) => {
+    const meta = diffEntriesByPath().get(diffFile.path);
+    const statusMeta = formatDiffFileStatus(
+      meta?.status ?? diffFileStatusFallback(diffFile.status),
+    );
+    const additions = meta?.additions ?? diffFile.added;
+    const deletions = meta?.deletions ?? diffFile.deleted;
+    const displayPath = fileDisplayPath(
+      diffFile.path,
+      meta?.previousPath ?? diffFile.oldPath,
+    );
+    const isBinary = meta?.binary === true || diffFile.binary === true;
+    const matchingRows = isFileListScope(diffScope())
+      ? (statusRowsByPath().get(diffFile.path) ?? [])
+      : [];
+    const primaryRow =
+      diffScope() === "staged"
+        ? (matchingRows.find((r) => r.staged) ?? matchingRows[0] ?? null)
+        : (matchingRows.find((r) => !r.staged) ?? matchingRows[0] ?? null);
+    const hasStaged = matchingRows.some((r) => r.staged);
+    const rowConfirmingDiscard =
+      primaryRow !== null && confirmDiscardKey() === primaryRow.key;
+    const rowOtherActionBusy =
+      primaryRow !== null &&
+      (discardingKey() !== null ||
+        (stagingKey() !== null && stagingKey() !== primaryRow.key));
+
+    return (
+      <View class="h-8 w-full flex-row items-center gap-2 border-y border-border/60 bg-muted/35 px-2.5">
+        <BaseButton
+          testID={`vcs-diff-file-toggle-${diffFile.path}`}
+          accessibilityLabel={`${diffFile.collapsed ? "Expand" : "Collapse"} diff for ${diffFile.path}`}
+          onPress={() => {
+            selectedTreeId.set(`file:${diffFile.path}`);
+            diffViewRef?.toggleFile(diffFile.path);
+          }}
+          class="min-w-0 flex-1 flex-row items-center gap-2 py-1 transition hover:opacity-80"
+        >
+          <UiIcon
+            name={diffFile.collapsed ? "chevronRight" : "chevronDown"}
+            class="size-3.5 shrink-0 tint-muted-foreground"
+          />
+          <UiBadge label={statusMeta.badge} tone={statusMeta.tone} mono />
+          <Text
+            testID={`vcs-diff-file-${diffFile.path}`}
+            class="min-w-0 flex-1 truncate font-mono text-xs text-foreground select-text"
+          >
+            {displayPath}
+          </Text>
+        </BaseButton>
+
+        <If when={hasStaged && diffScope() === "working"}>
+          <Badge
+            variant="outline"
+            label="Staged"
+            class="h-4 shrink-0 border-emerald-500/30 bg-emerald-500/10 px-1.5 text-[10px] font-normal text-emerald-700 dark:text-emerald-300"
+          />
+        </If>
+
+        <If when={isBinary}>
+          <Badge
+            variant="outline"
+            label="Binary"
+            class="h-4 shrink-0 px-1.5 text-[10px] font-normal text-muted-foreground"
+          />
+        </If>
+
+        <UiTooltip
+          text="Copy file path"
+          side="bottom"
+          trigger={
+            <UiIconButton
+              icon="copy"
+              size="xs"
+              accessibilityLabel={`Copy path ${diffFile.path}`}
+              onPress={() => copyFilePath(diffFile.path)}
+              testID={`vcs-diff-copy-path-${diffFile.path}`}
+            />
+          }
+        />
+
+        <If when={props.onOpenFile !== undefined}>
+          <UiTooltip
+            text="Open in Files"
+            side="bottom"
+            trigger={
+              <UiIconButton
+                icon="fileCode"
+                size="xs"
+                accessibilityLabel={`Open ${diffFile.path} in Files`}
+                onPress={() => props.onOpenFile?.(diffFile.path)}
+                testID={`vcs-diff-open-file-${diffFile.path}`}
+              />
+            }
+          />
+        </If>
+
+        <If when={primaryRow !== null && !rowConfirmingDiscard}>
+          <UiTooltip
+            text={primaryRow!.staged ? "Unstage file" : "Stage file"}
+            side="bottom"
+            trigger={
+              <UiIconButton
+                icon={primaryRow!.staged ? "check" : "plus"}
+                size="xs"
+                active={primaryRow!.staged}
+                accessibilityLabel={`${primaryRow!.staged ? "Unstage" : "Stage"} ${primaryRow!.path}`}
+                disabled={rowOtherActionBusy}
+                onPress={() => void toggleStage(primaryRow!)}
+                testID={`vcs-${primaryRow!.staged ? "unstage" : "stage"}-${primaryRow!.path}`}
+              />
+            }
+          />
+          <UiTooltip
+            text="Discard changes"
+            side="bottom"
+            trigger={
+              <UiIconButton
+                icon="rotateCcw"
+                size="xs"
+                tone="danger"
+                accessibilityLabel={`Discard changes to ${primaryRow!.path}`}
+                disabled={rowOtherActionBusy}
+                onPress={() => requestDiscard(primaryRow!)}
+                testID={`vcs-discard-${primaryRow!.path}`}
+              />
+            }
+          />
+        </If>
+
+        <If when={primaryRow !== null && rowConfirmingDiscard}>
+          <Text class="shrink-0 text-[11px] text-red-600 dark:text-red-400">Discard?</Text>
+          <UiIconButton
+            icon="check"
+            size="xs"
+            tone="danger"
+            accessibilityLabel={`Confirm discard changes to ${primaryRow!.path}`}
+            disabled={discardingKey() !== null}
+            onPress={() => void confirmDiscard(primaryRow!)}
+            testID={`vcs-discard-${primaryRow!.path}`}
+          />
+          <UiIconButton
+            icon="x"
+            size="xs"
+            accessibilityLabel={`Cancel discard for ${primaryRow!.path}`}
+            disabled={discardingKey() === primaryRow!.key}
+            onPress={cancelDiscard}
+            testID={`vcs-cancel-discard-${primaryRow!.path}`}
+          />
+        </If>
+
+        <View class="shrink-0 flex-row items-center gap-1.5 pl-0.5">
+          <If when={additions > 0 || (deletions === 0 && !isBinary)}>
+            <Text class="font-mono text-[11px] tabular-nums text-emerald-600 dark:text-emerald-400">
+              {`+${additions}`}
+            </Text>
+          </If>
+          <If when={deletions > 0}>
+            <Text class="font-mono text-[11px] tabular-nums text-rose-600 dark:text-rose-400">
+              {`-${deletions}`}
+            </Text>
+          </If>
+        </View>
+      </View>
+    );
+  };
+
+  const showWindowPagination = computed(() => {
+    const w = visibleWindow();
+    if (w === null) return false;
+    return w.end - w.start < windowItems().length;
+  });
+
+  const hasReviewBar = computed(
+    () =>
+      activeReviewAnnotations().length > 0 ||
+      detachedDraft() !== null ||
+      reviewOpenNotice() !== null ||
+      localReviewWrite() === "failed" ||
+      localReviewWrite() === "saving",
+  );
+
+  const emptyChangesDescription = computed(() => {
+    const scope = diffScope();
+    if (scope === "staged") return "No staged changes.";
+    if (scope === "unstaged") return "No unstaged changes.";
+    if (scope === "working") return "No uncommitted changes.";
+    if (scope === "commit") {
+      return selectedCommitSha() === null
+        ? "Select a commit to inspect its diff."
+        : "No changes in this commit.";
+    }
+    if (scope === "checkpoint") {
+      return capturedCheckpoints().length === 0
+        ? "No captured checkpoints available to diff."
+        : "No net changes in this selection.";
+    }
+    return "No changes compared to base branch.";
+  });
+
   return (
-    <View class="h-full min-h-0 flex-col">
+    <View class="h-full min-h-0 flex-col bg-background">
       <If when={notAGitRepo()}>
         <View
           class="flex-1 min-h-0 items-center justify-center px-6 py-8"
@@ -3878,251 +4312,34 @@ export function ChangesTab(props: ChangesTabProps) {
       </If>
 
       <If when={!notAGitRepo()}>
+        {/* T3 DiffPanel single-row top bar */}
         <View
-          class="shrink-0 h-9 border-b border-border/60 px-2 flex-row items-center gap-1"
-          testID="vcs-branch-bar"
-        >
-          <UiIcon name="gitBranch" class="size-3.5 shrink-0 tint-muted-foreground" />
-          <View testID="vcs-branch" class="min-w-0 flex-row items-center">
-            <Select
-              items={branchItems()}
-              value={currentBranch()}
-              size="sm"
-              placeholder="detached"
-              onValueChange={({ value }) => {
-                if (value !== null) void switchBranch(value);
-              }}
-              disabled={branchBusy() || (loading() && currentBranch() === null)}
-              accessibilityLabel="Current git branch"
-              testID="vcs-branch-select"
-              class="h-6 min-w-[72px] max-w-[156px] font-mono text-xs"
-            />
-          </View>
-          <Text
-            testID="vcs-tracking"
-            class="min-w-0 truncate text-[11px] font-mono text-muted-foreground/70"
-            accessibilityLabel={status()?.hasUpstream
-              ? `${status()?.upstreamRef}: ${status()?.ahead} ahead, ${status()?.behind} behind`
-              : undefined}
-          >
-            {!status()?.branch ? "" : status()?.hasUpstream
-              ? `↑${status()?.ahead} ↓${status()?.behind}`
-              : (status()?.aheadOfDefaultCount ?? 0) > 0
-                ? `+${status()?.aheadOfDefaultCount} vs base`
-                : status()?.hasPrimaryRemote ? "No upstream" : "Local"}
-          </Text>
-          <View class="flex-1" />
-          <Button
-            size="xs"
-            variant="ghost"
-            icon={gitOpBusy() === "pull" ? undefined : "arrow-down"}
-            label={gitOpBusy() === "pull" ? "Pulling…" : "Pull"}
-            accessibilityLabel="Pull latest changes"
-            disabled={gitOpBusy() !== null || status() === null}
-            onPress={() => void handleGitPull()}
-            testID="vcs-pull"
-            class="h-6 px-1.5 text-xs"
-          >
-            <If when={gitOpBusy() === "pull"}>
-              <UiIcon name="refresh" motion="spin" class="size-3 shrink-0 tint-foreground" />
-            </If>
-          </Button>
-          <Button
-            size="xs"
-            variant="ghost"
-            icon={gitOpBusy() === "push" ? undefined : "arrow-up"}
-            label={gitOpBusy() === "push" ? "Pushing…" : "Push"}
-            accessibilityLabel="Push commits to remote"
-            disabled={gitOpBusy() !== null || status() === null}
-            onPress={() => void handleGitPush(false)}
-            testID="vcs-push"
-            class="h-6 px-1.5 text-xs"
-          >
-            <If when={gitOpBusy() === "push"}>
-              <UiIcon name="refresh" motion="spin" class="size-3 shrink-0 tint-foreground" />
-            </If>
-          </Button>
-          <UiTooltip
-            text={newBranchOpen() ? "Cancel new branch" : "New branch"}
-            side="bottom"
-            align="end"
-            trigger={
-              <UiIconButton
-                icon="plus"
-                size="xs"
-                active={newBranchOpen()}
-                accessibilityLabel={newBranchOpen() ? "Cancel new branch" : "Create a new git branch"}
-                disabled={branchBusy()}
-                onPress={() => {
-                  newBranchOpen.update((open) => !open);
-                  newBranchName.set("");
-                  branchError.set(null);
-                }}
-                testID="vcs-new-branch-toggle"
-              />
-            }
-          />
-        </View>
-
-        <If when={newBranchOpen()}>
-          <View class="shrink-0 border-b border-border/60 px-2 py-1.5 flex-row items-center gap-1.5">
-            <Input
-              value={newBranchName()}
-              onChange={({ value }) => newBranchName.set(value)}
-              onSubmit={() => void createBranch()}
-              placeholder="New branch name"
-              accessibilityLabel="New branch name"
-              testID="vcs-new-branch-input"
-              class="h-7 flex-1 min-w-0 font-mono text-xs"
-            />
-            <Button
-              size="xs"
-              variant="default"
-              label={branchBusy() ? "Creating…" : "Create"}
-              disabled={branchBusy() || newBranchName().trim() === ""}
-              onPress={() => void createBranch()}
-              testID="vcs-new-branch-submit"
-              class="h-7 px-2.5 text-xs"
-            >
-              <If when={branchBusy()}>
-                <Spinner class="size-3" />
-              </If>
-            </Button>
-          </View>
-        </If>
-
-        <If when={branchError() !== null || gitOpFeedback() !== null}>
-          <View class="shrink-0 gap-1 px-2 pt-1.5" testID="vcs-git-op-feedback">
-            <UiErrorBanner message={branchError()} />
-            <UiErrorBanner
-              tone={gitOpFeedback()?.tone}
-              message={gitOpFeedback()?.message}
-              actionLabel={
-                gitOpFeedback()?.action === "push_set_upstream"
-                  ? "Push & set upstream"
-                  : undefined
-              }
-              onAction={
-                gitOpFeedback()?.action === "push_set_upstream"
-                  ? () => void handleGitPush(true)
-                  : undefined
-              }
-            />
-          </View>
-        </If>
-
-        <View
-          class="shrink-0 h-9 border-b border-border/60 px-2 flex-row items-center gap-1"
+          class="shrink-0 h-10 border-b border-border/60 px-3 flex-row items-center justify-between gap-2"
           testID="vcs-diff-toolbar"
         >
-          <Select
-            items={[...DIFF_SCOPE_ITEMS]}
-            value={diffScope()}
-            size="sm"
-            onValueChange={({ value }) => {
-              if (value !== null) setScope(value as GitDiffScope);
-            }}
-            accessibilityLabel="Diff scope"
-            testID="vcs-scope-select"
-            class="h-6 min-w-[104px] max-w-[152px] text-xs"
-          />
-          <View class="flex-1" />
-          <If when={showDiffStats()}>
-            <Badge
-              variant="secondary"
-              testID="vcs-diff-stats"
-              accessibilityLabel={`${diffStats().additions} additions, ${diffStats().deletions} deletions`}
-              class="h-5 gap-1 px-1.5 font-mono text-[11px] font-medium tabular-nums"
-            >
-              <Text class="text-[11px] font-mono text-emerald-600 dark:text-emerald-400">
-                {`+${diffStats().additions}`}
-              </Text>
-              <Text class="text-[11px] font-mono text-red-600 dark:text-red-400">
-                {`-${diffStats().deletions}`}
-              </Text>
-            </Badge>
-          </If>
-          <UiTooltip
-            text={ignoreWhitespace() ? "Show whitespace" : "Ignore whitespace"}
-            side="bottom"
-            trigger={
-              <Button
-                size="xs"
-                variant={ignoreWhitespace() ? "secondary" : "ghost"}
-                label="-w"
-                onPress={toggleIgnoreWhitespace}
-                accessibilityLabel={
-                  ignoreWhitespace() ? "Show whitespace changes" : "Ignore whitespace changes"
-                }
-                testID="diff-ignore-whitespace"
-                class="h-6 px-1.5 font-mono text-xs"
-              />
-            }
-          />
-          <UiTooltip
-            text={splitView() ? "Unified diff" : "Split diff"}
-            side="bottom"
-            trigger={
-              <UiIconButton
-                icon="columns"
-                size="xs"
-                active={splitView()}
-                accessibilityLabel={
-                  splitView() ? "Switch to unified diff view" : "Switch to split diff view"
-                }
-                onPress={() => splitView.update((value) => !value)}
-                testID="diff-split-toggle"
-              />
-            }
-          />
-          <UiTooltip
-            text={effectiveWrapText() ? "Disable wrap" : "Wrap lines"}
-            side="bottom"
-            align="end"
-            trigger={
-              <UiIconButton
-                icon="wrapText"
-                size="xs"
-                active={effectiveWrapText()}
-                accessibilityLabel={
-                  effectiveWrapText()
-                    ? "Disable line wrapping"
-                    : "Enable line wrapping"
-                }
-                onPress={() => {
-                  if (splitView()) splitWrapText.update((value) => !value);
-                  else wrapText.update((value) => !value);
-                }}
-                testID="vcs-wrap-toggle"
-              />
-            }
-          />
-          <UiTooltip
-            text="Refresh changes"
-            side="bottom"
-            align="end"
-            trigger={
-              <UiIconButton
-                icon="refresh"
-                iconMotion={loading() || diffLoading() ? "spin" : undefined}
-                size="xs"
-                accessibilityLabel={loading() ? "Refreshing changes" : "Refresh changes"}
-                disabled={loading()}
-                onPress={() => void refresh()}
-                testID="vcs-refresh"
-              />
-            }
-          />
-        </View>
-
-        <If when={diffScope() === "branch_base"}>
-          <View
-            class="shrink-0 border-b border-border/60 px-2 py-1.5 gap-1"
-            testID="vcs-base-ref-row"
-          >
-            <View class="flex-row items-center gap-1.5">
-              <Text class="shrink-0 text-xs text-muted-foreground">Base</Text>
-              <View class="flex-1 min-w-0">
+          <View class="min-w-0 flex-1 flex-row items-center gap-2">
+            <Select
+              items={[...DIFF_SCOPE_ITEMS]}
+              value={diffScope()}
+              size="sm"
+              onValueChange={({ value }) => {
+                if (value !== null) setScope(value as GitDiffScope);
+              }}
+              accessibilityLabel="Diff scope"
+              testID="vcs-scope-select"
+              class="h-6 min-w-[96px] max-w-[132px] text-xs font-medium"
+            />
+            <If when={diffScope() === "branch_base"}>
+              <View
+                class="min-w-0 flex-1 flex-row items-center gap-1.5"
+                testID="vcs-base-ref-row"
+              >
+                <If when={currentBranch() !== null}>
+                  <Text class="min-w-0 max-w-[100px] truncate font-mono text-xs text-muted-foreground">
+                    {currentBranch() ?? ""}
+                  </Text>
+                  <Text class="shrink-0 text-xs text-muted-foreground/60">→</Text>
+                </If>
                 <Select
                   items={[...branchBaseRefItems()]}
                   value={branchBaseRef() ?? AUTOMATIC_BASE_REF_VALUE}
@@ -4135,24 +4352,206 @@ export function ChangesTab(props: ChangesTabProps) {
                   }
                   accessibilityLabel={`Base reference: ${branchBaseRef() ?? "Automatic"}`}
                   testID="vcs-base-ref-select"
-                  class="h-6 w-full text-xs"
+                  class="h-6 min-w-[84px] max-w-[140px] font-mono text-xs"
                 />
+                <If when={diffBaseRef() !== null && branchBaseRef() === null}>
+                  <Text
+                    testID="vcs-base-ref-detected"
+                    class="shrink-0 font-mono text-[11px] text-muted-foreground/75"
+                  >
+                    {diffBaseRef() ?? ""}
+                  </Text>
+                </If>
               </View>
-              <If when={diffBaseRef() !== null && branchBaseRef() === null}>
-                <Badge
-                  variant="outline"
-                  label={diffBaseRef() ?? ""}
-                  testID="vcs-base-ref-detected"
-                  class="h-5 shrink-0 px-1.5 font-mono text-[11px] text-muted-foreground"
-                />
-              </If>
-            </View>
+            </If>
+            <If when={diffScope() !== "branch_base" && changesModel().allEntries.length > 0}>
+              <Text
+                testID="vcs-file-count"
+                class="shrink-0 text-xs text-muted-foreground tabular-nums"
+              >
+                {`${changesModel().visibleEntries.length} ${changesModel().visibleEntries.length === 1 ? "file" : "files"}`}
+              </Text>
+            </If>
           </View>
-        </If>
 
+          <View class="shrink-0 flex-row items-center gap-1">
+            <If when={showDiffStats()}>
+              <View
+                testID="vcs-diff-stats"
+                accessibilityLabel={`${diffStats().additions} additions, ${diffStats().deletions} deletions`}
+                class="mr-1 shrink-0 flex-row items-center gap-1.5"
+              >
+                <Text class="font-mono text-xs tabular-nums text-emerald-600 dark:text-emerald-400">
+                  {`+${diffStats().additions}`}
+                </Text>
+                <Text class="font-mono text-xs tabular-nums text-rose-600 dark:text-rose-400">
+                  {`-${diffStats().deletions}`}
+                </Text>
+              </View>
+            </If>
+
+            <UiTooltip
+              text={loading() || diffLoading() ? "Refreshing diff…" : "Refresh diff"}
+              side="bottom"
+              trigger={
+                <UiIconButton
+                  icon="refresh"
+                  iconMotion={loading() || diffLoading() ? "spin" : undefined}
+                  size="xs"
+                  accessibilityLabel={loading() ? "Refreshing changes" : "Refresh changes"}
+                  disabled={loading()}
+                  onPress={() => void refresh()}
+                  testID="vcs-refresh"
+                />
+              }
+            />
+
+            <If when={changesModel().visibleEntries.length > 0}>
+              <UiTooltip
+                text={allDiffFilesCollapsed() ? "Expand all files" : "Collapse all files"}
+                side="bottom"
+                trigger={
+                  <UiIconButton
+                    icon={allDiffFilesCollapsed() ? "chevronsUpDown" : "chevronsDownUp"}
+                    size="xs"
+                    accessibilityLabel={
+                      allDiffFilesCollapsed() ? "Expand all files" : "Collapse all files"
+                    }
+                    onPress={toggleAllDiffFiles}
+                    testID="vcs-toggle-all-files"
+                  />
+                }
+              />
+            </If>
+
+            {/* T3 Stacked | Split segmented toggle */}
+            <View class="flex-row items-center gap-0.5 rounded-md bg-muted/60 p-0.5">
+              <UiTooltip
+                text="Stacked diff view"
+                side="bottom"
+                trigger={
+                  <UiIconButton
+                    icon="rows3"
+                    size="xs"
+                    active={!splitView()}
+                    accessibilityLabel="Stacked diff view"
+                    onPress={() => splitView.set(false)}
+                    testID="diff-layout-unified"
+                  />
+                }
+              />
+              <UiTooltip
+                text="Split diff view"
+                side="bottom"
+                trigger={
+                  <UiIconButton
+                    icon="columns"
+                    size="xs"
+                    active={splitView()}
+                    accessibilityLabel="Split diff view"
+                    onPress={() => splitView.set(true)}
+                    testID="diff-split-toggle"
+                  />
+                }
+              />
+            </View>
+
+            <UiTooltip
+              text={effectiveWrapText() ? "Disable line wrapping" : "Enable line wrapping"}
+              side="bottom"
+              trigger={
+                <UiIconButton
+                  icon="wrapText"
+                  size="xs"
+                  active={effectiveWrapText()}
+                  accessibilityLabel={
+                    effectiveWrapText() ? "Disable line wrapping" : "Enable line wrapping"
+                  }
+                  onPress={() => {
+                    if (splitView()) splitWrapText.update((value) => !value);
+                    else wrapText.update((value) => !value);
+                  }}
+                  testID="vcs-wrap-toggle"
+                />
+              }
+            />
+
+            <UiTooltip
+              text={ignoreWhitespace() ? "Show whitespace changes" : "Hide whitespace changes"}
+              side="bottom"
+              trigger={
+                <UiIconButton
+                  icon="pilcrow"
+                  size="xs"
+                  active={ignoreWhitespace()}
+                  accessibilityLabel={
+                    ignoreWhitespace() ? "Show whitespace changes" : "Hide whitespace changes"
+                  }
+                  onPress={toggleIgnoreWhitespace}
+                  testID="diff-ignore-whitespace"
+                />
+              }
+            />
+
+            <If when={changesModel().testFileCount > 0}>
+              <UiTooltip
+                text={hideTestFiles() ? "Show test files" : "Hide test files"}
+                side="bottom"
+                trigger={
+                  <UiIconButton
+                    icon="flaskConicalOff"
+                    size="xs"
+                    active={hideTestFiles()}
+                    accessibilityLabel={hideTestFiles() ? "Show test files" : "Hide test files"}
+                    onPress={() => hideTestFiles.update((v) => !v)}
+                    testID="vcs-hide-tests-toggle"
+                  />
+                }
+              />
+            </If>
+
+            <If when={changesModel().allEntries.length > 0}>
+              <UiTooltip
+                text={fileTreeOpen() ? "Hide file tree" : "Show file tree"}
+                side="bottom"
+                align="end"
+                trigger={
+                  <UiIconButton
+                    icon="folderTree"
+                    size="xs"
+                    active={fileTreeOpen()}
+                    accessibilityLabel={fileTreeOpen() ? "Hide file tree" : "Show file tree"}
+                    onPress={() => fileTreeOpen.update((open) => !open)}
+                    testID="vcs-tree-toggle"
+                  />
+                }
+              />
+            </If>
+
+            <UiTooltip
+              text={gitDrawerOpen() ? "Hide Git actions" : "Git branch, commit & checkpoints"}
+              side="bottom"
+              align="end"
+              trigger={
+                <UiIconButton
+                  icon="gitBranch"
+                  size="xs"
+                  active={gitDrawerOpen()}
+                  accessibilityLabel={
+                    gitDrawerOpen() ? "Hide Git actions" : "Show Git actions"
+                  }
+                  onPress={() => gitDrawerOpen.update((open) => !open)}
+                  testID="vcs-git-drawer-toggle"
+                />
+              }
+            />
+          </View>
+        </View>
+
+        {/* Optional Commit picker */}
         <If when={diffScope() === "commit"}>
-          <View class="shrink-0 border-b border-border/60 px-2 py-1.5 gap-1">
-            <View class="flex-row items-center gap-1.5">
+          <View class="shrink-0 border-b border-border/60 px-3 py-1.5 gap-1">
+            <View class="flex-row items-center gap-2">
               <Text class="shrink-0 text-xs text-muted-foreground">Commit</Text>
               <View class="flex-1 min-w-0">
                 <Select
@@ -4188,8 +4587,9 @@ export function ChangesTab(props: ChangesTabProps) {
           </View>
         </If>
 
+        {/* Optional Checkpoint controls */}
         <If when={diffScope() === "checkpoint"}>
-          <View class="shrink-0 border-b border-border/60 px-2 py-1.5 gap-1.5">
+          <View class="shrink-0 border-b border-border/60 px-3 py-1.5 gap-1.5">
             <Tabs
               value={checkpointMode()}
               onValueChange={({ value }) => {
@@ -4321,148 +4721,666 @@ export function ChangesTab(props: ChangesTabProps) {
           </View>
         </If>
 
-        <If when={error() !== null || actionError() !== null}>
-          <View class="shrink-0 gap-1 px-2 pt-1.5">
-            <UiErrorBanner message={error()} />
-            <UiErrorBanner message={actionError()} />
-          </View>
-        </If>
-
-        <If when={showingFileList()}>
-          <View class="shrink-0 border-b border-border/60" testID="vcs-files-section">
-            <Collapsible
-              open={filesOpen()}
-              onOpenChange={({ open }) => filesOpen.set(open)}
+        {/* Collapsible Git Actions & Commit Drawer (closed by default to match T3 DiffPanel) */}
+        <If when={gitDrawerOpen()}>
+          <View
+            testID="vcs-git-drawer"
+            class="shrink-0 border-b border-border/60 bg-muted/20"
+          >
+            <View
+              class="h-9 border-b border-border/50 px-3 flex-row items-center gap-1.5"
+              testID="vcs-branch-bar"
             >
-              <View class="flex-row items-center pr-1.5">
-                <CollapsibleTrigger
-                  accessibilityLabel={filesOpen() ? "Collapse changed files" : "Expand changed files"}
-                  testID="vcs-files-toggle"
-                  class="h-8 flex-1 min-w-0 flex-row items-center gap-1.5 px-2 transition hover:bg-accent/40 active:opacity-80"
-                >
-                  <UiIcon
-                    name="chevronRight"
-                    rotateDeg={() => resolveChevronRotateDeg(filesOpen())}
-                    class="size-3 shrink-0 tint-muted-foreground"
-                  />
-                  <Text class="text-xs font-medium text-muted-foreground">Changed files</Text>
-                  <Badge
-                    variant="secondary"
-                    label={`${visibleRows().length}`}
-                    class="h-4 px-1.5 font-mono text-[10px]"
-                  />
-                  <View class="flex-1" />
-                  <If when={loading() && status() === null}>
-                    <Spinner class="size-3 text-muted-foreground" />
-                  </If>
-                </CollapsibleTrigger>
-                <Button
-                  label="Review all"
-                  size="xs"
-                  variant="ghost"
-                  testID="vcs-review-all"
-                  disabled={diffLoading() || completingReview()}
-                  onPress={() => {
-                    selectedKey.set(allFilesKey);
-                    void loadScopedDiff(diffScope());
+              <UiIcon name="gitBranch" class="size-3.5 shrink-0 tint-muted-foreground" />
+              <View testID="vcs-branch" class="min-w-0 flex-row items-center">
+                <Select
+                  items={branchItems()}
+                  value={currentBranch()}
+                  size="sm"
+                  placeholder="detached"
+                  onValueChange={({ value }) => {
+                    if (value !== null) void switchBranch(value);
                   }}
-                  class="h-6 px-2 text-xs"
+                  disabled={branchBusy() || (loading() && currentBranch() === null)}
+                  accessibilityLabel="Current git branch"
+                  testID="vcs-branch-select"
+                  class="h-6 min-w-[72px] max-w-[156px] font-mono text-xs"
                 />
               </View>
-              <CollapsibleContent>
-                <Scroll
-                  class="shrink-0"
-                  style={{ maxHeight: 168 }}
-                  contentClass="gap-0.5 px-1.5 pb-1.5"
-                >
-                  <If when={loading() && status() === null}>
-                    <View class="flex-row items-center gap-1.5 px-1 py-1">
-                      <Spinner class="size-3 text-muted-foreground" />
-                      <Text class="text-xs text-muted-foreground">Loading changes…</Text>
-                    </View>
-                  </If>
+              <Text
+                testID="vcs-tracking"
+                class="min-w-0 truncate text-[11px] font-mono text-muted-foreground/70"
+                accessibilityLabel={status()?.hasUpstream
+                  ? `${status()?.upstreamRef}: ${status()?.ahead} ahead, ${status()?.behind} behind`
+                  : undefined}
+              >
+                {!status()?.branch ? "" : status()?.hasUpstream
+                  ? `↑${status()?.ahead} ↓${status()?.behind}`
+                  : (status()?.aheadOfDefaultCount ?? 0) > 0
+                    ? `+${status()?.aheadOfDefaultCount} vs base`
+                    : status()?.hasPrimaryRemote ? "No upstream" : "Local"}
+              </Text>
+              <View class="flex-1" />
+              <Button
+                size="xs"
+                variant="ghost"
+                icon={gitOpBusy() === "pull" ? undefined : "arrow-down"}
+                label={gitOpBusy() === "pull" ? "Pulling…" : "Pull"}
+                accessibilityLabel="Pull latest changes"
+                disabled={gitOpBusy() !== null || status() === null}
+                onPress={() => void handleGitPull()}
+                testID="vcs-pull"
+                class="h-6 px-1.5 text-xs"
+              >
+                <If when={gitOpBusy() === "pull"}>
+                  <UiIcon name="refresh" motion="spin" class="size-3 shrink-0 tint-foreground" />
+                </If>
+              </Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                icon={gitOpBusy() === "push" ? undefined : "arrow-up"}
+                label={gitOpBusy() === "push" ? "Pushing…" : "Push"}
+                accessibilityLabel="Push commits to remote"
+                disabled={gitOpBusy() !== null || status() === null}
+                onPress={() => void handleGitPush(false)}
+                testID="vcs-push"
+                class="h-6 px-1.5 text-xs"
+              >
+                <If when={gitOpBusy() === "push"}>
+                  <UiIcon name="refresh" motion="spin" class="size-3 shrink-0 tint-foreground" />
+                </If>
+              </Button>
+              <UiTooltip
+                text={newBranchOpen() ? "Cancel new branch" : "New branch"}
+                side="bottom"
+                align="end"
+                trigger={
+                  <UiIconButton
+                    icon="plus"
+                    size="xs"
+                    active={newBranchOpen()}
+                    accessibilityLabel={newBranchOpen() ? "Cancel new branch" : "Create a new git branch"}
+                    disabled={branchBusy()}
+                    onPress={() => {
+                      newBranchOpen.update((open) => !open);
+                      newBranchName.set("");
+                      branchError.set(null);
+                    }}
+                    testID="vcs-new-branch-toggle"
+                  />
+                }
+              />
+            </View>
 
-                  <If when={status() !== null && !loading() && rows().length === 0}>
-                    <Text class="px-1 py-1 text-xs text-muted-foreground">
-                      No uncommitted changes.
-                    </Text>
-                  </If>
+            <If when={newBranchOpen()}>
+              <View class="flex-row items-center gap-1.5 border-b border-border/50 px-3 py-1.5">
+                <Input
+                  value={newBranchName()}
+                  onChange={({ value }) => newBranchName.set(value)}
+                  onSubmit={() => void createBranch()}
+                  placeholder="New branch name"
+                  accessibilityLabel="New branch name"
+                  testID="vcs-new-branch-input"
+                  class="h-7 flex-1 min-w-0 font-mono text-xs"
+                />
+                <Button
+                  size="xs"
+                  variant="default"
+                  label={branchBusy() ? "Creating…" : "Create"}
+                  disabled={branchBusy() || newBranchName().trim() === ""}
+                  onPress={() => void createBranch()}
+                  testID="vcs-new-branch-submit"
+                  class="h-7 px-2.5 text-xs"
+                />
+              </View>
+            </If>
 
-                  <If when={status() !== null && rows().length > 0 && visibleRows().length === 0}>
-                    <Text class="px-1 py-1 text-xs text-muted-foreground">
-                      {diffScope() === "staged" ? "No staged changes." : "No unstaged changes."}
-                    </Text>
-                  </If>
+            <If when={branchError() !== null}>
+              <View class="px-3 pt-1.5">
+                <UiErrorBanner message={branchError()} />
+              </View>
+            </If>
 
-                  <If when={visibleUnstagedRows().length > 0}>
-                    <View class="gap-0.5">
-                      <Text class="px-1 text-[11px] font-medium text-muted-foreground">
-                        {`Unstaged (${visibleUnstagedRows().length})`}
-                      </Text>
-                      <View class="gap-0.5">
-                        <Each of={visibleUnstagedRows()} key={(row) => row.key}>
-                          {(row) => (
-                            <VcsFileRow
-                              row={row}
-                              selectedKey={selectedKey}
-                              stagingKey={stagingKey}
-                              discardingKey={discardingKey}
-                              confirmDiscardKey={confirmDiscardKey}
-                              onSelect={(entry) => void selectFile(entry)}
-                              onToggleStage={(entry) => void toggleStage(entry)}
-                              onDiscardRequest={requestDiscard}
-                              onDiscardConfirm={(entry) => void confirmDiscard(entry)}
-                              onDiscardCancel={cancelDiscard}
-                            />
-                          )}
-                        </Each>
+            <If when={gitOpFeedback() !== null}>
+              <View class="gap-1 px-3 pt-1.5" testID="vcs-git-op-feedback">
+                <UiErrorBanner
+                  tone={gitOpFeedback()?.tone}
+                  message={gitOpFeedback()?.message}
+                  actionLabel={
+                    gitOpFeedback()?.action === "push_set_upstream"
+                      ? "Push & set upstream"
+                      : undefined
+                  }
+                  onAction={
+                    gitOpFeedback()?.action === "push_set_upstream"
+                      ? () => void handleGitPush(true)
+                      : undefined
+                  }
+                />
+              </View>
+            </If>
+
+            <Scroll
+              class="shrink-0"
+              style={{ maxHeight: 280 }}
+              contentClass="gap-2 p-3"
+            >
+              <If when={status() !== null}>
+                <Card class="gap-0 rounded-md border-border/60 bg-background py-0 shadow-none">
+                  <CardContent class="gap-1.5 p-2">
+                    <View class="flex-row items-center gap-2">
+                      <Text class="flex-1 text-xs font-medium text-muted-foreground">Commit & Push</Text>
+                      <View class="flex-row items-center gap-1.5">
+                        <Switch
+                          checked={stageAll()}
+                          size="sm"
+                          disabled={commitBusy() || fileSelectionOpen()}
+                          onCheckedChange={({ checked }) => {
+                            if (!fileSelectionOpen()) stageAll.set(checked);
+                          }}
+                          accessibilityLabel="Stage all changes before committing"
+                          testID="vcs-commit-stage-all"
+                        />
+                        <Text class="text-xs text-muted-foreground">Stage all</Text>
                       </View>
                     </View>
-                  </If>
-
-                  <If when={visibleStagedRows().length > 0}>
-                    <View class="gap-0.5">
-                      <Text class="px-1 text-[11px] font-medium text-muted-foreground">
-                        {`Staged (${visibleStagedRows().length})`}
-                      </Text>
-                      <View class="gap-0.5">
-                        <Each of={visibleStagedRows()} key={(row) => row.key}>
-                          {(row) => (
-                            <VcsFileRow
-                              row={row}
-                              selectedKey={selectedKey}
-                              stagingKey={stagingKey}
-                              discardingKey={discardingKey}
-                              confirmDiscardKey={confirmDiscardKey}
-                              onSelect={(entry) => void selectFile(entry)}
-                              onToggleStage={(entry) => void toggleStage(entry)}
-                              onDiscardRequest={requestDiscard}
-                              onDiscardConfirm={(entry) => void confirmDiscard(entry)}
-                              onDiscardCancel={cancelDiscard}
+                    <View
+                      class="gap-1 rounded-md border border-border/60 bg-muted/20 p-1.5"
+                      testID="vcs-commit-files"
+                    >
+                      <Collapsible
+                        open={fileSelectionOpen()}
+                        onOpenChange={() => toggleFileSelection()}
+                      >
+                        <View class="flex-row items-center gap-1.5">
+                          <CollapsibleTrigger
+                            accessibilityLabel={
+                              fileSelectionOpen()
+                                ? "Hide explicit file selection"
+                                : "Select files to commit"
+                            }
+                            testID="vcs-commit-files-toggle"
+                            class="flex-1 min-w-0 h-6 flex-row items-center gap-1.5 rounded-md px-1 transition hover:bg-accent/60 active:opacity-80 disabled:opacity-40"
+                          >
+                            <UiIcon
+                              name="chevronRight"
+                              rotateDeg={() => resolveChevronRotateDeg(fileSelectionOpen())}
+                              class="size-3 shrink-0 tint-muted-foreground"
                             />
-                          )}
-                        </Each>
-                      </View>
+                            <Text class="text-xs font-medium text-muted-foreground">
+                              Files to commit
+                            </Text>
+                            <Text
+                              class="text-xs font-mono text-muted-foreground/70"
+                              testID="vcs-commit-files-count"
+                            >
+                              {fileSelectionOpen()
+                                ? `${selectedCommitPaths().length} of ${commitFileCandidates().length} selected`
+                                : `${commitFileCandidates().length} files`}
+                            </Text>
+                          </CollapsibleTrigger>
+                          <If when={fileSelectionOpen() && commitFileCandidates().length > 0}>
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              label={allCommitFilesSelected() ? "Clear" : "Select all"}
+                              disabled={commitBusy()}
+                              onPress={toggleAllCommitFiles}
+                              testID="vcs-commit-files-all"
+                              class="h-6 px-2 text-xs"
+                            />
+                          </If>
+                        </View>
+                        <CollapsibleContent contentClass="gap-1 pt-1">
+                          <Text
+                            class="px-1 text-[11px] text-muted-foreground/80"
+                            testID="vcs-commit-files-note"
+                          >
+                            Selected files commit their full working tree version, including staged and unstaged changes. Folders and conflicted files are excluded.
+                          </Text>
+                          <If when={commitFileCandidates().length === 0}>
+                            <Text
+                              class="px-1 py-1 text-xs text-muted-foreground"
+                              testID="vcs-commit-files-empty"
+                            >
+                              No selectable files in Git status.
+                            </Text>
+                          </If>
+                          <If when={commitFileCandidates().length > 0}>
+                            <Scroll
+                              class="shrink-0"
+                              style={{ maxHeight: 112 }}
+                              contentClass="gap-0.5 py-0.5"
+                            >
+                              <Each of={commitFileCandidates()} key={(file) => file.path}>
+                                {(file) => {
+                                  const checked = computed(() =>
+                                    selectedCommitPaths().includes(file().path),
+                                  );
+                                  return (
+                                    <View class="h-7 w-full flex-row items-center gap-2 rounded-md px-1 hover:bg-accent/50">
+                                      <Checkbox
+                                        checked={checked()}
+                                        disabled={commitBusy()}
+                                        onCheckedChange={({ checked: next }) =>
+                                          setCommitFileSelected(file().path, next)
+                                        }
+                                        accessibilityLabel={`Include ${file().path} in commit`}
+                                        testID={`vcs-commit-file-${file().path}`}
+                                      />
+                                      <BaseButton
+                                        disabled={commitBusy()}
+                                        onPress={() => setCommitFileSelected(file().path, !checked())}
+                                        class="flex-1 min-w-0 flex-row items-center gap-1.5"
+                                      >
+                                        <Text
+                                          class="w-3 shrink-0 text-xs font-mono font-semibold"
+                                          classList={vcsStatusClassList(file().status)}
+                                        >
+                                          {vcsStatusLetter(file().status)}
+                                        </Text>
+                                        <Text class="flex-1 min-w-0 truncate text-xs font-mono text-foreground">
+                                          {file().path}
+                                        </Text>
+                                        <If when={file().oldPath !== undefined}>
+                                          <Text
+                                            class="shrink-0 truncate text-xs font-mono text-muted-foreground/70"
+                                            style={{ maxWidth: 88 }}
+                                          >
+                                            {`← ${file().oldPath ?? ""}`}
+                                          </Text>
+                                        </If>
+                                      </BaseButton>
+                                    </View>
+                                  );
+                                }}
+                              </Each>
+                            </Scroll>
+                            <If when={explicitCommitSelectionEmpty()}>
+                              <Text
+                                class="px-1 text-xs text-amber-700 dark:text-amber-300"
+                                testID="vcs-commit-files-required"
+                              >
+                                Select at least one file to commit.
+                              </Text>
+                            </If>
+                          </If>
+                        </CollapsibleContent>
+                      </Collapsible>
                     </View>
+                    <Input
+                      value={commitMessage()}
+                      onChange={({ value }) => commitMessage.set(value)}
+                      onSubmit={() => void runStackedAction()}
+                      placeholder="Commit message"
+                      accessibilityLabel="Commit message"
+                      testID="vcs-commit-input"
+                      class="h-7 w-full min-w-0 text-xs"
+                    />
+                    <If when={stackedAction() === "commit_push_pr"}>
+                      <View class="flex-row items-center gap-1.5">
+                        <Input
+                          value={prTitle()}
+                          onChange={({ value }) => prTitle.set(value)}
+                          placeholder="PR title (optional)"
+                          accessibilityLabel="Pull request title"
+                          testID="vcs-commit-pr-title"
+                          class="h-7 flex-1 min-w-0 text-xs"
+                        />
+                        <Input
+                          value={prBase()}
+                          onChange={({ value }) => prBase.set(value)}
+                          placeholder="Base branch"
+                          accessibilityLabel="Pull request base branch"
+                          testID="vcs-commit-pr-base"
+                          class="h-7 w-28 shrink-0 font-mono text-xs"
+                        />
+                      </View>
+                    </If>
+                    <View class="flex-row items-center gap-1.5">
+                      <Select
+                        items={[...STACKED_ACTION_ITEMS]}
+                        value={stackedAction()}
+                        size="sm"
+                        onValueChange={({ value }) => {
+                          if (value !== null) stackedAction.set(value as GitStackedAction);
+                        }}
+                        disabled={commitBusy()}
+                        accessibilityLabel="Git stacked action"
+                        testID="vcs-stacked-action-select"
+                        class="h-6 min-w-[116px] max-w-[172px] text-xs"
+                      />
+                      <View class="flex-1" />
+                      <Button
+                        size="xs"
+                        variant="default"
+                        label={stackedActionLabel(stackedAction(), commitBusy())}
+                        disabled={
+                          commitBusy() ||
+                          commitMessage().trim() === "" ||
+                          explicitCommitSelectionEmpty()
+                        }
+                        onPress={() => void runStackedAction()}
+                        testID="vcs-commit-submit"
+                        class="h-6 px-2.5 text-xs"
+                      >
+                        <If when={commitBusy()}>
+                          <UiIcon name="refresh" motion="spin" class="size-3 shrink-0 tint-primary-foreground" />
+                        </If>
+                      </Button>
+                    </View>
+                    <If when={hasFeatureSelection()}>
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        label={stackedActionLabel(stackedAction(), false) + " on new branch"}
+                        disabled={commitBusy() || gitOpBusy() !== null || commitMessage().trim() === "" || explicitCommitSelectionEmpty()}
+                        onPress={() => void runStackedAction(false, undefined, true)}
+                        testID="vcs-commit-feature"
+                        class="h-6 px-2 text-xs"
+                      />
+                    </If>
+                    <If when={commitBusy()}>
+                      <View class="flex-row items-center gap-2" testID="vcs-stacked-progress">
+                        <UiIcon name="refresh" motion="spin" class="size-3 shrink-0 tint-muted-foreground" />
+                        <Text class="text-xs text-muted-foreground" role="status">{gitProgress()}</Text>
+                        <Text class="text-xs font-mono text-muted-foreground">{`${elapsedSeconds()}s`}</Text>
+                      </View>
+                      <If when={hookLine() !== ""}>
+                        <Text testID="vcs-hook-output" class="text-xs text-muted-foreground font-mono truncate">
+                          {hookLine()}
+                        </Text>
+                      </If>
+                    </If>
+                    <If when={stackedResult() !== null}>
+                      <Alert
+                        variant={stackedResult()?.ok === false ? "destructive" : "default"}
+                        class={
+                          stackedResult()?.ok === true
+                            ? "border-emerald-500/30 bg-emerald-500/10 px-2 py-1.5"
+                            : "border-red-500/30 bg-red-500/10 px-2 py-1.5"
+                        }
+                        testID="vcs-stacked-result"
+                      >
+                        <AlertDescription class="gap-1">
+                          <If when={retryAction() !== null}>
+                            <Text class="text-xs text-foreground">
+                              {`Committed ${retryAction()?.resume?.commit.slice(0, 10)} on ${retryAction()?.expectedBranch}. Retry without committing again.`}
+                            </Text>
+                            <Button
+                              testID="vcs-stacked-retry"
+                              label={retryAction()?.resume?.step === "push" ? "Retry push" : "Retry PR"}
+                              size="xs"
+                              variant="secondary"
+                              disabled={commitBusy() || currentBranch() !== retryAction()?.expectedBranch}
+                              onPress={() => void runStackedAction(true)}
+                              class="h-6 self-start px-2 text-xs"
+                            />
+                          </If>
+                          <Each of={stackedResult()?.steps ?? []} key="index">
+                            {(step) => (
+                              <View class="flex-row items-start gap-1.5">
+                                <UiIcon
+                                  name={step().ok ? "check" : "x"}
+                                  class={`mt-0.5 size-3 shrink-0 ${
+                                    step().ok
+                                      ? "tint-emerald-600 dark:tint-emerald-400"
+                                      : "tint-red-600 dark:tint-red-400"
+                                  }`}
+                                />
+                                <Text class="flex-1 min-w-0 text-xs text-foreground select-text">
+                                  {`${stackedStepLabel(step().step)}: ${
+                                    step().ok
+                                      ? sanitizeGitMessage(step().summary)
+                                      : classifyGitErrorMessage(
+                                          step().errorKind,
+                                          step().stderr || step().summary,
+                                        )
+                                  }`}
+                                </Text>
+                              </View>
+                            )}
+                          </Each>
+                          <If when={stackedResult()?.ok === false && (stackedResult()?.steps.length ?? 0) === 0}>
+                            <Text class="text-xs text-red-700 dark:text-red-300 select-text">
+                              {classifyGitErrorMessage(
+                                stackedResult()?.errorKind,
+                                stackedResult()?.error,
+                              )}
+                            </Text>
+                          </If>
+                          <If when={stackedResult()?.pullRequest !== undefined}>
+                            <Text class="text-xs font-mono text-emerald-700 dark:text-emerald-300 select-text">
+                              {`PR #${stackedResult()?.pullRequest?.number ?? ""} — ${stackedResult()?.pullRequest?.title ?? ""}`}
+                            </Text>
+                          </If>
+                        </AlertDescription>
+                      </Alert>
+                    </If>
+                  </CardContent>
+                </Card>
+              </If>
+
+              <View class="gap-0.5">
+                <View class="flex-row items-center gap-2 px-1">
+                  <Text class="flex-1 text-xs font-medium text-muted-foreground">
+                    {`Checkpoints (${checkpoints().length})`}
+                  </Text>
+                  <If when={rollbackGate() !== null}>
+                    <Badge
+                      variant="outline"
+                      label={rollbackGate()?.badge ?? ""}
+                      testID="checkpoints-status-badge"
+                      class="h-4 border-amber-500/30 bg-amber-500/10 px-1.5 text-[10px] text-amber-700 dark:text-amber-300"
+                    />
                   </If>
-                </Scroll>
-              </CollapsibleContent>
-            </Collapsible>
+                </View>
+                <If when={rollbackSuccess() !== null}>
+                  <View class="px-1 pt-0.5" testID="checkpoint-rollback-success">
+                    <UiErrorBanner tone="success" message={rollbackSuccess()} />
+                  </View>
+                </If>
+                <If when={checkpoints().length === 0}>
+                  <Text class="px-1 text-xs text-muted-foreground/70">
+                    No checkpoints captured yet.
+                  </Text>
+                </If>
+                <Each of={checkpoints()} key={(checkpoint) => checkpoint.id}>
+                  {(checkpoint) => {
+                    const meta = computed(() => checkpointStatusMeta(checkpoint().status));
+                    const busy = computed(() => rollingBackId() === checkpoint().id);
+                    const blockReason = computed(() =>
+                      checkpointRollbackBlockReason(
+                        checkpoint(),
+                        rollbackThreadReason(),
+                        rollingBackId(),
+                      ),
+                    );
+                    const rollbackDisabled = computed(() => busy() || blockReason() !== null);
+                    const helperReason = computed(() => {
+                      if (busy()) return null;
+                      return blockReason();
+                    });
+                    return (
+                      <View class="gap-0.5 rounded-md px-1 py-1 hover:bg-accent/40">
+                        <View class="flex-row items-center gap-2">
+                          <View
+                            class="size-1.5 shrink-0 rounded-full"
+                            classList={{
+                              "bg-emerald-500": checkpoint().status === "captured",
+                              "bg-amber-500": checkpoint().status === "pending",
+                              "bg-red-500": checkpoint().status === "failed",
+                            }}
+                          />
+                          <Text class="flex-1 min-w-0 truncate text-xs font-mono text-foreground">
+                            {checkpoint().gitRef}
+                          </Text>
+                          <Text class="shrink-0 text-[11px] text-muted-foreground/60">
+                            {formatClock(checkpoint().createdAt)}
+                          </Text>
+                          <UiIconButton
+                            icon="rotateCcw"
+                            size="xs"
+                            accessibilityLabel={
+                              blockReason() !== null
+                                ? `Rollback checkpoint ${checkpoint().gitRef} disabled: ${blockReason()}`
+                                : `Rollback checkpoint ${checkpoint().gitRef}`
+                            }
+                            disabled={rollbackDisabled()}
+                            onPress={() => requestRollback(checkpoint())}
+                            testID={`checkpoint-rollback-${checkpoint().id}`}
+                          />
+                        </View>
+                        <Text class="pl-3.5 text-[11px] text-muted-foreground/70">
+                          {`${meta().label} · Run ${checkpoint().runId}`}
+                        </Text>
+                        <If when={checkpoint().error !== undefined}>
+                          <Text class="pl-3.5 text-xs text-red-700 dark:text-red-300 select-text">
+                            {checkpoint().error}
+                          </Text>
+                        </If>
+                        <If when={busy()}>
+                          <View class="flex-row items-center gap-1.5 pl-3.5">
+                            <Spinner class="size-3 text-muted-foreground" />
+                            <Text class="text-xs text-muted-foreground/70">Rolling back…</Text>
+                          </View>
+                        </If>
+                        <If when={helperReason() !== null}>
+                          <Text
+                            class="pl-3.5 text-[11px] text-muted-foreground/60"
+                            testID={`checkpoint-rollback-reason-${checkpoint().id}`}
+                          >
+                            {helperReason() ?? ""}
+                          </Text>
+                        </If>
+                      </View>
+                    );
+                  }}
+                </Each>
+              </View>
+            </Scroll>
           </View>
         </If>
 
+        {/* Status / error / pagination / hidden-test notices */}
+        <If when={error() !== null || actionError() !== null || diffError() !== null}>
+          <View class="shrink-0 gap-1 border-b border-border/60 px-3 py-1.5">
+            <UiErrorBanner message={error()} />
+            <UiErrorBanner message={actionError()} />
+            <UiErrorBanner message={diffError()} />
+          </View>
+        </If>
+
+        <If when={completingReview()}>
+          <View class="shrink-0 flex-row items-center gap-1.5 border-b border-border/50 bg-muted/30 px-3 py-1">
+            <Spinner class="size-3 text-muted-foreground" />
+            <Text role="status" class="text-[11px] text-muted-foreground" testID="vcs-review-completing">
+              Showing tracked changes. Checking untracked files…
+            </Text>
+          </View>
+        </If>
+
+        <If when={displayDiff()?.truncated === true}>
+          <View class="shrink-0 border-b border-border/50 px-3 py-1.5" testID="vcs-diff-truncated">
+            <Alert
+              variant="default"
+              icon="triangle-alert"
+              class="border-amber-500/30 bg-amber-500/10 px-2.5 py-1"
+            >
+              <AlertDescription
+                description={
+                  diffScope() === "checkpoint" && checkpointMode() !== "refs"
+                    ? (checkpointRepositoryTruncationMessage(
+                        checkpointRepositoryView(),
+                      ) ?? "This preview exceeds the size limit. Changes shown are incomplete.")
+                    : "This preview exceeds the size limit. Changes shown are incomplete."
+                }
+                class="text-xs text-amber-800 dark:text-amber-300"
+              />
+            </Alert>
+          </View>
+        </If>
+
+        <If when={showWindowPagination()}>
+          <View class="shrink-0 flex-row items-center gap-1 border-b border-border/50 px-3 py-1" testID="vcs-review-window">
+            <Button
+              label="Prev"
+              size="xs"
+              variant="ghost"
+              testID="vcs-review-prev"
+              disabled={completingReview() || diffLoading() || !visibleWindow()?.start}
+              onPress={() => moveWindow(visibleWindow()?.previous.at(-1) ?? 0, true)}
+              class="h-6 px-2 text-xs"
+            />
+            <View class="flex-1 min-w-0">
+              <Select
+                items={windowItems()}
+                value={String(visibleWindow()?.start ?? 0)}
+                size="sm"
+                placeholder={`Files ${(visibleWindow()?.start ?? 0) + 1}–${visibleWindow()?.end} of ${windowItems().length}`}
+                onValueChange={({ value }) => {
+                  if (value !== null) moveWindow(Number(value));
+                }}
+                disabled={completingReview() || diffLoading()}
+                accessibilityLabel="Choose first file in review"
+                testID="vcs-review-file-select"
+                class="h-6 w-full text-xs"
+              />
+            </View>
+            <Button
+              label="Next"
+              size="xs"
+              variant="ghost"
+              testID="vcs-review-next"
+              disabled={completingReview() || diffLoading() || (visibleWindow()?.end ?? 0) >= windowItems().length}
+              onPress={() => moveWindow(visibleWindow()?.end ?? 0)}
+              class="h-6 px-2 text-xs"
+            />
+          </View>
+        </If>
+
+        <If when={changesModel().hiddenTestFileCount > 0 && changesModel().visibleEntries.length > 0}>
+          <View class="shrink-0 flex-row items-center gap-2 border-b border-border/50 bg-muted/20 px-3 py-1">
+            <Text class="text-xs text-muted-foreground">
+              {`${changesModel().hiddenTestFileCount} test ${changesModel().hiddenTestFileCount === 1 ? "file" : "files"} hidden`}
+            </Text>
+            <Button
+              testID="vcs-show-hidden-tests"
+              size="xs"
+              variant="ghost"
+              label="Show test files"
+              onPress={() => hideTestFiles.set(false)}
+              class="h-5 px-1.5 text-xs text-primary hover:underline"
+            />
+          </View>
+        </If>
+
+        {/* Main T3 DiffPanel body: single virtualized multi-file DiffView (files start collapsed as a file list) + resizable File Tree */}
         <View class="flex-1 min-h-0 flex-col" testID="vcs-diff-viewer">
-          <If when={!hasDiffSelection()}>
+          <If when={(loading() && status() === null) || (diffLoading() && changesModel().allEntries.length === 0)}>
+            <View class="flex-1 flex-row items-center justify-center gap-2 py-8">
+              <Spinner class="size-4 text-muted-foreground" />
+              <Text class="text-xs text-muted-foreground">Loading diff…</Text>
+            </View>
+          </If>
+
+          <If
+            when={
+              !diffLoading() &&
+              !(loading() && status() === null) &&
+              changesModel().allEntries.length === 0
+            }
+          >
             <Empty class="flex-1 py-8">
               <EmptyHeader>
                 <EmptyMedia variant="icon" icon="file-code" />
                 <EmptyDescription
-                  description={
-                    showingFileList()
-                      ? "Select a changed file to view its diff."
-                      : diffScope() === "commit"
-                        ? "Select a commit to inspect its diff."
-                        : "No captured checkpoints available to diff."
+                  description={emptyChangesDescription()}
+                  testID={
+                    diffScope() === "checkpoint" && checkpointMode() !== "refs"
+                      ? "vcs-checkpoint-empty"
+                      : "vcs-changes-empty"
                   }
                   class="text-xs"
                 />
@@ -4470,808 +5388,331 @@ export function ChangesTab(props: ChangesTabProps) {
             </Empty>
           </If>
 
-          <If when={hasDiffSelection()}>
-            <View
-              class="shrink-0 h-8 border-b border-border/60 px-2 flex-row items-center gap-1.5"
-              testID="vcs-diff-header"
+          <If when={changesModel().allEntries.length > 0}>
+            <ResizablePanelGroup
+              axis="horizontal"
+              class="flex-1 min-h-0"
+              handleClass="bg-border/70 group-hover:bg-ring group-active:bg-primary"
+              onResize={({ sizes }) => {
+                if (sizes[0] !== undefined) diffPaneSize.set(sizes[0]);
+                if (sizes[1] !== undefined) treePaneSize.set(sizes[1]);
+              }}
             >
-              <UiIcon name="fileCode" class="size-3 shrink-0 tint-muted-foreground" />
-              <Text class="flex-1 min-w-0 truncate text-xs font-mono font-medium text-foreground">
-                {diffHeaderTitle()}
-              </Text>
-              <If when={ignoreWhitespace()}>
-                <Badge variant="secondary" label="-w" class="h-4 px-1 font-mono text-[10px]" />
-              </If>
-              <Badge
-                variant="outline"
-                label={diffHeaderBadge()}
-                class="h-4 shrink-0 px-1.5 text-[10px] font-normal text-muted-foreground"
-              />
-              <If when={expandableFile() !== null}>
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  testID="vcs-review-expand"
-                  label={expanding() ? "Loading…" : expandedPatch() !== null ? "Collapse context" : "Show full file"}
-                  disabled={expanding() || commentTarget() !== null}
-                  onPress={() => void toggleExpansion()}
-                  class="h-6 shrink-0 px-1.5 text-xs"
-                >
-                  <If when={expanding()}>
-                    <Spinner class="size-3" />
-                  </If>
-                </Button>
-              </If>
-            </View>
-            <If when={expandableFile() !== null && expansionError() !== null}>
-              <View class="shrink-0 px-2 pt-1">
-                <UiErrorBanner message={expansionError()} />
-              </View>
-            </If>
-            <If when={completingReview()}>
-              <View class="shrink-0 flex-row items-center gap-1.5 px-2 py-1">
-                <Spinner class="size-3 text-muted-foreground" />
-                <Text role="status" class="text-xs text-muted-foreground" testID="vcs-review-completing">
-                  Checking untracked files…
-                </Text>
-              </View>
-            </If>
-            <If when={visibleWindow() !== null}>
-              <View class="shrink-0 flex-row items-center gap-1 border-b border-border/50 px-2 py-1" testID="vcs-review-window">
-                <Button
-                  label="Prev"
-                  size="xs"
-                  variant="ghost"
-                  testID="vcs-review-prev"
-                  disabled={completingReview() || diffLoading() || !visibleWindow()?.start}
-                  onPress={() => moveWindow(visibleWindow()?.previous.at(-1) ?? 0, true)}
-                  class="h-6 px-2 text-xs"
-                />
-                <View class="flex-1 min-w-0">
-                  <Select
-                    items={windowItems()}
-                    value={String(visibleWindow()?.start ?? 0)}
-                    size="sm"
-                    placeholder={`Files ${(visibleWindow()?.start ?? 0) + 1}–${visibleWindow()?.end} of ${windowItems().length}`}
-                    onValueChange={({ value }) => {
-                      if (value !== null) moveWindow(Number(value));
-                    }}
-                    disabled={completingReview() || diffLoading()}
-                    accessibilityLabel="Choose first file in review"
-                    testID="vcs-review-file-select"
-                    class="h-6 w-full text-xs"
-                  />
-                </View>
-                <Button
-                  label="Next"
-                  size="xs"
-                  variant="ghost"
-                  testID="vcs-review-next"
-                  disabled={completingReview() || diffLoading() || (visibleWindow()?.end ?? 0) >= windowItems().length}
-                  onPress={() => moveWindow(visibleWindow()?.end ?? 0)}
-                  class="h-6 px-2 text-xs"
-                />
-              </View>
-            </If>
-            <If when={diffError() !== null}>
-              <View class="shrink-0 px-2 pt-1.5">
-                <UiErrorBanner message={diffError()} />
-              </View>
-            </If>
-            <If when={diffLoading()}>
-              <View class="flex-1 flex-row items-center justify-center gap-2">
-                <Spinner class="size-4 text-muted-foreground" />
-                <Text class="text-xs text-muted-foreground">Loading diff…</Text>
-              </View>
-            </If>
-            <If when={!diffLoading() && displayDiff() !== null}>
-              <If when={displayDiff()?.binary === true}>
-                <Empty class="flex-1 py-8">
-                  <EmptyHeader>
-                    <EmptyMedia variant="icon" icon="file" />
-                    <EmptyDescription
-                      description="Binary file cannot be shown as text."
-                      class="text-xs"
-                    />
-                  </EmptyHeader>
-                </Empty>
-              </If>
-              <If when={displayDiff()?.binary !== true}>
-                <If when={displayDiff()?.truncated === true}>
-                  <View class="shrink-0 px-2 pt-1.5" testID="vcs-diff-truncated">
-                    <Alert
-                      variant="default"
-                      icon="triangle-alert"
-                      class="border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5"
-                    >
-                      <AlertDescription
-                        description={
-                          diffScope() === "checkpoint" && checkpointMode() !== "refs"
-                            ? (checkpointRepositoryTruncationMessage(
-                                checkpointRepositoryView(),
-                              ) ?? "This diff is truncated by the server.")
-                            : "This diff is truncated by the server."
-                        }
-                        class="text-xs text-amber-800 dark:text-amber-300"
-                      />
-                    </Alert>
-                  </View>
-                </If>
-                <If
-                  when={
-                    reviewDiffLines().length === 0 ||
-                    diffViewPatch().trim() === "" ||
-                    (diffScope() === "checkpoint" &&
-                      checkpointMode() !== "refs" &&
-                      checkpointRepositoryView().isEmpty)
-                  }
-                >
+              <ResizablePanel size={diffPaneSize()} minSize={240} class="min-w-0 flex-col">
+                <If when={changesModel().visibleEntries.length === 0}>
                   <Empty class="flex-1 py-8">
                     <EmptyHeader>
+                      <EmptyMedia variant="icon" icon="search" />
+                      <EmptyTitle title="No matching files" class="text-xs font-medium" />
                       <EmptyDescription
                         description={
-                          diffScope() === "checkpoint" && checkpointMode() !== "refs"
-                            ? "No net changes in this selection."
-                            : "No diff output."
-                        }
-                        testID={
-                          diffScope() === "checkpoint" && checkpointMode() !== "refs"
-                            ? "vcs-checkpoint-empty"
-                            : undefined
+                          changesModel().hiddenTestFileCount > 0 && fileTreeFilterQuery().trim() === ""
+                            ? `${changesModel().hiddenTestFileCount} test ${changesModel().hiddenTestFileCount === 1 ? "file" : "files"} hidden.`
+                            : "No files match your filter."
                         }
                         class="text-xs"
                       />
                     </EmptyHeader>
+                    <EmptyContent>
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        label={fileTreeFilterQuery().trim() !== "" ? "Clear filter" : "Show test files"}
+                        onPress={() => {
+                          if (fileTreeFilterQuery().trim() !== "") fileTreeFilterQuery.set("");
+                          else hideTestFiles.set(false);
+                        }}
+                        class="h-6 px-2 text-xs"
+                      />
+                    </EmptyContent>
                   </Empty>
                 </If>
-                {/* Each scope, file, and repository gets its own DiffView instance and scroll position. */}
-                <Each
-                  of={
-                    reviewDiffLines().length > 0 && diffViewPatch().trim() !== ""
-                      ? [reviewListKey()]
-                      : []
-                  }
-                  key={(key) => key}
-                >
-                  {() => (
-                    <DiffView
-                      ref={attachDiffView}
-                      patch={diffViewPatch()}
-                      language={diffViewLanguage()}
-                      layout={diffViewLayout()}
-                      inline="wordAlt"
-                      indicators="classic"
-                      softWrap={effectiveWrapText()}
-                      selectLineOnPress
-                      fontSize={11}
-                      lineHeight={20}
-                      annotations={diffAnnotations()}
-                      renderAnnotation={renderDiffAnnotation}
-                      renderAddAnnotation={(range) => (
-                        <BaseButton
-                          onPress={() => openComposerFromRange(range)}
-                          accessibilityLabel="Add review comment"
-                          class="size-4 items-center justify-center rounded bg-primary shadow-xs active:opacity-80"
-                        >
-                          <Text class="text-[11px] font-semibold leading-none text-primary-foreground">
-                            +
-                          </Text>
-                        </BaseButton>
-                      )}
-                      onLineNumberPress={({ line }) => openComposerFromDiffLine(line)}
-                      onLineSelectionChange={({ range }) => selectedDiffRange.set(range)}
-                      testID={splitView() ? "vcs-diff-split-rows" : "vcs-diff-unified-rows"}
-                      class="flex-1 min-h-0 w-full"
+
+                <If when={changesModel().visibleEntries.length > 0}>
+                  <Each of={[reviewListKey()]} key={(key) => key}>
+                    {() => (
+                      <DiffView
+                        ref={attachDiffView}
+                        patch={diffViewPatch()}
+                        layout={diffViewLayout()}
+                        ignoreWhitespace={ignoreWhitespace()}
+                        inline="wordAlt"
+                        indicators="classic"
+                        softWrap={effectiveWrapText()}
+                        selectLineOnPress
+                        fontSize={11}
+                        lineHeight={20}
+                        annotations={diffAnnotations()}
+                        renderAnnotation={renderDiffAnnotation}
+                        renderFileHeader={renderFileHeader}
+                        renderAddAnnotation={(range) => (
+                          <BaseButton
+                            onPress={() => openComposerFromRange(range)}
+                            accessibilityLabel="Add review comment"
+                            class="size-4 items-center justify-center rounded bg-primary shadow-xs active:opacity-80"
+                          >
+                            <Text class="text-[11px] font-semibold leading-none text-primary-foreground">
+                              +
+                            </Text>
+                          </BaseButton>
+                        )}
+                        onStatsChange={() => applyCollapsedFiles(diffViewRef)}
+                        onFileToggle={({ file }) => {
+                          const current = expandedPaths();
+                          const currentlyExpanded = current.has(file.path);
+                          const nextExpanded = !file.collapsed;
+                          if (currentlyExpanded === nextExpanded) return;
+                          const next = new Set(current);
+                          if (nextExpanded) next.add(file.path);
+                          else next.delete(file.path);
+                          expandedPaths.set(next);
+                        }}
+                        onLineNumberPress={({ line }) => openComposerFromDiffLine(line)}
+                        onLineSelectionChange={({ range }) => selectedDiffRange.set(range)}
+                        testID={splitView() ? "vcs-diff-split-rows" : "vcs-diff-unified-rows"}
+                        class="flex-1 min-h-0 w-full"
+                      />
+                    )}
+                  </Each>
+                </If>
+              </ResizablePanel>
+
+              <ResizablePanel
+                size={treePaneSize()}
+                minSize={180}
+                visible={fileTreeOpen()}
+                class="min-w-0 flex-col border-l border-border/60 bg-background"
+              >
+                <View class="h-8 shrink-0 flex-row items-center justify-between gap-2 border-b border-border/60 px-2.5">
+                  <Text class="text-xs font-medium text-muted-foreground">Files</Text>
+                  <If when={builtTree().dirIds.length > 0}>
+                    <UiTooltip
+                      text={allTreeDirsCollapsed() ? "Expand folders" : "Collapse folders"}
+                      side="bottom"
+                      align="end"
+                      trigger={
+                        <UiIconButton
+                          icon={allTreeDirsCollapsed() ? "chevronsUpDown" : "chevronsDownUp"}
+                          size="xs"
+                          accessibilityLabel={
+                            allTreeDirsCollapsed() ? "Expand folders" : "Collapse folders"
+                          }
+                          onPress={toggleAllTreeDirs}
+                        />
+                      }
                     />
-                  )}
-                </Each>
-              </If>
-            </If>
+                  </If>
+                </View>
+                <View class="shrink-0 border-b border-border/50 px-2 py-1.5">
+                  <Input
+                    testID="vcs-tree-filter"
+                    value={fileTreeFilterQuery()}
+                    onChange={({ value }) => fileTreeFilterQuery.set(value)}
+                    placeholder="Filter files…"
+                    accessibilityLabel="Filter changed files"
+                    class="h-7 w-full text-xs"
+                  />
+                </View>
+                <Tree
+                  items={treeItems()}
+                  expanded={expandedTreeDirList()}
+                  selected={selectedTreeId()}
+                  onExpandedChange={({ expanded }) => handleTreeExpandedChange(expanded)}
+                  onSelectedChange={({ selected }) => selectedTreeId.set(selected)}
+                  onItemPress={({ id, clicks }) => {
+                    if (clicks < 2) handleTreeActivate(id);
+                  }}
+                  onAction={({ id }) => handleTreeActivate(id)}
+                  accessibilityLabel="Changed files tree"
+                  testID="vcs-file-tree"
+                  class="flex-1 min-h-0"
+                  listClass="p-1"
+                  itemClass="rounded-md transition hover:bg-accent/60 selected:bg-accent/80 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+                  renderItem={renderTreeItem}
+                />
+              </ResizablePanel>
+            </ResizablePanelGroup>
           </If>
         </View>
 
-        <Separator />
-
-        <Scroll
-          class="shrink-0"
-          style={{ maxHeight: 260 }}
-          contentClass="gap-2 p-2"
-        >
-          <Card class="gap-0 rounded-md border-border/60 bg-muted/20 py-0 shadow-none" testID="vcs-review-panel">
-            <CardContent class="gap-1.5 p-2">
-              <View class="flex-row items-center gap-1.5">
+        {/* Compact Review Annotations bar — shown ONLY when annotations or notices exist */}
+        <If when={hasReviewBar()}>
+          <View
+            testID="vcs-review-panel"
+            class="shrink-0 border-t border-border/60 bg-muted/20 px-3 py-2 gap-1.5"
+          >
+            <View class="flex-row items-center gap-1.5">
+              <BaseButton
+                onPress={() => reviewDrawerOpen.update((open) => !open)}
+                accessibilityLabel={
+                  reviewDrawerOpen() ? "Collapse review annotations" : "Expand review annotations"
+                }
+                class="flex-1 min-w-0 flex-row items-center gap-1.5"
+              >
+                <UiIcon
+                  name={reviewDrawerOpen() ? "chevronDown" : "chevronRight"}
+                  class="size-3.5 shrink-0 tint-muted-foreground"
+                />
                 <UiIcon name="quote" class="size-3.5 shrink-0 tint-muted-foreground" />
-                <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
-                  <If when={localReviewWrite() === "saving"} else={
-                    <View class="flex-row items-center gap-1.5 min-w-0">
-                      <Text class="truncate text-xs font-medium text-muted-foreground">
-                        Review annotations
-                      </Text>
-                      <Badge
-                        variant="secondary"
-                        label={`${activeReviewAnnotations().length}`}
-                        class="h-4 px-1.5 font-mono text-[10px]"
-                      />
-                    </View>
-                  }>
-                    <Text class="truncate text-xs text-muted-foreground" testID="vcs-review-saving">
-                      Saving locally…
+                <If when={localReviewWrite() === "saving"} else={
+                  <View class="flex-row items-center gap-1.5 min-w-0">
+                    <Text class="truncate text-xs font-medium text-muted-foreground">
+                      Review annotations
+                    </Text>
+                    <Badge
+                      variant="secondary"
+                      label={`${activeReviewAnnotations().length}`}
+                      class="h-4 px-1.5 font-mono text-[10px]"
+                    />
+                  </View>
+                }>
+                  <Text class="truncate text-xs text-muted-foreground" testID="vcs-review-saving">
+                    Saving locally…
+                  </Text>
+                </If>
+              </BaseButton>
+              <If when={activeReviewAnnotations().length > 0}>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  label="Clear all"
+                  onPress={clearAnnotations}
+                  testID="vcs-clear-review"
+                  class="h-6 px-2 text-xs"
+                />
+              </If>
+              <Button
+                size="xs"
+                variant="default"
+                label={reviewBusy() ? "Sending…" : "Send review"}
+                disabled={!canSendReview()}
+                onPress={() => void sendReview()}
+                testID="vcs-send-review"
+                class="h-6 px-2 text-xs"
+              >
+                <If when={reviewBusy()}>
+                  <Spinner class="size-3" />
+                </If>
+              </Button>
+            </View>
+
+            <If when={localReviewWrite() === "failed"}>
+              <Alert variant="destructive" icon="circle-alert" class="px-2 py-1.5" testID="vcs-review-storage-failed">
+                <AlertDescription
+                  description="Could not save reviews on this device. Recent edits may be lost on reload."
+                  class="text-xs"
+                />
+              </Alert>
+            </If>
+            <If when={reviewOpenNotice() !== null}>
+              <Alert
+                variant="default"
+                icon="triangle-alert"
+                class="border-amber-500/30 bg-amber-500/10 px-2 py-1.5"
+                testID="vcs-review-open-notice"
+              >
+                <AlertDescription
+                  description={reviewOpenNotice() ?? ""}
+                  class="text-xs text-amber-800 dark:text-amber-300"
+                />
+              </Alert>
+            </If>
+            <If when={detachedDraft() !== null}>
+              <Alert
+                variant="default"
+                icon="triangle-alert"
+                class="border-amber-500/40 bg-amber-500/10 px-2 py-1.5"
+                testID="vcs-review-draft-kept"
+              >
+                <AlertDescription class="gap-1">
+                  <Text
+                    class="text-xs text-amber-800 dark:text-amber-300"
+                    testID="vcs-review-draft-kept-location"
+                  >
+                    {`Draft kept — ${detachedDraftLocation()} is not in the current diff.`}
+                  </Text>
+                  <If when={(detachedDraft()?.text ?? "") !== ""}>
+                    <Text
+                      class="text-xs font-mono text-foreground select-text"
+                      testID="vcs-review-draft-text"
+                    >
+                      {detachedDraft()?.text ?? ""}
                     </Text>
                   </If>
-                </View>
-                <If when={activeReviewAnnotations().length > 0}>
                   <Button
                     size="xs"
                     variant="ghost"
-                    label="Clear all"
-                    onPress={clearAnnotations}
-                    testID="vcs-clear-review"
-                    class="h-6 px-2 text-xs"
+                    label="Discard draft"
+                    onPress={discardDetachedDraft}
+                    testID="vcs-review-draft-discard"
+                    class="h-6 self-start px-2 text-xs"
                   />
-                </If>
-                <Button
-                  size="xs"
-                  variant="default"
-                  label={reviewBusy() ? "Sending…" : "Send review"}
-                  disabled={!canSendReview()}
-                  onPress={() => void sendReview()}
-                  testID="vcs-send-review"
-                  class="h-6 px-2 text-xs"
-                >
-                  <If when={reviewBusy()}>
-                    <Spinner class="size-3" />
-                  </If>
-                </Button>
-              </View>
-              <Text
-                class="px-0.5 text-[11px] text-muted-foreground/80"
-                testID="vcs-review-context"
-              >
-                {`Context: ${activeReviewContext()?.label ?? "No diff selected"}`}
-              </Text>
-              <If when={localReviewWrite() === "failed"}>
-                <Alert variant="destructive" icon="circle-alert" class="px-2 py-1.5" testID="vcs-review-storage-failed">
-                  <AlertDescription
-                    description="Could not save reviews on this device. Recent edits may be lost on reload."
-                    class="text-xs"
-                  />
-                </Alert>
-              </If>
-              <If when={reviewOpenNotice() !== null}>
-                <Alert
-                  variant="default"
-                  icon="triangle-alert"
-                  class="border-amber-500/30 bg-amber-500/10 px-2 py-1.5"
-                  testID="vcs-review-open-notice"
-                >
-                  <AlertDescription
-                    description={reviewOpenNotice() ?? ""}
-                    class="text-xs text-amber-800 dark:text-amber-300"
-                  />
-                </Alert>
-              </If>
-              <If when={detachedDraft() !== null}>
-                <Alert
-                  variant="default"
-                  icon="triangle-alert"
-                  class="border-amber-500/40 bg-amber-500/10 px-2 py-1.5"
-                  testID="vcs-review-draft-kept"
-                >
-                  <AlertDescription class="gap-1">
-                    <Text
-                      class="text-xs text-amber-800 dark:text-amber-300"
-                      testID="vcs-review-draft-kept-location"
+                </AlertDescription>
+              </Alert>
+            </If>
+
+            <If when={reviewDrawerOpen() && activeReviewAnnotations().length > 0}>
+              <Scroll style={{ maxHeight: 160 }} contentClass="gap-1" testID="vcs-review-annotations">
+                <Each of={resolvedActiveAnnotations()} key={(entry) => entry.annotation.id}>
+                  {(entry) => (
+                    <View
+                      class="gap-1 rounded-md border border-border/60 bg-background px-2 py-1.5"
+                      testID={`vcs-review-annotation-${entry().annotation.id}`}
                     >
-                      {`Draft kept — ${detachedDraftLocation()} is not in the current diff.`}
-                    </Text>
-                    <If when={(detachedDraft()?.text ?? "") !== ""}>
-                      <Text
-                        class="text-xs font-mono text-foreground select-text"
-                        testID="vcs-review-draft-text"
-                      >
-                        {detachedDraft()?.text ?? ""}
-                      </Text>
-                    </If>
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      label="Discard draft"
-                      onPress={discardDetachedDraft}
-                      testID="vcs-review-draft-discard"
-                      class="h-6 self-start px-2 text-xs"
-                    />
-                  </AlertDescription>
-                </Alert>
-              </If>
-              <If when={activeReviewAnnotations().length === 0}>
-                <Text class="px-0.5 text-[11px] text-muted-foreground/70">
-                  Click a line (or drag/Shift-click line numbers for a range) in a diff to add a review comment or quote.
-                </Text>
-              </If>
-              <If when={activeReviewAnnotations().length > 0}>
-                <View class="gap-1" testID="vcs-review-annotations">
-                  <Each of={resolvedActiveAnnotations()} key={(entry) => entry.annotation.id}>
-                    {(entry) => (
-                      <View
-                        class="gap-1 rounded-md border border-border/60 bg-background px-2 py-1.5"
-                        testID={`vcs-review-annotation-${entry().annotation.id}`}
-                      >
-                        <View class="flex-row items-center gap-1.5">
-                          <BaseButton
-                            onPress={() => openAnnotationSource(entry().annotation.id)}
-                            accessibilityLabel={`Open ${resolvedAnnotationLocation(entry())} in Files`}
-                            testID={`vcs-review-annotation-open-${entry().annotation.id}`}
-                            class="flex-1 min-w-0 flex-row items-center gap-1.5 rounded-md active:opacity-80"
-                          >
-                            <UiIcon name="fileCode" class="size-3 shrink-0 tint-muted-foreground" />
-                            <Text class="flex-1 min-w-0 truncate text-xs font-mono font-medium text-foreground">
-                              {resolvedAnnotationLocation(entry())}
-                            </Text>
-                          </BaseButton>
-                          <Badge
-                            variant="secondary"
-                            label={`${entry().annotation.side} · ${
-                              entry().lines.length > 1
-                                ? entry().rangeLabel
-                                : entry().annotation.lineKind === "add"
-                                  ? "added"
-                                  : entry().annotation.lineKind === "del"
-                                    ? "deleted"
-                                    : "context"
-                            }`}
-                            class="h-4 shrink-0 px-1.5 text-[10px] font-normal"
-                          />
-                          <UiIconButton
-                            icon="trash"
-                            size="xs"
-                            tone="danger"
-                            accessibilityLabel={`Delete review comment on ${reviewLocationLabel({
-                              filePath: entry().annotation.filePath,
-                              lineNumber: entry().startLineNumber,
-                              endLineNumber: entry().lineNumber,
-                              repositoryName: entry().annotation.repositoryName,
-                              repositoryRelativePath:
-                                entry().annotation.repositoryRelativePath,
-                            })}`}
-                            onPress={() => removeAnnotation(entry().annotation.id)}
-                            testID={`vcs-review-annotation-delete-${entry().annotation.id}`}
-                          />
-                        </View>
-                        <If when={entry().statusLabel !== null}>
-                          <Text
-                            class="text-[11px] text-amber-700 dark:text-amber-300"
-                            testID={`vcs-review-annotation-status-${entry().annotation.id}`}
-                          >
-                            {entry().statusLabel ?? ""}
-                          </Text>
-                        </If>
-                        <If when={entry().lines.length > 1}>
-                          <View class="gap-0.5">
-                            <Each of={entry().lines} key="index">
-                              {(line) => (
-                                <Text class="text-xs font-mono text-muted-foreground select-text">
-                                  {`${line().kind === "add" ? "+" : line().kind === "del" ? "-" : " "}${line().lineText}`}
-                                </Text>
-                              )}
-                            </Each>
-                          </View>
-                        </If>
-                        <If when={entry().lines.length <= 1}>
-                          <Text class="truncate text-xs font-mono text-muted-foreground">
-                            {entry().annotation.lineText === ""
-                              ? " "
-                              : entry().annotation.lineText}
-                          </Text>
-                        </If>
-                        <If when={entry().annotation.comment !== ""}>
-                          <Text class="text-xs text-foreground select-text">
-                            {entry().annotation.comment}
-                          </Text>
-                        </If>
-                      </View>
-                    )}
-                  </Each>
-                </View>
-              </If>
-            </CardContent>
-          </Card>
-
-          <If when={status() !== null}>
-            <Card class="gap-0 rounded-md border-border/60 bg-muted/20 py-0 shadow-none">
-              <CardContent class="gap-1.5 p-2">
-                <View class="flex-row items-center gap-2">
-                  <Text class="flex-1 text-xs font-medium text-muted-foreground">Actions</Text>
-                  <View class="flex-row items-center gap-1.5">
-                    <Switch
-                      checked={stageAll()}
-                      size="sm"
-                      disabled={commitBusy() || fileSelectionOpen()}
-                      onCheckedChange={({ checked }) => {
-                        if (!fileSelectionOpen()) stageAll.set(checked);
-                      }}
-                      accessibilityLabel="Stage all changes before committing"
-                      testID="vcs-commit-stage-all"
-                    />
-                    <Text class="text-xs text-muted-foreground">Stage all</Text>
-                  </View>
-                </View>
-                <View
-                  class="gap-1 rounded-md border border-border/60 bg-background/50 p-1.5"
-                  testID="vcs-commit-files"
-                >
-                  <Collapsible
-                    open={fileSelectionOpen()}
-                    onOpenChange={() => toggleFileSelection()}
-                  >
-                    <View class="flex-row items-center gap-1.5">
-                      <CollapsibleTrigger
-                        accessibilityLabel={
-                          fileSelectionOpen()
-                            ? "Hide explicit file selection"
-                            : "Select files to commit"
-                        }
-                        testID="vcs-commit-files-toggle"
-                        class="flex-1 min-w-0 h-6 flex-row items-center gap-1.5 rounded-md px-1 transition hover:bg-accent/60 active:opacity-80 disabled:opacity-40"
-                      >
-                        <UiIcon
-                          name="chevronRight"
-                          rotateDeg={() => resolveChevronRotateDeg(fileSelectionOpen())}
-                          class="size-3 shrink-0 tint-muted-foreground"
-                        />
-                        <Text class="text-xs font-medium text-muted-foreground">
-                          Files to commit
-                        </Text>
-                        <Text
-                          class="text-xs font-mono text-muted-foreground/70"
-                          testID="vcs-commit-files-count"
+                      <View class="flex-row items-center gap-1.5">
+                        <BaseButton
+                          onPress={() => openAnnotationSource(entry().annotation.id)}
+                          accessibilityLabel={`Open ${resolvedAnnotationLocation(entry())} in Files`}
+                          testID={`vcs-review-annotation-open-${entry().annotation.id}`}
+                          class="flex-1 min-w-0 flex-row items-center gap-1.5 rounded-md active:opacity-80"
                         >
-                          {fileSelectionOpen()
-                            ? `${selectedCommitPaths().length} of ${commitFileCandidates().length} selected`
-                            : `${commitFileCandidates().length} files`}
-                        </Text>
-                      </CollapsibleTrigger>
-                      <If when={fileSelectionOpen() && commitFileCandidates().length > 0}>
-                        <Button
-                          size="xs"
-                          variant="ghost"
-                          label={allCommitFilesSelected() ? "Clear" : "Select all"}
-                          disabled={commitBusy()}
-                          onPress={toggleAllCommitFiles}
-                          testID="vcs-commit-files-all"
-                          class="h-6 px-2 text-xs"
-                        />
-                      </If>
-                    </View>
-                    <CollapsibleContent contentClass="gap-1 pt-1">
-                      <Text
-                        class="px-1 text-[11px] text-muted-foreground/80"
-                        testID="vcs-commit-files-note"
-                      >
-                        Selected files commit their full working tree version, including staged and unstaged changes. Folders and conflicted files are excluded.
-                      </Text>
-                      <If when={commitFileCandidates().length === 0}>
-                        <Text
-                          class="px-1 py-1 text-xs text-muted-foreground"
-                          testID="vcs-commit-files-empty"
-                        >
-                          No selectable files in Git status.
-                        </Text>
-                      </If>
-                      <If when={commitFileCandidates().length > 0}>
-                        <Scroll
-                          class="shrink-0"
-                          style={{ maxHeight: 112 }}
-                          contentClass="gap-0.5 py-0.5"
-                        >
-                          <Each of={commitFileCandidates()} key={(file) => file.path}>
-                            {(file) => {
-                              const checked = computed(() =>
-                                selectedCommitPaths().includes(file().path),
-                              );
-                              return (
-                                <View class="h-7 w-full flex-row items-center gap-2 rounded-md px-1 hover:bg-accent/50">
-                                  <Checkbox
-                                    checked={checked()}
-                                    disabled={commitBusy()}
-                                    onCheckedChange={({ checked: next }) =>
-                                      setCommitFileSelected(file().path, next)
-                                    }
-                                    accessibilityLabel={`Include ${file().path} in commit`}
-                                    testID={`vcs-commit-file-${file().path}`}
-                                  />
-                                  <BaseButton
-                                    disabled={commitBusy()}
-                                    onPress={() => setCommitFileSelected(file().path, !checked())}
-                                    class="flex-1 min-w-0 flex-row items-center gap-1.5"
-                                  >
-                                    <Text
-                                      class="w-3 shrink-0 text-xs font-mono font-semibold"
-                                      classList={vcsStatusClassList(file().status)}
-                                    >
-                                      {vcsStatusLetter(file().status)}
-                                    </Text>
-                                    <Text class="flex-1 min-w-0 truncate text-xs font-mono text-foreground">
-                                      {file().path}
-                                    </Text>
-                                    <If when={file().oldPath !== undefined}>
-                                      <Text
-                                        class="shrink-0 truncate text-xs font-mono text-muted-foreground/70"
-                                        style={{ maxWidth: 88 }}
-                                      >
-                                        {`← ${file().oldPath ?? ""}`}
-                                      </Text>
-                                    </If>
-                                  </BaseButton>
-                                </View>
-                              );
-                            }}
-                          </Each>
-                        </Scroll>
-                        <If when={explicitCommitSelectionEmpty()}>
-                          <Text
-                            class="px-1 text-xs text-amber-700 dark:text-amber-300"
-                            testID="vcs-commit-files-required"
-                          >
-                            Select at least one file to commit.
+                          <UiIcon name="fileCode" class="size-3 shrink-0 tint-muted-foreground" />
+                          <Text class="flex-1 min-w-0 truncate text-xs font-mono font-medium text-foreground">
+                            {resolvedAnnotationLocation(entry())}
                           </Text>
-                        </If>
-                      </If>
-                    </CollapsibleContent>
-                  </Collapsible>
-                </View>
-                <Input
-                  value={commitMessage()}
-                  onChange={({ value }) => commitMessage.set(value)}
-                  onSubmit={() => void runStackedAction()}
-                  placeholder="Commit message"
-                  accessibilityLabel="Commit message"
-                  testID="vcs-commit-input"
-                  class="h-7 w-full min-w-0 text-xs"
-                />
-                <If when={stackedAction() === "commit_push_pr"}>
-                  <View class="flex-row items-center gap-1.5">
-                    <Input
-                      value={prTitle()}
-                      onChange={({ value }) => prTitle.set(value)}
-                      placeholder="PR title (optional)"
-                      accessibilityLabel="Pull request title"
-                      testID="vcs-commit-pr-title"
-                      class="h-7 flex-1 min-w-0 text-xs"
-                    />
-                    <Input
-                      value={prBase()}
-                      onChange={({ value }) => prBase.set(value)}
-                      placeholder="Base branch"
-                      accessibilityLabel="Pull request base branch"
-                      testID="vcs-commit-pr-base"
-                      class="h-7 w-28 shrink-0 font-mono text-xs"
-                    />
-                  </View>
-                </If>
-                <View class="flex-row items-center gap-1.5">
-                  <Select
-                    items={[...STACKED_ACTION_ITEMS]}
-                    value={stackedAction()}
-                    size="sm"
-                    onValueChange={({ value }) => {
-                      if (value !== null) stackedAction.set(value as GitStackedAction);
-                    }}
-                    disabled={commitBusy()}
-                    accessibilityLabel="Git stacked action"
-                    testID="vcs-stacked-action-select"
-                    class="h-6 min-w-[116px] max-w-[172px] text-xs"
-                  />
-                  <View class="flex-1" />
-                  <Button
-                    size="xs"
-                    variant="default"
-                    label={stackedActionLabel(stackedAction(), commitBusy())}
-                    disabled={
-                      commitBusy() ||
-                      commitMessage().trim() === "" ||
-                      explicitCommitSelectionEmpty()
-                    }
-                    onPress={() => void runStackedAction()}
-                    testID="vcs-commit-submit"
-                    class="h-6 px-2.5 text-xs"
-                  >
-                    <If when={commitBusy()}>
-                      <UiIcon name="refresh" motion="spin" class="size-3 shrink-0 tint-primary-foreground" />
-                    </If>
-                  </Button>
-                </View>
-                <If when={hasFeatureSelection()}>
-                  <Button
-                    size="xs"
-                    variant="secondary"
-                    label={stackedActionLabel(stackedAction(), false) + " on new branch"}
-                    disabled={commitBusy() || gitOpBusy() !== null || commitMessage().trim() === "" || explicitCommitSelectionEmpty()}
-                    onPress={() => void runStackedAction(false, undefined, true)}
-                    testID="vcs-commit-feature"
-                    class="h-6 px-2 text-xs"
-                  />
-                </If>
-                <If when={commitBusy()}>
-                  <View class="flex-row items-center gap-2" testID="vcs-stacked-progress">
-                    <UiIcon name="refresh" motion="spin" class="size-3 shrink-0 tint-muted-foreground" />
-                    <Text class="text-xs text-muted-foreground" role="status">{gitProgress()}</Text>
-                    <Text class="text-xs font-mono text-muted-foreground">{`${elapsedSeconds()}s`}</Text>
-                  </View>
-                  <If when={hookLine() !== ""}>
-                    <Text testID="vcs-hook-output" class="text-xs text-muted-foreground font-mono truncate">
-                      {hookLine()}
-                    </Text>
-                  </If>
-                </If>
-                <If when={stackedResult() !== null}>
-                  <Alert
-                    variant={stackedResult()?.ok === false ? "destructive" : "default"}
-                    class={
-                      stackedResult()?.ok === true
-                        ? "border-emerald-500/30 bg-emerald-500/10 px-2 py-1.5"
-                        : "border-red-500/30 bg-red-500/10 px-2 py-1.5"
-                    }
-                    testID="vcs-stacked-result"
-                  >
-                    <AlertDescription class="gap-1">
-                      <If when={retryAction() !== null}>
-                        <Text class="text-xs text-foreground">
-                          {`Committed ${retryAction()?.resume?.commit.slice(0, 10)} on ${retryAction()?.expectedBranch}. Retry without committing again.`}
-                        </Text>
-                        <Button
-                          testID="vcs-stacked-retry"
-                          label={retryAction()?.resume?.step === "push" ? "Retry push" : "Retry PR"}
-                          size="xs"
+                        </BaseButton>
+                        <Badge
                           variant="secondary"
-                          disabled={commitBusy() || currentBranch() !== retryAction()?.expectedBranch}
-                          onPress={() => void runStackedAction(true)}
-                          class="h-6 self-start px-2 text-xs"
+                          label={`${entry().annotation.side} · ${
+                            entry().lines.length > 1
+                              ? entry().rangeLabel
+                              : entry().annotation.lineKind === "add"
+                                ? "added"
+                                : entry().annotation.lineKind === "del"
+                                  ? "deleted"
+                                  : "context"
+                          }`}
+                          class="h-4 shrink-0 px-1.5 text-[10px] font-normal"
                         />
-                      </If>
-                      <Each of={stackedResult()?.steps ?? []} key="index">
-                        {(step) => (
-                          <View class="flex-row items-start gap-1.5">
-                            <UiIcon
-                              name={step().ok ? "check" : "x"}
-                              class={`mt-0.5 size-3 shrink-0 ${
-                                step().ok
-                                  ? "tint-emerald-600 dark:tint-emerald-400"
-                                  : "tint-red-600 dark:tint-red-400"
-                              }`}
-                            />
-                            <Text class="flex-1 min-w-0 text-xs text-foreground select-text">
-                              {`${stackedStepLabel(step().step)}: ${
-                                step().ok
-                                  ? sanitizeGitMessage(step().summary)
-                                  : classifyGitErrorMessage(
-                                      step().errorKind,
-                                      step().stderr || step().summary,
-                                    )
-                              }`}
-                            </Text>
-                          </View>
-                        )}
-                      </Each>
-                      <If when={stackedResult()?.ok === false && (stackedResult()?.steps.length ?? 0) === 0}>
-                        <Text class="text-xs text-red-700 dark:text-red-300 select-text">
-                          {classifyGitErrorMessage(
-                            stackedResult()?.errorKind,
-                            stackedResult()?.error,
-                          )}
-                        </Text>
-                      </If>
-                      <If when={stackedResult()?.pullRequest !== undefined}>
-                        <Text class="text-xs font-mono text-emerald-700 dark:text-emerald-300 select-text">
-                          {`PR #${stackedResult()?.pullRequest?.number ?? ""} — ${stackedResult()?.pullRequest?.title ?? ""}`}
-                        </Text>
-                      </If>
-                    </AlertDescription>
-                  </Alert>
-                </If>
-              </CardContent>
-            </Card>
-          </If>
-
-          <View class="gap-0.5">
-            <View class="flex-row items-center gap-2 px-1">
-              <Text class="flex-1 text-xs font-medium text-muted-foreground">
-                {`Checkpoints (${checkpoints().length})`}
-              </Text>
-              <If when={rollbackGate() !== null}>
-                <Badge
-                  variant="outline"
-                  label={rollbackGate()?.badge ?? ""}
-                  testID="checkpoints-status-badge"
-                  class="h-4 border-amber-500/30 bg-amber-500/10 px-1.5 text-[10px] text-amber-700 dark:text-amber-300"
-                />
-              </If>
-            </View>
-            <If when={rollbackSuccess() !== null}>
-              <View class="px-1 pt-0.5" testID="checkpoint-rollback-success">
-                <UiErrorBanner tone="success" message={rollbackSuccess()} />
-              </View>
-            </If>
-            <If when={checkpoints().length === 0}>
-              <Text class="px-1 text-xs text-muted-foreground/70">
-                No checkpoints captured yet.
-              </Text>
-            </If>
-            <Each of={checkpoints()} key={(checkpoint) => checkpoint.id}>
-              {(checkpoint) => {
-                const meta = computed(() => checkpointStatusMeta(checkpoint().status));
-                const busy = computed(() => rollingBackId() === checkpoint().id);
-                const blockReason = computed(() =>
-                  checkpointRollbackBlockReason(
-                    checkpoint(),
-                    rollbackThreadReason(),
-                    rollingBackId(),
-                  ),
-                );
-                const rollbackDisabled = computed(() => busy() || blockReason() !== null);
-                const helperReason = computed(() => {
-                  if (busy()) return null;
-                  return blockReason();
-                });
-                return (
-                  <View class="gap-0.5 rounded-md px-1 py-1 hover:bg-accent/40">
-                    <View class="flex-row items-center gap-2">
-                      <View
-                        class="size-1.5 shrink-0 rounded-full"
-                        classList={{
-                          "bg-emerald-500": checkpoint().status === "captured",
-                          "bg-amber-500": checkpoint().status === "pending",
-                          "bg-red-500": checkpoint().status === "failed",
-                        }}
-                      />
-                      <Text class="flex-1 min-w-0 truncate text-xs font-mono text-foreground">
-                        {checkpoint().gitRef}
-                      </Text>
-                      <Text class="shrink-0 text-[11px] text-muted-foreground/60">
-                        {formatClock(checkpoint().createdAt)}
-                      </Text>
-                      <UiIconButton
-                        icon="rotateCcw"
-                        size="xs"
-                        accessibilityLabel={
-                          blockReason() !== null
-                            ? `Rollback checkpoint ${checkpoint().gitRef} disabled: ${blockReason()}`
-                            : `Rollback checkpoint ${checkpoint().gitRef}`
-                        }
-                        disabled={rollbackDisabled()}
-                        onPress={() => requestRollback(checkpoint())}
-                        testID={`checkpoint-rollback-${checkpoint().id}`}
-                      />
-                    </View>
-                    <Text class="pl-3.5 text-[11px] text-muted-foreground/70">
-                      {`${meta().label} · Run ${checkpoint().runId}`}
-                    </Text>
-                    <If when={checkpoint().error !== undefined}>
-                      <Text class="pl-3.5 text-xs text-red-700 dark:text-red-300 select-text">
-                        {checkpoint().error}
-                      </Text>
-                    </If>
-                    <If when={busy()}>
-                      <View class="flex-row items-center gap-1.5 pl-3.5">
-                        <Spinner class="size-3 text-muted-foreground" />
-                        <Text class="text-xs text-muted-foreground/70">Rolling back…</Text>
+                        <UiIconButton
+                          icon="trash"
+                          size="xs"
+                          tone="danger"
+                          accessibilityLabel={`Delete review comment on ${reviewLocationLabel({
+                            filePath: entry().annotation.filePath,
+                            lineNumber: entry().startLineNumber,
+                            endLineNumber: entry().lineNumber,
+                            repositoryName: entry().annotation.repositoryName,
+                            repositoryRelativePath:
+                              entry().annotation.repositoryRelativePath,
+                          })}`}
+                          onPress={() => removeAnnotation(entry().annotation.id)}
+                          testID={`vcs-review-annotation-delete-${entry().annotation.id}`}
+                        />
                       </View>
-                    </If>
-                    <If when={helperReason() !== null}>
-                      <Text
-                        class="pl-3.5 text-[11px] text-muted-foreground/60"
-                        testID={`checkpoint-rollback-reason-${checkpoint().id}`}
-                      >
-                        {helperReason() ?? ""}
-                      </Text>
-                    </If>
-                  </View>
-                );
-              }}
-            </Each>
+                      <If when={entry().annotation.comment !== ""}>
+                        <Text class="text-xs text-foreground select-text">
+                          {entry().annotation.comment}
+                        </Text>
+                      </If>
+                    </View>
+                  )}
+                </Each>
+              </Scroll>
+            </If>
           </View>
-        </Scroll>
+        </If>
       </If>
-
       <Dialog
         open={pendingPush() !== null}
         accessibilityLabel="Confirm default branch action"
