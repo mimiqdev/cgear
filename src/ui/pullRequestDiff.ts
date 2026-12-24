@@ -240,3 +240,96 @@ export function buildCombinedPullRequestPatch(files: readonly PullRequestDiffFil
   if (files.length === 0) return "";
   return `${files.map(formatSinglePullRequestFilePatch).join("\n")}\n`;
 }
+
+export interface PrDiffTreeNode {
+  readonly id: string;
+  readonly label: string;
+  readonly kind: "dir" | "file";
+  readonly file?: PullRequestDiffFile;
+  readonly children?: readonly PrDiffTreeNode[];
+}
+
+export interface BuiltPrDiffTree {
+  readonly items: readonly PrDiffTreeNode[];
+  readonly dirIds: readonly string[];
+}
+
+interface MutableDirNode {
+  name: string;
+  fullPath: string;
+  dirs: Map<string, MutableDirNode>;
+  files: { name: string; file: PullRequestDiffFile }[];
+}
+
+export function buildPrDiffTree(files: readonly PullRequestDiffFile[]): BuiltPrDiffTree {
+  const root: MutableDirNode = {
+    name: "",
+    fullPath: "",
+    dirs: new Map(),
+    files: [],
+  };
+
+  for (const file of files) {
+    const parts = file.path.split("/").filter((segment) => segment.length > 0);
+    if (parts.length === 0) continue;
+    let cursor = root;
+    for (let i = 0; i < parts.length - 1; i++) {
+      const part = parts[i]!;
+      let next = cursor.dirs.get(part);
+      if (next === undefined) {
+        next = {
+          name: part,
+          fullPath: cursor.fullPath ? `${cursor.fullPath}/${part}` : part,
+          dirs: new Map(),
+          files: [],
+        };
+        cursor.dirs.set(part, next);
+      }
+      cursor = next;
+    }
+    cursor.files.push({ name: parts[parts.length - 1]!, file });
+  }
+
+  const dirIds: string[] = [];
+
+  const finalize = (dir: MutableDirNode): PrDiffTreeNode[] => {
+    const sortedDirs = Array.from(dir.dirs.values()).sort((a, b) => a.name.localeCompare(b.name));
+    const sortedFiles = dir.files.slice().sort((a, b) => a.name.localeCompare(b.name));
+    const nodes: PrDiffTreeNode[] = [];
+
+    for (const childDir of sortedDirs) {
+      // Flatten single-child directory chains (matches T3 DiffFileTree flattenEmptyDirectories).
+      let current = childDir;
+      let label = childDir.name;
+      while (current.dirs.size === 1 && current.files.length === 0) {
+        const onlyChild = current.dirs.values().next().value!;
+        label = `${label}/${onlyChild.name}`;
+        current = onlyChild;
+      }
+      const id = `dir:${current.fullPath}`;
+      dirIds.push(id);
+      nodes.push({
+        id,
+        label,
+        kind: "dir",
+        children: finalize(current),
+      });
+    }
+
+    for (const entry of sortedFiles) {
+      nodes.push({
+        id: `file:${entry.file.path}`,
+        label: entry.name,
+        kind: "file",
+        file: entry.file,
+      });
+    }
+
+    return nodes;
+  };
+
+  return {
+    items: finalize(root),
+    dirIds,
+  };
+}

@@ -1991,7 +1991,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                 </If>
 
                 <If when={effectiveMainTab() === "code"}>
-                  <View class="flex-1 min-h-0 flex-col px-3 py-2">
+                  <View class="flex-1 min-h-0 flex-col">
                     <PullRequestCodeTab
                       registry={props.registry}
                       pr={pr()}

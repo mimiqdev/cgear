@@ -3,6 +3,7 @@ import { expect, test } from "nsh/test";
 import type { PullRequestDiffFile } from "../contracts";
 import {
   buildCombinedPullRequestPatch,
+  buildPrDiffTree,
   filterDiffFiles,
   formatDiffFileStatus,
   parseUnifiedPatch,
@@ -237,4 +238,24 @@ test("buildCombinedPullRequestPatch combines multi-file hunks, renames, and omit
     },
   ]);
   expect(repaired).toContain("@@ -1,3 +1,4 @@ fn main()\n fn main() {");
+});
+
+test("buildPrDiffTree flattens single-child directory chains and sorts directories before files", () => {
+  const tree = buildPrDiffTree([
+    { path: "README.md", status: "modified", additions: 1, deletions: 0 },
+    { path: "src/ui/PullRequestPanel.tsx", status: "modified", additions: 20, deletions: 5 },
+    { path: "src/ui/PullRequestCodeTab.tsx", status: "added", additions: 80, deletions: 0 },
+    { path: "crates/cgear-server/src/main.rs", status: "modified", additions: 3, deletions: 1 },
+  ]);
+
+  expect(tree.dirIds).toEqual(["dir:crates/cgear-server/src", "dir:src/ui"]);
+  expect(tree.items.map((node) => `${node.kind}:${node.label}`)).toEqual([
+    "dir:crates/cgear-server/src",
+    "dir:src/ui",
+    "file:README.md",
+  ]);
+  expect(tree.items[1]!.children?.map((node) => node.label)).toEqual([
+    "PullRequestCodeTab.tsx",
+    "PullRequestPanel.tsx",
+  ]);
 });
