@@ -1459,32 +1459,17 @@ pub(crate) async fn get_file_entries(
     Ok(Json(result))
 }
 
+#[path = "project_scripts.rs"]
+pub(crate) mod project_scripts;
+
 pub(crate) async fn get_project_scripts(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(thread_id): Path<String>,
 ) -> ApiResult<ProjectScriptsSnapshot> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let tid = ThreadId::new(thread_id);
-    let root = resolve_thread_workspace_root(&state, &tid)?;
-    let settings = {
-        let db = state.db();
-        let thread = ProjectionStore::get_thread_shell(db.connection(), &tid)
-            .map_err(|err| ApiError::internal(err.to_string()))?
-            .ok_or_else(|| ApiError::not_found("Thread not found"))?;
-        SettingsStore::get_project_scripts(db.connection(), &thread.project_id)
-            .map_err(|err| ApiError::internal(err.to_string()))?
-    };
-    let mut snapshot =
-        tokio::task::spawn_blocking(move || filesystem::discover_project_scripts(root))
-            .await
-            .map_err(|err| ApiError::internal(err.to_string()))?
-            .map_err(|err| map_workspace_err("fs_error", err))?;
-    snapshot.revision = settings.revision;
-    let overrides: std::collections::HashSet<_> = settings.scripts.iter()
-        .map(|script| script.name.to_lowercase()).collect();
-    snapshot.scripts.retain(|entry| !overrides.contains(&entry.name.to_lowercase()));
-    snapshot.scripts.splice(..0, settings.scripts);
+    let snapshot =
+        project_scripts::load_project_scripts(&state, &ThreadId::new(thread_id)).await?;
     Ok(Json(snapshot))
 }
 
