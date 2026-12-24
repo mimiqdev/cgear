@@ -56,9 +56,11 @@ export interface AssistantCitationCommentEditorProps {
   onOpenChange: (open: boolean) => void;
   onSave: (comment: string) => void;
   onSaveAndSend?: (comment: string) => void;
+  onCancel?: () => void;
   onRestoreFocus?: () => void;
   mode?: "dialog" | "popover";
   anchor?: ViewRef | null;
+  anchorBounds?: Bounds | null;
   trigger?: JSX.Element;
   placement?: Placement;
   align?: Align;
@@ -93,11 +95,42 @@ export function AssistantCitationCommentEditor(props: AssistantCitationCommentEd
   );
   const excerpt = computed(() => assistantCitationExcerptPreview(props.citation.text, 180));
   const isPopover = computed(() => props.mode === "popover");
+  const useBoundsOverlay = computed(
+    () =>
+      isPopover() &&
+      props.open &&
+      props.anchorBounds !== undefined &&
+      props.anchorBounds !== null,
+  );
+
+  const handleOutsidePress = () => {
+    if (assistantCitationCommentChanged(draft(), props.citation.comment)) {
+      if (validation().valid) {
+        props.onSave(draft());
+        finishClose();
+      } else {
+        confirmingDiscard.set(true);
+      }
+      return;
+    }
+    finishClose();
+  };
 
   const finishClose = () => {
     confirmingDiscard.set(false);
     props.onOpenChange(false);
     props.onRestoreFocus?.();
+  };
+
+  const finishCancel = () => {
+    confirmingDiscard.set(false);
+    if (props.onCancel !== undefined) {
+      props.onCancel();
+      props.onRestoreFocus?.();
+    } else {
+      props.onOpenChange(false);
+      props.onRestoreFocus?.();
+    }
   };
 
   const requestCancel = () => {
@@ -109,12 +142,12 @@ export function AssistantCitationCommentEditor(props: AssistantCitationCommentEd
       confirmingDiscard.set(true);
       return;
     }
-    finishClose();
+    finishCancel();
   };
 
   const discardChanges = () => {
     draft.set(props.citation.comment ?? "");
-    finishClose();
+    finishCancel();
   };
 
   const keepEditing = () => {
@@ -312,7 +345,7 @@ export function AssistantCitationCommentEditor(props: AssistantCitationCommentEd
     <>
       <If when={isPopover()}>
         <Popover
-          open={props.open}
+          open={props.open && !useBoundsOverlay()}
           anchor={props.anchor}
           trigger={props.trigger}
           placement={props.placement ?? "top"}
@@ -331,22 +364,31 @@ export function AssistantCitationCommentEditor(props: AssistantCitationCommentEd
               requestCancel();
               return;
             }
-            if (assistantCitationCommentChanged(draft(), props.citation.comment)) {
-              if (validation().valid) {
-                props.onSave(draft());
-                finishClose();
-              } else {
-                confirmingDiscard.set(true);
-              }
-              return;
-            }
-            finishClose();
+            handleOutsidePress();
           }}
           testID="citation-comment-popover"
           popupClass="w-80 max-w-sm rounded-lg border border-border bg-popover p-2.5 text-popover-foreground shadow-lg"
         >
           {renderEditorBody(true)}
         </Popover>
+        <If when={useBoundsOverlay()}>
+          <Overlay
+            anchor={props.anchorBounds!}
+            placement="bottom"
+            align="start"
+            offset={6}
+            margin={8}
+            onPressOutside={handleOutsidePress}
+            onCancel={requestCancel}
+          >
+            <View
+              testID="citation-comment-overlay"
+              class="w-80 max-w-sm rounded-lg border border-border bg-popover p-2.5 text-popover-foreground shadow-lg"
+            >
+              {renderEditorBody(true)}
+            </View>
+          </Overlay>
+        </If>
       </If>
       <If when={!isPopover()}>
         <Dialog
@@ -372,10 +414,12 @@ export interface AssistantCitationChipProps {
   citation: AssistantCitation;
   sourceStatus?: AssistantCitationSourceStatus;
   editorOpen: boolean;
+  editorAnchorBounds?: Bounds | null;
   onEditorOpenChange: (open: boolean) => void;
   onJumpToSource: (citation: AssistantCitation) => void;
   onSaveComment: (comment: string) => void;
   onSaveAndSendComment?: (comment: string) => void;
+  onCancelComment?: () => void;
   onCopyCitation?: (text: string) => Promise<unknown> | null | void;
   onRemove: () => void;
   onRestoreFocus?: () => void;
@@ -469,6 +513,7 @@ export function AssistantCitationChip(props: AssistantCitationChipProps) {
       <AssistantCitationCommentEditor
         mode="popover"
         anchor={chipRef()}
+        anchorBounds={props.editorAnchorBounds}
         placement="top"
         align="end"
         citation={props.citation}
@@ -476,19 +521,20 @@ export function AssistantCitationChip(props: AssistantCitationChipProps) {
         onOpenChange={props.onEditorOpenChange}
         onSave={props.onSaveComment}
         onSaveAndSend={props.onSaveAndSendComment}
+        onCancel={props.onCancelComment}
         onRestoreFocus={props.onRestoreFocus}
         trigger={
           <Tooltip
             side="top"
             delayDuration={400}
             trigger={
-              <UiIconButton
-                icon="pencil"
-                size="xs"
+              <Button
                 accessibilityLabel={hasComment() ? "Edit citation comment" : "Add comment to citation"}
-                onPress={() => props.onEditorOpenChange(!props.editorOpen)}
                 testID="citation-chip-edit-comment"
-              />
+                class="size-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent/80 active:opacity-80"
+              >
+                <UiIcon name="pencil" class="size-3 shrink-0 tint-muted-foreground" />
+              </Button>
             }
           >
             <TooltipContent text={hasComment() ? "Edit comment" : "Add comment"} />
@@ -536,6 +582,8 @@ export interface PendingAssistantCitationsBarProps {
   citations: readonly AssistantCitation[];
   sourceStatuses?: Record<string, AssistantCitationSourceStatus>;
   activeEditorIndex?: number | null;
+  activeEditorAnchorBounds?: Bounds | null;
+  removeOnCancelIndex?: number | null;
   onActiveEditorIndexChange?: (index: number | null) => void;
   onJumpToSource: (citation: AssistantCitation) => void;
   onSaveComment: (index: number, comment: string) => void;
@@ -575,12 +623,23 @@ export function PendingAssistantCitationsBar(props: PendingAssistantCitationsBar
                 citation={citation()}
                 sourceStatus={props.sourceStatuses?.[serializeAssistantCitation(citation())]}
                 editorOpen={openIndex() === idx()}
+                editorAnchorBounds={
+                  openIndex() === idx() ? props.activeEditorAnchorBounds ?? null : null
+                }
                 onEditorOpenChange={(open) => setOpenIndex(open ? idx() : null)}
                 onJumpToSource={props.onJumpToSource}
                 onSaveComment={(comment) => props.onSaveComment(idx(), comment)}
                 onSaveAndSendComment={
                   props.onSaveAndSendComment !== undefined
                     ? (comment) => props.onSaveAndSendComment?.(idx(), comment)
+                    : undefined
+                }
+                onCancelComment={
+                  props.removeOnCancelIndex === idx()
+                    ? () => {
+                        if (openIndex() === idx()) setOpenIndex(null);
+                        props.onRemove(idx());
+                      }
                     : undefined
                 }
                 onCopyCitation={props.onCopyCitation}

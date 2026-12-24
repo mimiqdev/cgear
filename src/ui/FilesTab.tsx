@@ -3319,8 +3319,8 @@ export function FilesTab(props: FilesTabProps) {
         {(snap) => (
           <Overlay
             anchor={snap().pageBounds}
-            placement="top"
-            align="start"
+            placement="bottom"
+            align="end"
             offset={6}
             margin={8}
             onPressOutside={dismissFloatingSelection}
