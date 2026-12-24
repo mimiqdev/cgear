@@ -1809,12 +1809,44 @@ async fn explicit_task_folder_isolated_replay_and_handoff_boundaries() -> Result
                 rollback_to_checkpoint,
             };
             let (before, _) = capture_checkpoint(root, &tid, &RunId::generate())?;
+            let api = format!("{}/api/threads/{tid}", srv.base_url);
             for repo in ["packages/api", "web"] {
-                std::fs::write(
-                    root.join(repo).join("README.md"),
-                    format!("edited {repo}\n"),
-                )?;
+                let path = format!("{repo}/README.md");
+                let file: Value = client
+                    .get(&format!("{api}/files/read?path={path}"))
+                    .bearer_auth(&srv.admin_token)
+                    .send().await?.error_for_status()?.json()?;
+                assert_eq!(file["content"], "hello world\n");
+                let saved: Value = client
+                    .post(&format!("{api}/files/write"))
+                    .bearer_auth(&srv.admin_token)
+                    .json(&json!({
+                        "path": path, "content": format!("edited {repo}\n"),
+                        "ifRevisions": [file["sha256"]]
+                    }))
+                    .send().await?.error_for_status()?.json()?;
+                assert_eq!(saved["conflict"], false, "{saved}");
             }
+            // Test both edited files from the task shell, independent of the host cwd.
+            let shell: cgear_contracts::TerminalSessionInfo = client
+                .post(&format!("{api}/terminals"))
+                .bearer_auth(&srv.admin_token)
+                .json(&json!({"cols":80,"rows":24,"shell":"/bin/sh"}))
+                .send().await?.error_for_status()?.json()?;
+            let manager = &srv.state.pty_manager;
+            manager.write_input(&shell.id, shell.id.as_str(),
+                "grep -Fxq 'edited packages/api' packages/api/README.md && grep -Fxq 'edited web' web/README.md; exit $?\r")?;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let (session, _) = manager.attach(&shell.id, None, 1024)?;
+                    if !session.running {
+                        assert_eq!(session.exit_code, Some(0), "{}", session.data);
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await??;
+            manager.close_session(&shell.id, shell.id.as_str())?;
             let (after, _) = capture_checkpoint(root, &tid, &RunId::generate())?;
             let (_, truncated, diffs) =
                 diff_thread_repositories(root, &tid, Some(&before), &after, &before, false)?;
@@ -1825,6 +1857,19 @@ async fn explicit_task_folder_isolated_replay_and_handoff_boundaries() -> Result
                     |d| d.relative_path == repo && d.diff.contains(&format!("+edited {repo}"))
                 ));
             }
+            // Removing the last member's ref must prevent even the first write.
+            let web = root.join("web");
+            let original = run_git(&web, &["rev-parse", &before]);
+            run_git(&web, &["update-ref", "-d", &before, &original]);
+            let blocked = check_rollback_safety(root, &before)?;
+            assert!(!blocked.safe, "{blocked:?}");
+            assert!(blocked.reason.as_deref().unwrap_or_default().contains("web"), "{blocked:?}");
+            assert!(rollback_to_checkpoint(root, &before).is_err());
+            for repo in ["packages/api", "web"] {
+                assert_eq!(std::fs::read_to_string(root.join(repo).join("README.md"))?,
+                    format!("edited {repo}\n"));
+            }
+            run_git(&web, &["update-ref", &before, &original]);
             let safety = check_rollback_safety(root, &before)?;
             assert!(safety.safe, "{safety:?}");
             rollback_to_checkpoint(root, &before)?;
@@ -1838,6 +1883,11 @@ async fn explicit_task_folder_isolated_replay_and_handoff_boundaries() -> Result
                 std::fs::read_to_string(a.join("README.md"))?,
                 "private local edit"
             );
+            assert_eq!(std::fs::read_to_string(b.join("README.md"))?, "hello world\n");
+            for (source, head) in [(&a, &api_head), (&b, &web_head)] {
+                assert_eq!(&run_git(source, &["rev-parse", "HEAD"]), head);
+                assert_eq!(run_git(source, &["symbolic-ref", "--short", "HEAD"]), "main");
+            }
             create_project(&client, &srv, &root.join("web"), "Nested owner").await?;
             let term: cgear_contracts::TerminalSessionInfo = client
                 .post(&format!("{}/api/threads/{tid}/terminals", srv.base_url))

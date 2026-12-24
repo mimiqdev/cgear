@@ -58,3 +58,11 @@
 ## 2026-12-24 多仓命名
 
 [新分支名](a63-batch1.md) 同时作用于 Git 根和选中的子仓库。普通容器自身不建分支。回收前只读检查使用工作区记录的分支名，继续核对线程目录、仓库归属和工作树回链。自动命名仍是默认行为。
+
+## 2026-12-24 阶段 4 多仓编辑、测试与回退联测
+
+对照 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 `apps/server/src/orchestration-v2/CheckpointService.ts` 1007–1030。上游禁用 HEAD 回退并逆序恢复失败前的快照。本次在 C-Gear 的两个真实链接工作树中演练缺失引用时的写前拒绝，执行中失败另见[多仓恢复](a64-recovery.md)。
+
+`cargo test --offline -p cgear-server --test peer_handoff_integration explicit_task_folder -- --test-threads=1` 通过。一个用例分别以普通容器和 Git 根目录创建任务，使用回环 HTTP 读取两个同名文件并按各自 SHA 写入。通过 HTTP 新建 /bin/sh 终端，在真实 PTY 检查两个相对路径的内容并断言退出码为零。分仓补丁必须同时包含两处修改。移除 web 仓库的目标检查点引用后，预检指出 web，执行回退也被拒绝，两个文件均保留修改。补回原引用后回退成功。原检出的 main、HEAD、未提交修改和另一仓的干净文件均保持原样。
+
+本次通过 PTY 管理器发送命令，比较和回退调用工作区函数。尚未在单次 Chromium 会话中串联全部步骤，也没有向外部托管平台推送测试仓库。
