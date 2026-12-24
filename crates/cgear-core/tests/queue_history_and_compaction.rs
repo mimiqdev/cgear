@@ -1248,6 +1248,7 @@ fn database_init_adds_resilience_columns_to_existing_schema() {
     };
     assert!(has_col("runs", "queue_order"));
     assert!(has_col("threads", "queue_held"));
+    assert!(has_col("threads", "limit_recovery_json"));
     assert!(has_col("delegated_tasks", "wake_policy"));
     assert!(has_col("delegated_tasks", "observed_by_parent_run_id"));
     assert!(has_col("scheduled_tasks", "thread_strategy"));

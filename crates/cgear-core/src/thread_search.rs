@@ -1627,6 +1627,7 @@ mod tests {
                         handoff: None,
                         goal: None,
                         queue_held: false,
+                        limit_recovery: None,
                     },
                 )?;
                 crate::ProjectionStore::upsert_turn_item(

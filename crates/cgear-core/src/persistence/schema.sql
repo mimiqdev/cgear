@@ -49,7 +49,8 @@ CREATE TABLE IF NOT EXISTS threads (
     handoff_json TEXT,
     pinned_at TEXT,
     goal_json TEXT,
-    queue_held INTEGER NOT NULL DEFAULT 0
+    queue_held INTEGER NOT NULL DEFAULT 0,
+    limit_recovery_json TEXT
 );
 
 CREATE TABLE IF NOT EXISTS thread_settlements (

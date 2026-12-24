@@ -1505,6 +1505,32 @@ impl ProviderSessionManager {
         Ok(())
     }
 
+    pub async fn force_stop_session(
+        &self,
+        thread_id: &ThreadId,
+        session_id: &SessionId,
+    ) -> Result<()> {
+        let removed = {
+            let mut map = self.sessions.lock().await;
+            match map.get(thread_id) {
+                Some(s) if &s.session_id == session_id => map.remove(thread_id),
+                _ => None,
+            }
+        };
+        if let Some(active) = removed {
+            // Abort the event ingestor immediately so stale provider frames cannot race in.
+            active.ingestor.abort();
+            // Hard-close with a short bound instead of waiting for a soft interrupt grace window.
+            let _ = tokio::time::timeout(
+                Duration::from_millis(250),
+                active.adapter.close_session(&active.session_id),
+            )
+            .await;
+        }
+        mark_session_stopped(&self.orchestrator, session_id);
+        Ok(())
+    }
+
     pub async fn shutdown_all(&self) {
         let entries: Vec<ActiveSession> = {
             let mut map = self.sessions.lock().await;
@@ -2035,7 +2061,7 @@ impl EffectWorker {
             EffectLane::Control,
             EffectLane::Notification,
         ];
-        let mut lane_handles = Vec::with_capacity(lanes.len());
+        let mut lane_handles = Vec::with_capacity(lanes.len() + 1);
         for lane in lanes {
             let worker_id = format!("worker_{lane:?}_{}", Uuid::new_v4());
             let orch = orchestrator.clone();
@@ -2048,6 +2074,12 @@ impl EffectWorker {
                 run_lane_loop(lane, worker_id, orch, reg, sm, busy, rx).await;
             }));
         }
+
+        let recovery_orch = orchestrator.clone();
+        let recovery_rx = shutdown_rx.clone();
+        lane_handles.push(tokio::spawn(async move {
+            run_limit_recovery_loop(recovery_orch, recovery_rx).await;
+        }));
 
         Self {
             shutdown_tx,
@@ -2751,6 +2783,13 @@ async fn execute_effect(
             session_id,
             thread_id,
         } => session_manager.close_session(thread_id, session_id).await.map(|_| EffectOutcome::Completed),
+        OutboxEffect::ForceStopSession {
+            session_id,
+            thread_id,
+        } => session_manager
+            .force_stop_session(thread_id, session_id)
+            .await
+            .map(|_| EffectOutcome::Completed),
         OutboxEffect::DeliverDelegatedResult {
             parent_thread_id,
             task_id,
@@ -3037,6 +3076,7 @@ pub(crate) fn is_usage_limit_retry_eligible(
         return Ok(false);
     };
     if thread.archived_at.is_some()
+        || thread.settled_override == Some(cgear_contracts::SettlementOverride::Settled)
         || is_handoff_locked(&thread)
         || thread.queue_held
         || thread.active_run_id.is_some()
@@ -3099,6 +3139,31 @@ pub(crate) fn is_usage_limit_retry_eligible(
     Ok(true)
 }
 
+const LIMIT_RECOVERY_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+async fn run_limit_recovery_loop(
+    orchestrator: Orchestrator,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let now = IsoDateTime::now();
+        if let Err(err) = orchestrator.process_due_limit_recoveries(&now).await {
+            warn!(error = %err, "failed to process due usage-limit recoveries");
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(LIMIT_RECOVERY_POLL_INTERVAL) => {}
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 fn maybe_schedule_usage_limit_retry(
     orchestrator: Orchestrator,
     thread_id: ThreadId,
@@ -3117,6 +3182,13 @@ fn maybe_schedule_usage_limit_retry(
         let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
             return Ok(InternalWrite::default());
         };
+        if thread
+            .limit_recovery
+            .as_ref()
+            .is_some_and(|r| r.failed_run_id == failed_run_id)
+        {
+            return Ok(InternalWrite::default());
+        }
         let items = ProjectionStore::list_context_items(tx, &thread_id)?;
         let already_scheduled_for_run = items.iter().any(|item| {
             matches!(
@@ -3143,6 +3215,16 @@ fn maybe_schedule_usage_limit_retry(
             return Ok(InternalWrite::default());
         }
         let now = IsoDateTime::now();
+        let resume_at = IsoDateTime::new(
+            (chrono::Utc::now() + chrono::Duration::seconds(retry_secs as i64))
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        );
+        thread.limit_recovery = Some(cgear_contracts::LimitRecoveryState {
+            failed_run_id: failed_run_id.clone(),
+            resume_at,
+            retry_count: retry_count.saturating_add(1),
+            reason: message.clone(),
+        });
         let note = TurnItem::SystemNote {
             id: TurnItemId::generate(),
             thread_id: thread_id.clone(),
@@ -3154,6 +3236,7 @@ fn maybe_schedule_usage_limit_retry(
         ProjectionStore::upsert_turn_item(tx, &note)?;
         thread.item_count = ProjectionStore::count_turn_items(tx, &thread_id)?;
         thread.updated_at = now;
+        ProjectionStore::upsert_thread(tx, &thread)?;
         Ok(InternalWrite {
             events: vec![
                 PendingEvent {
@@ -3171,42 +3254,12 @@ fn maybe_schedule_usage_limit_retry(
         })
     });
 
-    match recorded {
-        Ok(events) if !events.is_empty() => {
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(retry_secs)).await;
-                match orchestrator
-                    .resume_after_usage_limit(thread_id.clone(), &failed_run_id)
-                    .await
-                {
-                    Ok(receipt) if receipt.status == CommandReceiptStatus::Rejected => {
-                        debug!(
-                            thread_id = %thread_id,
-                            run_id = %failed_run_id,
-                            error = receipt.error.as_deref().unwrap_or("rejected"),
-                            "skipped usage-limit automatic continuation"
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        warn!(
-                            thread_id = %thread_id,
-                            run_id = %failed_run_id,
-                            error = %err,
-                            "failed to dispatch usage-limit automatic continuation"
-                        );
-                    }
-                }
-            });
-        }
-        Ok(_) => {}
-        Err(err) => {
-            warn!(
-                thread_id = %thread_id,
-                run_id = %failed_run_id,
-                error = %err,
-                "failed to record usage-limit retry note"
-            );
-        }
+    if let Err(err) = recorded {
+        warn!(
+            thread_id = %thread_id,
+            run_id = %failed_run_id,
+            error = %err,
+            "failed to persist usage-limit recovery state"
+        );
     }
 }

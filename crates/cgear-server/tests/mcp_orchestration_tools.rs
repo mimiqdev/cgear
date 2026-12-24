@@ -490,6 +490,9 @@ async fn mcp_exposure_tool_search_budget_and_tool_call_ergonomics() {
         "cgear_thread_transfer",
         "cgear_thread_handoff",
         "cgear_environment_links",
+        "cgear_thread_force_stop",
+        "cgear_thread_wait",
+        "cgear_background_wait",
         "cgear_project_list",
         "cgear_project_read",
         "cgear_worktree_list",
@@ -921,6 +924,285 @@ async fn mcp_queue_thread_peer_project_and_worktree_tools() {
     assert_eq!(wt_status["isError"], false, "{wt_status}");
     assert_eq!(wt_status["structuredContent"]["branch"], "main");
     assert_eq!(wt_status["structuredContent"]["attached"], false);
+
+    worker_handle.abort();
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn mcp_force_stop_thread_wait_and_background_wait_tools() {
+    let dir = TempDir::new("cgear-mcp-wait-force-stop");
+    let repo_dir = dir.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    init_git_repo(&repo_dir);
+    let (addr, orch, mock_state, project_id, parent_thread_id, token, server_handle, worker_handle) =
+        setup_server(&dir, &repo_dir).await;
+
+    // Create a child thread with an already-settled run to verify immediate cgear_thread_wait return.
+    let target_thread_id = ThreadId::generate();
+    assert_eq!(
+        orch.dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: target_thread_id.clone(),
+            project_id: project_id.clone(),
+            title: "Wait Target".to_owned(),
+            model_selection: ModelSelection {
+                instance_id: ProviderInstanceId::new("pi"),
+                model: "mock-model".to_owned(),
+                options: Vec::new(),
+            },
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: None,
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: None,
+            link_origin: None,
+        })
+        .await
+        .expect("create target thread")
+        .status,
+        CommandReceiptStatus::Accepted
+    );
+
+    let settled_run_id = RunId::generate();
+    assert_eq!(
+        orch.dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: target_thread_id.clone(),
+            run_id: settled_run_id.clone(),
+            text: "quick answer".to_owned(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: None,
+            queue_if_running: false,
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("send settled run")
+        .status,
+        CommandReceiptStatus::Accepted
+    );
+    orch.ingest_provider_event(ProviderEvent::TextDelta {
+        thread_id: target_thread_id.clone(),
+        run_id: settled_run_id.clone(),
+        item_id: cgear_contracts::TurnItemId::generate(),
+        delta: "final settled answer".to_owned(),
+    })
+    .await
+    .expect("emit settled text");
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: target_thread_id.clone(),
+        run_id: settled_run_id.clone(),
+        native_turn_id: None,
+        summary: Some("final settled answer".to_owned()),
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .expect("settle run");
+
+    // Immediate return on already-settled run.
+    let immediate = tool_call(
+        addr,
+        &token,
+        50,
+        "cgear_thread_wait",
+        json!({ "threadId": target_thread_id, "runId": settled_run_id, "timeoutMs": 5000 }),
+    )
+    .await;
+    assert_eq!(immediate["isError"], false, "{immediate}");
+    assert_eq!(immediate["structuredContent"]["settled"], true);
+    assert_eq!(immediate["structuredContent"]["timedOut"], false);
+    assert_eq!(immediate["structuredContent"]["status"], "completed");
+    assert_eq!(immediate["structuredContent"]["summary"], "final settled answer");
+
+    // Event-driven wait on an active run settles as soon as TurnSettled is ingested.
+    let active_run_id = RunId::generate();
+    assert_eq!(
+        orch.dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: target_thread_id.clone(),
+            run_id: active_run_id.clone(),
+            text: "async answer".to_owned(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: None,
+            queue_if_running: false,
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("send active run")
+        .status,
+        CommandReceiptStatus::Accepted
+    );
+    let orch_bg = orch.clone();
+    let tid_bg = target_thread_id.clone();
+    let rid_bg = active_run_id.clone();
+    let settler = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = orch_bg
+            .ingest_provider_event(ProviderEvent::TextDelta {
+                thread_id: tid_bg.clone(),
+                run_id: rid_bg.clone(),
+                item_id: cgear_contracts::TurnItemId::generate(),
+                delta: "event-driven done".to_owned(),
+            })
+            .await;
+        let _ = orch_bg
+            .ingest_provider_event(ProviderEvent::TurnSettled {
+                thread_id: tid_bg,
+                run_id: rid_bg,
+                native_turn_id: None,
+                summary: Some("event-driven done".to_owned()),
+                usage: None,
+                completed_at: IsoDateTime::now(),
+            })
+            .await;
+    });
+    let waited = tool_call(
+        addr,
+        &token,
+        51,
+        "cgear_thread_wait",
+        json!({ "threadId": target_thread_id, "timeoutMs": 5000 }),
+    )
+    .await;
+    settler.await.expect("settler joined");
+    assert_eq!(waited["isError"], false, "{waited}");
+    assert_eq!(waited["structuredContent"]["settled"], true);
+    assert_eq!(waited["structuredContent"]["timedOut"], false);
+    assert_eq!(waited["structuredContent"]["runId"], active_run_id.to_string());
+    assert_eq!(waited["structuredContent"]["summary"], "event-driven done");
+
+    // cgear_thread_wait times out cleanly on a still-running turn.
+    let timed_out = tool_call(
+        addr,
+        &token,
+        52,
+        "cgear_thread_wait",
+        json!({ "threadId": parent_thread_id, "timeoutMs": 60 }),
+    )
+    .await;
+    assert_eq!(timed_out["isError"], false, "{timed_out}");
+    assert_eq!(timed_out["structuredContent"]["settled"], false);
+    assert_eq!(timed_out["structuredContent"]["timedOut"], true);
+
+    // cgear_background_wait reports notFound immediately when all taskIds are unknown.
+    let unknown_only = tool_call(
+        addr,
+        &token,
+        53,
+        "cgear_background_wait",
+        json!({ "taskIds": ["task_does_not_exist"], "timeoutMs": 1000 }),
+    )
+    .await;
+    assert_eq!(unknown_only["isError"], false, "{unknown_only}");
+    assert_eq!(unknown_only["structuredContent"]["timedOut"], false);
+    assert_eq!(unknown_only["structuredContent"]["tasks"][0]["notFound"], true);
+
+    // cgear_background_wait waits event-driven for a delegated task to complete and keeps notFound sibling.
+    let parent_run_id = orch
+        .get_thread_shell(&parent_thread_id)
+        .expect("get parent")
+        .expect("parent exists")
+        .active_run_id
+        .expect("parent active run");
+    let (delegated, _) = orch
+        .create_delegated_task(cgear_core::CreateDelegatedTaskInput {
+            command_id: None,
+            task_id: None,
+            parent_thread_id: parent_thread_id.clone(),
+            parent_run_id,
+            title: "Background Child".to_owned(),
+            task: "finish soon".to_owned(),
+            role: Some("worker".to_owned()),
+            model_selection: ModelSelection {
+                instance_id: ProviderInstanceId::new("pi"),
+                model: "mock-model".to_owned(),
+                options: Vec::new(),
+            },
+            runtime_mode: RuntimeMode::Auto,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
+        })
+        .await
+        .expect("create delegated task");
+    let child_thread_id = delegated.child_thread_id.clone();
+    let child_run_id = delegated.child_run_id.clone().expect("child run");
+    let orch_task_bg = orch.clone();
+    let task_settler = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = orch_task_bg
+            .ingest_provider_event(ProviderEvent::TurnSettled {
+                thread_id: child_thread_id,
+                run_id: child_run_id,
+                native_turn_id: None,
+                summary: Some("child finished cleanly".to_owned()),
+                usage: None,
+                completed_at: IsoDateTime::now(),
+            })
+            .await;
+    });
+    let bg_wait = tool_call(
+        addr,
+        &token,
+        54,
+        "cgear_background_wait",
+        json!({
+            "taskIds": [delegated.task_id, "missing_task_id"],
+            "timeoutMs": 5000
+        }),
+    )
+    .await;
+    task_settler.await.expect("task settler joined");
+    assert_eq!(bg_wait["isError"], false, "{bg_wait}");
+    assert_eq!(bg_wait["structuredContent"]["timedOut"], false);
+    let tasks = bg_wait["structuredContent"]["tasks"]
+        .as_array()
+        .expect("tasks array");
+    assert_eq!(tasks.len(), 2);
+    assert_eq!(tasks[0]["taskId"], delegated.task_id.to_string());
+    assert_eq!(tasks[0]["status"], "completed");
+    assert_eq!(tasks[0]["summary"], "child finished cleanly");
+    assert_eq!(tasks[1]["taskId"], "missing_task_id");
+    assert_eq!(tasks[1]["notFound"], true);
+
+    // cgear_thread_force_stop rejects stale runId, then stops the active run cleanly.
+    let stale_stop = tool_call(
+        addr,
+        &token,
+        55,
+        "cgear_thread_force_stop",
+        json!({ "threadId": parent_thread_id, "runId": "run_stale_guard" }),
+    )
+    .await;
+    assert_eq!(stale_stop["isError"], true, "{stale_stop}");
+
+    let force_stop = tool_call(
+        addr,
+        &token,
+        56,
+        "cgear_thread_force_stop",
+        json!({ "threadId": parent_thread_id }),
+    )
+    .await;
+    assert_eq!(force_stop["isError"], false, "{force_stop}");
+    assert_eq!(force_stop["structuredContent"]["status"], "accepted");
+    let stopped_shell = orch
+        .get_thread_shell(&parent_thread_id)
+        .expect("get parent")
+        .expect("parent exists");
+    assert!(stopped_shell.active_run_id.is_none());
+    assert!(stopped_shell.queue_held);
+    let _ = mock_state;
 
     worker_handle.abort();
     server_handle.abort();

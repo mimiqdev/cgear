@@ -129,6 +129,8 @@ async fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) {
 struct MockState {
     started_prompts: Vec<(ThreadId, RunId, String)>,
     steer_calls: Vec<String>,
+    interrupt_calls: Vec<RunId>,
+    close_calls: Vec<SessionId>,
     senders: HashMap<SessionId, UnboundedSender<ProviderEvent>>,
 }
 
@@ -301,8 +303,13 @@ impl ProviderAdapter for MockAdapter {
 
     async fn interrupt_turn(
         &self,
-        _input: ProviderInterruptTurnInput,
+        input: ProviderInterruptTurnInput,
     ) -> Result<(), ProviderAdapterError> {
+        self.state
+            .lock()
+            .unwrap()
+            .interrupt_calls
+            .push(input.run_id);
         Ok(())
     }
 
@@ -314,7 +321,9 @@ impl ProviderAdapter for MockAdapter {
     }
 
     async fn close_session(&self, session_id: &SessionId) -> Result<(), ProviderAdapterError> {
-        self.state.lock().unwrap().senders.remove(session_id);
+        let mut guard = self.state.lock().unwrap();
+        guard.close_calls.push(session_id.clone());
+        guard.senders.remove(session_id);
         Ok(())
     }
 }
@@ -1102,5 +1111,254 @@ async fn turn_settled_and_turn_failed_cancel_stale_pending_requests() {
             TurnItem::RuntimeRequest { request_id, status: RequestStatus::Cancelled, resolved_at: Some(_), .. }
                 if request_id == &req_id
         )));
+    }
+}
+
+#[tokio::test]
+async fn thread_force_stop_kills_session_cancels_requests_holds_queue_and_rejects_stale_run_id() {
+    let orch = make_orchestrator();
+    let mut adapter = MockAdapter::new("mock");
+    adapter.hold_turn = true;
+    let adapter = Arc::new(adapter);
+
+    let registry = ProviderRegistry::new();
+    registry.register(adapter.clone(), "Mock", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+
+    let project_id = create_project(&orch, "mock").await;
+    let thread_id = create_thread(&orch, &project_id, "mock", "Force Stop").await;
+    let run1 = RunId::generate();
+    assert_eq!(
+        send_message(&orch, &thread_id, run1.clone(), "stuck turn", false).await,
+        CommandReceiptStatus::Accepted
+    );
+    wait_until(Duration::from_secs(3), || {
+        orch.get_thread_detail(&thread_id)
+            .unwrap()
+            .unwrap()
+            .runs
+            .iter()
+            .any(|r| r.id == run1 && r.status == RunStatus::Running)
+    })
+    .await;
+
+    // Queue a follow-up run and open a pending runtime request on run1.
+    let queued_run = RunId::generate();
+    assert_eq!(
+        send_message(&orch, &thread_id, queued_run.clone(), "queued next", true).await,
+        CommandReceiptStatus::Accepted
+    );
+    let req_id = RequestId::generate();
+    adapter.emit(ProviderEvent::RuntimeRequestOpened {
+        thread_id: thread_id.clone(),
+        run_id: run1.clone(),
+        request_id: req_id.clone(),
+        native_request_id: Some("nat-1".to_owned()),
+        kind: RuntimeRequestKind::UserInput,
+        prompt: Some("Need input?".to_owned()),
+        reason: None,
+        tool_name: None,
+        input: None,
+        questions: Vec::new(),
+        created_at: IsoDateTime::now(),
+    });
+    wait_until(Duration::from_secs(3), || {
+        orch.get_thread_detail(&thread_id)
+            .unwrap()
+            .unwrap()
+            .pending_requests
+            .len()
+            == 1
+    })
+    .await;
+
+    // A stale/mismatched run_id must be rejected without touching run1 or closing the session.
+    let stale_receipt = orch
+        .dispatch(OrchestrationCommand::ThreadForceStop {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            run_id: Some(RunId::generate()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(stale_receipt.status, CommandReceiptStatus::Rejected);
+    assert!(
+        orch.get_thread_shell(&thread_id)
+            .unwrap()
+            .unwrap()
+            .active_run_id
+            == Some(run1.clone())
+    );
+    assert!(adapter.state.lock().unwrap().close_calls.is_empty());
+
+    // Valid force stop interrupts run1, cancels pending requests, holds queue, and hard-closes session.
+    let stop_receipt = orch
+        .dispatch(OrchestrationCommand::ThreadForceStop {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            run_id: Some(run1.clone()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(stop_receipt.status, CommandReceiptStatus::Accepted);
+
+    wait_until(Duration::from_secs(3), || {
+        !adapter.state.lock().unwrap().close_calls.is_empty()
+    })
+    .await;
+    assert!(
+        adapter.state.lock().unwrap().interrupt_calls.is_empty(),
+        "force stop must hard-close the session without waiting for soft interrupt"
+    );
+
+    let detail = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+    assert_eq!(detail.thread.status, ThreadStatus::Interrupted);
+    assert!(detail.thread.active_run_id.is_none());
+    assert!(detail.thread.queue_held);
+    assert_eq!(detail.thread.pending_request_count, 0);
+    assert!(detail.pending_requests.is_empty());
+    assert_eq!(detail.runs[0].id, run1);
+    assert_eq!(detail.runs[0].status, RunStatus::Interrupted);
+    assert_eq!(detail.runs[1].id, queued_run);
+    assert_eq!(detail.runs[1].status, RunStatus::Queued);
+
+    // Repeating force stop on the already-interrupted run1 is a clean no-op.
+    let repeat_receipt = orch
+        .dispatch(OrchestrationCommand::ThreadForceStop {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            run_id: Some(run1),
+        })
+        .await
+        .unwrap();
+    assert_eq!(repeat_receipt.status, CommandReceiptStatus::Accepted);
+    assert_eq!(adapter.state.lock().unwrap().close_calls.len(), 1);
+
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn thread_user_input_dismiss_cancels_question_and_rejects_approval_or_resolved() {
+    let orch = make_orchestrator();
+    let project_id = create_project(&orch, "mock").await;
+    let thread_id = create_thread(&orch, &project_id, "mock", "Dismiss Input").await;
+    let run_id = RunId::generate();
+    assert_eq!(
+        send_message(&orch, &thread_id, run_id.clone(), "ask user", false).await,
+        CommandReceiptStatus::Accepted
+    );
+    orch.ingest_provider_event(ProviderEvent::TurnStarted {
+        thread_id: thread_id.clone(),
+        run_id: run_id.clone(),
+        native_turn_id: Some("t1".to_owned()),
+        started_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+
+    let input_req_id = RequestId::generate();
+    orch.ingest_provider_event(ProviderEvent::RuntimeRequestOpened {
+        thread_id: thread_id.clone(),
+        run_id: run_id.clone(),
+        request_id: input_req_id.clone(),
+        native_request_id: Some("q-1".to_owned()),
+        kind: RuntimeRequestKind::UserInput,
+        prompt: Some("Pick an option".to_owned()),
+        reason: None,
+        tool_name: None,
+        input: None,
+        questions: Vec::new(),
+        created_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+
+    let approval_req_id = RequestId::generate();
+    orch.ingest_provider_event(ProviderEvent::RuntimeRequestOpened {
+        thread_id: thread_id.clone(),
+        run_id: run_id.clone(),
+        request_id: approval_req_id.clone(),
+        native_request_id: Some("cmd-1".to_owned()),
+        kind: RuntimeRequestKind::Command,
+        prompt: Some("Run rm?".to_owned()),
+        reason: None,
+        tool_name: Some("bash".to_owned()),
+        input: None,
+        questions: Vec::new(),
+        created_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+
+    let elicitation_req_id = RequestId::generate();
+    orch.ingest_provider_event(ProviderEvent::RuntimeRequestOpened {
+        thread_id: thread_id.clone(),
+        run_id,
+        request_id: elicitation_req_id.clone(),
+        native_request_id: Some("el-1".to_owned()),
+        kind: RuntimeRequestKind::McpElicitation,
+        prompt: Some("Provide token?".to_owned()),
+        reason: None,
+        tool_name: None,
+        input: None,
+        questions: Vec::new(),
+        created_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+
+    // Command approval cannot be dismissed via ThreadUserInputDismiss.
+    let approval_dismiss = orch
+        .dispatch(OrchestrationCommand::ThreadUserInputDismiss {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            request_id: approval_req_id,
+        })
+        .await
+        .unwrap();
+    assert_eq!(approval_dismiss.status, CommandReceiptStatus::Rejected);
+
+    // UserInput dismissal succeeds even without an active provider session.
+    let dismiss_ok = orch
+        .dispatch(OrchestrationCommand::ThreadUserInputDismiss {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            request_id: input_req_id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(dismiss_ok.status, CommandReceiptStatus::Accepted);
+
+    // McpElicitation dismissal succeeds too.
+    let elicitation_ok = orch
+        .dispatch(OrchestrationCommand::ThreadUserInputDismiss {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            request_id: elicitation_req_id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(elicitation_ok.status, CommandReceiptStatus::Accepted);
+
+    // Re-dismissing an already-cancelled request rejects cleanly.
+    let repeat_dismiss = orch
+        .dispatch(OrchestrationCommand::ThreadUserInputDismiss {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            request_id: input_req_id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(repeat_dismiss.status, CommandReceiptStatus::Rejected);
+
+    let detail = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+    assert_eq!(detail.thread.pending_request_count, 1);
+    let db = orch.db().lock().unwrap();
+    for rid in [&input_req_id, &elicitation_req_id] {
+        let req = ProjectionStore::get_runtime_request(db.connection(), rid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(req.status, RequestStatus::Cancelled);
+        assert!(req.resolved_at.is_some());
     }
 }

@@ -400,7 +400,7 @@ impl Orchestrator {
         self.dispatch_internal(command, caller_max_mode, caller_link_origin, None, None).await
     }
 
-    pub(crate) async fn resume_after_usage_limit(
+    pub async fn resume_after_usage_limit(
         &self,
         thread_id: ThreadId,
         failed_run_id: &RunId,
@@ -418,6 +418,97 @@ impl Orchestrator {
             attachments: Vec::new(),
         };
         self.dispatch_internal(command, self.config.host_max_runtime_mode, None, Some(failed_run_id), None).await
+    }
+
+    /// Scans threads with a persisted `limit_recovery` entry whose `resume_at <= now`,
+    /// clears stale/ineligible entries, and dispatches deterministic retry commands
+    /// for eligible threads. Safe to call repeatedly and across process restarts.
+    pub async fn process_due_limit_recoveries(&self, now: &IsoDateTime) -> Result<usize> {
+        let now_dt = chrono::DateTime::parse_from_rfc3339(now.as_str())
+            .context("invalid `now` RFC3339 timestamp for limit recovery sweep")?;
+        let due_candidates: Vec<(ThreadId, cgear_contracts::LimitRecoveryState, bool)> = {
+            let db = self.db.lock().expect("database mutex poisoned");
+            let conn = db.connection();
+            let threads = ProjectionStore::list_threads_with_limit_recovery(conn)?;
+            let mut out = Vec::new();
+            for thread in threads {
+                let Some(recovery) = thread.limit_recovery else {
+                    continue;
+                };
+                let is_due = chrono::DateTime::parse_from_rfc3339(recovery.resume_at.as_str())
+                    .map(|resume_dt| resume_dt <= now_dt)
+                    .unwrap_or(true);
+                if !is_due {
+                    continue;
+                }
+                let eligible = crate::effect_worker::is_usage_limit_retry_eligible(
+                    conn,
+                    &thread.id,
+                    &recovery.failed_run_id,
+                )?;
+                out.push((thread.id, recovery, eligible));
+            }
+            out
+        };
+
+        let mut resumed = 0usize;
+        for (thread_id, recovery, eligible) in due_candidates {
+            if !eligible {
+                self.clear_limit_recovery_if_matches(&thread_id, &recovery.failed_run_id, now);
+                continue;
+            }
+            match self
+                .resume_after_usage_limit(thread_id.clone(), &recovery.failed_run_id)
+                .await
+            {
+                Ok(receipt) if receipt.status == CommandReceiptStatus::Accepted => {
+                    resumed += 1;
+                }
+                Ok(_) => {
+                    // Raced with a state change (user turn, interrupt, archive, settle).
+                    self.clear_limit_recovery_if_matches(&thread_id, &recovery.failed_run_id, now);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        thread_id = %thread_id,
+                        failed_run_id = %recovery.failed_run_id,
+                        error = %err,
+                        "failed to dispatch due usage-limit recovery"
+                    );
+                }
+            }
+        }
+        Ok(resumed)
+    }
+
+    fn clear_limit_recovery_if_matches(
+        &self,
+        thread_id: &ThreadId,
+        failed_run_id: &RunId,
+        now: &IsoDateTime,
+    ) {
+        let _ = self.sink.write_internal_with(|tx| {
+            let Some(mut thread) = ProjectionStore::get_thread_shell(tx, thread_id)? else {
+                return Ok(InternalWrite::default());
+            };
+            if thread
+                .limit_recovery
+                .as_ref()
+                .is_none_or(|r| &r.failed_run_id != failed_run_id)
+            {
+                return Ok(InternalWrite::default());
+            }
+            thread.limit_recovery = None;
+            thread.updated_at = now.clone();
+            ProjectionStore::upsert_thread(tx, &thread)?;
+            Ok(InternalWrite {
+                events: vec![thread_event(
+                    thread_id,
+                    OrchestrationEvent::ThreadUpdated { thread },
+                )],
+                ..Default::default()
+            })
+        });
     }
 
     pub(crate) async fn dispatch_worker_message(
@@ -1829,6 +1920,7 @@ impl Orchestrator {
                     handoff: Some(handoff_record.clone()),
                     goal: None,
                     queue_held: false,
+                    limit_recovery: None,
                 };
 
                 // Insert thread row before handoff and turn items for FK constraints.
@@ -4619,6 +4711,7 @@ impl CommandReceiptExpectation {
             | OrchestrationCommand::RunSendMessage { thread_id, .. }
             | OrchestrationCommand::RunSteer { thread_id, .. }
             | OrchestrationCommand::RunInterrupt { thread_id, .. }
+            | OrchestrationCommand::ThreadForceStop { thread_id, .. }
             | OrchestrationCommand::QueueResume { thread_id, .. }
             | OrchestrationCommand::RunStartQueued { thread_id, .. }
             | OrchestrationCommand::RunCancelQueued { thread_id, .. }
@@ -4635,6 +4728,11 @@ impl CommandReceiptExpectation {
                 None,
             ),
             OrchestrationCommand::RuntimeRequestRespond {
+                thread_id,
+                request_id,
+                ..
+            }
+            | OrchestrationCommand::ThreadUserInputDismiss {
                 thread_id,
                 request_id,
                 ..
@@ -5254,6 +5352,7 @@ fn build_command(
                 handoff: None,
                 goal: None,
                 queue_held: false,
+                limit_recovery: None,
             };
 
             let mut events = vec![thread_event(
@@ -5512,6 +5611,7 @@ fn build_command(
                 handoff: None,
                 goal: None,
                 queue_held: false,
+                limit_recovery: None,
             };
 
             let mut events = vec![thread_event(
@@ -5958,6 +6058,7 @@ fn build_command(
                     Settled => {
                         thread.pinned_at = None;
                         thread.settled_at = Some(now);
+                        thread.limit_recovery = None;
                         // Only project settings written with access:write can authorize execution.
                         // Never schedule a command discovered in an untrusted checkout.
                         if fencing_origin.is_none()
@@ -6070,6 +6171,7 @@ fn build_command(
 
             thread.pending_request_count = 0;
             thread.queue_held = false;
+            thread.limit_recovery = None;
             if thread.status == ThreadStatus::WaitingApproval {
                 thread.status = if thread.active_run_id.is_some() {
                     ThreadStatus::Running
@@ -6587,6 +6689,7 @@ fn build_command(
             thread.latest_run_id = Some(run_id);
             thread.latest_message_preview = Some(preview_text(&text));
             thread.item_count = thread.item_count.saturating_add(1);
+            thread.limit_recovery = None;
             thread.updated_at = now;
 
             let mut events = pre_events;
@@ -6828,6 +6931,240 @@ fn build_command(
 
             thread.active_run_id = None;
             thread.status = ThreadStatus::Interrupted;
+            thread.limit_recovery = None;
+            thread.updated_at = now.clone();
+            events.push(thread_event(
+                &thread_id,
+                OrchestrationEvent::ThreadUpdated { thread },
+            ));
+            ProjectionStore::delete_restart_recovery_state(tx, &thread_id)?;
+
+            Ok(CommandDecision::Commit(CommandCommit {
+                command_id,
+                aggregate_kind: AggregateKind::Thread,
+                aggregate_id: thread_id.to_string(),
+                command_type,
+                events,
+                effects,
+                notifications: Vec::new(),
+            }))
+        }
+        OrchestrationCommand::ThreadForceStop {
+            command_id,
+            thread_id,
+            run_id,
+        } => {
+            let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!("thread {thread_id} not found"),
+                });
+            };
+            if let Some(err) = check_link_origin_for_thread(fencing_origin, &thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
+
+            let active_run_id = thread.active_run_id.clone();
+            if let Some(ref req_rid) = run_id {
+                if let Some(ref active_rid) = active_run_id {
+                    if active_rid != req_rid {
+                        return Ok(CommandDecision::Reject {
+                            aggregate_kind: AggregateKind::Thread,
+                            aggregate_id: thread_id.to_string(),
+                            command_type,
+                            error: format!(
+                                "force stop target {req_rid} superseded by active run {active_rid}"
+                            ),
+                        });
+                    }
+                } else {
+                    let Some(target_run) = ProjectionStore::get_run(tx, req_rid)? else {
+                        return Ok(CommandDecision::Reject {
+                            aggregate_kind: AggregateKind::Thread,
+                            aggregate_id: thread_id.to_string(),
+                            command_type,
+                            error: format!("run {req_rid} not found"),
+                        });
+                    };
+                    if target_run.thread_id != thread_id {
+                        return Ok(CommandDecision::Reject {
+                            aggregate_kind: AggregateKind::Thread,
+                            aggregate_id: thread_id.to_string(),
+                            command_type,
+                            error: format!("run {req_rid} does not belong to thread {thread_id}"),
+                        });
+                    }
+                    let all_runs = ProjectionStore::list_runs(tx, &thread_id)?;
+                    if all_runs
+                        .iter()
+                        .any(|r| r.status != RunStatus::Queued && r.ordinal > target_run.ordinal)
+                    {
+                        return Ok(CommandDecision::Reject {
+                            aggregate_kind: AggregateKind::Thread,
+                            aggregate_id: thread_id.to_string(),
+                            command_type,
+                            error: format!("force stop target {req_rid} superseded by a newer run"),
+                        });
+                    }
+                    // Already terminal with no newer active/started run: no-op cleanly.
+                    return Ok(CommandDecision::Commit(CommandCommit {
+                        command_id,
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: thread_id.to_string(),
+                        command_type,
+                        events: Vec::new(),
+                        effects: Vec::new(),
+                        notifications: Vec::new(),
+                    }));
+                }
+            }
+
+            let mut events = Vec::new();
+            let mut effects = Vec::new();
+
+            if let Some(ref rid) = active_run_id
+                && let Some(mut run) = ProjectionStore::get_run(tx, rid)?
+                && run.status.is_active()
+            {
+                if let Some(DelegatedNotification::DelegatedTask { task_ids, .. }) =
+                    ProjectionStore::run_input_origin(tx, &thread_id, rid)?.1
+                {
+                    for id in task_ids {
+                        let Some(mut task) = ProjectionStore::get_delegated_task(tx, &id)? else {
+                            continue;
+                        };
+                        if task.parent_thread_id == thread_id
+                            && matches!(&task.completion_delivery, Some(CompletionDelivery::Claimed { run_id: claimed_rid }) if claimed_rid == rid)
+                        {
+                            task.completion_delivery = Some(CompletionDelivery::Disposed);
+                            task.notification_disposed_at = Some(now.clone());
+                            task.observed_by_parent_run_id = None;
+                            task.updated_at = now.clone();
+                            events.push(thread_event(
+                                &thread_id,
+                                OrchestrationEvent::DelegatedTaskUpdated { task },
+                            ));
+                        }
+                    }
+                }
+                run.status = RunStatus::Interrupted;
+                run.completed_at = Some(now.clone());
+                run.error = Some("Force stopped by user".to_owned());
+                ProjectionStore::upsert_run(tx, &run)?;
+                events.push(thread_event(
+                    &thread_id,
+                    OrchestrationEvent::RunUpdated { run },
+                ));
+            }
+
+            // Cancel pending runtime requests for the stopped run (or thread if no active run).
+            let pending_reqs = ProjectionStore::list_pending_requests(tx, &thread_id)?;
+            for mut req in pending_reqs {
+                if active_run_id.is_some() && req.run_id != active_run_id {
+                    continue;
+                }
+                req.status = RequestStatus::Cancelled;
+                req.decision = Some(ApprovalDecision::Cancel);
+                req.resolved_at = Some(now.clone());
+                ProjectionStore::upsert_runtime_request(tx, &req)?;
+                if let Some(ref item_id) = req.turn_item_id
+                    && let Some(TurnItem::RuntimeRequest {
+                        id,
+                        thread_id: tid,
+                        run_id: item_run_id,
+                        request_id: rid,
+                        kind,
+                        prompt,
+                        reason,
+                        questions,
+                        answers,
+                        created_at,
+                        ..
+                    }) = ProjectionStore::get_turn_item(tx, item_id)?
+                {
+                    let updated_item = TurnItem::RuntimeRequest {
+                        id,
+                        thread_id: tid,
+                        run_id: item_run_id,
+                        request_id: rid,
+                        kind,
+                        status: RequestStatus::Cancelled,
+                        prompt,
+                        reason,
+                        questions,
+                        decision: Some(ApprovalDecision::Cancel),
+                        answers,
+                        created_at,
+                        resolved_at: Some(now.clone()),
+                    };
+                    ProjectionStore::upsert_turn_item(tx, &updated_item)?;
+                    events.push(thread_event(
+                        &thread_id,
+                        OrchestrationEvent::TurnItemUpserted { item: updated_item },
+                    ));
+                }
+                events.push(thread_event(
+                    &thread_id,
+                    OrchestrationEvent::RuntimeRequestUpdated { request: req },
+                ));
+            }
+
+            // Refresh delegated task pending flags if this thread is a delegated child.
+            if let Some(mut task) =
+                ProjectionStore::find_delegated_task_by_child_thread(tx, &thread_id)?
+            {
+                let remaining = ProjectionStore::list_pending_requests(tx, &thread_id)?;
+                task.has_pending_question = remaining
+                    .iter()
+                    .any(|r| r.kind == RuntimeRequestKind::UserInput);
+                task.has_pending_approval = remaining
+                    .iter()
+                    .any(|r| r.kind != RuntimeRequestKind::UserInput);
+                task.updated_at = now.clone();
+                let parent_id = task.parent_thread_id.clone();
+                events.push(thread_event(
+                    &parent_id,
+                    OrchestrationEvent::DelegatedTaskUpdated { task },
+                ));
+            }
+
+            // Hard-stop every non-stopped provider session for this thread immediately.
+            for session_id in list_non_stopped_provider_session_ids(tx, &thread_id)? {
+                effects.push(PendingEffect::new(
+                    thread_id.clone(),
+                    OutboxEffect::ForceStopSession {
+                        session_id,
+                        thread_id: thread_id.clone(),
+                    },
+                ));
+            }
+
+            let note = TurnItem::SystemNote {
+                id: TurnItemId::generate(),
+                thread_id: thread_id.clone(),
+                run_id: active_run_id.clone(),
+                message: "Force stopped by user".to_owned(),
+                level: SystemNoteLevel::Warning,
+                created_at: now.clone(),
+            };
+            events.push(thread_event(
+                &thread_id,
+                OrchestrationEvent::TurnItemUpserted { item: note },
+            ));
+
+            thread.pending_request_count = ProjectionStore::count_pending_requests(tx, &thread_id)?;
+            thread.item_count = thread.item_count.saturating_add(1);
+            thread.active_run_id = None;
+            thread.status = ThreadStatus::Interrupted;
+            thread.queue_held = true;
+            thread.limit_recovery = None;
             thread.updated_at = now.clone();
             events.push(thread_event(
                 &thread_id,
@@ -7884,6 +8221,171 @@ fn build_command(
                 notifications: Vec::new(),
             }))
         }
+        OrchestrationCommand::ThreadUserInputDismiss {
+            command_id,
+            thread_id,
+            request_id,
+        } => {
+            let thread_shell = ProjectionStore::get_thread_shell(tx, &thread_id)?;
+            if let Some(ref thread) = thread_shell
+                && let Some(err) = check_link_origin_for_thread(fencing_origin, thread)
+            {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
+            let Some(mut req) = ProjectionStore::get_runtime_request(tx, &request_id)? else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!("runtime request {request_id} not found"),
+                });
+            };
+            if req.thread_id != thread_id {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!(
+                        "runtime request {request_id} does not belong to thread {thread_id}"
+                    ),
+                });
+            }
+            if req.status != RequestStatus::Pending {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!("runtime request {request_id} is already resolved"),
+                });
+            }
+            if !matches!(
+                req.kind,
+                RuntimeRequestKind::UserInput | RuntimeRequestKind::McpElicitation
+            ) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!(
+                        "only user_input and elicitation requests can be dismissed (got {:?})",
+                        req.kind
+                    ),
+                });
+            }
+
+            req.status = RequestStatus::Cancelled;
+            req.decision = Some(ApprovalDecision::Cancel);
+            req.resolved_at = Some(now.clone());
+
+            let mut events = vec![thread_event(
+                &thread_id,
+                OrchestrationEvent::RuntimeRequestUpdated {
+                    request: req.clone(),
+                },
+            )];
+            ProjectionStore::upsert_runtime_request(tx, &req)?;
+
+            if let Some(ref item_id) = req.turn_item_id
+                && let Some(TurnItem::RuntimeRequest {
+                    id,
+                    thread_id: tid,
+                    run_id,
+                    request_id: rid,
+                    kind,
+                    prompt,
+                    reason,
+                    questions,
+                    answers,
+                    created_at,
+                    ..
+                }) = ProjectionStore::get_turn_item(tx, item_id)?
+            {
+                let updated_item = TurnItem::RuntimeRequest {
+                    id,
+                    thread_id: tid,
+                    run_id,
+                    request_id: rid,
+                    kind,
+                    status: RequestStatus::Cancelled,
+                    prompt,
+                    reason,
+                    questions,
+                    decision: Some(ApprovalDecision::Cancel),
+                    answers,
+                    created_at,
+                    resolved_at: Some(now.clone()),
+                };
+                events.push(thread_event(
+                    &thread_id,
+                    OrchestrationEvent::TurnItemUpserted { item: updated_item },
+                ));
+            }
+
+            if let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? {
+                let remaining = ProjectionStore::count_pending_requests(tx, &thread_id)?;
+                thread.pending_request_count = remaining;
+                if remaining == 0 && thread.status == ThreadStatus::WaitingApproval {
+                    thread.status = if thread.active_run_id.is_some() {
+                        ThreadStatus::Running
+                    } else {
+                        ThreadStatus::Idle
+                    };
+                }
+                thread.updated_at = now.clone();
+                events.push(thread_event(
+                    &thread_id,
+                    OrchestrationEvent::ThreadUpdated { thread },
+                ));
+            }
+
+            if let Some(mut task) =
+                ProjectionStore::find_delegated_task_by_child_thread(tx, &thread_id)?
+            {
+                let pending = ProjectionStore::list_pending_requests(tx, &thread_id)?;
+                task.has_pending_question = pending
+                    .iter()
+                    .any(|r| r.kind == RuntimeRequestKind::UserInput);
+                task.has_pending_approval = pending
+                    .iter()
+                    .any(|r| r.kind != RuntimeRequestKind::UserInput);
+                task.updated_at = now;
+                let parent_id = task.parent_thread_id.clone();
+                events.push(thread_event(
+                    &parent_id,
+                    OrchestrationEvent::DelegatedTaskUpdated { task },
+                ));
+            }
+
+            let mut effects = Vec::new();
+            if let Some(session) = ProjectionStore::get_active_provider_session(tx, &thread_id)? {
+                effects.push(PendingEffect::new(
+                    thread_id.clone(),
+                    OutboxEffect::RespondRuntimeRequest {
+                        session_id: session.session_id,
+                        thread_id,
+                        request_id,
+                        decision: Some(ApprovalDecision::Cancel),
+                        feedback: None,
+                        answers: None,
+                    },
+                ));
+            }
+
+            Ok(CommandDecision::Commit(CommandCommit {
+                command_id,
+                aggregate_kind: AggregateKind::Thread,
+                aggregate_id: req.thread_id.to_string(),
+                command_type,
+                events,
+                effects,
+                notifications: Vec::new(),
+            }))
+        }
         OrchestrationCommand::DelegatedTaskCreate {
             command_id,
             task_id,
@@ -8023,6 +8525,7 @@ fn build_command(
                 handoff: None,
                 goal: None,
                 queue_held: false,
+                limit_recovery: None,
             };
             let child_run = RunRecord {
                 id: child_run_id.clone(),
