@@ -54,6 +54,7 @@ import type {
   PeerLinkRecord,
   PeerLinkRemoveResult,
   ProjectId,
+  RunProjectScriptRequest,
   ProjectScriptsSnapshot,
   WorktreeSetupSnapshot,
   RetryWorktreeSetup,
@@ -1421,6 +1422,13 @@ export async function fetchWorktreeSetup(
 ): Promise<WorktreeSetupSnapshot | null> {
   const data = await requestJson<unknown>(threadApiUrl(baseUrl, threadId, "/scripts/setup"), getInit(token, signal));
   return data === null ? null : expectRecord<WorktreeSetupSnapshot>(data, "worktree setup");
+}
+
+export async function runProjectScript(
+  baseUrl: string, token: string, threadId: ThreadId, request: RunProjectScriptRequest,
+): Promise<TerminalSessionInfo> {
+  const data = await requestJson<unknown>(threadApiUrl(baseUrl, threadId, "/scripts/run"), postJsonInit(token, request));
+  return expectRecord<TerminalSessionInfo>(data, "script terminal");
 }
 
 export async function retryWorktreeSetup(

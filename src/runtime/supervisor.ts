@@ -595,7 +595,6 @@ export class EnvironmentSupervisor {
     if (!this.store.sessionScopes().includes("orchestration:operate")) throw new Error("Terminal is read-only.");
     if (socket === null || !socket.isOpen) throw new Error("Terminal disconnected. Reconnect before sending input.");
     try {
-      // Project scripts write immediately after creation, before the first snapshot.
       // The server assigns the terminal ID only to the initial generation.
       const generation = this.store.getTerminalBuffer(terminalId)?.sessionGeneration ?? terminalId;
       await socket.terminalInput(terminalId, generation, data);

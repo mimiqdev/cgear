@@ -53,8 +53,11 @@ impl SessionState {
 
 #[path = "pty_settlement.rs"]
 mod settlement;
+#[path = "pty_manual.rs"]
+mod manual;
 
 struct PtySession {
+    manual: Mutex<Option<manual::ManualLaunch>>,
     stop_on_settle: bool,
     last_input: Mutex<Option<Instant>>,
     id: TerminalId,
@@ -636,6 +639,7 @@ impl PtyManager {
         let created_at = IsoDateTime::now();
         let (tx, _) = broadcast::channel(PTY_BROADCAST_CAPACITY);
         let session = Arc::new(PtySession {
+            manual: Mutex::new(None),
             stop_on_settle: req.stop_on_settle.unwrap_or(false),
             last_input: Mutex::new(None),
             id: id.clone(),
@@ -713,6 +717,8 @@ impl PtyManager {
             if lock_state(&session.state).generation != generation {
                 bail!("terminal session changed");
             }
+            // Once a person or terminal emulator writes, never inject a later script.
+            session.manual.lock().unwrap_or_else(|e| e.into_inner()).take();
             *session.last_input.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
             Arc::clone(session)
         };

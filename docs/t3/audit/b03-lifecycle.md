@@ -145,3 +145,9 @@ C-Gear 在 `workspace_api::terminal_location` 取得交接写入许可，按线�
 2026-12-24 后续更新。已验证[工作树结算脚本](b03-settle.md)与未启动任务的重启恢复。仅项目设置可启用自动执行，导入带结算标记的仓库声明先打开编辑器确认。自动 setup 仍待补。
 
 2026-12-24 补充。[工作树初始化与重试](b03-setup.md)已接入。隔离 Chromium 验证了失败终端、显式重试及随后结算。初始化与结算脚本在登记终端时共享交接写入保护。
+
+## 2026-12-24 手动脚本终端复用
+
+对照 T3 Code `739704f19f2800bba80974f4b0fb28f8ecee43d6` 的 `useChatTerminalActions.ts` 211–310 与 `lib/projectScriptTerminal.ts`。上游优先空闲的活动抽屉终端。C-Gear 只有右栏，手动操作通过 `POST /api/threads/{id}/scripts/run` 提交所选脚本快照和可选活动终端 ID。服务端重新核对脚本，内容变动返回 409。只复用同一配对会话、线程和目录内的手动脚本 shell，优先活动项。Linux 下须同时看到上次命令的完成标记和空闲进程，用户输入、忙碌、生命周期终端及 stopOnSettle 均排除。多行、超出单行包装预算和不支持的 shell 使用独立命令进程。其他平台缺少空闲证明时创建新终端。
+
+服务端 peer_handoff_integration 20 项、工作区 PTY 单测 7 项、NSH 729 项通过。隔离 Chromium 的 --script-lifecycle 复核失败初始化、重试、连续两次手动操作共用同一终端和结算。未测原生宿主。

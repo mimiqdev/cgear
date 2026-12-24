@@ -168,7 +168,7 @@ function makeNetwork() {
         body: { code: "unexpected", message: "unexpected PTY", retryable: false },
       };
     },
-    "POST http://127.0.0.1:7340/api/threads/t-b/terminals": (req: {body?: string | null}) => {
+    "POST http://127.0.0.1:7340/api/threads/t-b/scripts/run": (req: {body?: string | null}) => {
       launches.push(parseBody(req.body));
       terminals.push("t-b");
       return {
@@ -593,7 +593,7 @@ test("script launch rechecks the settlement flag and forwards it only after revi
     await app.press(menu);
     await app.press(run);
     await app.waitUntil(() => mock.launches.length === 1);
-    expect(mock.launches[0]).toEqual({cols: 80, rows: 24});
+    expect(mock.launches[0]).toEqual({script: mock.stateB.repos[0]});
     mock.stateB.repos[0] = { ...mock.stateB.repos[0]!, stopOnSettle: true };
     await app.press("id:fixture-switch-a");
     await app.waitUntil(() => app.texts().includes("env-local:proj-1:t-a"));
@@ -602,7 +602,7 @@ test("script launch rechecks the settlement flag and forwards it only after revi
     await app.waitFor(run);
     await app.press(run);
     await app.waitUntil(() => mock.launches.length === 2);
-    expect(mock.launches[1]).toEqual({cols: 80, rows: 24, stopOnSettle: true});
+    expect(mock.launches[1]).toEqual({script: mock.stateB.repos[0]});
   } finally {
     app.dispose();
   }

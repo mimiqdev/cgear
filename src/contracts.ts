@@ -642,6 +642,11 @@ export interface ProjectScript {
   source: "cgear" | "t3" | "package.json" | "settings";
 }
 
+export interface RunProjectScriptRequest {
+  script: ProjectScript;
+  preferredTerminalId?: TerminalId;
+}
+
 export interface ProjectScriptSettings {
   revision: string;
   scripts: ProjectScript[];

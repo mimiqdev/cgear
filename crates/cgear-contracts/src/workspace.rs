@@ -852,6 +852,14 @@ pub struct ProjectScript {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RunProjectScriptRequest {
+    pub script: ProjectScript,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_terminal_id: Option<TerminalId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProjectScriptSettings {
     pub revision: String,
     pub scripts: Vec<ProjectScript>,

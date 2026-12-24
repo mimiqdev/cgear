@@ -102,7 +102,7 @@ Run `node .agents/skills/verify/scripts/drive.mjs --handoff` with the same brows
 
 ### PR review worktree
 
-Run `node .agents/skills/verify/scripts/drive.mjs --script-lifecycle` with the isolated browser setup above. Verify setup fails with exit 17, Open terminal selects that session, Retry setup runs exactly once, and settling writes the marker only in the linked checkout. Use only disposable projects and settings for this test.
+Run `node .agents/skills/verify/scripts/drive.mjs --script-lifecycle` with the isolated browser setup above. Verify setup fails with exit 17, Open terminal selects that session, Retry setup runs exactly once, two manual runs share an idle shell, and settling writes the marker only in the linked checkout. Use only disposable projects and settings for this test.
 
 Run `node .agents/skills/verify/scripts/drive.mjs --pr-worktree` with the isolated browser setup above. The test creates a temporary Git repository and uses a simulated GitHub response and local upload-pack for PR #32. Verify checkout, refusal with an untracked file, and explicit fast-forward after removing that fixture file. The original checkout must remain on main. Keep the Remote filter open while adding and deleting local tracking refs and verify the list follows both changes. Move an unused branch after selection, verify checkout stops, then refresh and select it again. Compare local branch IDs and the original checkout before and after.
 

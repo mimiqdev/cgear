@@ -52,6 +52,7 @@ import type {
   PeerLinkRecord,
   PeerLinkRemoveResult,
   ProjectId,
+  RunProjectScriptRequest,
   ProjectScriptsSnapshot,
   WorktreeSetupSnapshot,
   RetryWorktreeSetup,
@@ -139,6 +140,7 @@ import {
   fetchPeerLinks as fetchPeerLinksHttp,
   fetchProjectScripts as fetchProjectScriptsHttp,
   fetchWorktreeSetup,
+  runProjectScript as runProjectScriptHttp,
   retryWorktreeSetup as retryWorktreeSetupHttp,
   saveProjectScripts as saveProjectScriptsHttp,
   fetchProviders,
@@ -2353,6 +2355,15 @@ export class ClientRegistry {
   async getWorktreeSetup(environmentId: EnvironmentId, threadId: ThreadId, signal?: AbortSignal) {
     const { saved } = this.requireConnection(environmentId);
     return fetchWorktreeSetup(buildHttpBaseUrl(targetOf(saved)), saved.token, threadId, signal);
+  }
+
+  async runProjectScript(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    request: RunProjectScriptRequest,
+  ): Promise<TerminalSessionInfo> {
+    const { saved } = this.requireConnection(environmentId);
+    return runProjectScriptHttp(buildHttpBaseUrl(targetOf(saved)), saved.token, threadId, request);
   }
 
   async retryWorktreeSetup(

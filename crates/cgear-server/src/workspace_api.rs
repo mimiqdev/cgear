@@ -1503,6 +1503,34 @@ pub(crate) async fn get_project_scripts(
     Ok(Json(snapshot))
 }
 
+pub(crate) async fn run_project_script(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    Json(request): Json<cgear_contracts::RunProjectScriptRequest>,
+) -> ApiResult<TerminalSessionInfo> {
+    let session = authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let tid = ThreadId::new(thread_id);
+    let (write, location) = terminal_location(&state, &tid)?;
+    let script = request.script;
+    let scripts = project_scripts::load_project_scripts(&state, &tid).await?;
+    if !scripts.scripts.contains(&script) {
+        return Err(ApiError::new(StatusCode::CONFLICT, "script_changed",
+            "Project scripts changed. Review the updated menu before running.", false));
+    }
+    let owner = session.has_scope(AuthScope::TerminalRead).then_some(session.session_id);
+    write.spawn(move || {
+        state.pty_manager.launch_manual_script(
+            &tid, &location, &script.command, script.options.stop_on_settle.unwrap_or(false),
+            owner.as_ref().map(|id| id.as_str()), request.preferred_terminal_id.as_ref(),
+            || Ok(state.orchestrator.get_thread_shell(&tid)?.is_some_and(|thread|
+                thread.archived_at.is_none() && cgear_core::orchestrator::check_handoff_mutation_lock(&thread).is_none())),
+        )
+    }).await.map_err(|err| ApiError::internal(err.to_string()))?
+        .map(Json).map_err(|err| map_workspace_err("terminal_error", err))
+}
+
 pub(crate) async fn get_worktree_setup(
     State(state): State<AppState>,
     headers: HeaderMap,

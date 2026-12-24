@@ -1,3 +1,4 @@
+import { readTerminalLayout, resolveTerminalStorage } from "./terminalPanes";
 import { scriptPreviewRequest, type ScriptPreviewRequest } from "./previewTarget";
 import { PullRequestDiscussions } from "./PullRequestDiscussions";
 import { PullRequestActivityList } from "./PullRequestActivityList";
@@ -888,16 +889,14 @@ export function ChatHeader(props: ChatHeaderProps) {
         showScriptNotice(false, "Project scripts changed. Review the updated menu before running.");
         return;
       }
-      const terminal = await props.registry.createTerminal(env, tid, {
-        cols: 80, rows: 24, ...(fresh.stopOnSettle ? { stopOnSettle: true } : {}),
+      const active = readTerminalLayout(resolveTerminalStorage(), env, tid).activeTerminalId;
+      const terminal = await props.registry.runProjectScript(env, tid, {
+        script: fresh,
+        ...(active && !fresh.stopOnSettle ? { preferredTerminalId: active } : {}),
       });
-      if (!current()) {
-        await props.registry.deleteTerminal(env, tid, terminal.id);
-        return;
-      }
-      props.onOpenTerminal?.(terminal.id);
-      await props.registry.sendTerminalInput(env, terminal.id, ` ${fresh.command.replace(/\r?\n/g, "\r")}\r`);
+      // The server may have reused a shell. Leaving this thread must never close it.
       if (!current()) return;
+      props.onOpenTerminal?.(terminal.id);
       if (fresh.autoOpenPreview && fresh.previewUrl) {
         if (!preview || !props.onOpenScriptPreview ||
             scriptPreviewRequest(props.registry, fresh.previewUrl)?.key !== preview.key) {

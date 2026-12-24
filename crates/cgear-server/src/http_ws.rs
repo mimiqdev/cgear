@@ -1381,6 +1381,10 @@ pub fn build_router(state: AppState) -> Router {
             get(workspace_api::get_project_scripts).post(workspace_api::save_project_scripts),
         )
         .route(
+            "/api/threads/{thread_id}/scripts/run",
+            post(workspace_api::run_project_script),
+        )
+        .route(
             "/api/threads/{thread_id}/scripts/setup",
             get(workspace_api::get_worktree_setup),
         )

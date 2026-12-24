@@ -117,6 +117,7 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         method: "POST", headers, body: JSON.stringify({ expectedRevision: "", scripts: [
           { id: "settings:init", source: "settings", name: "Init", runOnWorktreeCreate: true,
             async: false, command: "echo init >> attempts; if test ! -f attempted; then touch attempted; exit 17; fi; touch ready" },
+          { id: "settings:manual", source: "settings", name: "Manual", command: "echo manual >> invoked" },
           { id: "settings:done", source: "settings", name: "Done", runOnSettle: true,
             command: "test -f ready && echo done >> settled" },
         ] }),
@@ -146,6 +147,23 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
       await card.waitFor({state: "detached", timeout: 10000});
       record("setup-retry", fs.readFileSync(path.join(root, "attempts"), "utf8") === "init\ninit\n" &&
         fs.existsSync(path.join(root, "ready")), "explicit retry succeeds once and clears the setup card");
+      const invoked = path.join(root, "invoked");
+      const runManual = async count => {
+        await client.getByTestId("header-project-scripts").click();
+        const response = client.waitForResponse(res => res.url().endsWith("/" + id + "/scripts/run"));
+        await client.getByTestId("project-script-settings:manual").click();
+        const terminal = await (await response).json();
+        await client.getByTestId("terminal-pane-" + terminal.id).waitFor({timeout: 10000});
+        for (let i = 0; i < 100; i++) {
+          if (fs.existsSync(invoked) && fs.readFileSync(invoked, "utf8") === "manual\n".repeat(count)) return terminal.id;
+          await client.waitForTimeout(50);
+        }
+        throw new Error("Manual script did not run exactly once");
+      };
+      const first = await runManual(1);
+      const second = await runManual(2);
+      record("script-reuse", first === second && first !== failed.terminalId &&
+        !fs.existsSync(path.join(projectDir, "invoked")), "both actions select the same idle shell and preserve the failed setup terminal");
       await row.click({button: "right"});
       await client.getByTestId("sidebar-menu-thread-settle").click();
       await client.getByTestId("thread-settled-" + id).waitFor();

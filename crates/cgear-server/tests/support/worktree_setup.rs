@@ -212,3 +212,142 @@ async fn restart_only_resumes_unclaimed_setup_and_rechecks_link_authority() -> R
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn manual_script_reuses_only_untouched_idle_shells() -> Result<()> {
+    let tmp = TempDir::new("manual-script");
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    let srv = spawn_test_server(&tmp.path().join("server"), "Manual").await?;
+    let client = PeerHttpClient::default();
+    let project = create_project(&client, &srv, &repo, "Test").await?;
+    let (tid, root) = create_worktree_thread(&client, &srv, &project, "Manual").await?;
+    let root = PathBuf::from(root);
+    let api = format!("{}/api/threads/{tid}/scripts", srv.base_url);
+    let mut items = Vec::new();
+    for (name, command) in [
+        ("test", "printf '%s\\n' 'a b' >> runs # comment"),
+        (
+            "busy",
+            "touch waiting; read -r answer; echo \"$answer\" > received",
+        ),
+        ("stop", "echo stop >> stopped"),
+        ("move", "mkdir nested && cd nested && touch here"),
+        ("multi", "echo one > multi\necho two >> multi"),
+    ] {
+        items.push(json!({"name":name,"id":format!("settings:{name}"),"source":"settings","command":command,"stopOnSettle":name=="stop"}));
+    }
+    client
+        .post(&api)
+        .bearer_auth(&srv.admin_token)
+        .json(&json!({"expectedRevision":"","scripts":items}))
+        .send()
+        .await?
+        .error_for_status()?;
+    let list = scripts(&srv, &tid).await?;
+    let launch = |script: &Value| {
+        client
+            .post(&format!("{api}/run"))
+            .bearer_auth(&srv.admin_token)
+            .json(&json!({"script": script}))
+    };
+    let mut changed = list["scripts"][0].clone();
+    changed["command"] = json!("touch unexpected");
+    assert_eq!(launch(&changed).send().await?.status(), 409);
+    assert!(!root.join("unexpected").exists());
+    let run = |index: usize| {
+        let request = launch(&list["scripts"][index]);
+        async move {
+            request
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<cgear_contracts::TerminalSessionInfo>()
+        }
+    };
+    let manager = &srv.state.pty_manager;
+    let first = run(0).await?;
+    let done = |id: &cgear_contracts::TerminalId, n| {
+        manager
+            .attach(id, None, 8192)
+            .unwrap()
+            .0
+            .data
+            .matches("\x1b]133;D;")
+            .count()
+            == n
+    };
+    until(|| done(&first.id, 1)).await?;
+    let second = run(0).await?;
+    assert_eq!(first.id, second.id);
+    until(|| done(&first.id, 2)).await?;
+    assert_eq!(std::fs::read_to_string(root.join("runs"))?, "a b\na b\n");
+    let stopped = run(2).await?;
+    assert_ne!(first.id, stopped.id);
+    until(|| root.join("stopped").exists()).await?;
+    let busy = run(1).await?;
+    assert_eq!(first.id, busy.id);
+    until(|| root.join("waiting").exists()).await?;
+    let next = run(0).await?;
+    assert_ne!(first.id, next.id);
+    until(|| done(&next.id, 1)).await?;
+    assert!(!root.join("received").exists());
+    manager.write_input(&busy.id, busy.id.as_str(), "answer\r")?;
+    until(|| done(&busy.id, 3)).await?;
+    assert_eq!(std::fs::read_to_string(root.join("received"))?, "answer\n");
+    manager.write_input(&next.id, next.id.as_str(), "echo unfinished > unexpected")?;
+    let moved = run(3).await?;
+    assert_ne!(next.id, moved.id);
+    assert_ne!(busy.id, moved.id);
+    until(|| done(&moved.id, 1)).await?;
+    let fresh = run(0).await?;
+    assert_ne!(fresh.id, moved.id);
+    until(|| done(&fresh.id, 1)).await?;
+    assert!(!root.join("unexpected").exists());
+    assert!(!root.join("nested/runs").exists());
+    assert!(!repo.join("runs").exists());
+    let multi = run(4).await?;
+    assert_ne!(multi.id, fresh.id);
+    until(|| !manager.attach(&multi.id, None, 0).unwrap().0.running).await?;
+    assert_eq!(std::fs::read_to_string(root.join("multi"))?, "one\ntwo\n");
+    // The earlier shell is preferred even when a newer one is also idle.
+    let queued = client
+        .post(&api)
+        .bearer_auth(&srv.admin_token)
+        .json(&json!({"expectedRevision":list["revision"],"scripts":[
+            items[0], {"name":"Wait","id":"settings:wait","source":"settings",
+            "command":"touch pending; while ! test -f release; do sleep 0.1; done"}
+        ]}))
+        .send()
+        .await?
+        .error_for_status()?;
+    drop(queued);
+    let pending = scripts(&srv, &tid).await?;
+    let waiting: cgear_contracts::TerminalSessionInfo = launch(&pending["scripts"][1])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()?;
+    assert_eq!(waiting.id, fresh.id);
+    until(|| root.join("pending").exists()).await?;
+    let other = run(0).await?;
+    assert_ne!(other.id, waiting.id);
+    until(|| done(&other.id, 1)).await?;
+    std::fs::write(root.join("release"), "")?;
+    until(|| done(&waiting.id, 2)).await?;
+    // A completion frame precedes prompt hooks. Wait for shell quiescence as well.
+    until(|| !manager.has_active_subprocess(&ThreadId::new(tid.clone()))).await?;
+    let preferred: cgear_contracts::TerminalSessionInfo = client
+        .post(&format!("{api}/run"))
+        .bearer_auth(&srv.admin_token)
+        .json(&json!({"script":items[0],"preferredTerminalId":waiting.id}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()?;
+    assert_eq!(preferred.id, waiting.id);
+    until(|| done(&waiting.id, 3)).await?;
+    manager.detach_threads(&[ThreadId::new(tid)]);
+    Ok(())
+}

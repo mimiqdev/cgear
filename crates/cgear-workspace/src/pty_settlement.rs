@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
-fn idle_shell(session: &PtySession) -> std::io::Result<bool> {
+pub(super) fn idle_shell(session: &PtySession) -> std::io::Result<bool> {
     use std::fs;
     use std::path::Path;
 
@@ -44,7 +44,7 @@ fn idle_shell(session: &PtySession) -> std::io::Result<bool> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn idle_shell(_: &PtySession) -> std::io::Result<bool> {
+pub(super) fn idle_shell(_: &PtySession) -> std::io::Result<bool> {
     // Without a reliable process inspector preserve all unmarked terminals.
     Ok(false)
 }
