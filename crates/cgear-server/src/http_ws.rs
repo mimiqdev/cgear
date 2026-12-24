@@ -1980,6 +1980,7 @@ fn build_inner_router(state: AppState) -> Router {
             "/api/providers/{id}/refresh",
             post(settings_api::post_provider_refresh),
         )
+        .route("/api/usage/summary", get(settings_api::get_usage_summary))
         .route("/api/ws", get(ws_upgrade))
         .route("/mcp", post(post_mcp))
         .fallback(get(serve_web_asset))

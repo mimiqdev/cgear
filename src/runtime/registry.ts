@@ -92,6 +92,8 @@ import type {
   ThreadShell,
   ThreadTurnDiff,
   TurnItemId,
+  UsageSummaryQuery,
+  UsageSummaryResponse,
   WorkspaceMode,
 } from "../contracts";
 import { EnvironmentStore } from "./environmentStore";
@@ -159,6 +161,7 @@ import {
   fetchPullRequestCiLogs as fetchPullRequestCiLogsHttp,
   fetchScheduledTasks as fetchScheduledTasksHttp,
   fetchServerSettings as fetchServerSettingsHttp,
+  fetchUsageSummary as fetchUsageSummaryHttp,
   fetchTaskFolderInspection,
   fetchTerminals as fetchTerminalsHttp,
   fetchThreadItemsPage as fetchThreadItemsPageHttp,
@@ -3213,6 +3216,18 @@ export class ClientRegistry {
     return fetchServerSettingsHttp(
       buildHttpBaseUrl(targetOf(connection.saved)),
       connection.saved.token,
+    );
+  }
+
+  async fetchUsageSummary(
+    environmentId: EnvironmentId,
+    query?: UsageSummaryQuery,
+  ): Promise<UsageSummaryResponse> {
+    const connection = this.requireConnection(environmentId);
+    return fetchUsageSummaryHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      query,
     );
   }
 

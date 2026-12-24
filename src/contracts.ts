@@ -2150,3 +2150,44 @@ export interface PullRequestDiffResponse {
   totalDeletions: number;
   truncated?: boolean;
 }
+
+export interface UsageTotals {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  totalTokens: number;
+  runCount: number;
+  threadCount: number;
+}
+
+export interface UsageDailyBucket {
+  date: string;
+  totals: UsageTotals;
+}
+
+export interface UsageModelBucket {
+  providerInstanceId: ProviderInstanceId;
+  modelId: string;
+  totals: UsageTotals;
+}
+
+export interface UsageProjectBucket {
+  projectId: ProjectId;
+  projectName: string;
+  totals: UsageTotals;
+}
+
+export interface UsageSummaryResponse {
+  days?: number;
+  totals: UsageTotals;
+  daily: UsageDailyBucket[];
+  byModel: UsageModelBucket[];
+  byProject: UsageProjectBucket[];
+}
+
+export interface UsageSummaryQuery {
+  days?: number;
+  projectId?: ProjectId;
+  providerInstanceId?: ProviderInstanceId;
+}

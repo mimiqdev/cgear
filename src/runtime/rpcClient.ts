@@ -107,6 +107,8 @@ import type {
   ThreadShell,
   ThreadStreamMessage,
   ThreadTurnDiff,
+  UsageSummaryQuery,
+  UsageSummaryResponse,
   WorkspaceMode,
   TerminalReplayOptions,
   WsClientFrame,
@@ -2316,6 +2318,32 @@ export async function fetchServerSettings(
     getInit(token),
   );
   return expectRecord<ServerSettings>(payload, "server settings");
+}
+
+export async function fetchUsageSummary(
+  baseUrl: string,
+  token: string,
+  query?: UsageSummaryQuery,
+): Promise<UsageSummaryResponse> {
+  const params = new URLSearchParams();
+  if (query?.days !== undefined && query.days > 0) {
+    params.set("days", String(query.days));
+  }
+  if (query?.projectId !== undefined && query.projectId.trim() !== "") {
+    params.set("projectId", query.projectId.trim());
+  }
+  if (
+    query?.providerInstanceId !== undefined &&
+    query.providerInstanceId.trim() !== ""
+  ) {
+    params.set("providerInstanceId", query.providerInstanceId.trim());
+  }
+  const qs = params.toString();
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, qs ? `/api/usage/summary?${qs}` : "/api/usage/summary"),
+    getInit(token),
+  );
+  return expectRecord<UsageSummaryResponse>(payload, "usage summary");
 }
 
 export async function updateServerSettings(

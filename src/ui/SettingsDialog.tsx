@@ -100,6 +100,7 @@ import { LocalServerSettingsCard } from "./LocalServerSettingsCard";
 import { DesktopUpdatesCard } from "./DesktopUpdatesCard";
 import { McpSettingsPanel } from "./McpSettingsPanel";
 import { ProjectProfilePanel } from "./ProjectProfilePanel";
+import { UsagePanel } from "./UsagePanel";
 import { UiIcon } from "./icons";
 import type { IconName } from "./icons";
 import {
@@ -141,6 +142,7 @@ const VALID_SECTIONS: readonly SettingsSection[] = [
   "mcp",
   "environments",
   "scheduler",
+  "usage",
   "diagnostics",
 ];
 
@@ -205,6 +207,12 @@ const SECTION_NAV: readonly SectionNavItem[] = [
     icon: "clock",
   },
   {
+    id: "usage",
+    label: SETTINGS_SECTION_LABELS.usage,
+    description: "Tokens, cache & cost",
+    icon: "table",
+  },
+  {
     id: "diagnostics",
     label: SETTINGS_SECTION_LABELS.diagnostics,
     description: "Shortcuts & status",
@@ -238,7 +246,7 @@ const NAV_GROUPS: readonly SectionNavGroup[] = [
     id: "system",
     heading: "More",
     headingHidden: true,
-    items: ["diagnostics"],
+    items: ["usage", "diagnostics"],
   },
 ];
 
@@ -413,6 +421,8 @@ function shadcnNavIcon(id: SettingsSection): ShadcnIconName {
       return "lock";
     case "scheduler":
       return "clock";
+    case "usage":
+      return "chart-pie";
     case "diagnostics":
       return "command";
   }
@@ -1402,6 +1412,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
       case "scheduler":
         return scheduledTasks().length > 0 ? String(scheduledTasks().length) : null;
       case "general":
+      case "usage":
       case "diagnostics":
         return null;
     }
@@ -4123,7 +4134,22 @@ export function SettingsDialog(props: SettingsDialogProps) {
               </View>
             </If>
 
-            {/* 6. Keybindings & Diagnostics */}
+            {/* 6. Usage */}
+            <If when={section() === "usage"}>
+              <TargetAnchor
+                id="usage-dashboard"
+                highlighted={highlightedTargetId() === "usage-dashboard"}
+                onTargetRef={registerTargetRef}
+              >
+                <UsagePanel
+                  registry={props.registry}
+                  environmentId={activeEnvironmentId()}
+                  open={props.open && section() === "usage"}
+                />
+              </TargetAnchor>
+            </If>
+
+            {/* 7. Keybindings & Diagnostics */}
             <If when={section() === "diagnostics"}>
               <View class="gap-5">
                 <SettingsSectionHeading
