@@ -800,17 +800,11 @@ export async function verifyAttachment(
   return "unknown";
 }
 
-/** Fetches raw attachment bytes, routing through `POST /api/e2e` when the server key is pinned. */
-export async function fetchAttachmentBytes(
-  baseUrl: string,
+async function fetchBinaryBytes(
+  url: string,
   token: string,
-  attachmentId: string,
   signal?: AbortSignal,
 ): Promise<AttachmentBytesResult> {
-  if (!attachmentId.trim()) {
-    throw new Error("Attachment ID is required.");
-  }
-  const url = buildAttachmentUrl(baseUrl, "", attachmentId);
   let parsedUrl: URL | null = null;
   try {
     parsedUrl = new URL(url);
@@ -860,6 +854,38 @@ export async function fetchAttachmentBytes(
     bytes: new Uint8Array(buffer),
     contentType: response.headers.get("content-type") ?? "application/octet-stream",
   };
+}
+
+/** Fetches raw attachment bytes, routing through `POST /api/e2e` when the server key is pinned. */
+export async function fetchAttachmentBytes(
+  baseUrl: string,
+  token: string,
+  attachmentId: string,
+  signal?: AbortSignal,
+): Promise<AttachmentBytesResult> {
+  if (!attachmentId.trim()) {
+    throw new Error("Attachment ID is required.");
+  }
+  const url = buildAttachmentUrl(baseUrl, "", attachmentId);
+  return fetchBinaryBytes(url, token, signal);
+}
+
+/** Fetches raw workspace file bytes via `GET /api/threads/{threadId}/files/raw`, routing through `POST /api/e2e` when pinned. */
+export async function fetchWorkspaceRawFileBytes(
+  baseUrl: string,
+  token: string,
+  threadId: string,
+  filePath: string,
+  signal?: AbortSignal,
+): Promise<AttachmentBytesResult> {
+  if (!threadId.trim()) {
+    throw new Error("Thread ID is required.");
+  }
+  if (!filePath.trim()) {
+    throw new Error("File path is required.");
+  }
+  const url = buildWorkspaceRawFileUrl(baseUrl, "", threadId, filePath);
+  return fetchBinaryBytes(url, token, signal);
 }
 
 export async function uploadAttachment(

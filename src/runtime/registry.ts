@@ -206,6 +206,7 @@ import {
   updateServerSettings as updateServerSettingsHttp,
   uploadAttachment as uploadAttachmentHttp,
   fetchAttachmentBytes as fetchAttachmentBytesHttp,
+  fetchWorkspaceRawFileBytes as fetchWorkspaceRawFileBytesHttp,
   verifyAttachment as verifyAttachmentHttp,
   type AttachmentBytesResult,
   type AttachmentVerification,
@@ -3845,6 +3846,22 @@ export class ClientRegistry {
       buildHttpBaseUrl(targetOf(connection.saved)),
       connection.saved.token,
       attachmentId,
+      signal,
+    );
+  }
+
+  async fetchWorkspaceRawFileBytes(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    filePath: string,
+    signal?: AbortSignal,
+  ): Promise<AttachmentBytesResult> {
+    const connection = this.requireConnection(environmentId);
+    return fetchWorkspaceRawFileBytesHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      filePath,
       signal,
     );
   }

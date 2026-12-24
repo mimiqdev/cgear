@@ -48,9 +48,12 @@ import {
   mediaKindIconName,
   resolveAttachmentImageUrl,
   resolveAttachmentUrl,
+  resolveAttachmentUrlState,
   resolveWorkspaceRawFileUrl,
+  resolveWorkspaceRawFileUrlState,
   type AttachmentMediaRegistry,
   type MediaKind,
+  type MediaUrlState,
 } from "./attachmentMedia";
 import { UiIcon } from "./icons";
 import { formatBytes } from "./logic";
@@ -477,9 +480,14 @@ export function buildMediaPreviewItemFromAttachment(
         attachment.mimeType,
       );
     } else {
-      src = resolveAttachmentUrl(options.registry, envId, attachment.id);
+      src = resolveAttachmentUrl(options.registry, envId, attachment.id, attachment.mimeType);
     }
-    downloadUrl = resolveAttachmentUrl(options.registry, envId, attachment.id);
+    downloadUrl = resolveAttachmentUrl(
+      options.registry,
+      envId,
+      attachment.id,
+      attachment.mimeType,
+    );
   }
 
   return {
@@ -539,7 +547,6 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
   } | null>(null);
   const tableMode = signal<"table" | "raw">("table");
   const tableSort = signal<DataTableSort | null>(null);
-  const mediaDataUri = signal<{ key: string; url: string } | null>(null);
 
   let scrollRef: ScrollRef | undefined;
   let wasOpen = false;
@@ -607,18 +614,41 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
     return classifyMediaKind(item.mimeType, item.name);
   });
 
-  const effectiveMediaSrc = computed<string | null>(() => {
+  const effectiveMediaState = computed<MediaUrlState>(() => {
     const item = currentItem();
-    if (item === null) return null;
-    if (item.src !== undefined && item.src !== null && item.src !== "") return item.src;
+    if (item === null) return { status: "unavailable", url: null };
+    if (item.src !== undefined && item.src !== null && item.src !== "") {
+      return { status: "ready", url: item.src };
+    }
     if (item.dataBase64 !== undefined && item.dataBase64 !== null && item.dataBase64.trim() !== "") {
       const mime = item.mimeType?.trim() || "application/octet-stream";
-      return `data:${mime};base64,${item.dataBase64.trim()}`;
+      return { status: "ready", url: `data:${mime};base64,${item.dataBase64.trim()}` };
     }
-    const fetched = mediaDataUri();
-    if (fetched !== null && fetched.key === item.id) return fetched.url;
-    return null;
+    if (props.registry && item.environmentId) {
+      if (item.filePath && item.threadId) {
+        return resolveWorkspaceRawFileUrlState(
+          props.registry,
+          item.environmentId,
+          item.threadId,
+          item.filePath,
+        );
+      }
+      if (item.attachmentId) {
+        return resolveAttachmentUrlState(
+          props.registry,
+          item.environmentId,
+          item.attachmentId,
+          item.mimeType,
+        );
+      }
+    }
+    return { status: "unavailable", url: null };
   });
+
+  const effectiveMediaSrc = computed<string | null>(() => effectiveMediaState().url);
+  const effectiveMediaLoading = computed<boolean>(
+    () => effectiveMediaState().status === "loading",
+  );
 
   // Load text content for code/markdown/text/table items, and fallback bytes for pinned media.
   effect(() => {
@@ -699,31 +729,6 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
         }
       })();
       return;
-    }
-
-    // For pinned E2E environments where direct query-token URLs are null, fetch bytes as data URI.
-    if (
-      (kind === "audio" || kind === "video" || kind === "pdf") &&
-      !item.src &&
-      !item.dataBase64 &&
-      item.attachmentId &&
-      item.environmentId &&
-      props.registry
-    ) {
-      void props.registry
-        .fetchAttachmentBytes(item.environmentId, item.attachmentId)
-        .then((res) => {
-          if (loadSeq !== currentSeq) return;
-          const mime =
-            res.contentType.split(";", 1)[0]?.trim() ||
-            item.mimeType ||
-            "application/octet-stream";
-          mediaDataUri.set({
-            key: item.id,
-            url: `data:${mime};base64,${bytesToBase64(res.bytes)}`,
-          });
-        })
-        .catch(() => undefined);
     }
   });
 
@@ -841,6 +846,28 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
         const res = await props.registry.fetchAttachmentBytes(
           item.environmentId,
           item.attachmentId,
+        );
+        const mime =
+          res.contentType.split(";", 1)[0]?.trim() ||
+          item.mimeType ||
+          "application/octet-stream";
+        url = `data:${mime};base64,${bytesToBase64(res.bytes)}`;
+      } catch {
+        toast.error("Could not load file for download.");
+        return;
+      }
+    } else if (
+      !url &&
+      item.filePath &&
+      item.environmentId &&
+      item.threadId &&
+      props.registry?.fetchWorkspaceRawFileBytes
+    ) {
+      try {
+        const res = await props.registry.fetchWorkspaceRawFileBytes(
+          item.environmentId,
+          item.threadId,
+          item.filePath,
         );
         const mime =
           res.contentType.split(";", 1)[0]?.trim() ||
@@ -1102,7 +1129,16 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
                   </Tooltip>
                 </If>
 
-                <If when={downloadUrl() !== null || (item().attachmentId && item().environmentId && props.registry)}>
+                <If
+                  when={
+                    downloadUrl() !== null ||
+                    (item().attachmentId && item().environmentId && props.registry) ||
+                    (item().filePath &&
+                      item().environmentId &&
+                      item().threadId &&
+                      props.registry?.fetchWorkspaceRawFileBytes)
+                  }
+                >
                   <Tooltip
                     trigger={
                       <Button
@@ -1161,150 +1197,202 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
               {/* IMAGE */}
               <If when={currentKind() === "image"}>
                 <If
-                  when={!imageUnavailable()}
+                  when={!effectiveMediaLoading()}
                   else={
-                    <Alert
-                      variant="destructive"
-                      icon="circle-alert"
-                      testID="attachment-preview-image-error"
-                      class="max-w-md"
+                    <View
+                      testID="attachment-preview-image-loading"
+                      class="flex-row items-center gap-2 p-6"
                     >
-                      <AlertDescription
-                        description="Image unavailable. The file could not be loaded or may have been removed."
-                        class="text-sm"
-                      />
-                    </Alert>
+                      <Spinner class="size-4 text-muted-foreground" />
+                      <Text class="text-sm text-muted-foreground">Loading image…</Text>
+                    </View>
                   }
                 >
-                  <Scroll
-                    ref={(el) => {
-                      scrollRef = el;
-                    }}
-                    minimumZoomScale={IMAGE_PREVIEW_MIN_ZOOM}
-                    maximumZoomScale={IMAGE_PREVIEW_MAX_ZOOM}
-                    zoomScale={zoom()}
-                    onScroll={({ zoomScale }) => {
-                      if (props.open && Number.isFinite(zoomScale)) {
-                        zoom.set(clampPreviewZoom(zoomScale));
-                      }
-                    }}
-                    zoomable
-                    centerContent
-                    style={{ width: viewportSize().width, height: viewportSize().height }}
-                    testID="attachment-preview-image-scroll"
+                  <If
+                    when={!imageUnavailable()}
+                    else={
+                      <Alert
+                        variant="destructive"
+                        icon="circle-alert"
+                        testID="attachment-preview-image-error"
+                        class="max-w-md"
+                      >
+                        <AlertDescription
+                          description="Image unavailable. The file could not be loaded or may have been removed."
+                          class="text-sm"
+                        />
+                      </Alert>
+                    }
                   >
-                    <View
+                    <Scroll
+                      ref={(el) => {
+                        scrollRef = el;
+                      }}
+                      minimumZoomScale={IMAGE_PREVIEW_MIN_ZOOM}
+                      maximumZoomScale={IMAGE_PREVIEW_MAX_ZOOM}
+                      zoomScale={zoom()}
+                      onScroll={({ zoomScale }) => {
+                        if (props.open && Number.isFinite(zoomScale)) {
+                          zoom.set(clampPreviewZoom(zoomScale));
+                        }
+                      }}
+                      zoomable
+                      centerContent
                       style={{ width: viewportSize().width, height: viewportSize().height }}
-                      class="items-center justify-center"
+                      testID="attachment-preview-image-scroll"
                     >
-                      <Image
-                        src={effectiveMediaSrc() ?? ""}
-                        accessibilityLabel={item().name}
-                        onLoad={({ size }) => {
-                          if (size.width > 0 && size.height > 0) {
-                            naturalSize.set({ width: size.width, height: size.height });
-                          }
-                        }}
-                        onError={() => failedSrc.set(effectiveMediaSrc())}
-                        style={{ width: fittedSize().width, height: fittedSize().height }}
-                        class="rounded-md object-contain"
-                        testID="attachment-preview-img"
-                      />
-                    </View>
-                  </Scroll>
+                      <View
+                        style={{ width: viewportSize().width, height: viewportSize().height }}
+                        class="items-center justify-center"
+                      >
+                        <Image
+                          src={effectiveMediaSrc() ?? ""}
+                          accessibilityLabel={item().name}
+                          onLoad={({ size }) => {
+                            if (size.width > 0 && size.height > 0) {
+                              naturalSize.set({ width: size.width, height: size.height });
+                            }
+                          }}
+                          onError={() => failedSrc.set(effectiveMediaSrc())}
+                          style={{ width: fittedSize().width, height: fittedSize().height }}
+                          class="rounded-md object-contain"
+                          testID="attachment-preview-img"
+                        />
+                      </View>
+                    </Scroll>
+                  </If>
                 </If>
               </If>
 
               {/* AUDIO */}
               <If when={currentKind() === "audio"}>
                 <If
-                  when={effectiveMediaSrc() !== null}
+                  when={!effectiveMediaLoading()}
                   else={
-                    <View class="items-center gap-2 p-6">
-                      <UiIcon name="music" class="size-8 tint-muted-foreground" />
-                      <Text class="text-sm text-muted-foreground">
-                        Audio preview unavailable for this connection.
-                      </Text>
+                    <View
+                      testID="attachment-preview-audio-loading"
+                      class="flex-row items-center gap-2 p-6"
+                    >
+                      <Spinner class="size-4 text-muted-foreground" />
+                      <Text class="text-sm text-muted-foreground">Loading audio…</Text>
                     </View>
                   }
                 >
-                  <View
-                    class="overflow-hidden rounded-lg border border-border/70 bg-black"
-                    style={{ width: viewportSize().width, height: 220 }}
+                  <If
+                    when={effectiveMediaSrc() !== null}
+                    else={
+                      <View class="items-center gap-2 p-6">
+                        <UiIcon name="music" class="size-8 tint-muted-foreground" />
+                        <Text class="text-sm text-muted-foreground">
+                          Audio preview unavailable for this connection.
+                        </Text>
+                      </View>
+                    }
                   >
-                    <WebView
-                      testID="attachment-preview-audio"
+                    <View
+                      class="overflow-hidden rounded-lg border border-border/70 bg-black"
                       style={{ width: viewportSize().width, height: 220 }}
-                      incognito
-                      src={buildHtmlDataUri(
-                        buildAudioPlayerHtml(
-                          effectiveMediaSrc()!,
-                          item().name,
-                          item().mimeType,
-                        ),
-                      )}
-                    />
-                  </View>
+                    >
+                      <WebView
+                        testID="attachment-preview-audio"
+                        style={{ width: viewportSize().width, height: 220 }}
+                        incognito
+                        src={buildHtmlDataUri(
+                          buildAudioPlayerHtml(
+                            effectiveMediaSrc()!,
+                            item().name,
+                            item().mimeType,
+                          ),
+                        )}
+                      />
+                    </View>
+                  </If>
                 </If>
               </If>
 
               {/* VIDEO */}
               <If when={currentKind() === "video"}>
                 <If
-                  when={effectiveMediaSrc() !== null}
+                  when={!effectiveMediaLoading()}
                   else={
-                    <View class="items-center gap-2 p-6">
-                      <UiIcon name="film" class="size-8 tint-muted-foreground" />
-                      <Text class="text-sm text-muted-foreground">
-                        Video preview unavailable for this connection.
-                      </Text>
+                    <View
+                      testID="attachment-preview-video-loading"
+                      class="flex-row items-center gap-2 p-6"
+                    >
+                      <Spinner class="size-4 text-muted-foreground" />
+                      <Text class="text-sm text-muted-foreground">Loading video…</Text>
                     </View>
                   }
                 >
-                  <View
-                    class="overflow-hidden rounded-lg border border-border/70 bg-black"
-                    style={{ width: viewportSize().width, height: viewportSize().height }}
+                  <If
+                    when={effectiveMediaSrc() !== null}
+                    else={
+                      <View class="items-center gap-2 p-6">
+                        <UiIcon name="film" class="size-8 tint-muted-foreground" />
+                        <Text class="text-sm text-muted-foreground">
+                          Video preview unavailable for this connection.
+                        </Text>
+                      </View>
+                    }
                   >
-                    <WebView
-                      testID="attachment-preview-video"
+                    <View
+                      class="overflow-hidden rounded-lg border border-border/70 bg-black"
                       style={{ width: viewportSize().width, height: viewportSize().height }}
-                      incognito
-                      src={buildHtmlDataUri(
-                        buildVideoPlayerHtml(
-                          effectiveMediaSrc()!,
-                          item().name,
-                          item().mimeType,
-                        ),
-                      )}
-                    />
-                  </View>
+                    >
+                      <WebView
+                        testID="attachment-preview-video"
+                        style={{ width: viewportSize().width, height: viewportSize().height }}
+                        incognito
+                        src={buildHtmlDataUri(
+                          buildVideoPlayerHtml(
+                            effectiveMediaSrc()!,
+                            item().name,
+                            item().mimeType,
+                          ),
+                        )}
+                      />
+                    </View>
+                  </If>
                 </If>
               </If>
 
               {/* PDF */}
               <If when={currentKind() === "pdf"}>
                 <If
-                  when={effectiveMediaSrc() !== null}
+                  when={!effectiveMediaLoading()}
                   else={
-                    <View class="items-center gap-3 p-6">
-                      <UiIcon name="fileText" class="size-8 tint-muted-foreground" />
-                      <Text class="text-sm text-muted-foreground">
-                        PDF preview unavailable. Download or open the file to view it.
-                      </Text>
+                    <View
+                      testID="attachment-preview-pdf-loading"
+                      class="flex-row items-center gap-2 p-6"
+                    >
+                      <Spinner class="size-4 text-muted-foreground" />
+                      <Text class="text-sm text-muted-foreground">Loading PDF…</Text>
                     </View>
                   }
                 >
-                  <View
-                    class="overflow-hidden rounded-lg border border-border/70 bg-background"
-                    style={{ width: viewportSize().width, height: viewportSize().height }}
+                  <If
+                    when={effectiveMediaSrc() !== null}
+                    else={
+                      <View class="items-center gap-3 p-6">
+                        <UiIcon name="fileText" class="size-8 tint-muted-foreground" />
+                        <Text class="text-sm text-muted-foreground">
+                          PDF preview unavailable. Download or open the file to view it.
+                        </Text>
+                      </View>
+                    }
                   >
-                    <WebView
-                      testID="attachment-preview-pdf"
+                    <View
+                      class="overflow-hidden rounded-lg border border-border/70 bg-background"
                       style={{ width: viewportSize().width, height: viewportSize().height }}
-                      incognito
-                      src={effectiveMediaSrc()!}
-                    />
-                  </View>
+                    >
+                      <WebView
+                        testID="attachment-preview-pdf"
+                        style={{ width: viewportSize().width, height: viewportSize().height }}
+                        incognito
+                        src={effectiveMediaSrc()!}
+                      />
+                    </View>
+                  </If>
                 </If>
               </If>
 
@@ -1432,7 +1520,11 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
                   <If
                     when={
                       downloadUrl() !== null ||
-                      (item().attachmentId && item().environmentId && props.registry)
+                      (item().attachmentId && item().environmentId && props.registry) ||
+                      (item().filePath &&
+                        item().environmentId &&
+                        item().threadId &&
+                        props.registry?.fetchWorkspaceRawFileBytes)
                     }
                   >
                     <Button

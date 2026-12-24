@@ -9,6 +9,9 @@ import {
   bytesToBase64,
   classifyMediaKind,
   createAttachmentImageCache,
+  createAttachmentMediaCache,
+  createWorkspaceRawFileCache,
+  inferMimeTypeFromPath,
   mediaKindIconName,
   resolveAttachmentUrl,
   resolveWorkspaceRawFileUrl,
@@ -210,15 +213,32 @@ test("classifyMediaKind categorizes images, media, documents, code, tables, and 
   expect(mediaKindIconName("binary")).toBe("file");
 });
 
-test("resolveAttachmentUrl and resolveWorkspaceRawFileUrl respect pinned environments", () => {
+test("resolveAttachmentUrl and resolveWorkspaceRawFileUrl tunnel on pinned environments and stay direct on unpinned", async () => {
+  let rawFetchCalls = 0;
+  let attFetchCalls = 0;
+  let rawUrlCalls = 0;
+  let attUrlCalls = 0;
+
   const unpinned: AttachmentMediaRegistry = {
     getConnection: () => ({
       saved: { host: "127.0.0.1", port: 7319, useTls: false },
     }),
-    fetchAttachmentBytes: async () => ({ bytes: PNG_HEADER, contentType: "image/png" }),
-    attachmentUrl: (_envId, attId) => `http://127.0.0.1:7319/api/attachments/${attId}?token=tok`,
-    workspaceRawFileUrl: (_envId, threadId, path) =>
-      `http://127.0.0.1:7319/api/threads/${threadId}/files/raw?path=${encodeURIComponent(path)}&token=tok`,
+    fetchAttachmentBytes: async () => {
+      attFetchCalls += 1;
+      return { bytes: new Uint8Array([0x25, 0x50, 0x44, 0x46]), contentType: "application/pdf" };
+    },
+    fetchWorkspaceRawFileBytes: async () => {
+      rawFetchCalls += 1;
+      return { bytes: PNG_HEADER, contentType: "image/png" };
+    },
+    attachmentUrl: (_envId, attId) => {
+      attUrlCalls += 1;
+      return `http://127.0.0.1:7319/api/attachments/${attId}?token=tok`;
+    },
+    workspaceRawFileUrl: (_envId, threadId, path) => {
+      rawUrlCalls += 1;
+      return `http://127.0.0.1:7319/api/threads/${threadId}/files/raw?path=${encodeURIComponent(path)}&token=tok`;
+    },
   };
   const pinned: AttachmentMediaRegistry = {
     ...unpinned,
@@ -227,17 +247,186 @@ test("resolveAttachmentUrl and resolveWorkspaceRawFileUrl respect pinned environ
     }),
   };
 
-  expect(resolveAttachmentUrl(unpinned, "env-1", "att-9")).toBe(
+  expect(resolveAttachmentUrl(unpinned, "env-plain-url", "att-9")).toBe(
     "http://127.0.0.1:7319/api/attachments/att-9?token=tok",
   );
-  expect(resolveAttachmentUrl(pinned, "env-1", "att-9")).toBeNull();
-  expect(resolveAttachmentUrl(unpinned, "env-1", "   ")).toBeNull();
-
-  expect(resolveWorkspaceRawFileUrl(unpinned, "env-1", "thr-1", "docs/pic.png")).toBe(
+  expect(resolveAttachmentUrl(unpinned, "env-plain-url", "   ")).toBeNull();
+  expect(resolveWorkspaceRawFileUrl(unpinned, "env-plain-url", "thr-1", "docs/pic.png")).toBe(
     "http://127.0.0.1:7319/api/threads/thr-1/files/raw?path=docs%2Fpic.png&token=tok",
   );
-  expect(resolveWorkspaceRawFileUrl(pinned, "env-1", "thr-1", "docs/pic.png")).toBeNull();
-  expect(resolveWorkspaceRawFileUrl(unpinned, "env-1", "", "docs/pic.png")).toBeNull();
+  expect(resolveWorkspaceRawFileUrl(unpinned, "env-plain-url", "", "docs/pic.png")).toBeNull();
+  expect(attUrlCalls).toBe(1);
+  expect(rawUrlCalls).toBe(1);
+  expect(attFetchCalls).toBe(0);
+  expect(rawFetchCalls).toBe(0);
+
+  // On pinned environments, initial call starts the E2E fetch and never emits a ?token= URL.
+  expect(resolveAttachmentUrl(pinned, "env-pinned-url", "att-pdf-pinned", "application/pdf")).toBeNull();
+  expect(resolveWorkspaceRawFileUrl(pinned, "env-pinned-url", "thr-1", "docs/pic-pinned.png")).toBeNull();
+  expect(attUrlCalls).toBe(1);
+  expect(rawUrlCalls).toBe(1);
+  expect(attFetchCalls).toBe(1);
+  expect(rawFetchCalls).toBe(1);
+
+  await waitForMicrotasks();
+
+  expect(resolveAttachmentUrl(pinned, "env-pinned-url", "att-pdf-pinned", "application/pdf")).toBe(
+    `data:application/pdf;base64,${bytesToBase64(new Uint8Array([0x25, 0x50, 0x44, 0x46]))}`,
+  );
+  expect(resolveWorkspaceRawFileUrl(pinned, "env-pinned-url", "thr-1", "docs/pic-pinned.png")).toBe(
+    "data:image/png;base64,iVBORw0KGgo=",
+  );
+  // Cached hits do not re-fetch.
+  expect(attFetchCalls).toBe(1);
+  expect(rawFetchCalls).toBe(1);
+  expect(attUrlCalls).toBe(1);
+  expect(rawUrlCalls).toBe(1);
+});
+
+test("createWorkspaceRawFileCache tracks loading, error, MIME fallback, and bounded LRU eviction", async () => {
+  const cache = createWorkspaceRawFileCache({ maxEntries: 2 });
+  const calls: string[] = [];
+  let shouldFail = false;
+
+  const registry: AttachmentMediaRegistry = {
+    getConnection: () => ({
+      saved: { host: "127.0.0.1", port: 7319, useTls: false, serverPublicKey: "pk" },
+    }),
+    fetchAttachmentBytes: async () => ({ bytes: PNG_HEADER, contentType: "image/png" }),
+    fetchWorkspaceRawFileBytes: async (_envId, _threadId, filePath) => {
+      calls.push(filePath);
+      if (shouldFail) throw new Error("not found");
+      return { bytes: PNG_HEADER, contentType: "application/octet-stream" };
+    },
+    attachmentUrl: () => "http://127.0.0.1:7319/api/attachments/x?token=secret",
+    workspaceRawFileUrl: () => "http://127.0.0.1:7319/api/threads/t/files/raw?token=secret",
+  };
+
+  expect(inferMimeTypeFromPath("shots/hero.webp")).toBe("image/webp");
+  expect(inferMimeTypeFromPath("audio/clip.mp3")).toBe("audio/mpeg");
+
+  // Loading -> ready with inferred MIME when response sends application/octet-stream.
+  expect(cache.resolveState(registry, "env-1", "thr-1", "a.png")).toEqual({
+    status: "loading",
+    url: null,
+  });
+  expect(cache.resolveState(registry, "env-1", "thr-1", "a.png")).toEqual({
+    status: "loading",
+    url: null,
+  });
+  await waitForMicrotasks();
+  expect(cache.resolveState(registry, "env-1", "thr-1", "a.png")).toEqual({
+    status: "ready",
+    url: "data:image/png;base64,iVBORw0KGgo=",
+  });
+  expect(calls).toEqual(["a.png"]);
+
+  // Fill second slot, touch a.png so b.png becomes oldest, then insert c.png (evicts b.png).
+  expect(cache.resolveState(registry, "env-1", "thr-1", "b.jpg").status).toBe("loading");
+  await waitForMicrotasks();
+  expect(cache.resolveState(registry, "env-1", "thr-1", "b.jpg").url).toBe(
+    "data:image/jpeg;base64,iVBORw0KGgo=",
+  );
+  // Touch a.png so it stays hot.
+  expect(cache.resolveState(registry, "env-1", "thr-1", "a.png").status).toBe("ready");
+  expect(cache.resolveState(registry, "env-1", "thr-1", "c.webp").status).toBe("loading");
+  await waitForMicrotasks();
+  expect(cache.resolveState(registry, "env-1", "thr-1", "c.webp").url).toBe(
+    "data:image/webp;base64,iVBORw0KGgo=",
+  );
+
+  // a.png is still cached; b.jpg was evicted and triggers a refetch.
+  expect(cache.resolveState(registry, "env-1", "thr-1", "a.png").status).toBe("ready");
+  expect(calls.length).toBe(3);
+  expect(cache.resolveState(registry, "env-1", "thr-1", "b.jpg").status).toBe("loading");
+  await waitForMicrotasks();
+  expect(calls.length).toBe(4);
+
+  // Failure transitions to error and caches the failure without falling back to ?token=.
+  shouldFail = true;
+  expect(cache.resolveState(registry, "env-1", "thr-1", "missing.png").status).toBe("loading");
+  await waitForMicrotasks();
+  expect(cache.resolveState(registry, "env-1", "thr-1", "missing.png")).toEqual({
+    status: "error",
+    url: null,
+  });
+  expect(cache.resolveState(registry, "env-1", "thr-1", "missing.png")).toEqual({
+    status: "error",
+    url: null,
+  });
+  expect(calls.length).toBe(5);
+});
+
+test("createAttachmentMediaCache handles pinned PDF/audio/video loading, ready, and error states", async () => {
+  const cache = createAttachmentMediaCache({ maxEntries: 2 });
+  let shouldFail = false;
+  let fetchCalls = 0;
+  let urlCalls = 0;
+
+  const registry: AttachmentMediaRegistry = {
+    getConnection: () => ({
+      saved: { host: "127.0.0.1", port: 7319, useTls: false, serverPublicKey: "pk" },
+    }),
+    fetchAttachmentBytes: async () => {
+      fetchCalls += 1;
+      if (shouldFail) throw new Error("boom");
+      return { bytes: new Uint8Array([1, 2, 3]), contentType: "application/octet-stream" };
+    },
+    attachmentUrl: () => {
+      urlCalls += 1;
+      return "http://127.0.0.1:7319/api/attachments/a?token=secret";
+    },
+  };
+
+  expect(cache.resolveState(registry, "env-1", "att-audio", "audio/mpeg")).toEqual({
+    status: "loading",
+    url: null,
+  });
+  await waitForMicrotasks();
+  expect(cache.resolveState(registry, "env-1", "att-audio", "audio/mpeg")).toEqual({
+    status: "ready",
+    url: `data:audio/mpeg;base64,${bytesToBase64(new Uint8Array([1, 2, 3]))}`,
+  });
+
+  shouldFail = true;
+  expect(cache.resolveState(registry, "env-1", "att-bad", "video/mp4").status).toBe("loading");
+  await waitForMicrotasks();
+  expect(cache.resolveState(registry, "env-1", "att-bad", "video/mp4")).toEqual({
+    status: "error",
+    url: null,
+  });
+  expect(fetchCalls).toBe(2);
+  expect(urlCalls).toBe(0);
+});
+
+test("resolveMarkdownImageTarget distinguishes loading, ready, and blocked via resolveWorkspaceFileState", () => {
+  expect(
+    resolveMarkdownImageTarget("./assets/shot.png", {
+      workspaceRoot: "/repo",
+      resolveWorkspaceFileState: () => ({ status: "loading", url: null }),
+    }),
+  ).toEqual({ kind: "loading", path: "assets/shot.png" });
+
+  expect(
+    resolveMarkdownImageTarget("./assets/shot.png", {
+      workspaceRoot: "/repo",
+      resolveWorkspaceFileState: () => ({
+        status: "ready",
+        url: "data:image/png;base64,iVBORw0KGgo=",
+      }),
+    }),
+  ).toEqual({
+    kind: "workspace",
+    path: "assets/shot.png",
+    url: "data:image/png;base64,iVBORw0KGgo=",
+  });
+
+  expect(
+    resolveMarkdownImageTarget("./assets/shot.png", {
+      workspaceRoot: "/repo",
+      resolveWorkspaceFileState: () => ({ status: "error", url: null }),
+    }).kind,
+  ).toBe("blocked");
 });
 
 test("extractMarkdownImages ignores fenced code blocks and inline code spans", () => {

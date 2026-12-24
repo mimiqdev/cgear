@@ -68,7 +68,7 @@ import {
   classifyMediaKind,
   mediaKindIconName,
   resolveAttachmentImageUrl,
-  resolveWorkspaceRawFileUrl,
+  resolveWorkspaceRawFileUrlState,
 } from "./attachmentMedia";
 import {
   AttachmentPreviewDialog,
@@ -793,11 +793,11 @@ export function Timeline(props: TimelineProps) {
   const resolveMarkdownImage = (target: string) =>
     resolveMarkdownImageTarget(target, {
       workspaceRoot: workspaceRoot(),
-      resolveWorkspaceFileUrl: (relativePath) => {
+      resolveWorkspaceFileState: (relativePath) => {
         const envId = props.registry.activeEnvironmentId();
         const tid = targetThreadId();
-        if (envId === null || tid === null) return null;
-        return resolveWorkspaceRawFileUrl(props.registry, envId, tid, relativePath);
+        if (envId === null || tid === null) return { status: "unavailable", url: null };
+        return resolveWorkspaceRawFileUrlState(props.registry, envId, tid, relativePath);
       },
     });
 
