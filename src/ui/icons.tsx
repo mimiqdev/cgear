@@ -1,6 +1,14 @@
-import type { StyleProp, ViewStyle } from "nsh";
-import { Image } from "nsh";
+import type { Accessor, MotionSpec, StyleProp, ViewStyle } from "nsh";
+import { cleanup, createMotion, effect, Image, reduceMotion } from "nsh";
 import { Button } from "nsh-shadcn";
+import {
+  buildRotateSpringSpec,
+  firstNumericKeyframeValue,
+  resolveIconMotionSpec,
+  type IconMotionPreset,
+} from "./iconMotion";
+
+export type { IconMotionPreset };
 
 function svgDataUri(paths: string): string {
   const svg = `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'>${paths}</svg>`;
@@ -203,19 +211,98 @@ export type IconName = keyof typeof ICONS;
 export interface UiIconProps {
   name: IconName;
   class?: string;
+  motion?: IconMotionPreset;
+  rotateDeg?: number | Accessor<number>;
+}
+
+const DEFAULT_ICON_CLASS = "size-3.5 shrink-0 tint-muted-foreground";
+
+function resolveRotateDeg(value: number | Accessor<number> | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  return typeof value === "function" ? value() : value;
+}
+
+function seedSpringStart(motion: ReturnType<typeof createMotion>, spec: MotionSpec): void {
+  const startScale = firstNumericKeyframeValue(spec, "scale");
+  if (startScale !== undefined) motion.scale.set(startScale);
+  const startOpacity = firstNumericKeyframeValue(spec, "opacity");
+  if (startOpacity !== undefined) motion.opacity.set(startOpacity);
+  const startRotate = firstNumericKeyframeValue(spec, "rotate");
+  if (startRotate !== undefined) motion.rotate.set(startRotate);
 }
 
 export function UiIcon(props: UiIconProps) {
+  const hasMotion = "motion" in props;
+  const hasRotate = "rotateDeg" in props;
+  if (!hasMotion && !hasRotate) {
+    return (
+      <Image
+        src={ICONS[props.name]}
+        class={props.class ?? DEFAULT_ICON_CLASS}
+      />
+    );
+  }
+
+  const initialRotate = hasRotate ? resolveRotateDeg(props.rotateDeg) : undefined;
+  const motion = createMotion(
+    initialRotate !== undefined ? { initial: { rotate: initialRotate } } : undefined,
+  );
+  cleanup(() => motion.stop());
+
+  if (hasMotion) {
+    let activePreset: IconMotionPreset | undefined;
+    effect(() => {
+      const preset = props.motion;
+      if (preset === undefined) {
+        if (activePreset !== undefined) {
+          activePreset = undefined;
+          motion.reset();
+          const deg = hasRotate ? resolveRotateDeg(props.rotateDeg) : undefined;
+          if (deg !== undefined) motion.rotate.set(deg);
+        }
+        return;
+      }
+      if (activePreset !== undefined && activePreset !== preset) {
+        motion.reset();
+      }
+      activePreset = preset;
+      const spec = resolveIconMotionSpec(preset);
+      if (spec.spring !== undefined) {
+        if (reduceMotion()) {
+          motion.reset();
+          return;
+        }
+        seedSpringStart(motion, spec);
+      }
+      void motion.play(spec);
+    });
+  }
+
+  if (hasRotate) {
+    let initialized = false;
+    effect(() => {
+      const nextDeg = resolveRotateDeg(props.rotateDeg);
+      if (!initialized) {
+        initialized = true;
+        return;
+      }
+      if (nextDeg === undefined || (hasMotion && props.motion !== undefined)) return;
+      void motion.play(buildRotateSpringSpec(nextDeg));
+    });
+  }
+
   return (
     <Image
       src={ICONS[props.name]}
-      class={props.class ?? "size-3.5 shrink-0 tint-muted-foreground"}
+      class={props.class ?? DEFAULT_ICON_CLASS}
+      style={motion.style}
     />
   );
 }
 
 export interface UiIconButtonProps {
   icon: IconName;
+  iconMotion?: IconMotionPreset;
   accessibilityLabel: string;
   onPress?: () => void;
   disabled?: boolean;
@@ -227,6 +314,7 @@ export interface UiIconButtonProps {
 }
 
 export function UiIconButton(props: UiIconButtonProps) {
+  const hasIconMotion = "iconMotion" in props;
   const iconToneClass = () => {
     if (props.tone === "primary") return "tint-primary-foreground";
     if (props.tone === "danger") return "tint-red-600 dark:tint-red-400";
@@ -257,10 +345,18 @@ export function UiIconButton(props: UiIconButtonProps) {
         "bg-transparent hover:bg-accent/80": props.tone !== "primary" && props.active !== true,
       }}
     >
-      <Image
-        src={ICONS[props.icon]}
-        class={`shrink-0 ${props.size === "xs" ? "size-3" : "size-3.5"} ${iconToneClass()}`}
-      />
+      {hasIconMotion ? (
+        <UiIcon
+          name={props.icon}
+          motion={props.iconMotion}
+          class={`shrink-0 ${props.size === "xs" ? "size-3" : "size-3.5"} ${iconToneClass()}`}
+        />
+      ) : (
+        <Image
+          src={ICONS[props.icon]}
+          class={`shrink-0 ${props.size === "xs" ? "size-3" : "size-3.5"} ${iconToneClass()}`}
+        />
+      )}
     </Button>
   );
 }

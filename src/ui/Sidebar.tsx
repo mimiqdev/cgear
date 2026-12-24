@@ -298,6 +298,39 @@ function connectionDotClass(state: ConnectionState): Record<string, boolean> {
   };
 }
 
+function ConnectionStatusDot(props: {
+  state: ConnectionState;
+  sizeClass: string;
+  testID?: string;
+}) {
+  const reconnecting = computed(
+    () => props.state === "connecting" || props.state === "reconnecting",
+  );
+  return (
+    <>
+      <If when={reconnecting()}>
+        <View
+          testID={props.testID}
+          class="shrink-0 items-center justify-center"
+        >
+          <UiIcon
+            name="refresh"
+            motion="pulse"
+            class="size-2.5 shrink-0 tint-sky-500"
+          />
+        </View>
+      </If>
+      <If when={!reconnecting()}>
+        <View
+          class={`${props.sizeClass} shrink-0 rounded-full`}
+          classList={connectionDotClass(props.state)}
+          testID={props.testID}
+        />
+      </If>
+    </>
+  );
+}
+
 function threadStatusBadge(
   status: ThreadStatus,
 ): { label: string; className: string } | null {
@@ -2944,9 +2977,9 @@ export function Sidebar(props: SidebarProps) {
                       {(env) => (
                         <View class="gap-0.5 rounded-md px-1 py-1">
                           <View class="flex-row items-center gap-1.5 min-w-0">
-                            <View
-                              class="size-2 shrink-0 rounded-full"
-                              classList={connectionDotClass(env().connectionState)}
+                            <ConnectionStatusDot
+                              state={env().connectionState}
+                              sizeClass="size-2"
                             />
                             <Text class="flex-1 min-w-0 truncate text-xs font-medium text-sidebar-foreground">
                               {env().displayName}
@@ -3256,9 +3289,9 @@ export function Sidebar(props: SidebarProps) {
                     testID={`environment-${env().environmentId}`}
                     class="h-7 px-2 pt-1 flex-row items-center gap-1.5"
                   >
-                    <View
-                      class="size-1.5 shrink-0 rounded-full"
-                      classList={connectionDotClass(env().connectionState)}
+                    <ConnectionStatusDot
+                      state={env().connectionState}
+                      sizeClass="size-1.5"
                       testID={`environment-dot-${env().environmentId}`}
                     />
                     <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
@@ -3388,9 +3421,9 @@ export function Sidebar(props: SidebarProps) {
                             )
                           }
                           leading={
-                            <View
-                              class="size-1.5 shrink-0 rounded-full"
-                              classList={connectionDotClass(chip().member.connectionState)}
+                            <ConnectionStatusDot
+                              state={chip().member.connectionState}
+                              sizeClass="size-1.5"
                             />
                           }
                           class="h-5 gap-1 rounded bg-muted/60 px-1.5 text-[10px] text-muted-foreground hover:bg-sidebar-accent"
@@ -4710,7 +4743,11 @@ function ThreadRow(props: ThreadRowProps) {
                     </If>
                     <If when={props.runningSubagentCount() > 0}>
                       <View class="shrink-0 flex-row items-center gap-0.5">
-                        <UiIcon name="bot" class="size-2.5 shrink-0 tint-muted-foreground" />
+                        <UiIcon
+                          name="bot"
+                          motion="pulse"
+                          class="size-2.5 shrink-0 tint-muted-foreground"
+                        />
                         <Text class="text-[11px] tabular-nums text-muted-foreground">
                           {String(props.runningSubagentCount())}
                         </Text>
@@ -4738,9 +4775,18 @@ function ThreadRow(props: ThreadRowProps) {
           >
             <If when={statusBadge()}>
               {(badge) => (
-                <Text class={`shrink-0 text-xs font-medium tabular-nums ${badge().className}`}>
-                  {badge().label}
-                </Text>
+                <View class="shrink-0 flex-row items-center gap-1">
+                  <If when={thread().status === "running"}>
+                    <UiIcon
+                      name="sparkles"
+                      motion="breathe"
+                      class="size-2.5 shrink-0 tint-sky-500"
+                    />
+                  </If>
+                  <Text class={`shrink-0 text-xs font-medium tabular-nums ${badge().className}`}>
+                    {badge().label}
+                  </Text>
+                </View>
               )}
             </If>
             <If when={statusBadge() === null}>

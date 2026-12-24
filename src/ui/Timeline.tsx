@@ -80,6 +80,7 @@ import {
   FileQuickPreviewDialog,
   type FileQuickPreviewTarget,
 } from "./FileQuickPreviewDialog";
+import { resolveActiveToolMotion, resolveChevronRotateDeg } from "./iconMotion";
 import { UiIcon, type IconName } from "./icons";
 import {
   classifyNonUserTimelineMessage,
@@ -406,12 +407,16 @@ export function summarizeWorkGroup(entries: readonly WorkLogItem[]): {
       liveLabel = fallbackEntry.streaming ? "Thinking…" : "Thought";
       liveIcon = "sparkles";
     } else {
+      const category = classifyToolCall(fallbackEntry);
       const cmd = extractToolCommand(fallbackEntry.input);
       const paths = extractToolPaths(fallbackEntry.input);
       if (cmd !== null) {
         const preview = cmd.length > 72 ? `${cmd.slice(0, 72)}…` : cmd;
         liveLabel = `Running ${preview}…`;
         liveIcon = "terminal";
+      } else if (category === "search") {
+        liveLabel = `Running ${fallbackEntry.toolName}…`;
+        liveIcon = "search";
       } else if (paths[0] !== undefined) {
         liveLabel = `Running ${fallbackEntry.toolName} ${paths[0]}…`;
         liveIcon = "fileCode";
@@ -435,8 +440,13 @@ function toolStatusDotClass(status: ToolCallStatus): Record<string, boolean> {
   };
 }
 
-function toolIconName(command: string | null, paths: string[]): IconName {
+function toolIconName(
+  command: string | null,
+  paths: string[],
+  category?: ToolCallCategory,
+): IconName {
   if (command !== null) return "terminal";
+  if (category === "search") return "search";
   if (paths.length > 0) return "fileCode";
   return "wrench";
 }
@@ -3283,7 +3293,11 @@ function WorkGroupView(props: {
           class="min-h-6 w-full flex-row items-center gap-2 rounded-md px-1 py-0.5 hover:bg-accent/40 active:opacity-70"
         >
           <If when={props.group().running}>
-            <Spinner class="size-3 shrink-0 text-sky-500" />
+            <UiIcon
+              name={icon()}
+              motion={resolveActiveToolMotion(icon())}
+              class="size-3.5 shrink-0 tint-sky-500"
+            />
           </If>
           <If when={!props.group().running}>
             <UiIcon name={icon()} class="size-3.5 shrink-0 tint-muted-foreground" />
@@ -3297,7 +3311,8 @@ function WorkGroupView(props: {
             {label()}
           </Text>
           <UiIcon
-            name={props.expanded() ? "chevronDown" : "chevronRight"}
+            name="chevronRight"
+            rotateDeg={() => resolveChevronRotateDeg(props.expanded())}
             class="size-3 shrink-0 tint-muted-foreground"
           />
         </CollapsibleTrigger>
@@ -4105,11 +4120,21 @@ function AssistantMessageRow(props: {
                   <Button
                     variant="ghost"
                     size="icon-xs"
-                    icon={copied() ? "check" : "copy"}
                     accessibilityLabel={copied() ? "Copied" : "Copy response"}
                     onPress={copyResponse}
                     testID={`copy-assistant-${props.item().id}`}
-                  />
+                  >
+                    <If when={copied()}>
+                      <UiIcon
+                        name="check"
+                        motion="pop"
+                        class="size-3 shrink-0 tint-emerald-600 dark:tint-emerald-400"
+                      />
+                    </If>
+                    <If when={!copied()}>
+                      <UiIcon name="copy" class="size-3 shrink-0 tint-muted-foreground" />
+                    </If>
+                  </Button>
                 }
               >
                 <TooltipContent text={copied() ? "Copied" : "Copy response"} />
@@ -4197,7 +4222,11 @@ function ReasoningRow(props: {
           class="min-h-6 w-full flex-row items-center gap-2 rounded-md px-1 hover:bg-accent/35 active:opacity-70"
         >
           <If when={streaming()}>
-            <Spinner class="size-3 shrink-0 text-sky-500" />
+            <UiIcon
+              name="sparkles"
+              motion="breathe"
+              class="size-3.5 shrink-0 tint-sky-500"
+            />
           </If>
           <If when={!streaming()}>
             <UiIcon name="sparkles" class="size-3.5 shrink-0 tint-muted-foreground" />
@@ -4209,7 +4238,8 @@ function ReasoningRow(props: {
             {preview() !== "" ? preview() : "Reasoning"}
           </Text>
           <UiIcon
-            name={open() ? "chevronDown" : "chevronRight"}
+            name="chevronRight"
+            rotateDeg={() => resolveChevronRotateDeg(open())}
             class="size-3 shrink-0 tint-muted-foreground"
           />
         </CollapsibleTrigger>
@@ -4261,7 +4291,9 @@ function ToolCallRow(props: {
   const outputText = computed(() => stream()?.text ?? formatPayload(props.item().output));
   const detectedPaths = computed(() => extractToolPaths(props.item().input));
   const commandSummary = computed(() => extractToolCommand(props.item().input));
-  const icon = computed(() => toolIconName(commandSummary(), detectedPaths()));
+  const icon = computed(() =>
+    toolIconName(commandSummary(), detectedPaths(), classifyToolCall(props.item())),
+  );
   const hasDetails = computed(
     () =>
       inputText().trim() !== "" ||
@@ -4289,7 +4321,11 @@ function ToolCallRow(props: {
           class="min-h-6 w-full flex-row items-center gap-2 rounded-md px-1 hover:bg-accent/35 active:opacity-70"
         >
           <If when={props.item().status === "inProgress"}>
-            <Spinner class="size-3 shrink-0 text-sky-500" />
+            <UiIcon
+              name={icon()}
+              motion={resolveActiveToolMotion(icon())}
+              class="size-3.5 shrink-0 tint-sky-500"
+            />
           </If>
           <If when={props.item().status !== "inProgress"}>
             <UiIcon name={icon()} class="size-3.5 shrink-0 tint-muted-foreground" />
@@ -4314,7 +4350,8 @@ function ToolCallRow(props: {
             />
           </If>
           <UiIcon
-            name={open() ? "chevronDown" : "chevronRight"}
+            name="chevronRight"
+            rotateDeg={() => resolveChevronRotateDeg(open())}
             class="size-3 shrink-0 tint-muted-foreground"
           />
         </CollapsibleTrigger>
