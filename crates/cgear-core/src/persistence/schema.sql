@@ -381,7 +381,10 @@ CREATE TABLE IF NOT EXISTS peer_links (
     access_token_hint TEXT NOT NULL,
     peer_access_token TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    revoked_at TEXT
+    revoked_at TEXT,
+    last_checked_at TEXT,
+    last_reachable_at TEXT,
+    last_error TEXT
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_peer_links_active_environment

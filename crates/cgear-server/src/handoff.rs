@@ -20,7 +20,7 @@ use crate::auth::runtime_mode_from_str;
 use crate::http_ws::{ApiError, ApiResult, AppState, authenticate_with_scope};
 use crate::peer::{
     HEADER_MODE_LIMIT, get_active_peer_link_with_token, peer_get_projects,
-    peer_post_handoff_receive,
+    peer_post_handoff_receive, record_peer_call_error, record_peer_health,
 };
 use crate::workspace_api::resolve_thread_workspace_root;
 
@@ -99,16 +99,21 @@ pub(crate) async fn post_handoff_preview(
     };
 
     let target_projects =
-        peer_get_projects(&state.http_client, &link.peer_base_url, &peer_token)
-            .await
-            .map_err(|err| {
-                ApiError::new(
+        match peer_get_projects(&state.http_client, &link.peer_base_url, &peer_token).await {
+            Ok(projects) => {
+                let _ = record_peer_health(state.orchestrator.db(), &link.id, true, None);
+                projects
+            }
+            Err(err) => {
+                record_peer_call_error(state.orchestrator.db(), &link.id, &err);
+                return Err(ApiError::new(
                     StatusCode::BAD_GATEWAY,
                     "peer_unreachable",
                     err.to_string(),
                     true,
-                )
-            })?;
+                ));
+            }
+        };
 
     Ok(Json(HandoffPreviewResponse {
         source,
@@ -393,6 +398,7 @@ async fn deliver(
     )
     .await
     {
+        record_peer_call_error(orchestrator.db(), &link.id, &err);
         let err_msg = format!("{err:#}");
         let is_client_rejection = err.downcast_ref::<StatusCode>().is_some_and(|status| {
             matches!(status.as_u16(), 400 | 401 | 403 | 404 | 409 | 413 | 422)
@@ -421,6 +427,7 @@ async fn deliver(
         ));
     }
 
+    let _ = record_peer_health(orchestrator.db(), &link.id, true, None);
     let confirmed = orchestrator
         .record_handoff_delivery(&released.id, None)
         .await

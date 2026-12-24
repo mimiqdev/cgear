@@ -7,6 +7,7 @@ import {
   Button,
   Card,
   CardContent,
+  Checkbox,
   Dialog,
   DialogContent,
   DialogDescription,
@@ -29,10 +30,17 @@ import {
   Tabs,
   TabsList,
   TabsTrigger,
+  Tooltip,
+  TooltipContent,
   toast,
 } from "nsh-shadcn";
 
-import type { PeerLinkRecord, RuntimeMode } from "../contracts";
+import type {
+  AdvertisedEndpointsResponse,
+  EnvironmentId,
+  PeerLinkRecord,
+  RuntimeMode,
+} from "../contracts";
 import type { ClientRegistry, SavedEnvironment } from "../runtime";
 import {
   RUNTIME_MODES,
@@ -43,6 +51,15 @@ import {
   parsePairingPayload,
   runtimeModeLabel,
 } from "./logic";
+import {
+  BROKERED_INVITE_TTL_SECS,
+  MANUAL_PEER_CHOICE,
+  classifyPeerLinkHealth,
+  computeLinkBackOffer,
+  filterBrokerableTargetEnvironments,
+  hasReversePeerLink,
+  rankRoutableEndpoints,
+} from "./peerLinkPairing";
 
 function statusBadgeProps(tone: ReturnType<typeof connectionMeta>["tone"]): {
   variant: "secondary" | "destructive" | "outline";
@@ -79,6 +96,16 @@ const PEER_MODE_ITEMS = RUNTIME_MODES.map((mode) => ({
   title: runtimeModeLabel(mode),
 }));
 
+function healthBadgeClass(state: "healthy" | "degraded" | "unknown"): string | undefined {
+  if (state === "healthy") {
+    return "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
+  }
+  if (state === "degraded") {
+    return "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300";
+  }
+  return undefined;
+}
+
 export interface PairingDialogProps {
   registry: ClientRegistry;
   open: boolean;
@@ -111,13 +138,81 @@ export function PairingDialog(props: PairingDialogProps) {
   const peerCode = signal("");
   const peerLabel = signal("");
   const peerMode = signal<RuntimeMode>("approval-required");
+  const selectedPeerTarget = signal<string | null>(null);
+  const alsoLinkBack = signal(false);
+  const sourceEndpoints = signal<AdvertisedEndpointsResponse | null>(null);
   const peerBusy = signal(false);
   const peerError = signal<string | null>(null);
+  const peerWarning = signal<string | null>(null);
   const peerSuccess = signal<string | null>(null);
   const peerLinksError = signal<string | null>(null);
   const peerLinksLoading = signal(false);
   const revokingId = signal<string | null>(null);
+  const probingId = signal<string | null>(null);
   let peerLinksGeneration = 0;
+
+  const isEnvConnected = (envId: EnvironmentId): boolean =>
+    props.registry.getStore(envId)?.connectionState() === "connected";
+
+  const brokerableTargets = computed(() =>
+    filterBrokerableTargetEnvironments(
+      props.registry.activeEnvironmentId(),
+      environments(),
+      isEnvConnected,
+      peerLinks(),
+    ),
+  );
+
+  const peerTargetItems = computed(() => [
+    ...brokerableTargets().map((target) => ({
+      value: target.environmentId,
+      title: `${target.displayName} (${formatHostPort(target)})`,
+    })),
+    {
+      value: MANUAL_PEER_CHOICE,
+      title: "Another server (manual)...",
+    },
+  ]);
+
+  const effectivePeerTargetChoice = computed<string>(() => {
+    const explicit = selectedPeerTarget();
+    if (explicit === MANUAL_PEER_CHOICE) return MANUAL_PEER_CHOICE;
+    const targets = brokerableTargets();
+    if (explicit !== null && targets.some((t) => t.environmentId === explicit)) {
+      return explicit;
+    }
+    return targets[0]?.environmentId ?? MANUAL_PEER_CHOICE;
+  });
+
+  const selectedBrokeredTarget = computed<SavedEnvironment | null>(() => {
+    const choice = effectivePeerTargetChoice();
+    if (choice === MANUAL_PEER_CHOICE) return null;
+    return brokerableTargets().find((t) => t.environmentId === choice) ?? null;
+  });
+
+  const canBrokerSelectedTarget = computed(() => {
+    const target = selectedBrokeredTarget();
+    if (target === null) return false;
+    return props.registry.hasSessionScope(target.environmentId, "access:write");
+  });
+
+  const linkBackOffer = computed(() => {
+    const source = activeEnvironment();
+    const target = selectedBrokeredTarget();
+    if (source === null || target === null) return null;
+    const targetLinks = props.registry.getStore(target.environmentId)?.peerLinks() ?? [];
+    const hasSourceWrite = props.registry.hasSessionScope(
+      source.environmentId,
+      "access:write",
+    );
+    return computeLinkBackOffer(
+      source,
+      target,
+      sourceEndpoints(),
+      targetLinks,
+      hasSourceWrite,
+    );
+  });
 
   const loadPeerLinks = async (env: string) => {
     const mine = ++peerLinksGeneration;
@@ -125,6 +220,24 @@ export function PairingDialog(props: PairingDialogProps) {
     peerLinksError.set(null);
     try {
       await props.registry.refreshPeerLinks(env);
+      if (mine !== peerLinksGeneration) return;
+      // Fetch source advertised endpoints and other connected servers' links (best-effort)
+      // to evaluate bidirectional link-back offers and direction badges.
+      const otherConnected = environments().filter(
+        (entry) => entry.environmentId !== env && isEnvConnected(entry.environmentId),
+      );
+      const endpointsTask = props.registry
+        .fetchAdvertisedEndpoints(env)
+        .then((res) => {
+          if (mine === peerLinksGeneration) sourceEndpoints.set(res);
+        })
+        .catch(() => {
+          if (mine === peerLinksGeneration) sourceEndpoints.set(null);
+        });
+      const peerTasks = otherConnected.map((entry) =>
+        props.registry.refreshPeerLinks(entry.environmentId).catch(() => undefined),
+      );
+      await Promise.all([endpointsTask, ...peerTasks]);
     } catch (fetchError) {
       if (mine !== peerLinksGeneration) return;
       peerLinksError.set(describeError(fetchError));
@@ -134,55 +247,195 @@ export function PairingDialog(props: PairingDialogProps) {
   };
 
   effect(() => {
-    if (!props.open || section() !== "peer-links") return;
+    if (!props.open) {
+      alsoLinkBack.set(false);
+      selectedPeerTarget.set(null);
+      peerMode.set("approval-required");
+      peerCode.set("");
+      peerWarning.set(null);
+      return;
+    }
+    if (section() !== "peer-links") return;
     const env = props.registry.activeEnvironmentId();
     if (env === null) return;
     void loadPeerLinks(env);
   });
 
+  const pairPeerBrokered = async (
+    source: SavedEnvironment,
+    target: SavedEnvironment,
+  ) => {
+    const requestedMode = peerMode();
+    const labelValue = peerLabel().trim();
+    const wantsLinkBack = alsoLinkBack() && linkBackOffer()?.offered === true;
+    const cachedBackOffer = linkBackOffer();
+
+    let targetEndpoints: AdvertisedEndpointsResponse | null = null;
+    try {
+      targetEndpoints = await props.registry.fetchAdvertisedEndpoints(target.environmentId);
+    } catch {
+      targetEndpoints = null;
+    }
+    const targetRanked =
+      rankRoutableEndpoints(targetEndpoints) ??
+      rankRoutableEndpoints(null, target);
+    if (targetRanked === null) {
+      peerError.set(
+        `No LAN or Tailscale address found for ${target.displayName}. Choose "Another server (manual)..." to enter an address.`,
+      );
+      return;
+    }
+
+    // Mint a short-lived single-use invite directly on the target; never store it in state or log it.
+    const forwardInvite = await props.registry.createPairingInvite(target.environmentId, {
+      label: `Peer link from ${source.displayName}`,
+      maxRuntimeMode: requestedMode,
+      ttlSecs: BROKERED_INVITE_TTL_SECS,
+    });
+
+    const record = await props.registry.pairPeerLink(source.environmentId, {
+      host: targetRanked.primary.host,
+      port: targetRanked.primary.port,
+      useTls: targetRanked.primary.useTls,
+      code: forwardInvite.code,
+      label: labelValue !== "" ? labelValue : target.displayName,
+      maxRuntimeMode: requestedMode,
+      ...(targetRanked.alternateUrls.length > 0
+        ? { alternateUrls: targetRanked.alternateUrls }
+        : {}),
+      expectedEnvironmentId: target.environmentId,
+    });
+
+    let reverseLinked = false;
+    let reverseError: string | null = null;
+    if (
+      wantsLinkBack &&
+      cachedBackOffer !== null &&
+      cachedBackOffer.offered &&
+      record.peerEnvironmentId === target.environmentId
+    ) {
+      try {
+        const reverseInvite = await props.registry.createPairingInvite(source.environmentId, {
+          label: `Peer link from ${target.displayName}`,
+          maxRuntimeMode: requestedMode,
+          ttlSecs: BROKERED_INVITE_TTL_SECS,
+        });
+        await props.registry.pairPeerLink(target.environmentId, {
+          host: cachedBackOffer.primary.host,
+          port: cachedBackOffer.primary.port,
+          useTls: cachedBackOffer.primary.useTls,
+          code: reverseInvite.code,
+          label: source.displayName,
+          maxRuntimeMode: requestedMode,
+          ...(cachedBackOffer.alternateUrls.length > 0
+            ? { alternateUrls: cachedBackOffer.alternateUrls }
+            : {}),
+          expectedEnvironmentId: source.environmentId,
+        });
+        reverseLinked = true;
+      } catch (err) {
+        reverseError = describeError(err);
+      }
+    }
+
+    peerLabel.set("");
+    alsoLinkBack.set(false);
+    selectedPeerTarget.set(null);
+
+    if (reverseLinked) {
+      const msg = `Linked ${source.displayName} and ${record.peerName} both ways.`;
+      peerSuccess.set(msg);
+      toast.success(msg);
+    } else if (reverseError !== null) {
+      const msg = `Linked ${source.displayName} → ${record.peerName}, but linking back failed: ${reverseError}`;
+      peerSuccess.set(`Linked ${source.displayName} → ${record.peerName}.`);
+      peerWarning.set(msg);
+      toast.warning(`Linked ${record.peerName} one-way only.`, {
+        description: reverseError,
+      });
+    } else {
+      const msg = `Linked ${source.displayName} → ${record.peerName}.`;
+      peerSuccess.set(msg);
+      toast.success(msg);
+    }
+  };
+
   const pairPeer = async () => {
     if (peerBusy()) return;
-    const env = props.registry.activeEnvironmentId();
-    if (env === null) {
+    const source = activeEnvironment();
+    if (source === null) {
       peerError.set("Select an active environment first.");
       return;
     }
-    const hostValue = peerHost().trim();
-    const portValue = Number(peerPort().trim());
-    const codeValue = peerCode().trim();
-    if (hostValue === "") {
-      peerError.set("Peer host is required.");
-      return;
-    }
-    if (!Number.isInteger(portValue) || portValue < 1 || portValue > 65535) {
-      peerError.set("Peer port must be an integer between 1 and 65535.");
-      return;
-    }
-    if (codeValue === "") {
-      peerError.set("Peer pairing code is required.");
-      return;
-    }
-    const labelValue = peerLabel().trim();
+
     peerBusy.set(true);
     peerError.set(null);
+    peerWarning.set(null);
     peerSuccess.set(null);
     try {
-      const record = await props.registry.pairPeerLink(env, {
+      const brokeredTarget = selectedBrokeredTarget();
+      if (brokeredTarget !== null && canBrokerSelectedTarget()) {
+        await pairPeerBrokered(source, brokeredTarget);
+        return;
+      }
+
+      const hostValue = peerHost().trim();
+      const portValue = Number(peerPort().trim());
+      const codeValue = peerCode().trim();
+      if (hostValue === "") {
+        peerError.set("Peer host is required.");
+        return;
+      }
+      if (!Number.isInteger(portValue) || portValue < 1 || portValue > 65535) {
+        peerError.set("Peer port must be an integer between 1 and 65535.");
+        return;
+      }
+      if (codeValue === "") {
+        peerError.set("Peer pairing code is required.");
+        return;
+      }
+      const labelValue = peerLabel().trim();
+      const record = await props.registry.pairPeerLink(source.environmentId, {
         host: hostValue,
         port: portValue,
         code: codeValue,
         maxRuntimeMode: peerMode(),
         ...(peerUseTls() ? { useTls: true } : {}),
         ...(labelValue !== "" ? { label: labelValue } : {}),
+        ...(brokeredTarget !== null
+          ? { expectedEnvironmentId: brokeredTarget.environmentId }
+          : {}),
       });
       peerCode.set("");
       peerLabel.set("");
-      peerSuccess.set(`Paired with ${record.peerName}.`);
-      toast.success(`Paired with ${record.peerName}.`);
+      peerSuccess.set(`Linked ${source.displayName} → ${record.peerName}.`);
+      toast.success(`Linked ${record.peerName}.`);
     } catch (pairError) {
       peerError.set(describeError(pairError));
     } finally {
       peerBusy.set(false);
+    }
+  };
+
+  const probePeerLinkRow = async (link: PeerLinkRecord) => {
+    const env = props.registry.activeEnvironmentId();
+    if (env === null || probingId() !== null) return;
+    probingId.set(link.id);
+    peerError.set(null);
+    try {
+      const updated = await props.registry.probePeerLink(env, link.id);
+      const health = classifyPeerLinkHealth(updated);
+      if (health.state === "healthy") {
+        toast.success(`${updated.peerName} is reachable.`);
+      } else if (health.state === "degraded") {
+        toast.warning(`${updated.peerName} is unreachable.`, {
+          description: health.detail ?? undefined,
+        });
+      }
+    } catch (probeError) {
+      peerError.set(describeError(probeError));
+    } finally {
+      probingId.set(null);
     }
   };
 
@@ -191,6 +444,7 @@ export function PairingDialog(props: PairingDialogProps) {
     if (env === null || revokingId() !== null) return;
     revokingId.set(link.id);
     peerError.set(null);
+    peerWarning.set(null);
     peerSuccess.set(null);
     try {
       const result = await props.registry.revokePeerLink(env, link.id);
@@ -511,6 +765,17 @@ export function PairingDialog(props: PairingDialogProps) {
                   <AlertDescription description={peerError()} />
                 </Alert>
               </If>
+              <If when={peerWarning() !== null}>
+                <Alert
+                  icon="triangle-alert"
+                  class="border-amber-500/30 bg-amber-500/10 text-amber-900 dark:text-amber-100"
+                >
+                  <AlertDescription
+                    description={peerWarning()}
+                    class="text-amber-800 dark:text-amber-200"
+                  />
+                </Alert>
+              </If>
               <If when={peerSuccess() !== null}>
                 <Alert
                   icon="circle-check"
@@ -533,60 +798,116 @@ export function PairingDialog(props: PairingDialogProps) {
                   <Empty class="rounded-lg border border-dashed border-border py-5">
                     <EmptyHeader>
                       <EmptyTitle title="No peer links yet" />
-                      <EmptyDescription description="Pair another server below to enable thread handoffs." />
+                      <EmptyDescription description="Link another server below to enable thread handoffs and cross-machine delegation." />
                     </EmptyHeader>
                   </Empty>
                 </If>
                 <If when={peerLinks().length > 0}>
-                  <Scroll style={{ maxHeight: 180 }} contentClass="gap-2 pr-1">
+                  <Scroll style={{ maxHeight: 200 }} contentClass="gap-2 pr-1">
                     <Each of={peerLinks()} key={(link) => link.id}>
-                      {(link) => (
-                        <Card class="py-3 gap-0">
-                          <CardContent class="px-4 flex-row items-center gap-3">
-                            <View class="flex-1 min-w-0 gap-0.5">
-                              <View class="flex-row items-center gap-2">
-                                <Text class="text-sm font-medium text-foreground truncate">
-                                  {link().peerName}
+                      {(link) => {
+                        const health = computed(() => classifyPeerLinkHealth(link()));
+                        const bidirectional = computed(() =>
+                          hasReversePeerLink(
+                            props.registry.activeEnvironmentId(),
+                            link(),
+                            (envId) => props.registry.getStore(envId)?.peerLinks() ?? [],
+                          ),
+                        );
+                        const directionLabel = computed(() =>
+                          bidirectional()
+                            ? "Bidirectional ↔"
+                            : `${activeEnvironment()?.displayName ?? "This server"} → ${link().peerName}`,
+                        );
+                        return (
+                          <Card class="py-3 gap-0">
+                            <CardContent class="px-4 flex-row items-center gap-3">
+                              <View class="flex-1 min-w-0 gap-1">
+                                <View class="flex-row flex-wrap items-center gap-1.5">
+                                  <Text class="text-sm font-medium text-foreground truncate">
+                                    {link().peerName}
+                                  </Text>
+                                  <Badge
+                                    label={directionLabel()}
+                                    variant="secondary"
+                                  />
+                                  <Badge
+                                    label={runtimeModeLabel(link().maxRuntimeMode)}
+                                    variant="outline"
+                                  />
+                                  <If
+                                    when={health().detail !== null}
+                                    else={
+                                      <Badge
+                                        label={health().label}
+                                        variant="outline"
+                                        class={healthBadgeClass(health().state)}
+                                      />
+                                    }
+                                  >
+                                    <Tooltip
+                                      trigger={
+                                        <View focusable={true}>
+                                          <Badge
+                                            label={health().label}
+                                            variant="outline"
+                                            class={healthBadgeClass(health().state)}
+                                          />
+                                        </View>
+                                      }
+                                    >
+                                      <TooltipContent text={health().detail ?? ""} />
+                                    </Tooltip>
+                                  </If>
+                                </View>
+                                <Text class="text-xs text-muted-foreground truncate">
+                                  {link().peerBaseUrl}
                                 </Text>
-                                <Badge
-                                  label={
-                                    link().revokedAt !== undefined ? "Revoked" : "Active"
+                                <If when={health().detail !== null}>
+                                  <Text class="text-xs text-destructive truncate">
+                                    {health().detail}
+                                  </Text>
+                                </If>
+                                <Text class="text-xs text-muted-foreground truncate">
+                                  {`Token hint: ${link().accessTokenHint}`}
+                                </Text>
+                              </View>
+                              <View class="flex-row items-center gap-1.5 shrink-0">
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  label={probingId() === link().id ? "Probing…" : "Probe"}
+                                  disabled={
+                                    probingId() !== null || link().revokedAt !== undefined
                                   }
-                                  variant={
-                                    link().revokedAt !== undefined ? "secondary" : "outline"
+                                  leading={
+                                    probingId() === link().id ? (
+                                      <Spinner class="size-3.5" />
+                                    ) : undefined
                                   }
-                                  class={
-                                    link().revokedAt !== undefined
-                                      ? undefined
-                                      : "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                                  onPress={() => void probePeerLinkRow(link())}
+                                  testID={`peer-probe-${link().id}`}
+                                />
+                                <Button
+                                  size="sm"
+                                  variant="destructive"
+                                  label={revokingId() === link().id ? "Revoking…" : "Revoke"}
+                                  disabled={
+                                    revokingId() !== null || link().revokedAt !== undefined
                                   }
+                                  leading={
+                                    revokingId() === link().id ? (
+                                      <Spinner class="size-3.5" />
+                                    ) : undefined
+                                  }
+                                  onPress={() => void revokePeerLink(link())}
+                                  testID={`peer-revoke-${link().id}`}
                                 />
                               </View>
-                              <Text class="text-xs text-muted-foreground truncate">
-                                {link().peerBaseUrl}
-                              </Text>
-                              <Text class="text-xs text-muted-foreground truncate">
-                                {`Max permission: ${runtimeModeLabel(link().maxRuntimeMode)} · ${link().accessTokenHint}`}
-                              </Text>
-                            </View>
-                            <Button
-                              size="sm"
-                              variant="destructive"
-                              label={revokingId() === link().id ? "Revoking…" : "Revoke"}
-                              disabled={
-                                revokingId() !== null || link().revokedAt !== undefined
-                              }
-                              leading={
-                                revokingId() === link().id ? (
-                                  <Spinner class="size-3.5" />
-                                ) : undefined
-                              }
-                              onPress={() => void revokePeerLink(link())}
-                              testID={`peer-revoke-${link().id}`}
-                            />
-                          </CardContent>
-                        </Card>
-                      )}
+                            </CardContent>
+                          </Card>
+                        );
+                      }}
                     </Each>
                   </Scroll>
                 </If>
@@ -595,87 +916,185 @@ export function PairingDialog(props: PairingDialogProps) {
               <Card class="py-4 gap-3">
                 <CardContent class="px-4 gap-3">
                   <Text class="text-sm font-semibold text-foreground">
-                    Pair a peer link
+                    Link another server
                   </Text>
                   <FieldGroup class="gap-3">
-                    <View class="flex-row flex-wrap items-start gap-3">
-                      <Field class="flex-1 min-w-0">
-                        <FieldLabel label="Peer host" />
-                        <Input
-                          value={peerHost()}
-                          onChange={({ value }) => peerHost.set(value)}
-                          placeholder="127.0.0.1"
-                          accessibilityLabel="Peer host"
-                          testID="peer-host"
-                        />
-                      </Field>
-                      <Field class="w-28 shrink-0">
-                        <FieldLabel label="Port" />
-                        <Input
-                          value={peerPort()}
-                          onChange={({ value }) => peerPort.set(value)}
-                          placeholder="7319"
-                          accessibilityLabel="Peer port"
-                          testID="peer-port"
-                        />
-                      </Field>
-                    </View>
-                    <View class="flex-row flex-wrap items-start gap-3">
-                      <Field class="flex-1 min-w-0">
-                        <FieldLabel label="Pairing code" />
-                        <Input
-                          type="password"
-                          value={peerCode()}
-                          onChange={({ value }) => peerCode.set(value)}
-                          placeholder="One-time invite from the peer"
-                          accessibilityLabel="Peer pairing code"
-                          onSubmit={() => void pairPeer()}
-                          testID="peer-code"
-                        />
-                      </Field>
-                      <Field class="flex-1 min-w-0">
-                        <FieldLabel label="Label (optional)" />
-                        <Input
-                          value={peerLabel()}
-                          onChange={({ value }) => peerLabel.set(value)}
-                          placeholder="Peer display name"
-                          accessibilityLabel="Peer label"
-                          testID="peer-label"
-                        />
-                      </Field>
-                    </View>
-                    <View class="flex-row flex-wrap items-center justify-between gap-3">
-                      <Field class="flex-1 min-w-0">
-                        <FieldLabel label="Maximum permission" />
+                    <If when={brokerableTargets().length > 0}>
+                      <Field class="gap-1.5">
+                        <FieldLabel label="Target server" />
                         <Select
-                          items={PEER_MODE_ITEMS}
-                          value={peerMode()}
+                          items={peerTargetItems()}
+                          value={effectivePeerTargetChoice()}
                           onValueChange={({ value }) => {
-                            if (
-                              value !== null &&
-                              RUNTIME_MODES.includes(value as RuntimeMode)
-                            ) {
-                              peerMode.set(value as RuntimeMode);
+                            if (value === null) return;
+                            if (value !== effectivePeerTargetChoice()) {
+                              alsoLinkBack.set(false);
+                              peerCode.set("");
+                              peerError.set(null);
+                              peerWarning.set(null);
                             }
+                            selectedPeerTarget.set(value);
                           }}
-                          accessibilityLabel="Maximum permission for peer link"
+                          accessibilityLabel="Target server to link"
                           class="w-full"
                         />
                       </Field>
-                      <View class="flex-row items-center gap-2 pt-5">
-                        <Switch
-                          checked={peerUseTls()}
-                          onCheckedChange={({ checked }) => peerUseTls.set(checked)}
-                          accessibilityLabel="Use TLS for peer link"
-                        />
-                        <Text class="text-sm text-foreground">Use TLS</Text>
+                    </If>
+
+                    <If
+                      when={
+                        selectedBrokeredTarget() !== null && canBrokerSelectedTarget()
+                      }
+                      else={
+                        <View class="gap-3">
+                          <If
+                            when={
+                              selectedBrokeredTarget() !== null &&
+                              !canBrokerSelectedTarget()
+                            }
+                          >
+                            <Text class="text-xs text-muted-foreground">
+                              {`Your session on ${selectedBrokeredTarget()?.displayName ?? "the target server"} cannot create pairing codes. Enter its address and a one-time invite code manually.`}
+                            </Text>
+                          </If>
+                          <View class="flex-row flex-wrap items-start gap-3">
+                            <Field class="flex-1 min-w-0">
+                              <FieldLabel label="Peer host" />
+                              <Input
+                                value={peerHost()}
+                                onChange={({ value }) => peerHost.set(value)}
+                                placeholder="127.0.0.1"
+                                accessibilityLabel="Peer host"
+                                testID="peer-host"
+                              />
+                            </Field>
+                            <Field class="w-28 shrink-0">
+                              <FieldLabel label="Port" />
+                              <Input
+                                value={peerPort()}
+                                onChange={({ value }) => peerPort.set(value)}
+                                placeholder="7319"
+                                accessibilityLabel="Peer port"
+                                testID="peer-port"
+                              />
+                            </Field>
+                          </View>
+                          <View class="flex-row flex-wrap items-start gap-3">
+                            <Field class="flex-1 min-w-0">
+                              <FieldLabel label="Pairing code" />
+                              <Input
+                                type="password"
+                                value={peerCode()}
+                                onChange={({ value }) => peerCode.set(value)}
+                                placeholder="One-time invite from the peer"
+                                accessibilityLabel="Peer pairing code"
+                                onSubmit={() => void pairPeer()}
+                                testID="peer-code"
+                              />
+                            </Field>
+                            <Field class="flex-1 min-w-0">
+                              <FieldLabel label="Label (optional)" />
+                              <Input
+                                value={peerLabel()}
+                                onChange={({ value }) => peerLabel.set(value)}
+                                placeholder="Peer display name"
+                                accessibilityLabel="Peer label"
+                                testID="peer-label"
+                              />
+                            </Field>
+                          </View>
+                          <View class="flex-row items-center gap-2">
+                            <Switch
+                              checked={peerUseTls()}
+                              onCheckedChange={({ checked }) => peerUseTls.set(checked)}
+                              accessibilityLabel="Use TLS for peer link"
+                            />
+                            <Text class="text-sm text-foreground">Use TLS</Text>
+                          </View>
+                        </View>
+                      }
+                    >
+                      <View class="gap-2 rounded-md border border-border bg-muted/30 p-3">
+                        <Text class="text-xs text-muted-foreground">
+                          {`This client will automatically mint a short-lived (60s) one-time invite on ${selectedBrokeredTarget()?.displayName ?? "the target server"} and pass it directly. The code is never displayed, stored, or logged.`}
+                        </Text>
+                        <Field class="gap-1.5">
+                          <FieldLabel label="Label (optional)" />
+                          <Input
+                            value={peerLabel()}
+                            onChange={({ value }) => peerLabel.set(value)}
+                            placeholder={
+                              selectedBrokeredTarget()?.displayName ?? "Peer display name"
+                            }
+                            accessibilityLabel="Peer label"
+                            testID="peer-label"
+                          />
+                        </Field>
                       </View>
-                    </View>
+                    </If>
+
+                    <Field class="gap-1.5">
+                      <FieldLabel label="Maximum permission" />
+                      <Select
+                        items={PEER_MODE_ITEMS}
+                        value={peerMode()}
+                        onValueChange={({ value }) => {
+                          if (
+                            value !== null &&
+                            RUNTIME_MODES.includes(value as RuntimeMode)
+                          ) {
+                            peerMode.set(value as RuntimeMode);
+                          }
+                        }}
+                        accessibilityLabel="Maximum permission for peer link"
+                        class="w-full"
+                      />
+                      <FieldDescription label="Defaults to Approval required (least privilege)." />
+                    </Field>
+
+                    <If
+                      when={
+                        selectedBrokeredTarget() !== null &&
+                        canBrokerSelectedTarget() &&
+                        linkBackOffer() !== null
+                      }
+                    >
+                      <If
+                        when={linkBackOffer()?.offered === true}
+                        else={
+                          <Text class="text-xs text-muted-foreground">
+                            {`One-way only: ${
+                              linkBackOffer()?.offered === false
+                                ? (linkBackOffer() as { offered: false; reason: string }).reason
+                                : ""
+                            }`}
+                          </Text>
+                        }
+                      >
+                        <View class="flex-row items-start gap-2.5 pt-0.5">
+                          <Checkbox
+                            checked={alsoLinkBack()}
+                            disabled={peerBusy()}
+                            onCheckedChange={({ checked }) => alsoLinkBack.set(checked)}
+                            accessibilityLabel="Also link back (bidirectional)"
+                            testID="peer-also-link-back"
+                          />
+                          <View class="flex-1 min-w-0 gap-0.5">
+                            <Text class="text-sm font-medium text-foreground">
+                              Also link back (bidirectional)
+                            </Text>
+                            <Text class="text-xs text-muted-foreground">
+                              {`Also allow ${selectedBrokeredTarget()?.displayName ?? "the target"} to launch and message threads on ${activeEnvironment()?.displayName ?? "this server"}.`}
+                            </Text>
+                          </View>
+                        </View>
+                      </If>
+                    </If>
                   </FieldGroup>
                   <View class="flex-row flex-wrap items-center gap-3 pt-1">
                     <Button
                       variant="default"
-                      label={peerBusy() ? "Pairing peer…" : "Pair peer"}
+                      label={peerBusy() ? "Linking server…" : "Link server"}
                       disabled={
                         peerBusy() || props.registry.activeEnvironmentId() === null
                       }

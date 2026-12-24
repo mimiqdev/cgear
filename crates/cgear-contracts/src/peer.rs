@@ -68,6 +68,24 @@ pub struct PeerLinkRemoveResult {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PairPeerLinkRequest {
+    pub host: String,
+    pub port: u16,
+    #[serde(default)]
+    pub use_tls: bool,
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_runtime_mode: Option<RuntimeMode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternate_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_environment_id: Option<EnvironmentId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PeerLinkRecord {
     pub id: PeerLinkId,
     pub peer_environment_id: EnvironmentId,
@@ -78,6 +96,12 @@ pub struct PeerLinkRecord {
     pub created_at: IsoDateTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_at: Option<IsoDateTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checked_at: Option<IsoDateTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reachable_at: Option<IsoDateTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

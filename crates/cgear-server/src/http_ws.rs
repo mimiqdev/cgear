@@ -1916,6 +1916,10 @@ fn build_inner_router(state: AppState) -> Router {
         // Phase 3 peer links & handoff routes
         .route("/api/peer-links", get(peer::get_peer_links))
         .route("/api/peer-links/pair", post(peer::post_peer_link_pair))
+        .route(
+            "/api/peer-links/{link_id}/probe",
+            post(peer::post_peer_link_probe),
+        )
         .route("/api/peer-links/{link_id}", delete(peer::delete_peer_link))
         .route(
             "/api/threads/{thread_id}/handoff/preview",

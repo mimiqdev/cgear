@@ -1238,6 +1238,9 @@ fn peer_store_crud_and_idempotency() {
         access_token_hint: "abcd".to_owned(),
         created_at: now.clone(),
         revoked_at: None,
+        last_checked_at: None,
+        last_reachable_at: None,
+        last_error: None,
     };
     PeerStore::insert_peer_link(conn, &link, "secret-token").unwrap();
     assert_eq!(PeerStore::list_peer_links(conn, false).unwrap().len(), 1);

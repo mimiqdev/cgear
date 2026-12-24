@@ -819,9 +819,27 @@ impl OrchestratorMcpService {
             Some(pid) => pid,
             None => {
                 let remote_projects: Vec<ProjectShell> =
-                    peer_get_projects(&self.http_client, &link.peer_base_url, &peer_token)
+                    match peer_get_projects(&self.http_client, &link.peer_base_url, &peer_token)
                         .await
-                        .map_err(|e| McpToolError::new("peer_unreachable", e.to_string()))?;
+                    {
+                        Ok(projects) => {
+                            let _ = crate::peer::record_peer_health(
+                                self.orchestrator.db(),
+                                &link.id,
+                                true,
+                                None,
+                            );
+                            projects
+                        }
+                        Err(e) => {
+                            crate::peer::record_peer_call_error(
+                                self.orchestrator.db(),
+                                &link.id,
+                                &e,
+                            );
+                            return Err(McpToolError::new("peer_unreachable", e.to_string()));
+                        }
+                    };
                 let matched = local_project_title
                     .as_deref()
                     .and_then(|title| {
@@ -895,12 +913,19 @@ impl OrchestratorMcpService {
             .await
             {
                 Ok(_) => {
+                    let _ = crate::peer::record_peer_health(
+                        self.orchestrator.db(),
+                        &link.id,
+                        true,
+                        None,
+                    );
                     if let Some(obj) = response.as_object_mut() {
                         obj.insert("continuationDispatched".to_owned(), json!(true));
                         obj.insert("continuationRunId".to_owned(), json!(run_id));
                     }
                 }
                 Err(err) => {
+                    crate::peer::record_peer_call_error(self.orchestrator.db(), &link.id, &err);
                     if let Some(obj) = response.as_object_mut() {
                         obj.insert("continuationDispatched".to_owned(), json!(false));
                         obj.insert("continuationError".to_owned(), json!(err.to_string()));

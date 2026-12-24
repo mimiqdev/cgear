@@ -746,6 +746,17 @@ export interface PeerLinkRemoveResult {
   remoteError?: string;
 }
 
+export interface PairPeerLinkRequest {
+  host: string;
+  port: number;
+  useTls?: boolean;
+  code: string;
+  label?: string;
+  maxRuntimeMode?: RuntimeMode;
+  alternateUrls?: string[];
+  expectedEnvironmentId?: EnvironmentId;
+}
+
 export interface PeerLinkRecord {
   id: PeerLinkId;
   peerEnvironmentId: EnvironmentId;
@@ -755,6 +766,9 @@ export interface PeerLinkRecord {
   accessTokenHint: string;
   createdAt: IsoDateTime;
   revokedAt?: IsoDateTime;
+  lastCheckedAt?: IsoDateTime | null;
+  lastReachableAt?: IsoDateTime | null;
+  lastError?: string | null;
 }
 
 export interface LinkOrigin {
