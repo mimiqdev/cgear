@@ -497,6 +497,7 @@ fn doctor_and_status_do_not_modify_db_and_redact_secrets() {
             protocol_version: 1,
             listen_addr: "127.0.0.1:0".to_owned(),
             requires_pairing: true,
+            server_public_key: None,
             providers: Vec::new(),
         },
     )

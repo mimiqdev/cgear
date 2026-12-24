@@ -2,6 +2,7 @@
 
 pub mod auth;
 mod command_output;
+pub mod e2e;
 mod vcs_stream;
 pub mod handoff;
 pub mod http_ws;

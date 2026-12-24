@@ -21,6 +21,7 @@ export interface EnvironmentProfile {
   useTls: boolean;
   sessionId: SessionId;
   maxRuntimeMode: RuntimeMode;
+  serverPublicKey?: string;
 }
 
 /** Secret session credential stored separately from connection profiles. */
@@ -30,7 +31,10 @@ export interface EnvironmentCredential {
 }
 
 export type EnvironmentProfilePatch = Partial<
-  Pick<EnvironmentProfile, "displayName" | "host" | "port" | "useTls" | "maxRuntimeMode">
+  Pick<
+    EnvironmentProfile,
+    "displayName" | "host" | "port" | "useTls" | "maxRuntimeMode" | "serverPublicKey"
+  >
 >;
 
 /** Protection level claimed by a `CredentialStore` backend. */
@@ -229,7 +233,7 @@ export function createMemoryCredentialStore(
 }
 
 export function profileOfEnvironment(environment: SavedEnvironment): EnvironmentProfile {
-  return {
+  const profile: EnvironmentProfile = {
     environmentId: environment.environmentId,
     displayName: environment.displayName,
     host: environment.host.trim(),
@@ -238,6 +242,10 @@ export function profileOfEnvironment(environment: SavedEnvironment): Environment
     sessionId: environment.sessionId,
     maxRuntimeMode: environment.maxRuntimeMode,
   };
+  if (environment.serverPublicKey !== undefined && environment.serverPublicKey.trim() !== "") {
+    profile.serverPublicKey = environment.serverPublicKey.trim();
+  }
+  return profile;
 }
 
 export function credentialOfEnvironment(environment: SavedEnvironment): EnvironmentCredential {
@@ -261,7 +269,16 @@ export function combineEnvironmentRecord(
 
 export function parseEnvironmentProfile(value: unknown): EnvironmentProfile | null {
   if (!isRecord(value)) return null;
-  const { environmentId, displayName, host, port, useTls, sessionId, maxRuntimeMode } = value;
+  const {
+    environmentId,
+    displayName,
+    host,
+    port,
+    useTls,
+    sessionId,
+    maxRuntimeMode,
+    serverPublicKey,
+  } = value;
   if (
     typeof environmentId !== "string" ||
     environmentId.trim() === "" ||
@@ -280,7 +297,13 @@ export function parseEnvironmentProfile(value: unknown): EnvironmentProfile | nu
   ) {
     return null;
   }
-  return {
+  if (
+    serverPublicKey !== undefined &&
+    (typeof serverPublicKey !== "string" || serverPublicKey.trim() === "")
+  ) {
+    return null;
+  }
+  const profile: EnvironmentProfile = {
     environmentId,
     displayName,
     host: host.trim(),
@@ -289,6 +312,10 @@ export function parseEnvironmentProfile(value: unknown): EnvironmentProfile | nu
     sessionId,
     maxRuntimeMode: maxRuntimeMode as RuntimeMode,
   };
+  if (typeof serverPublicKey === "string") {
+    profile.serverPublicKey = serverPublicKey.trim();
+  }
+  return profile;
 }
 
 export function parseEnvironmentCredential(value: unknown): EnvironmentCredential | null {
@@ -629,6 +656,8 @@ export async function updateEnvironmentProfile(
       throw new Error(`Environment ${environmentId} is not saved.`);
     }
     const current = profiles[index]!;
+    const serverPublicKey =
+      "serverPublicKey" in patch ? patch.serverPublicKey : current.serverPublicKey;
     const updated = parseEnvironmentProfile({
       environmentId: current.environmentId,
       sessionId: current.sessionId,
@@ -637,6 +666,7 @@ export async function updateEnvironmentProfile(
       port: patch.port ?? current.port,
       useTls: patch.useTls ?? current.useTls,
       maxRuntimeMode: patch.maxRuntimeMode ?? current.maxRuntimeMode,
+      ...(serverPublicKey !== undefined ? { serverPublicKey } : {}),
     });
     if (updated === null) {
       throw new Error(`Invalid profile update for environment ${environmentId}.`);

@@ -113,6 +113,7 @@ import {
   cancelThreadHandoff as cancelThreadHandoffHttp,
   checkProtocolVersion,
   checkoutVcsBranch as checkoutVcsBranchHttp,
+  clearRegisteredServerPublicKey,
   commitVcsChanges as commitVcsChangesHttp,
   createMcpServer as createMcpServerHttp,
   createPairingInvite as createPairingInviteHttp,
@@ -172,6 +173,7 @@ import {
   previewThreadHandoff as previewThreadHandoffHttp,
   readRemoteFile as readRemoteFileHttp,
   refreshProviderDescriptor as refreshProviderDescriptorHttp,
+  registerServerPublicKey,
   rerunPullRequestCi as rerunPullRequestCiHttp,
   revokeAuthorizedSession as revokeAuthorizedSessionHttp,
   revokePeerLink as revokePeerLinkHttp,
@@ -271,6 +273,8 @@ export interface PairAndConnectInput {
   deviceLabel: string;
   deviceOs?: string;
   deviceType?: string;
+  /** Optional server X25519 public key (unpadded base64url) to encrypt & pin pairing. */
+  serverPublicKey?: string;
   /** When explicitly re-pairing an existing environment, rejects mismatched server identities. */
   expectedEnvironmentId?: EnvironmentId;
 }
@@ -432,7 +436,11 @@ function cloneProviderDescriptor(
 }
 
 function targetOf(saved: SavedEnvironment): DirectTarget {
-  return { host: saved.host, port: saved.port, useTls: saved.useTls };
+  const target: DirectTarget = { host: saved.host, port: saved.port, useTls: saved.useTls };
+  if (saved.serverPublicKey !== undefined && saved.serverPublicKey.trim() !== "") {
+    target.serverPublicKey = saved.serverPublicKey.trim();
+  }
+  return target;
 }
 
 function cloneModelSelection(selection: ModelSelection): ModelSelection {
@@ -654,16 +662,30 @@ export class ClientRegistry {
     this.storesByEnvironment.set(stores);
   }
 
+  private clearServerPublicKeyIfUnused(baseUrl: string): void {
+    for (const connection of this.connections.values()) {
+      if (buildHttpBaseUrl(targetOf(connection.saved)) === baseUrl) return;
+    }
+    clearRegisteredServerPublicKey(baseUrl);
+  }
+
   private createConnection(
     saved: SavedEnvironment,
     existingStore?: EnvironmentStore,
     initialSubscriptions?: SupervisorSubscriptionSnapshot,
   ): EnvironmentConnection {
     const store = existingStore ?? new EnvironmentStore(saved.environmentId);
+    const target = targetOf(saved);
+    if (target.serverPublicKey !== undefined) {
+      registerServerPublicKey(buildHttpBaseUrl(target), target.serverPublicKey);
+    }
     const supervisor = new EnvironmentSupervisor({
       environmentId: saved.environmentId,
-      target: targetOf(saved),
+      target,
       token: saved.token,
+      ...(target.serverPublicKey !== undefined
+        ? { serverPublicKey: target.serverPublicKey }
+        : {}),
       store,
       refreshCatalog: async isCurrent => {
         await this.refreshProviders(saved.environmentId, isCurrent);
@@ -722,9 +744,18 @@ export class ClientRegistry {
     const request: PairingExchangeRequest = { code, deviceLabel };
     if (input.deviceOs !== undefined) request.deviceOs = input.deviceOs;
     if (input.deviceType !== undefined) request.deviceType = input.deviceType;
+    const expectedServerPublicKey =
+      input.serverPublicKey?.trim() ||
+      (expectedEnvironmentId !== undefined
+        ? this.connections.get(expectedEnvironmentId)?.saved.serverPublicKey
+        : undefined);
 
     // Pairing exchange sends no existing credentials to the candidate endpoint.
-    const response = await exchangePairingCode(buildHttpBaseUrl(target), request);
+    const response = await exchangePairingCode(
+      buildHttpBaseUrl(target),
+      request,
+      expectedServerPublicKey,
+    );
     if (
       expectedEnvironmentId !== undefined &&
       response.environment.environmentId !== expectedEnvironmentId
@@ -749,6 +780,14 @@ export class ClientRegistry {
       token: response.accessToken,
       maxRuntimeMode: response.maxRuntimeMode,
     };
+    const responseServerPublicKey =
+      typeof response.environment.serverPublicKey === "string" &&
+      response.environment.serverPublicKey.trim() !== ""
+        ? response.environment.serverPublicKey.trim()
+        : undefined;
+    if (responseServerPublicKey !== undefined) {
+      saved.serverPublicKey = responseServerPublicKey;
+    }
 
     return this.withEnvironmentLock(saved.environmentId, async () => {
       const committedSeq = this.lastEnvironmentMutationSeq.get(saved.environmentId) ?? 0;
@@ -854,6 +893,7 @@ export class ClientRegistry {
 
       if (connection !== undefined) {
         this.connections.delete(environmentId);
+        this.clearServerPublicKeyIfUnused(buildHttpBaseUrl(targetOf(connection.saved)));
         this.refreshConnectionSignals();
       }
       if (wasActive) {
@@ -932,6 +972,7 @@ export class ClientRegistry {
 
       if (connection !== undefined) {
         this.connections.delete(environmentId);
+        this.clearServerPublicKeyIfUnused(buildHttpBaseUrl(targetOf(connection.saved)));
         this.refreshConnectionSignals();
       }
       if (wasActive) {

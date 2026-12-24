@@ -12,6 +12,7 @@ import type {
   ThreadId,
 } from "../contracts";
 import { peerThreadKey, type ConnectionState, type EnvironmentStore } from "./environmentStore";
+import { isE2eCryptoAvailable } from "./e2eCrypto";
 import {
   CommandRejectedError,
   EnvironmentIdentityMismatchError,
@@ -29,6 +30,7 @@ import {
   isAuthTransportError,
   isEndpointUnavailableError,
   mintWsTicket,
+  registerServerPublicKey,
   type DirectTarget,
   type RpcWebSocketError,
   type RpcWebSocketHandlers,
@@ -126,6 +128,8 @@ export interface EnvironmentSupervisorOptions {
   environmentId: EnvironmentId;
   target: DirectTarget;
   token: string;
+  /** Pinned server X25519 public key (unpadded base64url) for identity verification and E2E. */
+  serverPublicKey?: string;
   store: EnvironmentStore;
   wsPath?: string;
   initialSubscriptions?: SupervisorSubscriptionSnapshot;
@@ -162,6 +166,7 @@ export class EnvironmentSupervisor {
   private readonly baseUrl: string;
   private readonly wsUrl: string;
   private readonly token: string;
+  private readonly serverPublicKey: string | undefined;
   private readonly store: EnvironmentStore;
   private readonly refreshCatalog: EnvironmentSupervisorOptions["refreshCatalog"];
   private readonly wakeupProbeTimeoutMs: number;
@@ -204,6 +209,12 @@ export class EnvironmentSupervisor {
     this.baseUrl = buildHttpBaseUrl(target);
     this.wsUrl = buildWsUrl(target, options.wsPath);
     this.token = options.token;
+    const pinnedServerPublicKey =
+      options.serverPublicKey?.trim() || options.target.serverPublicKey?.trim() || undefined;
+    this.serverPublicKey = pinnedServerPublicKey;
+    if (pinnedServerPublicKey !== undefined) {
+      registerServerPublicKey(this.baseUrl, pinnedServerPublicKey);
+    }
     this.store = options.store;
     this.refreshCatalog = options.refreshCatalog;
     this.wakeupProbeTimeoutMs = Math.max(
@@ -721,12 +732,9 @@ export class EnvironmentSupervisor {
           immediateRetry: true,
         };
       }
-      if (descriptor.environmentId !== this.environmentId) {
-        const mismatch = new EnvironmentIdentityMismatchError(
-          this.environmentId,
-          descriptor.environmentId,
-        );
-        return { kind: "failure", message: mismatch.message, stable: false };
+      const identityError = this.verifyDescriptorIdentity(descriptor);
+      if (identityError !== null) {
+        return { kind: "failure", message: identityError.message, stable: false };
       }
       const protocolError = checkProtocolVersion(descriptor);
       if (protocolError !== null) {
@@ -787,8 +795,12 @@ export class EnvironmentSupervisor {
       let socketGeneration = this.connectGeneration;
       let socketScope: SocketScope | null = null;
       let connectError: unknown = null;
-      const attempts: Array<string | undefined> =
-        ticket !== undefined ? [ticket, undefined] : [undefined];
+      const requireE2eWs = this.serverPublicKey !== undefined && isE2eCryptoAvailable();
+      const attempts: Array<string | undefined> = requireE2eWs
+        ? [ticket]
+        : ticket !== undefined
+          ? [ticket, undefined]
+          : [undefined];
       for (const attemptTicket of attempts) {
         if (
           this.stopped ||
@@ -811,6 +823,9 @@ export class EnvironmentSupervisor {
             wsUrl: this.wsUrl,
             token: this.token,
             ...(attemptTicket !== undefined ? { ticket: attemptTicket } : {}),
+            ...(this.serverPublicKey !== undefined
+              ? { serverPublicKey: this.serverPublicKey }
+              : {}),
             handlers: this.createSocketHandlers(isCurrent, candidateGeneration),
           });
           socketGeneration = candidateGeneration;
@@ -819,8 +834,8 @@ export class EnvironmentSupervisor {
         } catch (error) {
           candidateScope.active = false;
           connectError = error;
-          // A ticket failure falls through to the Authorization-header attempt.
-          if (attemptTicket === undefined) break;
+          // A ticket failure falls through to the Authorization-header attempt when not E2E.
+          if (attemptTicket === undefined || requireE2eWs) break;
         }
       }
       if (
@@ -1281,6 +1296,38 @@ export class EnvironmentSupervisor {
     }
   }
 
+  private verifyDescriptorIdentity(
+    descriptor: EnvironmentDescriptor,
+  ): EnvironmentIdentityMismatchError | null {
+    if (descriptor.environmentId !== this.environmentId) {
+      return new EnvironmentIdentityMismatchError(
+        this.environmentId,
+        descriptor.environmentId,
+      );
+    }
+    if (this.serverPublicKey !== undefined) {
+      const actualKey =
+        typeof descriptor.serverPublicKey === "string" && descriptor.serverPublicKey.trim() !== ""
+          ? descriptor.serverPublicKey.trim()
+          : undefined;
+      if (actualKey !== this.serverPublicKey) {
+        return new EnvironmentIdentityMismatchError(
+          this.environmentId,
+          descriptor.environmentId,
+          {
+            expectedServerPublicKey: this.serverPublicKey,
+            ...(actualKey !== undefined ? { actualServerPublicKey: actualKey } : {}),
+            message:
+              actualKey === undefined
+                ? `Endpoint did not report serverPublicKey (expected "${this.serverPublicKey}").`
+                : `Endpoint reported serverPublicKey "${actualKey}", expected "${this.serverPublicKey}".`,
+          },
+        );
+      }
+    }
+    return null;
+  }
+
   private async refreshMetadata(
     generation: number,
     initialDescriptor?: EnvironmentDescriptor,
@@ -1295,11 +1342,9 @@ export class EnvironmentSupervisor {
       ) {
         return;
       }
-      if (descriptor.environmentId !== this.environmentId) {
-        throw new EnvironmentIdentityMismatchError(
-          this.environmentId,
-          descriptor.environmentId,
-        );
+      const identityError = this.verifyDescriptorIdentity(descriptor);
+      if (identityError !== null) {
+        throw identityError;
       }
       const protocolError = checkProtocolVersion(descriptor);
       if (protocolError !== null) {
