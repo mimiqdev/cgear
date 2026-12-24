@@ -1,5 +1,5 @@
 import type { JSX, StyleProp, ViewStyle } from "nsh";
-import { Image, Text, View } from "nsh";
+import { Text, View } from "nsh";
 import {
   Alert,
   AlertDescription,
@@ -7,8 +7,6 @@ import {
   type BadgeVariant,
   Button,
   type ButtonVariant as ShadcnButtonVariant,
-  Card,
-  CardContent,
   Field,
   FieldDescription,
   FieldLabel,
@@ -18,9 +16,6 @@ import {
 } from "nsh-shadcn";
 
 import type { Tone } from "./logic";
-
-const CHEVRON_DOWN_ICON =
-  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E";
 
 export type ButtonVariant = "primary" | "secondary" | "ghost" | "danger";
 export type ButtonSize = "xs" | "sm" | "md" | "lg";
@@ -259,30 +254,6 @@ export function UiField(props: UiFieldProps) {
   );
 }
 
-export interface SelectTriggerProps {
-  label: string;
-  minWidth?: number;
-  maxWidth?: number;
-  mono?: boolean;
-}
-
-export function SelectTrigger(props: SelectTriggerProps) {
-  return (
-    <View
-      class="h-7 flex-row items-center justify-between gap-1 rounded-md px-2 text-xs text-muted-foreground transition hover:bg-accent/80 hover:text-foreground"
-      style={{ minWidth: props.minWidth ?? 80, maxWidth: props.maxWidth ?? 220 }}
-    >
-      <Text
-        class="flex-1 min-w-0 truncate text-xs font-medium"
-        classList={{ "font-mono": props.mono === true }}
-      >
-        {props.label}
-      </Text>
-      <Image src={CHEVRON_DOWN_ICON} class="size-3 shrink-0 tint-muted-foreground" />
-    </View>
-  );
-}
-
 export interface UiToggleProps {
   checked: boolean;
   onChange: (checked: boolean) => void;
@@ -300,36 +271,5 @@ export function UiToggle(props: UiToggleProps) {
       />
       <Text class="text-xs text-muted-foreground">{props.label}</Text>
     </View>
-  );
-}
-
-export interface UiStatProps {
-  label: string;
-  value: string;
-  tone?: Tone;
-  mono?: boolean;
-}
-
-export function UiStat(props: UiStatProps) {
-  return (
-    <Card class="flex-1 gap-0 rounded-lg border-border/80 py-0 shadow-sm">
-      <CardContent class="gap-0.5 px-3 py-2">
-        <Text class="text-xs text-muted-foreground">{props.label}</Text>
-        <Text
-          class="text-sm font-semibold text-foreground"
-          classList={{
-            "font-mono": props.mono === true,
-            "text-foreground": props.tone === undefined || props.tone === "neutral",
-            "text-sky-700 dark:text-sky-300": props.tone === "info",
-            "text-emerald-700 dark:text-emerald-300": props.tone === "success",
-            "text-amber-700 dark:text-amber-300": props.tone === "warning",
-            "text-red-700 dark:text-red-300": props.tone === "danger",
-            "text-primary": props.tone === "accent",
-          }}
-        >
-          {props.value}
-        </Text>
-      </CardContent>
-    </Card>
   );
 }
