@@ -2,6 +2,7 @@ import { NotificationOptions } from "./ThreadNotificationsControl";
 import { createNotificationSettings, type NotificationSettings } from "./threadNotifications";
 import type { InputRef, JSX, ViewRef } from "nsh";
 import { cleanup, colorScheme, computed, effect, Scroll, setColorScheme, signal, Text, View } from "nsh";
+import { isAvailable as isDesktopAvailable } from "nsh/desktop";
 import { Button, Dialog, Input, Select, Switch, Tab, Tabs } from "nsh/base";
 
 import type {
@@ -22,7 +23,9 @@ import type {
 } from "../contracts";
 import {
   CommandRejectedError,
+  desktopUpdater as defaultDesktopUpdater,
   type ClientRegistry,
+  type DesktopUpdater,
   type LocalBackendManager,
   type ThemePreference,
 } from "../runtime";
@@ -60,6 +63,7 @@ import type { KeybindingsStore } from "./keybindings";
 import { copyTextToClipboard } from "./commandPaletteLogic";
 import { ConnectionDiagnostics } from "./ConnectionDiagnostics";
 import { LocalServerSettingsCard } from "./LocalServerSettingsCard";
+import { DesktopUpdatesCard } from "./DesktopUpdatesCard";
 import { McpSettingsPanel } from "./McpSettingsPanel";
 import { ProjectProfilePanel } from "./ProjectProfilePanel";
 import { UiIcon, UiIconButton } from "./icons";
@@ -91,6 +95,7 @@ export interface SettingsDialogProps {
   keybindings?: KeybindingsStore;
   registry: ClientRegistry;
   localBackendManager?: LocalBackendManager;
+  updater?: DesktopUpdater;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onOpenPairing?: () => void;
@@ -2295,6 +2300,21 @@ export function SettingsDialog(props: SettingsDialogProps) {
                     onTargetRef={registerTargetRef}
                   >
                     <LocalServerSettingsCard manager={props.localBackendManager!} />
+                  </TargetAnchor>
+                </If>
+
+                <If when={isDesktopAvailable || props.updater?.isSupported() === true}>
+                  <TargetAnchor
+                    id="desktop-updates"
+                    highlighted={highlightedTargetId() === "desktop-updates"}
+                    onTargetRef={registerTargetRef}
+                  >
+                    <SettingsGroup
+                      label="Updates"
+                      description="Check for new versions of the c-gear desktop app and manage update preferences."
+                    >
+                      <DesktopUpdatesCard updater={props.updater ?? defaultDesktopUpdater} />
+                    </SettingsGroup>
                   </TargetAnchor>
                 </If>
 

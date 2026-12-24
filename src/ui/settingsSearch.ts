@@ -27,6 +27,7 @@ export type SettingsTargetId =
   | "notifications"
   | "theme"
   | "local-server"
+  | "desktop-updates"
   | "default-runtime-mode"
   | "default-workspace-mode"
   | "git-fetch-interval"
@@ -100,6 +101,15 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     targetId: "theme",
     scope: "device",
     terms: ["appearance", "color scheme", "dark", "light", "system", "auto", "mode"],
+  },
+  {
+    id: "desktop-updates",
+    title: "Updates",
+    description: "Check for c-gear desktop updates and choose update channel",
+    section: "general",
+    targetId: "desktop-updates",
+    scope: "device",
+    terms: ["update", "updates", "upgrade", "version", "channel", "stable", "nightly", "release"],
   },
   {
     id: "default-runtime-mode",
