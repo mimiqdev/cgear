@@ -1143,3 +1143,211 @@ async fn restart_continuation_includes_interrupted_child_task_note_for_parent_go
         "expected interrupted child task ID in continuation prompt: {cont_prompt}"
     );
 }
+
+#[tokio::test]
+async fn ordinary_main_thread_continues_on_startup_when_setting_enabled() {
+    let orch = make_orchestrator();
+    let project_id = create_project(&orch).await;
+    let thread_id = create_thread(&orch, &project_id, "Ordinary main thread").await;
+    let run_id = RunId::generate();
+    assert_eq!(
+        send_message(&orch, &thread_id, run_id.clone(), "Refactor the parser").await,
+        CommandReceiptStatus::Accepted
+    );
+    orch.ingest_provider_event(ProviderEvent::TurnStarted {
+        thread_id: thread_id.clone(),
+        run_id: run_id.clone(),
+        native_turn_id: Some("turn_ordinary".to_owned()),
+        started_at: IsoDateTime::now(),
+    })
+    .await
+    .expect("ingest turn started");
+
+    // Default ServerSettings has continue_threads_after_server_update = true.
+    let settings = {
+        let db = orch.db().lock().unwrap();
+        cgear_core::SettingsStore::get_server_settings(db.connection()).unwrap()
+    };
+    assert!(settings.continue_threads_after_server_update);
+
+    let summary = ProviderRuntimeRecoveryService::recover_on_startup(&orch)
+        .await
+        .expect("recover_on_startup");
+    assert_eq!(summary.interrupted_runs, 1);
+    assert_eq!(summary.continued_threads, 1);
+
+    let detail = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+    assert_eq!(detail.runs.len(), 2);
+    assert_eq!(detail.runs[0].id, run_id);
+    assert_eq!(detail.runs[0].status, RunStatus::Interrupted);
+    assert_eq!(
+        detail.runs[0].error.as_deref(),
+        Some("interrupted by server restart")
+    );
+    assert_eq!(detail.runs[1].created_by, Actor::Agent);
+    assert_eq!(detail.runs[1].creation_source, CreationSource::Server);
+    assert_eq!(
+        detail.thread.active_run_id.as_ref(),
+        Some(&detail.runs[1].id)
+    );
+    assert_eq!(detail.thread.status, ThreadStatus::Running);
+    assert!(detail.thread.goal.is_none());
+    assert!(detail.items.iter().any(|item| matches!(
+        item,
+        TurnItem::UserMessage {
+            created_by: Actor::Agent,
+            creation_source: CreationSource::Server,
+            text,
+            ..
+        } if text.contains("Note: cgear-server restarted")
+            && text.contains("Before you repeat one that changes state, confirm it did not take effect and is not still running")
+    )));
+}
+
+#[tokio::test]
+async fn restart_continuation_skips_all_threads_when_setting_disabled() {
+    let orch = make_orchestrator();
+    {
+        let db = orch.db().lock().unwrap();
+        cgear_core::SettingsStore::save_server_settings(
+            db.connection(),
+            &cgear_contracts::ServerSettings {
+                continue_threads_after_server_update: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    let project_id = create_project(&orch).await;
+    let ordinary_thread = create_thread(&orch, &project_id, "Ordinary").await;
+    let goal_thread = create_thread(&orch, &project_id, "Goal").await;
+    let ordinary_run_id = RunId::generate();
+    assert_eq!(
+        send_message(&orch, &ordinary_thread, ordinary_run_id.clone(), "ordinary work").await,
+        CommandReceiptStatus::Accepted
+    );
+    orch.ingest_provider_event(ProviderEvent::TurnStarted {
+        thread_id: ordinary_thread.clone(),
+        run_id: ordinary_run_id,
+        native_turn_id: Some("turn_ordinary_disabled".to_owned()),
+        started_at: IsoDateTime::now(),
+    })
+    .await
+    .expect("ingest ordinary turn started");
+    let goal_run_id = RunId::generate();
+    assert_eq!(
+        send_message(&orch, &goal_thread, goal_run_id.clone(), "/goal goal work").await,
+        CommandReceiptStatus::Accepted
+    );
+    orch.ingest_provider_event(ProviderEvent::TurnStarted {
+        thread_id: goal_thread.clone(),
+        run_id: goal_run_id,
+        native_turn_id: Some("turn_goal_disabled".to_owned()),
+        started_at: IsoDateTime::now(),
+    })
+    .await
+    .expect("ingest goal turn started");
+
+    let summary = ProviderRuntimeRecoveryService::recover_on_startup(&orch)
+        .await
+        .expect("recover_on_startup");
+    assert_eq!(summary.interrupted_runs, 2);
+    assert_eq!(summary.continued_threads, 0);
+
+    for tid in [&ordinary_thread, &goal_thread] {
+        let detail = orch.get_thread_detail(tid).unwrap().unwrap();
+        assert_eq!(detail.runs.len(), 1);
+        assert_eq!(detail.runs[0].status, RunStatus::Interrupted);
+        assert_eq!(detail.thread.status, ThreadStatus::Interrupted);
+        assert!(detail.thread.active_run_id.is_none());
+    }
+}
+
+#[tokio::test]
+async fn shutdown_recovery_ignores_late_turn_settled_from_provider() {
+    let orch = make_orchestrator();
+    let project_id = create_project(&orch).await;
+    let thread_id = create_thread(&orch, &project_id, "Shutdown race").await;
+    let adapter = Arc::new(TestProviderAdapter::new("mock", false));
+    let registry = ProviderRegistry::new();
+    registry.register(adapter.clone(), "Mock", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+
+    let run_id = RunId::generate();
+    assert_eq!(
+        send_message(&orch, &thread_id, run_id.clone(), "Long-running work").await,
+        CommandReceiptStatus::Accepted
+    );
+    wait_until(Duration::from_secs(5), || {
+        orch.get_thread_detail(&thread_id)
+            .ok()
+            .flatten()
+            .is_some_and(|d| d.runs.iter().any(|r| r.id == run_id && r.status == RunStatus::Running))
+    })
+    .await;
+
+    // Grab the live provider event sender so we can simulate an exiting child reporting
+    // TurnSettled right after shutdown begins.
+    let provider_tx = adapter
+        .senders
+        .lock()
+        .unwrap()
+        .values()
+        .next()
+        .cloned()
+        .expect("active provider sender");
+
+    let shutdown_handle = worker.shutdown_handle();
+    shutdown_handle.prepare_for_shutdown().await;
+
+    // Late TurnSettled emitted via both the provider stream and direct ingestion must be ignored.
+    let late_event = ProviderEvent::TurnSettled {
+        thread_id: thread_id.clone(),
+        run_id: run_id.clone(),
+        native_turn_id: None,
+        summary: Some("late shutdown completion".to_owned()),
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    };
+    let _ = provider_tx.send(late_event.clone());
+    orch.ingest_provider_event(late_event)
+        .await
+        .expect("ingest late event ignored");
+
+    let shutdown_summary = ProviderRuntimeRecoveryService::recover_on_shutdown(&orch)
+        .expect("recover_on_shutdown");
+    assert_eq!(shutdown_summary.interrupted_runs, 1);
+    assert_eq!(shutdown_summary.continued_threads, 0);
+
+    worker.shutdown().await;
+
+    let detail = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+    assert_eq!(detail.runs.len(), 1);
+    assert_eq!(detail.runs[0].status, RunStatus::Interrupted);
+    assert_eq!(
+        detail.runs[0].error.as_deref(),
+        Some("interrupted by server restart")
+    );
+    assert_eq!(detail.thread.status, ThreadStatus::Interrupted);
+    assert!(detail.thread.active_run_id.is_none());
+
+    let recorded_run_id: Option<String> = {
+        let db = orch.db().lock().unwrap();
+        db.connection()
+            .query_row(
+                "SELECT interrupted_run_id FROM restart_recovery_state WHERE thread_id = ?1",
+                [thread_id.as_str()],
+                |row| row.get(0),
+            )
+            .expect("restart_recovery_state row")
+    };
+    assert_eq!(recorded_run_id.as_deref(), Some(run_id.as_str()));
+
+    // Verify next startup sees the persisted interruption and continues the ordinary thread.
+    let startup_summary = ProviderRuntimeRecoveryService::recover_on_startup(&orch)
+        .await
+        .expect("recover_on_startup");
+    assert_eq!(startup_summary.interrupted_runs, 0);
+    assert_eq!(startup_summary.continued_threads, 1);
+}

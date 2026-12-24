@@ -323,6 +323,7 @@ const DEFAULT_SETTINGS: ServerSettings = {
   defaultWorkspaceMode: "shared",
   autoTitleEnabled: true,
   keepAwakeWhileAgentsWork: true,
+  continueThreadsAfterServerUpdate: true,
   automaticGitFetchInterval: 30_000,
   piBin: null,
   codexBin: null,
@@ -860,6 +861,9 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const fetchDraft = signal("30");
   const autoTitleEnabled = signal<boolean>(DEFAULT_SETTINGS.autoTitleEnabled);
   const keepAwakeWhileAgentsWork = signal<boolean>(DEFAULT_SETTINGS.keepAwakeWhileAgentsWork);
+  const continueThreadsAfterServerUpdate = signal<boolean>(
+    DEFAULT_SETTINGS.continueThreadsAfterServerUpdate,
+  );
   const autoCompactThresholdTokens = signal<number | null>(
     DEFAULT_SETTINGS.autoCompactThresholdTokens ?? null,
   );
@@ -992,6 +996,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
     defaultWorkspaceMode.set(loaded.defaultWorkspaceMode);
     autoTitleEnabled.set(loaded.autoTitleEnabled);
     keepAwakeWhileAgentsWork.set(loaded.keepAwakeWhileAgentsWork);
+    continueThreadsAfterServerUpdate.set(loaded.continueThreadsAfterServerUpdate);
     fetchMs.set(loaded.automaticGitFetchInterval);
     fetchDraft.set(String(loaded.automaticGitFetchInterval / 1000));
     autoCompactThresholdTokens.set(loaded.autoCompactThresholdTokens ?? null);
@@ -1510,6 +1515,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
           defaultWorkspaceMode: defaultWorkspaceMode(),
           autoTitleEnabled: autoTitleEnabled(),
           keepAwakeWhileAgentsWork: keepAwakeWhileAgentsWork(),
+          continueThreadsAfterServerUpdate: continueThreadsAfterServerUpdate(),
           automaticGitFetchInterval: fetchMs(),
           autoCompactThresholdTokens: autoCompactThresholdTokens(),
           autoCompactIdleMinutes: autoCompactIdleMinutes(),
@@ -2502,6 +2508,26 @@ export function SettingsDialog(props: SettingsDialogProps) {
                             }}
                             accessibilityLabel="Keep awake while agents work"
                             testID="settings-keep-awake"
+                          />
+                        }
+                      />
+                      <SettingsRow
+                        targetId="continue-threads-after-restart"
+                        scope="environment"
+                        showScopeBadge={scopedProject() !== null}
+                        highlighted={highlightedTargetId() === "continue-threads-after-restart"}
+                        onTargetRef={registerTargetRef}
+                        title="Continue threads after server restart"
+                        description="Automatically resume threads whose active turn was interrupted by a server restart."
+                        control={
+                          <SettingsSwitch
+                            checked={continueThreadsAfterServerUpdate()}
+                            onChange={(checked) => {
+                              continueThreadsAfterServerUpdate.set(checked);
+                              saveGeneralDefaults();
+                            }}
+                            accessibilityLabel="Continue threads after server restart"
+                            testID="settings-continue-threads-after-restart"
                           />
                         }
                       />

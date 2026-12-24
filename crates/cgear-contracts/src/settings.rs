@@ -43,6 +43,9 @@ pub struct ServerSettings {
     /// Holds an OS sleep inhibitor while agents are working (default true, matching T3 Code).
     #[serde(default = "default_true")]
     pub keep_awake_while_agents_work: bool,
+    /// Automatically continue interrupted threads after a server restart (default true, matching T3 Code).
+    #[serde(default = "default_true")]
+    pub continue_threads_after_server_update: bool,
     /// Milliseconds between active Git status fetches. Zero disables background fetch.
     #[serde(default = "default_git_fetch_interval")]
     pub automatic_git_fetch_interval: u64,
@@ -69,6 +72,7 @@ impl Default for ServerSettings {
             default_workspace_mode: WorkspaceMode::Shared,
             auto_title_enabled: true,
             keep_awake_while_agents_work: true,
+            continue_threads_after_server_update: true,
             automatic_git_fetch_interval: default_git_fetch_interval(),
             pi_bin: None,
             codex_bin: None,

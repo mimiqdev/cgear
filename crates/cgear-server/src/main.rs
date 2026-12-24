@@ -356,6 +356,10 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
     )
     .with_web_dir(args.web_dir.clone());
     let worker = EffectWorker::start(orchestrator.clone(), registry.clone());
+    let shutdown_handle = worker.shutdown_handle();
+    let shutdown_orch = orchestrator.clone();
+    let reconciled_on_signal = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reconciled_flag = Arc::clone(&reconciled_on_signal);
 
     tracing::info!(
         %addr,
@@ -363,9 +367,36 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
         "cgear listening"
     );
 
-    let result = start_server_with_shutdown(listener, state, shutdown_signal()).await;
-    // Mark any still-active runs as interrupted before tearing down provider child processes.
-    let _ = ProviderRuntimeRecoveryService::recover_on_shutdown(&orchestrator);
+    let result = start_server_with_shutdown(listener, state, async move {
+        shutdown_signal().await;
+        // Stop lanes, freeze/abort provider event ingestion, and commit shutdown
+        // reconciliation BEFORE Axum drains HTTP/WS connections or provider children exit.
+        shutdown_handle.prepare_for_shutdown().await;
+        match ProviderRuntimeRecoveryService::recover_on_shutdown(&shutdown_orch) {
+            Ok(summary) => {
+                reconciled_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                tracing::info!(
+                    interrupted_runs = summary.interrupted_runs,
+                    interrupted_threads = summary.interrupted_threads,
+                    cancelled_requests = summary.cancelled_requests,
+                    interrupted_tasks = summary.interrupted_tasks,
+                    settled_effects = summary.settled_effects,
+                    stopped_sessions = summary.stopped_sessions,
+                    "shutdown recovery complete"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "shutdown recovery failed");
+            }
+        }
+    })
+    .await;
+    if !reconciled_on_signal.load(std::sync::atomic::Ordering::SeqCst) {
+        worker.prepare_for_shutdown().await;
+        if let Err(err) = ProviderRuntimeRecoveryService::recover_on_shutdown(&orchestrator) {
+            tracing::warn!(error = %err, "shutdown recovery failed");
+        }
+    }
     worker.shutdown().await;
     drop(server_lock);
     result?;

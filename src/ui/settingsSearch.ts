@@ -33,6 +33,7 @@ export type SettingsTargetId =
   | "git-fetch-interval"
   | "auto-title"
   | "keep-awake"
+  | "continue-threads-after-restart"
   | "auto-compact-threshold"
   | "auto-compact-idle"
   | "custom-instructions"
@@ -165,6 +166,17 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     serverField: "keepAwakeWhileAgentsWork",
     requiresEnvironment: true,
     terms: ["caffeinate", "sleep", "prevent", "stay awake", "power", "inhibit", "laptop", "lid"],
+  },
+  {
+    id: "continue-threads-after-restart",
+    title: "Continue threads after server restart",
+    description: "Automatically resume threads whose active turn was interrupted by a server restart",
+    section: "general",
+    targetId: "continue-threads-after-restart",
+    scope: "environment",
+    serverField: "continueThreadsAfterServerUpdate",
+    requiresEnvironment: true,
+    terms: ["restart", "resume", "continue", "update", "recovery", "interrupted"],
   },
   {
     id: "auto-compact-threshold",

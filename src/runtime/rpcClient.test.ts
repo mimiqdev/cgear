@@ -259,6 +259,7 @@ test("settings, MCP, scheduler, session, invite, and provider HTTP helpers targe
     defaultWorkspaceMode: "worktree",
     autoTitleEnabled: true,
     keepAwakeWhileAgentsWork: true,
+    continueThreadsAfterServerUpdate: true,
     automaticGitFetchInterval: 30_000,
     piBin: null,
     codexBin: "/usr/bin/codex",

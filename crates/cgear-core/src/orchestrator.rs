@@ -117,6 +117,7 @@ pub struct Orchestrator {
     terminal_settlement: Arc<RwLock<Option<Arc<TerminalSettlement>>>>,
     terminal_cleanup: Arc<RwLock<Option<Arc<TerminalCleanup>>>>,
     session_closer: Arc<RwLock<Option<crate::effect_worker::ThreadSessionCloser>>>,
+    shutting_down: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Orchestrator {
@@ -144,7 +145,21 @@ impl Orchestrator {
             terminal_settlement: Arc::new(RwLock::new(None)),
             terminal_cleanup: Arc::new(RwLock::new(None)),
             session_closer: Arc::new(RwLock::new(None)),
+            shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Freezes provider event ingestion during graceful shutdown so late callbacks
+    /// (e.g. TurnSettled/TurnFailed from exiting child processes) cannot overwrite
+    /// active runs before shutdown reconciliation commits.
+    pub fn begin_shutdown(&self) {
+        self.shutting_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Called after commit under command serialization. Detach immediately, reap asynchronously.
@@ -2060,7 +2075,7 @@ impl Orchestrator {
                     error: err,
                 });
             }
-            if thread.queue_held || (thread.goal.is_none() && delegated_task_id.is_none()) {
+            if thread.queue_held {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
                     aggregate_id: thread_id.to_string(),
@@ -2870,6 +2885,9 @@ impl Orchestrator {
     /// orchestrator, buffering ephemeral text deltas in memory and flushing them cleanly
     /// on tool boundaries and turn completion.
     pub async fn ingest_provider_event(&self, event: ProviderEvent) -> Result<()> {
+        if self.is_shutting_down() {
+            return Ok(());
+        }
         match event {
             ProviderEvent::TextDelta {
                 thread_id,
@@ -2897,6 +2915,9 @@ impl Orchestrator {
             } => {
                 let _guard = self.command_lock.lock().await;
                 self.sink.write_internal_with(|tx| {
+                    if self.is_shutting_down() {
+                        return Ok(InternalWrite::default());
+                    }
                     let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)?
                     else {
                         return Ok(InternalWrite::default());
@@ -3296,6 +3317,9 @@ impl Orchestrator {
                 let _guard = self.command_lock.lock().await;
                 let flushed = self.flush_buffered_items(&thread_id, false, &completed_at);
                 self.sink.write_internal_with(|tx| {
+                    if self.is_shutting_down() {
+                        return Ok(InternalWrite::default());
+                    }
                     let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)?
                     else {
                         return Ok(InternalWrite::default());
@@ -3663,6 +3687,9 @@ impl Orchestrator {
                 let _guard = self.command_lock.lock().await;
                 let flushed = self.flush_buffered_items(&thread_id, false, &failed_at);
                 self.sink.write_internal_with(|tx| {
+                    if self.is_shutting_down() {
+                        return Ok(InternalWrite::default());
+                    }
                     let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)?
                     else {
                         return Ok(InternalWrite::default());
