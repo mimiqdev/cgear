@@ -1007,6 +1007,7 @@ export interface RunRecord {
   attachments?: ChatAttachment[];
   usage?: TokenUsage;
   queueOrder?: number;
+  followsThreadSelection?: boolean;
 }
 
 export type DelegatedNotification =
@@ -1346,6 +1347,7 @@ export type OrchestrationCommand =
       runId: RunId;
       text: string;
       attachments?: ChatAttachment[];
+      modelSelection?: ModelSelection;
     }
   | {
       type: "runReorderQueued";

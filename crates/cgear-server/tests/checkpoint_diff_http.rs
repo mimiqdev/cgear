@@ -278,6 +278,7 @@ fn seed_turn(
             attachments: Vec::new(),
             usage: None,
             queue_order: None,
+            follows_thread_selection: false,
         },
     )?;
     if let Some(checkpoint) = checkpoint {
