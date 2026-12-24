@@ -9,6 +9,7 @@ import {
   canForkAsSideChat,
   checkpointStatusMeta,
   classifyDiffLines,
+  classifyNonUserTimelineMessage,
   decodeModelValue,
   describeError,
   describePairingError,
@@ -473,4 +474,184 @@ test("server-backed snooze, unread, side chat, limit recovery, and queued model 
       store,
     ),
   ).toEqual({ followsThread: false, label: "Claude 4" });
+});
+
+test("classifyNonUserTimelineMessage classifies non-user user_message items", () => {
+  expect(
+    classifyNonUserTimelineMessage({
+      createdBy: "user",
+      creationSource: "client",
+      text: "Continue where you left off.",
+    }),
+  ).toBeNull();
+
+  expect(
+    classifyNonUserTimelineMessage({
+      createdBy: "agent",
+      creationSource: "server",
+      text: "Continue where you left off.",
+    }),
+  ).toEqual({
+    kind: "restart",
+    badge: "CG",
+    icon: null,
+    title: "C-Gear restarted and resumed this turn",
+  });
+
+  expect(
+    classifyNonUserTimelineMessage({
+      createdBy: "system",
+      creationSource: "server",
+      text: "Note: cgear-server restarted. Continue where you left off. Your last turn was cut short.",
+    }),
+  ).toEqual({
+    kind: "restart",
+    badge: "CG",
+    icon: null,
+    title: "C-Gear restarted and resumed this turn",
+  });
+
+  expect(
+    classifyNonUserTimelineMessage({
+      createdBy: "agent",
+      creationSource: "server",
+      text: "Update on pull request #42 (https://example.com/pr/42), which C-Gear is watching for you:\nCI passed.",
+    }),
+  ).toEqual({
+    kind: "pr_watch",
+    badge: null,
+    icon: "gitPullRequest",
+    title: "Update on pull request #42 (https://example.com/pr/42), which C-Gear is watching for you:",
+  });
+
+  expect(
+    classifyNonUserTimelineMessage({
+      createdBy: "agent",
+      creationSource: "server",
+      text: "Checks updated on PR #9, which T3 Code is watching for you.",
+    }),
+  ).toEqual({
+    kind: "pr_watch",
+    badge: null,
+    icon: "gitPullRequest",
+    title: "Checks updated on PR #9, which T3 Code is watching for you.",
+  });
+
+  expect(
+    classifyNonUserTimelineMessage({
+      createdBy: "agent",
+      creationSource: "scheduler",
+      text: "\nRun nightly audit\nMore details",
+    }),
+  ).toEqual({
+    kind: "scheduled_task",
+    badge: null,
+    icon: "clock",
+    title: "Run nightly audit",
+  });
+
+  expect(
+    classifyNonUserTimelineMessage({
+      createdBy: "agent",
+      creationSource: "server",
+      text: "[Triggered by schedule: Daily digest]\nSummarize commits.",
+    }),
+  ).toEqual({
+    kind: "scheduled_task",
+    badge: null,
+    icon: "clock",
+    title: "[Triggered by schedule: Daily digest]",
+  });
+
+  expect(
+    classifyNonUserTimelineMessage({
+      createdBy: "agent",
+      creationSource: "scheduler",
+      text: "   ",
+    }),
+  ).toEqual({
+    kind: "scheduled_task",
+    badge: null,
+    icon: "clock",
+    title: "Scheduled task",
+  });
+
+  expect(
+    classifyNonUserTimelineMessage({
+      createdBy: "agent",
+      creationSource: "server",
+      text: "Goal objective: Ship feature\nCheck all tests.",
+    }),
+  ).toEqual({
+    kind: "goal",
+    badge: "CG",
+    icon: null,
+    title: "C-Gear continued goal iteration",
+  });
+
+  expect(
+    classifyNonUserTimelineMessage({
+      createdBy: "agent",
+      creationSource: "server",
+      text: "Active goal: Verify all\n\nContinue working toward the active goal.",
+    }),
+  ).toEqual({
+    kind: "goal",
+    badge: "CG",
+    icon: null,
+    title: "C-Gear continued goal iteration",
+  });
+
+  expect(
+    classifyNonUserTimelineMessage({
+      createdBy: "agent",
+      creationSource: "mcp",
+      senderThreadId: "thread-parent",
+      text: "Please review src/ui/Timeline.tsx\nDetails below.",
+    }),
+  ).toEqual({
+    kind: "agent_message",
+    badge: null,
+    icon: "messageSquare",
+    title: "Please review src/ui/Timeline.tsx",
+  });
+
+  expect(
+    classifyNonUserTimelineMessage({
+      createdBy: "agent",
+      creationSource: "mcp",
+      text: "",
+    }),
+  ).toEqual({
+    kind: "agent_message",
+    badge: null,
+    icon: "messageSquare",
+    title: "Message from another agent",
+  });
+
+  expect(
+    classifyNonUserTimelineMessage({
+      createdBy: "system",
+      creationSource: "server",
+      text: "Background notice\nSecond line",
+    }),
+  ).toEqual({
+    kind: "system",
+    badge: "CG",
+    icon: null,
+    title: "Background notice",
+  });
+
+  expect(
+    classifyNonUserTimelineMessage({
+      createdBy: "agent",
+      creationSource: "server",
+      text: "\n   ",
+    }),
+  ).toEqual({
+    kind: "system",
+    badge: "CG",
+    icon: null,
+    title: "Sent by C-Gear",
+  });
 });
