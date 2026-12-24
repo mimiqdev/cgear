@@ -1184,6 +1184,7 @@ export function Workspace(props: WorkspaceProps) {
               </If>
               <ChatComposer
                 registry={registry}
+                onOpenFile={openFileInInspector}
                 onEditorFocus={(editor) => { focusedEditor = editor; }}
                 pendingQuote={pendingQuote()}
                 onClearQuote={clearActiveQuote}

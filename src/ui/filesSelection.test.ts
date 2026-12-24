@@ -6,6 +6,7 @@ import {
   clampFileSelection,
   emptyFilesContextState,
   extractFileLineReferences,
+  fileQuoteTargets,
   filesContextStorageKey,
   loadFilesContextState,
   MAX_FILE_DRAFT_CHARS,
@@ -220,4 +221,17 @@ describe("files context storage state", () => {
     expect(await loadFilesContextState("env", "a:t-2")).toEqual(stateA);
     await Storage.clear();
   });
+});
+
+test("file shortcuts require complete standalone relative file quotes", () => {
+  const quote = (ref: string) => ["> `" + ref + "`", "```", "excerpt", "```"].join("\r\n");
+  const valid = quote("src/文 件.ts:L2-L3");
+  expect(fileQuoteTargets([valid, valid, quote("a.rs:L7")].join("\n"))).toEqual(["src/文 件.ts:L2-L3", "a.rs:L7"]);
+  for (const ref of ["../x:L1", "src/../x:L1", "/x:L1", "https://host:L1", "C:\\file:L1", "a:L0", "a:L7-L3"]) {
+    expect(fileQuoteTargets(quote(ref))).toEqual([]);
+  }
+  expect(fileQuoteTargets(valid.slice(0,-1))).toEqual([]);
+  expect(fileQuoteTargets("~~~~md\n" + valid + "\n~~~~")).toEqual([]);
+  expect(fileQuoteTargets("> `outer.md:L1`\n````\n" + valid + "\n````")).toEqual(["outer.md:L1"]);
+  expect(fileQuoteTargets(Array.from({length: 60}, (_, i) => quote("f" + i + ":L1")).join("\n")).length).toBe(50);
 });

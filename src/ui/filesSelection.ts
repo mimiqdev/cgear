@@ -378,3 +378,40 @@ export function extractFileLineReferences(
   }
   return references;
 }
+
+// Only offer a shortcut for a complete file quote. Never open a path while
+// parsing a draft or a message, including a quote pasted from another thread.
+export function fileQuoteTargets(text: string): string[] {
+  if (!text.includes("> `") || !text.includes("```")) return [];
+  const targets = new Set<string>();
+  let fence = "";
+  let pending = "";
+  let candidate = "";
+  for (const line of text.split(/\r?\n/)) {
+    if (fence) {
+      const close = line.trim();
+      if (close.length >= fence.length && close[0] === fence[0] && /^(`+|~+)$/.test(close)) {
+        if (candidate && line === fence) targets.add(candidate);
+        if (targets.size >= MAX_STORED_DRAFT_REFERENCES) break;
+        candidate = fence = "";
+      }
+      continue;
+    }
+    const opener = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (opener) {
+      fence = opener;
+      candidate = line === opener && opener[0] === "`" ? pending : "";
+      pending = "";
+      continue;
+    }
+    pending = "";
+    const match = /^> `([^`\x00-\x1f]{1,4096}):L([1-9]\d{0,8})(?:-L([1-9]\d{0,8}))?`$/.exec(line);
+    if (!match) continue;
+    const path = match[1]!;
+    if (path !== path.trim() || path.includes("\\") || path.includes(":") ||
+        path.split("/").some(part => !part || part === "." || part === "..")) continue;
+    if (match[3] && Number(match[3]) < Number(match[2])) continue;
+    pending = line.slice(3, -1);
+  }
+  return [...targets];
+}

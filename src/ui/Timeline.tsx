@@ -1,3 +1,4 @@
+import { FileQuoteLinks } from "./FileQuoteLinks";
 import { FileReadResult } from "./FileReadResult";
 import { fileReadExcerpt } from "./fileReadExcerpt";
 import type { Accessor, ScrollEvent, ScrollRef, ViewRef } from "nsh";
@@ -2508,6 +2509,10 @@ function UserMessageRow(props: {
           style={{ maxWidth: "80%" }}
           selectable
         >
+          <If when={!isExternalAuthor()}>
+            <FileQuoteLinks text={props.item().text} testPrefix={`timeline-file-quote-${props.item().id}`}
+              onOpenFile={props.onOpenFile} />
+          </If>
           <If when={props.item().text !== ""}>
             <Text class="text-sm leading-relaxed text-message-foreground">
               {props.item().text}

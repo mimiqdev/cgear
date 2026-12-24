@@ -193,7 +193,7 @@ export function AssistantCitationsFixture() {
     );
   });
 
-  const seedStore = async (nextMode: "harness" | "workspace") => {
+  const seedStore = async (nextMode: "harness" | "workspace", fileQuotes = false) => {
     const saved = await registry.pairAndConnect({
       host: "127.0.0.1",
       port: 7369,
@@ -207,6 +207,8 @@ export function AssistantCitationsFixture() {
       return;
     }
     const itemsA = makeThreadAItems();
+    const human = itemsA.find(item => item.id === "u-a2");
+    if (fileQuotes && human?.type === "user_message") human.text = "> `src/app.ts:L2-L3`\n```\nsecond\nthird\n```";
     const itemsB = makeThreadBItems();
     const shellA = makeThreadShell("t-a", "Thread A", itemsA.length);
     const shellB = makeThreadShell("t-b", "Thread B", itemsB.length);
@@ -240,6 +242,7 @@ export function AssistantCitationsFixture() {
     registry.activeEnvironmentId.set(saved.environmentId);
     registry.activeProjectId.set("proj-a39");
     registry.activeThreadId.set("t-a");
+    if (fileQuotes) await registry.setDraft(saved.environmentId, "t-a", "> `src/app.ts:L1`\n```\ntop\n```");
     mode.set(nextMode);
     status.set("ready");
   };
@@ -383,6 +386,7 @@ export function AssistantCitationsFixture() {
         <Button testID="a39-init-harness" onPress={() => void seedStore("harness")}>
           <Text>Init harness</Text>
         </Button>
+        <Button testID="a71-init" onPress={() => void seedStore("workspace", true)}><Text>File quotes</Text></Button>
         <Button testID="a39-init-workspace" onPress={() => void seedStore("workspace")}>
           <Text>Init workspace</Text>
         </Button>

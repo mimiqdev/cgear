@@ -1,3 +1,4 @@
+import { FileQuoteLinks } from "./FileQuoteLinks";
 import type { InputRef, ScrollRef } from "nsh";
 import { cleanup, computed, effect, Image, keymap, Picker, Scroll, signal, Text, untracked, View } from "nsh";
 import { Button, Input } from "nsh/base";
@@ -112,6 +113,7 @@ import { ImagePreviewDialog, type ImagePreviewItem } from "./ImagePreviewDialog"
 import { UiButton, UiErrorBanner } from "./primitives";
 
 export interface ChatComposerProps {
+  onOpenFile?: (path: string) => void;
   registry: ClientRegistry;
   threadId?: ThreadId | null;
   embedded?: boolean;
@@ -4185,6 +4187,7 @@ export function ChatComposer(props: ChatComposerProps) {
             else if (event.key === "ArrowDown") navigateHistory("down");
           }}
         >
+          <FileQuoteLinks text={draft()} testPrefix="composer-file-quote" onOpenFile={props.onOpenFile} />
           <If when={(props.pendingQuote ?? null) !== null || attachments().length > 0}>
             <View class="mb-2 gap-1.5">
               <If when={props.pendingQuote ?? null}>

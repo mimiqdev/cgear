@@ -242,3 +242,51 @@ test("Workspace wires citation chip, comment editor, cross-thread isolation, and
     app.dispose();
   }
 });
+
+test("Workspace opens quoted file ranges from history and draft and sends unchanged text only on request", async () => {
+  const sent: Array<{ type?: string; text?: string; threadId?: string }> = [];
+  let reads = 0;
+  const app = await open("./assistantCitations.fixture.tsx", {
+    platform: "linux", width: 1280, height: 820,
+    network: {
+      ...makeNetwork(sent),
+      "GET http://127.0.0.1:7369/api/threads/t-a/files?dir=*": () => ({status:200,body:{entries:[]}}),
+      "GET http://127.0.0.1:7369/api/threads/t-a/files/read*": () => {
+        reads++;
+        return {status: 200, body: {exists: true, path: "src/app.ts", content: "top\nsecond\nthird\nfourth",
+          sha256: "a".repeat(64), sizeBytes: 23, binary: false, truncated: false}};
+      },
+    },
+  });
+  try {
+    await app.press("id:a71-init");
+    const history = "id:timeline-file-quote-u-a2-0";
+    const draft = "id:composer-file-quote-0";
+    await app.waitFor(history);
+    await app.waitFor(draft);
+    expect(reads).toBe(0);
+    await app.press(history);
+    await app.waitFor("id:files-editor");
+    await app.waitUntil(() => !!app.accessibility("id:files-editor")?.label?.includes("lines 2-3"));
+    await app.keyboard.press("shift+a");
+    expect(app.value("id:files-editor")).toBe("top\nA\nfourth");
+    await app.press(draft);
+    await app.waitUntil(() => !!app.accessibility("id:files-editor")?.label?.includes("line 1"));
+    expect(app.value("id:composer-input")).toBe("> `src/app.ts:L1`\n```\ntop\n```");
+    await app.press("id:a39-switch-b");
+    await app.waitFor(draft, {state: "gone"});
+    expect(app.shows(history)).toBe(false);
+    expect(sent.some(cmd => cmd.type === "runSendMessage")).toBe(false);
+    await app.press("id:a39-switch-a");
+    await app.waitFor(draft);
+    await app.press("id:composer-send");
+    await app.waitUntil(() => sent.some(cmd => cmd.type === "runSendMessage"));
+    const sends = sent.filter(cmd => cmd.type === "runSendMessage");
+    expect(sends.length).toBe(1);
+    expect(sends[0]?.threadId).toBe("t-a");
+    expect(sends[0]?.text).toBe("> `src/app.ts:L1`\n```\ntop\n```");
+    await app.waitFor(draft, {state: "gone"});
+  } finally {
+    app.dispose();
+  }
+});

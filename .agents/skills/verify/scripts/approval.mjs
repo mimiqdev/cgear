@@ -811,6 +811,17 @@ export async function checkApproval({ projectDir, baseUrl, observerCode, codes, 
         record("file-search-window", firstWindow === 100 && await matchRows.count() === 120 &&
           await editor.evaluate(el => el.value.startsWith("WindowHit") && el.selectionStart === "WindowHit\n".length * 40),
           "120 matches across two files, result 101 selects line 41 in the second file");
+        const quoteDraft = client.getByTestId("composer-input").locator("textarea");
+        const beforeQuote = await quoteDraft.inputValue();
+        const quoteSource = path.relative(projectDir, path.join(searchDir, "b.txt"));
+        const quoted = ["> `" + quoteSource + ":L2-L3`", "```", "WindowHit", "WindowHit", "```"].join("\n");
+        await quoteDraft.fill(quoted);
+        await client.getByTestId("composer-file-quote-0").click();
+        await client.waitForFunction(el => el.selectionStart === 10 && el.selectionEnd === 29,
+          await editor.elementHandle(), { timeout: 5000 });
+        record("file-quote-range", await quoteDraft.inputValue() === quoted,
+          "Draft shortcut selects lines 2–3 without changing the quoted text");
+        await quoteDraft.fill(beforeQuote);
         fs.writeFileSync(editable, "OriginalTarget (unclosed");
         await client.getByTestId("files-search-regex").click();
         await queryInput.fill("(unclosed");
