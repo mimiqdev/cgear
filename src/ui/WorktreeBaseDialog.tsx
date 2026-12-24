@@ -1,11 +1,31 @@
 import { cleanup, computed, Scroll, signal, Text, View } from "nsh";
-import { Button, Dialog, Input } from "nsh/base";
+import { Button as BaseButton, Input as RefInput } from "nsh/base";
+import {
+  Alert,
+  AlertDescription,
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  Field,
+  FieldLabel,
+  Input,
+  Spinner,
+} from "nsh-shadcn";
 import type { EnvironmentId, GitBranchInfo, GitBranchesSnapshot, ProjectId, PullRequestInfo, OrchestrationCommand, WorktreeBranch } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { mergeBranchSnapshot } from "./branchToolbarLogic";
 import { shouldReusePendingAttempt } from "./AddProjectDialog";
 import { describeError, resolvePiModelSelection } from "./logic";
-import { UiButton } from "./primitives";
+
+const SHADCN_INPUT_CLASS =
+  "shrink h-9 w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs transition outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30";
 
 type WorktreeCommand = Extract<OrchestrationCommand, {type: "threadCreate"}>;
 
@@ -213,170 +233,419 @@ export function WorktreeBaseDialog(props: {
     }
   }
   return (
-    <Dialog open={true} onClose={() => { if (!busy()) props.onClose(); }}
-      accessibilityLabel="New worktree thread" backdropClass="bg-black/40"
-      class="w-full max-w-lg rounded-xl border border-border bg-popover p-4 shadow-xl">
-      <View testID="worktree-base-dialog" class="gap-2" style={{ height: choices().length ? 540 : 420 }}>
-        <Text class="text-sm font-semibold text-foreground">New worktree thread</Text>
-        <Text class="text-xs text-muted-foreground truncate">
-          {project()?.workspaceRoot ?? "Project no longer available"}
-        </Text>
-        <If when={!!pending()} else={
-          <View class="flex-1 gap-2">
-            <If when={prMode() || (!scanning() && !plain() && page()?.isRepo)}>
-              <UiButton testID="worktree-pr-toggle" variant="secondary" size="xs" disabled={busy()}
-                label={prMode() ? "Use a branch" : "From pull request…"}
-                onPress={() => {
-                  resetLookup();
-                  prMode.set(!prMode());
-                  if (prMode() && reference().trim()) void resolve();
-                }} />
-            </If>
-            <If when={prMode()}>
-              <Input autoFocus testID="worktree-pr-reference" accessibilityLabel="Pull request number or URL"
-                placeholder="Pull request number or URL" disabled={busy()} value={reference()}
-                onChange={({ value }) => {
-                  resetLookup();
-                  reference.set(value);
-                  if (value.trim()) debounce = setTimeout(() => void resolve(), 450);
-                }} onSubmit={() => void resolve()} />
-              <View class="flex-1 gap-2">
-                <If when={resolving()}><Text class="text-xs text-muted-foreground">Looking up pull request…</Text></If>
-                <If when={!!prError()}>
-                  <Text testID="worktree-pr-error" role="alert" class="text-xs text-destructive">{prError()}</Text>
-                  <UiButton testID="worktree-pr-retry" label="Refresh pull request" onPress={() => void resolve()} />
-                </If>
-                <If when={pr()}>{info => (
-                  <View testID="worktree-pr-preview" class="rounded-md border border-border p-2 gap-1">
-                    <Text class="text-sm font-semibold text-foreground truncate">{`#${info().number} · ${info().title}`}</Text>
-                    <Text class="text-xs text-muted-foreground truncate">{`${info().state} · ${info().headRepositoryNameWithOwner ?? (info().isCrossRepository === false ? info().repo : "Unknown source")} · ${info().headBranch}`}</Text>
-                    <Text class="text-xs font-mono text-foreground">{info().headSha?.slice(0, 12)}</Text>
+    <Dialog
+      open={true}
+      onOpenChange={({ open }) => {
+        if (!open && !busy()) props.onClose();
+      }}
+    >
+      <DialogContent
+        showCloseButton={false}
+        class="sm:max-w-lg p-6 gap-0 overflow-hidden bg-popover"
+      >
+        <View
+          testID="worktree-base-dialog"
+          class="relative gap-4"
+          style={{ height: choices().length ? 580 : 480 }}
+        >
+          <View class="shrink-0 pr-8">
+            <DialogHeader>
+              <DialogTitle text="New worktree thread" />
+              <DialogDescription
+                text={project()?.workspaceRoot ?? "Project no longer available"}
+              />
+            </DialogHeader>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              icon="x"
+              accessibilityLabel="Close new worktree dialog"
+              disabled={busy()}
+              onPress={props.onClose}
+              class="absolute -top-2 -right-2 text-muted-foreground hover:text-foreground"
+            />
+          </View>
+
+          <If
+            when={!!pending()}
+            else={
+              <View class="flex-1 min-h-0 gap-3">
+                <If when={prMode() || (!scanning() && !plain() && page()?.isRepo)}>
+                  <View class="flex-row shrink-0">
+                    <Button
+                      testID="worktree-pr-toggle"
+                      variant="secondary"
+                      size="sm"
+                      disabled={busy()}
+                      label={prMode() ? "Use a branch" : "From pull request…"}
+                      onPress={() => {
+                        resetLookup();
+                        prMode.set(!prMode());
+                        if (prMode() && reference().trim()) void resolve();
+                      }}
+                    />
                   </View>
-                )}</If>
-                <Text class="text-xs text-muted-foreground">Creates an isolated checkout of this commit. Nested repositories are excluded.</Text>
-              </View>
-            </If>
-            <If when={!prMode()}>
-              <If when={scanning()}><Text class="text-xs text-muted-foreground">Checking repositories…</Text></If>
-              <If when={!!folderError()}>
-                <Text role="alert" class="text-xs text-destructive">{folderError()}</Text>
-                <UiButton label="Retry scan" onPress={() => void scan()} />
-              </If>
-              <If when={choices().length > 0}>
-                <Text class="text-xs text-muted-foreground">
-                  {`Repositories · ${selected().length}/${choices().length} · Each starts at HEAD`}
-                </Text>
-                <If when={plain()}>
-                  <Text class="text-xs text-muted-foreground">Only the selected checkouts will be included. Other files stay in the original folder.</Text>
                 </If>
-                <If when={choices().length > 8}>
-                  <Input testID="worktree-repositories-filter" accessibilityLabel="Filter repositories" placeholder="Filter repositories" value={filter()} onChange={({ value }) => filter.set(value)} />
-                </If>
-                <Scroll style={{ height: 88 }}>
-                  <Each of={visibleChoices()} key={(path) => path}>{(path) => (
-                    <Button testID={`worktree-repository-${path()}`} disabled={busy()}
-                      class="rounded-md p-2 hover:bg-accent" accessibilityState={{ selected: selected().includes(path()) }}
-                      onPress={() => selected.set(selected().includes(path())
-                        ? selected().filter(id => id !== path()) : [...selected(), path()])}>
-                      <Text class="text-xs text-foreground">{`${selected().includes(path()) ? "☑" : "☐"} ${path()}`}</Text>
-                    </Button>
-                  )}</Each>
-                </Scroll>
-              </If>
-              <If when={!plain() || choices().length === 0}>
-                <Input autoFocus testID="worktree-base-search" accessibilityLabel="Search base branches"
-                  placeholder="Search local and remote branches" value={query()} disabled={busy()}
-                  onChange={({ value }) => {
-                    request?.abort();
-                    clearTimeout(timer);
-                    failedCheckoutRef.set(null);
-                    query.set(value);
-                    selection.set(undefined);
-                    page.set(null);
-                    error.set("");
-                    failedPage.set(null);
-                    loading.set(true);
-                    timer = setTimeout(() => void load(), 150);
-                  }} />
-                <Scroll class="flex-1">
-                  <Button testID="worktree-base-head" disabled={busy()} onPress={() => selection.set(undefined)}
-                    accessibilityState={{ selected: !selection() }} class="rounded-md p-2 hover:bg-accent"
-                    classList={{ "bg-accent": !selection() }}>
-                    <Text class="text-sm text-foreground">{`HEAD · ${page()?.current ?? "Current checkout"}`}</Text>
-                  </Button>
-                  <Each of={page()?.branches ?? []} key={qualified}>
-                    {(branch) => (
-                      <Button testID={`worktree-base-${qualified(branch())}`} disabled={busy()}
-                        class="flex-row items-center gap-2 rounded-md p-2 hover:bg-accent"
-                        classList={{ "bg-accent": selection() === qualified(branch()) }}
-                        accessibilityState={{ selected: selection() === qualified(branch()) }}
-                        onPress={() => selection.set(qualified(branch()))}>
-                        <Text class="flex-1 text-sm text-foreground truncate">{branch().name}</Text>
+                <If when={prMode()}>
+                  <Field class="shrink-0">
+                    <FieldLabel label="Pull request number or URL" />
+                    <RefInput
+                      autoFocus
+                      testID="worktree-pr-reference"
+                      accessibilityLabel="Pull request number or URL"
+                      placeholder="Pull request number or URL"
+                      disabled={busy()}
+                      value={reference()}
+                      onChange={({ value }) => {
+                        resetLookup();
+                        reference.set(value);
+                        if (value.trim()) debounce = setTimeout(() => void resolve(), 450);
+                      }}
+                      onSubmit={() => void resolve()}
+                      class={SHADCN_INPUT_CLASS}
+                    />
+                  </Field>
+                  <View class="flex-1 min-h-0 gap-3">
+                    <If when={resolving()}>
+                      <View class="flex-row items-center gap-2">
+                        <Spinner class="size-3.5" />
                         <Text class="text-xs text-muted-foreground">
-                          {[(branch().isRemote ? "Remote" : "Local"), branch().current && "Current", !branch().current && branch().worktreePath && "In use", branch().isDefault && "Default"].filter(Boolean).join(" · ")}
+                          Looking up pull request…
                         </Text>
-                      </Button>
-                    )}
-                  </Each>
-                  <If when={!loading() && page()?.nextCursor != null && failedPage() === null}>
-                    <UiButton label="Load more" testID="worktree-base-more" disabled={busy()} onPress={() => void load(page()?.nextCursor)} />
+                      </View>
+                    </If>
+                    <If when={!!prError()}>
+                      <Alert variant="destructive" icon="circle-alert" testID="worktree-pr-error" class="py-2.5">
+                        <AlertDescription description={prError()} class="text-xs" />
+                      </Alert>
+                      <View class="flex-row">
+                        <Button
+                          testID="worktree-pr-retry"
+                          variant="outline"
+                          size="sm"
+                          label="Refresh pull request"
+                          onPress={() => void resolve()}
+                        />
+                      </View>
+                    </If>
+                    <If when={pr()}>
+                      {(info) => (
+                        <Card testID="worktree-pr-preview" class="py-3.5 gap-0">
+                          <CardContent class="px-4 gap-1.5">
+                            <Text class="text-sm font-semibold text-foreground truncate">
+                              {`#${info().number} · ${info().title}`}
+                            </Text>
+                            <Text class="text-xs text-muted-foreground truncate">
+                              {`${info().state} · ${info().headRepositoryNameWithOwner ?? (info().isCrossRepository === false ? info().repo : "Unknown source")} · ${info().headBranch}`}
+                            </Text>
+                            <Badge
+                              variant="secondary"
+                              label={info().headSha?.slice(0, 12) ?? ""}
+                              class="font-mono"
+                            />
+                          </CardContent>
+                        </Card>
+                      )}
+                    </If>
+                    <Text class="text-xs text-muted-foreground">
+                      Creates an isolated checkout of this commit. Nested repositories are excluded.
+                    </Text>
+                  </View>
+                </If>
+                <If when={!prMode()}>
+                  <If when={scanning()}>
+                    <View class="flex-row items-center gap-2 shrink-0">
+                      <Spinner class="size-3.5" />
+                      <Text class="text-xs text-muted-foreground">
+                        Checking repositories…
+                      </Text>
+                    </View>
                   </If>
-                  <If when={loading()}><Text class="text-xs text-muted-foreground">Loading branches…</Text></If>
-                  <If when={page() !== null && !page()?.branches.length}>
-                    <Text class="text-xs text-muted-foreground">{!page()?.isRepo ? "Not a Git repository" : query().trim() ? "No matching branches" : "No branches found"}</Text>
+                  <If when={!!folderError()}>
+                    <View class="gap-2 shrink-0">
+                      <Alert variant="destructive" icon="circle-alert" class="py-2.5">
+                        <AlertDescription description={folderError()} class="text-xs" />
+                      </Alert>
+                      <View class="flex-row">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          label="Retry scan"
+                          onPress={() => void scan()}
+                        />
+                      </View>
+                    </View>
                   </If>
-                </Scroll>
-              </If>
-            </If>
-            <Input testID="worktree-new-branch" accessibilityLabel="New branch name"
-              placeholder="New branch name (automatic if blank)" value={newBranch()} disabled={busy()}
-              onChange={({ value }) => {
-                newBranch.set(value);
-                if (failedPage() === null) error.set("");
-              }} />
-            <If when={checkoutFailed() && !prMode()}>
-              <UiButton variant="secondary" size="xs" testID="worktree-refresh-existing"
-                label="Refresh branches" disabled={busy() || loading()} onPress={() => {
-                  failedCheckoutRef.set(null);
-                  selection.set(undefined);
-                  page.set(null);
-                  void load();
-                }} />
-            </If>
-            <If when={!!existing()}>
-              <UiButton variant="secondary" size="xs" testID="worktree-checkout-existing"
-                label={`Check out existing branch · ${existing()?.headSha.slice(0, 8)}`}
-                onPress={() => void submit(true)} />
-            </If>
-            <If when={invalidBranch()}>
-              <Text testID="worktree-branch-error" role="alert" class="text-xs text-destructive">
-                Enter a valid short branch name, such as feature/login.
-              </Text>
-            </If>
-            <If when={!prMode() && !!error()}><Text role="alert" class="text-xs text-destructive">{error()}</Text></If>
-            <View class="flex-row justify-end items-center gap-2">
-              <If when={!prMode() && failedPage() !== null}>
-                <UiButton label="Retry" testID="worktree-base-retry" onPress={() => void load(failedPage() ?? 0)} />
-              </If>
-              <UiButton label="Cancel" variant="secondary" disabled={busy()} onPress={props.onClose} />
-              <UiButton label={busy() ? "Creating…" : existing() ? "Create new branch" : "Create worktree"} testID="worktree-base-create"
-                disabled={unavailable()} onPress={() => void submit()} />
+                  <If when={choices().length > 0}>
+                    <View class="gap-1.5 shrink-0">
+                      <Text class="text-xs font-medium text-muted-foreground">
+                        {`Repositories · ${selected().length}/${choices().length} · Each starts at HEAD`}
+                      </Text>
+                      <If when={plain()}>
+                        <Text class="text-xs text-muted-foreground">
+                          Only the selected checkouts will be included. Other files stay in the original folder.
+                        </Text>
+                      </If>
+                      <If when={choices().length > 8}>
+                        <Input
+                          testID="worktree-repositories-filter"
+                          accessibilityLabel="Filter repositories"
+                          placeholder="Filter repositories"
+                          value={filter()}
+                          onChange={({ value }) => filter.set(value)}
+                        />
+                      </If>
+                      <Scroll
+                        style={{ height: 96 }}
+                        class="rounded-md border border-border bg-muted/20"
+                        contentClass="p-1 gap-0.5"
+                      >
+                        <Each of={visibleChoices()} key={(path) => path}>
+                          {(path) => (
+                            <BaseButton
+                              testID={`worktree-repository-${path()}`}
+                              disabled={busy()}
+                              class="rounded-md px-2.5 py-1.5 hover:bg-accent"
+                              accessibilityState={{ selected: selected().includes(path()) }}
+                              onPress={() =>
+                                selected.set(
+                                  selected().includes(path())
+                                    ? selected().filter((id) => id !== path())
+                                    : [...selected(), path()],
+                                )
+                              }
+                            >
+                              <Text class="text-xs text-foreground">
+                                {`${selected().includes(path()) ? "☑" : "☐"} ${path()}`}
+                              </Text>
+                            </BaseButton>
+                          )}
+                        </Each>
+                      </Scroll>
+                    </View>
+                  </If>
+                  <If when={!plain() || choices().length === 0}>
+                    <View class="flex-1 min-h-0 gap-2">
+                      <RefInput
+                        autoFocus
+                        testID="worktree-base-search"
+                        accessibilityLabel="Search base branches"
+                        placeholder="Search local and remote branches"
+                        value={query()}
+                        disabled={busy()}
+                        onChange={({ value }) => {
+                          request?.abort();
+                          clearTimeout(timer);
+                          failedCheckoutRef.set(null);
+                          query.set(value);
+                          selection.set(undefined);
+                          page.set(null);
+                          error.set("");
+                          failedPage.set(null);
+                          loading.set(true);
+                          timer = setTimeout(() => void load(), 150);
+                        }}
+                        class={SHADCN_INPUT_CLASS}
+                      />
+                      <Scroll
+                        class="flex-1 min-h-0 rounded-md border border-border bg-background/40"
+                        contentClass="p-1 gap-0.5"
+                      >
+                        <BaseButton
+                          testID="worktree-base-head"
+                          disabled={busy()}
+                          onPress={() => selection.set(undefined)}
+                          accessibilityState={{ selected: !selection() }}
+                          class="rounded-md px-2.5 py-2 hover:bg-accent"
+                          classList={{ "bg-accent": !selection() }}
+                        >
+                          <Text class="text-sm font-medium text-foreground">
+                            {`HEAD · ${page()?.current ?? "Current checkout"}`}
+                          </Text>
+                        </BaseButton>
+                        <Each of={page()?.branches ?? []} key={qualified}>
+                          {(branch) => (
+                            <BaseButton
+                              testID={`worktree-base-${qualified(branch())}`}
+                              disabled={busy()}
+                              class="flex-row items-center gap-2 rounded-md px-2.5 py-2 hover:bg-accent"
+                              classList={{ "bg-accent": selection() === qualified(branch()) }}
+                              accessibilityState={{ selected: selection() === qualified(branch()) }}
+                              onPress={() => selection.set(qualified(branch()))}
+                            >
+                              <Text class="flex-1 min-w-0 text-sm text-foreground truncate">
+                                {branch().name}
+                              </Text>
+                              <Text class="shrink-0 text-xs text-muted-foreground">
+                                {[
+                                  branch().isRemote ? "Remote" : "Local",
+                                  branch().current && "Current",
+                                  !branch().current && branch().worktreePath && "In use",
+                                  branch().isDefault && "Default",
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · ")}
+                              </Text>
+                            </BaseButton>
+                          )}
+                        </Each>
+                        <If when={!loading() && page()?.nextCursor != null && failedPage() === null}>
+                          <View class="p-1">
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              label="Load more"
+                              testID="worktree-base-more"
+                              disabled={busy()}
+                              onPress={() => void load(page()?.nextCursor)}
+                              class="w-full"
+                            />
+                          </View>
+                        </If>
+                        <If when={loading()}>
+                          <View class="flex-row items-center gap-2 px-2.5 py-2">
+                            <Spinner class="size-3.5" />
+                            <Text class="text-xs text-muted-foreground">
+                              Loading branches…
+                            </Text>
+                          </View>
+                        </If>
+                        <If when={page() !== null && !page()?.branches.length}>
+                          <Text class="px-2.5 py-2 text-xs text-muted-foreground">
+                            {!page()?.isRepo
+                              ? "Not a Git repository"
+                              : query().trim()
+                                ? "No matching branches"
+                                : "No branches found"}
+                          </Text>
+                        </If>
+                      </Scroll>
+                    </View>
+                  </If>
+                </If>
+                <Field class="shrink-0" invalid={invalidBranch()}>
+                  <FieldLabel label="New branch name (optional)" />
+                  <Input
+                    testID="worktree-new-branch"
+                    accessibilityLabel="New branch name"
+                    placeholder="New branch name (automatic if blank)"
+                    value={newBranch()}
+                    disabled={busy()}
+                    invalid={invalidBranch()}
+                    onChange={({ value }) => {
+                      newBranch.set(value);
+                      if (failedPage() === null) error.set("");
+                    }}
+                  />
+                </Field>
+                <If when={checkoutFailed() && !prMode()}>
+                  <View class="flex-row shrink-0">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      testID="worktree-refresh-existing"
+                      label="Refresh branches"
+                      disabled={busy() || loading()}
+                      onPress={() => {
+                        failedCheckoutRef.set(null);
+                        selection.set(undefined);
+                        page.set(null);
+                        void load();
+                      }}
+                    />
+                  </View>
+                </If>
+                <If when={!!existing()}>
+                  <View class="flex-row shrink-0">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      testID="worktree-checkout-existing"
+                      label={`Check out existing branch · ${existing()?.headSha.slice(0, 8)}`}
+                      onPress={() => void submit(true)}
+                    />
+                  </View>
+                </If>
+                <If when={invalidBranch()}>
+                  <Alert
+                    variant="destructive"
+                    icon="circle-alert"
+                    testID="worktree-branch-error"
+                    class="shrink-0 py-2"
+                  >
+                    <AlertDescription
+                      description="Enter a valid short branch name, such as feature/login."
+                      class="text-xs"
+                    />
+                  </Alert>
+                </If>
+                <If when={!prMode() && !!error()}>
+                  <Alert variant="destructive" icon="circle-alert" class="shrink-0 py-2">
+                    <AlertDescription description={error()} class="text-xs" />
+                  </Alert>
+                </If>
+                <DialogFooter class="shrink-0">
+                  <If when={!prMode() && failedPage() !== null}>
+                    <Button
+                      variant="outline"
+                      label="Retry"
+                      testID="worktree-base-retry"
+                      onPress={() => void load(failedPage() ?? 0)}
+                    />
+                  </If>
+                  <Button
+                    label="Cancel"
+                    variant="outline"
+                    disabled={busy()}
+                    onPress={props.onClose}
+                  />
+                  <Button
+                    variant="default"
+                    label={
+                      busy()
+                        ? "Creating…"
+                        : existing()
+                          ? "Create new branch"
+                          : "Create worktree"
+                    }
+                    testID="worktree-base-create"
+                    disabled={unavailable()}
+                    leading={busy() ? <Spinner class="size-4" /> : undefined}
+                    onPress={() => void submit()}
+                  />
+                </DialogFooter>
+              </View>
+            }
+          >
+            <View class="flex-1 justify-between gap-4">
+              <View class="gap-3">
+                <Alert variant="destructive" icon="circle-alert">
+                  <AlertDescription description={error()} />
+                </Alert>
+                <Text class="text-sm text-foreground">
+                  Creation is unconfirmed. Retry the same request to avoid creating another worktree.
+                </Text>
+              </View>
+              <DialogFooter>
+                <Button
+                  label="Close"
+                  variant="outline"
+                  disabled={busy()}
+                  onPress={props.onClose}
+                />
+                <Button
+                  variant="default"
+                  label="Retry"
+                  testID="worktree-create-retry"
+                  disabled={busy() || !project()}
+                  leading={busy() ? <Spinner class="size-4" /> : undefined}
+                  onPress={() => void submit()}
+                />
+              </DialogFooter>
             </View>
-          </View>
-        }>
-          <Text role="alert" class="text-sm text-destructive">
-            {error()}
-          </Text>
-          <Text class="text-sm text-foreground">
-            Creation is unconfirmed. Retry the same request to avoid creating another worktree.
-          </Text>
-          <View class="flex-row justify-end gap-2">
-            <UiButton label="Close" variant="secondary" disabled={busy()} onPress={props.onClose} />
-            <UiButton label="Retry" testID="worktree-create-retry" disabled={busy() || !project()}
-              onPress={() => void submit()} />
-          </View>
-        </If>
-      </View>
+          </If>
+        </View>
+      </DialogContent>
     </Dialog>
   );
 }

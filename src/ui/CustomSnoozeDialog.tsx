@@ -1,9 +1,26 @@
 import type { InputRef, ViewRef } from "nsh";
 import { cleanup, computed, effect, signal, Text, View } from "nsh";
-import { Button, Dialog, Input } from "nsh/base";
+import { Button as BaseButton, Input as RefInput } from "nsh/base";
+import {
+  Alert,
+  AlertDescription,
+  Button,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  Field,
+  FieldLabel,
+  Separator,
+  Tabs,
+  TabsList,
+  TabsTrigger,
+  toast,
+} from "nsh-shadcn";
 
-import { UiIcon, UiIconButton } from "./icons";
-import { UiButton } from "./primitives";
+import { UiIcon } from "./icons";
 import {
   addLocalDays,
   formatSnoozeWakeDateTime,
@@ -15,6 +32,9 @@ import {
   type SnoozeDurationUnit,
   type SnoozePreset,
 } from "./sidebarSnooze";
+
+const SHADCN_INPUT_CLASS =
+  "shrink h-9 w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs transition outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30";
 
 // Upstream reference: /tmp/t3code@739704f1
 // - apps/web/src/components/CustomSnoozeDialog.tsx
@@ -154,6 +174,7 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
     }
     mutatedInSession = true;
     props.onSelectSnooze(picked.snoozedUntil);
+    toast.success(`Snoozed until ${formatSnoozeWakeDateTime(picked.snoozedUntil)}.`);
     props.onClose();
   };
 
@@ -173,6 +194,7 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
     }
     mutatedInSession = true;
     props.onSelectSnooze(result.snoozedUntil);
+    toast.success(`Snoozed until ${formatSnoozeWakeDateTime(result.snoozedUntil)}.`);
     props.onClose();
   };
 
@@ -209,246 +231,233 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
   return (
     <Dialog
       open={props.open}
-      onOpenChange={(event) => { if (!event.open) handleClose(); }}
-      accessibilityLabel={titleText()}
-      backdropClass="bg-black/40"
-      class="w-full max-w-md overflow-hidden rounded-xl border border-border/80 bg-popover p-4 shadow-xl"
+      onOpenChange={(event) => {
+        if (!event.open) handleClose();
+      }}
     >
-      <View class="gap-3" testID="snooze-dialog">
-        <View class="flex-row items-start justify-between gap-2">
-          <View class="gap-1 flex-1 min-w-0">
-            <View class="flex-row items-center gap-1.5">
-              <UiIcon name="clock" class="size-4 shrink-0 tint-foreground" />
-              <Text class="text-sm font-semibold text-foreground">{titleText()}</Text>
-            </View>
-            <Text class="truncate text-xs text-muted-foreground" testID="snooze-target-label">
-              {props.targetLabel}
-            </Text>
-          </View>
-          <UiIconButton
-            icon="x"
-            size="sm"
-            accessibilityLabel="Close snooze dialog"
-            onPress={handleClose}
-            testID="snooze-close"
-          />
-        </View>
-
-        <View
-          testID="snooze-local-notice"
-          class="flex-row items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/8 px-2.5 py-1.5"
-        >
-          <Text class="flex-1 text-[11px] leading-snug text-amber-800 dark:text-amber-300">
-            This device only — saved in local browser/app storage. Does not sync to the server.
-          </Text>
-        </View>
-
-        <If when={existingWakeText() !== null}>
-          <View class="flex-row items-center justify-between gap-2 rounded-md bg-muted/50 px-2.5 py-1.5">
-            <Text class="flex-1 min-w-0 truncate text-xs text-muted-foreground">
-              {`Currently snoozed until ${existingWakeText()}`}
-            </Text>
-            <If when={props.onUnsnooze !== undefined}>
-              <UiButton
-                size="xs"
-                variant="secondary"
-                label="Unsnooze"
-                accessibilityLabel="Cancel snooze and restore now"
-                onPress={() => {
-                  mutatedInSession = true;
-                  props.onUnsnooze?.();
-                  props.onClose();
-                }}
-                testID="snooze-dialog-unsnooze"
+      <DialogContent
+        showCloseButton={false}
+        class="sm:max-w-md p-6 gap-4 bg-popover"
+      >
+        <View class="relative gap-4" testID="snooze-dialog">
+          <View class="pr-8">
+            <DialogHeader>
+              <DialogTitle text={titleText()} />
+              <DialogDescription
+                text={props.targetLabel}
+                testID="snooze-target-label"
               />
-            </If>
-          </View>
-        </If>
-
-        <If when={view() === "presets"}>
-          <View class="gap-1" testID="snooze-presets-panel">
-            <Each of={presets()} key={(preset) => preset.id}>
-              {(preset, index) => (
-                <Button
-                  ref={(el) => {
-                    if (index() === 0) firstPresetRef = el;
-                  }}
-                  testID={`snooze-preset-${preset().id.replaceAll(":", "-")}`}
-                  accessibilityLabel={
-                    preset().whenLabel !== ""
-                      ? `${preset().label}, ${preset().whenLabel}`
-                      : preset().label
-                  }
-                  onPress={() => handlePickPreset(preset().id)}
-                  class="h-8 w-full flex-row items-center justify-between gap-2 rounded-md px-2.5 text-left transition hover:bg-accent/80 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                >
-                  <Text class="flex-1 min-w-0 truncate text-xs font-medium text-foreground">
-                    {preset().label}
-                  </Text>
-                  <If when={preset().whenLabel !== ""}>
-                    <Text class="shrink-0 text-xs tabular-nums text-muted-foreground">
-                      {preset().whenLabel}
-                    </Text>
-                  </If>
-                </Button>
-              )}
-            </Each>
-            <View class="h-px bg-border/60 my-1" />
+            </DialogHeader>
             <Button
-              ref={(el) => {
-                customToggleRef = el;
-              }}
-              testID="snooze-open-custom"
-              accessibilityLabel="Choose custom snooze date, time, or duration"
-              onPress={() => switchView("custom")}
-              class="h-8 w-full flex-row items-center justify-between gap-2 rounded-md px-2.5 transition hover:bg-accent/80 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-            >
-              <Text class="text-xs font-medium text-foreground">Custom date or duration…</Text>
-              <UiIcon name="chevronRight" class="size-3.5 shrink-0 tint-muted-foreground" />
-            </Button>
+              variant="ghost"
+              size="icon-sm"
+              icon="x"
+              accessibilityLabel="Close snooze dialog"
+              onPress={handleClose}
+              testID="snooze-close"
+              class="absolute -top-2 -right-2 text-muted-foreground hover:text-foreground"
+            />
           </View>
-        </If>
 
-        <If when={view() === "custom"}>
-          <View class="gap-3" testID="snooze-custom-panel">
-            <View
-              class="flex-row items-center gap-1 rounded-lg border border-border/70 bg-muted/40 p-1"
-              accessibilityLabel="Schedule type"
-            >
-              <Button
-                testID="snooze-mode-date"
-                accessibilityLabel="Schedule by date and time"
-                accessibilityState={{ selected: mode() === "date" }}
-                onPress={() => switchMode("date")}
-                class="flex-1 h-7 items-center justify-center rounded-md transition active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                classList={{
-                  "bg-background shadow-sm": mode() === "date",
-                  "bg-transparent hover:bg-accent/60": mode() !== "date",
-                }}
-              >
-                <Text
-                  class="text-xs font-medium"
-                  classList={{
-                    "text-foreground": mode() === "date",
-                    "text-muted-foreground": mode() !== "date",
+          <Alert
+            testID="snooze-local-notice"
+            icon="info"
+            class="border-amber-500/30 bg-amber-500/10 py-2.5 text-amber-900 dark:text-amber-100"
+          >
+            <AlertDescription
+              description="This device only — saved in local browser/app storage. Does not sync to the server."
+              class="text-xs text-amber-800 dark:text-amber-200"
+            />
+          </Alert>
+
+          <If when={existingWakeText() !== null}>
+            <View class="flex-row items-center justify-between gap-3 rounded-md border border-border bg-muted/40 px-3 py-2">
+              <Text class="flex-1 min-w-0 truncate text-xs text-muted-foreground">
+                {`Currently snoozed until ${existingWakeText()}`}
+              </Text>
+              <If when={props.onUnsnooze !== undefined}>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  label="Unsnooze"
+                  accessibilityLabel="Cancel snooze and restore now"
+                  onPress={() => {
+                    mutatedInSession = true;
+                    props.onUnsnooze?.();
+                    toast.success("Snooze removed.");
+                    props.onClose();
                   }}
-                >
-                  Date and time
-                </Text>
-              </Button>
-              <Button
-                testID="snooze-mode-duration"
-                accessibilityLabel="Schedule by duration"
-                accessibilityState={{ selected: mode() === "duration" }}
-                onPress={() => switchMode("duration")}
-                class="flex-1 h-7 items-center justify-center rounded-md transition active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                classList={{
-                  "bg-background shadow-sm": mode() === "duration",
-                  "bg-transparent hover:bg-accent/60": mode() !== "duration",
-                }}
-              >
-                <Text
-                  class="text-xs font-medium"
-                  classList={{
-                    "text-foreground": mode() === "duration",
-                    "text-muted-foreground": mode() !== "duration",
-                  }}
-                >
-                  Duration
-                </Text>
-              </Button>
+                  testID="snooze-dialog-unsnooze"
+                />
+              </If>
             </View>
+          </If>
 
-            <If when={mode() === "date"}>
-              <View class="gap-2.5">
-                <View class="flex-row items-center gap-2">
-                  <View class="flex-1 min-w-0 gap-1">
-                    <Text class="text-xs font-medium text-muted-foreground">Date (YYYY-MM-DD)</Text>
-                    <Input
-                      ref={(el) => {
-                        dateInputRef = el;
-                      }}
-                      testID="snooze-date-input"
-                      accessibilityLabel="Snooze date"
-                      value={dateText()}
-                      onChange={({ value }) => {
-                        dateText.set(value);
-                        error.set(null);
-                        errorField.set(null);
-                      }}
-                      onSubmit={handleSubmitCustom}
-                      placeholder="YYYY-MM-DD"
-                      autoCapitalize="none"
-                      autoCorrect={false}
-                      class="w-full h-8 rounded-md border bg-background px-2.5 text-xs font-mono text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
-                      classList={{
-                        "border-red-500": errorField() === "date",
-                        "border-input": errorField() !== "date",
-                      }}
-                    />
+          <If when={view() === "presets"}>
+            <View class="gap-1" testID="snooze-presets-panel">
+              <Each of={presets()} key={(preset) => preset.id}>
+                {(preset, index) => (
+                  <BaseButton
+                    ref={(el) => {
+                      if (index() === 0) firstPresetRef = el;
+                    }}
+                    testID={`snooze-preset-${preset().id.replaceAll(":", "-")}`}
+                    accessibilityLabel={
+                      preset().whenLabel !== ""
+                        ? `${preset().label}, ${preset().whenLabel}`
+                        : preset().label
+                    }
+                    onPress={() => handlePickPreset(preset().id)}
+                    class="h-9 w-full flex-row items-center justify-between gap-2 rounded-md px-3 text-left transition hover:bg-accent active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                  >
+                    <Text class="flex-1 min-w-0 truncate text-sm font-medium text-foreground">
+                      {preset().label}
+                    </Text>
+                    <If when={preset().whenLabel !== ""}>
+                      <Text class="shrink-0 text-xs tabular-nums text-muted-foreground">
+                        {preset().whenLabel}
+                      </Text>
+                    </If>
+                  </BaseButton>
+                )}
+              </Each>
+              <Separator class="my-1.5" />
+              <BaseButton
+                ref={(el) => {
+                  customToggleRef = el;
+                }}
+                testID="snooze-open-custom"
+                accessibilityLabel="Choose custom snooze date, time, or duration"
+                onPress={() => switchView("custom")}
+                class="h-9 w-full flex-row items-center justify-between gap-2 rounded-md px-3 transition hover:bg-accent active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+              >
+                <Text class="text-sm font-medium text-foreground">
+                  Custom date or duration…
+                </Text>
+                <UiIcon
+                  name="chevronRight"
+                  class="size-4 shrink-0 tint-muted-foreground"
+                />
+              </BaseButton>
+            </View>
+          </If>
+
+          <If when={view() === "custom"}>
+            <View class="gap-4" testID="snooze-custom-panel">
+              <Tabs
+                orientation="horizontal"
+                value={mode()}
+                onValueChange={({ value }) => {
+                  if (value === "date" || value === "duration") {
+                    switchMode(value);
+                  }
+                }}
+              >
+                <TabsList class="w-full" accessibilityLabel="Schedule type">
+                  <TabsTrigger
+                    value="date"
+                    label="Date and time"
+                    accessibilityLabel="Schedule by date and time"
+                    testID="snooze-mode-date"
+                    class="flex-1"
+                  />
+                  <TabsTrigger
+                    value="duration"
+                    label="Duration"
+                    accessibilityLabel="Schedule by duration"
+                    testID="snooze-mode-duration"
+                    class="flex-1"
+                  />
+                </TabsList>
+              </Tabs>
+
+              <If when={mode() === "date"}>
+                <View class="gap-3">
+                  <View class="flex-row items-start gap-3">
+                    <Field class="flex-1 min-w-0" invalid={errorField() === "date"}>
+                      <FieldLabel label="Date (YYYY-MM-DD)" />
+                      <RefInput
+                        ref={(el) => {
+                          dateInputRef = el;
+                        }}
+                        testID="snooze-date-input"
+                        accessibilityLabel="Snooze date"
+                        value={dateText()}
+                        onChange={({ value }) => {
+                          dateText.set(value);
+                          error.set(null);
+                          errorField.set(null);
+                        }}
+                        onSubmit={handleSubmitCustom}
+                        placeholder="YYYY-MM-DD"
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                        class={`${SHADCN_INPUT_CLASS} font-mono`}
+                        classList={{
+                          "border-destructive ring-destructive/20": errorField() === "date",
+                        }}
+                      />
+                    </Field>
+                    <Field class="w-28 shrink-0" invalid={errorField() === "time"}>
+                      <FieldLabel label="Time (HH:MM)" />
+                      <RefInput
+                        ref={(el) => {
+                          timeInputRef = el;
+                        }}
+                        testID="snooze-time-input"
+                        accessibilityLabel="Snooze time"
+                        value={timeText()}
+                        onChange={({ value }) => {
+                          timeText.set(value);
+                          error.set(null);
+                          errorField.set(null);
+                        }}
+                        onSubmit={handleSubmitCustom}
+                        placeholder="HH:MM"
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                        class={`${SHADCN_INPUT_CLASS} font-mono`}
+                        classList={{
+                          "border-destructive ring-destructive/20": errorField() === "time",
+                        }}
+                      />
+                    </Field>
                   </View>
-                  <View class="w-28 shrink-0 gap-1">
-                    <Text class="text-xs font-medium text-muted-foreground">Time (HH:MM)</Text>
-                    <Input
-                      ref={(el) => {
-                        timeInputRef = el;
-                      }}
-                      testID="snooze-time-input"
-                      accessibilityLabel="Snooze time"
-                      value={timeText()}
-                      onChange={({ value }) => {
-                        timeText.set(value);
-                        error.set(null);
-                        errorField.set(null);
-                      }}
-                      onSubmit={handleSubmitCustom}
-                      placeholder="HH:MM"
-                      autoCapitalize="none"
-                      autoCorrect={false}
-                      class="w-full h-8 rounded-md border bg-background px-2.5 text-xs font-mono text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
-                      classList={{
-                        "border-red-500": errorField() === "time",
-                        "border-input": errorField() !== "time",
-                      }}
+
+                  <View class="flex-row flex-wrap items-center gap-2">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      label="Today"
+                      accessibilityLabel="Set date to today"
+                      onPress={() => applyQuickDate(0)}
+                      testID="snooze-quick-today"
+                    />
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      label="Tomorrow"
+                      accessibilityLabel="Set date to tomorrow"
+                      onPress={() => applyQuickDate(1)}
+                      testID="snooze-quick-tomorrow"
+                    />
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      label="Next week"
+                      accessibilityLabel="Set date to 7 days from today"
+                      onPress={() => applyQuickDate(7)}
+                      testID="snooze-quick-next-week"
                     />
                   </View>
                 </View>
+              </If>
 
-                <View class="flex-row flex-wrap items-center gap-1">
-                  <UiButton
-                    size="xs"
-                    variant="secondary"
-                    label="Today"
-                    accessibilityLabel="Set date to today"
-                    onPress={() => applyQuickDate(0)}
-                    testID="snooze-quick-today"
-                  />
-                  <UiButton
-                    size="xs"
-                    variant="secondary"
-                    label="Tomorrow"
-                    accessibilityLabel="Set date to tomorrow"
-                    onPress={() => applyQuickDate(1)}
-                    testID="snooze-quick-tomorrow"
-                  />
-                  <UiButton
-                    size="xs"
-                    variant="secondary"
-                    label="Next week"
-                    accessibilityLabel="Set date to 7 days from today"
-                    onPress={() => applyQuickDate(7)}
-                    testID="snooze-quick-next-week"
-                  />
-                </View>
-              </View>
-            </If>
-
-            <If when={mode() === "duration"}>
-              <View class="gap-2.5">
-                <View class="flex-row items-center gap-2">
-                  <View class="w-28 shrink-0 gap-1">
-                    <Text class="text-xs font-medium text-muted-foreground">Snooze for</Text>
-                    <Input
+              <If when={mode() === "duration"}>
+                <View class="flex-row items-start gap-3">
+                  <Field class="w-28 shrink-0" invalid={errorField() === "amount"}>
+                    <FieldLabel label="Snooze for" />
+                    <RefInput
                       ref={(el) => {
                         amountInputRef = el;
                       }}
@@ -464,20 +473,20 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
                       placeholder="2"
                       autoCapitalize="none"
                       autoCorrect={false}
-                      class="w-full h-8 rounded-md border bg-background px-2.5 text-xs font-mono text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
+                      class={`${SHADCN_INPUT_CLASS} font-mono`}
                       classList={{
-                        "border-red-500": errorField() === "amount",
-                        "border-input": errorField() !== "amount",
+                        "border-destructive ring-destructive/20": errorField() === "amount",
                       }}
                     />
-                  </View>
-                  <View class="flex-1 min-w-0 gap-1">
-                    <Text class="text-xs font-medium text-muted-foreground">Unit</Text>
-                    <View class="flex-row items-center gap-1" accessibilityLabel="Duration unit">
+                  </Field>
+                  <Field class="flex-1 min-w-0">
+                    <FieldLabel label="Unit" />
+                    <View class="flex-row items-center gap-1.5" accessibilityLabel="Duration unit">
                       <Each of={DURATION_UNITS} key={(item) => item.id}>
                         {(item) => (
                           <Button
-                            testID={`snooze-unit-${item().id}`}
+                            variant={unit() === item().id ? "default" : "outline"}
+                            label={item().label}
                             accessibilityLabel={`Duration unit ${item().label}`}
                             accessibilityState={{ selected: unit() === item().id }}
                             onPress={() => {
@@ -485,70 +494,55 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
                               error.set(null);
                               errorField.set(null);
                             }}
-                            class="flex-1 h-8 items-center justify-center rounded-md border transition active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                            classList={{
-                              "border-primary bg-accent text-foreground": unit() === item().id,
-                              "border-border/70 bg-background text-muted-foreground hover:bg-accent/60":
-                                unit() !== item().id,
-                            }}
-                          >
-                            <Text class="text-xs font-medium">{item().label}</Text>
-                          </Button>
+                            testID={`snooze-unit-${item().id}`}
+                            class="flex-1 px-2"
+                          />
                         )}
                       </Each>
                     </View>
-                  </View>
+                  </Field>
                 </View>
-              </View>
-            </If>
-          </View>
-        </If>
+              </If>
+            </View>
+          </If>
 
-        <If when={error() !== null}>
-          <View
-            role="alert"
-            testID="snooze-error"
-            class="rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-2"
-          >
-            <Text class="text-xs leading-snug text-red-700 dark:text-red-300">
-              {error()!}
-            </Text>
-          </View>
-        </If>
+          <If when={error() !== null}>
+            <Alert variant="destructive" icon="circle-alert" testID="snooze-error" class="py-2.5">
+              <AlertDescription description={error()!} class="text-xs" />
+            </Alert>
+          </If>
 
-        <View class="flex-row items-center justify-between gap-2 pt-1">
-          <View class="flex-row items-center gap-1">
-            <If when={view() === "custom"}>
-              <UiButton
-                size="sm"
-                variant="ghost"
-                label="Presets"
-                accessibilityLabel="Back to snooze presets"
-                onPress={() => switchView("presets")}
-                testID="snooze-back-presets"
+          <DialogFooter class="sm:justify-between">
+            <View class="flex-row items-center gap-2">
+              <If when={view() === "custom"}>
+                <Button
+                  variant="ghost"
+                  label="Presets"
+                  accessibilityLabel="Back to snooze presets"
+                  onPress={() => switchView("presets")}
+                  testID="snooze-back-presets"
+                />
+              </If>
+            </View>
+            <View class="flex-row items-center gap-2">
+              <Button
+                variant="outline"
+                label="Cancel"
+                onPress={handleClose}
+                testID="snooze-cancel"
               />
-            </If>
-          </View>
-          <View class="flex-row items-center gap-2">
-            <UiButton
-              size="sm"
-              variant="ghost"
-              label="Cancel"
-              onPress={handleClose}
-              testID="snooze-cancel"
-            />
-            <If when={view() === "custom"}>
-              <UiButton
-                size="sm"
-                variant="primary"
-                label="Snooze"
-                onPress={handleSubmitCustom}
-                testID="snooze-confirm"
-              />
-            </If>
-          </View>
+              <If when={view() === "custom"}>
+                <Button
+                  variant="default"
+                  label="Snooze"
+                  onPress={handleSubmitCustom}
+                  testID="snooze-confirm"
+                />
+              </If>
+            </View>
+          </DialogFooter>
         </View>
-      </View>
+      </DialogContent>
     </Dialog>
   );
 }
