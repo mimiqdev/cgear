@@ -2029,6 +2029,7 @@ impl Orchestrator {
                 attachments: Vec::new(),
                 usage: None,
                 queue_order: None,
+                follows_thread_selection: true,
             };
             let user_item = TurnItem::UserMessage {
                 id: TurnItemId::generate(),
@@ -2559,6 +2560,7 @@ impl Orchestrator {
                     attachments: Vec::new(),
                     usage: None,
                     queue_order: None,
+                    follows_thread_selection: true,
                 };
                 let user_item = TurnItem::UserMessage {
                     id: TurnItemId::generate(),
@@ -3313,6 +3315,7 @@ impl Orchestrator {
                                     attachments: Vec::new(),
                                     usage: None,
                                     queue_order: None,
+                                    follows_thread_selection: true,
                                 };
                                 let cont_item = TurnItem::UserMessage {
                                     id: TurnItemId::generate(),
@@ -3346,12 +3349,15 @@ impl Orchestrator {
 
                     // Promote next queued run if any, otherwise a goal continuation.
                     if let Some(mut next_run) = next_queued {
+                        let effective_selection = queued_run_model_selection(&thread, &next_run);
                         let effective_mode = effective_queued_runtime_mode(
                             tx,
                             &thread,
                             &next_run,
                             self.config.host_max_runtime_mode,
                         )?;
+                        next_run.provider_instance_id = effective_selection.instance_id.clone();
+                        next_run.model_selection = effective_selection.clone();
                         next_run.queue_order = None;
                         next_run.runtime_mode = effective_mode;
                         ProjectionStore::upsert_run(tx, &next_run)?;
@@ -3363,8 +3369,8 @@ impl Orchestrator {
                         ));
                         thread.active_run_id = Some(next_run.id.clone());
                         thread.latest_run_id = Some(next_run.id.clone());
-                        thread.provider_instance_id = next_run.provider_instance_id.clone();
-                        thread.model_selection = next_run.model_selection.clone();
+                        thread.provider_instance_id = effective_selection.instance_id.clone();
+                        thread.model_selection = effective_selection;
                         thread.runtime_mode = effective_mode;
                         thread.status = ThreadStatus::Running;
                         let prompt = latest_user_prompt_for_run(tx, &thread_id, &next_run.id)?
@@ -4901,6 +4907,7 @@ fn append_initial_turn(
         attachments: Vec::new(),
         usage: None,
         queue_order: None,
+        follows_thread_selection: false,
     };
     let user_item = TurnItem::UserMessage {
         id: message_id,
@@ -6509,6 +6516,7 @@ fn build_command(
                 ProjectionStore::delete_restart_recovery_state(tx, &thread_id)?;
             }
 
+            let follows_thread_selection = model_selection.is_none();
             let effective_selection = model_selection.unwrap_or_else(|| thread.model_selection.clone());
             let mut ceiling = max_mode;
             if let Some(ref parent_id) = thread.lineage.parent_thread_id
@@ -6539,6 +6547,7 @@ fn build_command(
                 attachments: attachments.clone(),
                 usage: None,
                 queue_order: None,
+                follows_thread_selection,
             };
             let user_item = TurnItem::UserMessage {
                 id: TurnItemId::generate(),
@@ -6895,7 +6904,10 @@ fn build_command(
                         error: format!("no user message item found for queued run {}", next_run.id),
                     });
                 };
-                if next_run.provider_instance_id != next_run.model_selection.instance_id {
+                let effective_selection = queued_run_model_selection(&thread, &next_run);
+                if !next_run.follows_thread_selection
+                    && next_run.provider_instance_id != next_run.model_selection.instance_id
+                {
                     return Ok(CommandDecision::Reject {
                         aggregate_kind: AggregateKind::Thread,
                         aggregate_id,
@@ -6908,6 +6920,8 @@ fn build_command(
                 }
                 let effective_mode =
                     effective_queued_runtime_mode(tx, &thread, &next_run, max_mode)?;
+                next_run.provider_instance_id = effective_selection.instance_id.clone();
+                next_run.model_selection = effective_selection.clone();
                 next_run.queue_order = None;
                 next_run.runtime_mode = effective_mode;
                 events.push(thread_event(
@@ -6918,8 +6932,8 @@ fn build_command(
                 ));
                 thread.active_run_id = Some(next_run.id.clone());
                 thread.latest_run_id = Some(next_run.id.clone());
-                thread.provider_instance_id = next_run.provider_instance_id.clone();
-                thread.model_selection = next_run.model_selection.clone();
+                thread.provider_instance_id = effective_selection.instance_id.clone();
+                thread.model_selection = effective_selection;
                 thread.runtime_mode = effective_mode;
                 thread.status = ThreadStatus::Running;
                 thread.last_error = None;
@@ -7022,7 +7036,10 @@ fn build_command(
                     error: format!("run {run_id} is not a queued run"),
                 });
             }
-            if queued_run.provider_instance_id != queued_run.model_selection.instance_id {
+            let effective_selection = queued_run_model_selection(&thread, &queued_run);
+            if !queued_run.follows_thread_selection
+                && queued_run.provider_instance_id != queued_run.model_selection.instance_id
+            {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
                     aggregate_id,
@@ -7042,13 +7059,15 @@ fn build_command(
             };
             let effective_mode =
                 effective_queued_runtime_mode(tx, &thread, &queued_run, max_mode)?;
+            queued_run.provider_instance_id = effective_selection.instance_id.clone();
+            queued_run.model_selection = effective_selection.clone();
             queued_run.queue_order = None;
             queued_run.runtime_mode = effective_mode;
             thread.queue_held = false;
             thread.active_run_id = Some(run_id.clone());
             thread.latest_run_id = Some(run_id.clone());
-            thread.provider_instance_id = queued_run.provider_instance_id.clone();
-            thread.model_selection = queued_run.model_selection.clone();
+            thread.provider_instance_id = effective_selection.instance_id.clone();
+            thread.model_selection = effective_selection;
             thread.runtime_mode = effective_mode;
             thread.status = ThreadStatus::Running;
             thread.last_error = None;
@@ -7211,7 +7230,10 @@ fn build_command(
                 });
             };
             let (sender_thread_id, notification) = ProjectionStore::run_input_origin(tx, &thread_id, &run_id)?;
-            if queued_run.provider_instance_id != queued_run.model_selection.instance_id {
+            let effective_selection = queued_run_model_selection(&thread, &queued_run);
+            if !queued_run.follows_thread_selection
+                && queued_run.provider_instance_id != queued_run.model_selection.instance_id
+            {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
                     aggregate_id,
@@ -7221,6 +7243,8 @@ fn build_command(
                     ),
                 });
             }
+            queued_run.provider_instance_id = effective_selection.instance_id.clone();
+            queued_run.model_selection = effective_selection.clone();
 
             // Resolve the target run and validate steering compatibility BEFORE cancelling
             // the queued run so refusals always leave the queue intact.
@@ -7351,8 +7375,8 @@ fn build_command(
                 thread.status = ThreadStatus::Running;
                 thread.active_run_id = Some(run_id.clone());
                 thread.latest_run_id = Some(run_id.clone());
-                thread.provider_instance_id = queued_run.provider_instance_id.clone();
-                thread.model_selection = queued_run.model_selection.clone();
+                thread.provider_instance_id = effective_selection.instance_id.clone();
+                thread.model_selection = effective_selection;
                 thread.runtime_mode = effective_mode;
                 thread.latest_message_preview = Some(preview_text(&prompt_text));
                 thread.last_error = None;
@@ -7391,6 +7415,7 @@ fn build_command(
             run_id,
             text,
             attachments,
+            model_selection,
         } => {
             if text.trim().is_empty() {
                 return Ok(CommandDecision::Reject {
@@ -7459,6 +7484,11 @@ fn build_command(
 
             if let Some(new_attachments) = attachments {
                 run.attachments = new_attachments;
+            }
+            if let Some(new_model_selection) = model_selection {
+                run.provider_instance_id = new_model_selection.instance_id.clone();
+                run.model_selection = new_model_selection;
+                run.follows_thread_selection = false;
             }
             let items = ProjectionStore::list_context_items(tx, &thread_id)?;
             let Some(mut user_item) = items.into_iter().find(|item| {
@@ -8014,6 +8044,7 @@ fn build_command(
                 attachments: Vec::new(),
                 usage: None,
                 queue_order: None,
+                follows_thread_selection: false,
             };
             let child_prompt_item = TurnItem::UserMessage {
                 id: TurnItemId::generate(),
@@ -8699,6 +8730,14 @@ fn stop_delegated_task(
         OrchestrationEvent::DelegatedTaskUpdated { task: task.clone() },
     ));
     Ok(())
+}
+
+fn queued_run_model_selection(thread: &ThreadShell, run: &RunRecord) -> ModelSelection {
+    if run.follows_thread_selection {
+        thread.model_selection.clone()
+    } else {
+        run.model_selection.clone()
+    }
 }
 
 fn effective_queued_runtime_mode(

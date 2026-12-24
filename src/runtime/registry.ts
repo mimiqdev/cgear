@@ -2,6 +2,7 @@ import { batch, computed, signal, type Accessor, type Signal } from "nsh";
 
 import { narrowRuntimeMode } from "../contracts";
 import type {
+  AdvertisedEndpointsResponse,
   AuthScope,
   Actor,
   ApprovalDecision,
@@ -132,6 +133,7 @@ import {
   ensureScratchProject as ensureScratchProjectHttp,
   EnvironmentIdentityMismatchError,
   exchangePairingCode,
+  fetchAdvertisedEndpoints as fetchAdvertisedEndpointsHttp,
   fetchAuthorizedSessions as fetchAuthorizedSessionsHttp,
   fetchCheckpoints as fetchCheckpointsHttp,
   fetchCheckpointTurnDiff as fetchCheckpointTurnDiffHttp,
@@ -219,9 +221,12 @@ import {
   type VcsDiffOptions,
 } from "./rpcClient";
 import {
+  createDefaultCredentialStore,
+  migratePlaintextCredentialsToKeychain,
+} from "./keychainCredentialStore";
+import {
   clearDraft as clearPersistedDraft,
   dedupeSavedEnvironments,
-  plaintextCredentialStore,
   draftKey,
   draftPrefix,
   loadDrafts,
@@ -266,7 +271,7 @@ export type OrchestrationCommandInput = WithoutCommandId<OrchestrationCommand> &
 export interface ClientRegistryOptions {
   /** WebSocket path on the target server; defaults to `DEFAULT_WS_PATH`. */
   wsPath?: string;
-  /** Override the default plaintext NSH store. */
+  /** Override the default credential store. */
   credentialStore?: CredentialStore;
 }
 
@@ -530,7 +535,7 @@ export class ClientRegistry {
 
   constructor(options?: ClientRegistryOptions) {
     this.wsPath = options?.wsPath;
-    this.credentialStore = options?.credentialStore ?? plaintextCredentialStore;
+    this.credentialStore = options?.credentialStore ?? createDefaultCredentialStore();
     this.credentialStorageCapability = this.credentialStore.capability;
     this.activeStore = computed(() => {
       this.connectionsRevision();
@@ -551,6 +556,13 @@ export class ClientRegistry {
   }
 
   private async doInit(): Promise<void> {
+    if (this.credentialStore.capability.protection === "os-protected") {
+      try {
+        await migratePlaintextCredentialsToKeychain(this.credentialStore);
+      } catch (error) {
+        console.warn("Failed to migrate plaintext credentials to OS keychain:", error);
+      }
+    }
     const [loadedEnvironments, savedDrafts, savedSelection, savedTheme] = await Promise.all([
       loadEnvironmentRecordsWithCredential(this.credentialStore),
       loadDrafts(),
@@ -3031,6 +3043,16 @@ export class ClientRegistry {
 
   // --- Phase 5 settings, MCP, scheduler, access, and provider refresh ------
 
+  async fetchAdvertisedEndpoints(
+    environmentId: EnvironmentId,
+  ): Promise<AdvertisedEndpointsResponse> {
+    const connection = this.requireConnection(environmentId);
+    return fetchAdvertisedEndpointsHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+    );
+  }
+
   async getServerSettings(environmentId: EnvironmentId): Promise<ServerSettings> {
     const connection = this.requireConnection(environmentId);
     return fetchServerSettingsHttp(
@@ -3361,6 +3383,7 @@ export class ClientRegistry {
     runId: RunId,
     text: string,
     attachments?: ChatAttachment[],
+    modelSelection?: ModelSelection,
   ): Promise<CommandReceipt> {
     const command: OrchestrationCommandInput = {
       type: "runEditQueued",
@@ -3369,6 +3392,7 @@ export class ClientRegistry {
       text,
     };
     if (attachments !== undefined) command.attachments = attachments;
+    if (modelSelection !== undefined) command.modelSelection = modelSelection;
     return this.dispatchCommand(environmentId, command);
   }
 

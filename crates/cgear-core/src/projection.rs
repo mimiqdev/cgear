@@ -794,7 +794,7 @@ impl ProjectionStore {
             "SELECT id, thread_id, ordinal, status, provider_instance_id, model_selection_json,
                     runtime_mode, interaction_mode, created_by, creation_source,
                     parent_run_id, delegated_task_id, requested_at, started_at, completed_at, error,
-                    attachments_json, usage_json, queue_order
+                    attachments_json, usage_json, queue_order, follows_thread_selection
              FROM runs WHERE thread_id = ?1 ORDER BY ordinal ASC",
         )?;
         let rows = stmt.query_map([thread_id.as_str()], map_run_row)?;
@@ -810,7 +810,7 @@ impl ProjectionStore {
             "SELECT id, thread_id, ordinal, status, provider_instance_id, model_selection_json,
                     runtime_mode, interaction_mode, created_by, creation_source,
                     parent_run_id, delegated_task_id, requested_at, started_at, completed_at, error,
-                    attachments_json, usage_json, queue_order
+                    attachments_json, usage_json, queue_order, follows_thread_selection
              FROM runs WHERE status IN ('queued', 'running') ORDER BY requested_at ASC",
         )?;
         let rows = stmt.query_map([], map_run_row)?;
@@ -826,7 +826,7 @@ impl ProjectionStore {
             "SELECT id, thread_id, ordinal, status, provider_instance_id, model_selection_json,
                     runtime_mode, interaction_mode, created_by, creation_source,
                     parent_run_id, delegated_task_id, requested_at, started_at, completed_at, error,
-                    attachments_json, usage_json, queue_order
+                    attachments_json, usage_json, queue_order, follows_thread_selection
              FROM runs WHERE id = ?1",
             [run_id.as_str()],
             map_run_row,
@@ -858,10 +858,11 @@ impl ProjectionStore {
                 id, thread_id, ordinal, status, provider_instance_id, model_selection_json,
                 runtime_mode, interaction_mode, created_by, creation_source,
                 parent_run_id, delegated_task_id, requested_at, started_at, completed_at, error,
-                attachments_json, usage_json, queue_order
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                attachments_json, usage_json, queue_order, follows_thread_selection
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
              ON CONFLICT(id) DO UPDATE SET
                 status = excluded.status,
+                provider_instance_id = excluded.provider_instance_id,
                 model_selection_json = excluded.model_selection_json,
                 runtime_mode = excluded.runtime_mode,
                 interaction_mode = excluded.interaction_mode,
@@ -870,7 +871,8 @@ impl ProjectionStore {
                 error = excluded.error,
                 attachments_json = excluded.attachments_json,
                 usage_json = excluded.usage_json,
-                queue_order = excluded.queue_order",
+                queue_order = excluded.queue_order,
+                follows_thread_selection = excluded.follows_thread_selection",
             params![
                 run.id.as_str(),
                 run.thread_id.as_str(),
@@ -891,6 +893,7 @@ impl ProjectionStore {
                 attachments_json,
                 usage_json,
                 run.queue_order,
+                run.follows_thread_selection as i64,
             ],
         )?;
         Ok(())
@@ -2750,6 +2753,7 @@ fn map_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         .transpose()
         .map_err(|error| from_sql_err(error.into()))?;
     let queue_order: Option<i64> = row.get(18)?;
+    let follows_thread_selection: bool = row.get::<_, i64>(19)? != 0;
 
     Ok(RunRecord {
         id: RunId::new(row.get::<_, String>(0)?),
@@ -2771,6 +2775,7 @@ fn map_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         attachments,
         usage,
         queue_order,
+        follows_thread_selection,
     })
 }
 

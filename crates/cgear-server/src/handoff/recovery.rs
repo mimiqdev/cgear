@@ -87,7 +87,16 @@ async fn resume(state: AppState, tid: ThreadId, id: HandoffId) -> Result<()> {
     let ceiling = narrow_runtime_mode(ceiling, link.max_runtime_mode);
     payload.thread.runtime_mode = narrow_runtime_mode(payload.thread.runtime_mode, ceiling);
     // The delivery routine persists any ambiguous response for the next sweep.
-    if deliver(&state, &link, &token, payload, record, ceiling, true)
+    if deliver(
+        &state.orchestrator,
+        &state.http_client,
+        &link,
+        &token,
+        payload,
+        record,
+        ceiling,
+        true,
+    )
         .await
         .is_err()
     {

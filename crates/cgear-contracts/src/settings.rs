@@ -24,6 +24,10 @@ fn default_auto_title_enabled() -> bool {
     true
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerSettings {
@@ -33,6 +37,9 @@ pub struct ServerSettings {
     pub default_workspace_mode: WorkspaceMode,
     #[serde(default = "default_auto_title_enabled")]
     pub auto_title_enabled: bool,
+    /// Holds an OS sleep inhibitor while agents are working (default true, matching T3 Code).
+    #[serde(default = "default_true")]
+    pub keep_awake_while_agents_work: bool,
     /// Milliseconds between active Git status fetches. Zero disables background fetch.
     #[serde(default = "default_git_fetch_interval")]
     pub automatic_git_fetch_interval: u64,
@@ -58,6 +65,7 @@ impl Default for ServerSettings {
             default_runtime_mode: RuntimeMode::FullAccess,
             default_workspace_mode: WorkspaceMode::Shared,
             auto_title_enabled: true,
+            keep_awake_while_agents_work: true,
             automatic_git_fetch_interval: default_git_fetch_interval(),
             pi_bin: None,
             codex_bin: None,

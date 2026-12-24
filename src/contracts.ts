@@ -1045,6 +1045,7 @@ export interface RunRecord {
   attachments?: ChatAttachment[];
   usage?: TokenUsage;
   queueOrder?: number;
+  followsThreadSelection?: boolean;
 }
 
 export type DelegatedNotification =
@@ -1384,6 +1385,7 @@ export type OrchestrationCommand =
       runId: RunId;
       text: string;
       attachments?: ChatAttachment[];
+      modelSelection?: ModelSelection;
     }
   | {
       type: "runReorderQueued";
@@ -1680,12 +1682,26 @@ export interface RpcError {
   details?: unknown;
 }
 
+export type AdvertisedEndpointKind = "loopback" | "lan" | "tailscale";
+
+export interface AdvertisedEndpoint {
+  url: string;
+  kind: AdvertisedEndpointKind;
+  label: string;
+  tls: boolean;
+}
+
+export interface AdvertisedEndpointsResponse {
+  endpoints: AdvertisedEndpoint[];
+}
+
 // --- settings.rs ---
 
 export interface ServerSettings {
   defaultRuntimeMode: RuntimeMode;
   defaultWorkspaceMode: WorkspaceMode;
   autoTitleEnabled: boolean;
+  keepAwakeWhileAgentsWork: boolean;
   automaticGitFetchInterval: number;
   piBin: string | null;
   codexBin: string | null;

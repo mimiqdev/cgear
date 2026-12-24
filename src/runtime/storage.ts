@@ -690,7 +690,17 @@ export async function loadEnvironmentRecordsWithCredential(
   const environments: SavedEnvironment[] = [];
   const missingCredentialIds: EnvironmentId[] = [];
   for (const profile of profiles) {
-    const rawCredential = await credentialStore.get(profile.environmentId);
+    let rawCredential: EnvironmentCredential | null;
+    try {
+      rawCredential = await credentialStore.get(profile.environmentId);
+    } catch (error) {
+      if (error instanceof CredentialStoreUnavailableError) {
+        throw error;
+      }
+      console.warn(`Failed to read credential for environment ${profile.environmentId}.`);
+      missingCredentialIds.push(profile.environmentId);
+      continue;
+    }
     const credential =
       rawCredential === null ? null : parseEnvironmentCredential(rawCredential);
     if (credential !== null && credential.sessionId === profile.sessionId) {

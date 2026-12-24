@@ -30,6 +30,7 @@ export type SettingsTargetId =
   | "default-workspace-mode"
   | "git-fetch-interval"
   | "auto-title"
+  | "keep-awake"
   | "auto-compact-threshold"
   | "auto-compact-idle"
   | "custom-instructions"
@@ -46,6 +47,7 @@ export type SettingsTargetId =
   | "invite-label"
   | "invite-ttl"
   | "invite-max-mode"
+  | "advertised-endpoints"
   | "authorized-sessions"
   | "scheduled-tasks"
   | "scheduled-task-new"
@@ -141,6 +143,17 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     serverField: "autoTitleEnabled",
     requiresEnvironment: true,
     terms: ["auto title", "naming", "threads", "generate"],
+  },
+  {
+    id: "keep-awake",
+    title: "Keep awake while agents work",
+    description: "Stop the computer from sleeping while agents or PR check watches run",
+    section: "general",
+    targetId: "keep-awake",
+    scope: "environment",
+    serverField: "keepAwakeWhileAgentsWork",
+    requiresEnvironment: true,
+    terms: ["caffeinate", "sleep", "prevent", "stay awake", "power", "inhibit", "laptop", "lid"],
   },
   {
     id: "auto-compact-threshold",
@@ -320,6 +333,16 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     requiresEnvironment: true,
     secondary: true,
     terms: ["invite", "max", "permission", "runtime mode", "pairing"],
+  },
+  {
+    id: "advertised-endpoints",
+    title: "Advertised endpoints",
+    description: "Discovered direct-IP, LAN, and Tailscale URLs for this server",
+    section: "environments",
+    targetId: "advertised-endpoints",
+    scope: "environment",
+    requiresEnvironment: true,
+    terms: ["endpoints", "lan", "tailscale", "magicdns", "loopback", "direct ip", "url", "copy"],
   },
   {
     id: "authorized-sessions",

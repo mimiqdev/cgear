@@ -327,6 +327,8 @@ pub struct RunRecord {
     pub usage: Option<TokenUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_order: Option<i64>,
+    #[serde(default)]
+    pub follows_thread_selection: bool,
 }
 
 /// Server-authored facts for projecting a provider input as a timeline notification.
@@ -789,6 +791,8 @@ pub enum OrchestrationCommand {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         attachments: Option<Vec<ChatAttachment>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_selection: Option<ModelSelection>,
     },
     #[serde(rename_all = "camelCase")]
     RunReorderQueued {

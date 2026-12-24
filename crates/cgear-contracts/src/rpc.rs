@@ -46,6 +46,29 @@ pub struct EnvironmentDescriptor {
     pub providers: Vec<ProviderInstanceDescriptor>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AdvertisedEndpointKind {
+    Loopback,
+    Lan,
+    Tailscale,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdvertisedEndpoint {
+    pub url: String,
+    pub kind: AdvertisedEndpointKind,
+    pub label: String,
+    pub tls: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdvertisedEndpointsResponse {
+    pub endpoints: Vec<AdvertisedEndpoint>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairingInvite {

@@ -39,10 +39,30 @@ use crate::peer::{
 };
 
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
+pub const MCP_TOOL_EXPOSURE_HEADER: &str = "x-cgear-mcp-tool-exposure";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2024-11-05"];
 pub const MAX_TOOL_SEARCH_QUERY_CHARS: usize = 500;
 pub const MAX_TOOL_SEARCH_RESULTS: usize = 10;
 pub const MAX_PROXY_SCHEMA_BYTES: usize = 8_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpToolExposureMode {
+    DeferredProxy,
+    Full,
+}
+
+pub fn parse_tool_exposure_mode(headers: &HeaderMap) -> McpToolExposureMode {
+    let Some(raw) = headers
+        .get(MCP_TOOL_EXPOSURE_HEADER)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return McpToolExposureMode::DeferredProxy;
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "full" => McpToolExposureMode::Full,
+        _ => McpToolExposureMode::DeferredProxy,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolExposure {
@@ -193,6 +213,118 @@ const TOOL_SPECS: &[ToolSpec] = &[
         is_meta: false,
         hidden_from_subagents: false,
         search_aliases: &["remind", "reminder", "reminders"],
+    },
+    ToolSpec {
+        name: "list_scheduled_tasks",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["schedule", "cron", "reminder", "reminders"],
+    },
+    ToolSpec {
+        name: "delete_scheduled_task",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["schedule", "cron", "reminder", "reminders"],
+    },
+    ToolSpec {
+        name: "run_scheduled_task_now",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["schedule", "cron", "trigger"],
+    },
+    ToolSpec {
+        name: "cgear_queue",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["queue", "queued", "steer", "reorder"],
+    },
+    ToolSpec {
+        name: "cgear_thread_search",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["search", "find", "thread"],
+    },
+    ToolSpec {
+        name: "cgear_thread_update",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["rename", "pin", "archive", "title"],
+    },
+    ToolSpec {
+        name: "cgear_thread_configure",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["model", "config", "configure", "mode"],
+    },
+    ToolSpec {
+        name: "cgear_thread_transfer",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["fork", "merge", "merge_back", "transfer"],
+    },
+    ToolSpec {
+        name: "cgear_thread_handoff",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["handoff", "peer", "move", "environment"],
+    },
+    ToolSpec {
+        name: "cgear_environment_links",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["peer", "links", "environment", "machines"],
+    },
+    ToolSpec {
+        name: "cgear_project_list",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["project", "projects"],
+    },
+    ToolSpec {
+        name: "cgear_project_read",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["project", "projects"],
+    },
+    ToolSpec {
+        name: "cgear_worktree_list",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["worktree", "branches", "git"],
+    },
+    ToolSpec {
+        name: "cgear_worktree_status",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["worktree", "status", "git"],
     },
     ToolSpec {
         name: "pull_request_create",
@@ -383,6 +515,20 @@ pub const DEFERRED_TOOL_NAMES: &[&str] = &[
     "cgear_pending_request_list",
     "cgear_pending_request_respond",
     "schedule_task",
+    "list_scheduled_tasks",
+    "delete_scheduled_task",
+    "run_scheduled_task_now",
+    "cgear_queue",
+    "cgear_thread_search",
+    "cgear_thread_update",
+    "cgear_thread_configure",
+    "cgear_thread_transfer",
+    "cgear_thread_handoff",
+    "cgear_environment_links",
+    "cgear_project_list",
+    "cgear_project_read",
+    "cgear_worktree_list",
+    "cgear_worktree_status",
     "pull_request_create",
     "pull_request_read",
     "link_pull_request",
@@ -414,6 +560,20 @@ pub const TOOL_NAMES: &[&str] = &[
     "cgear_pending_request_list",
     "cgear_pending_request_respond",
     "schedule_task",
+    "list_scheduled_tasks",
+    "delete_scheduled_task",
+    "run_scheduled_task_now",
+    "cgear_queue",
+    "cgear_thread_search",
+    "cgear_thread_update",
+    "cgear_thread_configure",
+    "cgear_thread_transfer",
+    "cgear_thread_handoff",
+    "cgear_environment_links",
+    "cgear_project_list",
+    "cgear_project_read",
+    "cgear_worktree_list",
+    "cgear_worktree_status",
     "pull_request_create",
     "pull_request_read",
     "link_pull_request",
@@ -650,6 +810,8 @@ pub struct OrchestratorMcpService {
     scope: McpRunScope,
     http_client: crate::peer_http::PeerHttpClient,
     pr_watcher: crate::pr_watcher::PrWatcher,
+    workspace_gates: crate::workspace_api::WorkspaceGates,
+    pty_manager: Option<std::sync::Arc<cgear_workspace::PtyManager>>,
 }
 
 impl OrchestratorMcpService {
@@ -660,6 +822,8 @@ impl OrchestratorMcpService {
             scope,
             http_client: crate::peer::build_http_client(),
             pr_watcher: crate::pr_watcher::PrWatcher::new(),
+            workspace_gates: crate::workspace_api::WorkspaceGates::default(),
+            pty_manager: None,
         }
     }
 
@@ -670,6 +834,16 @@ impl OrchestratorMcpService {
 
     pub fn with_pr_watcher(mut self, pr_watcher: crate::pr_watcher::PrWatcher) -> Self {
         self.pr_watcher = pr_watcher;
+        self
+    }
+
+    pub(crate) fn with_handoff_runtime(
+        mut self,
+        workspace_gates: crate::workspace_api::WorkspaceGates,
+        pty_manager: std::sync::Arc<cgear_workspace::PtyManager>,
+    ) -> Self {
+        self.workspace_gates = workspace_gates;
+        self.pty_manager = Some(pty_manager);
         self
     }
 
@@ -726,6 +900,12 @@ impl OrchestratorMcpService {
 
     /// Returns the eager MCP tool definitions currently available for this run scope and live instance capabilities.
     pub fn list_tools(&self) -> Vec<Value> {
+        self.list_tools_for_mode(McpToolExposureMode::DeferredProxy)
+    }
+
+    /// Returns MCP tool definitions for the requested exposure mode.
+    /// `Full` exposes every enabled tool directly; `DeferredProxy` exposes only eager tools.
+    pub fn list_tools_for_mode(&self, mode: McpToolExposureMode) -> Vec<Value> {
         let Ok(access) = self.resolve_tool_access() else {
             return definitions_for(&["orchestrator_capabilities"]);
         };
@@ -736,7 +916,9 @@ impl OrchestratorMcpService {
                     .and_then(Value::as_str)
                     .and_then(find_tool_spec)
                     .is_some_and(|spec| {
-                        spec.exposure == ToolExposure::Eager && access.is_available(spec)
+                        access.is_available(spec)
+                            && (mode == McpToolExposureMode::Full
+                                || spec.exposure == ToolExposure::Eager)
                     })
             })
             .collect()
@@ -754,7 +936,21 @@ impl OrchestratorMcpService {
         if name == "tool_call" {
             let (target_name, target_args) = resolve_tool_call(args)?;
             self.ensure_tool_available(&access, &target_name)?;
-            return self.dispatch_tool(&target_name, &target_args, &access).await;
+            return self
+                .dispatch_tool(&target_name, &target_args, &access)
+                .await
+                .map_err(|mut err| {
+                    if err.code == "invalid_request"
+                        && let Some(schema) = tool_input_schema(&target_name)
+                    {
+                        err.message = format!(
+                            "{}\nExpected inputSchema: {}",
+                            err.message,
+                            schema
+                        );
+                    }
+                    err
+                });
         }
         self.dispatch_tool(name, args, &access).await
     }
@@ -784,6 +980,20 @@ impl OrchestratorMcpService {
             "cgear_pending_request_list" => self.pending_request_list(args),
             "cgear_pending_request_respond" => self.pending_request_respond(args).await,
             "schedule_task" => self.schedule_task(args).await,
+            "list_scheduled_tasks" => self.list_scheduled_tasks(args),
+            "delete_scheduled_task" => self.delete_scheduled_task(args),
+            "run_scheduled_task_now" => self.run_scheduled_task_now(args).await,
+            "cgear_queue" => self.cgear_queue(args).await,
+            "cgear_thread_search" => self.cgear_thread_search(args),
+            "cgear_thread_update" => self.cgear_thread_update(args).await,
+            "cgear_thread_configure" => self.cgear_thread_configure(args).await,
+            "cgear_thread_transfer" => self.cgear_thread_transfer(args).await,
+            "cgear_thread_handoff" => self.cgear_thread_handoff(args).await,
+            "cgear_environment_links" => self.cgear_environment_links(),
+            "cgear_project_list" => self.cgear_project_list(args),
+            "cgear_project_read" => self.cgear_project_read(args),
+            "cgear_worktree_list" => self.cgear_worktree_list(args).await,
+            "cgear_worktree_status" => self.cgear_worktree_status(args).await,
             "pull_request_create" => self.pull_request_create(args).await,
             "pull_request_read" => self.pull_request_read(args).await,
             "link_pull_request" => self.link_pull_request(args),
@@ -1617,10 +1827,9 @@ impl OrchestratorMcpService {
                 })
                 .collect();
             scored.sort_by(|a, b| b.0.cmp(&a.0));
-            tools = apply_tool_search_budget(
-                scored.into_iter().map(|(_, tool)| tool).collect(),
-            );
+            tools = scored.into_iter().map(|(_, tool)| tool).collect();
         }
+        tools = apply_tool_search_budget(tools);
         Ok(json!({ "tools": tools }))
     }
 
@@ -2745,134 +2954,6 @@ impl OrchestratorMcpService {
         }))
     }
 
-    async fn schedule_task(&self, args: &Value) -> Result<Value, McpToolError> {
-        let prompt = required_str(args, &["prompt"])?;
-        let name = optional_str(args, &["name", "title"])?
-            .map(|name| name.trim().to_owned())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| derive_title(&prompt));
-        let cron = optional_str(args, &["cronExpression", "cron_expression", "cron"])?
-            .map(|expr| expr.trim().to_owned())
-            .filter(|expr| !expr.is_empty());
-        if let Some(ref expr) = cron
-            && !crate::scheduler::validate_cron(expr)
-        {
-            return Err(McpToolError::invalid(format!(
-                "Invalid cronExpression `{expr}`; expected 5 fields (minute hour dom month dow)."
-            )));
-        }
-        let run_at = optional_str(args, &["runAt", "run_at"])?
-            .map(|raw| raw.trim().to_owned())
-            .filter(|raw| !raw.is_empty());
-        if let Some(ref raw) = run_at {
-            chrono::DateTime::parse_from_rfc3339(raw).map_err(|_| {
-                McpToolError::invalid(format!(
-                    "Invalid runAt `{raw}`; expected RFC 3339 date-time."
-                ))
-            })?;
-        }
-        let enabled = optional_bool(args, &["enabled"])?.unwrap_or(true);
-        let requested_thread = optional_str(args, &["threadId", "thread_id"])?;
-        let requested_project = optional_str(args, &["projectId", "project_id"])?;
-        let now = IsoDateTime::now();
-
-        let record = {
-            let db = self
-                .orchestrator
-                .db()
-                .lock()
-                .expect("database mutex poisoned");
-            let conn = db.connection();
-            let current_thread =
-                ProjectionStore::get_thread_shell(conn, &self.scope.parent_thread_id)
-                    .map_err(|e| McpToolError::internal(e.to_string()))?
-                    .ok_or_else(|| {
-                        McpToolError::not_found(format!(
-                            "Thread {} not found.",
-                            self.scope.parent_thread_id
-                        ))
-                    })?;
-            let (project_id, thread_id) = if let Some(raw_thread) = requested_thread {
-                let tid = ThreadId::new(raw_thread);
-                let target = ProjectionStore::get_thread_shell(conn, &tid)
-                    .map_err(|e| McpToolError::internal(e.to_string()))?
-                    .ok_or_else(|| McpToolError::not_found(format!("Thread {tid} not found.")))?;
-                if target.project_id != current_thread.project_id {
-                    return Err(McpToolError::forbidden(
-                        "Scheduled task target thread belongs to a different project.",
-                    ));
-                }
-                if tid != self.scope.parent_thread_id
-                    && target
-                        .runtime_mode
-                        .is_above(self.scope.effective_runtime_mode)
-                {
-                    return Err(McpToolError::forbidden(
-                        "Target thread runtime mode is above this session's ceiling.",
-                    ));
-                }
-                let project_id = match requested_project {
-                    Some(raw) => ProjectId::new(raw.trim()),
-                    None => target.project_id.clone(),
-                };
-                if project_id != target.project_id {
-                    return Err(McpToolError::invalid(format!(
-                        "Thread {tid} does not belong to project {project_id}."
-                    )));
-                }
-                (project_id, Some(tid))
-            } else {
-                let project_id = match requested_project {
-                    Some(raw) => ProjectId::new(raw.trim()),
-                    None => current_thread.project_id.clone(),
-                };
-                if project_id != current_thread.project_id {
-                    return Err(McpToolError::forbidden(
-                        "Scheduled task creation is restricted to the current project.",
-                    ));
-                }
-                (project_id, Some(self.scope.parent_thread_id.clone()))
-            };
-            let project_exists = ProjectionStore::get_project_shell(conn, &project_id)
-                .map_err(|e| McpToolError::internal(e.to_string()))?
-                .is_some();
-            if !project_exists {
-                return Err(McpToolError::not_found(format!(
-                    "Project {project_id} not found."
-                )));
-            }
-            let run_at_iso = run_at.map(IsoDateTime::new);
-            let next_run_at = run_at_iso.clone().or_else(|| {
-                cron.as_deref()
-                    .and_then(|expr| crate::scheduler::next_cron_time(expr, &now))
-            });
-            let record = ScheduledTaskRecord {
-                id: format!("sched_{}", uuid::Uuid::new_v4()),
-                project_id,
-                thread_id,
-                name,
-                cron_expression: cron,
-                run_at: run_at_iso,
-                prompt,
-                enabled,
-                thread_strategy: cgear_contracts::ScheduledThreadStrategy::Reuse,
-                model_selection: None,
-                runtime_mode: None,
-                workspace_mode: None,
-                last_run_at: None,
-                next_run_at,
-                last_error: None,
-                created_at: now.clone(),
-                updated_at: now,
-            };
-            SettingsStore::upsert_scheduled_task(conn, &record)
-                .map_err(|e| McpToolError::internal(e.to_string()))?;
-            record
-        };
-
-        serde_json::to_value(&record).map_err(|e| McpToolError::internal(e.to_string()))
-    }
-
     fn ensure_thread_in_project(&self, thread_id: &ThreadId) -> Result<ThreadShell, McpToolError> {
         let parent = self.parent_thread()?;
         let target = self
@@ -3419,7 +3500,7 @@ fn parse_pr_states_filter(
 
 /// Complete MCP tool catalog, eager tools first followed by deferred tools.
 pub fn all_tool_definitions() -> Vec<Value> {
-    vec![
+    let mut defs = vec![
         json!({
             "name": "orchestrator_capabilities",
             "description": "List registered providers, short list of models (pass `search` to find others in large catalogs), options, and runtime modes for delegate_task.",
@@ -3492,11 +3573,11 @@ pub fn all_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "tool_search",
-            "description": "Find deferred orchestration tools by name or purpose. Returns matching tools with their full input schemas. Omit `query` or pass an empty string to list every deferred tool; then invoke one with `tool_call`.",
+            "description": "Find deferred orchestration tools by name or purpose within the response size budget. Pass a targeted query to see a tool's full inputSchema; then invoke it with `tool_call`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "maxLength": 500, "description": "Optional case-insensitive name/description query. Empty or omitted lists all available deferred tools." }
+                    "query": { "type": "string", "maxLength": 500, "description": "Optional case-insensitive name/description query." }
                 },
                 "additionalProperties": false
             },
@@ -3687,30 +3768,6 @@ pub fn all_tool_definitions() -> Vec<Value> {
             },
             "annotations": {
                 "title": "Respond to child pending request",
-                "destructiveHint": true
-            }
-        }),
-        json!({
-            "name": "schedule_task",
-            "description": "Create a scheduled task for the current project/thread that runs a prompt on a cron schedule or at a specific time.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "prompt": { "type": "string", "description": "The prompt to send when the task fires." },
-                    "name": { "type": "string", "description": "Optional task display name." },
-                    "title": { "type": "string", "description": "Alias for name." },
-                    "cronExpression": { "type": "string", "description": "5-field cron expression (minute hour dom month dow)." },
-                    "cron": { "type": "string", "description": "Alias for cronExpression." },
-                    "runAt": { "type": "string", "description": "One-shot RFC 3339 run time." },
-                    "projectId": { "type": "string" },
-                    "threadId": { "type": "string" },
-                    "enabled": { "type": "boolean" }
-                },
-                "required": ["prompt"],
-                "additionalProperties": false
-            },
-            "annotations": {
-                "title": "Schedule a task",
                 "destructiveHint": true
             }
         }),
@@ -3932,7 +3989,16 @@ pub fn all_tool_definitions() -> Vec<Value> {
                 "destructiveHint": false
             }
         }),
-    ]
+    ];
+    let insert_at = defs
+        .iter()
+        .position(|t| t.get("name").and_then(Value::as_str) == Some("pull_request_create"))
+        .unwrap_or(defs.len());
+    let mut extras = scheduler_tools::definitions();
+    extras.extend(orchestration_tools::definitions());
+    extras.extend(workspace_tools::definitions());
+    defs.splice(insert_at..insert_at, extras);
+    defs
 }
 
 /// MCP `tools/list` catalog: only the five eager tools by default.
@@ -3956,6 +4022,31 @@ fn definitions_for(names: &[&str]) -> Vec<Value> {
         .collect()
 }
 
+fn tool_input_schema(name: &str) -> Option<Value> {
+    all_tool_definitions()
+        .into_iter()
+        .find(|tool| tool.get("name").and_then(Value::as_str) == Some(name))
+        .and_then(|tool| tool.get("inputSchema").cloned())
+}
+
+/// Antigravity requires a display-only `toolSummary` on every MCP call and models copy it into
+/// proxied arguments, where strict argument checks would reject it.
+fn without_undeclared_tool_summary(
+    mut args: serde_json::Map<String, Value>,
+    input_schema: Option<&Value>,
+) -> Value {
+    if args.contains_key("toolSummary") {
+        let declared = input_schema
+            .and_then(|schema| schema.get("properties"))
+            .and_then(Value::as_object)
+            .is_some_and(|props| props.contains_key("toolSummary"));
+        if !declared {
+            args.remove("toolSummary");
+        }
+    }
+    Value::Object(args)
+}
+
 fn resolve_tool_call(args: &Value) -> Result<(String, Value), McpToolError> {
     let raw_name = required_str(args, &["name"])?;
     let name = raw_name.trim();
@@ -3970,9 +4061,12 @@ fn resolve_tool_call(args: &Value) -> Result<(String, Value), McpToolError> {
             "Cannot invoke `{name}` via tool_call."
         )));
     }
+    let schema = tool_input_schema(name);
     let forwarded = match arg_value(args, &["arguments"]) {
         None => json!({}),
-        Some(Value::Object(map)) => Value::Object(map.clone()),
+        Some(Value::Object(map)) => {
+            without_undeclared_tool_summary(map.clone(), schema.as_ref())
+        }
         Some(_) => {
             return Err(McpToolError::invalid(
                 "Argument `arguments` must be a JSON object.",
@@ -4195,14 +4289,16 @@ pub async fn handle_mcp(state: &AppState, headers: &HeaderMap, body: &str) -> Re
         }
         "ping" => rpc_result(id, json!({})),
         "tools/list" => {
+            let exposure = parse_tool_exposure_mode(headers);
             let service = OrchestratorMcpService::new(
                 state.orchestrator.clone(),
                 state.registry.clone(),
                 scope,
             )
             .with_http_client(state.http_client.clone())
-            .with_pr_watcher(state.pr_watcher.clone());
-            rpc_result(id, json!({ "tools": service.list_tools() }))
+            .with_pr_watcher(state.pr_watcher.clone())
+            .with_handoff_runtime(state.workspace_gates.clone(), state.pty_manager.clone());
+            rpc_result(id, json!({ "tools": service.list_tools_for_mode(exposure) }))
         }
         "tools/call" => {
             let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -4222,7 +4318,8 @@ pub async fn handle_mcp(state: &AppState, headers: &HeaderMap, body: &str) -> Re
                 scope,
             )
             .with_http_client(state.http_client.clone())
-            .with_pr_watcher(state.pr_watcher.clone());
+            .with_pr_watcher(state.pr_watcher.clone())
+            .with_handoff_runtime(state.workspace_gates.clone(), state.pty_manager.clone());
             let result = service.call_tool(name, &args).await;
             match result {
                 Ok(value) => rpc_result(
@@ -4346,3 +4443,12 @@ mod tests {
 
 #[path = "thread_import.rs"]
 mod thread_import;
+
+#[path = "mcp/scheduler_tools.rs"]
+mod scheduler_tools;
+
+#[path = "mcp/orchestration_tools.rs"]
+mod orchestration_tools;
+
+#[path = "mcp/workspace_tools.rs"]
+mod workspace_tools;

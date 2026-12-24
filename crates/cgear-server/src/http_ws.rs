@@ -62,6 +62,8 @@ pub struct AppState {
     pub(crate) receive_locks: Arc<[tokio::sync::Mutex<()>; 64]>,
     pub attachment_store: Arc<AttachmentStore>,
     pub pr_watcher: PrWatcher,
+    pub(crate) keep_awake_notify: Arc<tokio::sync::Notify>,
+    pub(crate) tailscale_cache: crate::exposure::TailscaleCache,
     pub(crate) git_progress: tokio::sync::broadcast::Sender<(SessionId, WsServerFrame)>,
     pub(crate) review_previews: crate::workspace_api::ReviewPreviews,
     vcs_streams: crate::vcs_stream::Streams,
@@ -169,6 +171,8 @@ impl AppState {
             receive_locks: Arc::new(std::array::from_fn(|_| tokio::sync::Mutex::new(()))),
             attachment_store,
             pr_watcher: PrWatcher::new(),
+            keep_awake_notify: Arc::new(tokio::sync::Notify::new()),
+            tailscale_cache: crate::exposure::TailscaleCache::new(),
             git_progress: tokio::sync::broadcast::channel(128).0,
             review_previews: Default::default(),
             vcs_streams: Default::default(),
@@ -1465,9 +1469,28 @@ async fn post_mcp(State(state): State<AppState>, headers: HeaderMap, body: Strin
     mcp::handle_mcp(&state, &headers, &body).await
 }
 
+async fn get_environment_endpoints(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<cgear_contracts::AdvertisedEndpointsResponse> {
+    let session = authenticate_request(&state, &headers)?;
+    if !session.scopes.contains(&AuthScope::AccessRead)
+        && !session.scopes.contains(&AuthScope::OrchestrationRead)
+    {
+        return Err(ApiError::from_auth(AuthError::Forbidden));
+    }
+    let response = crate::exposure::discover_advertised_endpoints(
+        &state.listen_addr,
+        &state.tailscale_cache,
+    )
+    .await;
+    Ok(Json(response))
+}
+
 fn build_inner_router(state: AppState) -> Router {
     Router::new()
         .route("/api/environment", get(get_environment))
+        .route("/api/environment/endpoints", get(get_environment_endpoints))
         .route("/api/pairing/exchange", post(post_pairing_exchange))
         .route(
             "/api/rpc/dispatch",

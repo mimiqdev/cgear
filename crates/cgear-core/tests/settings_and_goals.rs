@@ -144,6 +144,7 @@ fn settings_store_crud_persists_settings_mcp_and_scheduled_tasks() {
         default_runtime_mode: RuntimeMode::Auto,
         default_workspace_mode: cgear_contracts::WorkspaceMode::Worktree,
         auto_title_enabled: false,
+        keep_awake_while_agents_work: true,
         automatic_git_fetch_interval: 0,
         pi_bin: Some("/opt/pi".to_owned()),
         codex_bin: Some("/opt/codex".to_owned()),
