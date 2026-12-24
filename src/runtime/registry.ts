@@ -45,6 +45,7 @@ import type {
   GitStatusSnapshot,
   HandoffId,
   IgnoredFilesResult,
+  IsoDateTime,
   McpServerConfig,
   ModelSelection,
   OrchestrationCommand,
@@ -81,6 +82,7 @@ import type {
   TaskFolderInspection,
   TerminalSessionInfo,
   ThreadGoalAction,
+  ThreadGroup,
   ThreadHandoffRecord,
   ThreadId,
   ThreadItemsPage,
@@ -300,6 +302,7 @@ export interface ForkThreadOptions {
   upToRunId?: RunId;
   title?: string;
   workspaceMode?: WorkspaceMode;
+  sideChat?: boolean;
 }
 
 export interface NavigationEntry {
@@ -3484,6 +3487,104 @@ export class ClientRegistry {
     });
   }
 
+  async snoozeThread(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    until: IsoDateTime,
+  ): Promise<CommandReceipt> {
+    return this.dispatchCommand(environmentId, {
+      type: "threadSnooze",
+      threadId,
+      until,
+    });
+  }
+
+  async unsnoozeThread(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+  ): Promise<CommandReceipt> {
+    return this.dispatchCommand(environmentId, {
+      type: "threadUnsnooze",
+      threadId,
+    });
+  }
+
+  async visitThread(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+  ): Promise<CommandReceipt> {
+    return this.dispatchCommand(environmentId, {
+      type: "threadVisit",
+      threadId,
+    });
+  }
+
+  async markThreadUnread(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+  ): Promise<CommandReceipt> {
+    return this.dispatchCommand(environmentId, {
+      type: "threadMarkUnread",
+      threadId,
+    });
+  }
+
+  async setThreadTags(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    tags: string[],
+  ): Promise<CommandReceipt> {
+    return this.dispatchCommand(environmentId, {
+      type: "threadTagSet",
+      threadId,
+      tags,
+    });
+  }
+
+  async setThreadGroup(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    group: ThreadGroup | null,
+    expectedGroupId?: string,
+  ): Promise<CommandReceipt> {
+    const command: OrchestrationCommandInput = {
+      type: "threadGroupSet",
+      threadId,
+      group,
+    };
+    if (expectedGroupId !== undefined) {
+      command.expectedGroupId = expectedGroupId;
+    }
+    return this.dispatchCommand(environmentId, command);
+  }
+
+  async forceStopThread(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    runId?: RunId,
+  ): Promise<CommandReceipt> {
+    const command: OrchestrationCommandInput = {
+      type: "threadForceStop",
+      threadId,
+    };
+    if (runId !== undefined) {
+      command.runId = runId;
+    }
+    return this.dispatchCommand(environmentId, command);
+  }
+
+  async dismissUserInput(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    requestId: RequestId,
+  ): Promise<CommandReceipt> {
+    return this.dispatchCommand(environmentId, {
+      type: "threadUserInputDismiss",
+      threadId,
+      requestId,
+    });
+  }
+
   async forkThread(
     environmentId: EnvironmentId,
     sourceThreadId: ThreadId,
@@ -3500,6 +3601,9 @@ export class ClientRegistry {
     if (options?.title !== undefined) command.title = options.title;
     if (options?.workspaceMode !== undefined) {
       command.workspaceMode = options.workspaceMode;
+    }
+    if (options?.sideChat !== undefined) {
+      command.sideChat = options.sideChat;
     }
     const receipt = await this.dispatchCommand(environmentId, command);
     if (receipt.status !== "accepted") {

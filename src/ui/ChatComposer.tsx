@@ -1,7 +1,7 @@
 import { FileQuoteLinks } from "./FileQuoteLinks";
 import type { InputRef, ScrollRef } from "nsh";
 import { cleanup, computed, effect, Image, keymap, Picker, Scroll, signal, Text, untracked, View } from "nsh";
-import { Button, Input } from "nsh/base";
+import { Button, Input, Select } from "nsh/base";
 
 import type {
   ChatAttachment,
@@ -20,13 +20,18 @@ import { UiIcon, UiIconButton } from "./icons";
 import {
   RUNTIME_MODES,
   currentEffortValue,
+  decodeModelValue,
   describeError,
   dispatchChecked,
   effectiveRuntimeModeCeiling,
+  encodeModelValue,
   environmentById,
   findModelInfo,
   findModelInfoForSelection,
   formatBytes,
+  modelLabelForSelection,
+  modelSelectItems,
+  resolveQueuedRunModelDisplay,
   runtimeModeAllowed,
   withModelOption,
 } from "./logic";
@@ -368,6 +373,11 @@ export function ChatComposer(props: ChatComposerProps) {
   const editingQueuedRunId = signal<string | null>(null);
   const editingQueuedOriginalText = signal("");
   const editingQueuedText = signal("");
+  const editingQueuedOriginalFollowsThread = signal(true);
+  const editingQueuedOriginalModel = signal<ModelSelection | null>(null);
+  const editingQueuedModelSelection = signal<ModelSelection | null>(null);
+  const stopRequestedForRunId = signal<string | null>(null);
+  const forceStopping = signal(false);
   const busyQueuedByContext = signal<Record<string, string | null>>({});
   const queueError = signal<string | null>(null);
   const queueUndoOffer = signal<QueuedEditUndoOffer | null>(null);
@@ -609,6 +619,11 @@ export function ChatComposer(props: ChatComposerProps) {
       editingQueuedRunId.set(null);
       editingQueuedOriginalText.set("");
       editingQueuedText.set("");
+      editingQueuedOriginalFollowsThread.set(true);
+      editingQueuedOriginalModel.set(null);
+      editingQueuedModelSelection.set(null);
+      stopRequestedForRunId.set(null);
+      forceStopping.set(false);
       imagePreviewState.set(null);
       if (contextKey !== null) {
         const snapshot = getComposerSnapshot(props.registry, contextKey);
@@ -2962,9 +2977,15 @@ export function ChatComposer(props: ChatComposerProps) {
     qState.editingRunId = runId;
     qState.editingOriginalText = originalText;
     qState.editingText = initialText;
+    const entry = untracked(() => queuedEntries()).find((item) => item.run.id === runId);
+    const followsThread = entry?.run.followsThreadSelection !== false;
+    const currentModel = entry?.run.modelSelection ?? null;
     editingQueuedRunId.set(runId);
     editingQueuedOriginalText.set(originalText);
     editingQueuedText.set(initialText);
+    editingQueuedOriginalFollowsThread.set(followsThread);
+    editingQueuedOriginalModel.set(currentModel);
+    editingQueuedModelSelection.set(followsThread ? null : currentModel);
     if (saved !== undefined) {
       const notice = untracked(() => queueRecoveryNotice());
       if (notice?.runId === runId) {
@@ -3004,6 +3025,9 @@ export function ChatComposer(props: ChatComposerProps) {
     editingQueuedRunId.set(null);
     editingQueuedOriginalText.set("");
     editingQueuedText.set("");
+    editingQueuedOriginalFollowsThread.set(true);
+    editingQueuedOriginalModel.set(null);
+    editingQueuedModelSelection.set(null);
     if (originKey !== null) {
       const qState = getQueuedContextState(props.registry, originKey);
       qState.editingRunId = null;
@@ -3052,7 +3076,16 @@ export function ChatComposer(props: ChatComposerProps) {
     }
 
     const previousText = untracked(() => editingQueuedOriginalText());
-    if (!queuedEditChanged(previousText, trimmed)) {
+    const originalFollowsThread = untracked(() => editingQueuedOriginalFollowsThread());
+    const originalModel = untracked(() => editingQueuedOriginalModel());
+    const nextPinnedModel = untracked(() => editingQueuedModelSelection());
+    const textChanged = queuedEditChanged(previousText, trimmed);
+    const modelChanged =
+      nextPinnedModel !== null &&
+      (originalFollowsThread ||
+        originalModel?.instanceId !== nextPinnedModel.instanceId ||
+        originalModel?.model !== nextPinnedModel.model);
+    if (!textChanged && !modelChanged) {
       cancelEditQueuedRun();
       return;
     }
@@ -3069,6 +3102,8 @@ export function ChatComposer(props: ChatComposerProps) {
         thread.id,
         runId,
         trimmed,
+        undefined,
+        modelChanged ? nextPinnedModel! : undefined,
       );
       if (receipt.status !== "accepted") {
         throw new Error(receipt.error ?? "The server rejected editing the queued message.");
@@ -3120,6 +3155,9 @@ export function ChatComposer(props: ChatComposerProps) {
           editingQueuedRunId.set(null);
           editingQueuedOriginalText.set("");
           editingQueuedText.set("");
+          editingQueuedOriginalFollowsThread.set(true);
+          editingQueuedOriginalModel.set(null);
+          editingQueuedModelSelection.set(null);
           queuedEditIme.reset();
           restorePreviewFocus(originKey);
         }
@@ -3252,6 +3290,14 @@ export function ChatComposer(props: ChatComposerProps) {
     );
   });
 
+  effect(() => {
+    const activeId = activeRunningRunId();
+    const requestedId = untracked(() => stopRequestedForRunId());
+    if (requestedId !== null && requestedId !== activeId) {
+      stopRequestedForRunId.set(null);
+    }
+  });
+
   const stopRun = async () => {
     if (busyAction() !== null) return;
     const environmentId = props.registry.activeEnvironmentId();
@@ -3261,6 +3307,7 @@ export function ChatComposer(props: ChatComposerProps) {
     if (runId === null) return;
     const originKey = composerContextKey(environmentId, thread.id);
     error.set(null);
+    stopRequestedForRunId.set(runId);
     setContextBusy(originKey, "stop");
     try {
       await dispatchChecked(props.registry, environmentId, {
@@ -3277,6 +3324,69 @@ export function ChatComposer(props: ChatComposerProps) {
       setContextBusy(originKey, null);
     }
   };
+
+  const forceStopRun = async () => {
+    if (forceStopping()) return;
+    const environmentId = props.registry.activeEnvironmentId();
+    const thread = activeThread();
+    if (environmentId === null || thread === null) return;
+    const runId = activeRunningRunId();
+    if (runId === null) return;
+    const originKey = composerContextKey(environmentId, thread.id);
+    error.set(null);
+    forceStopping.set(true);
+    try {
+      const receipt = await props.registry.forceStopThread(
+        environmentId,
+        thread.id,
+        runId,
+      );
+      if (receipt.status !== "accepted") {
+        throw new Error(receipt.error ?? "The server rejected force stopping the run.");
+      }
+      if (currentComposerKey() === originKey) {
+        stopRequestedForRunId.set(null);
+      }
+    } catch (forceError) {
+      if (currentComposerKey() === originKey) {
+        error.set(describeError(forceError));
+      }
+    } finally {
+      forceStopping.set(false);
+    }
+  };
+
+  const queuedEditModelSelectItems = computed(() => {
+    const store = props.registry.activeStore();
+    const baseItems = modelSelectItems(
+      store,
+      editingQueuedModelSelection() ?? editingQueuedOriginalModel(),
+    );
+    const items = baseItems.map((item) => ({
+      value: item.value,
+      title: item.group ? `${item.group} · ${item.title}` : item.title,
+      disabled: item.disabled === true,
+    }));
+    if (editingQueuedOriginalFollowsThread()) {
+      return [
+        { value: "__follow_thread__", title: "Follows thread", disabled: false },
+        ...items,
+      ];
+    }
+    return items;
+  });
+
+  const queuedEditModelValue = computed(() => {
+    const pinned = editingQueuedModelSelection();
+    if (pinned === null) return "__follow_thread__";
+    return encodeModelValue(pinned.instanceId, pinned.model);
+  });
+
+  const queuedEditModelLabel = computed(() => {
+    const pinned = editingQueuedModelSelection();
+    if (pinned === null) return "Follows thread";
+    return modelLabelForSelection(props.registry.activeStore(), pinned);
+  });
 
   const submitFromKeyboard = (originKey?: string | null) => {
     if (originKey !== undefined && originKey !== currentComposerKey()) return;
@@ -3813,6 +3923,14 @@ export function ChatComposer(props: ChatComposerProps) {
                         <Text class="flex-1 min-w-0 truncate text-xs text-foreground">
                           {entry().preview}
                         </Text>
+                        <If when={entry().run.followsThreadSelection === false}>
+                          <Text
+                            testID={`queued-model-badge-${entry().run.id}`}
+                            class="shrink-0 max-w-28 truncate rounded border border-border/70 bg-muted/50 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
+                          >
+                            {resolveQueuedRunModelDisplay(entry().run, props.registry.activeStore()).label}
+                          </Text>
+                        </If>
                         <If when={busyQueuedRunId() === entry().run.id}>
                           <Text class="shrink-0 text-xs text-muted-foreground">
                             Working…
@@ -3891,12 +4009,52 @@ export function ChatComposer(props: ChatComposerProps) {
                       </If>
                     </View>
                     <If when={editingQueuedRunId() === entry().run.id}>
-                      <Text
-                        testID="queued-edit-hint"
-                        class="pl-0.5 text-xs text-muted-foreground"
-                      >
-                        Enter to save · Esc to cancel
-                      </Text>
+                      <View class="flex-row flex-wrap items-center justify-between gap-2 pl-0.5 pt-0.5">
+                        <View class="flex-row items-center gap-1.5 min-w-0">
+                          <Text class="shrink-0 text-[11px] font-medium text-muted-foreground">
+                            Model:
+                          </Text>
+                          <Select
+                            items={queuedEditModelSelectItems()}
+                            value={queuedEditModelValue()}
+                            disabled={busyQueuedRunId() !== null}
+                            onChange={({ value }) => {
+                              if (value === null || value === "__follow_thread__") {
+                                editingQueuedModelSelection.set(null);
+                                return;
+                              }
+                              const decoded = decodeModelValue(value);
+                              if (decoded !== null) {
+                                editingQueuedModelSelection.set({
+                                  instanceId: decoded.instanceId,
+                                  model: decoded.model,
+                                });
+                              }
+                            }}
+                            accessibilityLabel="Queued message model"
+                            trigger={
+                              <View
+                                testID={`queued-edit-model-${entry().run.id}`}
+                                class="h-6 max-w-48 flex-row items-center gap-1 rounded-md border border-border/70 bg-background px-2 text-xs text-foreground hover:bg-accent/70"
+                              >
+                                <Text class="truncate text-[11px] font-medium">
+                                  {queuedEditModelLabel()}
+                                </Text>
+                                <UiIcon
+                                  name="chevronDown"
+                                  class="size-2.5 shrink-0 tint-muted-foreground"
+                                />
+                              </View>
+                            }
+                          />
+                        </View>
+                        <Text
+                          testID="queued-edit-hint"
+                          class="text-[11px] text-muted-foreground"
+                        >
+                          Enter to save · Esc to cancel
+                        </Text>
+                      </View>
                     </If>
                     <If when={entry().attachments.length > 0}>
                       <View class="flex-row flex-wrap items-center gap-1.5 pl-0.5">
@@ -4669,6 +4827,23 @@ export function ChatComposer(props: ChatComposerProps) {
             </If>
 
             <If when={running() && hasContent()}>
+              <If
+                when={
+                  activeRunningRunId() !== null &&
+                  stopRequestedForRunId() === activeRunningRunId()
+                }
+              >
+                <UiButton
+                  size="xs"
+                  variant="danger"
+                  label={forceStopping() ? "Stopping…" : "Force stop"}
+                  disabled={forceStopping()}
+                  busy={forceStopping()}
+                  accessibilityLabel="Force stop generation"
+                  onPress={() => void forceStopRun()}
+                  testID="composer-force-stop"
+                />
+              </If>
               <UiIconButton
                 icon="square"
                 size="sm"
@@ -4704,6 +4879,23 @@ export function ChatComposer(props: ChatComposerProps) {
             </If>
 
             <If when={running() && !hasContent()}>
+              <If
+                when={
+                  activeRunningRunId() !== null &&
+                  stopRequestedForRunId() === activeRunningRunId()
+                }
+              >
+                <UiButton
+                  size="xs"
+                  variant="danger"
+                  label={forceStopping() ? "Stopping…" : "Force stop"}
+                  disabled={forceStopping()}
+                  busy={forceStopping()}
+                  accessibilityLabel="Force stop generation"
+                  onPress={() => void forceStopRun()}
+                  testID="composer-force-stop"
+                />
+              </If>
               <Button
                 disabled={busyAction() !== null}
                 accessibilityLabel="Stop generation"

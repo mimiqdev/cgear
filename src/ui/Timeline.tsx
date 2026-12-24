@@ -26,6 +26,7 @@ import {
   describeError,
   formatBytes,
   formatClock,
+  formatLimitRecoveryNotice,
   formatPayload,
   requestKindLabel,
   requestStatusMeta,
@@ -587,6 +588,25 @@ export function Timeline(props: TimelineProps) {
   const htmlPreview = signal<HtmlPreviewRequest | null>(null);
   const planSaveDialogOpenCount = signal(0);
   const planSaveDialogOpen = computed(() => planSaveDialogOpenCount() > 0);
+  const limitRecoveryNowMs = signal(Date.now());
+  const limitRecoveryNotice = computed(() => {
+    const recovery = thread()?.limitRecovery;
+    if (recovery === undefined) return null;
+    return formatLimitRecoveryNotice(recovery, limitRecoveryNowMs());
+  });
+  effect(() => {
+    const recovery = thread()?.limitRecovery;
+    if (recovery === undefined) return;
+    limitRecoveryNowMs.set(Date.now());
+    const resumeMs = Date.parse(recovery.resumeAt);
+    if (!Number.isFinite(resumeMs) || resumeMs <= Date.now()) return;
+    const timer = setInterval(() => {
+      const now = Date.now();
+      limitRecoveryNowMs.set(now);
+      if (now >= resumeMs) clearInterval(timer);
+    }, 1000);
+    cleanup(() => clearInterval(timer));
+  });
   const activeCitationExpand = signal<{ messageId: TurnItemId; key: string } | null>(null);
   const onPlanSaveDialogOpenChange = (open: boolean) => {
     planSaveDialogOpenCount.update((count) => Math.max(0, count + (open ? 1 : -1)));
@@ -1806,6 +1826,54 @@ export function Timeline(props: TimelineProps) {
                   actionLabel="Dismiss"
                   onAction={() => citationNotice.set(null)}
                 />
+              </View>
+            )}
+          </If>
+
+          <If when={limitRecoveryNotice()}>
+            {(notice) => (
+              <View
+                role="status"
+                testID="timeline-limit-recovery-banner"
+                class="mb-4 flex-row items-start gap-2.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2.5"
+              >
+                <UiIcon
+                  name="clock"
+                  class="mt-0.5 size-3.5 shrink-0 tint-amber-700 dark:tint-amber-300"
+                />
+                <View class="flex-1 min-w-0 gap-0.5">
+                  <View class="flex-row flex-wrap items-center gap-1.5">
+                    <Text class="text-xs font-semibold text-amber-900 dark:text-amber-200">
+                      {notice().title}
+                    </Text>
+                    <If when={notice().retryBadge !== null}>
+                      <View class="rounded-full bg-amber-500/20 px-1.5 py-0.5">
+                        <Text class="text-[10px] font-medium tabular-nums text-amber-900 dark:text-amber-200">
+                          {notice().retryBadge!}
+                        </Text>
+                      </View>
+                    </If>
+                  </View>
+                  <Text class="text-xs text-amber-900/85 dark:text-amber-200/85 select-text">
+                    {notice().reason}
+                  </Text>
+                  <View class="flex-row flex-wrap items-center gap-1.5 pt-0.5">
+                    <Text
+                      testID="timeline-limit-recovery-resume"
+                      class="text-xs font-medium text-amber-950 dark:text-amber-100"
+                    >
+                      {notice().resumeLabel}
+                    </Text>
+                    <If when={notice().countdownLabel !== "" && !notice().readyToResume}>
+                      <Text
+                        testID="timeline-limit-recovery-countdown"
+                        class="rounded bg-amber-500/20 px-1.5 py-0.5 text-[11px] font-mono tabular-nums text-amber-950 dark:text-amber-100"
+                      >
+                        {notice().countdownLabel}
+                      </Text>
+                    </If>
+                  </View>
+                </View>
               </View>
             )}
           </If>

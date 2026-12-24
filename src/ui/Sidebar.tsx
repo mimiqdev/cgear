@@ -40,9 +40,19 @@ import {
   describeError,
   dispatchChecked,
   formatHostPort,
+  canForkAsSideChat,
+  isThreadUnreadEffective,
   resolvePiModelSelection,
   type ThreadTreeRow,
 } from "./logic";
+import {
+  collectExistingThreadGroups,
+  resolveThreadGroupColorPreset,
+  resolveThreadGroupIcon,
+  ThreadGroupDialog,
+  type ThreadGroupDialogRequest,
+  type ThreadGroupTarget,
+} from "./ThreadGroupDialog";
 import { UiButton, UiErrorBanner, UiField } from "./primitives";
 import {
   buildCrossGroupSameTitleHints,
@@ -116,7 +126,6 @@ import {
   type SidebarMenuEntry,
 } from "./sidebarContextMenu";
 import {
-  applySnoozeToEntries,
   buildEffectiveSnoozedKeySet,
   canSnoozeLocal,
   computeSidebarFilterCounts,
@@ -126,6 +135,7 @@ import {
   nshSnoozeStorage,
   pruneExpiredSnoozeEntries,
   removeSnoozeKeys,
+  resolveEffectiveSnoozedUntil,
   saveSnoozeState,
   snoozeWakeLabel,
   type AsyncStorageLike,
@@ -184,7 +194,7 @@ const FILTER_OPTIONS: readonly { id: SidebarThreadFilter; label: string; shortLa
   { id: "all", label: "All threads", shortLabel: "All" },
   { id: "running", label: "Running", shortLabel: "Running" },
   { id: "pinned", label: "Pinned", shortLabel: "Pinned" },
-  { id: "snoozed", label: "Snoozed (this device)", shortLabel: "Snoozed" },
+  { id: "snoozed", label: "Snoozed", shortLabel: "Snoozed" },
   { id: "settled", label: "Settled", shortLabel: "Settled" },
   { id: "archived", label: "Archived", shortLabel: "Archived" },
 ];
@@ -329,6 +339,7 @@ export function Sidebar(props: SidebarProps) {
   let snoozeTriggerThreadKey: string | null = null;
   const deleteProjectTarget = signal<{ environmentId: EnvironmentId; project: ProjectShell; threadCount: number } | null>(null);
   const deleteThreadsTarget = signal<SidebarVisibleThreadEntry[] | null>(null);
+  const threadGroupDialogTarget = signal<ThreadGroupDialogRequest | null>(null);
   const currentNowMs = () => (props.nowProvider ? props.nowProvider() : Date.now());
   const snoozeStorageAdapter = () => props.snoozeStorage ?? nshSnoozeStorage;
   const snoozeState = signal<PersistedSnoozeState>(EMPTY_PERSISTED_SNOOZE_STATE);
@@ -383,6 +394,48 @@ export function Sidebar(props: SidebarProps) {
   const effectiveSnoozedKeys = computed(() =>
     buildEffectiveSnoozedKeySet(threadsByEnv(), snoozeState().entries, snoozeNowMs()),
   );
+  const existingThreadGroups = computed(() =>
+    collectExistingThreadGroups(threadsByEnv()),
+  );
+  const findThreadByKey = (key: string): { environmentId: EnvironmentId; thread: ThreadShell } | null => {
+    for (const [envId, threads] of threadsByEnv()) {
+      for (const thread of threads) {
+        if (threadIdentityKey(envId, thread.id) === key) {
+          return { environmentId: envId, thread };
+        }
+      }
+    }
+    return null;
+  };
+  const allMembersForThreadGroup = (groupId: string): ThreadGroupTarget[] => {
+    const members: ThreadGroupTarget[] = [];
+    for (const [envId, threads] of threadsByEnv()) {
+      for (const thread of threads) {
+        if (thread.group?.id === groupId) {
+          members.push({ environmentId: envId, thread });
+        }
+      }
+    }
+    return members;
+  };
+  const resolveSnoozeRecordForKey = (key: string): ThreadSnoozeRecord | undefined => {
+    const found = findThreadByKey(key);
+    const localRecord = snoozeState().entries[key];
+    if (found !== null) {
+      const effectiveUntil = resolveEffectiveSnoozedUntil(found.thread, localRecord, snoozeNowMs());
+      if (effectiveUntil === null) return undefined;
+      if (found.thread.snoozedUntil === effectiveUntil) {
+        return {
+          environmentId: found.environmentId,
+          threadId: found.thread.id,
+          snoozedAt: found.thread.updatedAt,
+          snoozedUntil: effectiveUntil,
+        };
+      }
+      return localRecord;
+    }
+    return localRecord;
+  };
   const allProjectEntries = computed<SidebarProjectEntry[]>(() => {
     const list: SidebarProjectEntry[] = [];
     for (const entry of entries()) {
@@ -1043,8 +1096,12 @@ export function Sidebar(props: SidebarProps) {
       }
     }
     list.sort((a, b) => {
-      const aWake = Date.parse(stateEntries[a.key]?.snoozedUntil ?? "");
-      const bWake = Date.parse(stateEntries[b.key]?.snoozedUntil ?? "");
+      const aWake = Date.parse(
+        resolveEffectiveSnoozedUntil(a.thread, stateEntries[a.key], snoozeNowMs()) ?? "",
+      );
+      const bWake = Date.parse(
+        resolveEffectiveSnoozedUntil(b.thread, stateEntries[b.key], snoozeNowMs()) ?? "",
+      );
       const aValid = Number.isFinite(aWake) ? aWake : Number.POSITIVE_INFINITY;
       const bValid = Number.isFinite(bWake) ? bWake : Number.POSITIVE_INFINITY;
       if (aValid !== bValid) return aValid - bValid;
@@ -1228,6 +1285,9 @@ export function Sidebar(props: SidebarProps) {
       const nextWoke = { ...wokeByKey() };
       delete nextWoke[entry.key];
       wokeByKey.set(nextWoke);
+    }
+    if (entry.thread.unreadOverride === true) {
+      void props.registry.visitThread(entry.environmentId, entry.thread.id).catch(() => {});
     }
     props.registry.selectEnvironmentProjectThread(
       entry.environmentId,
@@ -1533,7 +1593,7 @@ export function Sidebar(props: SidebarProps) {
     snoozeTriggerRef = triggerRef ?? null;
     snoozeTriggerThreadKey = eligible.length === 1 ? eligible[0]!.key : null;
     const currentRecord =
-      eligible.length === 1 ? snoozeState().entries[eligible[0]!.key] : undefined;
+      eligible.length === 1 ? resolveSnoozeRecordForKey(eligible[0]!.key) : undefined;
     const currentSnoozedUntil =
       currentRecord !== undefined && effectiveSnoozedKeys().has(eligible[0]!.key)
         ? currentRecord.snoozedUntil
@@ -1545,7 +1605,7 @@ export function Sidebar(props: SidebarProps) {
     });
   };
 
-  const applyLocalSnooze = (
+  const applyServerSnooze = async (
     targetEntries: readonly SidebarVisibleThreadEntry[],
     snoozedUntil: string,
   ) => {
@@ -1554,48 +1614,64 @@ export function Sidebar(props: SidebarProps) {
     snoozeNowMs.set(nowMs);
     const eligible = targetEntries.filter((entry) => canSnoozeLocal(entry.thread));
     if (eligible.length === 0) return;
-    const current = snoozeState();
-    const nextEntries = applySnoozeToEntries(
-      current.entries,
-      eligible.map((entry) => ({
-        environmentId: entry.environmentId,
-        threadId: entry.thread.id,
-      })),
-      snoozedUntil,
-      new Date(nowMs).toISOString(),
+
+    const results = await Promise.all(
+      eligible.map(async (entry) => {
+        try {
+          const receipt = await props.registry.snoozeThread(
+            entry.environmentId,
+            entry.thread.id,
+            snoozedUntil,
+          );
+          if (receipt.status !== "accepted") {
+            return { entry, ok: false as const, error: receipt.error ?? "Server rejected snooze." };
+          }
+          return { entry, ok: true as const };
+        } catch (err) {
+          return { entry, ok: false as const, error: describeError(err) };
+        }
+      }),
     );
-    const nextState: PersistedSnoozeState = {
-      entries: nextEntries,
-      shelfExpanded: current.shelfExpanded,
-    };
-    snoozeState.set(nextState);
-    void saveSnoozeState(nextState, snoozeStorageAdapter()).then((ok) => {
-      if (!ok) {
-        bulkFeedback.set({
-          tone: "warning",
-          message: "Snoozed in memory only — failed to write local storage on this device.",
-        });
+
+    const succeeded = results.filter((r) => r.ok).map((r) => r.entry);
+    const failed = results.filter((r) => !r.ok);
+
+    if (succeeded.length > 0) {
+      const current = snoozeState();
+      const { entries: prunedEntries, removedCount } = removeSnoozeKeys(
+        current.entries,
+        succeeded.map((entry) => entry.key),
+      );
+      if (removedCount > 0) {
+        const nextState: PersistedSnoozeState = {
+          entries: prunedEntries,
+          shelfExpanded: current.shelfExpanded,
+        };
+        snoozeState.set(nextState);
+        void saveSnoozeState(nextState, snoozeStorageAdapter());
       }
-    });
-    const woke = wokeByKey();
-    let wokeChanged = false;
-    const nextWoke = { ...woke };
-    for (const entry of eligible) {
-      if (nextWoke[entry.key] !== undefined) {
-        delete nextWoke[entry.key];
-        wokeChanged = true;
+
+      const woke = wokeByKey();
+      let wokeChanged = false;
+      const nextWoke = { ...woke };
+      for (const entry of succeeded) {
+        if (nextWoke[entry.key] !== undefined) {
+          delete nextWoke[entry.key];
+          wokeChanged = true;
+        }
       }
+      if (wokeChanged) wokeByKey.set(nextWoke);
     }
-    if (wokeChanged) wokeByKey.set(nextWoke);
+
     const label = snoozeWakeLabel(snoozedUntil, nowMs);
-    const count = eligible.length;
+    const count = succeeded.length;
     const leavesVisibleView =
       threadFilter() !== "snoozed" &&
       !(isUnifiedMode() ? unifiedSnoozedExpanded() : snoozeState().shelfExpanded);
     let deselectedCount = 0;
-    if (leavesVisibleView) {
+    if (count > 0 && leavesVisibleView) {
       const currentSel = selectionState();
-      const targetKeys = eligible.map((entry) => entry.key);
+      const targetKeys = succeeded.map((entry) => entry.key);
       const nextSel = removeFromSelection(currentSel, targetKeys);
       deselectedCount = currentSel.selectedKeys.size - nextSel.selectedKeys.size;
       if (deselectedCount > 0 || nextSel.anchorKey !== currentSel.anchorKey) {
@@ -1610,26 +1686,62 @@ export function Sidebar(props: SidebarProps) {
       deselectedCount > 0
         ? ` Removed ${deselectedCount} from selection.`
         : "";
+    if (failed.length > 0) {
+      bulkFeedback.set({
+        tone: "warning",
+        message:
+          count === 0
+            ? `Could not snooze: ${failed[0]!.error}`
+            : `Snoozed ${count}; failed ${failed.length}: ${failed[0]!.error}`,
+      });
+      return;
+    }
     bulkFeedback.set({
       tone: "info",
       message:
         count === 1
-          ? `Snoozed “${eligible[0]!.thread.title}” on this device (${label === "∞" ? "until unsnoozed" : label}).${selNote}`
-          : `Snoozed ${count} threads on this device (${label === "∞" ? "until unsnoozed" : label}).${selNote}`,
+          ? `Snoozed “${succeeded[0]!.thread.title}” (${label === "∞" ? "until unsnoozed" : label}).${selNote}`
+          : `Snoozed ${count} threads (${label === "∞" ? "until unsnoozed" : label}).${selNote}`,
     });
   };
 
   const unsnoozeLocalKeys = (keys: readonly string[]) => {
     rowMoveGuard.recordUserInput();
+    if (keys.length === 0) return;
+
     const current = snoozeState();
     const { entries: nextEntries, removedCount } = removeSnoozeKeys(current.entries, keys);
-    if (removedCount === 0) return;
-    const nextState: PersistedSnoozeState = {
-      entries: nextEntries,
-      shelfExpanded: current.shelfExpanded,
-    };
-    snoozeState.set(nextState);
-    void saveSnoozeState(nextState, snoozeStorageAdapter());
+    if (removedCount > 0) {
+      const nextState: PersistedSnoozeState = {
+        entries: nextEntries,
+        shelfExpanded: current.shelfExpanded,
+      };
+      snoozeState.set(nextState);
+      void saveSnoozeState(nextState, snoozeStorageAdapter());
+    }
+
+    const serverTargets: { environmentId: EnvironmentId; thread: ThreadShell }[] = [];
+    for (const key of keys) {
+      const found = findThreadByKey(key);
+      if (found !== null && found.thread.snoozedUntil !== undefined) {
+        serverTargets.push(found);
+      }
+    }
+    if (serverTargets.length > 0) {
+      void Promise.all(
+        serverTargets.map(({ environmentId, thread }) =>
+          props.registry.unsnoozeThread(environmentId, thread.id).catch((err) => {
+            bulkFeedback.set({
+              tone: "warning",
+              message: `Could not unsnooze “${thread.title}”: ${describeError(err)}`,
+            });
+          }),
+        ),
+      );
+    }
+
+    const totalCount = Math.max(removedCount, serverTargets.length);
+    if (totalCount === 0) return;
     let deselectedCount = 0;
     if (threadFilter() === "snoozed") {
       const currentSel = selectionState();
@@ -1647,9 +1759,9 @@ export function Sidebar(props: SidebarProps) {
     bulkFeedback.set({
       tone: "info",
       message:
-        removedCount === 1
-          ? `Restored 1 thread from local snooze.${selNote}`
-          : `Restored ${removedCount} threads from local snooze.${selNote}`,
+        totalCount === 1
+          ? `Restored 1 thread from snooze.${selNote}`
+          : `Restored ${totalCount} threads from snooze.${selNote}`,
     });
   };
 
@@ -1736,13 +1848,14 @@ export function Sidebar(props: SidebarProps) {
 
   const snoozeContext: SidebarSnoozeContext = {
     nowMs: snoozeNowMs,
-    recordForKey: (key) => snoozeState().entries[key],
+    recordForKey: resolveSnoozeRecordForKey,
     isKeySnoozed: (key) => effectiveSnoozedKeys().has(key),
     snoozedKeys: effectiveSnoozedKeys,
     wokeAtForKey: (key) => wokeByKey()[key] ?? null,
     onOpenSnooze: (entry, initialView, triggerRef) =>
       openSnoozeDialog([entry], initialView, triggerRef),
     onUnsnooze: (key) => unsnoozeLocalKeys([key]),
+    onOpenGroupDialog: (request) => threadGroupDialogTarget.set(request),
   };
 
   const handleSidebarEscape = (): boolean => {
@@ -1751,6 +1864,7 @@ export function Sidebar(props: SidebarProps) {
       deleteProjectTarget() !== null ||
       deleteThreadsTarget() !== null ||
       snoozeDialogTarget() !== null ||
+      threadGroupDialogTarget() !== null ||
       addProjectEnvId() !== null
     ) {
       return false;
@@ -2977,7 +3091,7 @@ export function Sidebar(props: SidebarProps) {
             >
               <UiIcon name="clock" class="size-3.5 shrink-0 tint-muted-foreground" />
               <Text class="flex-1 min-w-0 truncate text-xs font-medium text-muted-foreground">
-                Snoozed · Local
+                Snoozed
               </Text>
               <Text
                 testID="sidebar-snoozed-count"
@@ -2996,7 +3110,7 @@ export function Sidebar(props: SidebarProps) {
                   {(item) => {
                     let editRef: ViewRef | null = null;
                     const wakeText = computed(() => {
-                      const rec = snoozeState().entries[item().key];
+                      const rec = resolveSnoozeRecordForKey(item().key);
                       return rec !== undefined
                         ? snoozeWakeLabel(rec.snoozedUntil, snoozeNowMs())
                         : "";
@@ -3219,7 +3333,7 @@ export function Sidebar(props: SidebarProps) {
         onSelectSnooze={(snoozedUntil) => {
           const target = snoozeDialogTarget();
           if (target !== null) {
-            applyLocalSnooze(target.entries, snoozedUntil);
+            void applyServerSnooze(target.entries, snoozedUntil);
           }
         }}
         onUnsnooze={
@@ -3234,6 +3348,13 @@ export function Sidebar(props: SidebarProps) {
             : undefined
         }
         onRestoreFocus={restoreFocusAfterSnoozeDialog}
+      />
+      <ThreadGroupDialog
+        registry={props.registry}
+        request={threadGroupDialogTarget()}
+        existingGroups={existingThreadGroups()}
+        allMembersForGroup={allMembersForThreadGroup}
+        onClose={() => threadGroupDialogTarget.set(null)}
       />
     </View>
   );
@@ -3251,6 +3372,7 @@ interface SidebarSnoozeContext {
     triggerRef?: ViewRef | null,
   ) => void;
   readonly onUnsnooze: (key: string) => void;
+  readonly onOpenGroupDialog: (request: ThreadGroupDialogRequest) => void;
 }
 
 interface SidebarSelectionContext {
@@ -4200,8 +4322,17 @@ function ThreadRow(props: ThreadRowProps) {
   const archived = computed(() => thread().archivedAt !== null);
   const pinned = computed(() => isPinnedThread(thread()));
   const unread = computed(() =>
-    props.registry.isThreadUnread(props.environmentId, thread().id),
+    isThreadUnreadEffective(
+      thread(),
+      props.registry.isThreadUnread(props.environmentId, thread().id),
+    ),
   );
+  const groupPreset = computed(() => {
+    const group = thread().group;
+    return group !== undefined ? resolveThreadGroupColorPreset(group.color) : null;
+  });
+  const groupIcon = computed(() => resolveThreadGroupIcon(thread().group?.icon));
+  const forkSideChatAllowed = computed(() => canForkAsSideChat(thread()));
   const pullRequest = computed(
     () =>
       props.registry.getThreadPullRequest(props.environmentId, thread().id)?.pullRequest ?? null,
@@ -4233,12 +4364,54 @@ function ThreadRow(props: ThreadRowProps) {
     }
   };
 
-  const forkThread = async () => {
+  const forkThread = async (sideChat = false) => {
     if (busy()) return;
     busy.set(true);
     rowError.set(null);
     try {
-      await props.registry.forkThread(props.environmentId, thread().id);
+      await props.registry.forkThread(
+        props.environmentId,
+        thread().id,
+        sideChat ? { sideChat: true } : undefined,
+      );
+    } catch (error) {
+      rowError.set(describeError(error));
+    } finally {
+      busy.set(false);
+    }
+  };
+
+  const markUnread = async () => {
+    if (busy()) return;
+    busy.set(true);
+    rowError.set(null);
+    try {
+      const receipt = await props.registry.markThreadUnread(props.environmentId, thread().id);
+      if (receipt.status !== "accepted") {
+        throw new Error(receipt.error ?? "The server rejected marking the thread unread.");
+      }
+    } catch (error) {
+      rowError.set(describeError(error));
+    } finally {
+      busy.set(false);
+    }
+  };
+
+  const ungroupThread = async () => {
+    const currentGroup = thread().group;
+    if (busy() || currentGroup === undefined) return;
+    busy.set(true);
+    rowError.set(null);
+    try {
+      const receipt = await props.registry.setThreadGroup(
+        props.environmentId,
+        thread().id,
+        null,
+        currentGroup.id,
+      );
+      if (receipt.status !== "accepted") {
+        throw new Error(receipt.error ?? "The server rejected removing the thread group.");
+      }
     } catch (error) {
       rowError.set(describeError(error));
     } finally {
@@ -4307,15 +4480,35 @@ function ThreadRow(props: ThreadRowProps) {
       pinned: pinned(),
       archived: archived(),
       settled: thread().settledOverride === "settled",
+      unread: unread(),
+      grouped: thread().group !== undefined,
+      canForkSideChat: forkSideChatAllowed(),
       onToggleSettlement: () => void toggleSettlement(),
       snoozed: isSnoozed(),
       canSnooze: canSnooze(),
       onEnterSelectionMode: () => props.selection.onEnterSelectionMode(threadKey()),
       onTogglePin: () => void togglePin(),
+      onMarkUnread: () => void markUnread(),
+      onOpenGroup: () =>
+        props.snooze.onOpenGroupDialog({
+          kind: "add",
+          threads: [{ environmentId: props.environmentId, thread: thread() }],
+        }),
+      onRenameGroup: () => {
+        const group = thread().group;
+        if (group === undefined) return;
+        props.snooze.onOpenGroupDialog({
+          kind: "rename",
+          group,
+          threads: [{ environmentId: props.environmentId, thread: thread() }],
+        });
+      },
+      onUngroup: () => void ungroupThread(),
       onUnsnooze: () => props.snooze.onUnsnooze(threadKey()),
       onOpenSnooze: (initialView) =>
         props.snooze.onOpenSnooze(selectionEntry(), initialView, snoozeButtonRef),
-      onFork: () => void forkThread(),
+      onFork: () => void forkThread(false),
+      onForkSideChat: () => void forkThread(true),
       onToggleArchive: () => void toggleArchive(),
       onCopyThreadId: () => void copyThreadId(),
     });
@@ -4433,10 +4626,42 @@ function ThreadRow(props: ThreadRowProps) {
                       <UiIcon name="pin" class="size-3 shrink-0 tint-muted-foreground" />
                     </View>
                   </If>
+                  <If when={thread().sideChat === true}>
+                    <View
+                      testID={`thread-side-chat-${thread().id}`}
+                      accessibilityLabel="Side chat"
+                      class="shrink-0 rounded-sm border border-sky-500/25 bg-sky-500/10 px-1 py-0.5"
+                    >
+                      <Text class="text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                        Side
+                      </Text>
+                    </View>
+                  </If>
+                  <If when={thread().group !== undefined && groupPreset() !== null}>
+                    <View
+                      testID={`thread-group-${thread().id}`}
+                      accessibilityLabel={`Group: ${thread().group!.name}`}
+                      class={`shrink-0 flex-row items-center gap-1 rounded-sm border px-1 py-0.5 ${groupPreset()!.pillClass}`}
+                      style={{ maxWidth: 88 }}
+                    >
+                      <If when={groupIcon() !== null}>
+                        <UiIcon
+                          name={groupIcon()!}
+                          class={`size-2.5 shrink-0 ${groupPreset()!.tintClass}`}
+                        />
+                      </If>
+                      <If when={groupIcon() === null}>
+                        <View class={`size-1.5 shrink-0 rounded-full ${groupPreset()!.dotClass}`} />
+                      </If>
+                      <Text class={`truncate text-[10px] font-medium ${groupPreset()!.textClass}`}>
+                        {thread().group!.name}
+                      </Text>
+                    </View>
+                  </If>
                   <If when={snoozeLabel() !== null}>
                     <View
                       testID={`thread-snoozed-${thread().id}`}
-                      accessibilityLabel="Snoozed on this device"
+                      accessibilityLabel="Snoozed"
                       class="shrink-0 flex-row items-center gap-0.5 rounded-sm bg-muted/80 px-1 py-0.5"
                     >
                       <UiIcon name="clock" class="size-2.5 shrink-0 tint-muted-foreground" />

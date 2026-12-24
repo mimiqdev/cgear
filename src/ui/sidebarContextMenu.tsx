@@ -77,14 +77,22 @@ export interface SidebarThreadMenuInput {
   pinned: boolean;
   archived: boolean;
   settled: boolean;
+  unread?: boolean;
+  grouped?: boolean;
+  canForkSideChat?: boolean;
   onToggleSettlement: () => void;
   snoozed: boolean;
   canSnooze: boolean;
   onEnterSelectionMode: () => void;
   onTogglePin: () => void;
+  onMarkUnread?: () => void;
+  onOpenGroup?: () => void;
+  onRenameGroup?: () => void;
+  onUngroup?: () => void;
   onUnsnooze: () => void;
   onOpenSnooze: (initialView: "presets" | "custom") => void;
   onFork: () => void;
+  onForkSideChat?: () => void;
   onToggleArchive: () => void;
   onCopyThreadId: () => void;
 }
@@ -105,6 +113,14 @@ export function buildThreadMenuEntries(input: SidebarThreadMenuInput): SidebarMe
       onSelect: input.onTogglePin,
     },
   ];
+  if (!input.unread && input.onMarkUnread !== undefined) {
+    entries.push({
+      kind: "action",
+      id: "thread-mark-unread",
+      label: "Mark as unread",
+      onSelect: input.onMarkUnread,
+    });
+  }
   if (!input.archived) {
     entries.push({
       kind: "action",
@@ -113,18 +129,42 @@ export function buildThreadMenuEntries(input: SidebarThreadMenuInput): SidebarMe
       onSelect: input.onToggleSettlement,
     });
   }
+  if (input.onOpenGroup !== undefined) {
+    entries.push({
+      kind: "action",
+      id: "thread-group",
+      label: input.grouped ? "Move to group…" : "Group…",
+      onSelect: input.onOpenGroup,
+    });
+  }
+  if (input.grouped && input.onRenameGroup !== undefined) {
+    entries.push({
+      kind: "action",
+      id: "thread-group-edit",
+      label: "Edit group…",
+      onSelect: input.onRenameGroup,
+    });
+  }
+  if (input.grouped && input.onUngroup !== undefined) {
+    entries.push({
+      kind: "action",
+      id: "thread-ungroup",
+      label: "Ungroup",
+      onSelect: input.onUngroup,
+    });
+  }
   if (input.snoozed) {
     entries.push(
       {
         kind: "action",
         id: "thread-unsnooze",
-        label: "Unsnooze (this device)",
+        label: "Unsnooze",
         onSelect: input.onUnsnooze,
       },
       {
         kind: "action",
         id: "thread-change-snooze",
-        label: "Change snooze… (this device)",
+        label: "Change snooze…",
         onSelect: () => input.onOpenSnooze("custom"),
       },
     );
@@ -133,24 +173,32 @@ export function buildThreadMenuEntries(input: SidebarThreadMenuInput): SidebarMe
       {
         kind: "action",
         id: "thread-snooze",
-        label: "Snooze (this device)…",
+        label: "Snooze…",
         onSelect: () => input.onOpenSnooze("presets"),
       },
       {
         kind: "action",
         id: "thread-custom-snooze",
-        label: "Custom snooze… (this device)",
+        label: "Custom snooze…",
         onSelect: () => input.onOpenSnooze("custom"),
       },
     );
   }
-  entries.push(
-    {
+  entries.push({
+    kind: "action",
+    id: "thread-fork",
+    label: "Fork",
+    onSelect: input.onFork,
+  });
+  if (input.canForkSideChat !== false && input.onForkSideChat !== undefined) {
+    entries.push({
       kind: "action",
-      id: "thread-fork",
-      label: "Fork",
-      onSelect: input.onFork,
-    },
+      id: "thread-fork-side-chat",
+      label: "Fork as Side Chat",
+      onSelect: input.onForkSideChat,
+    });
+  }
+  entries.push(
     {
       kind: "action",
       id: input.archived ? "thread-restore" : "thread-archive",

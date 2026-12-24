@@ -763,6 +763,30 @@ export interface SidebarFilterCounts {
 }
 
 /**
+ * Determines the effective snooze timestamp for a thread, preferring a valid
+ * future server `thread.snoozedUntil` over any device-local fallback entry.
+ */
+export function resolveEffectiveSnoozedUntil(
+  thread: ThreadShell,
+  localRecord: ThreadSnoozeRecord | undefined,
+  nowMs: number,
+): string | null {
+  if (thread.archivedAt !== null) return null;
+  if (thread.lineage.relationshipToParent === "subagent") return null;
+  if (thread.snoozedUntil !== undefined) {
+    const serverWakeMs = parseFiniteIso(thread.snoozedUntil);
+    if (serverWakeMs !== null && serverWakeMs > nowMs) {
+      if (thread.status === "waiting_approval") return null;
+      return thread.snoozedUntil;
+    }
+  }
+  if (isEffectivelySnoozedLocal(thread, localRecord, nowMs)) {
+    return localRecord!.snoozedUntil;
+  }
+  return null;
+}
+
+/**
  * Computes live per-filter counts for the scoped top-level threads so every
  * badge inside the scope/filter popover matches the rows shown by that filter.
  */
@@ -789,7 +813,7 @@ export function computeSidebarFilterCounts(
       continue;
     }
     const record = snoozeEntries[threadIdentityKey(item.environmentId, thread.id)];
-    if (isEffectivelySnoozedLocal(thread, record, nowMs)) {
+    if (resolveEffectiveSnoozedUntil(thread, record, nowMs) !== null) {
       snoozed += 1;
       continue;
     }
@@ -804,7 +828,8 @@ export function computeSidebarFilterCounts(
 
 /**
  * Builds the `Set<string>` of currently effectively snoozed thread identity
- * keys (excluding expired, archived, or hand-raised threads).
+ * keys (server `snoozedUntil` or local fallback, excluding expired, archived,
+ * or hand-raised threads).
  */
 export function buildEffectiveSnoozedKeySet(
   threadsByEnv: ReadonlyMap<EnvironmentId, readonly ThreadShell[]>,
@@ -815,7 +840,7 @@ export function buildEffectiveSnoozedKeySet(
   for (const [envId, threads] of threadsByEnv) {
     for (const thread of threads) {
       const key = threadIdentityKey(envId, thread.id);
-      if (isEffectivelySnoozedLocal(thread, snoozeEntries[key], nowMs)) {
+      if (resolveEffectiveSnoozedUntil(thread, snoozeEntries[key], nowMs) !== null) {
         result.add(key);
       }
     }

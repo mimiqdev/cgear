@@ -1123,3 +1123,167 @@ test("registry dispatches thread goal updates and compaction", async () => {
     globalThis.fetch = originalFetch;
   }
 });
+
+test("registry dispatches snooze, unread, tags, group, force stop, dismiss input, and side chat fork commands", async () => {
+  await Storage.clear();
+  const originalFetch = globalThis.fetch;
+  const dispatchBodies: Array<Record<string, unknown>> = [];
+  const descriptor: EnvironmentDescriptor = {
+    environmentId: "env-1",
+    name: "Local",
+    version: "0.1.0",
+    protocolVersion: 1,
+    listenAddr: "127.0.0.1:8080",
+    requiresPairing: true,
+    providers: [],
+  };
+
+  globalThis.fetch = async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+    const json = (value: unknown) =>
+      new Response(JSON.stringify(value), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    if (url.endsWith("/api/environment")) {
+      return json(descriptor);
+    }
+    if (url.endsWith("/api/providers")) {
+      return json([]);
+    }
+    if (url.endsWith("/api/pairing/exchange")) {
+      return json({
+        sessionId: "sess-1",
+        accessToken: "tok-1",
+        environment: descriptor,
+        scopes: ["orchestration:read", "orchestration:operate"],
+        maxRuntimeMode: "full-access",
+        expiresAt: "2027-01-01T00:00:00Z",
+      });
+    }
+    if (url.endsWith("/api/ws-ticket")) {
+      return new Response(
+        JSON.stringify({ code: "unauthorized", message: "nope", retryable: false }),
+        { status: 401, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.endsWith("/api/rpc/dispatch")) {
+      const command = body as Record<string, unknown>;
+      dispatchBodies.push(command);
+      return json({
+        commandId: command.commandId,
+        aggregateKind: "thread",
+        aggregateId: "t1",
+        commandType: command.type,
+        acceptedAt: "2026-01-01T00:00:00Z",
+        resultSequence: dispatchBodies.length,
+        status: "accepted",
+      });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  try {
+    const { ClientRegistry } = await import("./registry");
+    const registry = new ClientRegistry();
+    await registry.pairAndConnect({
+      host: "127.0.0.1",
+      port: 8080,
+      useTls: false,
+      code: "invite-123",
+      deviceLabel: "Laptop",
+    });
+
+    await registry.snoozeThread("env-1", "t1", "2026-12-30T09:00:00Z");
+    expect(dispatchBodies[0]).toMatchObject({
+      type: "threadSnooze",
+      threadId: "t1",
+      until: "2026-12-30T09:00:00Z",
+    });
+
+    await registry.unsnoozeThread("env-1", "t1");
+    expect(dispatchBodies[1]).toMatchObject({
+      type: "threadUnsnooze",
+      threadId: "t1",
+    });
+
+    await registry.visitThread("env-1", "t1");
+    expect(dispatchBodies[2]).toMatchObject({
+      type: "threadVisit",
+      threadId: "t1",
+    });
+
+    await registry.markThreadUnread("env-1", "t1");
+    expect(dispatchBodies[3]).toMatchObject({
+      type: "threadMarkUnread",
+      threadId: "t1",
+    });
+
+    await registry.setThreadTags("env-1", "t1", ["bug", "urgent"]);
+    expect(dispatchBodies[4]).toMatchObject({
+      type: "threadTagSet",
+      threadId: "t1",
+      tags: ["bug", "urgent"],
+    });
+
+    await registry.setThreadGroup(
+      "env-1",
+      "t1",
+      { id: "grp-1", name: "Backend", icon: "server", color: "blue" },
+      "grp-0",
+    );
+    expect(dispatchBodies[5]).toMatchObject({
+      type: "threadGroupSet",
+      threadId: "t1",
+      group: { id: "grp-1", name: "Backend", icon: "server", color: "blue" },
+      expectedGroupId: "grp-0",
+    });
+
+    await registry.setThreadGroup("env-1", "t1", null);
+    expect(dispatchBodies[6]).toMatchObject({
+      type: "threadGroupSet",
+      threadId: "t1",
+      group: null,
+    });
+    expect(dispatchBodies[6]?.expectedGroupId).toBeUndefined();
+
+    await registry.forceStopThread("env-1", "t1", "run-99");
+    expect(dispatchBodies[7]).toMatchObject({
+      type: "threadForceStop",
+      threadId: "t1",
+      runId: "run-99",
+    });
+
+    await registry.forceStopThread("env-1", "t1");
+    expect(dispatchBodies[8]).toMatchObject({
+      type: "threadForceStop",
+      threadId: "t1",
+    });
+    expect(dispatchBodies[8]?.runId).toBeUndefined();
+
+    await registry.dismissUserInput("env-1", "t1", "req-42");
+    expect(dispatchBodies[9]).toMatchObject({
+      type: "threadUserInputDismiss",
+      threadId: "t1",
+      requestId: "req-42",
+    });
+
+    const sideChatId = await registry.forkThread("env-1", "t1", {
+      title: "Side check",
+      sideChat: true,
+    });
+    expect(typeof sideChatId).toBe("string");
+    expect(dispatchBodies[10]).toMatchObject({
+      type: "threadFork",
+      sourceThreadId: "t1",
+      newThreadId: sideChatId,
+      title: "Side check",
+      sideChat: true,
+    });
+
+    await registry.forgetEnvironment("env-1");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

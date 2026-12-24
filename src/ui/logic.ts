@@ -4,6 +4,7 @@ import {
   type CheckpointStatus,
   type GitChangeStatus,
   type GitStatusSnapshot,
+  type LimitRecoveryState,
   type ModelSelection,
   type ProviderInstanceId,
   type ProviderModelInfo,
@@ -855,4 +856,112 @@ export function stripAnsi(text: string): string {
   return text
     .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, "")
     .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "");
+}
+
+export function isThreadUnreadEffective(
+  thread: Pick<ThreadShell, "unreadOverride">,
+  localUnread: boolean,
+): boolean {
+  return thread.unreadOverride === true || localUnread;
+}
+
+export function canForkAsSideChat(
+  thread: Pick<ThreadShell, "sideChat" | "lineage">,
+): boolean {
+  if (thread.sideChat === true) return false;
+  if (thread.lineage.relationshipToParent === "subagent") return false;
+  return true;
+}
+
+export interface QueuedRunModelDisplay {
+  readonly followsThread: boolean;
+  readonly label: string;
+}
+
+export function resolveQueuedRunModelDisplay(
+  run: { readonly followsThreadSelection?: boolean; readonly modelSelection: ModelSelection },
+  store: EnvironmentStore | null,
+): QueuedRunModelDisplay {
+  if (run.followsThreadSelection !== false) {
+    return { followsThread: true, label: "Follows thread" };
+  }
+  return {
+    followsThread: false,
+    label: modelLabelForSelection(store, run.modelSelection),
+  };
+}
+
+export interface LimitRecoveryNotice {
+  readonly title: string;
+  readonly reason: string;
+  readonly resumeLabel: string;
+  readonly countdownLabel: string;
+  readonly retryBadge: string | null;
+  readonly readyToResume: boolean;
+}
+
+function formatCountdownDuration(remainingMs: number): string {
+  const totalSeconds = Math.max(0, Math.ceil(remainingMs / 1000));
+  if (totalSeconds === 0) return "now";
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  if (hours > 0) {
+    return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
+  }
+  if (minutes > 0) {
+    return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
+  }
+  return `${seconds}s`;
+}
+
+export function formatLimitRecoveryNotice(
+  recovery: LimitRecoveryState,
+  nowMs: number = Date.now(),
+): LimitRecoveryNotice {
+  const resumeAtMs = Date.parse(recovery.resumeAt);
+  const validResume = Number.isFinite(resumeAtMs);
+  const remainingMs = validResume ? resumeAtMs - nowMs : 0;
+  const readyToResume = validResume && remainingMs <= 0;
+
+  let resumeLabel = recovery.resumeAt;
+  if (validResume) {
+    const resumeDate = new Date(resumeAtMs);
+    const sameDay = new Date(nowMs).toDateString() === resumeDate.toDateString();
+    try {
+      resumeLabel = sameDay
+        ? resumeDate.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
+        : resumeDate.toLocaleString([], {
+            month: "short",
+            day: "numeric",
+            hour: "numeric",
+            minute: "2-digit",
+          });
+    } catch {
+      resumeLabel = recovery.resumeAt;
+    }
+  }
+
+  return {
+    title: "Usage limit reached",
+    reason:
+      recovery.reason.trim() !== ""
+        ? recovery.reason.trim()
+        : "Waiting for provider usage limit reset before retrying.",
+    resumeLabel: readyToResume
+      ? "Waiting to retry"
+      : validResume
+        ? `Resumes at ${resumeLabel}`
+        : "Resume time unavailable",
+    countdownLabel: readyToResume
+      ? "now"
+      : validResume
+        ? `in ${formatCountdownDuration(remainingMs)}`
+        : "",
+    retryBadge:
+      recovery.retryCount > 0
+        ? `Retry #${recovery.retryCount}`
+        : null,
+    readyToResume,
+  };
 }
