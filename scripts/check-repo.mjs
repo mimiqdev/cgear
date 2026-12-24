@@ -231,6 +231,93 @@ function rel(file) {
   }
 }
 
+// 7. Forbid interactive Button elements inside Popover / DropdownMenu / HoverCard `trigger={...}` slots.
+//    In NSH, `nsh-base` trigger slots wrap their content and listen for presses on the wrapper;
+//    a Button inside the trigger consumes the press itself so the overlay never opens.
+{
+  const uiFiles = walkFiles(path.join(REPO_ROOT, "src/ui"), [".tsx"]);
+  const overlayRe = /<(Popover|DropdownMenu|HoverCard|AssistantCitationCommentEditor)\b/g;
+  const forbiddenTriggerChildRe = /<(Button|BaseButton|UiButton|UiIconButton)\b/;
+
+  function extractBalancedBraces(src, openIdx) {
+    let depth = 0;
+    let quote = null;
+    for (let i = openIdx; i < src.length; i += 1) {
+      const ch = src[i];
+      if (quote) {
+        if (ch === "\\") {
+          i += 1;
+          continue;
+        }
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === "`") {
+        quote = ch;
+        continue;
+      }
+      if (ch === "{") depth += 1;
+      else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) return src.slice(openIdx, i + 1);
+      }
+    }
+    return null;
+  }
+
+  for (const file of uiFiles) {
+    const content = fs.readFileSync(file, "utf8");
+    for (const match of content.matchAll(overlayRe)) {
+      const tag = match[1];
+      let i = match.index + match[0].length;
+      let quote = null;
+      let braceDepth = 0;
+      let tagEnd = -1;
+      for (; i < content.length; i += 1) {
+        const ch = content[i];
+        if (quote) {
+          if (ch === "\\") {
+            i += 1;
+            continue;
+          }
+          if (ch === quote) quote = null;
+          continue;
+        }
+        if (ch === '"' || ch === "'" || ch === "`") {
+          quote = ch;
+          continue;
+        }
+        if (ch === "{") braceDepth += 1;
+        else if (ch === "}") braceDepth = Math.max(0, braceDepth - 1);
+        else if (ch === ">" && braceDepth === 0) {
+          tagEnd = i;
+          break;
+        }
+      }
+      if (tagEnd === -1) continue;
+      const openTag = content.slice(match.index, tagEnd + 1);
+      const triggerMatch = openTag.match(/\btrigger\s*=\s*\{/);
+      if (!triggerMatch) continue;
+      const triggerBraceIdx = match.index + triggerMatch.index + triggerMatch[0].length - 1;
+      const triggerExpr = extractBalancedBraces(content, triggerBraceIdx);
+      if (!triggerExpr) continue;
+      const badBtn = triggerExpr.match(forbiddenTriggerChildRe);
+      if (badBtn) {
+        const line = content.slice(0, triggerBraceIdx).split("\n").length;
+        fail(
+          "no-button-in-overlay-trigger",
+          rel(file),
+          line,
+          `Found \`<${badBtn[1]}>\` inside \`<${tag} trigger={...}>\`, which consumes presses in NSH so the overlay never opens.`,
+          tag === "DropdownMenu"
+            ? "Use `<DropdownMenuTrigger>` or a plain `<View role=\"button\" focusable>` in `trigger={...}` instead of a Button component."
+            : "Use a plain `<View role=\"button\" focusable>` styled with button classes in `trigger={...}` instead of a Button component.",
+        );
+      }
+    }
+  }
+}
+
 if (failures.length > 0) {
   console.error(`check-repo FAILED (${failures.length} issue${failures.length === 1 ? "" : "s"}):\n`);
   for (const f of failures) {
@@ -241,4 +328,4 @@ if (failures.length > 0) {
   process.exit(1);
 }
 
-console.log("✓ check-repo passed (6 structural checks, 0 violations)");
+console.log("✓ check-repo passed (7 structural checks, 0 violations)");

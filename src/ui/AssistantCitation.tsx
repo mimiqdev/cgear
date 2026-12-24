@@ -538,13 +538,16 @@ export function AssistantCitationChip(props: AssistantCitationChipProps) {
             side="top"
             delayDuration={400}
             trigger={
-              <Button
+              <View
+                role="button"
+                focusable
+                accessibilityState={{ expanded: props.editorOpen }}
                 accessibilityLabel={hasComment() ? "Edit citation comment" : "Add comment to citation"}
                 testID="citation-chip-edit-comment"
-                class="size-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent/80 active:opacity-80"
+                class="size-5 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-accent/80 active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
               >
                 <UiIcon name="pencil" class="size-3 shrink-0 tint-muted-foreground" />
-              </Button>
+              </View>
             }
           >
             <TooltipContent text={hasComment() ? "Edit comment" : "Add comment"} />

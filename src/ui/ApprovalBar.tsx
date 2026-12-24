@@ -22,6 +22,7 @@ import {
   DropdownMenu,
   DropdownMenuItem,
   DropdownMenuSeparator,
+  DropdownMenuTrigger,
   Input,
   Kbd,
   Separator,
@@ -815,6 +816,7 @@ function RequestCard(props: RequestCardProps) {
   });
 
   const feedbackOpen = signal(false);
+  const moreMenuOpen = signal(false);
   const feedbackText = signal("");
   const localError = signal<string | null>(null);
   const optionsFocusWithin = signal(false);
@@ -1959,19 +1961,24 @@ function RequestCard(props: RequestCardProps) {
             />
             <View class="flex-1" />
             <DropdownMenu
+              open={moreMenuOpen()}
+              onOpenChange={({ open }) => {
+                if (open && actionsDisabled()) return;
+                moreMenuOpen.set(open);
+              }}
               side="top"
               align="end"
               sideOffset={4}
               contentClass="min-w-48"
               trigger={
-                <Button
+                <DropdownMenuTrigger
                   variant="outline"
                   size="icon-sm"
                   icon="ellipsis"
-                  disabled={actionsDisabled()}
                   accessibilityLabel="More approval options"
                   testID={`approval-more-${targetRequestId}`}
                   class="size-7"
+                  classList={{ "pointer-events-none opacity-50": actionsDisabled() }}
                 />
               }
             >
