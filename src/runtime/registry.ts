@@ -2,6 +2,7 @@ import { batch, computed, signal, type Accessor, type Signal } from "nsh";
 
 import { narrowRuntimeMode } from "../contracts";
 import type {
+  AdvertisedEndpointsResponse,
   AuthScope,
   Actor,
   ApprovalDecision,
@@ -132,6 +133,7 @@ import {
   ensureScratchProject as ensureScratchProjectHttp,
   EnvironmentIdentityMismatchError,
   exchangePairingCode,
+  fetchAdvertisedEndpoints as fetchAdvertisedEndpointsHttp,
   fetchAuthorizedSessions as fetchAuthorizedSessionsHttp,
   fetchCheckpoints as fetchCheckpointsHttp,
   fetchCheckpointTurnDiff as fetchCheckpointTurnDiffHttp,
@@ -3030,6 +3032,16 @@ export class ClientRegistry {
   }
 
   // --- Phase 5 settings, MCP, scheduler, access, and provider refresh ------
+
+  async fetchAdvertisedEndpoints(
+    environmentId: EnvironmentId,
+  ): Promise<AdvertisedEndpointsResponse> {
+    const connection = this.requireConnection(environmentId);
+    return fetchAdvertisedEndpointsHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+    );
+  }
 
   async getServerSettings(environmentId: EnvironmentId): Promise<ServerSettings> {
     const connection = this.requireConnection(environmentId);

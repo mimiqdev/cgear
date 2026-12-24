@@ -254,6 +254,19 @@ impl PrWatcher {
         Some(entry.record.clone())
     }
 
+    /// Returns `true` when any active PR watch has pending checks or has not yet produced a snapshot.
+    pub fn has_pending_check_watches(&self) -> bool {
+        let guard = self.state.lock().expect("pr_watcher mutex poisoned");
+        guard.watches.values().any(|entry| {
+            entry.record.active
+                && entry
+                    .record
+                    .last_fingerprint
+                    .as_ref()
+                    .is_none_or(|fp| fp.checks_pending > 0)
+        })
+    }
+
     /// Polls due watches (or all active watches when `force` is true) and wakes threads on change.
     pub async fn poll_once(&self, orchestrator: &Orchestrator, force: bool) -> usize {
         let due: Vec<(String, PrWatchRecord)> = {

@@ -13,6 +13,7 @@ import {
   type E2eWsDataFrame,
 } from "./e2eCrypto";
 import type {
+  AdvertisedEndpointsResponse,
   AuthorizedSessionInfo,
   WsTicketResponse,
   ChatAttachment,
@@ -2062,6 +2063,17 @@ export interface RunScheduledTaskResponse {
   task: ScheduledTaskRecord;
   threadId: ThreadId;
   runId: RunId;
+}
+
+export async function fetchAdvertisedEndpoints(
+  baseUrl: string,
+  token: string,
+): Promise<AdvertisedEndpointsResponse> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, "/api/environment/endpoints"),
+    getInit(token),
+  );
+  return expectRecord<AdvertisedEndpointsResponse>(payload, "advertised endpoints");
 }
 
 export async function fetchServerSettings(
