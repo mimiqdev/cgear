@@ -1579,6 +1579,7 @@ export interface EnvironmentDescriptor {
   protocolVersion: number;
   listenAddr: string;
   requiresPairing: boolean;
+  serverPublicKey?: string;
   providers: ProviderInstanceDescriptor[];
 }
 
@@ -1588,6 +1589,7 @@ export interface PairingInvite {
   label?: string;
   scopes: AuthScope[];
   maxRuntimeMode: RuntimeMode;
+  serverPublicKey?: string;
   createdAt: IsoDateTime;
   expiresAt: IsoDateTime;
 }
@@ -1710,6 +1712,7 @@ export interface CreateInviteResponse {
   expiresAt: IsoDateTime;
   label: string | null;
   maxRuntimeMode: RuntimeMode;
+  serverPublicKey?: string;
 }
 
 export type CommandOutputKind = "replace" | "append";

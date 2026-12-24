@@ -20,6 +20,7 @@ import type {
 } from "../contracts";
 import type { OutputFrame } from "../runtime/commandOutput";
 import type { ClientRegistry } from "../runtime";
+import { resolveAttachmentImageUrl } from "./attachmentMedia";
 import { UiIcon, UiIconButton, type IconName } from "./icons";
 import {
   describeError,
@@ -599,7 +600,7 @@ export function Timeline(props: TimelineProps) {
     if (attachment.filePath !== undefined) return null;
     const envId = props.registry.activeEnvironmentId();
     if (envId === null) return null;
-    return props.registry.attachmentUrl(envId, attachment.id);
+    return resolveAttachmentImageUrl(props.registry, envId, attachment.id, attachment.mimeType);
   };
 
   const targetThreadId = computed<ThreadId | null>(() =>

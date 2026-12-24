@@ -255,6 +255,10 @@ pub fn create_invite(
         Ok(())
     })?;
 
+    let server_public_key = crate::e2e::load_or_init_server_identity(db)
+        .map(|id| id.public_key_b64().to_owned())
+        .map_err(|e| AuthError::Internal(e.to_string()))?;
+
     Ok(PairingInvite {
         id,
         code,
@@ -263,6 +267,7 @@ pub fn create_invite(
         max_runtime_mode,
         created_at: now,
         expires_at,
+        server_public_key: Some(server_public_key),
     })
 }
 

@@ -21,6 +21,7 @@ import {
   handoffStatusMeta,
   isQuestionRequest,
   modelSelectItems,
+  parsePairingPayload,
   runtimeModeAllowed,
   shortCommit,
   stripAnsi,
@@ -266,4 +267,26 @@ test("composer model lookup is scoped to the selected instance and respects empt
   expect(findModelInfo(store, "two", "shared")).toBeNull();
   store.setProviders([]);
   expect(modelsForInstance(store, "one")).toEqual([]);
+});
+
+test("parsePairingPayload extracts code, serverPublicKey, and endpoint fields from JSON", () => {
+  expect(parsePairingPayload("PLAIN-CODE")).toBeNull();
+  expect(parsePairingPayload("{not-json")).toBeNull();
+  expect(
+    parsePairingPayload(
+      JSON.stringify({
+        code: " INV-123 ",
+        serverPublicKey: " KEY-XYZ ",
+        host: "192.168.1.10",
+        port: 7319,
+        useTls: true,
+      }),
+    ),
+  ).toEqual({
+    code: "INV-123",
+    serverPublicKey: "KEY-XYZ",
+    host: "192.168.1.10",
+    port: 7319,
+    useTls: true,
+  });
 });

@@ -1,0 +1,664 @@
+/**
+ * Application-layer End-to-End Encrypted Transport (X25519 + HKDF-SHA256 + AES-256-GCM)
+ * matching `crates/cgear-server/src/e2e.rs` byte-for-byte.
+ *
+ * Uses built-in WebCrypto (`crypto.subtle`) with zero external dependencies.
+ * All keys, nonces, and ciphertexts are encoded as base64url WITHOUT padding.
+ */
+
+export const E2E_VERSION = 1;
+
+export const E2E_PAIRING_REQ_INFO = "cgear-e2e-v1:pairing:req";
+export const E2E_PAIRING_RESP_INFO = "cgear-e2e-v1:pairing:resp";
+export const E2E_HTTP_REQ_INFO = "cgear-e2e-v1:http:req";
+export const E2E_HTTP_RESP_INFO = "cgear-e2e-v1:http:resp";
+export const E2E_WS_HELLO_INFO = "cgear-e2e-v1:ws:hello";
+export const E2E_WS_C2S_INFO = "cgear-e2e-v1:ws:c2s";
+export const E2E_WS_S2C_INFO = "cgear-e2e-v1:ws:s2c";
+
+const X25519_KEY_BYTES = 32;
+const AES_GCM_NONCE_BYTES = 12;
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+const B64URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const B64URL_DECODE_TABLE = new Int16Array(128).fill(-1);
+for (let i = 0; i < B64URL_ALPHABET.length; i += 1) {
+  B64URL_DECODE_TABLE[B64URL_ALPHABET.charCodeAt(i)] = i;
+}
+
+const B64_STD_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const B64_STD_DECODE_TABLE = new Int16Array(128).fill(-1);
+for (let i = 0; i < B64_STD_ALPHABET.length; i += 1) {
+  B64_STD_DECODE_TABLE[B64_STD_ALPHABET.charCodeAt(i)] = i;
+}
+
+export interface E2eEnvelope {
+  e2e: 1;
+  clientPubKey: string;
+  nonce: string;
+  ciphertext: string;
+}
+
+export interface E2eResponseEnvelope {
+  e2e: 1;
+  nonce: string;
+  ciphertext: string;
+  clientPubKey?: string;
+}
+
+export interface E2eHttpRequest {
+  method: string;
+  path: string;
+  headers: Record<string, string>;
+  body?: string;
+  bodyEncoding?: "utf8" | "base64";
+}
+
+export interface E2eHttpResponse {
+  status: number;
+  headers: Record<string, string>;
+  body: string;
+  bodyEncoding: "utf8" | "base64";
+}
+
+export interface E2eWsHelloFrame {
+  type: "e2eHello";
+  clientPubKey: string;
+  nonce: string;
+  ciphertext: string;
+}
+
+export interface E2eWsReadyFrame {
+  type: "e2eReady";
+  serverEphemeralPubKey: string;
+}
+
+export interface E2eWsDataFrame {
+  type: "e2e";
+  seq: number;
+  ciphertext: string;
+}
+
+export type E2eCryptoKey = Awaited<ReturnType<typeof globalThis.crypto.subtle.importKey>>;
+
+interface E2eCryptoKeyPair {
+  publicKey: E2eCryptoKey;
+  privateKey: E2eCryptoKey;
+}
+
+export interface E2eDerivedKeys {
+  reqKey: E2eCryptoKey;
+  respKey: E2eCryptoKey;
+}
+
+export interface E2eEncryptedExchange<TResp> {
+  envelope: E2eEnvelope;
+  decryptResponse(respEnvelope: unknown): Promise<TResp>;
+}
+
+/** Raised when a pinned `serverPublicKey` requires E2E transport but WebCrypto is unavailable. */
+export class E2eCryptoUnavailableError extends Error {
+  constructor(
+    message = "End-to-end encryption is unavailable because WebCrypto (crypto.subtle) is missing.",
+  ) {
+    super(message);
+    this.name = "E2eCryptoUnavailableError";
+  }
+}
+
+/** Returns true when WebCrypto (`crypto.subtle` + `getRandomValues`) is available. */
+export function isE2eCryptoAvailable(): boolean {
+  const cryptoObj = (
+    globalThis as { crypto?: { subtle?: unknown; getRandomValues?: unknown } }
+  ).crypto;
+  return Boolean(cryptoObj && cryptoObj.subtle && typeof cryptoObj.getRandomValues === "function");
+}
+
+/** Encodes raw bytes as unpadded base64url (`-` and `_`, no `=`). */
+export function base64UrlEncode(bytes: Uint8Array): string {
+  const len = bytes.length;
+  let out = "";
+  let i = 0;
+  while (i + 2 < len) {
+    const n = (bytes[i]! << 16) | (bytes[i + 1]! << 8) | bytes[i + 2]!;
+    out +=
+      B64URL_ALPHABET[(n >>> 18) & 63]! +
+      B64URL_ALPHABET[(n >>> 12) & 63]! +
+      B64URL_ALPHABET[(n >>> 6) & 63]! +
+      B64URL_ALPHABET[n & 63]!;
+    i += 3;
+  }
+  const rem = len - i;
+  if (rem === 1) {
+    const n = bytes[i]! << 16;
+    out += B64URL_ALPHABET[(n >>> 18) & 63]! + B64URL_ALPHABET[(n >>> 12) & 63]!;
+  } else if (rem === 2) {
+    const n = (bytes[i]! << 16) | (bytes[i + 1]! << 8);
+    out +=
+      B64URL_ALPHABET[(n >>> 18) & 63]! +
+      B64URL_ALPHABET[(n >>> 12) & 63]! +
+      B64URL_ALPHABET[(n >>> 6) & 63]!;
+  }
+  return out;
+}
+
+/** Decodes unpadded base64url (`-` and `_`, no `=`) into raw bytes. */
+export function base64UrlDecode(input: string): Uint8Array {
+  if (typeof input !== "string") {
+    throw new Error("Base64url input must be a string.");
+  }
+  const len = input.length;
+  if (len === 0) return new Uint8Array(0);
+  if (len % 4 === 1) {
+    throw new Error("Invalid base64url length.");
+  }
+  const outLen = Math.floor((len * 3) / 4);
+  const out = new Uint8Array(outLen);
+  let outPos = 0;
+  let i = 0;
+  while (i < len) {
+    const c0 = decodeBase64Char(input, i, B64URL_DECODE_TABLE);
+    const c1 = decodeBase64Char(input, i + 1, B64URL_DECODE_TABLE);
+    const rem = len - i;
+    if (rem === 2) {
+      out[outPos++] = (c0 << 2) | (c1 >>> 4);
+      break;
+    }
+    const c2 = decodeBase64Char(input, i + 2, B64URL_DECODE_TABLE);
+    if (rem === 3) {
+      out[outPos++] = (c0 << 2) | (c1 >>> 4);
+      out[outPos++] = ((c1 & 0x0f) << 4) | (c2 >>> 2);
+      break;
+    }
+    const c3 = decodeBase64Char(input, i + 3, B64URL_DECODE_TABLE);
+    out[outPos++] = (c0 << 2) | (c1 >>> 4);
+    out[outPos++] = ((c1 & 0x0f) << 4) | (c2 >>> 2);
+    out[outPos++] = ((c2 & 0x03) << 6) | c3;
+    i += 4;
+  }
+  return out;
+}
+
+/** Decodes standard base64 (used only for HTTP tunnel `bodyEncoding: "base64"` payloads). */
+export function base64Decode(input: string): Uint8Array {
+  const cleaned = input.replace(/=+$/, "");
+  const len = cleaned.length;
+  if (len === 0) return new Uint8Array(0);
+  if (len % 4 === 1) {
+    throw new Error("Invalid base64 length.");
+  }
+  const outLen = Math.floor((len * 3) / 4);
+  const out = new Uint8Array(outLen);
+  let outPos = 0;
+  let i = 0;
+  while (i < len) {
+    const c0 = decodeBase64Char(cleaned, i, B64_STD_DECODE_TABLE);
+    const c1 = decodeBase64Char(cleaned, i + 1, B64_STD_DECODE_TABLE);
+    const rem = len - i;
+    if (rem === 2) {
+      out[outPos++] = (c0 << 2) | (c1 >>> 4);
+      break;
+    }
+    const c2 = decodeBase64Char(cleaned, i + 2, B64_STD_DECODE_TABLE);
+    if (rem === 3) {
+      out[outPos++] = (c0 << 2) | (c1 >>> 4);
+      out[outPos++] = ((c1 & 0x0f) << 4) | (c2 >>> 2);
+      break;
+    }
+    const c3 = decodeBase64Char(cleaned, i + 3, B64_STD_DECODE_TABLE);
+    out[outPos++] = (c0 << 2) | (c1 >>> 4);
+    out[outPos++] = ((c1 & 0x0f) << 4) | (c2 >>> 2);
+    out[outPos++] = ((c2 & 0x03) << 6) | c3;
+    i += 4;
+  }
+  return out;
+}
+
+function decodeBase64Char(input: string, index: number, table: Int16Array): number {
+  const code = input.charCodeAt(index);
+  if (code >= table.length) {
+    throw new Error("Invalid base64 character.");
+  }
+  const value = table[code]!;
+  if (value === -1) {
+    throw new Error("Invalid base64 character.");
+  }
+  return value;
+}
+
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy.buffer;
+}
+
+function concatBytes(...parts: readonly Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (const part of parts) total += part.byteLength;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.byteLength;
+  }
+  return out;
+}
+
+function isAllZero(bytes: Uint8Array): boolean {
+  let acc = 0;
+  for (let i = 0; i < bytes.byteLength; i += 1) {
+    acc |= bytes[i]!;
+  }
+  return acc === 0;
+}
+
+function decodeX25519PublicKey(b64: string, label: string): Uint8Array {
+  const raw = base64UrlDecode(b64);
+  if (raw.byteLength !== X25519_KEY_BYTES) {
+    throw new Error(`Invalid ${label} length: expected ${X25519_KEY_BYTES} bytes, got ${raw.byteLength}.`);
+  }
+  if (isAllZero(raw)) {
+    throw new Error(`Invalid ${label}: all-zero X25519 public key rejected.`);
+  }
+  return raw;
+}
+
+function randomNonce12(): Uint8Array {
+  const nonce = new Uint8Array(AES_GCM_NONCE_BYTES);
+  globalThis.crypto.getRandomValues(nonce);
+  return nonce;
+}
+
+/** Builds a 12-byte deterministic nonce: 4 zero bytes + 8-byte big-endian uint64 `seq`. */
+export function buildWsSeqNonce(seq: number): Uint8Array {
+  if (!Number.isSafeInteger(seq) || seq < 0) {
+    throw new Error(`Invalid WebSocket E2E sequence number: ${seq}.`);
+  }
+  const nonce = new Uint8Array(AES_GCM_NONCE_BYTES);
+  const view = new DataView(nonce.buffer);
+  const hi = Math.floor(seq / 0x1_0000_0000);
+  const lo = seq >>> 0;
+  view.setUint32(4, hi, false);
+  view.setUint32(8, lo, false);
+  return nonce;
+}
+
+async function generateX25519KeyPair(): Promise<{ privateKey: E2eCryptoKey; publicKeyRaw: Uint8Array }> {
+  const keyPair = (await globalThis.crypto.subtle.generateKey(
+    { name: "X25519" },
+    false,
+    ["deriveBits"],
+  )) as E2eCryptoKeyPair;
+  const pubRawBuf = await globalThis.crypto.subtle.exportKey("raw", keyPair.publicKey);
+  const publicKeyRaw = new Uint8Array(pubRawBuf);
+  if (publicKeyRaw.byteLength !== X25519_KEY_BYTES) {
+    throw new Error(`Unexpected X25519 public key length: ${publicKeyRaw.byteLength}.`);
+  }
+  return { privateKey: keyPair.privateKey, publicKeyRaw };
+}
+
+async function deriveSharedSecret(
+  privateKey: E2eCryptoKey,
+  peerPublicKeyRaw: Uint8Array,
+): Promise<Uint8Array> {
+  if (peerPublicKeyRaw.byteLength !== X25519_KEY_BYTES) {
+    throw new Error(`Invalid X25519 peer public key length: ${peerPublicKeyRaw.byteLength}.`);
+  }
+  if (isAllZero(peerPublicKeyRaw)) {
+    throw new Error("All-zero X25519 peer public key rejected.");
+  }
+  const peerKey = await globalThis.crypto.subtle.importKey(
+    "raw",
+    toArrayBuffer(peerPublicKeyRaw),
+    { name: "X25519" },
+    false,
+    [],
+  );
+  const sharedBuf = await globalThis.crypto.subtle.deriveBits(
+    { name: "X25519", public: peerKey },
+    privateKey,
+    X25519_KEY_BYTES * 8,
+  );
+  const shared = new Uint8Array(sharedBuf);
+  if (shared.byteLength !== X25519_KEY_BYTES || isAllZero(shared)) {
+    throw new Error("X25519 shared secret is invalid (all-zero or wrong length).");
+  }
+  return shared;
+}
+
+async function deriveAesGcmKey(
+  ikm: Uint8Array,
+  salt: Uint8Array,
+  info: string,
+): Promise<E2eCryptoKey> {
+  const baseKey = await globalThis.crypto.subtle.importKey(
+    "raw",
+    toArrayBuffer(ikm),
+    "HKDF",
+    false,
+    ["deriveKey"],
+  );
+  return globalThis.crypto.subtle.deriveKey(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      salt: toArrayBuffer(salt),
+      info: toArrayBuffer(textEncoder.encode(info)),
+    },
+    baseKey,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"],
+  );
+}
+
+async function aesGcmEncrypt(
+  key: E2eCryptoKey,
+  nonce: Uint8Array,
+  plaintext: Uint8Array,
+  aad: string,
+): Promise<Uint8Array> {
+  if (nonce.byteLength !== AES_GCM_NONCE_BYTES) {
+    throw new Error(`Invalid AES-GCM nonce length: ${nonce.byteLength}.`);
+  }
+  const buf = await globalThis.crypto.subtle.encrypt(
+    {
+      name: "AES-GCM",
+      iv: toArrayBuffer(nonce),
+      additionalData: toArrayBuffer(textEncoder.encode(aad)),
+    },
+    key,
+    toArrayBuffer(plaintext),
+  );
+  return new Uint8Array(buf);
+}
+
+async function aesGcmDecrypt(
+  key: E2eCryptoKey,
+  nonce: Uint8Array,
+  ciphertext: Uint8Array,
+  aad: string,
+): Promise<Uint8Array> {
+  if (nonce.byteLength !== AES_GCM_NONCE_BYTES) {
+    throw new Error(`Invalid AES-GCM nonce length: ${nonce.byteLength}.`);
+  }
+  const buf = await globalThis.crypto.subtle.decrypt(
+    {
+      name: "AES-GCM",
+      iv: toArrayBuffer(nonce),
+      additionalData: toArrayBuffer(textEncoder.encode(aad)),
+    },
+    key,
+    toArrayBuffer(ciphertext),
+  );
+  return new Uint8Array(buf);
+}
+
+function assertResponseEnvelope(value: unknown): E2eResponseEnvelope {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error("Invalid E2E response envelope.");
+  }
+  const record = value as Record<string, unknown>;
+  if (
+    record.e2e !== E2E_VERSION ||
+    typeof record.nonce !== "string" ||
+    record.nonce.length === 0 ||
+    typeof record.ciphertext !== "string" ||
+    record.ciphertext.length === 0
+  ) {
+    throw new Error("Invalid E2E response envelope.");
+  }
+  return record as unknown as E2eResponseEnvelope;
+}
+
+async function deriveDirectionalKeys(
+  clientPrivateKey: E2eCryptoKey,
+  clientPubRaw: Uint8Array,
+  serverPubRaw: Uint8Array,
+  reqInfo: string,
+  respInfo: string,
+): Promise<E2eDerivedKeys> {
+  const shared = await deriveSharedSecret(clientPrivateKey, serverPubRaw);
+  try {
+    const salt = concatBytes(clientPubRaw, serverPubRaw);
+    const [reqKey, respKey] = await Promise.all([
+      deriveAesGcmKey(shared, salt, reqInfo),
+      deriveAesGcmKey(shared, salt, respInfo),
+    ]);
+    return { reqKey, respKey };
+  } finally {
+    shared.fill(0);
+  }
+}
+
+/**
+ * Derives AES-256-GCM pairing request/response keys from an ephemeral client
+ * X25519 key pair and the server's static X25519 public key.
+ */
+export async function derivePairingKeys(
+  clientPrivateKey: E2eCryptoKey,
+  clientPubRaw: Uint8Array,
+  serverPubRaw: Uint8Array,
+): Promise<E2eDerivedKeys> {
+  return deriveDirectionalKeys(
+    clientPrivateKey,
+    clientPubRaw,
+    serverPubRaw,
+    E2E_PAIRING_REQ_INFO,
+    E2E_PAIRING_RESP_INFO,
+  );
+}
+
+async function encryptOneShotExchange<TResp>(
+  serverPubKeyB64: string,
+  payload: unknown,
+  reqInfo: string,
+  respInfo: string,
+): Promise<E2eEncryptedExchange<TResp>> {
+  const serverPubRaw = decodeX25519PublicKey(serverPubKeyB64, "server public key");
+  const { privateKey, publicKeyRaw } = await generateX25519KeyPair();
+  const { reqKey, respKey } = await deriveDirectionalKeys(
+    privateKey,
+    publicKeyRaw,
+    serverPubRaw,
+    reqInfo,
+    respInfo,
+  );
+  const nonce = randomNonce12();
+  const plaintext = textEncoder.encode(JSON.stringify(payload));
+  const ciphertext = await aesGcmEncrypt(reqKey, nonce, plaintext, reqInfo);
+  const envelope: E2eEnvelope = {
+    e2e: E2E_VERSION,
+    clientPubKey: base64UrlEncode(publicKeyRaw),
+    nonce: base64UrlEncode(nonce),
+    ciphertext: base64UrlEncode(ciphertext),
+  };
+  return {
+    envelope,
+    async decryptResponse(respEnvelope: unknown): Promise<TResp> {
+      const parsed = assertResponseEnvelope(respEnvelope);
+      const respNonce = base64UrlDecode(parsed.nonce);
+      const respCiphertext = base64UrlDecode(parsed.ciphertext);
+      const decrypted = await aesGcmDecrypt(respKey, respNonce, respCiphertext, respInfo);
+      return JSON.parse(textDecoder.decode(decrypted)) as TResp;
+    },
+  };
+}
+
+/** Encrypts a pairing exchange request and returns a matching response decryptor. */
+export async function encryptPairingExchange<TResp = unknown>(
+  serverPubKeyB64: string,
+  request: unknown,
+): Promise<E2eEncryptedExchange<TResp>> {
+  return encryptOneShotExchange<TResp>(
+    serverPubKeyB64,
+    request,
+    E2E_PAIRING_REQ_INFO,
+    E2E_PAIRING_RESP_INFO,
+  );
+}
+
+/** Encrypts a tunneled HTTP request for `POST /api/e2e` and returns a response decryptor. */
+export async function encryptHttpTunnel(
+  serverPubKeyB64: string,
+  innerReq: E2eHttpRequest,
+): Promise<E2eEncryptedExchange<E2eHttpResponse>> {
+  return encryptOneShotExchange<E2eHttpResponse>(
+    serverPubKeyB64,
+    innerReq,
+    E2E_HTTP_REQ_INFO,
+    E2E_HTTP_RESP_INFO,
+  );
+}
+
+/**
+ * Client-side WebSocket E2E session with ephemeral-ephemeral forward secrecy
+ * and strict monotonic sequence enforcement in both directions.
+ */
+export class WsE2eClientSession {
+  private clientPrivateKey: E2eCryptoKey | null;
+  private readonly clientPubRaw: Uint8Array;
+  private readonly serverPubRaw: Uint8Array;
+  private sharedStatic: Uint8Array | null;
+  private c2sKey: E2eCryptoKey | null = null;
+  private s2cKey: E2eCryptoKey | null = null;
+  private c2sSeq = 0;
+  private expectedS2cSeq = 0;
+  private encryptChain: Promise<void> = Promise.resolve();
+
+  private constructor(
+    clientPrivateKey: E2eCryptoKey,
+    clientPubRaw: Uint8Array,
+    serverPubRaw: Uint8Array,
+    sharedStatic: Uint8Array,
+  ) {
+    this.clientPrivateKey = clientPrivateKey;
+    this.clientPubRaw = clientPubRaw;
+    this.serverPubRaw = serverPubRaw;
+    this.sharedStatic = sharedStatic;
+  }
+
+  static async start(
+    serverPubKeyB64: string,
+    ticket: string,
+  ): Promise<{ session: WsE2eClientSession; helloFrame: E2eWsHelloFrame }> {
+    const serverPubRaw = decodeX25519PublicKey(serverPubKeyB64, "server public key");
+    const { privateKey, publicKeyRaw } = await generateX25519KeyPair();
+    const sharedStatic = await deriveSharedSecret(privateKey, serverPubRaw);
+    const saltHello = concatBytes(publicKeyRaw, serverPubRaw);
+    const helloKey = await deriveAesGcmKey(sharedStatic, saltHello, E2E_WS_HELLO_INFO);
+    const nonce = randomNonce12();
+    const plaintext = textEncoder.encode(JSON.stringify({ ticket }));
+    const ciphertext = await aesGcmEncrypt(helloKey, nonce, plaintext, E2E_WS_HELLO_INFO);
+    const session = new WsE2eClientSession(privateKey, publicKeyRaw, serverPubRaw, sharedStatic);
+    const helloFrame: E2eWsHelloFrame = {
+      type: "e2eHello",
+      clientPubKey: base64UrlEncode(publicKeyRaw),
+      nonce: base64UrlEncode(nonce),
+      ciphertext: base64UrlEncode(ciphertext),
+    };
+    return { session, helloFrame };
+  }
+
+  get isReady(): boolean {
+    return this.c2sKey !== null && this.s2cKey !== null;
+  }
+
+  async completeHandshake(serverEphemeralPubKeyB64: string): Promise<void> {
+    if (this.isReady) {
+      throw new Error("WebSocket E2E handshake already completed.");
+    }
+    const privateKey = this.clientPrivateKey;
+    const sharedStatic = this.sharedStatic;
+    if (privateKey === null || sharedStatic === null) {
+      throw new Error("WebSocket E2E handshake material is no longer available.");
+    }
+    const serverEphemeralRaw = decodeX25519PublicKey(
+      serverEphemeralPubKeyB64,
+      "server ephemeral public key",
+    );
+    const sharedFs = await deriveSharedSecret(privateKey, serverEphemeralRaw);
+    const ikm = concatBytes(sharedStatic, sharedFs);
+    try {
+      const saltSess = concatBytes(this.clientPubRaw, serverEphemeralRaw, this.serverPubRaw);
+      const [c2sKey, s2cKey] = await Promise.all([
+        deriveAesGcmKey(ikm, saltSess, E2E_WS_C2S_INFO),
+        deriveAesGcmKey(ikm, saltSess, E2E_WS_S2C_INFO),
+      ]);
+      this.c2sKey = c2sKey;
+      this.s2cKey = s2cKey;
+      sharedStatic.fill(0);
+      this.sharedStatic = null;
+      this.clientPrivateKey = null;
+    } finally {
+      sharedFs.fill(0);
+      ikm.fill(0);
+    }
+  }
+
+  async encryptFrame(plaintextJson: string): Promise<E2eWsDataFrame> {
+    const key = this.c2sKey;
+    if (key === null) {
+      throw new Error("WebSocket E2E session is not ready.");
+    }
+    const seq = this.c2sSeq;
+    if (!Number.isSafeInteger(seq) || seq < 0) {
+      throw new Error(`Invalid WebSocket E2E sequence number: ${seq}.`);
+    }
+    this.c2sSeq = seq + 1;
+    const run = this.encryptChain.then(async () => {
+      const nonce = buildWsSeqNonce(seq);
+      const aad = `${E2E_WS_C2S_INFO}:${seq}`;
+      const ciphertext = await aesGcmEncrypt(
+        key,
+        nonce,
+        textEncoder.encode(plaintextJson),
+        aad,
+      );
+      return {
+        type: "e2e" as const,
+        seq,
+        ciphertext: base64UrlEncode(ciphertext),
+      };
+    });
+    this.encryptChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  async decryptFrame(frame: E2eWsDataFrame): Promise<string> {
+    if (this.s2cKey === null) {
+      throw new Error("WebSocket E2E session is not ready.");
+    }
+    if (
+      typeof frame !== "object" ||
+      frame === null ||
+      frame.type !== "e2e" ||
+      typeof frame.seq !== "number" ||
+      !Number.isSafeInteger(frame.seq) ||
+      frame.seq < 0 ||
+      typeof frame.ciphertext !== "string"
+    ) {
+      throw new Error("Invalid E2E WebSocket frame.");
+    }
+    if (frame.seq !== this.expectedS2cSeq) {
+      throw new Error(
+        `WebSocket E2E sequence mismatch: expected ${this.expectedS2cSeq}, got ${frame.seq}.`,
+      );
+    }
+    const nonce = buildWsSeqNonce(frame.seq);
+    const aad = `${E2E_WS_S2C_INFO}:${frame.seq}`;
+    const plaintext = await aesGcmDecrypt(
+      this.s2cKey,
+      nonce,
+      base64UrlDecode(frame.ciphertext),
+      aad,
+    );
+    this.expectedS2cSeq += 1;
+    return textDecoder.decode(plaintext);
+  }
+}

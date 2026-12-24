@@ -1,3 +1,4 @@
+export * from "./e2eCrypto";
 export * from "./storage";
 export * from "./rpcClient";
 export * from "./environmentStore";

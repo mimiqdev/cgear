@@ -819,6 +819,7 @@ pub(crate) async fn post_invite(
         expires_at: invite.expires_at,
         label: invite.label,
         max_runtime_mode: invite.max_runtime_mode,
+        server_public_key: invite.server_public_key,
     }))
 }
 

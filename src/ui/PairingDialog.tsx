@@ -10,6 +10,7 @@ import {
   describeError,
   describePairingError,
   formatHostPort,
+  parsePairingPayload,
   runtimeModeLabel,
 } from "./logic";
 import { SelectTrigger, UiBadge, UiButton, UiErrorBanner, UiField } from "./primitives";
@@ -30,6 +31,7 @@ export function PairingDialog(props: PairingDialogProps) {
   const port = signal("7319");
   const useTls = signal(false);
   const code = signal("");
+  const serverPublicKey = signal("");
   const deviceLabel = signal(`c-gear (${platform.os})`);
   const busy = signal(false);
   const error = signal<string | null>(null);
@@ -152,12 +154,32 @@ export function PairingDialog(props: PairingDialogProps) {
     error.set(null);
   };
 
+  const applyPairingPayload = (value: string): boolean => {
+    const parsed = parsePairingPayload(value);
+    if (parsed === null) return false;
+    if (parsed.host !== undefined) host.set(parsed.host);
+    if (parsed.port !== undefined) port.set(String(parsed.port));
+    if (parsed.useTls !== undefined) useTls.set(parsed.useTls);
+    if (parsed.code !== undefined) code.set(parsed.code);
+    if (parsed.serverPublicKey !== undefined) serverPublicKey.set(parsed.serverPublicKey);
+    error.set(null);
+    return true;
+  };
+
+  const handleCodeChange = (value: string) => {
+    if (!applyPairingPayload(value)) {
+      code.set(value);
+    }
+  };
+
   const submit = async () => {
     if (busy()) return;
     busy.set(true);
     error.set(null);
     try {
+      applyPairingPayload(code());
       const parsedPort = Number(port().trim());
+      const trimmedServerPublicKey = serverPublicKey().trim();
       await props.registry.pairAndConnect({
         host: host(),
         port: parsedPort,
@@ -166,8 +188,10 @@ export function PairingDialog(props: PairingDialogProps) {
         deviceLabel: deviceLabel().trim(),
         deviceOs: platform.os,
         deviceType: platform.idiom,
+        ...(trimmedServerPublicKey !== "" ? { serverPublicKey: trimmedServerPublicKey } : {}),
       });
       code.set("");
+      serverPublicKey.set("");
       props.onOpenChange(false);
     } catch (pairingError) {
       error.set(describePairingError(pairingError, host(), port(), useTls()));
@@ -284,8 +308,8 @@ export function PairingDialog(props: PairingDialogProps) {
             <UiField
               label="Pairing code"
               value={code()}
-              onChange={code.set}
-              placeholder="One-time invite code from the host"
+              onChange={handleCodeChange}
+              placeholder="One-time invite code or pasted invite JSON"
               masked
               testID="pairing-code"
               onSubmit={() => void submit()}
@@ -302,6 +326,15 @@ export function PairingDialog(props: PairingDialogProps) {
             />
           </View>
         </View>
+
+        <UiField
+          label="Server public key (optional)"
+          value={serverPublicKey()}
+          onChange={serverPublicKey.set}
+          placeholder="X25519 key from invite JSON to pin E2E transport"
+          testID="pairing-server-public-key"
+          onSubmit={() => void submit()}
+        />
 
         <UiErrorBanner message={error()} />
 

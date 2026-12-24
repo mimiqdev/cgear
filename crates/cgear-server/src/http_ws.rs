@@ -33,6 +33,11 @@ use crate::auth::{
     exchange_invite, remaining_until_expiry, require_scope, runtime_mode_from_str,
 };
 use crate::command_output;
+use crate::e2e::{
+    self, E2eReplayCache, E2eRequestEnvelope, E2eResponseEnvelope, INFO_HTTP_REQ, INFO_HTTP_RESP,
+    INFO_PAIRING_REQ, INFO_PAIRING_RESP, InnerHttpRequest, MAX_E2E_BODY_BYTES, ServerIdentity,
+    WS_CLOSE_E2E_ERROR, WS_CLOSE_INVALID_TICKET, WS_CLOSE_TICKET_EXPIRED, WsE2eSession,
+};
 use crate::handoff;
 use crate::mcp::{self, McpSessionRegistry};
 use crate::settings_api;
@@ -65,6 +70,8 @@ pub struct AppState {
     pub http_client: crate::peer_http::PeerHttpClient,
     pub listen_addr: String,
     pub version: String,
+    pub identity: Arc<ServerIdentity>,
+    pub e2e_replay_cache: Arc<E2eReplayCache>,
 }
 
 impl AppState {
@@ -140,6 +147,14 @@ impl AppState {
             });
         });
 
+        let identity = {
+            let db = orchestrator.db().lock().expect("database mutex poisoned");
+            Arc::new(
+                e2e::load_or_init_server_identity(&db)
+                    .expect("failed to load or initialize server X25519 identity key"),
+            )
+        };
+
         let (session_revocations, _) = tokio::sync::broadcast::channel(64);
         Self {
             orchestrator,
@@ -162,6 +177,8 @@ impl AppState {
             http_client: build_http_client(),
             listen_addr: listen_addr.to_string(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
+            identity,
+            e2e_replay_cache: Arc::new(E2eReplayCache::default()),
         }
     }
 
@@ -342,6 +359,7 @@ async fn environment_descriptor(state: &AppState) -> Result<EnvironmentDescripto
         protocol_version: cgear_contracts::PROTOCOL_VERSION,
         listen_addr: state.listen_addr.clone(),
         requires_pairing: true,
+        server_public_key: Some(state.identity.public_key_b64().to_owned()),
         providers,
     })
 }
@@ -352,13 +370,115 @@ async fn get_environment(State(state): State<AppState>) -> ApiResult<Environment
 
 async fn post_pairing_exchange(
     State(state): State<AppState>,
-    payload: Result<Json<PairingExchangeRequest>, JsonRejection>,
-) -> ApiResult<PairingExchangeResponse> {
-    let Json(request) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    payload: Result<Json<serde_json::Value>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(raw) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let is_encrypted = raw
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("e2e"));
+
+    if is_encrypted {
+        let envelope: E2eRequestEnvelope = serde_json::from_value(raw).map_err(|err| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "e2e_decrypt_failed",
+                format!("Invalid E2E pairing envelope: {err}"),
+                false,
+            )
+        })?;
+        let opened = e2e::open_request_envelope(
+            &state.identity,
+            &envelope,
+            INFO_PAIRING_REQ,
+            INFO_PAIRING_RESP,
+        )
+        .map_err(|err| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "e2e_decrypt_failed",
+                err.to_string(),
+                false,
+            )
+        })?;
+        if !state.e2e_replay_cache.check_and_insert(opened.replay_key) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "e2e_replay_detected",
+                "Duplicate E2E envelope rejected.",
+                false,
+            ));
+        }
+        let request: PairingExchangeRequest =
+            serde_json::from_slice(&opened.plaintext).map_err(|err| {
+                ApiError::bad_request(format!("Invalid decrypted pairing request: {err}"))
+            })?;
+        let environment = environment_descriptor(&state).await?;
+        let response: PairingExchangeResponse = {
+            let mut db = state.db();
+            exchange_invite(&mut db, &request, environment).map_err(ApiError::from_auth)?
+        };
+        let response_bytes =
+            serde_json::to_vec(&response).map_err(|err| ApiError::internal(err.to_string()))?;
+        let sealed: E2eResponseEnvelope =
+            e2e::seal_response_envelope(&opened.resp_key, INFO_PAIRING_RESP, &response_bytes)
+                .map_err(|err| ApiError::internal(err.to_string()))?;
+        return Ok(Json(sealed).into_response());
+    }
+
+    let request: PairingExchangeRequest = serde_json::from_value(raw)
+        .map_err(|err| ApiError::bad_request(format!("Invalid pairing request: {err}")))?;
     let environment = environment_descriptor(&state).await?;
     let mut db = state.db();
     let response = exchange_invite(&mut db, &request, environment).map_err(ApiError::from_auth)?;
-    Ok(Json(response))
+    Ok(Json(response).into_response())
+}
+
+async fn post_e2e(
+    State(state): State<AppState>,
+    axum::Extension(inner_router): axum::Extension<Router>,
+    payload: Result<Json<E2eRequestEnvelope>, JsonRejection>,
+) -> ApiResult<E2eResponseEnvelope> {
+    let Json(envelope) = payload.map_err(|err| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "e2e_decrypt_failed",
+            format!("Invalid E2E request envelope: {}", err.body_text()),
+            false,
+        )
+    })?;
+    let opened = e2e::open_request_envelope(
+        &state.identity,
+        &envelope,
+        INFO_HTTP_REQ,
+        INFO_HTTP_RESP,
+    )
+    .map_err(|err| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "e2e_decrypt_failed",
+            err.to_string(),
+            false,
+        )
+    })?;
+    if !state.e2e_replay_cache.check_and_insert(opened.replay_key) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "e2e_replay_detected",
+            "Duplicate E2E envelope rejected.",
+            false,
+        ));
+    }
+    let inner_req: InnerHttpRequest = serde_json::from_slice(&opened.plaintext).map_err(|err| {
+        ApiError::bad_request(format!("Invalid decrypted HTTP request: {err}"))
+    })?;
+    let inner_resp = e2e::dispatch_inner_http(inner_router, inner_req)
+        .await
+        .map_err(ApiError::bad_request)?;
+    let response_bytes =
+        serde_json::to_vec(&inner_resp).map_err(|err| ApiError::internal(err.to_string()))?;
+    let sealed = e2e::seal_response_envelope(&opened.resp_key, INFO_HTTP_RESP, &response_bytes)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    Ok(Json(sealed))
 }
 
 async fn post_rpc_dispatch(
@@ -564,6 +684,7 @@ async fn post_ws_ticket(
 #[derive(Debug, Deserialize)]
 struct WsQuery {
     ticket: Option<String>,
+    e2e: Option<u8>,
 }
 
 fn resolve_ws_session(
@@ -601,10 +722,129 @@ async fn ws_upgrade(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
+    let has_ticket = query
+        .ticket
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty());
+    if query.e2e == Some(1) && !has_ticket {
+        return Ok(ws
+            .on_upgrade(move |socket| ws_e2e_handshake_and_loop(socket, state))
+            .into_response());
+    }
     let session = resolve_ws_session(&state, &headers, query.ticket.as_deref())?;
     Ok(ws
-        .on_upgrade(move |socket| ws_loop(socket, state, session))
+        .on_upgrade(move |socket| ws_loop(socket, state, session, None))
         .into_response())
+}
+
+const WS_E2E_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn close_ws_with_code(socket: &mut WebSocket, code: u16, reason: &'static str) {
+    let _ = socket
+        .send(Message::Close(Some(CloseFrame {
+            code,
+            reason: reason.into(),
+        })))
+        .await;
+    let _ = tokio::time::timeout(Duration::from_millis(250), async {
+        while let Some(Ok(frame)) = socket.recv().await {
+            if matches!(frame, Message::Close(_)) {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
+async fn send_ws_message(
+    socket: &mut WebSocket,
+    e2e: &mut Option<WsE2eSession>,
+    message: Message,
+) -> Result<(), ()> {
+    let outgoing = match (e2e.as_mut(), message) {
+        (Some(crypto), Message::Text(text)) => {
+            let encrypted = crypto.encrypt_server_text(text.as_str()).map_err(|_| ())?;
+            Message::Text(encrypted.into())
+        }
+        (_, other) => other,
+    };
+    socket.send(outgoing).await.map_err(|_| ())
+}
+
+async fn ws_e2e_handshake_and_loop(mut socket: WebSocket, state: AppState) {
+    let hello_text = match tokio::time::timeout(WS_E2E_HANDSHAKE_TIMEOUT, async {
+        loop {
+            match socket.recv().await {
+                Some(Ok(Message::Text(text))) => return Ok(text),
+                Some(Ok(Message::Ping(payload))) => {
+                    if socket.send(Message::Pong(payload)).await.is_err() {
+                        return Err(None);
+                    }
+                }
+                Some(Ok(Message::Pong(_))) => {}
+                Some(Ok(Message::Binary(_))) => return Err(Some("e2e_handshake_failed")),
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Err(None),
+            }
+        }
+    })
+    .await
+    {
+        Ok(Ok(text)) => text,
+        Ok(Err(Some(reason))) => {
+            close_ws_with_code(&mut socket, WS_CLOSE_E2E_ERROR, reason).await;
+            return;
+        }
+        Ok(Err(None)) => return,
+        Err(_) => {
+            close_ws_with_code(&mut socket, WS_CLOSE_E2E_ERROR, "e2e_handshake_timeout").await;
+            return;
+        }
+    };
+
+    let (ticket, client_pub, shared_static) =
+        match e2e::open_ws_hello(&state.identity, hello_text.as_str()) {
+            Ok(tuple) => tuple,
+            Err(_) => {
+                close_ws_with_code(&mut socket, WS_CLOSE_E2E_ERROR, "e2e_handshake_failed").await;
+                return;
+            }
+        };
+
+    let session = match state.tickets.consume_ws_ticket(&ticket) {
+        Some(session) => session,
+        None => {
+            close_ws_with_code(&mut socket, WS_CLOSE_TICKET_EXPIRED, "ticket_expired").await;
+            return;
+        }
+    };
+    let session_check = {
+        let db = state.db();
+        check_session_active(&db, &session.session_id)
+    };
+    if let Err(err) = session_check {
+        let reason = match err {
+            AuthError::SessionRevoked => "session_revoked",
+            AuthError::SessionExpired => "session_expired",
+            _ => "session_revoked",
+        };
+        close_ws_with_code(&mut socket, WS_CLOSE_INVALID_TICKET, reason).await;
+        return;
+    }
+
+    let (ready_json, ws_crypto) =
+        match e2e::finish_ws_handshake(&state.identity, &client_pub, &shared_static) {
+            Ok(pair) => pair,
+            Err(_) => {
+                close_ws_with_code(&mut socket, WS_CLOSE_E2E_ERROR, "e2e_handshake_failed").await;
+                return;
+            }
+        };
+
+    if socket.send(Message::Text(ready_json.into())).await.is_err() {
+        return;
+    }
+
+    ws_loop(socket, state, session, Some(ws_crypto)).await;
 }
 
 const MAX_EXPIRY_TIMER: Duration = Duration::from_secs(24 * 60 * 60);
@@ -677,37 +917,32 @@ fn inactive_error_frame(request_id: Option<String>, err: &AuthError) -> WsServer
     }
 }
 
-async fn close_inactive(socket: &mut WebSocket, request_id: Option<String>, err: &AuthError) {
+async fn close_inactive(
+    socket: &mut WebSocket,
+    e2e: &mut Option<WsE2eSession>,
+    request_id: Option<String>,
+    err: &AuthError,
+) {
     let (reason, _) = inactive_code_and_message(err);
     let frame = inactive_error_frame(request_id, err);
     if let Some(message) = encode_frame(&frame) {
-        let _ = socket.send(message).await;
+        let _ = send_ws_message(socket, e2e, message).await;
     }
-    let _ = socket
-        .send(Message::Close(Some(CloseFrame {
-            code: 4001,
-            reason: reason.into(),
-        })))
-        .await;
-    // Allow the peer to acknowledge the close. Dropping TCP with unread data can
-    // reset the connection before the client receives the close code. Never dispatch
-    // frames after revocation, and bound the wait for peers that do not reply.
-    let _ = tokio::time::timeout(Duration::from_millis(250), async {
-        while let Some(Ok(frame)) = socket.recv().await {
-            if matches!(frame, Message::Close(_)) {
-                break;
-            }
-        }
-    }).await;
+    close_ws_with_code(socket, 4001, reason).await;
 }
 
-async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedSession) {
+async fn ws_loop(
+    mut socket: WebSocket,
+    state: AppState,
+    session: AuthenticatedSession,
+    mut e2e: Option<WsE2eSession>,
+) {
     // Subscribe before re-checking status so a revocation between HTTP upgrade
     // and loop entry cannot be missed.
     let mut revoke_rx = state.session_revocations.subscribe();
     let mut revoke_open = true;
     if let Err(err) = session_status(&state, &session.session_id) {
-        close_inactive(&mut socket, None, &err).await;
+        close_inactive(&mut socket, &mut e2e, None, &err).await;
         return;
     }
 
@@ -734,12 +969,12 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
             res = revoke_rx.recv(), if revoke_open => {
                 match res {
                     Ok(revoked_id) if revoked_id == session.session_id => {
-                        close_inactive(&mut socket, None, &AuthError::SessionRevoked).await;
+                        close_inactive(&mut socket, &mut e2e, None, &AuthError::SessionRevoked).await;
                         break 'connection;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         if let Err(err) = session_status(&state, &session.session_id) {
-                            close_inactive(&mut socket, None, &err).await;
+                            close_inactive(&mut socket, &mut e2e, None, &err).await;
                             break 'connection;
                         }
                     }
@@ -756,14 +991,14 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
                         None => has_expiry_timer = false,
                     },
                     Err(err) => {
-                        close_inactive(&mut socket, None, &err).await;
+                        close_inactive(&mut socket, &mut e2e, None, &err).await;
                         break 'connection;
                     }
                 }
             }
             _ = revoke_check.tick() => {
                 if let Err(err) = session_status(&state, &session.session_id) {
-                    close_inactive(&mut socket, None, &err).await;
+                    close_inactive(&mut socket, &mut e2e, None, &err).await;
                     break 'connection;
                 }
             }
@@ -774,19 +1009,36 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
                     Some(Ok(Message::Close(_))) => break 'connection,
                     Some(Ok(Message::Ping(payload))) => {
                         if let Err(err) = session_status(&state, &session.session_id) {
-                            close_inactive(&mut socket, None, &err).await;
+                            close_inactive(&mut socket, &mut e2e, None, &err).await;
                             break 'connection;
                         }
                         let _ = out_tx.send(Message::Pong(payload));
                     }
-                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Binary(_))) => {}
+                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Binary(_))) => {
+                        if e2e.is_some() {
+                            close_ws_with_code(&mut socket, WS_CLOSE_E2E_ERROR, "e2e_plaintext_frame").await;
+                            break 'connection;
+                        }
+                    }
                     Some(Ok(Message::Text(text))) => {
-                        let parsed: Result<WsClientFrame, _> = serde_json::from_str(text.as_str());
+                        let plaintext = if let Some(crypto) = e2e.as_mut() {
+                            match crypto.decrypt_client_text(text.as_str()) {
+                                Ok(pt) => pt,
+                                Err(_) => {
+                                    close_ws_with_code(&mut socket, WS_CLOSE_E2E_ERROR, "e2e_decrypt_failed").await;
+                                    break 'connection;
+                                }
+                            }
+                        } else {
+                            text.as_str().to_owned()
+                        };
+                        let parsed: Result<WsClientFrame, _> = serde_json::from_str(&plaintext);
                         let frame = match parsed {
                             Ok(frame) => Some(frame),
                             Err(err) => {
                                 if let Err(auth_err) = session_status(&state, &session.session_id) {
-                                    close_inactive(&mut socket, None, &auth_err).await;
+                                    close_inactive(&mut socket, &mut e2e, None, &auth_err).await;
                                     break 'connection;
                                 }
                                 queue_error(
@@ -805,7 +1057,7 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
                                 _ => None,
                             };
                             if let Err(err) = session_status(&state, &session.session_id) {
-                                close_inactive(&mut socket, req_id, &err).await;
+                                close_inactive(&mut socket, &mut e2e, req_id, &err).await;
                                 break 'connection;
                             }
                             let channel = match &frame {
@@ -1082,10 +1334,10 @@ async fn ws_loop(mut socket: WebSocket, state: AppState, session: AuthenticatedS
                 match maybe_out {
                     Some(message) => {
                         if let Err(err) = session_status(&state, &session.session_id) {
-                            close_inactive(&mut socket, None, &err).await;
+                            close_inactive(&mut socket, &mut e2e, None, &err).await;
                             break 'connection;
                         }
-                        if socket.send(message).await.is_err() {
+                        if send_ws_message(&mut socket, &mut e2e, message).await.is_err() {
                             break 'connection;
                         }
                     }
@@ -1213,7 +1465,7 @@ async fn post_mcp(State(state): State<AppState>, headers: HeaderMap, body: Strin
     mcp::handle_mcp(&state, &headers, &body).await
 }
 
-pub fn build_router(state: AppState) -> Router {
+fn build_inner_router(state: AppState) -> Router {
     Router::new()
         .route("/api/environment", get(get_environment))
         .route("/api/pairing/exchange", post(post_pairing_exchange))
@@ -1476,8 +1728,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/ws", get(ws_upgrade))
         .route("/mcp", post(post_mcp))
         .fallback(get(serve_web_asset))
-        .layer(tower_http::compression::CompressionLayer::new())
         .with_state(state)
+}
+
+pub fn build_router(state: AppState) -> Router {
+    let inner_router = build_inner_router(state.clone());
+    Router::new()
+        .route("/api/e2e", post(post_e2e))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_E2E_BODY_BYTES))
+        .layer(axum::Extension(inner_router.clone()))
+        .with_state(state)
+        .merge(inner_router)
+        .layer(tower_http::compression::CompressionLayer::new())
 }
 
 fn content_type_for_path(path: &std::path::Path) -> &'static str {

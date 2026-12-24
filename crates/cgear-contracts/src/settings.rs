@@ -153,4 +153,6 @@ pub struct CreateInviteResponse {
     pub expires_at: IsoDateTime,
     pub label: Option<String>,
     pub max_runtime_mode: RuntimeMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_public_key: Option<String>,
 }

@@ -278,6 +278,7 @@ impl TestServer {
             protocol_version: cgear_contracts::PROTOCOL_VERSION,
             listen_addr: self.addr.to_string(),
             requires_pairing: true,
+            server_public_key: None,
             providers: vec![],
         };
         let exchanged = cgear_server::auth::exchange_invite(

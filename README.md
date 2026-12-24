@@ -156,6 +156,10 @@ Pass `--agy-gemini-dir <DIR>` (or `CGEAR_AGY_GEMINI_DIR`) to reuse an authentica
 # Mint a one-time pairing code for a browser or desktop client
 ./target/release/cgear invite --max-permission full-access
 
+# Mint a JSON payload with both code and serverPublicKey for end-to-end
+# encrypted direct-IP pairing over plain HTTP/WS (paste into the pairing code field)
+./target/release/cgear invite --max-permission full-access --json
+
 # Inspect or revoke active sessions
 ./target/release/cgear status --json
 ./target/release/cgear doctor --json --strict

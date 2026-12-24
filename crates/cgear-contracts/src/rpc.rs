@@ -40,6 +40,8 @@ pub struct EnvironmentDescriptor {
     pub protocol_version: u32,
     pub listen_addr: String,
     pub requires_pairing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_public_key: Option<String>,
     #[serde(default)]
     pub providers: Vec<ProviderInstanceDescriptor>,
 }
@@ -55,6 +57,8 @@ pub struct PairingInvite {
     pub max_runtime_mode: RuntimeMode,
     pub created_at: IsoDateTime,
     pub expires_at: IsoDateTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_public_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
