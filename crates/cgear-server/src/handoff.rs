@@ -172,32 +172,58 @@ async fn send_transfer(
     caller_ceiling: RuntimeMode,
     session_id: cgear_contracts::SessionId,
 ) -> ApiResult<ThreadHandoffRecord> {
-    let caller_ceiling = narrow_runtime_mode(caller_ceiling, state.orchestrator.config().host_max_runtime_mode);
+    execute_handoff_transfer(
+        &state.orchestrator,
+        &state.http_client,
+        &state.workspace_gates,
+        Some(state.pty_manager.as_ref()),
+        tid,
+        &req.link_id,
+        req.target_project_id,
+        req.mode,
+        caller_ceiling,
+        Some(&session_id),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_handoff_transfer(
+    orchestrator: &cgear_core::Orchestrator,
+    http_client: &crate::peer_http::PeerHttpClient,
+    workspace_gates: &crate::workspace_api::WorkspaceGates,
+    pty_manager: Option<&cgear_workspace::PtyManager>,
+    tid: ThreadId,
+    link_id: &PeerLinkId,
+    target_project_id: ProjectId,
+    mode: ThreadHandoffMode,
+    caller_ceiling: RuntimeMode,
+    source_session: Option<&cgear_contracts::SessionId>,
+) -> ApiResult<ThreadHandoffRecord> {
+    let caller_ceiling = narrow_runtime_mode(caller_ceiling, orchestrator.config().host_max_runtime_mode);
 
     let (link, peer_token) = {
-        let db = state
-            .orchestrator
+        let db = orchestrator
             .db()
             .lock()
             .expect("database mutex poisoned");
-        get_active_peer_link_with_token(&db, &req.link_id)?
+        get_active_peer_link_with_token(&db, link_id)?
     };
 
-    let _transfer = state.workspace_gates.exclusive(&tid)?;
-    if state.pty_manager.list_sessions(&tid).iter().any(|s| s.running) {
+    let _transfer = workspace_gates.exclusive(&tid)?;
+    if pty_manager.is_some_and(|mgr| mgr.list_sessions(&tid).iter().any(|s| s.running)) {
         return Err(ApiError::new(
             StatusCode::CONFLICT, "terminal_busy",
             "Close running terminals before handing off this thread.", true,
         ));
     }
     // 1. Lock the source thread in Offered state before exporting/transferring.
-    let offered = state
-        .orchestrator
+    let offered = orchestrator
         .offer_handoff(
             &tid,
-            req.mode,
+            mode,
             link.peer_environment_id.clone(),
-            Some(req.target_project_id.clone()),
+            Some(target_project_id.clone()),
             None,
         )
         .await
@@ -218,19 +244,49 @@ async fn send_transfer(
     //    lock if local preparation fails so the thread stays usable.
     let prep: Result<HandoffTransferPayload, ApiError> = async {
         if retrying {
-            let mut saved = state.orchestrator.pending_handoff_export(&offered)
+            let mut saved = orchestrator.pending_handoff_export(&offered)
                 .map_err(|err| ApiError::internal(err.to_string()))?;
             let ceiling = narrow_runtime_mode(link.max_runtime_mode, caller_ceiling);
             saved.thread.runtime_mode = narrow_runtime_mode(saved.thread.runtime_mode, ceiling);
             return Ok(saved);
         }
-        let root = if req.mode == ThreadHandoffMode::WithWorkspace {
-            Some(resolve_thread_workspace_root(&state, &tid)?)
+        let root = if mode == ThreadHandoffMode::WithWorkspace {
+            let db = orchestrator
+                .db()
+                .lock()
+                .expect("database mutex poisoned");
+            let conn = db.connection();
+            let thread = ProjectionStore::get_thread_shell(conn, &tid)
+                .map_err(|err| ApiError::internal(err.to_string()))?
+                .ok_or_else(|| ApiError::not_found(format!("Thread {tid} not found.")))?;
+            if let Some(root) = thread
+                .workspace
+                .as_ref()
+                .map(|ws| ws.root_path.trim())
+                .filter(|root| !root.is_empty())
+            {
+                Some(root.to_owned())
+            } else {
+                let project = ProjectionStore::get_project_shell(conn, &thread.project_id)
+                    .map_err(|err| ApiError::internal(err.to_string()))?
+                    .ok_or_else(|| {
+                        ApiError::not_found(format!(
+                            "Project {} for thread {tid} not found.",
+                            thread.project_id
+                        ))
+                    })?;
+                let root = project.workspace_root.trim();
+                if root.is_empty() {
+                    return Err(ApiError::bad_request(format!(
+                        "Thread {tid} has no configured workspace root."
+                    )));
+                }
+                Some(root.to_owned())
+            }
         } else {
             None
         };
-        let (transcript_items, portable_context) = state
-            .orchestrator
+        let (transcript_items, portable_context) = orchestrator
             .build_portable_context(&tid)
             .map_err(|err| ApiError::internal(err.to_string()))?;
 
@@ -260,8 +316,7 @@ async fn send_transfer(
             (None, None)
         };
 
-        let mut thread_shell = state
-            .orchestrator
+        let mut thread_shell = orchestrator
             .get_thread_shell(&tid)
             .map_err(|err| ApiError::internal(err.to_string()))?
             .ok_or_else(|| ApiError::not_found(format!("Thread {tid} not found.")))?;
@@ -282,7 +337,7 @@ async fn send_transfer(
             transcript_items,
             portable_context,
             workspace_bundle,
-            target_project_id: Some(req.target_project_id.clone()),
+            target_project_id: Some(target_project_id.clone()),
         })
     }
     .await;
@@ -291,7 +346,7 @@ async fn send_transfer(
         Ok(payload) => payload,
         Err(err) => {
             if !retrying {
-                let _ = state.orchestrator.cancel_handoff(&offered.id).await;
+                let _ = orchestrator.cancel_handoff(&offered.id).await;
             }
             return Err(err);
         }
@@ -301,20 +356,22 @@ async fn send_transfer(
     let released = if retrying {
         offered
     } else {
-        match state.orchestrator.mark_handoff_released(&transfer_payload, Some((&req.link_id, &session_id))).await {
+        let authority = source_session.map(|session_id| (link_id, session_id));
+        match orchestrator.mark_handoff_released(&transfer_payload, authority).await {
             Ok(record) => record,
             Err(err) => {
-                let _ = state.orchestrator.cancel_handoff(&offered.id).await;
+                let _ = orchestrator.cancel_handoff(&offered.id).await;
                 return Err(ApiError::internal(err.to_string()));
             }
         }
     };
 
-    deliver(&state, &link, &peer_token, transfer_payload, released, caller_ceiling, retrying).await
+    deliver(orchestrator, http_client, &link, &peer_token, transfer_payload, released, caller_ceiling, retrying).await
 }
 
 async fn deliver(
-    state: &AppState,
+    orchestrator: &cgear_core::Orchestrator,
+    http_client: &crate::peer_http::PeerHttpClient,
     link: &cgear_contracts::PeerLinkRecord,
     peer_token: &str,
     transfer_payload: HandoffTransferPayload,
@@ -328,7 +385,7 @@ async fn deliver(
     //    - On network/5xx error (ambiguous delivery), keep source Released with error recorded
     //      so retrying with the same target resumes using the same handoff_id.
     if let Err(err) = peer_post_handoff_receive(
-        &state.http_client,
+        http_client,
         &link.peer_base_url,
         peer_token,
         &transfer_payload,
@@ -342,8 +399,7 @@ async fn deliver(
         });
         // A later rejection cannot disprove adoption on an earlier attempt.
         if is_client_rejection && !retrying {
-            let _ = state
-                .orchestrator
+            let _ = orchestrator
                 .fail_handoff(&released.id, err_msg.clone())
                 .await;
             return Err(ApiError::new(
@@ -353,7 +409,7 @@ async fn deliver(
                 false,
             ));
         }
-        state.orchestrator
+        orchestrator
             .record_handoff_delivery(&released.id, Some(err_msg.clone()))
             .await
             .map_err(|err| ApiError::internal(err.to_string()))?;
@@ -365,7 +421,7 @@ async fn deliver(
         ));
     }
 
-    let confirmed = state.orchestrator
+    let confirmed = orchestrator
         .record_handoff_delivery(&released.id, None)
         .await
         .map_err(|err| ApiError::internal(err.to_string()))?;

@@ -789,71 +789,61 @@ async fn direct_ip_http_ws_mcp_and_revocation_end_to_end() {
         );
     }
 
-    // tool_search with no query lists every deferred tool with its full schema.
+    // tool_search with no query stays within MAX_PROXY_SCHEMA_BYTES and MAX_TOOL_SEARCH_RESULTS.
     let all_deferred = mcp_call_tool(addr, &mcp_token, 20, "tool_search", json!({})).await;
     assert_eq!(all_deferred["isError"], false, "{all_deferred}");
+    let all_deferred_bytes = serde_json::to_vec(&all_deferred["structuredContent"])
+        .expect("serialize tool_search result")
+        .len();
+    assert!(
+        all_deferred_bytes <= cgear_server::mcp::MAX_PROXY_SCHEMA_BYTES,
+        "empty-query tool_search exceeded budget: {all_deferred_bytes}"
+    );
     let deferred_tools = all_deferred["structuredContent"]["tools"]
         .as_array()
         .expect("deferred tools array");
-    let mut deferred_names: Vec<&str> = deferred_tools
-        .iter()
-        .filter_map(|tool| tool["name"].as_str())
-        .collect();
-    deferred_names.sort_unstable();
-    assert_eq!(
-        deferred_names,
-        vec![
-            "cgear_pending_request_list",
-            "cgear_pending_request_respond",
-            "cgear_task_dispose",
-            "cgear_task_wake_policy",
-            "cgear_thread_import",
-            "cgear_thread_interrupt",
-            "cgear_thread_list",
-            "cgear_thread_read",
-            "cgear_thread_send",
-            "ci_logs",
-            "ci_rerun",
-            "pull_request_create",
-            "schedule_task",
-            "task_cancel",
-            "watch_pull_request",
-        ],
-        "tool_search must list every deferred tool"
-    );
+    assert!(!deferred_tools.is_empty());
+    assert!(deferred_tools.len() <= cgear_server::mcp::MAX_TOOL_SEARCH_RESULTS);
     for tool in deferred_tools {
+        let name = tool["name"].as_str().expect("deferred tool name");
+        assert!(
+            cgear_server::mcp::DEFERRED_TOOL_NAMES.contains(&name),
+            "unexpected tool in deferred search: {name}"
+        );
         assert!(
             tool["description"].as_str().is_some_and(|d| !d.is_empty()),
             "deferred tool missing description: {tool}"
         );
-        assert!(
-            tool["inputSchema"].is_object(),
-            "deferred tool missing full inputSchema: {tool}"
-        );
     }
-    let task_cancel_tool = deferred_tools
-        .iter()
-        .find(|tool| tool["name"] == "task_cancel")
-        .expect("task_cancel schema");
-    assert_eq!(
-        task_cancel_tool["inputSchema"]["properties"]["taskId"]["type"],
-        "string"
-    );
-    assert_eq!(
-        task_cancel_tool["inputSchema"]["required"][0],
-        "taskId"
-    );
-    let schedule_tool = deferred_tools
-        .iter()
-        .find(|tool| tool["name"] == "schedule_task")
+
+    // Targeted search returns the matching tool with its full inputSchema.
+    let schedule_search = mcp_call_tool(
+        addr,
+        &mcp_token,
+        24,
+        "tool_search",
+        json!({ "query": "schedule_task" }),
+    )
+    .await;
+    let schedule_tool = schedule_search["structuredContent"]["tools"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|t| t["name"] == "schedule_task"))
         .expect("schedule_task schema");
     assert_eq!(
         schedule_tool["inputSchema"]["properties"]["prompt"]["type"],
         "string"
     );
-    let thread_send_tool = deferred_tools
-        .iter()
-        .find(|tool| tool["name"] == "cgear_thread_send")
+    let thread_send_search = mcp_call_tool(
+        addr,
+        &mcp_token,
+        25,
+        "tool_search",
+        json!({ "query": "cgear_thread_send" }),
+    )
+    .await;
+    let thread_send_tool = thread_send_search["structuredContent"]["tools"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|t| t["name"] == "cgear_thread_send"))
         .expect("cgear_thread_send schema");
     assert_eq!(
         thread_send_tool["inputSchema"]["properties"]["text"]["type"],
@@ -889,7 +879,7 @@ async fn direct_ip_http_ws_mcp_and_revocation_end_to_end() {
     let cancel_results = cancel_search["structuredContent"]["tools"]
         .as_array()
         .expect("cancel search results");
-    assert_eq!(cancel_results.len(), 1, "{cancel_search}");
+    assert!(!cancel_results.is_empty(), "{cancel_search}");
     assert_eq!(cancel_results[0]["name"], "task_cancel");
     assert_eq!(
         cancel_results[0]["inputSchema"]["properties"]["taskId"]["type"],
