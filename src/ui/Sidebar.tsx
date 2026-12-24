@@ -2137,19 +2137,23 @@ export function Sidebar(props: SidebarProps) {
           popupClass="w-72 overflow-hidden rounded-xl border border-border/80 bg-popover p-1.5 text-popover-foreground shadow-xl"
           style={{ maxWidth: 268 }}
           trigger={
-            <Button
+            <View
               ref={(el) => {
                 scopeTriggerRef = el;
               }}
-              variant={hasActiveScopeOrFilter() ? "secondary" : "ghost"}
-              size="icon-xs"
+              role="button"
+              focusable
+              accessibilityState={{
+                expanded: scopeMenuOpen(),
+                selected: hasActiveScopeOrFilter(),
+              }}
               accessibilityLabel={
                 effectiveScopedProject() !== null
                   ? `Project scope: ${effectiveScopedProject()!.project.title}`
                   : "Filter projects and threads"
               }
               testID="sidebar-project-scope"
-              class="relative size-7 shrink-0 rounded-md"
+              class="relative size-7 shrink-0 cursor-pointer items-center justify-center rounded-md transition hover:bg-accent active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
               classList={{
                 "bg-accent text-foreground": hasActiveScopeOrFilter(),
               }}
@@ -2165,7 +2169,7 @@ export function Sidebar(props: SidebarProps) {
               <If when={hasActiveScopeOrFilter()}>
                 <View class="absolute right-1 top-1 size-1.5 rounded-full bg-primary" />
               </If>
-            </Button>
+            </View>
           }
         >
           <View class="gap-1.5">

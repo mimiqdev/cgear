@@ -44,6 +44,7 @@ Choose the smallest relevant checks per change. For documentation, check the dif
 | Use `cgear_thread_*` MCP tool names (never `t3_thread_*`) | `scripts/check-repo.mjs` (`no-t3-thread-prefix`) |
 | No T3 Connect / cloud relay dependencies | `scripts/check-repo.mjs` (`no-t3-connect`) |
 | `<Scroll class="flex-1">` inside `<Dialog>` requires definite `style={{ height }}` | `scripts/check-repo.mjs` (`dialog-flex-scroll-height`) |
+| Never put a `Button` inside `Popover` / `DropdownMenu` / `HoverCard` `trigger={...}` (use `<DropdownMenuTrigger>` or `<View role="button" focusable>`) | `scripts/check-repo.mjs` (`no-button-in-overlay-trigger`) |
 | Static HTML Web UI responses send `Cache-Control: no-cache` | `scripts/check-repo.mjs` (`web-html-no-cache`) |
 | `/api/rpc/dispatch` & `/api/peer/handoff/receive` raise Axum 2 MiB body limit | `scripts/check-repo.mjs` (`large-body-limit`) |
 | Organize & name tests by module/feature (never dev phases, waves, batches, slices, or ticket IDs) | `scripts/check-repo.mjs` (`no-phase-named-tests`) |

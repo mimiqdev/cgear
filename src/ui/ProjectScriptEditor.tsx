@@ -714,21 +714,25 @@ export function ProjectScriptEditorDialog(props: ProjectScriptEditorDialogProps)
               <View class="flex-row items-center gap-1.5 min-w-0">
                 <Popover
                   open={iconPickerOpen()}
-                  onOpenChange={({ open }) => iconPickerOpen.set(open)}
+                  onOpenChange={({ open }) => {
+                    if (open && busy()) return;
+                    iconPickerOpen.set(open);
+                  }}
                   side="bottom"
                   align="start"
                   sideOffset={4}
                   trigger={
-                    <Button
-                      variant="outline"
-                      size="icon-sm"
+                    <View
+                      role="button"
+                      focusable={!busy()}
                       testID="project-script-icon-trigger"
                       accessibilityLabel="Choose icon"
-                      disabled={busy()}
-                      class="size-8 shrink-0 rounded-md"
+                      accessibilityState={{ disabled: busy(), expanded: iconPickerOpen() }}
+                      class="size-8 shrink-0 cursor-pointer items-center justify-center rounded-md border border-border bg-background shadow-xs transition hover:bg-accent active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
+                      classList={{ "pointer-events-none opacity-50": busy() }}
                     >
                       <ScriptIcon icon={icon()} class="size-3.5 tint-foreground" />
-                    </Button>
+                    </View>
                   }
                 >
                   <PopoverContent class="w-auto rounded-lg border-border bg-popover p-2 shadow-lg">

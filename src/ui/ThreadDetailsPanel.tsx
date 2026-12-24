@@ -1204,17 +1204,17 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
       align="end"
       sideOffset={6}
       trigger={
-        <Button
-          variant="ghost"
-          size="icon-sm"
+        <View
+          role="button"
+          focusable
           testID="header-thread-details"
           accessibilityLabel="Toggle thread details panel"
-          accessibilityState={{ selected: open() }}
-          class="size-7 shrink-0 rounded-md"
+          accessibilityState={{ selected: open(), expanded: open() }}
+          class="size-7 shrink-0 cursor-pointer items-center justify-center rounded-md transition hover:bg-accent active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
           classList={{ "bg-accent": open() }}
         >
           <UiIcon name="squareMenu" class="size-4 tint-muted-foreground" />
-        </Button>
+        </View>
       }
     >
       <PopoverContent class="w-80 overflow-hidden rounded-xl border-border/80 bg-popover p-0 text-popover-foreground shadow-xl">

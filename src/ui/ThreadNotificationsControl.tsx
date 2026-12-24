@@ -116,17 +116,17 @@ export function ThreadNotificationsControl(props: ThreadNotificationsControlProp
       align="start"
       sideOffset={6}
       trigger={
-        <Button
-          variant="ghost"
-          size="icon-sm"
+        <View
+          role="button"
+          focusable
           testID="sidebar-toggle-notifications"
-          accessibilityState={{ selected: isActive() }}
+          accessibilityState={{ selected: isActive(), expanded: open() }}
           accessibilityLabel={
             badgeCount() > 0
               ? `Notifications: ${NOTIFICATION_MODE_LABELS[props.preferences.mode]}, ${badgeCount()} unread`
               : `Notifications: ${NOTIFICATION_MODE_LABELS[props.preferences.mode]}`
           }
-          class="relative size-7 items-center justify-center rounded-md transition active:opacity-80"
+          class="relative size-7 shrink-0 cursor-pointer items-center justify-center rounded-md transition active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
           classList={{
             "bg-accent text-foreground": isActive(),
             "bg-transparent hover:bg-accent/80": !isActive(),
@@ -148,7 +148,7 @@ export function ThreadNotificationsControl(props: ThreadNotificationsControlProp
               class="absolute -right-0.5 -top-0.5 h-3.5 min-w-3.5 px-1 py-0 text-[9px] font-semibold leading-none tabular-nums"
             />
           </If>
-        </Button>
+        </View>
       }
     >
       <PopoverContent
