@@ -166,3 +166,77 @@ export function formatDiffFileStatus(status: PullRequestDiffFileStatus): DiffFil
       return { badge: "M", tone: "neutral", label: "Changed" };
   }
 }
+
+function formatSanitizedPatchHunks(rawPatch: string): string {
+  const hunks = parseUnifiedPatch(rawPatch);
+  if (hunks.length === 0) return "";
+  const out: string[] = [];
+  for (const hunk of hunks) {
+    let oldCount = 0;
+    let newCount = 0;
+    const bodyLines: string[] = [];
+    for (const line of hunk.lines) {
+      if (line.kind === "context") {
+        oldCount += 1;
+        newCount += 1;
+        bodyLines.push(` ${line.text}`);
+      } else if (line.kind === "del") {
+        oldCount += 1;
+        bodyLines.push(`-${line.text}`);
+      } else if (line.kind === "add") {
+        newCount += 1;
+        bodyLines.push(`+${line.text}`);
+      } else if (line.text.startsWith("\\")) {
+        bodyLines.push(line.text);
+      }
+    }
+    if (bodyLines.length === 0) continue;
+    const suffixMatch = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@(.*)$/.exec(hunk.header);
+    const suffix = suffixMatch?.[1] ?? "";
+    out.push(`@@ -${hunk.oldStart},${oldCount} +${hunk.newStart},${newCount} @@${suffix}`);
+    out.push(...bodyLines);
+  }
+  return out.join("\n");
+}
+
+function formatSinglePullRequestFilePatch(file: PullRequestDiffFile): string {
+  const oldPath = file.previousPath ?? file.path;
+  const newPath = file.path;
+  const headerLines = [`diff --git a/${oldPath} b/${newPath}`];
+
+  if (file.status === "added") {
+    headerLines.push("new file mode 100644");
+  } else if (file.status === "removed") {
+    headerLines.push("deleted file mode 100644");
+  } else if (file.status === "renamed" && file.previousPath) {
+    headerLines.push(`rename from ${file.previousPath}`);
+    headerLines.push(`rename to ${file.path}`);
+  } else if (file.status === "copied" && file.previousPath) {
+    headerLines.push(`copy from ${file.previousPath}`);
+    headerLines.push(`copy to ${file.path}`);
+  }
+
+  const sanitizedHunks =
+    file.patchOmitted !== true && typeof file.patch === "string"
+      ? formatSanitizedPatchHunks(file.patch)
+      : "";
+
+  if (sanitizedHunks === "") {
+    const oldMarker = file.status === "added" ? "/dev/null" : `a/${oldPath}`;
+    const newMarker = file.status === "removed" ? "/dev/null" : `b/${newPath}`;
+    headerLines.push(`Binary files ${oldMarker} and ${newMarker} differ`);
+    return headerLines.join("\n");
+  }
+
+  const oldHeader = file.status === "added" ? "/dev/null" : `a/${oldPath}`;
+  const newHeader = file.status === "removed" ? "/dev/null" : `b/${newPath}`;
+  headerLines.push(`--- ${oldHeader}`);
+  headerLines.push(`+++ ${newHeader}`);
+  headerLines.push(sanitizedHunks);
+  return headerLines.join("\n");
+}
+
+export function buildCombinedPullRequestPatch(files: readonly PullRequestDiffFile[]): string {
+  if (files.length === 0) return "";
+  return `${files.map(formatSinglePullRequestFilePatch).join("\n")}\n`;
+}
