@@ -41,6 +41,8 @@ pub struct ThreadLineage {
     pub parent_thread_id: Option<ThreadId>,
     pub relationship_to_parent: Option<ThreadRelationship>,
     pub root_thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_chat_context_thread_id: Option<ThreadId>,
 }
 
 impl ThreadLineage {
@@ -49,6 +51,15 @@ impl ThreadLineage {
             parent_thread_id: None,
             relationship_to_parent: None,
             root_thread_id: thread_id,
+            side_chat_context_thread_id: None,
+        }
+    }
+
+    pub fn side_chat_context_thread_id(&self, side_chat: bool) -> Option<&ThreadId> {
+        if side_chat {
+            self.parent_thread_id.as_ref()
+        } else {
+            self.side_chat_context_thread_id.as_ref()
         }
     }
 }
@@ -801,6 +812,8 @@ pub enum OrchestrationCommand {
     ThreadDelete {
         command_id: CommandId,
         thread_id: ThreadId,
+        #[serde(default)]
+        only_if_unused: bool,
     },
     #[serde(rename_all = "camelCase")]
     RunSendMessage {

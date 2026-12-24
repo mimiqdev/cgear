@@ -1,13 +1,22 @@
 import type { ViewRef } from "nsh";
 import { computed, effect, keymap, Scroll, signal, Text, View } from "nsh";
-import { Button } from "nsh/base";
+import { Button, Dialog } from "nsh/base";
 
 import type {
   RunId,
   ThreadId,
+  ThreadShell,
 } from "../contracts";
 import type { ClientRegistry, EnvironmentStore } from "../runtime";
 import { ApprovalBar } from "./ApprovalBar";
+import { PendingAssistantCitationsBar } from "./AssistantCitation";
+import {
+  resolveAssistantCitationSourceStatus,
+  serializeAssistantCitation,
+  withAssistantCitationComment,
+  type AssistantCitation,
+  type AssistantCitationJumpRequest,
+} from "./assistantCitations";
 import { ChatComposer } from "./ChatComposer";
 import { SubagentStatusBar } from "./SubagentStatusBar";
 import { Timeline } from "./Timeline";
@@ -18,6 +27,7 @@ import {
   isQuestionRequest,
 } from "./logic";
 import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
+import { isSideChatUnused } from "./sideChat";
 import {
   buildSubagentContextKey,
   deliveryNoteForTask,
@@ -651,6 +661,12 @@ export interface SideThreadPaneProps {
   onOpenParent?: (parentThreadId: ThreadId) => void;
   onClose?: () => void;
   onOpenFile?: (path: string) => void;
+  onAddToParentChat?: (thread: ThreadShell) => void;
+  onDeleted?: (threadId: ThreadId) => void;
+  initialDraft?: string | null;
+  initialCitation?: AssistantCitation | null;
+  onInitialDraftConsumed?: () => void;
+  isSideChatHint?: boolean;
   cancelTracker?: SubagentCancelTracker;
 }
 
@@ -872,6 +888,119 @@ export function SideThreadPane(props: SideThreadPaneProps) {
 
   const state = useSubagentStatus(props);
   const { parentTask, threadShell, active, attentionKind, title, pill } = state;
+  const isSideChat = computed(
+    () =>
+      threadShell()?.sideChat === true ||
+      (threadShell() === null && props.isSideChatHint === true),
+  );
+  const sideChatTitle = computed(() => {
+    const raw = threadShell()?.title?.trim();
+    return raw !== undefined && raw !== "" ? raw : "Side chat";
+  });
+  const canAddToChat = computed(() => {
+    const shell = threadShell();
+    return shell !== null && !isSideChatUnused(shell);
+  });
+  const deleteConfirmOpen = signal(false);
+  const deleting = signal(false);
+  const sideChatError = signal<string | null>(null);
+  const sideCitations = signal<AssistantCitation[]>([]);
+  const sideCitationEditorIndex = signal<number | null>(null);
+  const sideComposerSendNonce = signal(0);
+  const sideRequestedCitation = signal<AssistantCitationJumpRequest | null>(null);
+  let sideCitationActivation = 0;
+  let lastSeededDraftKey = "";
+  let lastSeededCitationKey = "";
+
+  const addSideCitation = (
+    citation: AssistantCitation,
+    options?: { openComment?: boolean },
+  ) => {
+    const serialized = serializeAssistantCitation(citation);
+    let targetIdx = 0;
+    sideCitations.update((prev) => {
+      const dupIdx = prev.findIndex((entry) => serializeAssistantCitation(entry) === serialized);
+      if (dupIdx !== -1) {
+        targetIdx = dupIdx;
+        return prev;
+      }
+      targetIdx = prev.length;
+      return [...prev, citation];
+    });
+    if (options?.openComment === true) {
+      sideCitationEditorIndex.set(targetIdx);
+    }
+  };
+
+  effect(() => {
+    const envId = environmentId();
+    const subId = subagentId();
+    const initialDraft = props.initialDraft ?? null;
+    const initialCitation = props.initialCitation ?? null;
+    if (envId === null || subId === "") return;
+    if (initialDraft !== null && initialDraft !== "") {
+      const seedKey = `${envId}:${subId}:${initialDraft}`;
+      if (seedKey !== lastSeededDraftKey) {
+        lastSeededDraftKey = seedKey;
+        if (props.registry.getDraft(envId, subId) === "") {
+          props.registry.setDraft(envId, subId, initialDraft);
+        }
+      }
+    }
+    if (initialCitation !== null) {
+      const citKey = `${envId}:${subId}:${serializeAssistantCitation(initialCitation)}`;
+      if (citKey !== lastSeededCitationKey) {
+        lastSeededCitationKey = citKey;
+        addSideCitation(initialCitation);
+      }
+      props.onInitialDraftConsumed?.();
+    } else if (initialDraft !== null && initialDraft !== "") {
+      props.onInitialDraftConsumed?.();
+    }
+  });
+
+  const handleAddToParentChat = () => {
+    const shell = threadShell();
+    if (shell === null || isSideChatUnused(shell)) return;
+    props.onAddToParentChat?.(shell);
+  };
+
+  const sideCitationStatuses = computed(() => {
+    const statuses: Record<string, ReturnType<typeof resolveAssistantCitationSourceStatus>> = {};
+    for (const citation of sideCitations()) {
+      const targetStore = props.registry.getStore(citation.environmentId) ?? store();
+      const detail = targetStore?.getThreadDetail(citation.threadId) ?? null;
+      statuses[serializeAssistantCitation(citation)] = resolveAssistantCitationSourceStatus(
+        citation,
+        detail?.items ?? [],
+        detail?.hasEarlierItems === true,
+      );
+    }
+    return statuses;
+  });
+
+  const confirmDeleteSideChat = async () => {
+    const envId = environmentId();
+    const subId = subagentId();
+    if (envId === null || subId === "" || deleting()) return;
+    deleting.set(true);
+    sideChatError.set(null);
+    try {
+      const receipt = await props.registry.deleteThread(envId, subId);
+      if (receipt.status !== "accepted") {
+        throw new Error(receipt.error ?? "Could not delete the side chat.");
+      }
+      props.registry.setDraft(envId, subId, "");
+      deleteConfirmOpen.set(false);
+      props.onDeleted?.(subId);
+      props.onClose?.();
+    } catch (error) {
+      sideChatError.set(describeError(error));
+    } finally {
+      deleting.set(false);
+    }
+  };
+
   const stopTarget = computed<SubagentStopTarget | null>(() =>
     resolveSubagentStopTarget({
       task: parentTask(),
@@ -938,65 +1067,120 @@ export function SideThreadPane(props: SideThreadPaneProps) {
 
   return (
     <View class="h-full min-h-0 flex-col bg-background">
-      {/* SubagentPaneHeader (matching T3 Code SideThreadPane.tsx) */}
-      <View class="h-9 shrink-0 border-b border-border/60 pr-1.5 pl-2 flex-row items-center gap-1.5">
-        <If when={props.onBackToSubagents !== undefined}>
+      <If when={isSideChat()}>
+        <View
+          testID="side-chat-pane-header"
+          class="h-9 shrink-0 border-b border-border/60 pr-1.5 pl-3 flex-row items-center gap-1.5"
+        >
+          <UiIcon name="messageSquare" class="size-3.5 shrink-0 tint-muted-foreground" />
+          <Text class="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
+            {sideChatTitle()}
+          </Text>
           <Button
-            onPress={() => props.onBackToSubagents?.()}
-            accessibilityLabel="Back to subagents"
-            testID="subagent-pane-back"
-            class={`size-6 shrink-0 items-center justify-center rounded-md hover:bg-accent/80 active:opacity-80 ${FOCUS_RING_CLASS}`}
-          >
-            <Text class="text-xs leading-none text-muted-foreground">←</Text>
-          </Button>
-        </If>
-        <UiIcon
-          name={attentionKind() !== null ? "alertCircle" : "bot"}
-          class={
-            attentionKind() !== null
-              ? "size-3.5 shrink-0 tint-amber-600 dark:tint-amber-400"
-              : "size-3.5 shrink-0 tint-muted-foreground"
-          }
-        />
-        <Text class="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
-          {title()}
-        </Text>
-        <UiBadge label={pill().label} tone={pill().tone} />
-        <If when={showStop()}>
-          <FocusableIconButton
-            icon="square"
-            tone="danger"
-            disabled={isStopLocked()}
+            disabled={!canAddToChat() || props.onAddToParentChat === undefined}
             accessibilityLabel={
-              isStopLocked()
-                ? "Stopping subagent"
-                : stopTarget()?.kind === "delegatedTask"
-                  ? "Cancel delegated task"
-                  : "Stop subagent"
+              canAddToChat()
+                ? "Adds this side chat to the main thread's next message."
+                : "Available after the first message."
             }
-            onPress={() => void stopSubagent()}
-            testID="subagent-pane-stop"
-          />
-        </If>
-        <If when={props.onOpenInMainView !== undefined}>
+            onPress={handleAddToParentChat}
+            testID="side-chat-add-to-chat"
+            class={`h-6 shrink-0 items-center justify-center rounded-md px-2 text-xs font-medium text-foreground hover:bg-accent/80 active:opacity-80 disabled:opacity-40 ${FOCUS_RING_CLASS}`}
+          >
+            <Text class="text-xs font-medium text-foreground">Add to chat</Text>
+          </Button>
           <FocusableIconButton
-            icon="externalLink"
-            accessibilityLabel="Open in main view"
-            onPress={handleOpenInMainView}
-            testID="subagent-open-main"
+            icon="trash"
+            tone="danger"
+            disabled={threadShell() === null || deleting()}
+            accessibilityLabel="Delete side chat"
+            onPress={() => {
+              sideChatError.set(null);
+              deleteConfirmOpen.set(true);
+            }}
+            testID="side-chat-delete"
           />
-        </If>
-        <If when={props.onClose !== undefined}>
-          <FocusableIconButton
-            icon="x"
-            accessibilityLabel="Close subagent pane"
-            onPress={() => props.onClose?.()}
-            testID="subagent-pane-close"
+          <If when={props.onClose !== undefined}>
+            <FocusableIconButton
+              icon="x"
+              accessibilityLabel="Close side chat"
+              onPress={() => props.onClose?.()}
+              testID="side-chat-close"
+            />
+          </If>
+        </View>
+      </If>
+      <If when={!isSideChat()}>
+        {/* SubagentPaneHeader (matching T3 Code SideThreadPane.tsx) */}
+        <View class="h-9 shrink-0 border-b border-border/60 pr-1.5 pl-2 flex-row items-center gap-1.5">
+          <If when={props.onBackToSubagents !== undefined}>
+            <Button
+              onPress={() => props.onBackToSubagents?.()}
+              accessibilityLabel="Back to subagents"
+              testID="subagent-pane-back"
+              class={`size-6 shrink-0 items-center justify-center rounded-md hover:bg-accent/80 active:opacity-80 ${FOCUS_RING_CLASS}`}
+            >
+              <Text class="text-xs leading-none text-muted-foreground">←</Text>
+            </Button>
+          </If>
+          <UiIcon
+            name={attentionKind() !== null ? "alertCircle" : "bot"}
+            class={
+              attentionKind() !== null
+                ? "size-3.5 shrink-0 tint-amber-600 dark:tint-amber-400"
+                : "size-3.5 shrink-0 tint-muted-foreground"
+            }
           />
-        </If>
-      </View>
+          <Text class="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
+            {title()}
+          </Text>
+          <UiBadge label={pill().label} tone={pill().tone} />
+          <If when={showStop()}>
+            <FocusableIconButton
+              icon="square"
+              tone="danger"
+              disabled={isStopLocked()}
+              accessibilityLabel={
+                isStopLocked()
+                  ? "Stopping subagent"
+                  : stopTarget()?.kind === "delegatedTask"
+                    ? "Cancel delegated task"
+                    : "Stop subagent"
+              }
+              onPress={() => void stopSubagent()}
+              testID="subagent-pane-stop"
+            />
+          </If>
+          <If when={props.onOpenInMainView !== undefined}>
+            <FocusableIconButton
+              icon="externalLink"
+              accessibilityLabel="Open in main view"
+              onPress={handleOpenInMainView}
+              testID="subagent-open-main"
+            />
+          </If>
+          <If when={props.onClose !== undefined}>
+            <FocusableIconButton
+              icon="x"
+              accessibilityLabel="Close subagent pane"
+              onPress={() => props.onClose?.()}
+              testID="subagent-pane-close"
+            />
+          </If>
+        </View>
+      </If>
 
-      <If when={actionError() !== null}>
+      <If when={isSideChat() && sideChatError() !== null}>
+        <View class="shrink-0 px-2.5 pt-2" testID="side-chat-pane-error">
+          <UiErrorBanner
+            message={sideChatError()}
+            actionLabel="Dismiss"
+            onAction={() => sideChatError.set(null)}
+          />
+        </View>
+      </If>
+
+      <If when={!isSideChat() && actionError() !== null}>
         <View class="shrink-0 px-2.5 pt-2" testID="subagent-pane-error">
           <UiErrorBanner
             message={actionError()}
@@ -1011,10 +1195,115 @@ export function SideThreadPane(props: SideThreadPaneProps) {
         threadId={subagentId()}
         embedded
         onOpenFile={props.onOpenFile}
+        citationEditorOpen={sideCitationEditorIndex() !== null}
+        onQuoteCitation={addSideCitation}
+        requestedCitation={sideRequestedCitation()}
+        onClearRequestedCitation={() => sideRequestedCitation.set(null)}
+        onJumpToCitation={(citation) => {
+          if (citation.threadId === subagentId()) {
+            sideCitationActivation += 1;
+            sideRequestedCitation.set({ citation, activation: sideCitationActivation });
+          }
+        }}
       />
-      <StatusStrip state={state} />
+      <If when={!isSideChat()}>
+        <StatusStrip state={state} />
+      </If>
       <ApprovalBar registry={props.registry} threadId={subagentId()} />
-      <ChatComposer registry={props.registry} threadId={subagentId()} embedded />
+      <If when={sideCitations().length > 0}>
+        <PendingAssistantCitationsBar
+          citations={sideCitations()}
+          sourceStatuses={sideCitationStatuses()}
+          activeEditorIndex={sideCitationEditorIndex()}
+          onActiveEditorIndexChange={(idx) => sideCitationEditorIndex.set(idx)}
+          onJumpToSource={(citation) => {
+            if (citation.threadId === subagentId()) {
+              sideCitationActivation += 1;
+              sideRequestedCitation.set({ citation, activation: sideCitationActivation });
+            }
+          }}
+          onSaveComment={(index, comment) => {
+            sideCitations.update((prev) => {
+              const target = prev[index];
+              if (target === undefined) return prev;
+              const next = prev.slice();
+              next[index] = withAssistantCitationComment(target, comment);
+              return next;
+            });
+          }}
+          onSaveAndSendComment={(index, comment) => {
+            sideCitations.update((prev) => {
+              const target = prev[index];
+              if (target === undefined) return prev;
+              const next = prev.slice();
+              next[index] = withAssistantCitationComment(target, comment);
+              return next;
+            });
+            sideCitationEditorIndex.set(null);
+            sideComposerSendNonce.update((n) => n + 1);
+          }}
+          onRemove={(index) => {
+            sideCitations.update((prev) => prev.filter((_, idx) => idx !== index));
+            const openIdx = sideCitationEditorIndex();
+            if (openIdx === index) sideCitationEditorIndex.set(null);
+            else if (openIdx !== null && openIdx > index) sideCitationEditorIndex.set(openIdx - 1);
+          }}
+        />
+      </If>
+      <ChatComposer
+        registry={props.registry}
+        threadId={subagentId()}
+        embedded
+        pendingCitations={sideCitations()}
+        onCitationsConsumed={(consumed) => {
+          const consumedSet = new Set(consumed.map(serializeAssistantCitation));
+          sideCitations.update((prev) =>
+            prev.filter((entry) => !consumedSet.has(serializeAssistantCitation(entry))),
+          );
+          sideCitationEditorIndex.set(null);
+        }}
+        sendRequestNonce={sideComposerSendNonce()}
+      />
+
+      <Dialog
+        open={deleteConfirmOpen()}
+        onClose={() => {
+          if (!deleting()) deleteConfirmOpen.set(false);
+        }}
+        accessibilityLabel="Delete side chat"
+        backdropClass="bg-black/40"
+        class="w-full max-w-sm overflow-hidden rounded-xl border border-border/80 bg-popover p-4 shadow-xl"
+      >
+        <View class="gap-3" testID="side-chat-delete-dialog">
+          <View class="gap-1">
+            <Text class="text-sm font-semibold text-foreground">
+              {`Delete side chat “${sideChatTitle()}”?`}
+            </Text>
+            <Text class="text-xs text-muted-foreground">
+              This permanently clears its conversation history.
+            </Text>
+          </View>
+          <UiErrorBanner message={sideChatError()} />
+          <View class="flex-row items-center justify-end gap-2 pt-1">
+            <UiButton
+              size="sm"
+              variant="ghost"
+              label="Cancel"
+              disabled={deleting()}
+              onPress={() => deleteConfirmOpen.set(false)}
+            />
+            <UiButton
+              size="sm"
+              variant="danger"
+              label={deleting() ? "Deleting…" : "Delete"}
+              busy={deleting()}
+              disabled={deleting()}
+              onPress={() => void confirmDeleteSideChat()}
+              testID="side-chat-delete-confirm"
+            />
+          </View>
+        </View>
+      </Dialog>
     </View>
   );
 }

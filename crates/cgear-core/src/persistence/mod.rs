@@ -167,6 +167,7 @@ impl Database {
             "side_chat",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
+        Self::ensure_column(&conn, "threads", "side_chat_context_thread_id", "TEXT")?;
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_threads_limit_recovery
              ON threads(id)

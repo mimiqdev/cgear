@@ -1,0 +1,156 @@
+import { expect, test } from "nsh/test";
+
+import {
+  collectAssistantCitations,
+  createAssistantCitationFromMessage,
+  findExactCitationUtf16Range,
+  formatAssistantCitationsForPrompt,
+  serializeAssistantCitation,
+  splitTextWithAssistantCitations,
+  withAssistantCitationComment,
+} from "./assistantCitations";
+
+const ENV_ID = "env-local";
+const THREAD_ID = "thread-1";
+
+function makeCitation(messageId: string, source: string, start: number, end: number, comment?: string) {
+  const base = createAssistantCitationFromMessage({
+    environmentId: ENV_ID,
+    threadId: THREAD_ID,
+    messageId,
+    messageText: source,
+    rawStart: start,
+    rawEnd: end,
+  });
+  if (base === null) throw new Error("expected valid citation");
+  return comment === undefined ? base : withAssistantCitationComment(base, comment);
+}
+
+test("collectAssistantCitations extracts valid links and ignores code spans and fences", () => {
+  const source = "Alpha beta gamma delta epsilon.";
+  const first = makeCitation("msg-1", source, 6, 10, "Check this");
+  const second = makeCitation("msg-2", source, 17, 22);
+  const serializedFirst = serializeAssistantCitation(first);
+  const serializedSecond = serializeAssistantCitation(second);
+
+  const text = [
+    serializedFirst,
+    `Inline code \`${serializedSecond}\` should be ignored.`,
+    "```md",
+    serializedSecond,
+    "```",
+    serializedSecond,
+  ].join("\n\n");
+
+  const found = collectAssistantCitations(text);
+  expect(found.length).toBe(2);
+  expect(found[0]?.citation.messageId).toBe("msg-1");
+  expect(found[0]?.citation.comment).toBe("Check this");
+  expect(found[0]?.source).toBe(serializedFirst);
+  expect(found[1]?.citation.messageId).toBe("msg-2");
+  expect(found[1]?.source).toBe(serializedSecond);
+});
+
+test("collectAssistantCitations skips escaped links and malformed citation hrefs", () => {
+  const source = "Hello world from assistant.";
+  const valid = makeCitation("msg-1", source, 0, 5);
+  const escaped = `\\${serializeAssistantCitation(valid)}`;
+  const malformed = "[Assistant quote](cgear-citation://v1/only/two?text=hi)";
+  expect(collectAssistantCitations(`${escaped}\n\n${malformed}`)).toEqual([]);
+});
+
+test("splitTextWithAssistantCitations marks leading and trailing flags around embeds", () => {
+  const source = "First sentence. Second sentence.";
+  const first = makeCitation("msg-1", source, 0, 15, "Why?");
+  const second = makeCitation("msg-2", source, 16, 32);
+
+  expect(splitTextWithAssistantCitations("")).toEqual([]);
+  expect(splitTextWithAssistantCitations("Plain message")).toEqual([
+    { kind: "text", text: "Plain message" },
+  ]);
+
+  const single = splitTextWithAssistantCitations(serializeAssistantCitation(first));
+  expect(single.length).toBe(1);
+  expect(single[0]?.kind).toBe("citation");
+  if (single[0]?.kind === "citation") {
+    expect(single[0].leading).toBe(true);
+    expect(single[0].trailing).toBe(true);
+    expect(single[0].citation.comment).toBe("Why?");
+  }
+
+  const mixed = splitTextWithAssistantCitations(
+    `${serializeAssistantCitation(first)}\n\nPlease compare with:\n\n${serializeAssistantCitation(second)}\n\nThanks!`,
+  );
+  expect(mixed.map((segment) => segment.kind)).toEqual(["citation", "text", "citation", "text"]);
+  if (mixed[0]?.kind === "citation") {
+    expect(mixed[0].leading).toBe(true);
+    expect(mixed[0].trailing).toBe(false);
+  }
+  if (mixed[2]?.kind === "citation") {
+    expect(mixed[2].leading).toBe(false);
+    expect(mixed[2].trailing).toBe(false);
+  }
+});
+
+test("formatAssistantCitationsForPrompt prepends unique citations without duplicating existing ones", () => {
+  const source = "One two three four five six.";
+  const first = makeCitation("msg-1", source, 0, 3);
+  const second = makeCitation("msg-2", source, 8, 13);
+  const firstLink = serializeAssistantCitation(first);
+  const secondLink = serializeAssistantCitation(second);
+
+  const combined = formatAssistantCitationsForPrompt([first, second, first], "Explain both.");
+  expect(combined).toBe(`${firstLink}\n\n${secondLink}\n\nExplain both.`);
+
+  const deduped = formatAssistantCitationsForPrompt([first, second], `${firstLink}\n\nFollow up`);
+  expect(deduped).toBe(`${secondLink}\n\n${firstLink}\n\nFollow up`);
+
+  expect(formatAssistantCitationsForPrompt([first], "")).toBe(firstLink);
+  expect(formatAssistantCitationsForPrompt([], "Body")).toBe("Body");
+});
+
+test("findExactCitationUtf16Range returns exact UTF-16 indices across whitespace differences", () => {
+  const plain = "Intro\n\nTarget   phrase\nwith newline.\n\nOutro.";
+  const range = findExactCitationUtf16Range(plain, {
+    text: "Target phrase with newline.",
+    prefix: "Intro ",
+    suffix: " Outro.",
+    start: 0,
+    end: 1,
+  });
+  expect(range).not.toBeNull();
+  expect(plain.slice(range!.start, range!.end)).toBe("Target   phrase\nwith newline.");
+
+  const exactFast = findExactCitationUtf16Range(plain, {
+    text: "Outro.",
+    prefix: "",
+    suffix: "",
+    start: plain.indexOf("Outro."),
+    end: plain.indexOf("Outro.") + "Outro.".length,
+  });
+  expect(exactFast).toEqual({
+    start: plain.indexOf("Outro."),
+    end: plain.indexOf("Outro.") + "Outro.".length,
+  });
+
+  // Ambiguous duplicate without disambiguating context returns null.
+  expect(
+    findExactCitationUtf16Range("repeat here and repeat there", {
+      text: "repeat",
+      prefix: "",
+      suffix: "",
+      start: 0,
+      end: 1,
+    }),
+  ).toBeNull();
+
+  // Context disambiguates the duplicate occurrence.
+  const disambiguated = findExactCitationUtf16Range("repeat here and repeat there", {
+    text: "repeat",
+    prefix: "and ",
+    suffix: " there",
+    start: 0,
+    end: 1,
+  });
+  expect(disambiguated).toEqual({ start: 16, end: 22 });
+});

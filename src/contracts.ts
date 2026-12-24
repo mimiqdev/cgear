@@ -846,6 +846,7 @@ export interface ThreadLineage {
   parentThreadId: ThreadId | null;
   relationshipToParent: ThreadRelationship | null;
   rootThreadId: ThreadId;
+  sideChatContextThreadId?: ThreadId;
 }
 
 export interface ChatAttachment {
@@ -1384,6 +1385,7 @@ export type OrchestrationCommand =
       type: "threadDelete";
       commandId: CommandId;
       threadId: ThreadId;
+      onlyIfUnused?: boolean;
     }
   | {
       type: "runSendMessage";

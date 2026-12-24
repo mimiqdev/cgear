@@ -1,7 +1,14 @@
 import type { JSX } from "nsh";
 import { cleanup, computed, effect, Scroll, signal, Text, View } from "nsh";
 import { Button, Dialog, TextView } from "nsh/base";
-import type { TextViewClasses, TextViewCodeBlock, TextViewImage } from "nsh/base";
+import type {
+  TextViewClasses,
+  TextViewCodeBlock,
+  TextViewImage,
+  TextViewRange,
+  TextViewRef,
+  TextViewSelectionEvent,
+} from "nsh/base";
 
 import { UiIcon, UiIconButton } from "./icons";
 import {
@@ -102,14 +109,17 @@ export function MarkdownCodeBlock(props: MarkdownCodeBlockProps) {
       testID={`markdown-code-block-${meta().language}`}
       class="my-1.5 overflow-hidden rounded-lg border border-border/70 bg-muted/35"
     >
-      <View class="flex-row items-center justify-between gap-2 border-b border-border/50 bg-muted/45 px-2.5 py-1">
-        <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
+      <View
+        selectable={false}
+        class="flex-row items-center justify-between gap-2 border-b border-border/50 bg-muted/45 px-2.5 py-1"
+      >
+        <View selectable={false} class="min-w-0 flex-1 flex-row items-center gap-1.5">
           <If when={meta().fenceTitle !== null}>
             <UiIcon name="fileCode" class="size-3 shrink-0 tint-muted-foreground" />
           </If>
           <Text
             testID="markdown-code-lang"
-            class="truncate font-mono text-xs text-muted-foreground"
+            class="truncate select-none font-mono text-xs text-muted-foreground"
           >
             {headerTitle()}
           </Text>
@@ -155,10 +165,11 @@ export function MarkdownCodeBlock(props: MarkdownCodeBlockProps) {
       <If when={meta().kind === "mermaid"}>
         <View
           testID="markdown-code-mermaid-notice"
+          selectable={false}
           class="flex-row items-center gap-1.5 border-b border-border/40 bg-muted/25 px-2.5 py-1"
         >
           <UiIcon name="alertCircle" class="size-3 shrink-0 tint-muted-foreground" />
-          <Text class="flex-1 text-xs text-muted-foreground">
+          <Text class="flex-1 select-none text-xs text-muted-foreground">
             {props.streaming
               ? "Streaming Mermaid diagram source…"
               : "Mermaid diagram rendering is unavailable in this build; showing source."}
@@ -169,10 +180,11 @@ export function MarkdownCodeBlock(props: MarkdownCodeBlockProps) {
       <If when={meta().kind === "svg"}>
         <View
           testID="markdown-code-svg-notice"
+          selectable={false}
           class="flex-row items-center gap-1.5 border-b border-border/40 bg-amber-500/10 px-2.5 py-1"
         >
           <UiIcon name="shield" class="size-3 shrink-0 tint-amber-600 dark:tint-amber-400" />
-          <Text class="flex-1 text-xs text-amber-800 dark:text-amber-200">
+          <Text class="flex-1 select-none text-xs text-amber-800 dark:text-amber-200">
             SVG rendering is disabled to isolate untrusted content; showing source.
           </Text>
         </View>
@@ -203,6 +215,14 @@ export interface TimelineMarkdownProps {
   onLinkPress: (url: string) => void;
   onOpenHtmlPreview?: (request: HtmlPreviewRequest) => void;
   onCopyText?: CopyTextFn;
+  textViewRef?: (ref: TextViewRef) => void;
+  onSelectionChange?: (event: TextViewSelectionEvent) => void;
+  searchMatches?: TextViewRange[];
+  currentSearchMatch?: number | null;
+  highlightClasses?: {
+    searchMatch?: string;
+    currentSearchMatch?: string;
+  };
 }
 
 const DEFAULT_MARKDOWN_CLASSES: TextViewClasses = {
@@ -219,13 +239,27 @@ const COMPACT_MARKDOWN_CLASSES: TextViewClasses = {
 };
 
 export function TimelineMarkdown(props: TimelineMarkdownProps) {
+  const classes = computed<TextViewClasses>(() => {
+    const base = props.compact === true ? COMPACT_MARKDOWN_CLASSES : DEFAULT_MARKDOWN_CLASSES;
+    const highlight = props.highlightClasses;
+    if (highlight === undefined) return base;
+    return {
+      ...base,
+      ...(highlight.searchMatch !== undefined ? { searchMatch: highlight.searchMatch } : {}),
+      ...(highlight.currentSearchMatch !== undefined
+        ? { currentSearchMatch: highlight.currentSearchMatch }
+        : {}),
+    };
+  });
+
   const renderBlockedImage = (image: TextViewImage) => (
     <View
       testID="markdown-blocked-image"
+      selectable={false}
       class="my-0.5 flex-row items-center gap-1 rounded border border-border/60 bg-muted/40 px-1.5 py-0.5"
     >
       <UiIcon name="shield" class="size-3 shrink-0 tint-muted-foreground" />
-      <Text class="text-xs font-mono text-muted-foreground">
+      <Text class="select-none text-xs font-mono text-muted-foreground">
         {formatBlockedImagePlaceholder(image.alt, image.src)}
       </Text>
     </View>
@@ -233,10 +267,14 @@ export function TimelineMarkdown(props: TimelineMarkdownProps) {
 
   return (
     <TextView
+      ref={props.textViewRef}
       markdown={props.markdown}
       options={{ streaming: props.streaming, preserveLineBreaks: true }}
       streamingCaret={props.streamingCaret}
       selectable
+      searchMatches={props.searchMatches}
+      currentSearchMatch={props.currentSearchMatch}
+      onSelectionChange={props.onSelectionChange}
       onLinkPress={({ url }) => props.onLinkPress(url)}
       renderCodeBlock={(block) => (
         <MarkdownCodeBlock
@@ -249,7 +287,7 @@ export function TimelineMarkdown(props: TimelineMarkdownProps) {
       )}
       renderImage={(image) => renderBlockedImage(image)}
       class={props.compact === true ? "text-xs text-muted-foreground" : "text-sm text-foreground"}
-      classes={props.compact === true ? COMPACT_MARKDOWN_CLASSES : DEFAULT_MARKDOWN_CLASSES}
+      classes={classes()}
     />
   );
 }

@@ -17,12 +17,14 @@ import {
 } from "nsh";
 import { Button, ContextMenu, Menu, MenuItem, MenuSeparator, Tabs } from "nsh/base";
 
-import type { ThreadId } from "../contracts";
+import type { ThreadId, ThreadShell } from "../contracts";
 import type { ClientRegistry } from "../runtime";
+import type { AssistantCitation } from "./assistantCitations";
 import { ChangesTab } from "./ChangesTab";
 import { FilesTab } from "./FilesTab";
 import { UiIcon, UiIconButton, type IconName } from "./icons";
 import { describeError, runtimeModeLabel } from "./logic";
+import { isSideChatUnused } from "./sideChat";
 import {
   adjacentRightPanelSurfaceId,
   clampRightPanelTabScrollOffset,
@@ -61,6 +63,13 @@ import {
 
 export type RightPanelSurface = AnyRightPanelSurface;
 
+export interface RequestedSideChat {
+  readonly threadId: ThreadId;
+  readonly initialDraft?: string;
+  readonly initialCitation?: AssistantCitation;
+  readonly nonce: number;
+}
+
 export interface RightPanelProps {
   registry: ClientRegistry;
   onClose?: () => void;
@@ -80,6 +89,12 @@ export interface RightPanelProps {
   onClearRequestedFile?: () => void;
   requestedSubagent?: { threadId: ThreadId | null } | null;
   onClearRequestedSubagent?: () => void;
+  requestedSideChat?: RequestedSideChat | null;
+  onClearRequestedSideChat?: () => void;
+  onAddSideChat?: () => void;
+  sideChatAvailable?: boolean;
+  sideChatDisabledReason?: string | null;
+  onAddSideChatToParent?: (thread: ThreadShell) => void;
   requestedPullRequest?: { nonce: number } | null;
   onClearRequestedPullRequest?: () => void;
   requestedChanges?: { nonce: number } | null;
@@ -180,6 +195,11 @@ export function RightPanel(props: RightPanelProps) {
   const surfaces = signal<RightPanelSurface[]>(initial.surfaces);
   const activeSurfaceId = signal<string>(initial.activeSurfaceId);
   const closedSurfaces = signal<RightPanelSurface[]>(initial.closedSurfaces);
+  const pendingSideChatInit = signal<
+    Record<string, { initialDraft?: string; initialCitation?: AssistantCitation }>
+  >({});
+  const hintedSideChatIds = signal<Record<string, boolean>>({});
+  let lastSideChatNonce = -1;
   const hoveredTabId = signal<string | null>(null);
   const focusedTabId = signal<string | null>(null);
   const selection = signal<RightPanelSelection | null>(null);
@@ -333,6 +353,30 @@ export function RightPanel(props: RightPanelProps) {
     return props.registry.getThreadPullRequest(envId, tid)?.pullRequest ?? null;
   });
 
+  const clearPendingSideChatInit = (targetThreadId: ThreadId) => {
+    const current = pendingSideChatInit();
+    if (!(targetThreadId in current)) return;
+    const next = { ...current };
+    delete next[targetThreadId];
+    pendingSideChatInit.set(next);
+  };
+
+  const findThreadById = (subId: ThreadId): ThreadShell | undefined =>
+    store()?.threads().find((entryThread) => entryThread.id === subId);
+
+  const isThreadSideChat = (subId: ThreadId): boolean => {
+    const thread = findThreadById(subId);
+    if (thread !== undefined) return thread.sideChat === true;
+    return hintedSideChatIds()[subId] === true;
+  };
+
+  const surfaceIconFor = (surface: RightPanelSurface): IconName => {
+    if (surface.kind === "thread" && isThreadSideChat(surface.threadId)) {
+      return "messageSquare";
+    }
+    return surfaceIcon(surface.kind);
+  };
+
   const surfaceTitle = (surface: RightPanelSurface): string => {
     switch (surface.kind) {
       case "changes":
@@ -351,8 +395,11 @@ export function RightPanel(props: RightPanelProps) {
         return pr !== null ? `PR #${pr.number}` : "Pull Request";
       }
       case "thread": {
+        const thread = findThreadById(surface.threadId);
+        if (thread?.sideChat === true || (thread === undefined && isThreadSideChat(surface.threadId))) {
+          return thread?.title || "Side chat";
+        }
         const entry = subagentById().get(surface.threadId);
-        const thread = store()?.threads().find((entryThread) => entryThread.id === surface.threadId);
         return thread?.title || entry?.title || "Subagent";
       }
     }
@@ -376,13 +423,10 @@ export function RightPanel(props: RightPanelProps) {
     if (surface.kind !== "thread") return true;
     const parent = threadId();
     if (parent === null) return false;
+    const thread = findThreadById(surface.threadId);
+    if (thread !== undefined && isSideChatUnused(thread)) return false;
     if (subagentById().has(surface.threadId)) return true;
-    return (
-      store()
-        ?.threads()
-        .some((thread) => thread.id === surface.threadId && thread.lineage.parentThreadId === parent) ??
-      false
-    );
+    return thread !== undefined && thread.lineage.parentThreadId === parent;
   };
 
   const openOrActivateSurface = (
@@ -414,12 +458,38 @@ export function RightPanel(props: RightPanelProps) {
     options?: {
       forcedActiveId?: string | null;
       fallbackActiveId?: string | null;
+      forgetClosed?: boolean;
     },
   ) => {
     const current = surfaces();
     const openIds = new Set<string>(current.map((entry) => entry.id));
     const existing = closingIds.filter((id) => openIds.has(id));
     if (existing.length === 0) return;
+    const env = environmentId();
+    const owner = threadId();
+    const skipClosedIds = new Set<string>();
+    const closingSurfaces = current.filter((surface) => existing.includes(surface.id));
+    for (const surface of closingSurfaces) {
+      if (surface.kind !== "thread") continue;
+      if (options?.forgetClosed) {
+        skipClosedIds.add(surface.id);
+        clearPendingSideChatInit(surface.threadId);
+        continue;
+      }
+      const thread = findThreadById(surface.threadId);
+      if (thread !== undefined && isSideChatUnused(thread)) {
+        skipClosedIds.add(surface.id);
+        clearPendingSideChatInit(surface.threadId);
+        if (env !== null) {
+          void props.registry
+            .deleteThread(env, surface.threadId, { onlyIfUnused: true })
+            .catch(() => undefined);
+        }
+      }
+    }
+    if (options?.forgetClosed) {
+      for (const id of existing) skipClosedIds.add(id);
+    }
     const result = closeRightPanelSurfaces({
       surfaces: current,
       activeSurfaceId: activeSurfaceId(),
@@ -430,17 +500,28 @@ export function RightPanel(props: RightPanelProps) {
       forcedActiveId: options?.forcedActiveId ?? null,
       fallbackActiveId: options?.fallbackActiveId ?? null,
     });
-    const env = environmentId();
-    const owner = threadId();
+    const filteredClosed =
+      skipClosedIds.size === 0
+        ? result.closedSurfaces
+        : result.closedSurfaces.filter((surface) => !skipClosedIds.has(surface.id));
     if (env && owner) {
-      const removed = current.filter(surface => existing.includes(surface.id)).reverse();
-      const active = activeSurfaceId();
-      removed.sort((a, b) => Number(b.id === active) - Number(a.id === active));
-      props.closedViews?.remember(removed.map(surface => ({ environmentId: env, threadId: owner, surface })));
+      const removed = closingSurfaces
+        .filter((surface) => !skipClosedIds.has(surface.id))
+        .reverse();
+      if (removed.length > 0) {
+        const active = activeSurfaceId();
+        removed.sort((a, b) => Number(b.id === active) - Number(a.id === active));
+        props.closedViews?.remember(removed.map((surface) => ({ environmentId: env, threadId: owner, surface })));
+      }
+      for (const surface of closingSurfaces) {
+        if (skipClosedIds.has(surface.id)) {
+          props.closedViews?.forget({ environmentId: env, threadId: owner, surface });
+        }
+      }
     }
     surfaces.set(result.surfaces);
     activeSurfaceId.set(result.activeSurfaceId);
-    closedSurfaces.set(result.closedSurfaces);
+    closedSurfaces.set(filteredClosed);
     if (result.closedActive && !result.closedPanel) {
       focusTab(result.activeSurfaceId);
     }
@@ -807,6 +888,30 @@ export function RightPanel(props: RightPanelProps) {
   });
 
   effect(() => {
+    const requested = props.requestedSideChat ?? null;
+    if (requested === null || requested.nonce === lastSideChatNonce) return;
+    lastSideChatNonce = requested.nonce;
+    untracked(() => {
+      hintedSideChatIds.update((current) => ({ ...current, [requested.threadId]: true }));
+      if (requested.initialDraft !== undefined || requested.initialCitation !== undefined) {
+        pendingSideChatInit.update((current) => ({
+          ...current,
+          [requested.threadId]: {
+            ...(requested.initialDraft !== undefined
+              ? { initialDraft: requested.initialDraft }
+              : {}),
+            ...(requested.initialCitation !== undefined
+              ? { initialCitation: requested.initialCitation }
+              : {}),
+          },
+        }));
+      }
+      openOrActivateSurface(threadSurface(requested.threadId), { focus: true });
+      props.onClearRequestedSideChat?.();
+    });
+  });
+
+  effect(() => {
     const requested = props.requestedPullRequest ?? null;
     if (requested !== null) {
       untracked(() => {
@@ -974,7 +1079,7 @@ export function RightPanel(props: RightPanelProps) {
                       >
                         <View class="h-7 shrink-0 flex-row items-center gap-1 rounded-md pl-1.5 pr-1">
                           <UiIcon
-                            name={surfaceIcon(surface().kind)}
+                            name={surfaceIconFor(surface())}
                             class={
                               isActive() || isSelected()
                                 ? "size-3 shrink-0 tint-foreground"
@@ -1078,7 +1183,7 @@ export function RightPanel(props: RightPanelProps) {
                         }}
                         trigger={row}
                       >
-                        <If when={surface().kind === "thread"}>
+                        <If when={surface().kind === "thread" && !isThreadSideChat(surface().kind === "thread" ? (surface() as Extract<RightPanelSurface, { kind: "thread" }>).threadId : "")}>
                           <MenuItem
                             class={menuRow}
                             testID="right-panel-tab-menu-open-main"
@@ -1178,6 +1283,31 @@ export function RightPanel(props: RightPanelProps) {
                   </Button>
                 }
               >
+                <If when={props.onAddSideChat !== undefined}>
+                  <MenuItem
+                    class={menuRow}
+                    disabled={
+                      props.sideChatAvailable === false ||
+                      Boolean(props.sideChatDisabledReason)
+                    }
+                    accessibilityLabel={
+                      props.sideChatDisabledReason ?? "New side chat"
+                    }
+                    testID="right-panel-add-side-chat"
+                    onSelect={() => props.onAddSideChat?.()}
+                  >
+                    <UiIcon name="messageSquare" class="size-3.5 tint-muted-foreground" />
+                    <View class="min-w-0 flex-1">
+                      <Text class="truncate text-sm text-foreground">New side chat</Text>
+                      <If when={Boolean(props.sideChatDisabledReason)}>
+                        <Text class="truncate text-[11px] text-muted-foreground">
+                          {props.sideChatDisabledReason}
+                        </Text>
+                      </If>
+                    </View>
+                  </MenuItem>
+                  <MenuSeparator class="my-1 h-px bg-border" />
+                </If>
                 <Each of={addChoices()} key={(choice) => choice.surface.id}>
                   {(choice) => (
                     <MenuItem
@@ -1365,10 +1495,23 @@ export function RightPanel(props: RightPanelProps) {
               <SideThreadPane
                 registry={props.registry}
                 threadId={subId()}
+                isSideChatHint={hintedSideChatIds()[subId()] === true}
                 onBackToSubagents={() =>
                   openOrActivateSurface({ id: "subagents", kind: "subagents" })
                 }
-                onOpenInMainView={(targetId) => props.registry.selectThread(targetId)}
+                onOpenInMainView={(targetId) => {
+                  if (!isThreadSideChat(targetId)) {
+                    props.registry.selectThread(targetId);
+                  }
+                }}
+                onAddToParentChat={props.onAddSideChatToParent}
+                onDeleted={(deletedId) => {
+                  clearPendingSideChatInit(deletedId);
+                  closeSurfaceIds([`thread:${deletedId}`], { forgetClosed: true });
+                }}
+                initialDraft={pendingSideChatInit()[subId()]?.initialDraft ?? null}
+                initialCitation={pendingSideChatInit()[subId()]?.initialCitation ?? null}
+                onInitialDraftConsumed={() => clearPendingSideChatInit(subId())}
                 onClose={() => closeSurface(`thread:${subId()}`)}
                 onOpenFile={props.onOpenFile === undefined ? undefined : openPanelFile}
               />

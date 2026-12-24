@@ -679,7 +679,7 @@ impl Orchestrator {
             _ => None,
         };
         let mut terminal_owners = Vec::new();
-        let mut lifecycle_cleanup: Option<ThreadLifecycleCleanup> = None;
+        let mut lifecycle_cleanup: Vec<ThreadLifecycleCleanup> = Vec::new();
         let outcome = self.sink.commit_command_checked(
             &command_id,
             |tx, existing| verify_existing_command_receipt(tx, &expected_receipt, existing),
@@ -746,7 +746,7 @@ impl Orchestrator {
             {
                 callback(&owner, &command_id);
             }
-            if let Some(cleanup) = &lifecycle_cleanup {
+            for cleanup in &lifecycle_cleanup {
                 terminal_owners.push(cleanup.thread_id.clone());
             }
             if !terminal_owners.is_empty() {
@@ -757,14 +757,16 @@ impl Orchestrator {
             }
             lifecycle_cleanup
         } else {
-            None
+            Vec::new()
         };
-        if let Some(ref cleanup) = cleanup {
-            self.clear_streaming_buffers(&cleanup.thread_id);
+        if !cleanup.is_empty() {
             let factory = self.mcp_sessions.read().expect("mcp sessions poisoned")
                 .as_ref().and_then(std::sync::Weak::upgrade);
-            if let Some(factory) = factory {
-                factory.revoke_thread(&cleanup.thread_id);
+            for entry in &cleanup {
+                self.clear_streaming_buffers(&entry.thread_id);
+                if let Some(ref factory) = factory {
+                    factory.revoke_thread(&entry.thread_id);
+                }
             }
         }
         // Release command_lock before awaiting provider interrupt/close so slow CLIs
@@ -777,17 +779,19 @@ impl Orchestrator {
                 }
             });
         }
-        if let Some(cleanup) = cleanup
+        if !cleanup.is_empty()
             && let Some(closer) = self.session_closer()
         {
-            closer
-                .interrupt_and_close_thread(
-                    &cleanup.thread_id,
-                    cleanup.interrupt_run_id.as_ref(),
-                    &cleanup.session_ids,
-                    cleanup.force_close_any,
-                )
-                .await;
+            for entry in cleanup {
+                closer
+                    .interrupt_and_close_thread(
+                        &entry.thread_id,
+                        entry.interrupt_run_id.as_ref(),
+                        &entry.session_ids,
+                        entry.force_close_any,
+                    )
+                    .await;
+            }
         }
         Ok(outcome.receipt)
     }
@@ -839,6 +843,7 @@ impl Orchestrator {
                 source_thread_id,
                 new_thread_id,
                 workspace_mode: Some(WorkspaceMode::Worktree),
+                side_chat: false,
                 ..
             } => {
                 let db = self.db.lock().expect("database mutex poisoned");
@@ -2289,7 +2294,7 @@ impl Orchestrator {
             wake_policy: input.wake_policy,
         };
 
-        let mut _lifecycle_cleanup: Option<ThreadLifecycleCleanup> = None;
+        let mut _lifecycle_cleanup: Vec<ThreadLifecycleCleanup> = Vec::new();
         let outcome = self
             .sink
             .commit_command_with(&command_id, |tx| {
@@ -4727,6 +4732,183 @@ fn check_thread_not_archived(thread: &ThreadShell) -> Option<String> {
         .map(|_| format!("thread {} is archived", thread.id))
 }
 
+fn timestamp_at_or_after(candidate: &IsoDateTime, baseline: &IsoDateTime) -> bool {
+    match (
+        chrono::DateTime::parse_from_rfc3339(candidate.as_str()),
+        chrono::DateTime::parse_from_rfc3339(baseline.as_str()),
+    ) {
+        (Ok(c), Ok(b)) => c >= b,
+        _ => candidate.as_str() >= baseline.as_str(),
+    }
+}
+
+fn archive_single_thread(
+    tx: &Transaction<'_>,
+    mut thread: ThreadShell,
+    now: &IsoDateTime,
+    events: &mut Vec<PendingEvent>,
+    lifecycle_cleanup: &mut Vec<ThreadLifecycleCleanup>,
+) -> Result<()> {
+    let thread_id = thread.id.clone();
+    // Mirror upstream ThreadArchive: cancel queued follow-up runs and pending
+    // runtime requests while preserving an already-dispatched active_run_id
+    // (so shutdown recovery still accounts for it).
+    let runs = ProjectionStore::list_runs(tx, &thread_id)?;
+    let interrupt_run_id = runs
+        .iter()
+        .find(|r| r.status == RunStatus::Running)
+        .map(|r| r.id.clone());
+    for mut run in runs {
+        if run.status == RunStatus::Queued && thread.active_run_id.as_ref() != Some(&run.id) {
+            run.status = RunStatus::Cancelled;
+            run.queue_order = None;
+            run.completed_at = Some(now.clone());
+            ProjectionStore::upsert_run(tx, &run)?;
+            events.push(thread_event(
+                &thread_id,
+                OrchestrationEvent::RunUpdated { run },
+            ));
+        }
+    }
+    cancel_pending_requests_for_thread(tx, &thread_id, now, events)?;
+    let session_ids = list_non_stopped_provider_session_ids(tx, &thread_id)?;
+    if !session_ids.is_empty() {
+        tx.execute(
+            "UPDATE provider_sessions
+             SET status = 'stopped', closed_at = ?1, updated_at = ?1
+             WHERE thread_id = ?2 AND status != 'stopped'",
+            rusqlite::params![now.as_str(), thread_id.as_str()],
+        )?;
+    }
+
+    thread.pending_request_count = 0;
+    thread.queue_held = false;
+    thread.limit_recovery = None;
+    if thread.status == ThreadStatus::WaitingApproval {
+        thread.status = if thread.active_run_id.is_some() {
+            ThreadStatus::Running
+        } else {
+            ThreadStatus::Idle
+        };
+    }
+    thread.archived_at = Some(now.clone());
+    thread.updated_at = now.clone();
+    ProjectionStore::delete_restart_recovery_state(tx, &thread_id)?;
+    events.push(thread_event(
+        &thread_id,
+        OrchestrationEvent::ThreadUpdated { thread },
+    ));
+    lifecycle_cleanup.push(ThreadLifecycleCleanup {
+        thread_id,
+        interrupt_run_id,
+        session_ids,
+        force_close_any: false,
+    });
+    Ok(())
+}
+
+fn unarchive_single_thread(
+    tx: &Transaction<'_>,
+    mut thread: ThreadShell,
+    now: &IsoDateTime,
+    events: &mut Vec<PendingEvent>,
+) -> Result<()> {
+    let thread_id = thread.id.clone();
+    // ThreadArchive stopped all provider sessions and caused pending StartTurn
+    // effects to skip; release any orphaned active_run_id so the restored thread
+    // is immediately usable instead of wedged in Running.
+    if let Some(active_run_id) = thread.active_run_id.take()
+        && let Some(mut run) = ProjectionStore::get_run(tx, &active_run_id)?
+        && run.status.is_active()
+    {
+        run.status = RunStatus::Interrupted;
+        run.completed_at = Some(now.clone());
+        run.error = Some("Thread was archived.".to_owned());
+        ProjectionStore::upsert_run(tx, &run)?;
+        events.push(thread_event(
+            &thread_id,
+            OrchestrationEvent::RunUpdated { run },
+        ));
+    }
+    if matches!(
+        thread.status,
+        ThreadStatus::Running | ThreadStatus::WaitingApproval
+    ) {
+        thread.status = ThreadStatus::Idle;
+    }
+    thread.archived_at = None;
+    thread.snoozed_until = None;
+    thread.updated_at = now.clone();
+    events.push(thread_event(
+        &thread_id,
+        OrchestrationEvent::ThreadUpdated { thread },
+    ));
+    Ok(())
+}
+
+fn delete_single_thread(
+    tx: &Transaction<'_>,
+    thread: ThreadShell,
+    now: &IsoDateTime,
+    events: &mut Vec<PendingEvent>,
+    lifecycle_cleanup: &mut Vec<ThreadLifecycleCleanup>,
+) -> Result<()> {
+    let thread_id = thread.id;
+    // ProjectionStore::delete_thread performs a hard DELETE with ON DELETE CASCADE,
+    // so emit cancellation updates BEFORE ThreadDeleted and close live provider
+    // sessions in-process after commit instead of inserting FK-invalid outbox rows.
+    let runs = ProjectionStore::list_runs(tx, &thread_id)?;
+    let interrupt_run_id = runs
+        .iter()
+        .find(|r| r.status == RunStatus::Running)
+        .map(|r| r.id.clone())
+        .or_else(|| thread.active_run_id.clone());
+    for mut run in runs {
+        if run.status.is_active() {
+            run.status = RunStatus::Cancelled;
+            run.queue_order = None;
+            run.completed_at = Some(now.clone());
+            ProjectionStore::upsert_run(tx, &run)?;
+            events.push(thread_event(
+                &thread_id,
+                OrchestrationEvent::RunUpdated { run },
+            ));
+        }
+    }
+    cancel_pending_requests_for_thread(tx, &thread_id, now, events)?;
+    if let Some(mut task) =
+        ProjectionStore::find_delegated_task_by_child_thread(tx, &thread_id)?
+        && !task.status.is_terminal()
+    {
+        task.status = RunStatus::Cancelled;
+        task.work_state = DelegatedTaskWorkState::Cancelled;
+        task.summary = Some("Child thread deleted.".to_owned());
+        task.has_pending_approval = false;
+        task.has_pending_question = false;
+        task.updated_at = now.clone();
+        task.completed_at = Some(now.clone());
+        let parent_thread_id = task.parent_thread_id.clone();
+        events.push(thread_event(
+            &parent_thread_id,
+            OrchestrationEvent::DelegatedTaskUpdated { task },
+        ));
+    }
+    let session_ids = list_non_stopped_provider_session_ids(tx, &thread_id)?;
+    events.push(thread_event(
+        &thread_id,
+        OrchestrationEvent::ThreadDeleted {
+            thread_id: thread_id.clone(),
+        },
+    ));
+    lifecycle_cleanup.push(ThreadLifecycleCleanup {
+        thread_id,
+        interrupt_run_id,
+        session_ids,
+        force_close_any: true,
+    });
+    Ok(())
+}
+
 fn list_non_stopped_provider_session_ids(
     tx: &Transaction<'_>,
     thread_id: &ThreadId,
@@ -5225,7 +5407,7 @@ fn build_command(
     max_mode: RuntimeMode,
     caller_link_origin: Option<&LinkOrigin>,
     prepared_workspace: Option<WorkspaceBinding>,
-    lifecycle_cleanup: &mut Option<ThreadLifecycleCleanup>,
+    lifecycle_cleanup: &mut Vec<ThreadLifecycleCleanup>,
     notification: Option<DelegatedNotification>,
 ) -> Result<CommandDecision> {
     let now = IsoDateTime::now();
@@ -5706,56 +5888,62 @@ fn build_command(
                 });
             }
 
-            let source_runs = ProjectionStore::list_runs(tx, &source_thread_id)?;
-            let source_items = ProjectionStore::list_context_items(tx, &source_thread_id)?;
-            let copied_items = if let Some(run_id) = up_to_run_id.as_ref() {
-                let Some(target_run) = source_runs.iter().find(|run| &run.id == run_id) else {
-                    return Ok(CommandDecision::Reject {
-                        aggregate_kind: AggregateKind::Thread,
-                        aggregate_id: source_thread_id.to_string(),
-                        command_type,
-                        error: format!("run {run_id} not found in thread {source_thread_id}"),
-                    });
-                };
-                let cutoff = target_run.ordinal;
-                let run_ordinals: HashMap<RunId, u64> = source_runs
-                    .iter()
-                    .map(|run| (run.id.clone(), run.ordinal))
-                    .collect();
-                let last_index = source_items
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, item)| {
-                        turn_item_run_id(item)
-                            .and_then(|rid| run_ordinals.get(rid).copied())
-                            .filter(|ordinal| *ordinal <= cutoff)
-                            .map(|_| index)
-                    })
-                    .max();
-                match last_index {
-                    Some(index) => source_items[..=index]
+            let copied_items = if side_chat {
+                Vec::new()
+            } else {
+                let source_runs = ProjectionStore::list_runs(tx, &source_thread_id)?;
+                let source_items = ProjectionStore::list_context_items(tx, &source_thread_id)?;
+                if let Some(run_id) = up_to_run_id.as_ref() {
+                    let Some(target_run) = source_runs.iter().find(|run| &run.id == run_id) else {
+                        return Ok(CommandDecision::Reject {
+                            aggregate_kind: AggregateKind::Thread,
+                            aggregate_id: source_thread_id.to_string(),
+                            command_type,
+                            error: format!("run {run_id} not found in thread {source_thread_id}"),
+                        });
+                    };
+                    let cutoff = target_run.ordinal;
+                    let run_ordinals: HashMap<RunId, u64> = source_runs
                         .iter()
-                        .map(|item| fork_turn_item(item, &new_thread_id))
-                        .collect::<Vec<_>>(),
-                    None => source_items
+                        .map(|run| (run.id.clone(), run.ordinal))
+                        .collect();
+                    let last_index = source_items
                         .iter()
-                        .filter(|item| {
+                        .enumerate()
+                        .filter_map(|(index, item)| {
                             turn_item_run_id(item)
                                 .and_then(|rid| run_ordinals.get(rid).copied())
-                                .is_none_or(|ordinal| ordinal <= cutoff)
+                                .filter(|ordinal| *ordinal <= cutoff)
+                                .map(|_| index)
                         })
+                        .max();
+                    match last_index {
+                        Some(index) => source_items[..=index]
+                            .iter()
+                            .map(|item| fork_turn_item(item, &new_thread_id))
+                            .collect::<Vec<_>>(),
+                        None => source_items
+                            .iter()
+                            .filter(|item| {
+                                turn_item_run_id(item)
+                                    .and_then(|rid| run_ordinals.get(rid).copied())
+                                    .is_none_or(|ordinal| ordinal <= cutoff)
+                            })
+                            .map(|item| fork_turn_item(item, &new_thread_id))
+                            .collect::<Vec<_>>(),
+                    }
+                } else {
+                    source_items
+                        .iter()
                         .map(|item| fork_turn_item(item, &new_thread_id))
-                        .collect::<Vec<_>>(),
+                        .collect::<Vec<_>>()
                 }
-            } else {
-                source_items
-                    .iter()
-                    .map(|item| fork_turn_item(item, &new_thread_id))
-                    .collect::<Vec<_>>()
             };
 
             let effective_mode = narrow_runtime_mode(max_mode, source.runtime_mode);
-            let workspace = if let Some(binding) = prepared_workspace {
+            let workspace = if side_chat {
+                source.workspace.clone()
+            } else if let Some(binding) = prepared_workspace {
                 Some(binding)
             } else if let Some(mode) = workspace_mode {
                 let project = ProjectionStore::get_project_shell(tx, &source.project_id)?;
@@ -5777,7 +5965,13 @@ fn build_command(
             let explicit_non_placeholder_title = title
                 .as_deref()
                 .is_some_and(|candidate| !thread_title::is_placeholder_thread_title(candidate));
-            let fork_title = title.unwrap_or_else(|| format!("{} (fork)", source.title));
+            let fork_title = title.unwrap_or_else(|| {
+                if side_chat {
+                    "Side chat".to_owned()
+                } else {
+                    format!("{} (fork)", source.title)
+                }
+            });
             if explicit_non_placeholder_title {
                 thread_title::set_title_origin(
                     tx,
@@ -5788,6 +5982,11 @@ fn build_command(
             }
             let item_count = copied_items.len() as u32;
             let latest_message_preview = copied_items.iter().rev().find_map(turn_item_preview);
+            let side_chat_context_thread_id = if side_chat {
+                None
+            } else {
+                source.lineage.side_chat_context_thread_id(source.side_chat).cloned()
+            };
             let thread = ThreadShell {
                 id: new_thread_id.clone(),
                 project_id: source.project_id.clone(),
@@ -5802,6 +6001,7 @@ fn build_command(
                     parent_thread_id: Some(source_thread_id.clone()),
                     relationship_to_parent: Some(ThreadRelationship::Fork),
                     root_thread_id: source.lineage.root_thread_id.clone(),
+                    side_chat_context_thread_id,
                 },
                 status: ThreadStatus::Idle,
                 active_run_id: None,
@@ -6577,7 +6777,7 @@ fn build_command(
             command_id,
             thread_id,
         } => {
-            let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
+            let Some(thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
                     aggregate_id: thread_id.to_string(),
@@ -6616,61 +6816,16 @@ fn build_command(
             }
 
             let mut events = Vec::new();
-            // Mirror upstream ThreadArchive: cancel queued follow-up runs and pending
-            // runtime requests while preserving an already-dispatched active_run_id
-            // (so shutdown recovery still accounts for it).
-            let runs = ProjectionStore::list_runs(tx, &thread_id)?;
-            let interrupt_run_id = runs
-                .iter()
-                .find(|r| r.status == RunStatus::Running)
-                .map(|r| r.id.clone());
-            for mut run in runs {
-                if run.status == RunStatus::Queued && thread.active_run_id.as_ref() != Some(&run.id)
-                {
-                    run.status = RunStatus::Cancelled;
-                    run.queue_order = None;
-                    run.completed_at = Some(now.clone());
-                    ProjectionStore::upsert_run(tx, &run)?;
-                    events.push(thread_event(
-                        &thread_id,
-                        OrchestrationEvent::RunUpdated { run },
-                    ));
-                }
-            }
-            cancel_pending_requests_for_thread(tx, &thread_id, &now, &mut events)?;
-            let session_ids = list_non_stopped_provider_session_ids(tx, &thread_id)?;
-            if !session_ids.is_empty() {
-                tx.execute(
-                    "UPDATE provider_sessions
-                     SET status = 'stopped', closed_at = ?1, updated_at = ?1
-                     WHERE thread_id = ?2 AND status != 'stopped'",
-                    rusqlite::params![now.as_str(), thread_id.as_str()],
-                )?;
-            }
-
-            thread.pending_request_count = 0;
-            thread.queue_held = false;
-            thread.limit_recovery = None;
-            if thread.status == ThreadStatus::WaitingApproval {
-                thread.status = if thread.active_run_id.is_some() {
-                    ThreadStatus::Running
-                } else {
-                    ThreadStatus::Idle
+            archive_single_thread(tx, thread, &now, &mut events, lifecycle_cleanup)?;
+            for side_chat_id in ProjectionStore::list_live_side_chat_ids(tx, &thread_id)? {
+                let Some(side_chat) = ProjectionStore::get_thread_shell(tx, &side_chat_id)? else {
+                    continue;
                 };
+                if side_chat.archived_at.is_some() {
+                    continue;
+                }
+                archive_single_thread(tx, side_chat, &now, &mut events, lifecycle_cleanup)?;
             }
-            thread.archived_at = Some(now.clone());
-            thread.updated_at = now;
-            ProjectionStore::delete_restart_recovery_state(tx, &thread_id)?;
-            events.push(thread_event(
-                &thread_id,
-                OrchestrationEvent::ThreadUpdated { thread },
-            ));
-            *lifecycle_cleanup = Some(ThreadLifecycleCleanup {
-                thread_id: thread_id.clone(),
-                interrupt_run_id,
-                session_ids,
-                force_close_any: false,
-            });
             Ok(CommandDecision::Commit(CommandCommit {
                 command_id,
                 aggregate_kind: AggregateKind::Thread,
@@ -6682,74 +6837,6 @@ fn build_command(
             }))
         }
         OrchestrationCommand::ThreadUnarchive {
-            command_id,
-            thread_id,
-        } => {
-            let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
-                return Ok(CommandDecision::Reject {
-                    aggregate_kind: AggregateKind::Thread,
-                    aggregate_id: thread_id.to_string(),
-                    command_type,
-                    error: format!("thread {thread_id} not found"),
-                });
-            };
-            if let Some(err) = check_link_origin_for_thread(fencing_origin, &thread) {
-                return Ok(CommandDecision::Reject {
-                    aggregate_kind: AggregateKind::Thread,
-                    aggregate_id: thread_id.to_string(),
-                    command_type,
-                    error: err,
-                });
-            }
-            if thread.archived_at.is_none() {
-                return Ok(CommandDecision::Reject {
-                    aggregate_kind: AggregateKind::Thread,
-                    aggregate_id: thread_id.to_string(),
-                    command_type,
-                    error: format!("thread {thread_id} is not archived"),
-                });
-            }
-            let mut events = Vec::new();
-            // ThreadArchive stopped all provider sessions and caused pending StartTurn
-            // effects to skip; release any orphaned active_run_id so the restored thread
-            // is immediately usable instead of wedged in Running.
-            if let Some(active_run_id) = thread.active_run_id.take()
-                && let Some(mut run) = ProjectionStore::get_run(tx, &active_run_id)?
-                && run.status.is_active()
-            {
-                run.status = RunStatus::Interrupted;
-                run.completed_at = Some(now.clone());
-                run.error = Some("Thread was archived.".to_owned());
-                ProjectionStore::upsert_run(tx, &run)?;
-                events.push(thread_event(
-                    &thread_id,
-                    OrchestrationEvent::RunUpdated { run },
-                ));
-            }
-            if matches!(
-                thread.status,
-                ThreadStatus::Running | ThreadStatus::WaitingApproval
-            ) {
-                thread.status = ThreadStatus::Idle;
-            }
-            thread.archived_at = None;
-            thread.snoozed_until = None;
-            thread.updated_at = now;
-            events.push(thread_event(
-                &thread_id,
-                OrchestrationEvent::ThreadUpdated { thread },
-            ));
-            Ok(CommandDecision::Commit(CommandCommit {
-                command_id,
-                aggregate_kind: AggregateKind::Thread,
-                aggregate_id: thread_id.to_string(),
-                command_type,
-                events,
-                effects: Vec::new(),
-                notifications: Vec::new(),
-            }))
-        }
-        OrchestrationCommand::ThreadDelete {
             command_id,
             thread_id,
         } => {
@@ -6769,59 +6856,82 @@ fn build_command(
                     error: err,
                 });
             }
+            let Some(parent_archived_at) = thread.archived_at.clone() else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!("thread {thread_id} is not archived"),
+                });
+            };
             let mut events = Vec::new();
-            // ProjectionStore::delete_thread performs a hard DELETE with ON DELETE CASCADE,
-            // so emit cancellation updates BEFORE ThreadDeleted and close live provider
-            // sessions in-process after commit instead of inserting FK-invalid outbox rows.
-            let runs = ProjectionStore::list_runs(tx, &thread_id)?;
-            let interrupt_run_id = runs
-                .iter()
-                .find(|r| r.status == RunStatus::Running)
-                .map(|r| r.id.clone())
-                .or_else(|| thread.active_run_id.clone());
-            for mut run in runs {
-                if run.status.is_active() {
-                    run.status = RunStatus::Cancelled;
-                    run.queue_order = None;
-                    run.completed_at = Some(now.clone());
-                    ProjectionStore::upsert_run(tx, &run)?;
-                    events.push(thread_event(
-                        &thread_id,
-                        OrchestrationEvent::RunUpdated { run },
-                    ));
+            unarchive_single_thread(tx, thread, &now, &mut events)?;
+            // Restore only side chats archived with (or after) this parent, not ones archived earlier independently.
+            for side_chat_id in ProjectionStore::list_live_side_chat_ids(tx, &thread_id)? {
+                let Some(side_chat) = ProjectionStore::get_thread_shell(tx, &side_chat_id)? else {
+                    continue;
+                };
+                let Some(side_chat_archived_at) = side_chat.archived_at.as_ref() else {
+                    continue;
+                };
+                if !timestamp_at_or_after(side_chat_archived_at, &parent_archived_at) {
+                    continue;
+                }
+                unarchive_single_thread(tx, side_chat, &now, &mut events)?;
+            }
+            Ok(CommandDecision::Commit(CommandCommit {
+                command_id,
+                aggregate_kind: AggregateKind::Thread,
+                aggregate_id: thread_id.to_string(),
+                command_type,
+                events,
+                effects: Vec::new(),
+                notifications: Vec::new(),
+            }))
+        }
+        OrchestrationCommand::ThreadDelete {
+            command_id,
+            thread_id,
+            only_if_unused,
+        } => {
+            let Some(thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!("thread {thread_id} not found"),
+                });
+            };
+            if let Some(err) = check_link_origin_for_thread(fencing_origin, &thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
+            if only_if_unused {
+                let runs = ProjectionStore::count_runs(tx, &thread_id)?;
+                let items = ProjectionStore::count_turn_items(tx, &thread_id)?;
+                if runs > 0 || items > 0 {
+                    return Ok(CommandDecision::Commit(CommandCommit {
+                        command_id,
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: thread_id.to_string(),
+                        command_type,
+                        events: Vec::new(),
+                        effects: Vec::new(),
+                        notifications: Vec::new(),
+                    }));
                 }
             }
-            cancel_pending_requests_for_thread(tx, &thread_id, &now, &mut events)?;
-            if let Some(mut task) =
-                ProjectionStore::find_delegated_task_by_child_thread(tx, &thread_id)?
-                && !task.status.is_terminal()
-            {
-                task.status = RunStatus::Cancelled;
-                task.work_state = DelegatedTaskWorkState::Cancelled;
-                task.summary = Some("Child thread deleted.".to_owned());
-                task.has_pending_approval = false;
-                task.has_pending_question = false;
-                task.updated_at = now.clone();
-                task.completed_at = Some(now.clone());
-                let parent_thread_id = task.parent_thread_id.clone();
-                events.push(thread_event(
-                    &parent_thread_id,
-                    OrchestrationEvent::DelegatedTaskUpdated { task },
-                ));
+            let mut events = Vec::new();
+            for side_chat_id in ProjectionStore::list_live_side_chat_ids(tx, &thread_id)? {
+                if let Some(side_chat) = ProjectionStore::get_thread_shell(tx, &side_chat_id)? {
+                    delete_single_thread(tx, side_chat, &now, &mut events, lifecycle_cleanup)?;
+                }
             }
-            let session_ids = list_non_stopped_provider_session_ids(tx, &thread_id)?;
-            events.push(thread_event(
-                &thread_id.clone(),
-                OrchestrationEvent::ThreadDeleted {
-                    thread_id: thread_id.clone(),
-                },
-            ));
-            *lifecycle_cleanup = Some(ThreadLifecycleCleanup {
-                thread_id: thread_id.clone(),
-                interrupt_run_id,
-                session_ids,
-                force_close_any: true,
-            });
+            delete_single_thread(tx, thread, &now, &mut events, lifecycle_cleanup)?;
             Ok(CommandDecision::Commit(CommandCommit {
                 command_id,
                 aggregate_kind: AggregateKind::Thread,
@@ -9160,6 +9270,7 @@ fn build_command(
                     parent_thread_id: Some(parent_thread_id.clone()),
                     relationship_to_parent: Some(ThreadRelationship::Subagent),
                     root_thread_id: parent_thread.lineage.root_thread_id,
+                    side_chat_context_thread_id: None,
                 },
                 status: ThreadStatus::Running,
                 active_run_id: Some(child_run_id.clone()),

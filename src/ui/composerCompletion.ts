@@ -6,6 +6,9 @@ import type {
   ThreadShell,
 } from "../contracts";
 import type { SelectionRange } from "./composerDraftState";
+import { parseSideChatCommand, resolveSideChatDisabledReason } from "./sideChat";
+
+export { parseSideChatCommand };
 
 export type ComposerCompletionTriggerKind = "path" | "slash-command";
 export type SlashCompletionMode = "command" | "goal-arg";
@@ -14,7 +17,9 @@ export type ComposerSlashCommandId =
   | "goal-pause"
   | "goal-resume"
   | "goal-clear"
-  | "compact";
+  | "compact"
+  | "side"
+  | "btw";
 
 export interface PathCompletionTrigger {
   kind: "path";
@@ -40,19 +45,23 @@ export interface ComposerSlashCommandItem {
   label: string;
   description: string;
   insertText: string;
-  icon: "target" | "minimize2";
+  icon: "target" | "minimize2" | "messageSquare";
   scopeHint?: string;
+  disabled?: boolean;
 }
 
 export interface SlashCommandScopeContext {
-  thread: Pick<
+  thread: (Pick<
     ThreadShell,
     "status" | "activeRunId" | "pendingRequestCount" | "archivedAt" | "handoff" | "goal"
-  > | null;
+  > &
+    Partial<Pick<ThreadShell, "sideChat" | "lineage">>) | null;
   runs: ReadonlyArray<Pick<RunRecord, "status">>;
   attachmentCount: number;
   hasPendingQuote: boolean;
   effectiveRunningMode: "steer" | "queue";
+  sideChatAvailable?: boolean;
+  sideChatDisabledReason?: string | null;
 }
 
 export interface ApplyCompletionResult {
@@ -394,6 +403,51 @@ export function getAvailableSlashCommands(
   }
 
   const catalog: ComposerSlashCommandItem[] = [];
+  const inferredSideChatDisabled =
+    context.sideChatDisabledReason !== undefined
+      ? context.sideChatDisabledReason
+      : thread.lineage !== undefined || thread.sideChat !== undefined
+        ? resolveSideChatDisabledReason({
+            sideChat: thread.sideChat,
+            lineage: thread.lineage ?? {
+              parentThreadId: null,
+              relationshipToParent: null,
+              rootThreadId: "",
+            },
+            archivedAt: thread.archivedAt,
+          })
+        : null;
+  const showSideChatCommands =
+    context.sideChatAvailable === true ||
+    (context.sideChatAvailable === undefined && inferredSideChatDisabled === null);
+  if (showSideChatCommands) {
+    const isDisabled = inferredSideChatDisabled !== null;
+    catalog.push(
+      {
+        id: "side",
+        command: "side",
+        label: "/side",
+        description:
+          inferredSideChatDisabled ?? "Start a side chat beside this thread",
+        insertText: "/side ",
+        icon: "messageSquare",
+        scopeHint: isDisabled ? undefined : "Local",
+        ...(isDisabled ? { disabled: true } : {}),
+      },
+      {
+        id: "btw",
+        command: "btw",
+        label: "/btw",
+        description:
+          inferredSideChatDisabled ??
+          "Alias for /side — ask a quick side question",
+        insertText: "/btw ",
+        icon: "messageSquare",
+        scopeHint: isDisabled ? undefined : "Local",
+        ...(isDisabled ? { disabled: true } : {}),
+      },
+    );
+  }
   if (canExecuteGoal) {
     catalog.push({
       id: "goal",

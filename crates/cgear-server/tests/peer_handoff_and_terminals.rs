@@ -2605,12 +2605,14 @@ async fn terminal_cleanup_follows_committed_owner_lifecycle() -> Result<()> {
     assert!(core.dispatch(OrchestrationCommand::ThreadDelete {
         command_id: archive.command_id().clone(),
         thread_id: first.clone(),
+        only_if_unused: false,
     }).await.is_err());
     core.dispatch(archive).await?;
     assert!(pty.attach(&new.id, None, 0)?.0.running);
     core.dispatch(OrchestrationCommand::ThreadDelete {
         command_id: CommandId::generate(),
         thread_id: first.clone(),
+        only_if_unused: false,
     }).await?;
     assert!(pty.list_sessions(&first).is_empty());
     assert!(pty.attach(&sibling.id, None, 0)?.0.running);
