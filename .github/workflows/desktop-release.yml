@@ -28,8 +28,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Verify release configuration
+        env:
+          NSH_UPDATER_SECRET_KEY: ${{ secrets.NSH_UPDATER_SECRET_KEY }}
         run: |
-          if [ -z "${{ secrets.NSH_UPDATER_SECRET_KEY }}" ]; then
+          if [ -z "$NSH_UPDATER_SECRET_KEY" ]; then
             echo "::error::Missing NSH_UPDATER_SECRET_KEY secret. Generate a keypair with 'nsh keygen' (see docs/desktop-release.md)."
             exit 1
           fi
@@ -58,11 +60,14 @@ jobs:
           nsh test
 
       - name: Import macOS signing certificate (optional)
-        if: ${{ secrets.MACOS_CERT_P12_BASE64 != '' }}
         env:
           MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
         run: |
+          if [ -z "$MACOS_CERT_P12_BASE64" ]; then
+            echo "MACOS_CERT_P12_BASE64 is unset; skipping signing certificate import."
+            exit 0
+          fi
           KEYCHAIN_PATH="$RUNNER_TEMP/cgear-signing.keychain-db"
           CERT_PATH="$RUNNER_TEMP/cgear-cert.p12"
           KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
