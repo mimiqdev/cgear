@@ -1536,14 +1536,21 @@ impl ProviderSessionManager {
         Ok(())
     }
 
+    pub async fn abort_ingestors(&self) {
+        let map = self.sessions.lock().await;
+        for active in map.values() {
+            active.ingestor.abort();
+        }
+    }
+
     pub async fn shutdown_all(&self) {
         let entries: Vec<ActiveSession> = {
             let mut map = self.sessions.lock().await;
             map.drain().map(|(_, v)| v).collect()
         };
         for active in entries {
-            let _ = active.adapter.close_session(&active.session_id).await;
             active.ingestor.abort();
+            let _ = active.adapter.close_session(&active.session_id).await;
             mark_session_stopped(&self.orchestrator, &active.session_id);
         }
     }
@@ -1593,6 +1600,9 @@ impl ProviderEventIngestor {
     ) -> JoinHandle<()> {
         tokio::spawn(async move {
             while let Some(event) = rx.recv().await {
+                if orchestrator.is_shutting_down() {
+                    break;
+                }
                 let run_to_revoke = match &event {
                     ProviderEvent::TurnSettled { run_id, .. }
                     | ProviderEvent::TurnFailed { run_id, .. } => Some(run_id.clone()),
@@ -1622,6 +1632,10 @@ impl ProviderEventIngestor {
                         error = %err,
                         "failed to ingest provider event"
                     );
+                }
+
+                if orchestrator.is_shutting_down() {
+                    break;
                 }
 
                 if let Some((failed_thread_id, failed_run_id, message, code)) =
@@ -1671,7 +1685,7 @@ pub const MAX_RESTART_RESENDS: u32 = 3;
 pub const MAX_RESTART_RESUME_AGE_SECS: i64 = 300;
 const MAX_AUTO_RESUME_GOAL_ITERATIONS: u32 = 20;
 const RESTART_INTERRUPTED_REASON: &str = "interrupted by server restart";
-const RESTART_CONTINUATION_TEXT: &str = "Note: cgear-server restarted. Review current workspace/git state and continue the interrupted work.";
+const RESTART_CONTINUATION_TEXT: &str = "Note: cgear-server restarted. Continue where you left off. Your last turn was cut short, so a command or other action it started may have finished or may still be running. Before you repeat one that changes state, confirm it did not take effect and is not still running; if you cannot tell, say so instead of repeating it.";
 
 #[derive(Debug, Clone, Copy)]
 enum RecoveryTrigger {
@@ -1766,7 +1780,8 @@ pub struct ProviderRuntimeRecoveryService;
 
 impl ProviderRuntimeRecoveryService {
     /// Startup recovery: reconciles interrupted runtime state and enqueues automatic
-    /// restart continuations for eligible explicit goals and delegated children.
+    /// restart continuations for eligible interrupted threads when
+    /// `continue_threads_after_server_update` is enabled.
     pub async fn recover_on_startup(orchestrator: &Orchestrator) -> Result<RecoverySummary> {
         let mut summary = reconcile_interrupted_state(orchestrator, RecoveryTrigger::Startup)?;
         summary.continued_threads = continue_interrupted_threads_on_startup(orchestrator).await?;
@@ -1997,6 +2012,10 @@ async fn continue_interrupted_threads_on_startup(orchestrator: &Orchestrator) ->
     let candidates: Vec<RestartContinuationCandidate> = {
         let db = orchestrator.db().lock().expect("database mutex poisoned");
         let conn = db.connection();
+        let settings = SettingsStore::get_server_settings(conn)?;
+        if !settings.continue_threads_after_server_update {
+            return Ok(0);
+        }
         let states = ProjectionStore::list_restart_recovery_states(conn)?;
         let mut candidates = Vec::new();
         for state in states {
@@ -2060,9 +2079,6 @@ async fn continue_interrupted_threads_on_startup(orchestrator: &Orchestrator) ->
                 }
                 None => None,
             };
-            if thread.goal.is_none() && delegated_task_id.is_none() {
-                continue;
-            }
             let interrupted_children = ProjectionStore::list_delegated_tasks(conn, &thread.id)?
                 .into_iter()
                 .filter(|task| {
@@ -2124,14 +2140,43 @@ async fn continue_interrupted_threads_on_startup(orchestrator: &Orchestrator) ->
     Ok(continued)
 }
 
+/// Handle used by server shutdown hooks to stop lanes and freeze/abort provider event
+/// ingestion BEFORE Axum drains HTTP/WS connections or provider child processes exit.
+#[derive(Clone)]
+pub struct EffectWorkerShutdownHandle {
+    orchestrator: Orchestrator,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    lane_handles: Arc<AsyncMutex<Vec<JoinHandle<()>>>>,
+    session_manager: ProviderSessionManager,
+}
+
+impl EffectWorkerShutdownHandle {
+    /// Freezes provider event ingestion, stops worker lanes and the limit-recovery loop
+    /// from claiming new work, and aborts active event ingestors so late callbacks cannot
+    /// overwrite active runs before shutdown reconciliation commits.
+    pub async fn prepare_for_shutdown(&self) {
+        self.orchestrator.begin_shutdown();
+        let _ = self.shutdown_tx.send(true);
+        let handles: Vec<JoinHandle<()>> = {
+            let mut guard = self.lane_handles.lock().await;
+            guard.drain(..).collect()
+        };
+        for handle in handles {
+            let _ = handle.await;
+        }
+        self.session_manager.abort_ingestors().await;
+    }
+}
+
 /// Lane-separated outbox executor.
 ///
 /// Runs independent worker loops for `TurnStart`, `Control`, and `Notification` so a
 /// hung turn start never blocks `InterruptTurn`, `RespondRuntimeRequest`, or `CloseSession`.
 /// Within each lane, at most one effect per thread runs at a time to preserve ordering.
 pub struct EffectWorker {
+    orchestrator: Orchestrator,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
-    lane_handles: Vec<JoinHandle<()>>,
+    lane_handles: Arc<AsyncMutex<Vec<JoinHandle<()>>>>,
     session_manager: ProviderSessionManager,
 }
 
@@ -2168,8 +2213,9 @@ impl EffectWorker {
         }));
 
         Self {
+            orchestrator,
             shutdown_tx,
-            lane_handles,
+            lane_handles: Arc::new(AsyncMutex::new(lane_handles)),
             session_manager,
         }
     }
@@ -2178,11 +2224,37 @@ impl EffectWorker {
         &self.session_manager
     }
 
-    pub async fn shutdown(self) {
-        let _ = self.shutdown_tx.send(true);
-        for handle in self.lane_handles {
-            let _ = handle.await;
+    pub fn shutdown_handle(&self) -> EffectWorkerShutdownHandle {
+        EffectWorkerShutdownHandle {
+            orchestrator: self.orchestrator.clone(),
+            shutdown_tx: self.shutdown_tx.clone(),
+            lane_handles: Arc::clone(&self.lane_handles),
+            session_manager: self.session_manager.clone(),
         }
+    }
+
+    /// Freezes provider event ingestion, stops worker lanes, and aborts active event
+    /// ingestors without closing provider child sessions yet.
+    pub async fn prepare_for_shutdown(&self) {
+        self.shutdown_handle().prepare_for_shutdown().await;
+    }
+
+    /// Graceful shutdown in upstream T3 order:
+    /// 1. `prepare_for_shutdown()` (freeze event ingestion, stop lanes, abort ingestors).
+    /// 2. `ProviderRuntimeRecoveryService::recover_on_shutdown()` (commit interrupted state).
+    /// 3. `session_manager.shutdown_all()` (close provider child sessions).
+    pub async fn shutdown_with_recovery(self) -> Result<RecoverySummary> {
+        self.prepare_for_shutdown().await;
+        let summary = ProviderRuntimeRecoveryService::recover_on_shutdown(&self.orchestrator);
+        self.session_manager.shutdown_all().await;
+        summary
+    }
+
+    /// Stops lanes, aborts ingestors, and closes provider sessions without running
+    /// shutdown reconciliation (for callers/tests that invoke recovery separately or
+    /// simulate an ungraceful process termination).
+    pub async fn shutdown(self) {
+        self.prepare_for_shutdown().await;
         self.session_manager.shutdown_all().await;
     }
 }

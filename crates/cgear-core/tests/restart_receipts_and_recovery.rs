@@ -1295,14 +1295,14 @@ async fn explicit_goal_restart_continuation_separate_from_ordinary_threads() {
         .await
         .expect("startup recovery");
     assert_eq!(startup.interrupted_runs, 6);
-    // Eligible: goal_complete_t, goal_iter_t, goal_queued_t (NOT paused, NOT capped).
-    assert_eq!(startup.continued_threads, 3);
+    // Eligible: ordinary_t, goal_complete_t, goal_iter_t, goal_queued_t (NOT paused, NOT capped).
+    assert_eq!(startup.continued_threads, 4);
 
     let adapter2 = Arc::new(RecordingAdapter::new("mock", true, Arc::clone(&state)));
     let worker2 = start_worker_with_adapters(&orch2, vec![("Mock", Arc::clone(&adapter2))]);
 
     wait_until("all eligible threads settled", Duration::from_secs(5), || {
-        orch2.get_thread_shell(&ordinary_t).unwrap().unwrap().status == ThreadStatus::Interrupted
+        orch2.get_thread_shell(&ordinary_t).unwrap().unwrap().status == ThreadStatus::Idle
             && orch2.get_thread_shell(&goal_complete_t).unwrap().unwrap().status == ThreadStatus::Idle
             && orch2.get_thread_shell(&goal_iter_t).unwrap().unwrap().status == ThreadStatus::Idle
             && orch2.get_thread_shell(&goal_queued_t).unwrap().unwrap().status == ThreadStatus::Idle
@@ -1325,10 +1325,14 @@ async fn explicit_goal_restart_continuation_separate_from_ordinary_threads() {
     );
 
     let ord_detail = orch2.get_thread_detail(&ordinary_t).unwrap().unwrap();
-    assert_eq!(ord_detail.runs.len(), 1);
+    assert_eq!(ord_detail.runs.len(), 2);
     assert_eq!(ord_detail.runs[0].status, RunStatus::Interrupted);
+    assert_eq!(ord_detail.runs[1].status, RunStatus::Completed);
     assert!(ord_detail.thread.goal.is_none());
-    assert_eq!(starts_for_thread(&state, &ordinary_t).len(), 1);
+    let ord_starts = starts_for_thread(&state, &ordinary_t);
+    assert_eq!(ord_starts.len(), 2);
+    assert!(ord_starts[1].prompt.contains("Note: cgear-server restarted"));
+    assert!(ord_starts[1].prompt.contains("Before you repeat one that changes state"));
 
     // 2. Goal complete thread: 2 runs, 2 deliveries, prompt includes Active goal, goal Completed.
     let gc_detail = orch2.get_thread_detail(&goal_complete_t).unwrap().unwrap();
@@ -1535,6 +1539,17 @@ async fn disk_reopen_compaction_summary_consumed_once() {
     drop(orch_b1);
 
     let orch_b2 = open_orchestrator(&db_b);
+    {
+        let db = orch_b2.db().lock().unwrap();
+        cgear_core::SettingsStore::save_server_settings(
+            db.connection(),
+            &cgear_contracts::ServerSettings {
+                continue_threads_after_server_update: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
     set_default_script(&state_b, &thread_b, TurnScript::Settle { text: "cont done".to_owned() });
     let startup_b = ProviderRuntimeRecoveryService::recover_on_startup(&orch_b2)
         .await
@@ -1655,6 +1670,17 @@ fn disk_reopen_stops_sessions_and_records_native_resume_handle_behavior() {
         .expect("build gen2 runtime");
     rt2.block_on(async move {
         let orch2 = open_orchestrator(&db_path);
+        {
+            let db = orch2.db().lock().unwrap();
+            cgear_core::SettingsStore::save_server_settings(
+                db.connection(),
+                &cgear_contracts::ServerSettings {
+                    continue_threads_after_server_update: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
         // Before recovery, persisted provider_sessions rows are still non-stopped.
         assert!(
             db_total_count(

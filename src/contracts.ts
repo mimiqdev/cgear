@@ -1791,6 +1791,7 @@ export interface ServerSettings {
   defaultWorkspaceMode: WorkspaceMode;
   autoTitleEnabled: boolean;
   keepAwakeWhileAgentsWork: boolean;
+  continueThreadsAfterServerUpdate: boolean;
   automaticGitFetchInterval: number;
   piBin: string | null;
   codexBin: string | null;
