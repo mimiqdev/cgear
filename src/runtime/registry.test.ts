@@ -797,6 +797,7 @@ test("registry exposes settings, MCP, scheduler, session, invite, and provider r
     defaultRuntimeMode: "full-access",
     defaultWorkspaceMode: "shared",
     autoTitleEnabled: false,
+    keepAwakeWhileAgentsWork: true,
     automaticGitFetchInterval: 30_000,
     piBin: "/usr/bin/pi",
     codexBin: null,

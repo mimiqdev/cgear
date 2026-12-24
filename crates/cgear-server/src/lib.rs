@@ -3,9 +3,11 @@
 pub mod auth;
 mod command_output;
 pub mod e2e;
+pub mod exposure;
 mod vcs_stream;
 pub mod handoff;
 pub mod http_ws;
+pub mod keep_awake;
 pub mod mcp;
 pub mod peer;
 pub mod peer_http;
@@ -22,7 +24,15 @@ pub use auth::{
     default_scopes, exchange_invite, check_session_active, list_sessions, require_scope,
     revoke_session,
 };
+pub use exposure::{
+    TailscaleCache, TailscaleStatus, discover_advertised_endpoints, is_excluded_lan_interface,
+    is_tailscale_ipv4, is_usable_lan_ipv4, parse_tailscale_status_json,
+};
 pub use http_ws::{AppState, build_router, extract_bearer_token};
+pub use keep_awake::{
+    DEFAULT_POLL_INTERVAL, DEFAULT_RELEASE_GRACE, KeepAwake, KeepAwakeConfig,
+    OsSleepInhibitorSpawner, SleepInhibitorGuard, SleepInhibitorSpawner,
+};
 pub use mcp::{McpRunScope, McpSessionRegistry, OrchestratorMcpService};
 pub use pr_watcher::{PrFingerprint, PrWatchRecord, PrWatcher, PrWatcherRunner};
 pub use provider_config::{
@@ -58,12 +68,18 @@ where
     worktree_setup::resume_pending(&state)?;
     let scheduler = TaskScheduler::start(state.orchestrator.clone());
     let pr_watcher = PrWatcherRunner::start(state.orchestrator.clone(), state.pr_watcher.clone());
+    let keep_awake = KeepAwake::start(
+        state.orchestrator.clone(),
+        state.pr_watcher.clone(),
+        state.keep_awake_notify.clone(),
+    );
     let recovery = handoff::recover_handoffs(state.clone());
     let server = axum::serve(listener, build_router(state)).with_graceful_shutdown(shutdown);
     let served = tokio::select! {
         result = async { server.await } => result,
         _ = recovery => unreachable!("handoff recovery loop terminated"),
     };
+    keep_awake.shutdown().await;
     pr_watcher.shutdown().await;
     scheduler.shutdown().await;
     served?;

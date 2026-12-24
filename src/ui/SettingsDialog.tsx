@@ -5,6 +5,7 @@ import { cleanup, colorScheme, computed, effect, Scroll, setColorScheme, signal,
 import { Button, Dialog, Input, Select, Switch, Tab, Tabs } from "nsh/base";
 
 import type {
+  AdvertisedEndpoint,
   AuthorizedSessionInfo,
   CreateInviteResponse,
   EnvironmentId,
@@ -311,6 +312,7 @@ const DEFAULT_SETTINGS: ServerSettings = {
   defaultRuntimeMode: "approval-required",
   defaultWorkspaceMode: "shared",
   autoTitleEnabled: true,
+  keepAwakeWhileAgentsWork: true,
   automaticGitFetchInterval: 30_000,
   piBin: null,
   codexBin: null,
@@ -758,6 +760,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const fetchMs = signal(DEFAULT_SETTINGS.automaticGitFetchInterval);
   const fetchDraft = signal("30");
   const autoTitleEnabled = signal<boolean>(DEFAULT_SETTINGS.autoTitleEnabled);
+  const keepAwakeWhileAgentsWork = signal<boolean>(DEFAULT_SETTINGS.keepAwakeWhileAgentsWork);
   const autoCompactThresholdTokens = signal<number | null>(
     DEFAULT_SETTINGS.autoCompactThresholdTokens ?? null,
   );
@@ -812,6 +815,20 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const mcpError = signal<string | null>(null);
 
   // Environments & Sessions state.
+  const endpoints = signal<AdvertisedEndpoint[]>([]);
+  const endpointsLoading = signal(false);
+  const endpointsError = signal<string | null>(null);
+  const copiedEndpointUrl = signal<string | null>(null);
+  let endpointCopyTimer: ReturnType<typeof setTimeout> | null = null;
+  const resetEndpointCopyStatus = () => {
+    if (endpointCopyTimer !== null) {
+      clearTimeout(endpointCopyTimer);
+      endpointCopyTimer = null;
+    }
+    copiedEndpointUrl.set(null);
+  };
+  cleanup(resetEndpointCopyStatus);
+
   const sessions = signal<AuthorizedSessionInfo[]>([]);
   const sessionsLoading = signal(false);
   const sessionsError = signal<string | null>(null);
@@ -875,6 +892,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
     defaultRuntimeMode.set(loaded.defaultRuntimeMode);
     defaultWorkspaceMode.set(loaded.defaultWorkspaceMode);
     autoTitleEnabled.set(loaded.autoTitleEnabled);
+    keepAwakeWhileAgentsWork.set(loaded.keepAwakeWhileAgentsWork);
     fetchMs.set(loaded.automaticGitFetchInterval);
     fetchDraft.set(String(loaded.automaticGitFetchInterval / 1000));
     autoCompactThresholdTokens.set(loaded.autoCompactThresholdTokens ?? null);
@@ -894,6 +912,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
     providersError.set(null);
     providersSuccess.set(null);
     mcpError.set(null);
+    endpointsError.set(null);
     sessionsError.set(null);
     sessionsSuccess.set(null);
     inviteError.set(null);
@@ -929,6 +948,35 @@ export function SettingsDialog(props: SettingsDialogProps) {
     } finally {
       if (gen === loadGeneration) mcpLoading.set(false);
     }
+  };
+
+  const loadEndpoints = async (envId: EnvironmentId, gen: number) => {
+    endpointsLoading.set(true);
+    endpointsError.set(null);
+    try {
+      const response = await props.registry.fetchAdvertisedEndpoints(envId);
+      if (gen !== loadGeneration) return;
+      endpoints.set(response.endpoints);
+    } catch (error) {
+      if (gen !== loadGeneration) return;
+      endpointsError.set(describeError(error));
+    } finally {
+      if (gen === loadGeneration) endpointsLoading.set(false);
+    }
+  };
+
+  const copyEndpointUrl = async (url: string) => {
+    resetEndpointCopyStatus();
+    try {
+      const ok = await copyTextToClipboard(url);
+      if (ok) copiedEndpointUrl.set(url);
+    } catch {
+      copiedEndpointUrl.set(null);
+    }
+    endpointCopyTimer = setTimeout(() => {
+      endpointCopyTimer = null;
+      copiedEndpointUrl.set(null);
+    }, 1800);
   };
 
   const loadSessions = async (envId: EnvironmentId, gen: number) => {
@@ -967,6 +1015,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
     mcpServers.set([]);
     void loadSettings(envId, gen);
     void loadMcpServers(envId, gen);
+    void loadEndpoints(envId, gen);
     void loadSessions(envId, gen);
     void loadTasks(envId, gen);
   };
@@ -1016,6 +1065,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
     lastLoadKey = key;
     generatedInvite.set(null);
     resetInviteCopyStatus();
+    resetEndpointCopyStatus();
     editingTaskId.set(null);
     inheritanceExpanded.set(false);
     modelInheritanceError.set(null);
@@ -1025,6 +1075,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
       loadGeneration += 1;
       resetFeedback();
       mcpServers.set([]);
+      endpoints.set([]);
       sessions.set([]);
       scheduledTasks.set([]);
       scopedProjectId.set(null);
@@ -1355,6 +1406,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
           defaultRuntimeMode: defaultRuntimeMode(),
           defaultWorkspaceMode: defaultWorkspaceMode(),
           autoTitleEnabled: autoTitleEnabled(),
+          keepAwakeWhileAgentsWork: keepAwakeWhileAgentsWork(),
           automaticGitFetchInterval: fetchMs(),
           autoCompactThresholdTokens: autoCompactThresholdTokens(),
           autoCompactIdleMinutes: autoCompactIdleMinutes(),
@@ -2341,6 +2393,26 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         }
                       />
                       <SettingsRow
+                        targetId="keep-awake"
+                        scope="environment"
+                        showScopeBadge={scopedProject() !== null}
+                        highlighted={highlightedTargetId() === "keep-awake"}
+                        onTargetRef={registerTargetRef}
+                        title="Keep awake while agents work"
+                        description="Stop the computer from going to sleep while agents are working, and let it sleep once they finish. Closing a laptop lid still puts it to sleep."
+                        control={
+                          <SettingsSwitch
+                            checked={keepAwakeWhileAgentsWork()}
+                            onChange={(checked) => {
+                              keepAwakeWhileAgentsWork.set(checked);
+                              saveGeneralDefaults();
+                            }}
+                            accessibilityLabel="Keep awake while agents work"
+                            testID="settings-keep-awake"
+                          />
+                        }
+                      />
+                      <SettingsRow
                         targetId="git-fetch-interval"
                         scope="environment"
                         showScopeBadge={scopedProject() !== null}
@@ -3017,6 +3089,78 @@ export function SettingsDialog(props: SettingsDialogProps) {
                   else={<NoServerNotice onOpenPairing={props.onOpenPairing ? openPairing : undefined} />}
                 >
                   <View class="gap-5">
+                    <TargetAnchor
+                      id="advertised-endpoints"
+                      highlighted={highlightedTargetId() === "advertised-endpoints"}
+                      onTargetRef={registerTargetRef}
+                    >
+                      <SettingsGroup
+                        label={`Advertised Endpoints (${endpoints().length})`}
+                        description="Direct-IP, LAN, and Tailscale addresses advertised by this server."
+                        action={
+                          <UiButton
+                            size="xs"
+                            variant="secondary"
+                            label={endpointsLoading() ? "Refreshing…" : "Refresh"}
+                            busy={endpointsLoading()}
+                            disabled={endpointsLoading()}
+                            onPress={() => {
+                              const envId = activeEnvironmentId();
+                              if (envId !== null) void loadEndpoints(envId, loadGeneration);
+                            }}
+                            testID="settings-endpoints-refresh"
+                          />
+                        }
+                      >
+                        <If when={endpointsError() !== null}>
+                          <View class="border-b border-border/50 px-3.5 py-2.5">
+                            <UiErrorBanner message={endpointsError()} />
+                          </View>
+                        </If>
+                        <If
+                          when={endpoints().length > 0}
+                          else={
+                            <View class="px-3.5 py-3">
+                              <Text class="text-xs text-muted-foreground">
+                                {endpointsLoading()
+                                  ? "Discovering endpoints…"
+                                  : "No advertised endpoints returned by this server."}
+                              </Text>
+                            </View>
+                          }
+                        >
+                          <Each of={endpoints()} key={(ep) => ep.url}>
+                            {(ep) => (
+                              <View class="flex-row items-center justify-between gap-3 border-b border-border/50 px-3.5 py-2.5 last:border-b-0">
+                                <View class="min-w-0 flex-1 gap-0.5">
+                                  <View class="flex-row items-center gap-2">
+                                    <Text class="text-xs font-medium text-foreground">{ep().label}</Text>
+                                    <UiBadge
+                                      label={ep().kind === "tailscale" ? "Tailscale" : ep().kind === "lan" ? "LAN" : "Loopback"}
+                                      tone={ep().kind === "tailscale" ? "info" : ep().kind === "lan" ? "success" : "neutral"}
+                                    />
+                                    <If when={ep().tls}>
+                                      <UiBadge label="TLS" tone="success" />
+                                    </If>
+                                  </View>
+                                  <Text class="font-mono text-xs text-muted-foreground select-text">
+                                    {ep().url}
+                                  </Text>
+                                </View>
+                                <UiButton
+                                  size="xs"
+                                  variant="secondary"
+                                  label={copiedEndpointUrl() === ep().url ? "Copied" : "Copy"}
+                                  onPress={() => void copyEndpointUrl(ep().url)}
+                                  testID={`settings-endpoint-copy-${ep().kind}`}
+                                />
+                              </View>
+                            )}
+                          </Each>
+                        </If>
+                      </SettingsGroup>
+                    </TargetAnchor>
+
                     <TargetAnchor
                       id="invite-generate"
                       highlighted={highlightedTargetId() === "invite-generate"}

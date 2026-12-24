@@ -277,6 +277,9 @@ pub(crate) async fn put_settings(
         require_path_admin(&state, &headers, session.max_runtime_mode)?;
     }
     SettingsStore::save_server_settings(db.connection(), &next).map_err(storage_err)?;
+    if current.keep_awake_while_agents_work != next.keep_awake_while_agents_work {
+        state.keep_awake_notify.notify_one();
+    }
     Ok(Json(next))
 }
 

@@ -19,6 +19,7 @@ futures-util = "0.3"
 getrandom.workspace = true
 hex.workspace = true
 hkdf.workspace = true
+libc.workspace = true
 cgear-contracts.workspace = true
 cgear-core.workspace = true
 cgear-provider-antigravity.workspace = true

@@ -1642,12 +1642,26 @@ export interface RpcError {
   details?: unknown;
 }
 
+export type AdvertisedEndpointKind = "loopback" | "lan" | "tailscale";
+
+export interface AdvertisedEndpoint {
+  url: string;
+  kind: AdvertisedEndpointKind;
+  label: string;
+  tls: boolean;
+}
+
+export interface AdvertisedEndpointsResponse {
+  endpoints: AdvertisedEndpoint[];
+}
+
 // --- settings.rs ---
 
 export interface ServerSettings {
   defaultRuntimeMode: RuntimeMode;
   defaultWorkspaceMode: WorkspaceMode;
   autoTitleEnabled: boolean;
+  keepAwakeWhileAgentsWork: boolean;
   automaticGitFetchInterval: number;
   piBin: string | null;
   codexBin: string | null;
