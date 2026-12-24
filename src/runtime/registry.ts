@@ -1940,23 +1940,23 @@ export class ClientRegistry {
 
   async fetchPullRequestDiscussions(
     environmentId: EnvironmentId, threadId: ThreadId, pr: PullRequestInfo,
-    signal: AbortSignal, after?: string, reviewThreadId?: string,
+    signal: AbortSignal, after?: string, reviewThreadId?: string, linked?: boolean,
   ): Promise<PullRequestDiscussionPage> {
     const connection = this.requireConnection(environmentId);
     return fetchPullRequestDiscussionsHttp(
       buildHttpBaseUrl(targetOf(connection.saved)), connection.saved.token,
-      threadId, pr, signal, after, reviewThreadId,
+      threadId, pr, signal, after, reviewThreadId, linked,
     );
   }
 
   async fetchPullRequestActivity(
     environmentId: EnvironmentId, threadId: ThreadId, pr: PullRequestInfo,
-    kind: PullRequestActivityKind, page: number, signal: AbortSignal,
+    kind: PullRequestActivityKind, page: number, signal: AbortSignal, linked?: boolean,
   ): Promise<PullRequestActivityPage> {
     const connection = this.requireConnection(environmentId);
     return fetchPullRequestActivityHttp(
       buildHttpBaseUrl(targetOf(connection.saved)), connection.saved.token,
-      threadId, pr, kind, page, signal,
+      threadId, pr, kind, page, signal, linked,
     );
   }
 

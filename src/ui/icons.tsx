@@ -62,6 +62,15 @@ export const ICONS = {
   gitMerge: svgDataUri(
     "<circle cx='18' cy='18' r='3'/><circle cx='6' cy='6' r='3'/><path d='M6 21V9a9 9 0 0 0 9 9'/>",
   ),
+  gitCommit: svgDataUri(
+    "<circle cx='12' cy='12' r='3'/><line x1='3' x2='9' y1='12' y2='12'/><line x1='15' x2='21' y1='12' y2='12'/>",
+  ),
+  listFilter: svgDataUri(
+    "<path d='M3 6h18'/><path d='M7 12h10'/><path d='M10 18h4'/>",
+  ),
+  arrowUpDown: svgDataUri(
+    "<path d='m21 16-4 4-4-4'/><path d='M17 20V4'/><path d='m3 8 4-4 4 4'/><path d='M7 4v16'/>",
+  ),
   eye: svgDataUri(
     "<path d='M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0'/><circle cx='12' cy='12' r='3'/>",
   ),
@@ -176,6 +185,11 @@ export const ICONS = {
     "<path d='M15 3h6v6'/><path d='M10 14 21 3'/><path d='M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6'/>",
   ),
   columns: svgDataUri("<rect width='18' height='18' x='3' y='3' rx='2'/><path d='M12 3v18'/>"),
+  rows3: svgDataUri("<rect width='18' height='18' x='3' y='3' rx='2'/><path d='M21 9H3'/><path d='M21 15H3'/>"),
+  pilcrow: svgDataUri("<path d='M13 4v16'/><path d='M17 4v16'/><path d='M19 4H9.5a4.5 4.5 0 0 0 0 9H13'/>"),
+  flaskConicalOff: svgDataUri(
+    "<path d='M10 2v2.343'/><path d='M14 2v6.343'/><path d='m2 2 20 20'/><path d='M20 20a2 2 0 0 1-2 2H6a2 2 0 0 1-1.755-2.96l5.227-9.563'/><path d='M6.453 15H15'/><path d='M8.5 2h7'/>",
+  ),
   wrapText: svgDataUri(
     "<line x1='3' x2='21' y1='6' y2='6'/><path d='M3 12h15a3 3 0 1 1 0 6h-4'/><polyline points='16 16 14 18 16 20'/><line x1='3' x2='10' y1='18' y2='18'/>",
   ),

@@ -2,10 +2,12 @@ import { expect, test } from "nsh/test";
 
 import type { PullRequestDiffFile } from "../contracts";
 import {
+  buildCombinedPatchLineMap,
   buildCombinedPullRequestPatch,
   buildPrDiffTree,
   filterDiffFiles,
   formatDiffFileStatus,
+  isTestChangedFile,
   parseUnifiedPatch,
 } from "./pullRequestDiff";
 
@@ -258,4 +260,38 @@ test("buildPrDiffTree flattens single-child directory chains and sorts directori
     "PullRequestCodeTab.tsx",
     "PullRequestPanel.tsx",
   ]);
+});
+
+test("isTestChangedFile matches T3 test and mock path conventions", () => {
+  expect(isTestChangedFile("src/ui/pullRequestDiff.test.ts")).toBe(true);
+  expect(isTestChangedFile("crates/cgear-server/tests/forge_pull_requests.rs")).toBe(true);
+  expect(isTestChangedFile("src/__mocks__/client.ts")).toBe(true);
+  expect(isTestChangedFile("src/ui/PullRequestPanel.tsx")).toBe(false);
+  expect(isTestChangedFile("src/ui/Mockup.ts")).toBe(false);
+});
+
+test("buildCombinedPatchLineMap tracks cumulative 0-based side indices across multi-file patches", () => {
+  const map = buildCombinedPatchLineMap([
+    {
+      path: "src/a.ts",
+      status: "modified",
+      additions: 1,
+      deletions: 1,
+      patch: "@@ -10,2 +10,2 @@\n keep\n-old\n+new",
+    },
+    {
+      path: "src/b.ts",
+      status: "added",
+      additions: 2,
+      deletions: 0,
+      patch: "@@ -0,0 +1,2 @@\n+first\n+second",
+    },
+  ]);
+
+  expect(map.get("src/a.ts:left:10")).toBe(0);
+  expect(map.get("src/a.ts:left:11")).toBe(1);
+  expect(map.get("src/a.ts:right:10")).toBe(0);
+  expect(map.get("src/a.ts:right:11")).toBe(1);
+  expect(map.get("src/b.ts:right:1")).toBe(2);
+  expect(map.get("src/b.ts:right:2")).toBe(3);
 });

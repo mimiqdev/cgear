@@ -204,10 +204,15 @@ pub fn fetch_pull_request_activity(
     kind: Kind,
     page: u32,
     head_sha: Option<&str>,
+    require_checkout: bool,
 ) -> Result<PullRequestActivityPage> {
     ensure!(number > 0 && page > 0, "Invalid PR number or page");
     let remote = detect_forge_remote(root).context("No supported forge remote")?;
-    let checkout = activity_checkout(root, head, expected_url).ok_or(ActivityTargetChanged)?;
+    let checkout = if require_checkout {
+        Some(activity_checkout(root, head, expected_url).ok_or(ActivityTargetChanged)?)
+    } else {
+        None
+    };
     if kind == Kind::Artifacts {
         ensure!(
             remote.forge == ForgeKind::Github,
@@ -236,7 +241,9 @@ pub fn fetch_pull_request_activity(
             );
             let (entries, has_next) = artifacts(root, &remote.host, &path, sha)?;
             ensure!(
-                activity_checkout(root, head, expected_url).as_ref() == Some(&checkout)
+                checkout
+                    .as_ref()
+                    .is_none_or(|c| activity_checkout(root, head, expected_url).as_ref() == Some(c))
                     && detect_forge_remote(root).as_ref() == Some(&remote),
                 ActivityTargetChanged
             );
@@ -263,7 +270,9 @@ pub fn fetch_pull_request_activity(
         &format!("{endpoint}?page={page}&{limit}={PAGE_SIZE}"),
     )?;
     ensure!(
-        activity_checkout(root, head, expected_url).as_ref() == Some(&checkout)
+        checkout
+            .as_ref()
+            .is_none_or(|c| activity_checkout(root, head, expected_url).as_ref() == Some(c))
             && detect_forge_remote(root).as_ref() == Some(&remote),
         ActivityTargetChanged
     );

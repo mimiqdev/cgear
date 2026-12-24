@@ -32,6 +32,7 @@ export function PullRequestDiscussions(props: {
   pr: PullRequestInfo;
   revision: number;
   disabled?: boolean;
+  linked?: boolean;
 }) {
   const threads = signal<PullRequestReviewThread[]>([]);
   const next = signal<string | null>(null);
@@ -60,7 +61,7 @@ export function PullRequestDiscussions(props: {
     busy.set(true);
     error.set(null);
     try {
-      const page = await props.registry.fetchPullRequestDiscussions(env, id, props.pr, request.signal, after, thread);
+      const page = await props.registry.fetchPullRequestDiscussions(env, id, props.pr, request.signal, after, thread, props.linked);
       if (!valid()) return;
       if (page.kind === "threads" && !thread) {
         threads.set(appendUnique(threads(), page.threads));

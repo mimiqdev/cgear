@@ -1707,6 +1707,7 @@ impl OrchestratorMcpService {
                         &head_branch,
                         None,
                         None,
+                        false,
                     )
                 {
                     out["reviewThreads"] = serde_json::to_value(&threads).unwrap_or(json!([]));
@@ -1726,6 +1727,7 @@ impl OrchestratorMcpService {
                             kind,
                             1,
                             None,
+                            false,
                         ) {
                             let kind_str = match kind {
                                 cgear_contracts::PullRequestActivityKind::Comments => {

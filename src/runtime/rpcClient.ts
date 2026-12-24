@@ -1111,11 +1111,12 @@ export async function fetchVcsStatus(
 
 export async function fetchPullRequestDiscussions(
   baseUrl: string, token: string, threadId: ThreadId, pr: PullRequestInfo,
-  signal: AbortSignal, after?: string, reviewThreadId?: string,
+  signal: AbortSignal, after?: string, reviewThreadId?: string, linked?: boolean,
 ): Promise<PullRequestDiscussionPage> {
   const query = encodeQuery([
     ["number", String(pr.number)], ["url", pr.url], ["headBranch", pr.headBranch],
     ["after", after], ["reviewThreadId", reviewThreadId],
+    ["linked", linked === true ? "true" : undefined],
   ]);
   const payload = await requestJson<unknown>(
     threadApiUrl(baseUrl, threadId, "/pull-request/discussions" + query), getInit(token, signal),
@@ -1125,11 +1126,12 @@ export async function fetchPullRequestDiscussions(
 
 export async function fetchPullRequestActivity(
   baseUrl: string, token: string, threadId: ThreadId, pr: PullRequestInfo,
-  kind: PullRequestActivityKind, page: number, signal: AbortSignal,
+  kind: PullRequestActivityKind, page: number, signal: AbortSignal, linked?: boolean,
 ): Promise<PullRequestActivityPage> {
   const query = encodeQuery([
     ["number", String(pr.number)], ["url", pr.url], ["headBranch", pr.headBranch],
     ["kind", kind], ["page", String(page)], ["headSha", kind === "artifacts" ? pr.headSha : undefined],
+    ["linked", linked === true ? "true" : undefined],
   ]);
   const payload = await requestJson<unknown>(
     threadApiUrl(baseUrl, threadId, "/pull-request/activity" + query), getInit(token, signal),
