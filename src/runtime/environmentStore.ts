@@ -73,7 +73,14 @@ function emptyTerminalBuffer(terminalId: TerminalId): TerminalBuffer {
 
 function upsertById<T>(list: readonly T[], value: T, idOf: (entry: T) => string): T[] {
   const targetId = idOf(value);
-  const index = list.findIndex((entry) => idOf(entry) === targetId);
+  // Scan backwards: active streaming items, runs, and tasks are almost always at the tail.
+  let index = -1;
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    if (idOf(list[i]!) === targetId) {
+      index = i;
+      break;
+    }
+  }
   if (index === -1) return [...list, value];
   const next = list.slice();
   next[index] = value;
@@ -660,38 +667,46 @@ export class EnvironmentStore {
     detail: ThreadDetail,
     msg: Extract<ThreadStreamMessage, { type: "textDelta" }>,
   ): ThreadDetail {
-    const now = new Date().toISOString();
-    const items = detail.items.slice();
-    const index = items.findIndex((item) => item.id === msg.itemId);
+    const existing = detail.items;
+    let index = -1;
+    for (let i = existing.length - 1; i >= 0; i -= 1) {
+      if (existing[i]!.id === msg.itemId) {
+        index = i;
+        break;
+      }
+    }
 
-    if (index === -1) {
-      const base = {
-        id: msg.itemId,
-        threadId: msg.threadId,
-        runId: msg.runId,
-        text: msg.delta,
-        streaming: true,
-        createdAt: now,
-        updatedAt: now,
-      };
-      const item: TurnItem = msg.isReasoning
-        ? { type: "reasoning", ...base }
-        : { type: "assistant_message", ...base };
-      items.push(item);
-    } else {
-      const current = items[index];
+    if (index !== -1) {
+      const current = existing[index];
       if (current !== undefined && (current.type === "assistant_message" || current.type === "reasoning")) {
         if (!current.streaming) return detail;
+        const now = new Date().toISOString();
+        const items = existing.slice();
         items[index] = {
           ...current,
           text: current.text + msg.delta,
           streaming: true,
           updatedAt: now,
         };
+        return { ...detail, items, seq: msg.seq };
       }
+      return { ...detail, seq: msg.seq };
     }
 
-    return { ...detail, items, seq: msg.seq };
+    const now = new Date().toISOString();
+    const base = {
+      id: msg.itemId,
+      threadId: msg.threadId,
+      runId: msg.runId,
+      text: msg.delta,
+      streaming: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const item: TurnItem = msg.isReasoning
+      ? { type: "reasoning", ...base }
+      : { type: "assistant_message", ...base };
+    return { ...detail, items: [...existing, item], seq: msg.seq };
   }
 
   // --- peer links and remote thread cache ---------------------------------

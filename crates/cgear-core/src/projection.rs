@@ -985,13 +985,13 @@ impl ProjectionStore {
                 }
             }
 
-            let item: TurnItem = serde_json::from_str(&row.payload_json)?;
-            let item_bytes = serde_json::to_string(&item)?.len();
+            let item_bytes = row.payload_json.len();
             if !selected.is_empty()
                 && encoded_bytes.saturating_add(item_bytes) > policy.max_encoded_bytes
             {
                 break;
             }
+            let item: TurnItem = serde_json::from_str(&row.payload_json)?;
 
             let (is_user_turn, is_raw_turn) =
                 classify_history_turn_item(&item, row.ordinal, &first_input_ord);
@@ -1075,13 +1075,13 @@ impl ProjectionStore {
             if !selected.is_empty() && selected.len() >= JUMP_THREAD_HISTORY_MAX_ITEMS {
                 break;
             }
-            let item: TurnItem = serde_json::from_str(&row.payload_json)?;
-            let item_bytes = serde_json::to_string(&item)?.len();
+            let item_bytes = row.payload_json.len();
             if !selected.is_empty()
                 && encoded_bytes.saturating_add(item_bytes) > JUMP_THREAD_HISTORY_MAX_ENCODED_BYTES
             {
                 break;
             }
+            let item: TurnItem = serde_json::from_str(&row.payload_json)?;
             let (is_user_turn, _) =
                 classify_history_turn_item(&item, row.ordinal, &first_input_ord);
             if is_user_turn {
@@ -1194,8 +1194,9 @@ impl ProjectionStore {
         let mut encoded_bytes = 0usize;
         let mut user_turn_count = 0usize;
         for row in raw_rows {
+            let item_bytes = row.payload_json.len();
             let item: TurnItem = serde_json::from_str(&row.payload_json)?;
-            encoded_bytes = encoded_bytes.saturating_add(serde_json::to_string(&item)?.len());
+            encoded_bytes = encoded_bytes.saturating_add(item_bytes);
             if classify_history_turn_item(&item, row.ordinal, &first_input_ord).0 {
                 user_turn_count = user_turn_count.saturating_add(1);
             }

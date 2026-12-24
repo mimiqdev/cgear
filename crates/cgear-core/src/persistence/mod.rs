@@ -36,11 +36,16 @@ impl Database {
         if enable_wal {
             conn.pragma_update(None, "journal_mode", "WAL")
                 .context("failed to enable WAL mode")?;
+            conn.pragma_update(None, "synchronous", "NORMAL")
+                .context("failed to set synchronous=NORMAL")?;
+            let _ = conn.pragma_update(None, "mmap_size", 268_435_456i64);
         }
         conn.pragma_update(None, "foreign_keys", "ON")
             .context("failed to enable foreign_keys")?;
         conn.pragma_update(None, "busy_timeout", 5000)
             .context("failed to set busy_timeout")?;
+        let _ = conn.pragma_update(None, "cache_size", -64_000i64);
+        let _ = conn.pragma_update(None, "temp_store", "MEMORY");
         conn.execute_batch(SCHEMA_SQL)
             .context("failed to initialize sqlite schema")?;
         Self::ensure_column(&conn, "runs", "queue_order", "INTEGER")?;
