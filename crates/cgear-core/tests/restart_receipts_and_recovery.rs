@@ -32,7 +32,7 @@ struct TempDbDir {
 
 impl TempDbDir {
     fn new(label: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("cgear-p1-{label}-{}", Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("cgear-restart-{label}-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create isolated temp db dir");
         Self { path: dir }
     }
@@ -54,7 +54,7 @@ fn open_orchestrator(db_path: &PathBuf) -> Orchestrator {
         db,
         OrchestratorConfig {
             host_max_runtime_mode: RuntimeMode::FullAccess,
-            display_name: "phase1-restart-test".to_owned(),
+            display_name: "restart-receipts-test".to_owned(),
             ..Default::default()
         },
     )
@@ -356,8 +356,8 @@ async fn create_project(orch: &Orchestrator, instance_id: &str) -> ProjectId {
         .dispatch(OrchestrationCommand::ProjectCreate {
             command_id: CommandId::generate(),
             project_id: project_id.clone(),
-            title: "Phase1 Restart".to_owned(),
-            workspace_root: "/tmp/cgear-phase1-workspace".to_owned(),
+            title: "Restart Receipts".to_owned(),
+            workspace_root: "/tmp/cgear-restart-workspace".to_owned(),
             default_model_selection: Some(model_selection(instance_id, "mock-model")),
         })
         .await
@@ -761,7 +761,7 @@ async fn resume_queue(orch: &Orchestrator, thread: &ThreadId) {
 }
 
 #[tokio::test]
-async fn ordinary_unfinished_run_crash_vs_stale_shutdown_and_a45_queue_order() {
+async fn ordinary_unfinished_run_crash_vs_stale_shutdown_and_queue_order() {
     // --- A: Crash without recover_on_shutdown, active ordinary run + 2 queued follow-ups ---
     let temp_crash = TempDbDir::new("ordinary-crash");
     let crash_db = temp_crash.db_path();
@@ -1387,9 +1387,9 @@ async fn explicit_goal_restart_continuation_separate_from_ordinary_threads() {
 }
 
 #[tokio::test]
-async fn disk_reopen_a49_compaction_summary_consumed_once() {
+async fn disk_reopen_compaction_summary_consumed_once() {
     // --- A: Compact before reopen, replay compact receipt, then send r2 & r3 ---
-    let temp_a = TempDbDir::new("a49-pending");
+    let temp_a = TempDbDir::new("compaction-pending");
     let db_a = temp_a.db_path();
     let state_a = Arc::new(Mutex::new(AdapterState::default()));
 
@@ -1486,7 +1486,7 @@ async fn disk_reopen_a49_compaction_summary_consumed_once() {
     drop(orch2);
 
     // --- B: r2 startTurn already succeeded in effect_outbox before crash; continuation must NOT re-inject ---
-    let temp_b = TempDbDir::new("a49-delivered");
+    let temp_b = TempDbDir::new("compaction-delivered");
     let db_b = temp_b.db_path();
     let state_b = Arc::new(Mutex::new(AdapterState::default()));
 
@@ -1563,8 +1563,8 @@ async fn disk_reopen_a49_compaction_summary_consumed_once() {
 }
 
 #[test]
-fn disk_reopen_a50_stops_sessions_and_records_native_resume_handle_behavior() {
-    let temp = TempDbDir::new("a50-sessions");
+fn disk_reopen_stops_sessions_and_records_native_resume_handle_behavior() {
+    let temp = TempDbDir::new("resume-sessions");
     let db_path = temp.db_path();
     let state = Arc::new(Mutex::new(AdapterState::default()));
 
@@ -1718,8 +1718,8 @@ fn disk_reopen_a50_stops_sessions_and_records_native_resume_handle_behavior() {
 }
 
 #[test]
-fn disk_reopen_a51_usage_limit_timer_does_not_survive_process_restart() {
-    let temp = TempDbDir::new("a51-restart");
+fn disk_reopen_usage_limit_timer_does_not_survive_process_restart() {
+    let temp = TempDbDir::new("usage-limit-restart");
     let db_path = temp.db_path();
     let state = Arc::new(Mutex::new(AdapterState::default()));
 

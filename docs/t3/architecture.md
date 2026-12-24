@@ -209,7 +209,7 @@ node scripts/inventory-t3.mjs "$T3" --check
 
 ### A45 排队与转引导
 
-活动轮引导只接受文本。若队列项有附件，服务端在取消之前拒绝转引导并保留原队列项。更新 phase2_resilience，验证显式移除附件后才可转引导。客户端也阻止带附件直接引导并提示改用队列。跟随线程选择的持久化仍待共享契约。
+活动轮引导只接受文本。若队列项有附件，服务端在取消之前拒绝转引导并保留原队列项。更新 `queue_history_and_compaction`（原 `phase2_resilience`），验证显式移除附件后才可转引导。客户端也阻止带附件直接引导并提示改用队列。跟随线程选择的持久化仍待共享契约。
 
 上游 `apps/server/src/orchestration-v2/Orchestrator.ts` 的 `queuedRunModelSelection`、`followsThreadSelection` 和 `dispatchSteerIntoRun` 决定交付时用哪个模型。[本地命令处理](../../crates/cgear-core/src/orchestrator.rs)的正常出队走 StartTurn，转引导走 SteerTurn。当前引导效果只传文本与目标标识，[客户端编辑命令](../../src/runtime/registry.ts)只支持文本和附件。
 

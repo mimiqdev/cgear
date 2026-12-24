@@ -19,4 +19,4 @@
 - Static `index.html` must return `Cache-Control: no-cache` so browsers pick up new NSH Web UI bundles after `nsh package`.
 
 ## Limited thread takeover
-Use the two-arrow button in the chat header to open Handoff. For an incoming limited thread, cancel the header confirmation and verify the restriction remains. Confirm takeover in Handoff, then verify the peer form appears and the thread runtime mode is unchanged. Run `node .agents/skills/verify/scripts/drive.mjs --handoff` against the isolated fixture. The two-server return transfer is covered separately by `cargo test --offline -p cgear-server --test peer_handoff_integration -- --test-threads=1`.
+Use the two-arrow button in the chat header to open Handoff. For an incoming limited thread, cancel the header confirmation and verify the restriction remains. Confirm takeover in Handoff, then verify the peer form appears and the thread runtime mode is unchanged. Run `node .agents/skills/verify/scripts/drive.mjs --handoff` against the isolated fixture. The two-server return transfer is covered separately by `cargo test --offline -p cgear-server --test peer_handoff_and_terminals -- --test-threads=1`.

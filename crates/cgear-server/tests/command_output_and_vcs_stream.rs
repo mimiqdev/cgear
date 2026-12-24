@@ -218,7 +218,7 @@ struct TestServer {
 
 impl TestServer {
     async fn start() -> Result<Self> {
-        let temp = TempDir::new("cgear-a47-cmd-out");
+        let temp = TempDir::new("cgear-cmd-out");
         let gate_dir = temp.path().join("gates");
         std::fs::create_dir_all(&gate_dir)?;
         let db_path = temp.path().join("cgear.db");

@@ -341,7 +341,7 @@ test("peerThreadKey prevents delimiter collisions and isolates cache/tombstones 
   expect(store.isPeerLinkRevoked("link-ok")).toBe(false);
 });
 
-test("EnvironmentStore preserves A42 guards on remote peer thread streams", () => {
+test("EnvironmentStore preserves stream sequence guards on remote peer thread streams", () => {
   const store = new EnvironmentStore("env-a");
   store.setPeerLinks([makeLink("link-b", "env-b")]);
 

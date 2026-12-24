@@ -14,7 +14,7 @@
 
 ## Goal and delegation
 
-Run `cargo test --offline -p cgear-core --test restart_continuation_integration goal_ -- --test-threads=1` to check parent settlement with outstanding delegations. While a child can wake the idle parent, the goal stays active without generating another reminder. Silent tasks do not suppress reminders. The API driver alone does not cover this interaction.
+Run `cargo test --offline -p cgear-core --test restart_continuation goal_ -- --test-threads=1` to check parent settlement with outstanding delegations. While a child can wake the idle parent, the goal stays active without generating another reminder. Silent tasks do not suppress reminders. The API driver alone does not cover this interaction.
 
 ## Gotchas
 - Graceful shutdown records interruption state. Only startup enqueues continuations. Check the 300-second interruption age, three consecutive resend limit and active goal iteration limit in `effect_worker.rs` when a thread stays interrupted.

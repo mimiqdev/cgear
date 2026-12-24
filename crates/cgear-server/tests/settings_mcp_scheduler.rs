@@ -261,8 +261,8 @@ async fn create_project(orch: &Orchestrator) -> ProjectId {
         .dispatch(OrchestrationCommand::ProjectCreate {
             command_id: CommandId::generate(),
             project_id: project_id.clone(),
-            title: "P5 Server Project".to_owned(),
-            workspace_root: "/tmp/p5-server-workspace".to_owned(),
+            title: "Settings Server Project".to_owned(),
+            workspace_root: "/tmp/settings-server-workspace".to_owned(),
             default_model_selection: Some(model_selection()),
         })
         .await
@@ -337,15 +337,15 @@ where
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phase5_settings_mcp_scheduler_sessions_and_mcp_tool() {
-    let dir = TempDir::new("cgear-p5-server");
+async fn settings_mcp_scheduler_sessions_and_mcp_tool() {
+    let dir = TempDir::new("cgear-settings-server");
     let db_path = dir.path().join("cgear.db");
     let db = Database::open(&db_path).expect("open db");
     let orchestrator = Orchestrator::new(
         db,
         OrchestratorConfig {
             host_max_runtime_mode: RuntimeMode::FullAccess,
-            display_name: "P5 Server".to_owned(),
+            display_name: "Settings Server".to_owned(),
             ..Default::default()
         },
     );

@@ -294,11 +294,11 @@ async fn mcp_call(
 }
 
 #[tokio::test]
-async fn phase2_workspace_vcs_checkpoint_fs_and_pty() -> Result<()> {
-    let tmp = TempDir::new("cgear-p2-test");
+async fn workspace_vcs_checkpoint_fs_and_pty() -> Result<()> {
+    let tmp = TempDir::new("cgear-workspace-test");
     let repo_dir = tmp.path().join("repo");
     init_git_repo(&repo_dir);
-    let srv = spawn_test_server(&tmp.path().join("server"), "Host-P2").await?;
+    let srv = spawn_test_server(&tmp.path().join("server"), "Host-Workspace").await?;
     let client = PeerHttpClient::default();
 
     let project_id = create_project(&client, &srv, &repo_dir, "Demo").await?;
@@ -981,8 +981,8 @@ async fn phase2_workspace_vcs_checkpoint_fs_and_pty() -> Result<()> {
 }
 
 #[tokio::test]
-async fn phase3_peer_link_fencing_relay_delegation_and_handoff() -> Result<()> {
-    let tmp = TempDir::new("cgear-p3-test");
+async fn peer_link_fencing_relay_delegation_and_handoff() -> Result<()> {
+    let tmp = TempDir::new("cgear-peer-test");
     let repo_a = tmp.path().join("repo-a");
     let repo_b = tmp.path().join("repo-b");
     init_git_repo(&repo_a);
@@ -2053,8 +2053,8 @@ async fn concurrent_workspace_import_reuses_checkout_and_rejects_changed_target(
 }
 
 #[tokio::test]
-async fn phase5_dual_loopback_workspace_handoff_and_failure_boundaries() -> Result<()> {
-    let tmp = TempDir::new("phase5-dual-loopback");
+async fn dual_loopback_workspace_handoff_and_failure_boundaries() -> Result<()> {
+    let tmp = TempDir::new("dual-loopback-handoff");
     let origin = tmp.path().join("origin.git");
     run_git(
         tmp.path(),
@@ -2110,7 +2110,7 @@ async fn phase5_dual_loopback_workspace_handoff_and_failure_boundaries() -> Resu
     let link_id = pair["id"].as_str().unwrap().to_owned();
 
     let (thread_id, wt_a_root) =
-        create_worktree_thread(&client, &srv_a, &project_a, "Phase5 Portable").await?;
+        create_worktree_thread(&client, &srv_a, &project_a, "Portable Workspace").await?;
     let wt_a = PathBuf::from(&wt_a_root);
 
     std::fs::write(wt_a.join("committed.txt"), "unpushed commit from A\n")?;

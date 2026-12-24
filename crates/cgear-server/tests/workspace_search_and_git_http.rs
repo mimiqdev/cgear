@@ -86,8 +86,8 @@ async fn http_request(
 }
 
 #[tokio::test]
-async fn phase3_ergonomics_http_routes() {
-    let temp = TempDir::new("cgear-phase3-it");
+async fn workspace_search_and_git_http_routes() {
+    let temp = TempDir::new("cgear-workspace-http-it");
     let db = Database::open(&temp.path().join("cgear.db")).expect("open db");
     let orchestrator = Orchestrator::new(
         db,
@@ -102,7 +102,7 @@ async fn phase3_ergonomics_http_routes() {
         let mut db = orchestrator.db().lock().expect("db lock");
         create_invite(
             &mut db,
-            Some("phase3-test".to_owned()),
+            Some("workspace-http-test".to_owned()),
             default_scopes(),
             RuntimeMode::FullAccess,
             300,

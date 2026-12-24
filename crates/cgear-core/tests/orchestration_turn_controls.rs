@@ -28,7 +28,7 @@ fn make_orchestrator() -> Orchestrator {
         db,
         OrchestratorConfig {
             host_max_runtime_mode: RuntimeMode::FullAccess,
-            display_name: "wave-o1-test".to_owned(),
+            display_name: "turn-controls-test".to_owned(),
             ..Default::default()
         },
     )
@@ -48,8 +48,8 @@ async fn create_project(orch: &Orchestrator, instance_id: &str) -> ProjectId {
         .dispatch(OrchestrationCommand::ProjectCreate {
             command_id: CommandId::generate(),
             project_id: project_id.clone(),
-            title: "Wave O1".to_owned(),
-            workspace_root: "/tmp/wave-o1".to_owned(),
+            title: "Turn Controls".to_owned(),
+            workspace_root: "/tmp/turn-controls".to_owned(),
             default_model_selection: Some(model_selection(instance_id)),
         })
         .await
@@ -320,7 +320,7 @@ impl ProviderAdapter for MockAdapter {
 }
 
 #[tokio::test]
-async fn item2_parent_run_interrupt_keeps_delegated_children_alive() {
+async fn parent_run_interrupt_keeps_delegated_children_alive() {
     let orch = make_orchestrator();
     let project_id = create_project(&orch, "mock").await;
     let parent_thread = create_thread(&orch, &project_id, "mock", "Parent").await;
@@ -397,7 +397,7 @@ async fn item2_parent_run_interrupt_keeps_delegated_children_alive() {
 }
 
 #[tokio::test]
-async fn item4_steer_failure_and_unsupported_fall_back_to_queued_follow_up() {
+async fn steer_failure_and_unsupported_fall_back_to_queued_follow_up() {
     for (label, supports_steering, steer_error) in [
         ("unsupported_capability", false, None),
         (
@@ -484,7 +484,7 @@ async fn item4_steer_failure_and_unsupported_fall_back_to_queued_follow_up() {
 }
 
 #[tokio::test]
-async fn item5_inline_delegated_completion_and_failure_summary_with_truncation() {
+async fn inline_delegated_completion_and_failure_summary_with_truncation() {
     // Unit-check truncation at 16,000 bytes with UTF-8 safety.
     let big_summary = "é".repeat(10_000); // 20,000 UTF-8 bytes
     let dummy_task = cgear_contracts::DelegatedTaskRecord {
@@ -653,7 +653,7 @@ async fn item5_inline_delegated_completion_and_failure_summary_with_truncation()
 }
 
 #[tokio::test]
-async fn item6_notify_delegated_question_wakes_parent_with_request_details() {
+async fn notify_delegated_question_wakes_parent_with_request_details() {
     let orch = make_orchestrator();
     let mut parent_adapter = MockAdapter::new("mock");
     parent_adapter.auto_settle_summary = Some("ack".to_owned());
@@ -760,7 +760,7 @@ async fn item6_notify_delegated_question_wakes_parent_with_request_details() {
 }
 
 #[tokio::test]
-async fn item7_restart_preserves_queued_user_runs_and_durable_outbox_effects() {
+async fn restart_preserves_queued_user_runs_and_durable_outbox_effects() {
     let orch = make_orchestrator();
     let project_id = create_project(&orch, "mock").await;
     let thread_id = create_thread(&orch, &project_id, "mock", "Restart Durable").await;
@@ -885,7 +885,7 @@ async fn item7_restart_preserves_queued_user_runs_and_durable_outbox_effects() {
 }
 
 #[tokio::test]
-async fn item8_streaming_closes_on_tool_request_and_kind_boundaries() {
+async fn streaming_closes_on_tool_request_and_kind_boundaries() {
     let orch = make_orchestrator();
     let project_id = create_project(&orch, "mock").await;
     let thread_id = create_thread(&orch, &project_id, "mock", "Streaming").await;
@@ -1030,7 +1030,7 @@ async fn item8_streaming_closes_on_tool_request_and_kind_boundaries() {
 }
 
 #[tokio::test]
-async fn item13_turn_settled_and_turn_failed_cancel_stale_pending_requests() {
+async fn turn_settled_and_turn_failed_cancel_stale_pending_requests() {
     for settle_with_failure in [false, true] {
         let orch = make_orchestrator();
         let project_id = create_project(&orch, "mock").await;

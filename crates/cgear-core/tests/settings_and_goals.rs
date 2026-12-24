@@ -16,7 +16,7 @@ fn make_orchestrator() -> Orchestrator {
         db,
         OrchestratorConfig {
             host_max_runtime_mode: RuntimeMode::FullAccess,
-            display_name: "core-p5-test".to_owned(),
+            display_name: "settings-goals-test".to_owned(),
             ..Default::default()
         },
     )
@@ -36,8 +36,8 @@ async fn create_project(orch: &Orchestrator) -> ProjectId {
         .dispatch(OrchestrationCommand::ProjectCreate {
             command_id: CommandId::generate(),
             project_id: project_id.clone(),
-            title: "P5 Project".to_owned(),
-            workspace_root: "/tmp/p5-workspace".to_owned(),
+            title: "Settings & Goals Project".to_owned(),
+            workspace_root: "/tmp/settings-goals-workspace".to_owned(),
             default_model_selection: Some(model_selection()),
         })
         .await

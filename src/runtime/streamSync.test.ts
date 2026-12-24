@@ -83,7 +83,7 @@ function makeNoteItem(threadId: string, id: string, message: string): TurnItem {
   };
 }
 
-test("same-seq duplicate shell snapshot does not regress A22 takeover or resurrect removed thread", () => {
+test("same-seq duplicate shell snapshot does not regress active thread takeover or resurrect removed thread", () => {
   const store = new EnvironmentStore("env-1");
   const fenced = makeThread("t1", {
     updatedAt: "2026-01-01T00:01:00Z",
@@ -129,7 +129,7 @@ test("same-seq duplicate shell snapshot does not regress A22 takeover or resurre
   expect(store2.projects()).toEqual([project]);
 });
 
-test("same-seq duplicate thread snapshot preserves pagination, streaming deltas, and A22 state", () => {
+test("same-seq duplicate thread snapshot preserves pagination, streaming deltas, and active thread takeover state", () => {
   const store = new EnvironmentStore("env-1");
   const fenced = makeThread("t1", {
     updatedAt: "2026-01-01T00:01:00Z",
@@ -258,7 +258,7 @@ test("cross-stream out-of-order updates do not regress thread shell metadata", (
   expect(store2.getThreadDetail("t1")?.thread.title).toBe("v5");
 });
 
-test("pending A22 reconcileThreadShell resists older WS threadUpserted without marking unread", () => {
+test("pending shell reconciliation resists older WS threadUpserted without marking unread", () => {
   const store = new EnvironmentStore("env-1");
   const fenced = makeThread("t1", {
     status: "running",
