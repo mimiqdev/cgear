@@ -143,7 +143,7 @@ type ToolCallItem = Extract<TurnItem, { type: "tool_call" }>;
 type RuntimeRequestItem = Extract<TurnItem, { type: "runtime_request" }>;
 type ErrorItem = Extract<TurnItem, { type: "error" }>;
 type SystemNoteItem = Extract<TurnItem, { type: "system_note" }>;
-type WorkLogItem = ReasoningItem | ToolCallItem;
+export type WorkLogItem = ReasoningItem | ToolCallItem;
 type NonWorkLogItem = Exclude<TurnItem, WorkLogItem>;
 
 type ToolCallCategory = "read" | "search" | "edit" | "command" | "tool";
@@ -317,7 +317,7 @@ function classifyToolCall(item: ToolCallItem): ToolCallCategory {
   return "tool";
 }
 
-function summarizeWorkGroup(entries: readonly WorkLogItem[]): {
+export function summarizeWorkGroup(entries: readonly WorkLogItem[]): {
   summary: string;
   running: boolean;
   hasFailure: boolean;
@@ -3029,13 +3029,6 @@ function WorkGroupView(props: {
           >
             {label()}
           </Text>
-          <If when={!props.group().running && props.group().hasFailure}>
-            <Badge
-              variant="destructive"
-              label="Failed"
-              class="shrink-0 rounded-full px-1.5 py-0 text-[10px]"
-            />
-          </If>
           <UiIcon
             name={props.expanded() ? "chevronDown" : "chevronRight"}
             class="size-3 shrink-0 tint-muted-foreground"

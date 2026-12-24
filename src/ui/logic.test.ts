@@ -1,6 +1,6 @@
 import { expect, test } from "nsh/test";
 
-import type { ProviderModelInfo, ThreadShell } from "../contracts";
+import type { ProviderModelInfo, ThreadShell, TurnItem } from "../contracts";
 import type { SavedEnvironment } from "../runtime";
 import { EnvironmentStore, RpcHttpError } from "../runtime";
 import {
@@ -53,6 +53,7 @@ import {
 } from "./sidebarSnooze";
 import { canSwitchThreadToWorktree } from "./branchToolbarLogic";
 import { canSteerQueuedRun } from "./composerQueue";
+import { summarizeWorkGroup } from "./Timeline";
 
 const iso = "2026-01-01T10:00:00Z";
 
@@ -816,4 +817,57 @@ test("queued run Steer button visibility follows active steering capability and 
       hasAttachments: true,
     }),
   ).toBe(false);
+});
+
+test("workGroupSummary tracks tool failures without altering the group summary", () => {
+  const baseTool = (
+    overrides: Partial<Extract<TurnItem, { type: "tool_call" }>> & { id: string; toolName: string },
+  ): Extract<TurnItem, { type: "tool_call" }> => ({
+    type: "tool_call",
+    threadId: "t1",
+    runId: "r1",
+    status: "completed",
+    input: {},
+    output: null,
+    startedAt: iso,
+    completedAt: iso,
+    updatedAt: iso,
+    ...overrides,
+  });
+
+  const allPassed = summarizeWorkGroup([
+    baseTool({ id: "tc1", toolName: "read", input: { path: "src/a.ts" } }),
+    baseTool({ id: "tc2", toolName: "bash", input: { command: "echo ok" }, exitCode: 0 }),
+  ]);
+  expect(allPassed.running).toBe(false);
+  expect(allPassed.hasFailure).toBe(false);
+  expect(allPassed.summary).toBe("Explored 1 file, ran 1 command");
+
+  const oneFailed = summarizeWorkGroup([
+    baseTool({ id: "tc1", toolName: "read", input: { path: "src/a.ts" } }),
+    baseTool({
+      id: "tc2",
+      toolName: "bash",
+      input: { command: "false" },
+      status: "failed",
+      exitCode: 1,
+    }),
+    baseTool({ id: "tc3", toolName: "read", input: { path: "src/b.ts" } }),
+  ]);
+  expect(oneFailed.running).toBe(false);
+  expect(oneFailed.hasFailure).toBe(true);
+  expect(oneFailed.summary).toBe("Explored 2 files, ran 1 command");
+
+  const nonZeroExitOnly = summarizeWorkGroup([
+    baseTool({
+      id: "tc4",
+      toolName: "bash",
+      input: { command: "grep missing file.txt" },
+      status: "completed",
+      exitCode: 1,
+    }),
+  ]);
+  expect(nonZeroExitOnly.running).toBe(false);
+  expect(nonZeroExitOnly.hasFailure).toBe(true);
+  expect(nonZeroExitOnly.summary).toBe("Ran 1 command");
 });
