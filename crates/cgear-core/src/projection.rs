@@ -4,10 +4,11 @@ use cgear_contracts::{
     CommandReceipt, CommandReceiptStatus, CreationSource, DelegatedTaskId, DelegatedTaskRecord,
     DelegatedTaskWorkState, DelegatedWakePolicy, EffectLane, EnvironmentId, InteractionMode,
     IsoDateTime, LinkOrigin, ModelSelection, OrchestrationEvent, OutboxEffect, ProjectId,
-    ProjectShell, ProviderDriverKind, ProviderInstanceId, RequestId, RunId, RunRecord, RunStatus,
-    RuntimeMode, RuntimeRequest, SessionId, ThreadHandoffRecord, ThreadId, ThreadItemsPage,
-    ThreadLineage, ThreadRelationship, ThreadSearchResult, ThreadShell,
-    ThreadStatus, TurnItem, TurnItemId, WorkspaceBinding,
+    ProjectShell, ProviderDriverKind, ProviderInstanceId, PullRequestInfo, PullRequestLinkSource,
+    PullRequestState, RequestId, RunId, RunRecord, RunStatus, RuntimeMode, RuntimeRequest,
+    SessionId, ThreadHandoffRecord, ThreadId, ThreadItemsPage, ThreadLineage,
+    ThreadPullRequestLink, ThreadPullRequestWatch, ThreadRelationship, ThreadSearchResult,
+    ThreadShell, ThreadStatus, TurnItem, TurnItemId, WorkspaceBinding,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Serialize;
@@ -2173,6 +2174,415 @@ impl ProjectionStore {
             None => Ok(None),
         }
     }
+
+    pub fn get_thread_pull_request(
+        conn: &Connection,
+        thread_id: &ThreadId,
+        host: &str,
+        repository: &str,
+        number: u64,
+    ) -> Result<Option<ThreadPullRequestLink>> {
+        let host_norm = host.trim().to_ascii_lowercase();
+        let repo_norm = repository.trim();
+        let row = conn
+            .query_row(
+                "SELECT thread_id, host, repository, number, url, source, linked_at,
+                        snapshot_json, watch_json, ended_watch_json
+                 FROM thread_pull_requests
+                 WHERE thread_id = ?1
+                   AND LOWER(host) = ?2
+                   AND LOWER(repository) = LOWER(?3)
+                   AND number = ?4",
+                params![thread_id.as_str(), host_norm, repo_norm, number as i64],
+                map_thread_pull_request_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Inserts or updates a linked PR row on a thread.
+    /// Returns `(link, already_linked)`. When inserting fresh or reviving a `stack-dismissed`
+    /// tombstone, `already_linked` is `false`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_thread_pull_request(
+        conn: &Connection,
+        thread_id: &ThreadId,
+        host: &str,
+        repository: &str,
+        number: u64,
+        url: &str,
+        source: PullRequestLinkSource,
+        linked_at: &IsoDateTime,
+        snapshot: Option<&PullRequestInfo>,
+    ) -> Result<(ThreadPullRequestLink, bool)> {
+        let host_norm = host.trim().to_ascii_lowercase();
+        let repo_norm = repository.trim();
+        let snapshot_json = snapshot.map(serde_json::to_string).transpose()?;
+
+        if let Some(existing) =
+            Self::get_thread_pull_request(conn, thread_id, &host_norm, repo_norm, number)?
+        {
+            let already_linked = existing.source != PullRequestLinkSource::StackDismissed;
+            let next_source = if !already_linked {
+                source
+            } else {
+                existing.source
+            };
+            let next_linked_at = if !already_linked {
+                linked_at.as_str()
+            } else {
+                existing.linked_at.as_str()
+            };
+            let next_snapshot_json = snapshot_json.as_deref();
+            conn.execute(
+                "UPDATE thread_pull_requests
+                 SET url = ?5,
+                     source = ?6,
+                     linked_at = ?7,
+                     snapshot_json = COALESCE(?8, snapshot_json)
+                 WHERE thread_id = ?1
+                   AND host = ?2
+                   AND repository = ?3
+                   AND number = ?4",
+                params![
+                    thread_id.as_str(),
+                    existing.host,
+                    existing.repository,
+                    number as i64,
+                    url.trim(),
+                    next_source.as_str(),
+                    next_linked_at,
+                    next_snapshot_json,
+                ],
+            )?;
+            let updated = Self::get_thread_pull_request(
+                conn,
+                thread_id,
+                &existing.host,
+                &existing.repository,
+                number,
+            )?
+            .context("updated thread_pull_requests row missing")?;
+            return Ok((updated, already_linked));
+        }
+
+        conn.execute(
+            "INSERT INTO thread_pull_requests (
+                thread_id, host, repository, number, url, source, linked_at,
+                snapshot_json, watch_json, ended_watch_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL)",
+            params![
+                thread_id.as_str(),
+                host_norm,
+                repo_norm,
+                number as i64,
+                url.trim(),
+                source.as_str(),
+                linked_at.as_str(),
+                snapshot_json,
+            ],
+        )?;
+        let created = Self::get_thread_pull_request(conn, thread_id, &host_norm, repo_norm, number)?
+            .context("inserted thread_pull_requests row missing")?;
+        Ok((created, false))
+    }
+
+    /// Unlinks a PR from a thread. Stack-sourced links are tombstoned as `stack-dismissed`
+    /// so stack sync does not re-link them; all other sources are deleted.
+    /// Returns `true` if a visible link was removed or tombstoned.
+    pub fn unlink_thread_pull_request(
+        conn: &Connection,
+        thread_id: &ThreadId,
+        host: &str,
+        repository: &str,
+        number: u64,
+    ) -> Result<bool> {
+        let Some(existing) =
+            Self::get_thread_pull_request(conn, thread_id, host, repository, number)?
+        else {
+            return Ok(false);
+        };
+        if existing.source == PullRequestLinkSource::StackDismissed {
+            return Ok(false);
+        }
+        if existing.source == PullRequestLinkSource::Stack {
+            conn.execute(
+                "UPDATE thread_pull_requests
+                 SET source = 'stack-dismissed',
+                     watch_json = NULL
+                 WHERE thread_id = ?1
+                   AND host = ?2
+                   AND repository = ?3
+                   AND number = ?4",
+                params![
+                    thread_id.as_str(),
+                    existing.host,
+                    existing.repository,
+                    number as i64,
+                ],
+            )?;
+        } else {
+            conn.execute(
+                "DELETE FROM thread_pull_requests
+                 WHERE thread_id = ?1
+                   AND host = ?2
+                   AND repository = ?3
+                   AND number = ?4",
+                params![
+                    thread_id.as_str(),
+                    existing.host,
+                    existing.repository,
+                    number as i64,
+                ],
+            )?;
+        }
+        Ok(true)
+    }
+
+    /// Unlinks all visible PRs on `thread_id` whose known snapshot state is in `states`.
+    /// PRs without a snapshot stay linked. `Draft` matches `Open` when `states` includes `Open`.
+    pub fn unlink_thread_pull_requests_by_states(
+        conn: &Connection,
+        thread_id: &ThreadId,
+        states: &[PullRequestState],
+    ) -> Result<Vec<ThreadPullRequestLink>> {
+        if states.is_empty() {
+            return Ok(Vec::new());
+        }
+        let all = Self::list_thread_pull_requests(conn, thread_id, None)?;
+        let mut unlinked = Vec::new();
+        for link in all {
+            let Some(ref snap) = link.snapshot else {
+                continue;
+            };
+            if pr_state_matches_filter(snap.state, states)
+                && Self::unlink_thread_pull_request(
+                    conn,
+                    thread_id,
+                    &link.host,
+                    &link.repository,
+                    link.number,
+                )?
+            {
+                unlinked.push(link);
+            }
+        }
+        Ok(unlinked)
+    }
+
+    /// Lists visible (non-dismissed) linked PRs for a thread, optionally filtered by state.
+    /// An empty `states` slice applies no filter. Unknown snapshots default to `Open`.
+    pub fn list_thread_pull_requests(
+        conn: &Connection,
+        thread_id: &ThreadId,
+        states: Option<&[PullRequestState]>,
+    ) -> Result<Vec<ThreadPullRequestLink>> {
+        let mut stmt = conn.prepare(
+            "SELECT thread_id, host, repository, number, url, source, linked_at,
+                    snapshot_json, watch_json, ended_watch_json
+             FROM thread_pull_requests
+             WHERE thread_id = ?1
+               AND source != 'stack-dismissed'
+             ORDER BY linked_at ASC, host ASC, repository ASC, number ASC",
+        )?;
+        let rows = stmt
+            .query_map([thread_id.as_str()], map_thread_pull_request_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let Some(filter) = states.filter(|s| !s.is_empty()) else {
+            return Ok(rows);
+        };
+        Ok(rows
+            .into_iter()
+            .filter(|link| {
+                let state = link
+                    .snapshot
+                    .as_ref()
+                    .map(|snap| snap.state)
+                    .unwrap_or(PullRequestState::Open);
+                pr_state_matches_filter(state, filter)
+            })
+            .collect())
+    }
+
+    /// Lists all active watched PRs belonging to unarchived, unsettled threads.
+    pub fn list_active_watched_pull_requests(
+        conn: &Connection,
+    ) -> Result<Vec<ThreadPullRequestLink>> {
+        let mut stmt = conn.prepare(
+            "SELECT p.thread_id, p.host, p.repository, p.number, p.url, p.source, p.linked_at,
+                    p.snapshot_json, p.watch_json, p.ended_watch_json
+             FROM thread_pull_requests p
+             INNER JOIN threads t ON t.id = p.thread_id
+             LEFT JOIN thread_settlements s ON s.thread_id = p.thread_id
+             WHERE p.watch_json IS NOT NULL
+               AND p.source != 'stack-dismissed'
+               AND t.archived_at IS NULL
+               AND coalesce(s.settled_override, 'active') != 'settled'
+             ORDER BY p.linked_at ASC, p.host ASC, p.repository ASC, p.number ASC",
+        )?;
+        let rows = stmt
+            .query_map([], map_thread_pull_request_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Returns `true` if the thread exists and is neither archived nor settled.
+    pub fn is_thread_watch_eligible(conn: &Connection, thread_id: &ThreadId) -> Result<bool> {
+        let eligible: Option<i64> = conn
+            .query_row(
+                "SELECT 1
+                 FROM threads t
+                 LEFT JOIN thread_settlements s ON s.thread_id = t.id
+                 WHERE t.id = ?1
+                   AND t.archived_at IS NULL
+                   AND coalesce(s.settled_override, 'active') != 'settled'",
+                [thread_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(eligible.is_some())
+    }
+
+    /// Updates watch state for a linked PR.
+    /// `ended_watch`: `None` preserves existing `ended_watch_json`; `Some(value)` overwrites it.
+    /// `snapshot`: `None` preserves existing `snapshot_json`; `Some(value)` overwrites it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_thread_pull_request_watch(
+        conn: &Connection,
+        thread_id: &ThreadId,
+        host: &str,
+        repository: &str,
+        number: u64,
+        watch: Option<&ThreadPullRequestWatch>,
+        ended_watch: Option<Option<&ThreadPullRequestWatch>>,
+        snapshot: Option<&PullRequestInfo>,
+    ) -> Result<bool> {
+        let Some(existing) =
+            Self::get_thread_pull_request(conn, thread_id, host, repository, number)?
+        else {
+            return Ok(false);
+        };
+        let watch_json = watch.map(serde_json::to_string).transpose()?;
+        let snapshot_json = snapshot.map(serde_json::to_string).transpose()?;
+        let changed = match ended_watch {
+            Some(new_ended) => {
+                let ended_json = new_ended.map(serde_json::to_string).transpose()?;
+                conn.execute(
+                    "UPDATE thread_pull_requests
+                     SET watch_json = ?5,
+                         ended_watch_json = ?6,
+                         snapshot_json = COALESCE(?7, snapshot_json)
+                     WHERE thread_id = ?1
+                       AND host = ?2
+                       AND repository = ?3
+                       AND number = ?4",
+                    params![
+                        thread_id.as_str(),
+                        existing.host,
+                        existing.repository,
+                        number as i64,
+                        watch_json,
+                        ended_json,
+                        snapshot_json,
+                    ],
+                )?
+            }
+            None => conn.execute(
+                "UPDATE thread_pull_requests
+                 SET watch_json = ?5,
+                     snapshot_json = COALESCE(?6, snapshot_json)
+                 WHERE thread_id = ?1
+                   AND host = ?2
+                   AND repository = ?3
+                   AND number = ?4",
+                params![
+                    thread_id.as_str(),
+                    existing.host,
+                    existing.repository,
+                    number as i64,
+                    watch_json,
+                    snapshot_json,
+                ],
+            )?,
+        };
+        Ok(changed > 0)
+    }
+
+    /// Updates the stored snapshot (and optionally URL) for a linked PR if it exists.
+    pub fn update_thread_pull_request_snapshot(
+        conn: &Connection,
+        thread_id: &ThreadId,
+        host: &str,
+        repository: &str,
+        number: u64,
+        snapshot: &PullRequestInfo,
+    ) -> Result<bool> {
+        let Some(existing) =
+            Self::get_thread_pull_request(conn, thread_id, host, repository, number)?
+        else {
+            return Ok(false);
+        };
+        let snapshot_json = serde_json::to_string(snapshot)?;
+        let changed = conn.execute(
+            "UPDATE thread_pull_requests
+             SET snapshot_json = ?5,
+                 url = CASE WHEN ?6 != '' THEN ?6 ELSE url END
+             WHERE thread_id = ?1
+               AND host = ?2
+               AND repository = ?3
+               AND number = ?4",
+            params![
+                thread_id.as_str(),
+                existing.host,
+                existing.repository,
+                number as i64,
+                snapshot_json,
+                snapshot.url.trim(),
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+}
+
+fn pr_state_matches_filter(state: PullRequestState, filter: &[PullRequestState]) -> bool {
+    filter.contains(&state)
+        || (state == PullRequestState::Draft && filter.contains(&PullRequestState::Open))
+}
+
+fn map_thread_pull_request_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadPullRequestLink> {
+    let source_raw: String = row.get(5)?;
+    let source = PullRequestLinkSource::parse(&source_raw).ok_or_else(|| {
+        from_sql_err(anyhow::anyhow!(
+            "invalid thread_pull_requests source `{source_raw}`"
+        ))
+    })?;
+    let snapshot: Option<PullRequestInfo> = row
+        .get::<_, Option<String>>(7)?
+        .map(|s| serde_json::from_str(&s))
+        .transpose()
+        .map_err(|e| from_sql_err(e.into()))?;
+    let watch: Option<ThreadPullRequestWatch> = row
+        .get::<_, Option<String>>(8)?
+        .map(|s| serde_json::from_str(&s))
+        .transpose()
+        .map_err(|e| from_sql_err(e.into()))?;
+    let ended_watch: Option<ThreadPullRequestWatch> = row
+        .get::<_, Option<String>>(9)?
+        .map(|s| serde_json::from_str(&s))
+        .transpose()
+        .map_err(|e| from_sql_err(e.into()))?;
+    Ok(ThreadPullRequestLink {
+        thread_id: ThreadId::new(row.get::<_, String>(0)?),
+        host: row.get(1)?,
+        repository: row.get(2)?,
+        number: row.get::<_, i64>(3)?.max(0) as u64,
+        url: row.get(4)?,
+        source,
+        linked_at: IsoDateTime::new(row.get::<_, String>(6)?),
+        snapshot,
+        watch,
+        ended_watch,
+    })
 }
 
 pub fn enum_to_str<T: Serialize>(value: &T) -> Result<String> {

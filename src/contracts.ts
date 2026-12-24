@@ -470,6 +470,44 @@ export interface ThreadPullRequestSnapshot {
   fetchedAt: IsoDateTime;
 }
 
+export type PullRequestLinkSource =
+  | "manual"
+  | "created"
+  | "agent"
+  | "stack"
+  | "stack-dismissed";
+
+export type PullRequestWatchUntil = "checks" | "merged";
+
+export interface ThreadPullRequestWatch {
+  startedAt: IsoDateTime;
+  headSha: string | null;
+  failedChecks: string[];
+  passed: boolean;
+  passedChecks: string[];
+  owedChecks?: string[];
+  remarksThrough: IsoDateTime;
+  remarkIds: string[];
+  conflicting: boolean;
+  wakes: number;
+  checksPending?: boolean;
+  until?: PullRequestWatchUntil;
+  stoppedAt?: IsoDateTime;
+}
+
+export interface ThreadPullRequestLink {
+  threadId: ThreadId;
+  host: string;
+  repository: string;
+  number: number;
+  url: string;
+  source: PullRequestLinkSource;
+  linkedAt: IsoDateTime;
+  snapshot?: PullRequestInfo;
+  watch?: ThreadPullRequestWatch;
+  endedWatch?: ThreadPullRequestWatch;
+}
+
 export interface PullRequestCreateRequest {
   title: string;
   body?: string;

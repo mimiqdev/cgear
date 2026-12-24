@@ -24,7 +24,11 @@ pub use auth::{
 };
 pub use http_ws::{AppState, build_router, extract_bearer_token};
 pub use mcp::{McpRunScope, McpSessionRegistry, OrchestratorMcpService};
-pub use pr_watcher::{PrFingerprint, PrWatchRecord, PrWatcher, PrWatcherRunner};
+pub use pr_watcher::{
+    PULL_REQUEST_WATCH_WAKE_LIMIT, PrWatchChange, PrWatchCheck, PrWatchCheckStatus,
+    PrWatchEvaluation, PrWatchMergeability, PrWatchRemark, PrWatchSnapshot, PrWatcher,
+    PrWatcherRunner, WatchPullRequestOutcome, evaluate_pull_request_watch,
+};
 pub use provider_config::{
     AntigravityLaunchSpec, CodexLaunchSpec, ConfiguredProviderRebuilder, PiLaunchSpec,
     ProviderLaunchSpec,

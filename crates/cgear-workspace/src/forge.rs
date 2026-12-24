@@ -771,7 +771,121 @@ pub fn parse_github_pr_json(repo: &str, value: &Value) -> Result<PullRequestInfo
     })
 }
 
-const GITHUB_PR_VIEW_JSON_FIELDS: &str = "number,title,url,state,isDraft,headRefName,headRefOid,isCrossRepository,headRepository,headRepositoryOwner,baseRefName,reviewDecision,statusCheckRollup,updatedAt,body,author,additions,deletions,changedFiles";
+const GITHUB_PR_VIEW_JSON_FIELDS: &str = "number,title,url,state,isDraft,headRefName,headRefOid,isCrossRepository,headRepository,headRepositoryOwner,baseRefName,reviewDecision,statusCheckRollup,updatedAt,body,author,additions,deletions,changedFiles,mergeable";
+
+/// Raw mergeability returned by `gh pr view --json mergeable`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullRequestMergeableState {
+    Mergeable,
+    Conflicting,
+    Unknown,
+}
+
+/// Parses a GitHub/Forgejo mergeability field into a normalized state.
+pub fn parse_pr_mergeable_state(raw: Option<&str>) -> PullRequestMergeableState {
+    match raw
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "MERGEABLE" | "CLEAN" => PullRequestMergeableState::Mergeable,
+        "CONFLICTING" | "DIRTY" => PullRequestMergeableState::Conflicting,
+        _ => PullRequestMergeableState::Unknown,
+    }
+}
+
+/// Lightweight watch read combining `PullRequestInfo`, mergeability, and optional merged metadata.
+#[derive(Debug, Clone)]
+pub struct PullRequestWatchRead {
+    pub info: PullRequestInfo,
+    pub mergeable: PullRequestMergeableState,
+    pub merge_commit_sha: Option<String>,
+    pub merged_by: Option<String>,
+}
+
+/// Fetches a PR by URL or number for watch polling, preserving mergeability when reported.
+pub fn fetch_pull_request_for_watch(
+    root: &Path,
+    reference: &str,
+) -> Result<PullRequestWatchRead> {
+    let remote = require_forge_remote(root)?;
+    let number = if let Ok(parsed) = forge_lookup::parse_pull_request_url(reference) {
+        parsed.number
+    } else {
+        reference
+            .trim()
+            .trim_start_matches('#')
+            .parse::<u64>()
+            .context("invalid PR reference for watch")?
+    };
+    match remote.forge {
+        ForgeKind::Github => {
+            let num_str = number.to_string();
+            let (ok, stdout, stderr) = run_gh(
+                root,
+                &[
+                    "pr",
+                    "view",
+                    &num_str,
+                    "--json",
+                    "number,title,url,state,isDraft,headRefName,headRefOid,isCrossRepository,headRepository,headRepositoryOwner,baseRefName,reviewDecision,statusCheckRollup,updatedAt,body,author,additions,deletions,changedFiles,mergeable,mergeCommit,mergedBy",
+                ],
+            )?;
+            if !ok {
+                bail!("gh pr view #{number} failed: {}", stderr.trim());
+            }
+            let value: Value = serde_json::from_str(&stdout)
+                .context("invalid JSON from gh pr view for watch")?;
+            let info = parse_github_pr_json(&remote.slug(), &value)?;
+            let mergeable =
+                parse_pr_mergeable_state(value.get("mergeable").and_then(Value::as_str));
+            let merge_commit_sha = value
+                .pointer("/mergeCommit/oid")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let merged_by = value
+                .pointer("/mergedBy/login")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            Ok(PullRequestWatchRead {
+                info,
+                mergeable,
+                merge_commit_sha,
+                merged_by,
+            })
+        }
+        ForgeKind::Forgejo => {
+            let url = format!(
+                "{}/repos/{}/{}/pulls/{number}",
+                remote.api_base(),
+                remote.owner,
+                remote.repo
+            );
+            let pr = run_curl_json("GET", &url, forgejo_token().as_deref(), None)?;
+            let info = parse_forgejo_pr(&remote, &pr, "")?;
+            let mergeable = match pr.get("mergeable").and_then(Value::as_bool) {
+                Some(true) => PullRequestMergeableState::Mergeable,
+                Some(false) => PullRequestMergeableState::Conflicting,
+                None => PullRequestMergeableState::Unknown,
+            };
+            let merge_commit_sha = pr
+                .get("merge_commit_sha")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let merged_by = pr
+                .pointer("/merged_by/login")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            Ok(PullRequestWatchRead {
+                info,
+                mergeable,
+                merge_commit_sha,
+                merged_by,
+            })
+        }
+    }
+}
 
 fn fetch_github_pr(
     root: &Path,
@@ -2045,4 +2159,7 @@ pub use discussions::fetch_pull_request_discussions;
 
 #[path = "forge_lookup.rs"]
 mod forge_lookup;
-pub use forge_lookup::resolve_pull_request;
+pub use forge_lookup::{
+    ParsedPullRequestTarget, parse_pull_request_url, resolve_pull_request,
+    resolve_pull_request_target,
+};

@@ -1085,6 +1085,92 @@ pub struct ThreadPullRequestSnapshot {
     pub fetched_at: IsoDateTime,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PullRequestLinkSource {
+    Manual,
+    Created,
+    Agent,
+    Stack,
+    StackDismissed,
+}
+
+impl PullRequestLinkSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Created => "created",
+            Self::Agent => "agent",
+            Self::Stack => "stack",
+            Self::StackDismissed => "stack-dismissed",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "manual" => Some(Self::Manual),
+            "created" => Some(Self::Created),
+            "agent" => Some(Self::Agent),
+            "stack" => Some(Self::Stack),
+            "stack-dismissed" => Some(Self::StackDismissed),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PullRequestWatchUntil {
+    Checks,
+    Merged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadPullRequestWatch {
+    pub started_at: IsoDateTime,
+    pub head_sha: Option<String>,
+    #[serde(default)]
+    pub failed_checks: Vec<String>,
+    #[serde(default)]
+    pub passed: bool,
+    #[serde(default)]
+    pub passed_checks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owed_checks: Vec<String>,
+    pub remarks_through: IsoDateTime,
+    #[serde(default)]
+    pub remark_ids: Vec<String>,
+    #[serde(default)]
+    pub conflicting: bool,
+    #[serde(default)]
+    pub wakes: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_pending: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<PullRequestWatchUntil>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_at: Option<IsoDateTime>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadPullRequestLink {
+    pub thread_id: ThreadId,
+    pub host: String,
+    pub repository: String,
+    pub number: u64,
+    pub url: String,
+    pub source: PullRequestLinkSource,
+    pub linked_at: IsoDateTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<PullRequestInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<ThreadPullRequestWatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_watch: Option<ThreadPullRequestWatch>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PullRequestCreateRequest {

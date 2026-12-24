@@ -497,3 +497,21 @@ CREATE TABLE IF NOT EXISTS thread_imports (
     continuation_run_id TEXT,
     UNIQUE(source_environment, source_thread, handoff_id)
 );
+
+CREATE TABLE IF NOT EXISTS thread_pull_requests (
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    host TEXT NOT NULL,
+    repository TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    url TEXT NOT NULL,
+    source TEXT NOT NULL CHECK (source IN ('manual', 'created', 'agent', 'stack', 'stack-dismissed')),
+    linked_at TEXT NOT NULL,
+    snapshot_json TEXT,
+    watch_json TEXT,
+    ended_watch_json TEXT,
+    PRIMARY KEY (thread_id, host, repository, number)
+);
+
+CREATE INDEX IF NOT EXISTS idx_thread_pull_requests_active_watch
+    ON thread_pull_requests(thread_id)
+    WHERE watch_json IS NOT NULL;

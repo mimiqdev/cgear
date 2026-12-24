@@ -203,6 +203,54 @@ const TOOL_SPECS: &[ToolSpec] = &[
         search_aliases: &["pr", "github", "forgejo", "forge"],
     },
     ToolSpec {
+        name: "pull_request_read",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["pr", "github", "forgejo", "forge", "diff", "checks", "comments"],
+    },
+    ToolSpec {
+        name: "link_pull_request",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["pr", "github", "forgejo", "forge", "link"],
+    },
+    ToolSpec {
+        name: "link_pull_requests",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["pr", "github", "forgejo", "forge", "link"],
+    },
+    ToolSpec {
+        name: "unlink_pull_request",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["pr", "github", "forgejo", "forge", "unlink"],
+    },
+    ToolSpec {
+        name: "unlink_pull_requests",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["pr", "github", "forgejo", "forge", "unlink"],
+    },
+    ToolSpec {
+        name: "list_thread_pull_requests",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["pr", "github", "forgejo", "forge", "list"],
+    },
+    ToolSpec {
         name: "ci_logs",
         exposure: ToolExposure::Deferred,
         requires_mcp_instance: true,
@@ -224,7 +272,15 @@ const TOOL_SPECS: &[ToolSpec] = &[
         requires_mcp_instance: true,
         is_meta: false,
         hidden_from_subagents: true,
-        search_aliases: &["pr", "github", "forgejo", "forge"],
+        search_aliases: &["pr", "github", "forgejo", "forge", "watch"],
+    },
+    ToolSpec {
+        name: "unwatch_pull_request",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: true,
+        search_aliases: &["pr", "github", "forgejo", "forge", "unwatch", "watch"],
     },
 ];
 
@@ -328,9 +384,16 @@ pub const DEFERRED_TOOL_NAMES: &[&str] = &[
     "cgear_pending_request_respond",
     "schedule_task",
     "pull_request_create",
+    "pull_request_read",
+    "link_pull_request",
+    "link_pull_requests",
+    "unlink_pull_request",
+    "unlink_pull_requests",
+    "list_thread_pull_requests",
     "ci_logs",
     "ci_rerun",
     "watch_pull_request",
+    "unwatch_pull_request",
 ];
 
 /// Every callable MCP tool name, eager and deferred.
@@ -352,9 +415,16 @@ pub const TOOL_NAMES: &[&str] = &[
     "cgear_pending_request_respond",
     "schedule_task",
     "pull_request_create",
+    "pull_request_read",
+    "link_pull_request",
+    "link_pull_requests",
+    "unlink_pull_request",
+    "unlink_pull_requests",
+    "list_thread_pull_requests",
     "ci_logs",
     "ci_rerun",
     "watch_pull_request",
+    "unwatch_pull_request",
 ];
 
 /// Builds the loopback endpoint injected into provider sessions.
@@ -715,9 +785,16 @@ impl OrchestratorMcpService {
             "cgear_pending_request_respond" => self.pending_request_respond(args).await,
             "schedule_task" => self.schedule_task(args).await,
             "pull_request_create" => self.pull_request_create(args).await,
+            "pull_request_read" => self.pull_request_read(args).await,
+            "link_pull_request" => self.link_pull_request(args),
+            "link_pull_requests" => self.link_pull_requests(args),
+            "unlink_pull_request" => self.unlink_pull_request(args),
+            "unlink_pull_requests" => self.unlink_pull_requests(args),
+            "list_thread_pull_requests" => self.list_thread_pull_requests(args),
             "ci_logs" => self.ci_logs(args).await,
             "ci_rerun" => self.ci_rerun(args).await,
             "watch_pull_request" => self.watch_pull_request(args).await,
+            "unwatch_pull_request" => self.unwatch_pull_request(args),
             other => Err(McpToolError::new(
                 "unknown_tool",
                 format!("Unknown tool: {other}"),
@@ -786,7 +863,568 @@ impl OrchestratorMcpService {
         .map_err(|e| McpToolError::internal(e.to_string()))?
         .map_err(|e| McpToolError::new("forge_error", e.to_string()))?;
         self.pr_watcher.invalidate_workspace(&root);
+        // Auto-link newly created PR to the calling thread with source="created".
+        let target = cgear_workspace::forge::parse_pull_request_url(&pr.url).ok();
+        let (host, repo, number, url) = match target {
+            Some(t) => (t.host, t.repository, t.number, t.url),
+            None => {
+                let detected_host = cgear_workspace::forge::detect_forge_remote(&root)
+                    .map(|r| r.host.to_ascii_lowercase())
+                    .unwrap_or_else(|| match pr.forge {
+                        cgear_contracts::ForgeKind::Github => "github.com".to_owned(),
+                        cgear_contracts::ForgeKind::Forgejo => "codeberg.org".to_owned(),
+                    });
+                (detected_host, pr.repo.clone(), pr.number, pr.url.clone())
+            }
+        };
+        if number > 0 && !url.trim().is_empty() {
+            let now = IsoDateTime::now();
+            if let Ok(db) = self.orchestrator.db().lock() {
+                let _ = ProjectionStore::upsert_thread_pull_request(
+                    db.connection(),
+                    &thread_id,
+                    &host,
+                    &repo,
+                    number,
+                    &url,
+                    cgear_contracts::PullRequestLinkSource::Created,
+                    &now,
+                    Some(&pr),
+                );
+            }
+        }
         serde_json::to_value(&pr).map_err(|e| McpToolError::internal(e.to_string()))
+    }
+
+    fn resolve_pr_target_for_mcp(
+        &self,
+        args: &Value,
+        root: Option<&str>,
+    ) -> Result<cgear_workspace::forge::ParsedPullRequestTarget, McpToolError> {
+        let url = optional_str(args, &["url"])?;
+        let repository = optional_str(args, &["repository", "repo"])?;
+        let number = optional_u64(args, &["number"])?;
+        let host = optional_str(args, &["host"])?;
+        cgear_workspace::forge::resolve_pull_request_target(
+            root.map(std::path::Path::new),
+            url.as_deref(),
+            repository.as_deref(),
+            number,
+            host.as_deref(),
+        )
+        .map_err(|e| McpToolError::invalid(e.to_string()))
+    }
+
+    fn link_pull_request(&self, args: &Value) -> Result<Value, McpToolError> {
+        let thread_id = optional_str(args, &["threadId", "thread_id"])?
+            .map(ThreadId::new)
+            .unwrap_or_else(|| self.scope.parent_thread_id.clone());
+        self.ensure_thread_accessible(&thread_id)?;
+        let root = self.resolve_workspace_root_for_mcp(&thread_id).ok();
+        let target = self.resolve_pr_target_for_mcp(args, root.as_deref())?;
+        let now = IsoDateTime::now();
+        let already_linked = {
+            let db = self
+                .orchestrator
+                .db()
+                .lock()
+                .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+            let (_, already) = ProjectionStore::upsert_thread_pull_request(
+                db.connection(),
+                &thread_id,
+                &target.host,
+                &target.repository,
+                target.number,
+                &target.url,
+                cgear_contracts::PullRequestLinkSource::Agent,
+                &now,
+                None,
+            )
+            .map_err(|e| McpToolError::internal(e.to_string()))?;
+            already
+        };
+        Ok(json!({
+            "host": target.host,
+            "repository": target.repository,
+            "number": target.number,
+            "url": target.url,
+            "alreadyLinked": already_linked,
+        }))
+    }
+
+    fn link_pull_requests(&self, args: &Value) -> Result<Value, McpToolError> {
+        let thread_id = optional_str(args, &["threadId", "thread_id"])?
+            .map(ThreadId::new)
+            .unwrap_or_else(|| self.scope.parent_thread_id.clone());
+        self.ensure_thread_accessible(&thread_id)?;
+        let urls = optional_str_array(args, &["urls"])?
+            .filter(|u| !u.is_empty())
+            .ok_or_else(|| McpToolError::invalid("Argument `urls` must be a non-empty array."))?;
+
+        let mut targets: Vec<cgear_workspace::forge::ParsedPullRequestTarget> = Vec::new();
+        let mut invalid_urls: Vec<String> = Vec::new();
+        for raw in urls {
+            match cgear_workspace::forge::parse_pull_request_url(&raw) {
+                Ok(parsed) => {
+                    if !targets.iter().any(|seen| {
+                        seen.host.eq_ignore_ascii_case(&parsed.host)
+                            && seen.repository.eq_ignore_ascii_case(&parsed.repository)
+                            && seen.number == parsed.number
+                    }) {
+                        targets.push(parsed);
+                    }
+                }
+                Err(_) => invalid_urls.push(raw),
+            }
+        }
+
+        let now = IsoDateTime::now();
+        let mut fresh: Vec<cgear_workspace::forge::ParsedPullRequestTarget> = Vec::new();
+        let mut already: Vec<cgear_workspace::forge::ParsedPullRequestTarget> = Vec::new();
+        {
+            let db = self
+                .orchestrator
+                .db()
+                .lock()
+                .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+            for target in &targets {
+                let (_, was_linked) = ProjectionStore::upsert_thread_pull_request(
+                    db.connection(),
+                    &thread_id,
+                    &target.host,
+                    &target.repository,
+                    target.number,
+                    &target.url,
+                    cgear_contracts::PullRequestLinkSource::Agent,
+                    &now,
+                    None,
+                )
+                .map_err(|e| McpToolError::internal(e.to_string()))?;
+                if was_linked {
+                    already.push(target.clone());
+                } else {
+                    fresh.push(target.clone());
+                }
+            }
+        }
+
+        let group_by_repo = |items: &[cgear_workspace::forge::ParsedPullRequestTarget]| -> Vec<Value> {
+            let mut groups: BTreeMap<(String, String), Vec<u64>> = BTreeMap::new();
+            for item in items {
+                groups
+                    .entry((item.host.clone(), item.repository.clone()))
+                    .or_default()
+                    .push(item.number);
+            }
+            groups
+                .into_iter()
+                .map(|((host, repository), numbers)| {
+                    json!({ "host": host, "repository": repository, "numbers": numbers })
+                })
+                .collect()
+        };
+
+        let mut out = json!({
+            "linked": group_by_repo(&fresh),
+            "alreadyLinked": group_by_repo(&already),
+            "linkedCount": targets.len(),
+        });
+        if !invalid_urls.is_empty() {
+            out["invalidUrls"] = json!(invalid_urls);
+        }
+        Ok(out)
+    }
+
+    fn unlink_pull_request(&self, args: &Value) -> Result<Value, McpToolError> {
+        let thread_id = optional_str(args, &["threadId", "thread_id"])?
+            .map(ThreadId::new)
+            .unwrap_or_else(|| self.scope.parent_thread_id.clone());
+        self.ensure_thread_accessible(&thread_id)?;
+        let root = self.resolve_workspace_root_for_mcp(&thread_id).ok();
+        let target = self.resolve_pr_target_for_mcp(args, root.as_deref())?;
+        let was_linked = {
+            let db = self
+                .orchestrator
+                .db()
+                .lock()
+                .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+            ProjectionStore::unlink_thread_pull_request(
+                db.connection(),
+                &thread_id,
+                &target.host,
+                &target.repository,
+                target.number,
+            )
+            .map_err(|e| McpToolError::internal(e.to_string()))?
+        };
+        Ok(json!({
+            "host": target.host,
+            "repository": target.repository,
+            "number": target.number,
+            "wasLinked": was_linked,
+        }))
+    }
+
+    fn unlink_pull_requests(&self, args: &Value) -> Result<Value, McpToolError> {
+        let thread_id = optional_str(args, &["threadId", "thread_id"])?
+            .map(ThreadId::new)
+            .unwrap_or_else(|| self.scope.parent_thread_id.clone());
+        self.ensure_thread_accessible(&thread_id)?;
+        let raw_states = optional_str_array(args, &["states"])?
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| McpToolError::invalid("Argument `states` must be a non-empty array."))?;
+        let states = parse_pr_states_filter(&raw_states)?;
+
+        let (unlinked_rows, remaining) = {
+            let db = self
+                .orchestrator
+                .db()
+                .lock()
+                .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+            let unlinked = ProjectionStore::unlink_thread_pull_requests_by_states(
+                db.connection(),
+                &thread_id,
+                &states,
+            )
+            .map_err(|e| McpToolError::internal(e.to_string()))?;
+            let left = ProjectionStore::list_thread_pull_requests(db.connection(), &thread_id, None)
+                .map_err(|e| McpToolError::internal(e.to_string()))?
+                .len();
+            (unlinked, left)
+        };
+
+        let mut groups: BTreeMap<(String, String, String), Vec<u64>> = BTreeMap::new();
+        for link in &unlinked_rows {
+            let state_str = link
+                .snapshot
+                .as_ref()
+                .map(|s| match s.state {
+                    cgear_contracts::PullRequestState::Merged => "merged",
+                    cgear_contracts::PullRequestState::Closed => "closed",
+                    cgear_contracts::PullRequestState::Open
+                    | cgear_contracts::PullRequestState::Draft => "open",
+                })
+                .unwrap_or("open")
+                .to_owned();
+            groups
+                .entry((link.host.clone(), link.repository.clone(), state_str))
+                .or_default()
+                .push(link.number);
+        }
+        let unlinked_json: Vec<Value> = groups
+            .into_iter()
+            .map(|((host, repository, state), numbers)| {
+                json!({
+                    "host": host,
+                    "repository": repository,
+                    "state": state,
+                    "numbers": numbers,
+                })
+            })
+            .collect();
+
+        Ok(json!({
+            "unlinked": unlinked_json,
+            "unlinkedCount": unlinked_rows.len(),
+            "remaining": remaining,
+        }))
+    }
+
+    fn list_thread_pull_requests(&self, args: &Value) -> Result<Value, McpToolError> {
+        let thread_id = optional_str(args, &["threadId", "thread_id"])?
+            .map(ThreadId::new)
+            .unwrap_or_else(|| self.scope.parent_thread_id.clone());
+        self.ensure_thread_in_project(&thread_id)?;
+        let states = match optional_str_array(args, &["states"])? {
+            Some(raw) if !raw.is_empty() => Some(parse_pr_states_filter(&raw)?),
+            _ => None,
+        };
+        let rows = {
+            let db = self
+                .orchestrator
+                .db()
+                .lock()
+                .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+            ProjectionStore::list_thread_pull_requests(
+                db.connection(),
+                &thread_id,
+                states.as_deref(),
+            )
+            .map_err(|e| McpToolError::internal(e.to_string()))?
+        };
+        let pull_requests: Vec<Value> = rows
+            .into_iter()
+            .map(|link| {
+                let state = link.snapshot.as_ref().map(|s| match s.state {
+                    cgear_contracts::PullRequestState::Merged => "merged",
+                    cgear_contracts::PullRequestState::Closed => "closed",
+                    cgear_contracts::PullRequestState::Draft => "draft",
+                    cgear_contracts::PullRequestState::Open => "open",
+                });
+                let is_draft = link
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.state == cgear_contracts::PullRequestState::Draft);
+                json!({
+                    "host": link.host,
+                    "repository": link.repository,
+                    "number": link.number,
+                    "url": link.url,
+                    "source": link.source.as_str(),
+                    "watching": link.watch.is_some(),
+                    "state": state,
+                    "title": link.snapshot.as_ref().map(|s| s.title.as_str()),
+                    "headBranch": link.snapshot.as_ref().map(|s| s.head_branch.as_str()),
+                    "baseBranch": link.snapshot.as_ref().map(|s| s.base_branch.as_str()),
+                    "isDraft": is_draft,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "pullRequests": pull_requests,
+            "chains": [],
+            "nextCursor": Value::Null,
+        }))
+    }
+
+    async fn pull_request_read(&self, args: &Value) -> Result<Value, McpToolError> {
+        let thread_id = optional_str(args, &["threadId", "thread_id"])?
+            .map(ThreadId::new)
+            .unwrap_or_else(|| self.scope.parent_thread_id.clone());
+        self.ensure_thread_in_project(&thread_id)?;
+        let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
+        let include = optional_str_array(args, &["include"])?.unwrap_or_default();
+        let wants = |name: &str| include.iter().any(|s| s.eq_ignore_ascii_case(name));
+
+        let url = optional_str(args, &["url"])?;
+        let repository = optional_str(args, &["repository", "repo"])?;
+        let number = optional_u64(args, &["number"])?;
+        let host = optional_str(args, &["host"])?;
+
+        let explicit_target = if url.is_some() || repository.is_some() || number.is_some() {
+            if url.is_none()
+                && repository.is_none()
+                && let Some(num) = number
+            {
+                let linked_match = self.orchestrator.db().lock().ok().and_then(|db| {
+                    ProjectionStore::list_thread_pull_requests(db.connection(), &thread_id, None)
+                        .ok()?
+                        .into_iter()
+                        .find(|l| l.number == num)
+                });
+                if let Some(link) = linked_match {
+                    Some(cgear_workspace::forge::ParsedPullRequestTarget {
+                        host: link.host,
+                        repository: link.repository,
+                        number: link.number,
+                        url: link.url,
+                    })
+                } else {
+                    Some(self.resolve_pr_target_for_mcp(args, Some(&root))?)
+                }
+            } else {
+                Some(self.resolve_pr_target_for_mcp(args, Some(&root))?)
+            }
+        } else {
+            None
+        };
+
+        let root_for_call = root.clone();
+        let target_for_call = explicit_target.clone();
+        let (target, watch_read) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let path = std::path::Path::new(&root_for_call);
+            if let Some(t) = target_for_call {
+                let read = cgear_workspace::forge::fetch_pull_request_for_watch(path, &t.url)?;
+                Ok((t, read))
+            } else {
+                let snap = cgear_workspace::forge::get_branch_pull_request(path, None);
+                if let Some(err) = snap.error {
+                    anyhow::bail!("{err}");
+                }
+                let pr = snap.pull_request.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "This thread's branch has no known PR. Pass number/url, or open one with pull_request_create."
+                    )
+                })?;
+                let t = cgear_workspace::forge::parse_pull_request_url(&pr.url).unwrap_or_else(|_| {
+                    let h = cgear_workspace::forge::detect_forge_remote(path)
+                        .map(|r| r.host.to_ascii_lowercase())
+                        .unwrap_or_else(|| "github.com".to_owned());
+                    cgear_workspace::forge::ParsedPullRequestTarget {
+                        host: h,
+                        repository: pr.repo.clone(),
+                        number: pr.number,
+                        url: pr.url.clone(),
+                    }
+                });
+                let read = cgear_workspace::forge::fetch_pull_request_for_watch(path, &t.url)
+                    .unwrap_or(cgear_workspace::forge::PullRequestWatchRead {
+                        info: pr,
+                        mergeable: cgear_workspace::forge::PullRequestMergeableState::Unknown,
+                        merge_commit_sha: None,
+                        merged_by: None,
+                    });
+                Ok((t, read))
+            }
+        })
+        .await
+        .map_err(|e| McpToolError::internal(e.to_string()))?
+        .map_err(|e| McpToolError::new("forge_error", e.to_string()))?;
+
+        let info = watch_read.info;
+        // Update stored snapshot if this PR is already linked to the thread.
+        if let Ok(db) = self.orchestrator.db().lock() {
+            let _ = ProjectionStore::update_thread_pull_request_snapshot(
+                db.connection(),
+                &thread_id,
+                &target.host,
+                &target.repository,
+                target.number,
+                &info,
+            );
+        }
+
+        let failed_names: Vec<&str> = info
+            .checks
+            .iter()
+            .filter(|c| c.status == cgear_contracts::CiCheckStatus::Failing)
+            .map(|c| c.name.as_str())
+            .collect();
+        let mergeability = match watch_read.mergeable {
+            cgear_workspace::forge::PullRequestMergeableState::Mergeable => "mergeable",
+            cgear_workspace::forge::PullRequestMergeableState::Conflicting => "conflicting",
+            cgear_workspace::forge::PullRequestMergeableState::Unknown => "unknown",
+        };
+        let state_str = match info.state {
+            cgear_contracts::PullRequestState::Merged => "merged",
+            cgear_contracts::PullRequestState::Closed => "closed",
+            cgear_contracts::PullRequestState::Open
+            | cgear_contracts::PullRequestState::Draft => "open",
+        };
+
+        let mut result = json!({
+            "host": target.host,
+            "repository": target.repository,
+            "number": info.number,
+            "url": if info.url.is_empty() { target.url.clone() } else { info.url.clone() },
+            "title": info.title,
+            "state": state_str,
+            "isDraft": info.state == cgear_contracts::PullRequestState::Draft,
+            "author": info.author,
+            "headBranch": info.head_branch,
+            "baseBranch": info.base_branch,
+            "headSha": info.head_sha,
+            "mergeability": mergeability,
+            "checks": {
+                "passed": info.checks_passed,
+                "pending": info.checks_pending,
+                "failed": failed_names,
+            },
+        });
+
+        if wants("body") {
+            result["body"] = json!(info.body.unwrap_or_default());
+        }
+        if wants("checks") {
+            result["checkRuns"] = serde_json::to_value(&info.checks)
+                .map_err(|e| McpToolError::internal(e.to_string()))?;
+        }
+        if wants("threads") || wants("comments") {
+            let root_conv = root.clone();
+            let pr_url = if info.url.is_empty() {
+                target.url.clone()
+            } else {
+                info.url.clone()
+            };
+            let head_branch = info.head_branch.clone();
+            let pr_num = info.number;
+            let want_threads = wants("threads");
+            let want_comments = wants("comments");
+            let conv = tokio::task::spawn_blocking(move || {
+                let path = std::path::Path::new(&root_conv);
+                let mut out = json!({ "truncated": false, "nextCursor": Value::Null });
+                if want_threads
+                    && let Ok(cgear_contracts::PullRequestDiscussionPage::Threads {
+                        threads,
+                        next_cursor,
+                    }) = cgear_workspace::forge::fetch_pull_request_discussions(
+                        path,
+                        pr_num,
+                        &pr_url,
+                        &head_branch,
+                        None,
+                        None,
+                    )
+                {
+                    out["reviewThreads"] = serde_json::to_value(&threads).unwrap_or(json!([]));
+                    out["nextCursor"] = json!(next_cursor);
+                }
+                if want_comments {
+                    let mut comments = Vec::new();
+                    for kind in [
+                        cgear_contracts::PullRequestActivityKind::Comments,
+                        cgear_contracts::PullRequestActivityKind::Reviews,
+                    ] {
+                        if let Ok(page) = cgear_workspace::forge::fetch_pull_request_activity(
+                            path,
+                            pr_num,
+                            &pr_url,
+                            &head_branch,
+                            kind,
+                            1,
+                            None,
+                        ) {
+                            let kind_str = match kind {
+                                cgear_contracts::PullRequestActivityKind::Comments => {
+                                    "issue-comment"
+                                }
+                                cgear_contracts::PullRequestActivityKind::Reviews => "review",
+                                _ => "comment",
+                            };
+                            for e in page.entries {
+                                comments.push(json!({
+                                    "id": e.id,
+                                    "kind": kind_str,
+                                    "author": e.author,
+                                    "body": e.text,
+                                    "createdAt": e.occurred_at,
+                                    "reviewState": e.review_state,
+                                }));
+                            }
+                        }
+                    }
+                    out["comments"] = json!(comments);
+                }
+                out
+            })
+            .await
+            .map_err(|e| McpToolError::internal(e.to_string()))?;
+            result["conversation"] = conv;
+        }
+        if wants("diff") {
+            let root_diff = root;
+            let forge_kind = info.forge;
+            let repo_slug = info.repo.clone();
+            let pr_num = info.number;
+            let head_sha = info.head_sha.clone();
+            let diff = tokio::task::spawn_blocking(move || {
+                cgear_workspace::forge::fetch_pull_request_diff(
+                    std::path::Path::new(&root_diff),
+                    forge_kind,
+                    &repo_slug,
+                    pr_num,
+                    head_sha.as_deref(),
+                )
+            })
+            .await
+            .map_err(|e| McpToolError::internal(e.to_string()))?
+            .map_err(|e| McpToolError::new("forge_error", e.to_string()))?;
+            result["diff"] = serde_json::to_value(&diff)
+                .map_err(|e| McpToolError::internal(e.to_string()))?;
+        }
+
+        let _ = host;
+        Ok(result)
     }
 
     async fn ci_logs(&self, args: &Value) -> Result<Value, McpToolError> {
@@ -834,60 +1472,118 @@ impl OrchestratorMcpService {
     }
 
     async fn watch_pull_request(&self, args: &Value) -> Result<Value, McpToolError> {
-        let action = optional_str(args, &["action"])?
-            .unwrap_or_else(|| "start".to_owned())
-            .to_ascii_lowercase();
         let thread_id = optional_str(args, &["threadId", "thread_id"])?
             .map(ThreadId::new)
             .unwrap_or_else(|| self.scope.parent_thread_id.clone());
+        self.ensure_thread_accessible(&thread_id)?;
+        let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
+        let until = match optional_str(args, &["until"])?.as_deref() {
+            None => None,
+            Some("checks") => Some(cgear_contracts::PullRequestWatchUntil::Checks),
+            Some("merged") => Some(cgear_contracts::PullRequestWatchUntil::Merged),
+            Some(other) => {
+                return Err(McpToolError::invalid(format!(
+                    "Invalid `until` value `{other}`. Expected `checks` or `merged`."
+                )));
+            }
+        };
 
-        match action.as_str() {
-            "start" => {
-                self.ensure_thread_accessible(&thread_id)?;
-                let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
-                let branch = optional_str(args, &["branch"])?;
-                let interval_secs = optional_u64(args, &["intervalSecs", "interval_secs"])?;
-                let once = optional_bool(args, &["once"])?.unwrap_or(false);
-                let record = self
-                    .pr_watcher
-                    .start_watch(thread_id, root, branch, interval_secs, once)
-                    .await;
-                serde_json::to_value(&record).map_err(|e| McpToolError::internal(e.to_string()))
-            }
-            "list" => {
-                self.ensure_thread_in_project(&thread_id)?;
-                let watches = self.pr_watcher.list_watches(Some(&thread_id));
-                Ok(json!({ "watches": watches }))
-            }
-            "cancel" => {
-                let watch_id = required_str(args, &["watchId", "watch_id"])?;
-                self.ensure_thread_accessible(&thread_id)?;
-                let Some(existing) = self
-                    .pr_watcher
-                    .list_watches(None)
-                    .into_iter()
-                    .find(|w| w.watch_id == watch_id)
-                else {
-                    return Err(McpToolError::not_found(format!(
-                        "PR watch `{watch_id}` not found."
-                    )));
-                };
-                if existing.thread_id != thread_id {
-                    return Err(McpToolError::forbidden(format!(
-                        "PR watch `{watch_id}` belongs to a different thread."
-                    )));
+        let url = optional_str(args, &["url"])?;
+        let repository = optional_str(args, &["repository", "repo"])?;
+        let number = optional_u64(args, &["number"])?;
+        let target = if url.is_some() || repository.is_some() || number.is_some() {
+            self.resolve_pr_target_for_mcp(args, Some(&root))?
+        } else {
+            let root_for_call = root.clone();
+            tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                let path = std::path::Path::new(&root_for_call);
+                let snap = cgear_workspace::forge::get_branch_pull_request(path, None);
+                if let Some(err) = snap.error {
+                    anyhow::bail!("{err}");
                 }
-                let Some(record) = self.pr_watcher.cancel_watch(&watch_id) else {
-                    return Err(McpToolError::not_found(format!(
-                        "PR watch `{watch_id}` not found."
-                    )));
-                };
-                serde_json::to_value(&record).map_err(|e| McpToolError::internal(e.to_string()))
-            }
-            other => Err(McpToolError::invalid(format!(
-                "Invalid watch_pull_request action `{other}`. Expected start, list, or cancel."
-            ))),
+                let pr = snap.pull_request.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "This thread's branch has no known PR. Pass url or number, or open one with pull_request_create."
+                    )
+                })?;
+                Ok(cgear_workspace::forge::parse_pull_request_url(&pr.url).unwrap_or_else(|_| {
+                    let h = cgear_workspace::forge::detect_forge_remote(path)
+                        .map(|r| r.host.to_ascii_lowercase())
+                        .unwrap_or_else(|| "github.com".to_owned());
+                    cgear_workspace::forge::ParsedPullRequestTarget {
+                        host: h,
+                        repository: pr.repo,
+                        number: pr.number,
+                        url: pr.url,
+                    }
+                }))
+            })
+            .await
+            .map_err(|e| McpToolError::internal(e.to_string()))?
+            .map_err(|e| McpToolError::new("forge_error", e.to_string()))?
+        };
+
+        let outcome = self
+            .pr_watcher
+            .watch_pull_request(
+                &self.orchestrator,
+                &thread_id,
+                &root,
+                &target.host,
+                &target.repository,
+                target.number,
+                &target.url,
+                until,
+            )
+            .await
+            .map_err(|e| McpToolError::new("forge_error", e.to_string()))?;
+
+        let mut out = json!({
+            "host": outcome.host,
+            "repository": outcome.repository,
+            "number": outcome.number,
+            "url": outcome.url,
+            "watching": outcome.watching,
+            "wasWatching": outcome.was_watching,
+        });
+        if let Some(state) = outcome.state {
+            out["state"] = json!(state);
         }
+        if let Some(checks_state) = outcome.checks_state {
+            out["checksState"] = json!(checks_state);
+        }
+        if let Some(next) = outcome.next {
+            out["next"] = json!(next);
+        }
+        Ok(out)
+    }
+
+    fn unwatch_pull_request(&self, args: &Value) -> Result<Value, McpToolError> {
+        let thread_id = optional_str(args, &["threadId", "thread_id"])?
+            .map(ThreadId::new)
+            .unwrap_or_else(|| self.scope.parent_thread_id.clone());
+        self.ensure_thread_accessible(&thread_id)?;
+        let root = self.resolve_workspace_root_for_mcp(&thread_id).ok();
+        let target = self.resolve_pr_target_for_mcp(args, root.as_deref())?;
+        let outcome = self
+            .pr_watcher
+            .unwatch_pull_request(
+                &self.orchestrator,
+                &thread_id,
+                &target.host,
+                &target.repository,
+                target.number,
+                &target.url,
+            )
+            .map_err(|e| McpToolError::internal(e.to_string()))?;
+        Ok(json!({
+            "host": outcome.host,
+            "repository": outcome.repository,
+            "number": outcome.number,
+            "url": outcome.url,
+            "watching": false,
+            "wasWatching": outcome.was_watching,
+        }))
     }
 
     fn tool_search(&self, args: &Value, access: &ResolvedToolAccess) -> Result<Value, McpToolError> {
@@ -2673,6 +3369,54 @@ fn optional_u64(args: &Value, names: &[&str]) -> Result<Option<u64>, McpToolErro
     }
 }
 
+fn optional_str_array(args: &Value, names: &[&str]) -> Result<Option<Vec<String>>, McpToolError> {
+    let Some(val) = arg_value(args, names) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let arr = val.as_array().ok_or_else(|| {
+        McpToolError::invalid(format!(
+            "Argument `{}` must be an array of strings.",
+            names[0]
+        ))
+    })?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item.as_str().ok_or_else(|| {
+            McpToolError::invalid(format!(
+                "Argument `{}` entries must be strings.",
+                names[0]
+            ))
+        })?;
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_owned());
+        }
+    }
+    Ok(Some(out))
+}
+
+fn parse_pr_states_filter(
+    raw: &[String],
+) -> Result<Vec<cgear_contracts::PullRequestState>, McpToolError> {
+    let mut out = Vec::with_capacity(raw.len());
+    for s in raw {
+        match s.to_ascii_lowercase().as_str() {
+            "open" => out.push(cgear_contracts::PullRequestState::Open),
+            "closed" => out.push(cgear_contracts::PullRequestState::Closed),
+            "merged" => out.push(cgear_contracts::PullRequestState::Merged),
+            other => {
+                return Err(McpToolError::invalid(format!(
+                    "Invalid PR state `{other}`. Expected open, closed, or merged."
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Complete MCP tool catalog, eager tools first followed by deferred tools.
 pub fn all_tool_definitions() -> Vec<Value> {
     vec![
@@ -2972,7 +3716,7 @@ pub fn all_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "pull_request_create",
-            "description": "Create a GitHub or Forgejo pull request for the current thread's workspace branch.",
+            "description": "Create a GitHub or Forgejo pull request for the current thread's workspace branch and automatically link it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2990,6 +3734,125 @@ pub fn all_tool_definitions() -> Vec<Value> {
                 "title": "Create a pull request",
                 "destructiveHint": true,
                 "openWorldHint": true
+            }
+        }),
+        json!({
+            "name": "pull_request_read",
+            "description": "Read PR state, check counts, and optionally body, check runs, review threads, comments, or diff. Updates stored snapshot if linked.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string" },
+                    "repository": { "type": "string" },
+                    "number": { "type": "integer", "minimum": 1 },
+                    "host": { "type": "string" },
+                    "include": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": ["body", "checks", "threads", "comments", "diff"] }
+                    },
+                    "threadId": { "type": "string" }
+                },
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Read pull request",
+                "readOnlyHint": true,
+                "openWorldHint": true
+            }
+        }),
+        json!({
+            "name": "link_pull_request",
+            "description": "Link a PR to this thread so C-Gear tracks its status. For several PRs, use link_pull_requests.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "threadId": { "type": "string" },
+                    "url": { "type": "string" },
+                    "repository": { "type": "string" },
+                    "number": { "type": "integer", "minimum": 1 },
+                    "host": { "type": "string" }
+                },
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Link pull request to thread",
+                "destructiveHint": false
+            }
+        }),
+        json!({
+            "name": "link_pull_requests",
+            "description": "Link several PR URLs to a thread. Non-PR URLs are returned in invalidUrls.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "threadId": { "type": "string" },
+                    "urls": { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+                },
+                "required": ["urls"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Link pull requests to thread",
+                "destructiveHint": false
+            }
+        }),
+        json!({
+            "name": "unlink_pull_request",
+            "description": "Remove a PR link from this thread. Tombstones stack links as stack-dismissed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "threadId": { "type": "string" },
+                    "url": { "type": "string" },
+                    "repository": { "type": "string" },
+                    "number": { "type": "integer", "minimum": 1 },
+                    "host": { "type": "string" }
+                },
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Unlink pull request from thread",
+                "destructiveHint": true
+            }
+        }),
+        json!({
+            "name": "unlink_pull_requests",
+            "description": "Unlink a thread's PRs whose last known state is in states. PRs with no snapshot stay linked.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "threadId": { "type": "string" },
+                    "states": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": ["open", "closed", "merged"] },
+                        "minItems": 1
+                    }
+                },
+                "required": ["states"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Unlink pull requests by state",
+                "destructiveHint": true
+            }
+        }),
+        json!({
+            "name": "list_thread_pull_requests",
+            "description": "List PRs linked to a thread with last known state and watching flag.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "threadId": { "type": "string" },
+                    "states": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": ["open", "closed", "merged"] }
+                    }
+                },
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "List thread pull requests",
+                "readOnlyHint": true
             }
         }),
         json!({
@@ -3031,15 +3894,15 @@ pub fn all_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "watch_pull_request",
-            "description": "Watch the current thread's pull request for CI check, review decision, or PR state changes and automatically wake this thread when a change occurs.",
+            "description": "Watch an open PR for this thread, linking it if needed. Persists across restarts and wakes on failed checks, passed checks, new comments or reviews, conflicts, and merge or close.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["start", "list", "cancel"], "description": "Watch action (default start)." },
-                    "branch": { "type": "string", "description": "Optional branch override." },
-                    "intervalSecs": { "type": "integer", "minimum": 10, "maximum": 3600, "description": "Polling interval in seconds (default 30)." },
-                    "once": { "type": "boolean", "description": "Stop watching after the first change wakeup (default false)." },
-                    "watchId": { "type": "string", "description": "Watch ID required when action is cancel." },
+                    "url": { "type": "string" },
+                    "repository": { "type": "string" },
+                    "number": { "type": "integer", "minimum": 1 },
+                    "host": { "type": "string" },
+                    "until": { "type": "string", "enum": ["checks", "merged"] },
                     "threadId": { "type": "string" }
                 },
                 "additionalProperties": false
@@ -3048,6 +3911,25 @@ pub fn all_tool_definitions() -> Vec<Value> {
                 "title": "Watch pull request",
                 "destructiveHint": false,
                 "openWorldHint": true
+            }
+        }),
+        json!({
+            "name": "unwatch_pull_request",
+            "description": "Stop watching a PR for this thread. The PR stays linked.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string" },
+                    "repository": { "type": "string" },
+                    "number": { "type": "integer", "minimum": 1 },
+                    "host": { "type": "string" },
+                    "threadId": { "type": "string" }
+                },
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Stop watching pull request",
+                "destructiveHint": false
             }
         }),
     ]
