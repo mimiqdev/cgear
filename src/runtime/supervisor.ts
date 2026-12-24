@@ -12,7 +12,6 @@ import type {
   ThreadId,
 } from "../contracts";
 import { peerThreadKey, type ConnectionState, type EnvironmentStore } from "./environmentStore";
-import { isE2eCryptoAvailable } from "./e2eCrypto";
 import {
   CommandRejectedError,
   EnvironmentIdentityMismatchError,
@@ -795,7 +794,7 @@ export class EnvironmentSupervisor {
       let socketGeneration = this.connectGeneration;
       let socketScope: SocketScope | null = null;
       let connectError: unknown = null;
-      const requireE2eWs = this.serverPublicKey !== undefined && isE2eCryptoAvailable();
+      const requireE2eWs = this.serverPublicKey !== undefined;
       const attempts: Array<string | undefined> = requireE2eWs
         ? [ticket]
         : ticket !== undefined
@@ -828,11 +827,19 @@ export class EnvironmentSupervisor {
               : {}),
             handlers: this.createSocketHandlers(isCurrent, candidateGeneration),
           });
+          if (requireE2eWs) {
+            await socket.waitUntilReady(attemptAbort.signal);
+          }
           socketGeneration = candidateGeneration;
           socketScope = candidateScope;
           break;
         } catch (error) {
           candidateScope.active = false;
+          if (socket !== null) {
+            const failedSocket = socket;
+            socket = null;
+            await failedSocket.close().catch(() => undefined);
+          }
           connectError = error;
           // A ticket failure falls through to the Authorization-header attempt when not E2E.
           if (attemptTicket === undefined || requireE2eWs) break;

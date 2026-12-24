@@ -1,8 +1,10 @@
 //! Application-layer end-to-end encrypted transport (X25519 + HKDF-SHA256 + AES-256-GCM)
 //! for direct-IP HTTP and WebSocket clients over plain HTTP/WS.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -37,6 +39,82 @@ pub const INFO_WS_S2C: &[u8] = b"cgear-e2e-v1:ws:s2c";
 
 pub const WS_CLOSE_E2E_ERROR: u16 = 4400;
 pub const WS_CLOSE_INVALID_TICKET: u16 = 4401;
+pub const WS_CLOSE_TICKET_EXPIRED: u16 = 4408;
+
+pub const E2E_REPLAY_TTL: Duration = Duration::from_secs(10 * 60);
+pub const E2E_REPLAY_MAX_ENTRIES: usize = 16_384;
+
+struct ReplayCacheInner {
+    entries: HashMap<[u8; 44], Instant>,
+    order: VecDeque<([u8; 44], Instant)>,
+}
+
+/// Thread-safe bounded replay cache keyed on `client_pub_key(32B) || nonce(12B)`.
+pub struct E2eReplayCache {
+    ttl: Duration,
+    max_entries: usize,
+    inner: Mutex<ReplayCacheInner>,
+}
+
+impl Default for E2eReplayCache {
+    fn default() -> Self {
+        Self::new(E2E_REPLAY_TTL, E2E_REPLAY_MAX_ENTRIES)
+    }
+}
+
+impl E2eReplayCache {
+    pub fn new(ttl: Duration, max_entries: usize) -> Self {
+        Self {
+            ttl,
+            max_entries,
+            inner: Mutex::new(ReplayCacheInner {
+                entries: HashMap::new(),
+                order: VecDeque::new(),
+            }),
+        }
+    }
+
+    /// Atomically checks whether `key` was seen within the TTL window and inserts it if fresh.
+    /// Returns `true` when accepted (new), or `false` when rejected as a replay.
+    pub fn check_and_insert(&self, key: [u8; 44]) -> bool {
+        let mut inner = self.inner.lock().expect("e2e replay cache mutex poisoned");
+        let now = Instant::now();
+
+        // Evict expired entries first (oldest timestamps sit at the front).
+        while let Some(&(old_key, seen_at)) = inner.order.front() {
+            if now.duration_since(seen_at) >= self.ttl {
+                inner.order.pop_front();
+                if inner.entries.get(&old_key).copied() == Some(seen_at) {
+                    inner.entries.remove(&old_key);
+                }
+            } else {
+                break;
+            }
+        }
+
+        if inner.entries.contains_key(&key) {
+            return false;
+        }
+
+        // If still at capacity, evict the oldest live entries.
+        while inner.entries.len() >= self.max_entries {
+            let Some((old_key, seen_at)) = inner.order.pop_front() else {
+                break;
+            };
+            if inner.entries.get(&old_key).copied() == Some(seen_at) {
+                inner.entries.remove(&old_key);
+            }
+        }
+
+        if self.max_entries == 0 {
+            return true;
+        }
+
+        inner.entries.insert(key, now);
+        inner.order.push_back((key, now));
+        true
+    }
+}
 
 #[derive(Debug)]
 pub struct E2eError(pub String);
@@ -63,8 +141,8 @@ pub struct ServerIdentity {
 }
 
 impl ServerIdentity {
-    fn from_secret_bytes(bytes: [u8; 32]) -> Self {
-        let secret = StaticSecret::from(bytes);
+    fn from_secret_bytes(bytes: Zeroizing<[u8; 32]>) -> Self {
+        let secret = StaticSecret::from(*bytes);
         let public = PublicKey::from(&secret);
         let public_key = public.to_bytes();
         let public_key_b64 = B64_URL.encode(public_key);
@@ -100,17 +178,17 @@ pub fn load_or_init_server_identity(db: &Database) -> Result<ServerIdentity> {
         .query_row(
             "SELECT value FROM environment_meta WHERE key = ?1",
             [SERVER_IDENTITY_META_KEY],
-            |row| row.get::<_, String>(0),
+            |row| row.get::<_, String>(0).map(Zeroizing::new),
         )
         .optional()
         .context("failed to read server identity key from environment_meta")?
     {
-        return decode_server_identity(&encoded);
+        return decode_server_identity(encoded.as_str());
     }
 
     let mut raw = Zeroizing::new([0u8; 32]);
     getrandom::fill(&mut raw[..]).map_err(|e| anyhow!("OS CSPRNG failure: {e}"))?;
-    let encoded = Zeroizing::new(B64_URL.encode(*raw));
+    let encoded = Zeroizing::new(B64_URL.encode(raw.as_slice()));
     let now = IsoDateTime::now();
 
     db.connection()
@@ -121,16 +199,16 @@ pub fn load_or_init_server_identity(db: &Database) -> Result<ServerIdentity> {
         .context("failed to persist server identity key in environment_meta")?;
 
     // Re-read in case another process raced to initialize the row first.
-    let stored: String = db
+    let stored: Zeroizing<String> = db
         .connection()
         .query_row(
             "SELECT value FROM environment_meta WHERE key = ?1",
             [SERVER_IDENTITY_META_KEY],
-            |row| row.get(0),
+            |row| row.get::<_, String>(0).map(Zeroizing::new),
         )
         .context("failed to re-read server identity key from environment_meta")?;
 
-    decode_server_identity(&stored)
+    decode_server_identity(stored.as_str())
 }
 
 fn decode_server_identity(encoded: &str) -> Result<ServerIdentity> {
@@ -139,10 +217,11 @@ fn decode_server_identity(encoded: &str) -> Result<ServerIdentity> {
             .decode(encoded.trim())
             .context("stored server identity key is not valid base64url")?,
     );
-    let key: [u8; 32] = raw
-        .as_slice()
-        .try_into()
-        .map_err(|_| anyhow!("stored server identity key must be exactly 32 bytes"))?;
+    if raw.len() != 32 {
+        return Err(anyhow!("stored server identity key must be exactly 32 bytes"));
+    }
+    let mut key = Zeroizing::new([0u8; 32]);
+    key.copy_from_slice(&raw);
     Ok(ServerIdentity::from_secret_bytes(key))
 }
 
@@ -273,14 +352,21 @@ impl WsE2eSession {
     }
 }
 
+/// Authenticated result of decrypting a stateless E2E request envelope.
+pub struct OpenedRequestEnvelope {
+    pub plaintext: Vec<u8>,
+    pub resp_key: Zeroizing<[u8; 32]>,
+    pub replay_key: [u8; 44],
+}
+
 /// Opens a stateless encrypted request envelope (pairing or HTTP tunnel) and returns
-/// `(plaintext, resp_key)`.
+/// the decrypted plaintext, response key, and decoded replay cache key.
 pub fn open_request_envelope(
     identity: &ServerIdentity,
     envelope: &E2eRequestEnvelope,
     req_info: &[u8],
     resp_info: &[u8],
-) -> Result<(Vec<u8>, Zeroizing<[u8; 32]>), E2eError> {
+) -> Result<OpenedRequestEnvelope, E2eError> {
     if envelope.e2e != E2E_VERSION {
         return Err(E2eError::new("unsupported e2e version"));
     }
@@ -298,7 +384,16 @@ pub fn open_request_envelope(
     let req_key = hkdf_derive_32(&shared[..], &salt, req_info)?;
     let resp_key = hkdf_derive_32(&shared[..], &salt, resp_info)?;
     let plaintext = aead_decrypt(&req_key, &nonce, req_info, &ciphertext)?;
-    Ok((plaintext, resp_key))
+
+    let mut replay_key = [0u8; 44];
+    replay_key[..32].copy_from_slice(&client_pub_raw);
+    replay_key[32..].copy_from_slice(&nonce);
+
+    Ok(OpenedRequestEnvelope {
+        plaintext,
+        resp_key,
+        replay_key,
+    })
 }
 
 /// Seals a stateless encrypted response envelope using a fresh OS-CSPRNG 12-byte nonce.
@@ -574,4 +669,43 @@ fn decode_fixed<const N: usize>(input: &str, label: &str) -> Result<[u8; N], E2e
     bytes
         .try_into()
         .map_err(|_| E2eError::new(format!("{label} must be exactly {N} bytes")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(id: u8) -> [u8; 44] {
+        [id; 44]
+    }
+
+    #[test]
+    fn replay_cache_rejects_duplicates_and_expires_by_ttl() {
+        let cache = E2eReplayCache::new(Duration::from_millis(40), 4);
+        assert!(cache.check_and_insert(key(1)));
+        assert!(!cache.check_and_insert(key(1)));
+
+        std::thread::sleep(Duration::from_millis(55));
+        assert!(cache.check_and_insert(key(1)));
+        assert!(!cache.check_and_insert(key(1)));
+    }
+
+    #[test]
+    fn replay_cache_evicts_expired_before_oldest_live() {
+        let cache = E2eReplayCache::new(Duration::from_millis(50), 2);
+        assert!(cache.check_and_insert(key(1)));
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(cache.check_and_insert(key(2)));
+        assert!(cache.check_and_insert(key(3)));
+
+        // key(1) expired and was evicted before inserting key(3); key(2) and key(3) remain.
+        assert!(!cache.check_and_insert(key(2)));
+        assert!(!cache.check_and_insert(key(3)));
+
+        // Capacity is full with live entries; inserting key(4) evicts oldest live entry (key(2)).
+        assert!(cache.check_and_insert(key(4)));
+        assert!(!cache.check_and_insert(key(3)));
+        assert!(!cache.check_and_insert(key(4)));
+        assert!(cache.check_and_insert(key(2)));
+    }
 }

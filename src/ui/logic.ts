@@ -478,6 +478,52 @@ export function describeError(error: unknown): string {
   }
 }
 
+export interface ParsedPairingPayload {
+  code?: string;
+  host?: string;
+  port?: number;
+  useTls?: boolean;
+  serverPublicKey?: string;
+}
+
+/** Parses pasted JSON pairing payloads (such as `cgear invite --json`). */
+export function parsePairingPayload(raw: string): ParsedPairingPayload | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{")) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed) as unknown;
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return null;
+  }
+  const record = parsed as Record<string, unknown>;
+  const result: ParsedPairingPayload = {};
+  if (typeof record.code === "string" && record.code.trim() !== "") {
+    result.code = record.code.trim();
+  }
+  if (typeof record.serverPublicKey === "string" && record.serverPublicKey.trim() !== "") {
+    result.serverPublicKey = record.serverPublicKey.trim();
+  }
+  if (typeof record.host === "string" && record.host.trim() !== "") {
+    result.host = record.host.trim();
+  }
+  if (
+    typeof record.port === "number" &&
+    Number.isInteger(record.port) &&
+    record.port >= 1 &&
+    record.port <= 65535
+  ) {
+    result.port = record.port;
+  }
+  if (typeof record.useTls === "boolean") {
+    result.useTls = record.useTls;
+  }
+  return Object.keys(result).length > 0 ? result : null;
+}
+
 export function describePairingError(
   error: unknown,
   host: string,

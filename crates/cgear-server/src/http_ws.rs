@@ -34,9 +34,9 @@ use crate::auth::{
 };
 use crate::command_output;
 use crate::e2e::{
-    self, E2eRequestEnvelope, E2eResponseEnvelope, INFO_HTTP_REQ, INFO_HTTP_RESP,
+    self, E2eReplayCache, E2eRequestEnvelope, E2eResponseEnvelope, INFO_HTTP_REQ, INFO_HTTP_RESP,
     INFO_PAIRING_REQ, INFO_PAIRING_RESP, InnerHttpRequest, MAX_E2E_BODY_BYTES, ServerIdentity,
-    WS_CLOSE_E2E_ERROR, WS_CLOSE_INVALID_TICKET, WsE2eSession,
+    WS_CLOSE_E2E_ERROR, WS_CLOSE_INVALID_TICKET, WS_CLOSE_TICKET_EXPIRED, WsE2eSession,
 };
 use crate::handoff;
 use crate::mcp::{self, McpSessionRegistry};
@@ -71,6 +71,7 @@ pub struct AppState {
     pub listen_addr: String,
     pub version: String,
     pub identity: Arc<ServerIdentity>,
+    pub e2e_replay_cache: Arc<E2eReplayCache>,
 }
 
 impl AppState {
@@ -177,6 +178,7 @@ impl AppState {
             listen_addr: listen_addr.to_string(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             identity,
+            e2e_replay_cache: Arc::new(E2eReplayCache::default()),
         }
     }
 
@@ -384,7 +386,7 @@ async fn post_pairing_exchange(
                 false,
             )
         })?;
-        let (plaintext, resp_key) = e2e::open_request_envelope(
+        let opened = e2e::open_request_envelope(
             &state.identity,
             &envelope,
             INFO_PAIRING_REQ,
@@ -398,8 +400,16 @@ async fn post_pairing_exchange(
                 false,
             )
         })?;
+        if !state.e2e_replay_cache.check_and_insert(opened.replay_key) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "e2e_replay_detected",
+                "Duplicate E2E envelope rejected.",
+                false,
+            ));
+        }
         let request: PairingExchangeRequest =
-            serde_json::from_slice(&plaintext).map_err(|err| {
+            serde_json::from_slice(&opened.plaintext).map_err(|err| {
                 ApiError::bad_request(format!("Invalid decrypted pairing request: {err}"))
             })?;
         let environment = environment_descriptor(&state).await?;
@@ -410,7 +420,7 @@ async fn post_pairing_exchange(
         let response_bytes =
             serde_json::to_vec(&response).map_err(|err| ApiError::internal(err.to_string()))?;
         let sealed: E2eResponseEnvelope =
-            e2e::seal_response_envelope(&resp_key, INFO_PAIRING_RESP, &response_bytes)
+            e2e::seal_response_envelope(&opened.resp_key, INFO_PAIRING_RESP, &response_bytes)
                 .map_err(|err| ApiError::internal(err.to_string()))?;
         return Ok(Json(sealed).into_response());
     }
@@ -436,7 +446,7 @@ async fn post_e2e(
             false,
         )
     })?;
-    let (plaintext, resp_key) = e2e::open_request_envelope(
+    let opened = e2e::open_request_envelope(
         &state.identity,
         &envelope,
         INFO_HTTP_REQ,
@@ -450,7 +460,15 @@ async fn post_e2e(
             false,
         )
     })?;
-    let inner_req: InnerHttpRequest = serde_json::from_slice(&plaintext).map_err(|err| {
+    if !state.e2e_replay_cache.check_and_insert(opened.replay_key) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "e2e_replay_detected",
+            "Duplicate E2E envelope rejected.",
+            false,
+        ));
+    }
+    let inner_req: InnerHttpRequest = serde_json::from_slice(&opened.plaintext).map_err(|err| {
         ApiError::bad_request(format!("Invalid decrypted HTTP request: {err}"))
     })?;
     let inner_resp = e2e::dispatch_inner_http(inner_router, inner_req)
@@ -458,7 +476,7 @@ async fn post_e2e(
         .map_err(ApiError::bad_request)?;
     let response_bytes =
         serde_json::to_vec(&inner_resp).map_err(|err| ApiError::internal(err.to_string()))?;
-    let sealed = e2e::seal_response_envelope(&resp_key, INFO_HTTP_RESP, &response_bytes)
+    let sealed = e2e::seal_response_envelope(&opened.resp_key, INFO_HTTP_RESP, &response_bytes)
         .map_err(|err| ApiError::internal(err.to_string()))?;
     Ok(Json(sealed))
 }
@@ -795,16 +813,21 @@ async fn ws_e2e_handshake_and_loop(mut socket: WebSocket, state: AppState) {
     let session = match state.tickets.consume_ws_ticket(&ticket) {
         Some(session) => session,
         None => {
-            close_ws_with_code(&mut socket, WS_CLOSE_INVALID_TICKET, "invalid_ticket").await;
+            close_ws_with_code(&mut socket, WS_CLOSE_TICKET_EXPIRED, "ticket_expired").await;
             return;
         }
     };
-    let active = {
+    let session_check = {
         let db = state.db();
-        check_session_active(&db, &session.session_id).is_ok()
+        check_session_active(&db, &session.session_id)
     };
-    if !active {
-        close_ws_with_code(&mut socket, WS_CLOSE_INVALID_TICKET, "invalid_ticket").await;
+    if let Err(err) = session_check {
+        let reason = match err {
+            AuthError::SessionRevoked => "session_revoked",
+            AuthError::SessionExpired => "session_expired",
+            _ => "session_revoked",
+        };
+        close_ws_with_code(&mut socket, WS_CLOSE_INVALID_TICKET, reason).await;
         return;
     }
 

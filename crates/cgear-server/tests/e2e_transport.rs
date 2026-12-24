@@ -15,7 +15,7 @@ use cgear_server::auth::{create_invite, default_scopes};
 use cgear_server::e2e::{
     INFO_HTTP_REQ, INFO_HTTP_RESP, INFO_PAIRING_REQ, INFO_PAIRING_RESP, INFO_WS_C2S,
     INFO_WS_HELLO, INFO_WS_S2C, SERVER_IDENTITY_META_KEY, WS_CLOSE_E2E_ERROR,
-    WS_CLOSE_INVALID_TICKET,
+    WS_CLOSE_INVALID_TICKET, WS_CLOSE_TICKET_EXPIRED,
 };
 use cgear_server::{AppState, start_server};
 use futures_util::{SinkExt, StreamExt};
@@ -221,7 +221,7 @@ async fn ws_e2e_connect(
 ) -> Result<(
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
     Option<([u8; 32], [u8; 32])>,
-    Option<u16>,
+    Option<(u16, String)>,
 )> {
     let url = format!("ws://{addr}/api/ws?e2e=1");
     let (mut ws, _) = connect_async(&url).await?;
@@ -268,7 +268,9 @@ async fn ws_e2e_connect(
             let k_s2c = hkdf32(&ikm, &salt_sess, INFO_WS_S2C);
             Ok((ws, Some((k_c2s, k_s2c)), None))
         }
-        Some(Ok(Message::Close(Some(frame)))) => Ok((ws, None, Some(frame.code.into()))),
+        Some(Ok(Message::Close(Some(frame)))) => {
+            Ok((ws, None, Some((frame.code.into(), frame.reason.to_string()))))
+        }
         other => anyhow::bail!("unexpected handshake response: {other:?}"),
     }
 }
@@ -372,6 +374,12 @@ async fn encrypted_pairing_exchange_round_trip_and_rejects_tampering() -> Result
         pairing["environment"]["serverPublicKey"].as_str(),
         Some(server.state.identity.public_key_b64())
     );
+
+    // Replaying the exact same encrypted pairing envelope is rejected with e2e_replay_detected.
+    let (status, body) = raw_http(server.addr, "POST", "/api/pairing/exchange", Some(&good_env.to_string())).await?;
+    assert_eq!(status, 400);
+    let err: Value = serde_json::from_str(&body)?;
+    assert_eq!(err["code"], "e2e_replay_detected");
 
     Ok(())
 }
@@ -536,10 +544,10 @@ async fn encrypted_ws_tunnel_pfs_handshake_bidirectional_and_replay_rejection() 
     let server = spawn_server(&tmp.path().join("cgear.db"), &tmp.path().join("wt")).await?;
     let server_pub = *server.state.identity.public_key_bytes();
 
-    // 1. Invalid ticket closes with 4401.
-    let (_ws, keys, close_code) = ws_e2e_connect(server.addr, &server_pub, "bogus-ticket").await?;
+    // 1. Invalid ticket closes with 4408 (ticket_expired).
+    let (_ws, keys, close) = ws_e2e_connect(server.addr, &server_pub, "bogus-ticket").await?;
     assert!(keys.is_none());
-    assert_eq!(close_code, Some(WS_CLOSE_INVALID_TICKET));
+    assert_eq!(close, Some((WS_CLOSE_TICKET_EXPIRED, "ticket_expired".to_owned())));
 
     // Mint valid ticket via encrypted pairing + encrypted /api/ws-ticket.
     let invite = {
@@ -573,9 +581,14 @@ async fn encrypted_ws_tunnel_pfs_handshake_bidirectional_and_replay_rejection() 
     let ticket = ticket_json["ticket"].as_str().unwrap().to_owned();
 
     // 2. Valid PFS handshake and bidirectional encrypted Ping/Pong.
-    let (mut ws, keys, close_code) = ws_e2e_connect(server.addr, &server_pub, &ticket).await?;
-    assert_eq!(close_code, None);
+    let (mut ws, keys, close) = ws_e2e_connect(server.addr, &server_pub, &ticket).await?;
+    assert_eq!(close, None);
     let (k_c2s, k_s2c) = keys.expect("session keys");
+
+    // Reusing the already-consumed ticket closes with 4408 (ticket_expired).
+    let (_ws_dup, keys_dup, close_dup) = ws_e2e_connect(server.addr, &server_pub, &ticket).await?;
+    assert!(keys_dup.is_none());
+    assert_eq!(close_dup, Some((WS_CLOSE_TICKET_EXPIRED, "ticket_expired".to_owned())));
 
     let ping0 = json!({ "type": "ping", "ts": 12345 }).to_string();
     let ct0 = aead_seal(&k_c2s, &seq_nonce(0), b"cgear-e2e-v1:ws:c2s:0", ping0.as_bytes());
@@ -671,6 +684,251 @@ async fn encrypted_ws_tunnel_pfs_handshake_bidirectional_and_replay_rejection() 
         }
         other => anyhow::bail!("expected 4400 close on plaintext ws frame, got {other:?}"),
     }
+
+    // 6. Revoked auth_sessions row closes with 4401 (session_revoked).
+    let (status, resp) = e2e_http_call(
+        server.addr,
+        &server_pub,
+        json!({
+            "method": "POST",
+            "path": "/api/ws-ticket",
+            "headers": { "authorization": format!("Bearer {token}") },
+        }),
+    )
+    .await?;
+    assert_eq!(status, 200);
+    let revoked_ticket = serde_json::from_str::<Value>(resp["body"].as_str().unwrap())?["ticket"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let session_id = pairing["sessionId"].as_str().unwrap();
+    {
+        let db = server.state.orchestrator.db().lock().expect("db");
+        db.connection().execute(
+            "UPDATE auth_sessions SET revoked_at = '2026-01-01T00:00:00.000Z' WHERE session_id = ?1",
+            [session_id],
+        )?;
+    }
+    let (_ws_revoked, keys_revoked, close_revoked) =
+        ws_e2e_connect(server.addr, &server_pub, &revoked_ticket).await?;
+    assert!(keys_revoked.is_none());
+    assert_eq!(close_revoked, Some((WS_CLOSE_INVALID_TICKET, "session_revoked".to_owned())));
+
+    // 7. Expired auth_sessions row closes with 4401 (session_expired).
+    let invite_exp = {
+        let mut db = server.state.orchestrator.db().lock().expect("db");
+        create_invite(&mut db, Some("ws-exp".to_owned()), default_scopes(), RuntimeMode::FullAccess, 300)?
+    };
+    let req_exp = serde_json::to_vec(&json!({ "code": invite_exp.code, "deviceLabel": "ws-exp" }))?;
+    let (env_exp, resp_key_exp) =
+        seal_client_envelope(&server_pub, INFO_PAIRING_REQ, INFO_PAIRING_RESP, &req_exp);
+    let (status, body) = raw_http(server.addr, "POST", "/api/pairing/exchange", Some(&env_exp.to_string())).await?;
+    assert_eq!(status, 200);
+    let pairing_exp: Value = serde_json::from_slice(&open_server_envelope(
+        &resp_key_exp,
+        INFO_PAIRING_RESP,
+        &serde_json::from_str(&body)?,
+    )?)?;
+    let token_exp = pairing_exp["accessToken"].as_str().unwrap();
+    let session_id_exp = pairing_exp["sessionId"].as_str().unwrap();
+    let (status, resp) = e2e_http_call(
+        server.addr,
+        &server_pub,
+        json!({
+            "method": "POST",
+            "path": "/api/ws-ticket",
+            "headers": { "authorization": format!("Bearer {token_exp}") },
+        }),
+    )
+    .await?;
+    assert_eq!(status, 200);
+    let expired_ticket = serde_json::from_str::<Value>(resp["body"].as_str().unwrap())?["ticket"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    {
+        let db = server.state.orchestrator.db().lock().expect("db");
+        db.connection().execute(
+            "UPDATE auth_sessions SET expires_at = '2020-01-01T00:00:00.000Z' WHERE session_id = ?1",
+            [session_id_exp],
+        )?;
+    }
+    let (_ws_exp, keys_exp, close_exp) =
+        ws_e2e_connect(server.addr, &server_pub, &expired_ticket).await?;
+    assert!(keys_exp.is_none());
+    assert_eq!(close_exp, Some((WS_CLOSE_INVALID_TICKET, "session_expired".to_owned())));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn encrypted_http_envelope_replay_is_rejected_and_executes_once() -> Result<()> {
+    let tmp = TempDir::new("cgear-e2e-replay");
+    let server = spawn_server(&tmp.path().join("cgear.db"), &tmp.path().join("wt")).await?;
+    let server_pub = *server.state.identity.public_key_bytes();
+
+    let invite = {
+        let mut db = server.state.orchestrator.db().lock().expect("db");
+        create_invite(&mut db, Some("replay".to_owned()), default_scopes(), RuntimeMode::FullAccess, 300)?
+    };
+    let req_bytes = serde_json::to_vec(&json!({ "code": invite.code, "deviceLabel": "replay-client" }))?;
+    let (env, resp_key) =
+        seal_client_envelope(&server_pub, INFO_PAIRING_REQ, INFO_PAIRING_RESP, &req_bytes);
+    let (status, body) = raw_http(server.addr, "POST", "/api/pairing/exchange", Some(&env.to_string())).await?;
+    assert_eq!(status, 200);
+    let pairing: Value = serde_json::from_slice(&open_server_envelope(
+        &resp_key,
+        INFO_PAIRING_RESP,
+        &serde_json::from_str(&body)?,
+    )?)?;
+    let auth_header = format!("Bearer {}", pairing["accessToken"].as_str().unwrap());
+
+    let before_count: i64 = {
+        let db = server.state.orchestrator.db().lock().expect("db");
+        db.connection().query_row("SELECT COUNT(*) FROM pairing_links", [], |r| r.get(0))?
+    };
+
+    let inner_bytes = serde_json::to_vec(&json!({
+        "method": "POST",
+        "path": "/api/invites",
+        "headers": {
+            "authorization": auth_header,
+            "content-type": "application/json",
+        },
+        "body": json!({ "label": "single-shot" }).to_string(),
+        "bodyEncoding": "utf8",
+    }))?;
+    let (envelope, env_resp_key) =
+        seal_client_envelope(&server_pub, INFO_HTTP_REQ, INFO_HTTP_RESP, &inner_bytes);
+
+    // Unauthenticated tampered copy with the same clientPubKey+nonce must NOT poison the replay cache.
+    let mut tampered = envelope.clone();
+    let mut tampered_ct = B64_URL.decode(tampered["ciphertext"].as_str().unwrap())?;
+    tampered_ct[0] ^= 0x55;
+    tampered["ciphertext"] = Value::String(B64_URL.encode(tampered_ct));
+    let (status, body) = raw_http(server.addr, "POST", "/api/e2e", Some(&tampered.to_string())).await?;
+    assert_eq!(status, 400);
+    assert_eq!(serde_json::from_str::<Value>(&body)?["code"], "e2e_decrypt_failed");
+
+    // First valid envelope succeeds and creates exactly one invite row.
+    let (status, body) = raw_http(server.addr, "POST", "/api/e2e", Some(&envelope.to_string())).await?;
+    assert_eq!(status, 200);
+    let resp_pt = open_server_envelope(&env_resp_key, INFO_HTTP_RESP, &serde_json::from_str(&body)?)?;
+    let inner_resp: Value = serde_json::from_slice(&resp_pt)?;
+    assert_eq!(inner_resp["status"], 200);
+
+    // Exact replay is rejected with 400 e2e_replay_detected and does NOT re-execute the mutation.
+    let (status, body) = raw_http(server.addr, "POST", "/api/e2e", Some(&envelope.to_string())).await?;
+    assert_eq!(status, 400);
+    let err: Value = serde_json::from_str(&body)?;
+    assert_eq!(err["code"], "e2e_replay_detected");
+    assert_eq!(err["message"], "Duplicate E2E envelope rejected.");
+    assert_eq!(err["retryable"], false);
+
+    let after_count: i64 = {
+        let db = server.state.orchestrator.db().lock().expect("db");
+        db.connection().query_row("SELECT COUNT(*) FROM pairing_links", [], |r| r.get(0))?
+    };
+    assert_eq!(after_count, before_count + 1);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn encrypted_http_tunnel_supports_ws_ticket_and_head_attachment() -> Result<()> {
+    let tmp = TempDir::new("cgear-e2e-ws-ticket-head");
+    let server = spawn_server(&tmp.path().join("cgear.db"), &tmp.path().join("wt")).await?;
+    let server_pub = *server.state.identity.public_key_bytes();
+
+    let invite = {
+        let mut db = server.state.orchestrator.db().lock().expect("db");
+        create_invite(&mut db, Some("ticket-head".to_owned()), default_scopes(), RuntimeMode::FullAccess, 300)?
+    };
+    let req_bytes = serde_json::to_vec(&json!({ "code": invite.code, "deviceLabel": "ticket-head-client" }))?;
+    let (env, resp_key) =
+        seal_client_envelope(&server_pub, INFO_PAIRING_REQ, INFO_PAIRING_RESP, &req_bytes);
+    let (status, body) = raw_http(server.addr, "POST", "/api/pairing/exchange", Some(&env.to_string())).await?;
+    assert_eq!(status, 200);
+    let pairing: Value = serde_json::from_slice(&open_server_envelope(
+        &resp_key,
+        INFO_PAIRING_RESP,
+        &serde_json::from_str(&body)?,
+    )?)?;
+    let auth_header = format!("Bearer {}", pairing["accessToken"].as_str().unwrap());
+
+    // Regression guard: POST /api/ws-ticket succeeds through /api/e2e.
+    let (status, resp) = e2e_http_call(
+        server.addr,
+        &server_pub,
+        json!({
+            "method": "POST",
+            "path": "/api/ws-ticket",
+            "headers": { "authorization": auth_header },
+        }),
+    )
+    .await?;
+    assert_eq!(status, 200);
+    assert_eq!(resp["status"], 200);
+    let ticket_body: Value = serde_json::from_str(resp["body"].as_str().unwrap())?;
+    assert!(ticket_body["ticket"].as_str().is_some_and(|t| !t.is_empty()));
+    assert!(ticket_body["expiresAt"].as_str().is_some_and(|t| !t.is_empty()));
+
+    // Upload an attachment, then verify HEAD through /api/e2e returns metadata with an empty body.
+    let payload_bytes = b"head-check-payload".to_vec();
+    let (status, resp) = e2e_http_call(
+        server.addr,
+        &server_pub,
+        json!({
+            "method": "POST",
+            "path": "/api/attachments",
+            "headers": {
+                "authorization": auth_header,
+                "content-type": "application/json",
+            },
+            "body": json!({
+                "name": "note.txt",
+                "mimeType": "text/plain",
+                "dataBase64": B64_STANDARD.encode(&payload_bytes),
+            })
+            .to_string(),
+            "bodyEncoding": "utf8",
+        }),
+    )
+    .await?;
+    assert_eq!(status, 200);
+    assert_eq!(resp["status"], 200);
+    let uploaded: Value = serde_json::from_str(resp["body"].as_str().unwrap())?;
+    let attachment_id = uploaded["id"].as_str().unwrap();
+
+    let (status, resp) = e2e_http_call(
+        server.addr,
+        &server_pub,
+        json!({
+            "method": "HEAD",
+            "path": format!("/api/attachments/{attachment_id}"),
+            "headers": { "authorization": auth_header },
+        }),
+    )
+    .await?;
+    assert_eq!(status, 200);
+    assert_eq!(resp["status"], 200);
+    assert_eq!(resp["body"].as_str(), Some(""));
+    assert_eq!(resp["headers"]["cache-control"].as_str(), Some("no-store"));
+    assert!(resp["headers"]["content-type"].as_str().is_some());
+
+    // HEAD for a missing attachment returns inner 404.
+    let (status, resp) = e2e_http_call(
+        server.addr,
+        &server_pub,
+        json!({
+            "method": "HEAD",
+            "path": "/api/attachments/att_00000000-0000-0000-0000-000000000000",
+            "headers": { "authorization": auth_header },
+        }),
+    )
+    .await?;
+    assert_eq!(status, 200);
+    assert_eq!(resp["status"], 404);
 
     Ok(())
 }

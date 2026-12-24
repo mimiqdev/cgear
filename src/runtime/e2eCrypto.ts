@@ -98,6 +98,16 @@ export interface E2eEncryptedExchange<TResp> {
   decryptResponse(respEnvelope: unknown): Promise<TResp>;
 }
 
+/** Raised when a pinned `serverPublicKey` requires E2E transport but WebCrypto is unavailable. */
+export class E2eCryptoUnavailableError extends Error {
+  constructor(
+    message = "End-to-end encryption is unavailable because WebCrypto (crypto.subtle) is missing.",
+  ) {
+    super(message);
+    this.name = "E2eCryptoUnavailableError";
+  }
+}
+
 /** Returns true when WebCrypto (`crypto.subtle` + `getRandomValues`) is available. */
 export function isE2eCryptoAvailable(): boolean {
   const cryptoObj = (
@@ -278,7 +288,7 @@ export function buildWsSeqNonce(seq: number): Uint8Array {
 async function generateX25519KeyPair(): Promise<{ privateKey: E2eCryptoKey; publicKeyRaw: Uint8Array }> {
   const keyPair = (await globalThis.crypto.subtle.generateKey(
     { name: "X25519" },
-    true,
+    false,
     ["deriveBits"],
   )) as E2eCryptoKeyPair;
   const pubRawBuf = await globalThis.crypto.subtle.exportKey("raw", keyPair.publicKey);
@@ -411,12 +421,16 @@ async function deriveDirectionalKeys(
   respInfo: string,
 ): Promise<E2eDerivedKeys> {
   const shared = await deriveSharedSecret(clientPrivateKey, serverPubRaw);
-  const salt = concatBytes(clientPubRaw, serverPubRaw);
-  const [reqKey, respKey] = await Promise.all([
-    deriveAesGcmKey(shared, salt, reqInfo),
-    deriveAesGcmKey(shared, salt, respInfo),
-  ]);
-  return { reqKey, respKey };
+  try {
+    const salt = concatBytes(clientPubRaw, serverPubRaw);
+    const [reqKey, respKey] = await Promise.all([
+      deriveAesGcmKey(shared, salt, reqInfo),
+      deriveAesGcmKey(shared, salt, respInfo),
+    ]);
+    return { reqKey, respKey };
+  } finally {
+    shared.fill(0);
+  }
 }
 
 /**
@@ -504,14 +518,15 @@ export async function encryptHttpTunnel(
  * and strict monotonic sequence enforcement in both directions.
  */
 export class WsE2eClientSession {
-  private readonly clientPrivateKey: E2eCryptoKey;
+  private clientPrivateKey: E2eCryptoKey | null;
   private readonly clientPubRaw: Uint8Array;
   private readonly serverPubRaw: Uint8Array;
-  private readonly sharedStatic: Uint8Array;
+  private sharedStatic: Uint8Array | null;
   private c2sKey: E2eCryptoKey | null = null;
   private s2cKey: E2eCryptoKey | null = null;
   private c2sSeq = 0;
   private expectedS2cSeq = 0;
+  private encryptChain: Promise<void> = Promise.resolve();
 
   private constructor(
     clientPrivateKey: E2eCryptoKey,
@@ -555,40 +570,64 @@ export class WsE2eClientSession {
     if (this.isReady) {
       throw new Error("WebSocket E2E handshake already completed.");
     }
+    const privateKey = this.clientPrivateKey;
+    const sharedStatic = this.sharedStatic;
+    if (privateKey === null || sharedStatic === null) {
+      throw new Error("WebSocket E2E handshake material is no longer available.");
+    }
     const serverEphemeralRaw = decodeX25519PublicKey(
       serverEphemeralPubKeyB64,
       "server ephemeral public key",
     );
-    const sharedFs = await deriveSharedSecret(this.clientPrivateKey, serverEphemeralRaw);
-    const ikm = concatBytes(this.sharedStatic, sharedFs);
-    const saltSess = concatBytes(this.clientPubRaw, serverEphemeralRaw, this.serverPubRaw);
-    const [c2sKey, s2cKey] = await Promise.all([
-      deriveAesGcmKey(ikm, saltSess, E2E_WS_C2S_INFO),
-      deriveAesGcmKey(ikm, saltSess, E2E_WS_S2C_INFO),
-    ]);
-    this.c2sKey = c2sKey;
-    this.s2cKey = s2cKey;
+    const sharedFs = await deriveSharedSecret(privateKey, serverEphemeralRaw);
+    const ikm = concatBytes(sharedStatic, sharedFs);
+    try {
+      const saltSess = concatBytes(this.clientPubRaw, serverEphemeralRaw, this.serverPubRaw);
+      const [c2sKey, s2cKey] = await Promise.all([
+        deriveAesGcmKey(ikm, saltSess, E2E_WS_C2S_INFO),
+        deriveAesGcmKey(ikm, saltSess, E2E_WS_S2C_INFO),
+      ]);
+      this.c2sKey = c2sKey;
+      this.s2cKey = s2cKey;
+      sharedStatic.fill(0);
+      this.sharedStatic = null;
+      this.clientPrivateKey = null;
+    } finally {
+      sharedFs.fill(0);
+      ikm.fill(0);
+    }
   }
 
   async encryptFrame(plaintextJson: string): Promise<E2eWsDataFrame> {
-    if (this.c2sKey === null) {
+    const key = this.c2sKey;
+    if (key === null) {
       throw new Error("WebSocket E2E session is not ready.");
     }
     const seq = this.c2sSeq;
-    const nonce = buildWsSeqNonce(seq);
-    const aad = `${E2E_WS_C2S_INFO}:${seq}`;
-    const ciphertext = await aesGcmEncrypt(
-      this.c2sKey,
-      nonce,
-      textEncoder.encode(plaintextJson),
-      aad,
-    );
+    if (!Number.isSafeInteger(seq) || seq < 0) {
+      throw new Error(`Invalid WebSocket E2E sequence number: ${seq}.`);
+    }
     this.c2sSeq = seq + 1;
-    return {
-      type: "e2e",
-      seq,
-      ciphertext: base64UrlEncode(ciphertext),
-    };
+    const run = this.encryptChain.then(async () => {
+      const nonce = buildWsSeqNonce(seq);
+      const aad = `${E2E_WS_C2S_INFO}:${seq}`;
+      const ciphertext = await aesGcmEncrypt(
+        key,
+        nonce,
+        textEncoder.encode(plaintextJson),
+        aad,
+      );
+      return {
+        type: "e2e" as const,
+        seq,
+        ciphertext: base64UrlEncode(ciphertext),
+      };
+    });
+    this.encryptChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   async decryptFrame(frame: E2eWsDataFrame): Promise<string> {

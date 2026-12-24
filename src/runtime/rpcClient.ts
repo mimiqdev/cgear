@@ -2,12 +2,14 @@ import { connect, type WebSocketConnection } from "websocket";
 
 import { AUTH_SCOPES, PROTOCOL_VERSION, type AuthScope } from "../contracts";
 import {
+  E2eCryptoUnavailableError,
   WsE2eClientSession,
   base64Decode,
   encryptHttpTunnel,
   encryptPairingExchange,
   isE2eCryptoAvailable,
   type E2eHttpRequest,
+  type E2eHttpResponse,
   type E2eWsDataFrame,
 } from "./e2eCrypto";
 import type {
@@ -120,23 +122,33 @@ export interface DirectTarget {
 
 const serverPublicKeysByBaseUrl = new Map<string, string>();
 
+/** Canonicalizes a base URL to its origin (`scheme://host[:nonDefaultPort]`) for pin lookups. */
+export function canonicalizeOrigin(baseUrl: string): string {
+  const normalized = normalizeBaseUrl(baseUrl);
+  try {
+    return new URL(normalized).origin;
+  } catch {
+    return normalized;
+  }
+}
+
 /** Registers a pinned server X25519 public key so `/api/*` HTTP calls tunnel via `/api/e2e`. */
 export function registerServerPublicKey(baseUrl: string, serverPublicKey?: string): void {
-  const normalized = normalizeBaseUrl(baseUrl);
+  const origin = canonicalizeOrigin(baseUrl);
   const trimmed = serverPublicKey?.trim();
   if (trimmed) {
-    serverPublicKeysByBaseUrl.set(normalized, trimmed);
+    serverPublicKeysByBaseUrl.set(origin, trimmed);
   } else {
-    serverPublicKeysByBaseUrl.delete(normalized);
+    serverPublicKeysByBaseUrl.delete(origin);
   }
 }
 
 export function getRegisteredServerPublicKey(baseUrl: string): string | undefined {
-  return serverPublicKeysByBaseUrl.get(normalizeBaseUrl(baseUrl));
+  return serverPublicKeysByBaseUrl.get(canonicalizeOrigin(baseUrl));
 }
 
 export function clearRegisteredServerPublicKey(baseUrl: string): void {
-  serverPublicKeysByBaseUrl.delete(normalizeBaseUrl(baseUrl));
+  serverPublicKeysByBaseUrl.delete(canonicalizeOrigin(baseUrl));
 }
 
 export function clearAllRegisteredServerPublicKeys(): void {
@@ -190,6 +202,7 @@ const AUTH_ERROR_CODES: ReadonlySet<string> = new Set([
   "forbidden",
   "revoked",
   "session_revoked",
+  "session_expired",
   "sessionrevoked",
   "invalid_token",
   "token_expired",
@@ -324,6 +337,20 @@ function isAuthCloseCode(code: number | null | undefined): boolean {
   return code === 4001 || code === 4003 || code === 4401 || code === 4403;
 }
 
+/**
+ * Returns true when a WebSocket close represents an expired or invalid
+ * one-time WS ticket (recoverable by minting a fresh ticket on reconnect)
+ * rather than a terminal session revocation.
+ */
+export function isTicketCloseError(
+  code: number | null | undefined,
+  reason: string | null | undefined,
+): boolean {
+  if (code === 4408) return true;
+  const normalized = (reason ?? "").trim().toLowerCase();
+  return normalized === "ticket_expired" || normalized === "invalid_ticket";
+}
+
 /** An HTTP failure from the direct-IP RPC surface. */
 export class RpcHttpError extends Error {
   readonly status: number;
@@ -428,6 +455,18 @@ function assertSameOriginResponse(requestUrl: string, response: Response): void 
 }
 
 const utf8Decoder = new TextDecoder();
+const utf8Encoder = new TextEncoder();
+
+function findHeaderCaseInsensitive(
+  headers: Record<string, string>,
+  name: string,
+): string | undefined {
+  const target = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === target) return value;
+  }
+  return undefined;
+}
 
 function headersInitToRecord(headers: HeadersInit | undefined): Record<string, string> {
   const out: Record<string, string> = {};
@@ -459,6 +498,53 @@ function shouldTunnelHttp(pathname: string): boolean {
   );
 }
 
+async function requestE2eTunnel(
+  parsedUrl: URL,
+  serverPublicKey: string,
+  init: RequestInit,
+): Promise<E2eHttpResponse> {
+  if (!isE2eCryptoAvailable()) {
+    throw new E2eCryptoUnavailableError();
+  }
+  const innerReq: E2eHttpRequest = {
+    method: (init.method ?? "GET").toUpperCase(),
+    path: `${parsedUrl.pathname}${parsedUrl.search}`,
+    headers: headersInitToRecord(init.headers),
+  };
+  if (typeof init.body === "string") {
+    innerReq.body = init.body;
+    innerReq.bodyEncoding = "utf8";
+  }
+  const tx = await encryptHttpTunnel(serverPublicKey, innerReq);
+  const tunnelUrl = joinUrl(parsedUrl.origin, "/api/e2e");
+  const response = await fetch(
+    tunnelUrl,
+    withTimeout({
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(tx.envelope),
+      ...(init.signal !== undefined ? { signal: init.signal } : {}),
+      ...(init.cache !== undefined ? { cache: init.cache } : {}),
+      redirect: "error",
+    }),
+  );
+  assertSameOriginResponse(tunnelUrl, response);
+  const outerText = await response.text();
+  if (!response.ok) {
+    throw buildHttpError(response.status, response.statusText, outerText);
+  }
+  let outerJson: unknown;
+  try {
+    outerJson = JSON.parse(outerText) as unknown;
+  } catch {
+    throw new RpcHttpError(response.status, `Invalid JSON response from ${tunnelUrl}.`, null);
+  }
+  return tx.decryptResponse(outerJson);
+}
+
 async function requestJson<T>(url: string, init: RequestInit): Promise<T> {
   let parsedUrl: URL | null = null;
   try {
@@ -471,45 +557,9 @@ async function requestJson<T>(url: string, init: RequestInit): Promise<T> {
   if (
     parsedUrl !== null &&
     serverPublicKey !== undefined &&
-    isE2eCryptoAvailable() &&
     shouldTunnelHttp(parsedUrl.pathname)
   ) {
-    const innerReq: E2eHttpRequest = {
-      method: (init.method ?? "GET").toUpperCase(),
-      path: `${parsedUrl.pathname}${parsedUrl.search}`,
-      headers: headersInitToRecord(init.headers),
-    };
-    if (typeof init.body === "string") {
-      innerReq.body = init.body;
-      innerReq.bodyEncoding = "utf8";
-    }
-    const tx = await encryptHttpTunnel(serverPublicKey, innerReq);
-    const tunnelUrl = joinUrl(parsedUrl.origin, "/api/e2e");
-    const response = await fetch(
-      tunnelUrl,
-      withTimeout({
-        method: "POST",
-        headers: {
-          Accept: "application/json",
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(tx.envelope),
-        ...(init.signal !== undefined ? { signal: init.signal } : {}),
-        redirect: "error",
-      }),
-    );
-    assertSameOriginResponse(tunnelUrl, response);
-    const outerText = await response.text();
-    if (!response.ok) {
-      throw buildHttpError(response.status, response.statusText, outerText);
-    }
-    let outerJson: unknown;
-    try {
-      outerJson = JSON.parse(outerText) as unknown;
-    } catch {
-      throw new RpcHttpError(response.status, `Invalid JSON response from ${tunnelUrl}.`, null);
-    }
-    const innerResp = await tx.decryptResponse(outerJson);
+    const innerResp = await requestE2eTunnel(parsedUrl, serverPublicKey, init);
     const bodyText =
       innerResp.bodyEncoding === "base64"
         ? utf8Decoder.decode(base64Decode(innerResp.body))
@@ -599,7 +649,10 @@ export async function exchangePairingCode(
 ): Promise<PairingExchangeResponse> {
   const pinnedKey = serverPublicKey?.trim() || undefined;
   let payload: unknown;
-  if (pinnedKey !== undefined && isE2eCryptoAvailable()) {
+  if (pinnedKey !== undefined) {
+    if (!isE2eCryptoAvailable()) {
+      throw new E2eCryptoUnavailableError();
+    }
     const tx = await encryptPairingExchange<unknown>(pinnedKey, request);
     const outerPayload = await requestJson<unknown>(joinUrl(baseUrl, "/api/pairing/exchange"), {
       method: "POST",
@@ -671,6 +724,11 @@ export function buildAttachmentUrl(
 
 export type AttachmentVerification = "ok" | "missing" | "unknown";
 
+export interface AttachmentBytesResult {
+  bytes: Uint8Array;
+  contentType: string;
+}
+
 /** Revalidate the upload without reusing a cached download or putting credentials in the URL. */
 export async function verifyAttachment(
   baseUrl: string,
@@ -679,6 +737,32 @@ export async function verifyAttachment(
 ): Promise<AttachmentVerification> {
   if (!attachmentId.trim()) return "unknown";
   const url = buildAttachmentUrl(baseUrl, "", attachmentId);
+  let parsedUrl: URL | null = null;
+  try {
+    parsedUrl = new URL(url);
+  } catch {
+    parsedUrl = null;
+  }
+  const serverPublicKey =
+    parsedUrl !== null ? getRegisteredServerPublicKey(parsedUrl.origin) : undefined;
+  if (parsedUrl !== null && serverPublicKey !== undefined) {
+    if (!isE2eCryptoAvailable()) {
+      return "unknown";
+    }
+    try {
+      const innerResp = await requestE2eTunnel(parsedUrl, serverPublicKey, {
+        method: "HEAD",
+        headers: authGetHeaders(token),
+        cache: "no-store",
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (innerResp.status >= 200 && innerResp.status < 300) return "ok";
+      if (innerResp.status === 404 || innerResp.status === 410) return "missing";
+    } catch {
+      // Transient transport and authentication failures do not prove expiration.
+    }
+    return "unknown";
+  }
   try {
     const response = await fetch(url, {
       method: "HEAD",
@@ -694,6 +778,68 @@ export async function verifyAttachment(
     // Transient transport and authentication failures do not prove expiration.
   }
   return "unknown";
+}
+
+/** Fetches raw attachment bytes, routing through `POST /api/e2e` when the server key is pinned. */
+export async function fetchAttachmentBytes(
+  baseUrl: string,
+  token: string,
+  attachmentId: string,
+  signal?: AbortSignal,
+): Promise<AttachmentBytesResult> {
+  if (!attachmentId.trim()) {
+    throw new Error("Attachment ID is required.");
+  }
+  const url = buildAttachmentUrl(baseUrl, "", attachmentId);
+  let parsedUrl: URL | null = null;
+  try {
+    parsedUrl = new URL(url);
+  } catch {
+    parsedUrl = null;
+  }
+  const serverPublicKey =
+    parsedUrl !== null ? getRegisteredServerPublicKey(parsedUrl.origin) : undefined;
+  const headers: Record<string, string> = { Accept: "*/*" };
+  if (token !== "") headers.Authorization = `Bearer ${token}`;
+  if (parsedUrl !== null && serverPublicKey !== undefined) {
+    const innerResp = await requestE2eTunnel(parsedUrl, serverPublicKey, {
+      method: "GET",
+      headers,
+      ...(signal !== undefined ? { signal } : {}),
+    });
+    if (innerResp.status < 200 || innerResp.status >= 300) {
+      const errText =
+        innerResp.bodyEncoding === "base64"
+          ? utf8Decoder.decode(base64Decode(innerResp.body))
+          : innerResp.body;
+      throw buildHttpError(innerResp.status, "", errText);
+    }
+    const bytes =
+      innerResp.bodyEncoding === "base64"
+        ? base64Decode(innerResp.body)
+        : utf8Encoder.encode(innerResp.body);
+    const contentType =
+      findHeaderCaseInsensitive(innerResp.headers, "content-type") ?? "application/octet-stream";
+    return { bytes, contentType };
+  }
+  const response = await fetch(
+    url,
+    withTimeout({
+      method: "GET",
+      headers,
+      ...(signal !== undefined ? { signal } : {}),
+      redirect: "error",
+    }),
+  );
+  assertSameOriginResponse(url, response);
+  if (!response.ok) {
+    throw buildHttpError(response.status, response.statusText, await response.text());
+  }
+  const buffer = await response.arrayBuffer();
+  return {
+    bytes: new Uint8Array(buffer),
+    contentType: response.headers.get("content-type") ?? "application/octet-stream",
+  };
 }
 
 export async function uploadAttachment(
@@ -2123,6 +2269,7 @@ export class RpcWebSocketError extends Error {
 
 export function isAuthTransportError(error: unknown): boolean {
   if (error instanceof RpcWebSocketError) {
+    if (isTicketCloseError(error.code, error.reason)) return false;
     return (
       error.authFailure ||
       isAuthCloseCode(error.code) ||
@@ -2164,6 +2311,7 @@ export interface RpcWebSocketHandlers {
     message: ThreadStreamMessage,
   ) => void;
   onPong?: (ts: number) => void;
+  onOpen?: () => void;
   onClose?: (error: RpcWebSocketError | null) => void;
 }
 
@@ -2183,6 +2331,12 @@ interface PendingE2eSend {
   reject(error: unknown): void;
 }
 
+interface ReadyWaiter {
+  resolve(): void;
+  reject(error: unknown): void;
+  cleanup?: () => void;
+}
+
 function appendQuery(url: string, key: string, value: string): string {
   const separator = url.includes("?") ? "&" : "?";
   return `${url}${separator}${encodeURIComponent(key)}=${encodeURIComponent(value)}`;
@@ -2199,10 +2353,13 @@ export class RpcWebSocket {
   private readonly decoder = new TextDecoder();
   private readonly closedPromise: Promise<RpcWebSocketError | null>;
   private readonly pendingE2eSends: PendingE2eSend[] = [];
+  private readonly readyWaiters: ReadyWaiter[] = [];
   private writeChain: Promise<void> = Promise.resolve();
   private resolveClosed!: (error: RpcWebSocketError | null) => void;
+  private openFired = false;
   private closing = false;
   private closedFlag = false;
+  private terminalError: RpcWebSocketError | null = null;
   private closePromise: Promise<void> | null = null;
 
   private constructor(
@@ -2213,6 +2370,9 @@ export class RpcWebSocket {
     this.connection = connection;
     this.handlers = handlers;
     this.e2eSession = e2eSession;
+    if (e2eSession === null) {
+      this.openFired = true;
+    }
     this.closedPromise = new Promise((resolve) => {
       this.resolveClosed = resolve;
     });
@@ -2222,7 +2382,10 @@ export class RpcWebSocket {
   static async connect(options: RpcWebSocketConnectOptions): Promise<RpcWebSocket> {
     const handlers = options.handlers ?? {};
     const serverPublicKey = options.serverPublicKey?.trim();
-    if (serverPublicKey && isE2eCryptoAvailable()) {
+    if (serverPublicKey) {
+      if (!isE2eCryptoAvailable()) {
+        throw new E2eCryptoUnavailableError();
+      }
       let connection: WebSocketConnection | null = null;
       try {
         const { session, helloFrame } = await WsE2eClientSession.start(
@@ -2257,7 +2420,13 @@ export class RpcWebSocket {
     } catch (error) {
       throw normalizeTransportError(error);
     }
-    return new RpcWebSocket(connection, handlers);
+    const socket = new RpcWebSocket(connection, handlers);
+    try {
+      socket.handlers.onOpen?.();
+    } catch (callbackError) {
+      console.error("WebSocket open handler failed:", callbackError);
+    }
+    return socket;
   }
 
   /** Resolves when the read loop ends (clean close yields null). */
@@ -2267,6 +2436,56 @@ export class RpcWebSocket {
 
   get isOpen(): boolean {
     return !this.closedFlag && !this.closing;
+  }
+
+  /** True once E2E handshake (if any) has completed and `onOpen` has fired. */
+  get isReady(): boolean {
+    return this.openFired;
+  }
+
+  /**
+   * Resolves once the transport is ready to carry application frames (for E2E
+   * sockets, strictly after `e2eReady` completes). Rejects if the socket closes
+   * first or `signal` aborts.
+   */
+  waitUntilReady(signal?: AbortSignal): Promise<void> {
+    if (this.openFired) return Promise.resolve();
+    if (this.closedFlag) {
+      return Promise.reject(
+        this.terminalError ?? new RpcWebSocketError("WebSocket closed before handshake completed."),
+      );
+    }
+    if (signal?.aborted) {
+      return Promise.reject(new RpcWebSocketError("WebSocket handshake timed out."));
+    }
+    return new Promise<void>((resolve, reject) => {
+      const waiter: ReadyWaiter = { resolve, reject };
+      if (signal !== undefined) {
+        const onAbort = () => {
+          const idx = this.readyWaiters.indexOf(waiter);
+          if (idx >= 0) this.readyWaiters.splice(idx, 1);
+          reject(new RpcWebSocketError("WebSocket handshake timed out."));
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        waiter.cleanup = () => signal.removeEventListener("abort", onAbort);
+      }
+      this.readyWaiters.push(waiter);
+    });
+  }
+
+  private fireOpen(): void {
+    if (this.openFired || this.closedFlag) return;
+    this.openFired = true;
+    while (this.readyWaiters.length > 0) {
+      const waiter = this.readyWaiters.shift()!;
+      waiter.cleanup?.();
+      waiter.resolve();
+    }
+    try {
+      this.handlers.onOpen?.();
+    } catch (callbackError) {
+      console.error("WebSocket open handler failed:", callbackError);
+    }
   }
 
   private enqueueEncryptedWrite(payload: string): Promise<void> {
@@ -2427,10 +2646,11 @@ export class RpcWebSocket {
             if (code !== null && code !== 1000 && code !== 1005) {
               const message =
                 reason !== "" ? `WebSocket closed (${code}): ${reason}` : `WebSocket closed (${code}).`;
+              const ticketError = isTicketCloseError(code, reason);
               terminalError = new RpcWebSocketError(message, {
                 code,
                 reason,
-                authFailure: isAuthCloseCode(code) || isAuthText(reason),
+                authFailure: !ticketError && (isAuthCloseCode(code) || isAuthText(reason)),
               });
             }
           }
@@ -2478,6 +2698,7 @@ export class RpcWebSocket {
           const entry = this.pendingE2eSends.shift()!;
           this.enqueueEncryptedWrite(entry.payload).then(entry.resolve, entry.reject);
         }
+        this.fireOpen();
         return;
       }
       if (outer.type !== "e2e") {
@@ -2564,7 +2785,13 @@ export class RpcWebSocket {
     if (this.closedFlag) return;
     this.closedFlag = true;
     this.closing = true;
+    this.terminalError = error;
     const rejectError = error ?? new RpcWebSocketError("WebSocket is closed.");
+    while (this.readyWaiters.length > 0) {
+      const waiter = this.readyWaiters.shift()!;
+      waiter.cleanup?.();
+      waiter.reject(rejectError);
+    }
     while (this.pendingE2eSends.length > 0) {
       this.pendingE2eSends.shift()!.reject(rejectError);
     }

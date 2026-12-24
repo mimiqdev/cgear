@@ -110,6 +110,7 @@ import {
   browseFilesystem as browseFilesystemHttp,
   buildAttachmentUrl,
   buildHttpBaseUrl,
+  canonicalizeOrigin,
   cancelThreadHandoff as cancelThreadHandoffHttp,
   checkProtocolVersion,
   checkoutVcsBranch as checkoutVcsBranchHttp,
@@ -189,7 +190,9 @@ import {
   updateScheduledTask as updateScheduledTaskHttp,
   updateServerSettings as updateServerSettingsHttp,
   uploadAttachment as uploadAttachmentHttp,
+  fetchAttachmentBytes as fetchAttachmentBytesHttp,
   verifyAttachment as verifyAttachmentHttp,
+  type AttachmentBytesResult,
   type AttachmentVerification,
   writeRemoteFile as writeRemoteFileHttp,
   type CheckpointTurnDiffOptions,
@@ -663,10 +666,13 @@ export class ClientRegistry {
   }
 
   private clearServerPublicKeyIfUnused(baseUrl: string): void {
+    const targetOrigin = canonicalizeOrigin(baseUrl);
     for (const connection of this.connections.values()) {
-      if (buildHttpBaseUrl(targetOf(connection.saved)) === baseUrl) return;
+      if (canonicalizeOrigin(buildHttpBaseUrl(targetOf(connection.saved))) === targetOrigin) {
+        return;
+      }
     }
-    clearRegisteredServerPublicKey(baseUrl);
+    clearRegisteredServerPublicKey(targetOrigin);
   }
 
   private createConnection(
@@ -741,14 +747,41 @@ export class ClientRegistry {
 
     const attemptSeq = ++this.pairAttemptSeq;
     const target: DirectTarget = { host, port, useTls: input.useTls };
+    const candidateOrigin = canonicalizeOrigin(buildHttpBaseUrl(target));
     const request: PairingExchangeRequest = { code, deviceLabel };
     if (input.deviceOs !== undefined) request.deviceOs = input.deviceOs;
     if (input.deviceType !== undefined) request.deviceType = input.deviceType;
-    const expectedServerPublicKey =
-      input.serverPublicKey?.trim() ||
-      (expectedEnvironmentId !== undefined
-        ? this.connections.get(expectedEnvironmentId)?.saved.serverPublicKey
-        : undefined);
+    const explicitServerPublicKey = input.serverPublicKey?.trim() || undefined;
+    const savedProfiles = explicitServerPublicKey === undefined
+      ? await loadEnvironmentProfiles()
+      : [];
+    const findSavedPin = (): string | undefined => {
+      if (expectedEnvironmentId !== undefined) {
+        const liveById = this.connections.get(expectedEnvironmentId)?.saved.serverPublicKey?.trim();
+        if (liveById) return liveById;
+        const storedById = savedProfiles
+          .find((profile) => profile.environmentId === expectedEnvironmentId)
+          ?.serverPublicKey?.trim();
+        if (storedById) return storedById;
+      }
+      for (const connection of this.connections.values()) {
+        if (canonicalizeOrigin(buildHttpBaseUrl(targetOf(connection.saved))) === candidateOrigin) {
+          const livePin = connection.saved.serverPublicKey?.trim();
+          if (livePin) return livePin;
+        }
+      }
+      for (const profile of savedProfiles) {
+        const profileOrigin = canonicalizeOrigin(
+          buildHttpBaseUrl({ host: profile.host, port: profile.port, useTls: profile.useTls }),
+        );
+        if (profileOrigin === candidateOrigin) {
+          const storedPin = profile.serverPublicKey?.trim();
+          if (storedPin) return storedPin;
+        }
+      }
+      return undefined;
+    };
+    const expectedServerPublicKey = explicitServerPublicKey ?? findSavedPin();
 
     // Pairing exchange sends no existing credentials to the candidate endpoint.
     const response = await exchangePairingCode(
@@ -785,6 +818,29 @@ export class ClientRegistry {
       response.environment.serverPublicKey.trim() !== ""
         ? response.environment.serverPublicKey.trim()
         : undefined;
+    if (explicitServerPublicKey === undefined && expectedServerPublicKey === undefined) {
+      const existingPin =
+        this.connections.get(saved.environmentId)?.saved.serverPublicKey?.trim() ||
+        savedProfiles
+          .find((profile) => profile.environmentId === saved.environmentId)
+          ?.serverPublicKey?.trim();
+      if (existingPin && responseServerPublicKey !== existingPin) {
+        throw new EnvironmentIdentityMismatchError(
+          saved.environmentId,
+          saved.environmentId,
+          {
+            expectedServerPublicKey: existingPin,
+            ...(responseServerPublicKey !== undefined
+              ? { actualServerPublicKey: responseServerPublicKey }
+              : {}),
+            message:
+              responseServerPublicKey === undefined
+                ? `Endpoint did not report serverPublicKey (expected "${existingPin}").`
+                : `Endpoint reported serverPublicKey "${responseServerPublicKey}", expected "${existingPin}".`,
+          },
+        );
+      }
+    }
     if (responseServerPublicKey !== undefined) {
       saved.serverPublicKey = responseServerPublicKey;
     }
@@ -3465,6 +3521,20 @@ export class ClientRegistry {
       buildHttpBaseUrl(targetOf(connection.saved)), connection.saved.token, attachmentId,
     );
     return connection === this.connections.get(environmentId) ? result : "unknown";
+  }
+
+  async fetchAttachmentBytes(
+    environmentId: EnvironmentId,
+    attachmentId: string,
+    signal?: AbortSignal,
+  ): Promise<AttachmentBytesResult> {
+    const connection = this.requireConnection(environmentId);
+    return fetchAttachmentBytesHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      attachmentId,
+      signal,
+    );
   }
 
   attachmentUrl(environmentId: EnvironmentId, attachmentId: string): string | null {

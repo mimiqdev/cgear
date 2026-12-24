@@ -11,6 +11,7 @@ import {
   E2E_WS_C2S_INFO,
   E2E_WS_HELLO_INFO,
   E2E_WS_S2C_INFO,
+  E2eCryptoUnavailableError,
   WsE2eClientSession,
   base64UrlDecode,
   base64UrlEncode,
@@ -32,11 +33,17 @@ import {
   RpcHttpError,
   RpcWebSocket,
   clearAllRegisteredServerPublicKeys,
+  clearRegisteredServerPublicKey,
   exchangePairingCode,
+  fetchAttachmentBytes,
   fetchEnvironmentDescriptor,
   fetchProviders,
   fetchVcsStatus,
+  getRegisteredServerPublicKey,
+  isAuthTransportError,
+  isTicketCloseError,
   registerServerPublicKey,
+  verifyAttachment,
   type RpcWebSocketHandlers,
 } from "./rpcClient";
 import {
@@ -370,7 +377,7 @@ test("HTTP tunnel round-trips automatically via requestJson and handles errors a
         envelope,
         E2E_HTTP_REQ_INFO,
         E2E_HTTP_RESP_INFO,
-        (inner) => {
+        (inner): E2eHttpResponse => {
           expect(inner.headers.Authorization).toBe("Bearer tok-abc");
           if (inner.path === "/api/providers") {
             return {
@@ -902,5 +909,379 @@ test("registry persists serverPublicKey from pairing exchange", async () => {
   } finally {
     globalThis.fetch = originalFetch;
     clearAllRegisteredServerPublicKeys();
+  }
+});
+
+test("concurrent WsE2eClientSession.encryptFrame calls assign strictly distinct monotonic seq values", async () => {
+  const serverStatic = await generateKeyPair();
+  const serverEphemeral = await generateKeyPair();
+  const { session, helloFrame } = await WsE2eClientSession.start(
+    serverStatic.publicKeyB64,
+    "ticket-concurrent",
+  );
+  await session.completeHandshake(serverEphemeral.publicKeyB64);
+
+  // Re-calling completeHandshake must fail because private key and sharedStatic are dropped/zeroed.
+  let secondHandshakeFailed = false;
+  try {
+    await session.completeHandshake(serverEphemeral.publicKeyB64);
+  } catch {
+    secondHandshakeFailed = true;
+  }
+  expect(secondHandshakeFailed).toBe(true);
+
+  const count = 16;
+  const frames = await Promise.all(
+    Array.from({ length: count }, (_, idx) =>
+      session.encryptFrame(JSON.stringify({ type: "ping", ts: idx })),
+    ),
+  );
+  const seqs = frames.map((frame) => frame.seq);
+  expect(seqs).toEqual(Array.from({ length: count }, (_, idx) => idx));
+  expect(new Set(seqs).size).toBe(count);
+
+  // Verify every frame decrypts under its own unique sequence nonce.
+  const clientEphemeralRaw = base64UrlDecode(helloFrame.clientPubKey);
+  const sharedStatic = await x25519(serverStatic.privateKey, clientEphemeralRaw);
+  const sharedFs = await x25519(serverEphemeral.privateKey, clientEphemeralRaw);
+  const ikm = concatBytes(sharedStatic, sharedFs);
+  const saltSess = concatBytes(
+    clientEphemeralRaw,
+    serverEphemeral.publicKeyRaw,
+    serverStatic.publicKeyRaw,
+  );
+  const kC2s = await hkdfAesKey(ikm, saltSess, E2E_WS_C2S_INFO);
+  for (let i = 0; i < count; i += 1) {
+    const plain = await gcmDecrypt(
+      kC2s,
+      buildWsSeqNonce(i),
+      base64UrlDecode(frames[i]!.ciphertext),
+      `${E2E_WS_C2S_INFO}:${i}`,
+    );
+    expect(JSON.parse(decoder.decode(plain))).toEqual({ type: "ping", ts: i });
+  }
+});
+
+test("serverPublicKey registry canonicalizes default ports in origin keys", () => {
+  clearAllRegisteredServerPublicKeys();
+  const key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+  registerServerPublicKey("http://example.com:80/", key);
+  expect(getRegisteredServerPublicKey("http://example.com")).toBe(key);
+  expect(getRegisteredServerPublicKey("http://example.com:80")).toBe(key);
+  clearRegisteredServerPublicKey("http://example.com");
+  expect(getRegisteredServerPublicKey("http://example.com:80")).toBeUndefined();
+
+  registerServerPublicKey("https://example.com:443", key);
+  expect(getRegisteredServerPublicKey("https://example.com")).toBe(key);
+  clearRegisteredServerPublicKey("https://example.com/");
+  expect(getRegisteredServerPublicKey("https://example.com:443")).toBeUndefined();
+});
+
+test("pinned operations fail closed with E2eCryptoUnavailableError when WebCrypto is absent", async () => {
+  const key = (await generateKeyPair()).publicKeyB64;
+  const baseUrl = "http://127.0.0.1:4995";
+  registerServerPublicKey(baseUrl, key);
+
+  const originalCrypto = globalThis.crypto;
+  const originalFetch = globalThis.fetch;
+  let fetchCalled = false;
+  globalThis.fetch = async () => {
+    fetchCalled = true;
+    throw new Error("fetch must not be called when E2E crypto is unavailable");
+  };
+  const cryptoDescriptor = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+  Object.defineProperty(globalThis, "crypto", {
+    configurable: true,
+    writable: true,
+    value: undefined,
+  });
+
+  try {
+    expect(isE2eCryptoAvailable()).toBe(false);
+
+    let pairErr: unknown = null;
+    try {
+      await exchangePairingCode(baseUrl, { code: "ABC", deviceLabel: "Test" }, key);
+    } catch (error) {
+      pairErr = error;
+    }
+    expect(pairErr instanceof E2eCryptoUnavailableError).toBe(true);
+
+    let httpErr: unknown = null;
+    try {
+      await fetchProviders(baseUrl, "tok-secret");
+    } catch (error) {
+      httpErr = error;
+    }
+    expect(httpErr instanceof E2eCryptoUnavailableError).toBe(true);
+
+    let wsErr: unknown = null;
+    try {
+      await RpcWebSocket.connect({
+        wsUrl: "ws://127.0.0.1:4995/api/ws",
+        token: "tok-secret",
+        ticket: "tick-1",
+        serverPublicKey: key,
+      });
+    } catch (error) {
+      wsErr = error;
+    }
+    expect(wsErr instanceof E2eCryptoUnavailableError).toBe(true);
+
+    let attErr: unknown = null;
+    try {
+      await fetchAttachmentBytes(baseUrl, "tok-secret", "att-1");
+    } catch (error) {
+      attErr = error;
+    }
+    expect(attErr instanceof E2eCryptoUnavailableError).toBe(true);
+
+    const verified = await verifyAttachment(baseUrl, "tok-secret", "att-1");
+    expect(verified).toBe("unknown");
+    expect(fetchCalled).toBe(false);
+  } finally {
+    if (cryptoDescriptor !== undefined) {
+      Object.defineProperty(globalThis, "crypto", cryptoDescriptor);
+    } else {
+      Object.defineProperty(globalThis, "crypto", {
+        configurable: true,
+        writable: true,
+        value: originalCrypto,
+      });
+    }
+    globalThis.fetch = originalFetch;
+    clearAllRegisteredServerPublicKeys();
+  }
+});
+
+test("verifyAttachment and fetchAttachmentBytes route through /api/e2e when pinned", async () => {
+  const serverKp = await generateKeyPair();
+  const baseUrl = "http://127.0.0.1:4994";
+  registerServerPublicKey(baseUrl, serverKp.publicKeyB64);
+
+  const originalFetch = globalThis.fetch;
+  const seenOuterRequests: Array<{
+    url: string;
+    method: string;
+    authHeader: string | null;
+    body: string | null;
+  }> = [];
+  const rawBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff, 0x12]);
+
+  globalThis.fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input.toString();
+    const method = init?.method ?? "GET";
+    const headers = init?.headers as Record<string, string> | undefined;
+    const authHeader = headers?.Authorization ?? headers?.authorization ?? null;
+    const body = typeof init?.body === "string" ? init.body : null;
+    seenOuterRequests.push({ url, method, authHeader, body });
+    expect(url).toBe(`${baseUrl}/api/e2e`);
+    expect(method).toBe("POST");
+    expect(authHeader).toBeNull();
+    expect(body?.includes("tok-att-secret")).toBe(false);
+
+    const envelope = JSON.parse(body!) as E2eEnvelope;
+    const handled = await serverHandleEnvelope<E2eHttpRequest, E2eHttpResponse>(
+      serverKp,
+      envelope,
+      E2E_HTTP_REQ_INFO,
+      E2E_HTTP_RESP_INFO,
+      (inner): E2eHttpResponse => {
+        expect(inner.headers.Authorization).toBe("Bearer tok-att-secret");
+        if (inner.method === "HEAD" && inner.path === "/api/attachments/att-ok") {
+          return { status: 200, headers: {}, body: "", bodyEncoding: "utf8" };
+        }
+        if (inner.method === "HEAD" && inner.path === "/api/attachments/att-gone") {
+          return { status: 404, headers: {}, body: "", bodyEncoding: "utf8" };
+        }
+        if (inner.method === "GET" && inner.path === "/api/attachments/att-ok") {
+          let binary = "";
+          for (const byte of rawBytes) binary += String.fromCharCode(byte);
+          return {
+            status: 200,
+            headers: { "Content-Type": "image/png" },
+            body: btoa(binary),
+            bodyEncoding: "base64",
+          };
+        }
+        return { status: 404, headers: {}, body: "not found", bodyEncoding: "utf8" };
+      },
+    );
+    return new Response(JSON.stringify(handled.responseEnvelope), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  try {
+    expect(await verifyAttachment(baseUrl, "tok-att-secret", "att-ok")).toBe("ok");
+    expect(await verifyAttachment(baseUrl, "tok-att-secret", "att-gone")).toBe("missing");
+
+    const downloaded = await fetchAttachmentBytes(baseUrl, "tok-att-secret", "att-ok");
+    expect(downloaded.contentType).toBe("image/png");
+    expect(Array.from(downloaded.bytes)).toEqual(Array.from(rawBytes));
+    expect(seenOuterRequests.length).toBe(3);
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearAllRegisteredServerPublicKeys();
+  }
+});
+
+test("re-pair enforces saved serverPublicKey pin even when environment is disconnected", async () => {
+  await Storage.clear();
+  const pinnedKp = await generateKeyPair();
+  const imposterKp = await generateKeyPair();
+
+  // Save profile directly in Storage without a credential in credStore so it is NOT in live connections.
+  const credStore = createMemoryCredentialStore();
+  await saveEnvironmentWithCredential(
+    {
+      environmentId: "env-disconnected",
+      displayName: "Disconnected Pinned Host",
+      host: "127.0.0.1",
+      port: 4993,
+      useTls: false,
+      sessionId: "sess-old",
+      token: "tok-old",
+      maxRuntimeMode: "full-access",
+      serverPublicKey: pinnedKp.publicKeyB64,
+    },
+    credStore,
+  );
+  // Remove credential so ClientRegistry.init() does NOT create a live connection.
+  await credStore.remove("env-disconnected");
+
+  const registry = new ClientRegistry({ credentialStore: credStore });
+  await registry.init();
+  expect(registry.getConnection("env-disconnected")).toBeNull();
+
+  const originalFetch = globalThis.fetch;
+  let seenEnvelope: E2eEnvelope | null = null;
+  globalThis.fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input.toString();
+    if (url.endsWith("/api/pairing/exchange")) {
+      seenEnvelope = JSON.parse(String(init?.body)) as E2eEnvelope;
+      expect(seenEnvelope.e2e).toBe(1);
+      const handled = await serverHandleEnvelope(
+        pinnedKp,
+        seenEnvelope,
+        E2E_PAIRING_REQ_INFO,
+        E2E_PAIRING_RESP_INFO,
+        () =>
+          ({
+            sessionId: "sess-new",
+            accessToken: "tok-new",
+            scopes: ["orchestration:read"],
+            maxRuntimeMode: "full-access",
+            expiresAt: "2027-01-01T00:00:00Z",
+            environment: makeDescriptor("env-disconnected", imposterKp.publicKeyB64),
+          }) satisfies PairingExchangeResponse,
+      );
+      return new Response(JSON.stringify(handled.responseEnvelope), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify(makeDescriptor("env-disconnected", pinnedKp.publicKeyB64)), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  try {
+    // Re-pairing without passing serverPublicKey must still enforce the saved pin from Storage.
+    let mismatch: unknown = null;
+    try {
+      await registry.pairAndConnect({
+        host: "127.0.0.1",
+        port: 4993,
+        useTls: false,
+        code: "CODE2",
+        deviceLabel: "Desk",
+      });
+    } catch (error) {
+      mismatch = error;
+    }
+    expect(seenEnvelope).not.toBeNull();
+    expect(mismatch instanceof EnvironmentIdentityMismatchError).toBe(true);
+    expect((mismatch as EnvironmentIdentityMismatchError).expectedServerPublicKey).toBe(
+      pinnedKp.publicKeyB64,
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearAllRegisteredServerPublicKeys();
+  }
+});
+
+test("WS close distinguishes recoverable ticket expiration from terminal session revocation", async () => {
+  expect(isTicketCloseError(4408, "")).toBe(true);
+  expect(isTicketCloseError(4401, "invalid_ticket")).toBe(true);
+  expect(isTicketCloseError(4401, "ticket_expired")).toBe(true);
+  expect(isTicketCloseError(4401, "session_revoked")).toBe(false);
+  expect(isTicketCloseError(4401, "session_expired")).toBe(false);
+
+  const serverStatic = await generateKeyPair();
+  const serverEphemeral = await generateKeyPair();
+
+  // Ticket expired close before e2eReady must NOT be classified as authFailure.
+  {
+    const conn = new FakeWebSocketConnection();
+    let openCalled = false;
+    const { session } = await WsE2eClientSession.start(serverStatic.publicKeyB64, "ticket-old");
+    const socket = makeE2eSocket(conn, session, {
+      onOpen: () => {
+        openCalled = true;
+      },
+    });
+    expect(socket.isReady).toBe(false);
+    conn.closeCode = 4401;
+    conn.closeReason = "invalid_ticket";
+    conn.push(null);
+
+    let readyErr: unknown = null;
+    try {
+      await socket.waitUntilReady();
+    } catch (error) {
+      readyErr = error;
+    }
+    expect(openCalled).toBe(false);
+    expect(readyErr).not.toBeNull();
+    expect(isAuthTransportError(readyErr)).toBe(false);
+    const closedErr = await socket.closed;
+    expect(closedErr?.authFailure).toBe(false);
+  }
+
+  // Session revoked close IS classified as authFailure.
+  {
+    const conn = new FakeWebSocketConnection();
+    const { session } = await WsE2eClientSession.start(serverStatic.publicKeyB64, "ticket-rev");
+    const socket = makeE2eSocket(conn, session);
+    conn.closeCode = 4401;
+    conn.closeReason = "session_revoked";
+    conn.push(null);
+    const closedErr = await socket.closed;
+    expect(closedErr?.authFailure).toBe(true);
+    expect(isAuthTransportError(closedErr)).toBe(true);
+  }
+
+  // onOpen and waitUntilReady fire strictly after e2eReady completes.
+  {
+    const conn = new FakeWebSocketConnection();
+    let openCalled = false;
+    const { session } = await WsE2eClientSession.start(serverStatic.publicKeyB64, "ticket-ok");
+    const socket = makeE2eSocket(conn, session, {
+      onOpen: () => {
+        openCalled = true;
+      },
+    });
+    expect(openCalled).toBe(false);
+    expect(socket.isReady).toBe(false);
+
+    const readyPromise = socket.waitUntilReady();
+    conn.push({ type: "e2eReady", serverEphemeralPubKey: serverEphemeral.publicKeyB64 });
+    await readyPromise;
+    expect(openCalled).toBe(true);
+    expect(socket.isReady).toBe(true);
+    await socket.close();
   }
 });
