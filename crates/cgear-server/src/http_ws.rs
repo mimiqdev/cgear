@@ -14,7 +14,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use cgear_contracts::{
-    AuthScope, ChatAttachment, EnvironmentDescriptor, EnvironmentId, LinkOrigin,
+    AuthScope, ChatAttachment, EnvironmentDescriptor, EnvironmentId, ForkThreadRequest,
+    ForkThreadResponse, LinkOrigin,
     OrchestrationCommand, PairingExchangeRequest, PairingExchangeResponse, PeerLinkId,
     ProjectShell, ProviderInstanceId, RpcError, RuntimeMode, SessionId, TerminalId, ThreadDetail,
     ThreadId, ThreadItemsPage, TurnItemId, WsClientFrame, WsServerFrame, WsTicketResponse,
@@ -830,6 +831,60 @@ async fn post_compact_thread(
         return Err(ApiError::new(status, "compact_rejected", message, false));
     }
     Ok(Json(receipt))
+}
+
+async fn post_thread_fork(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    payload: Option<Json<ForkThreadRequest>>,
+) -> ApiResult<ForkThreadResponse> {
+    let session = authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let source_thread_id = ThreadId::new(thread_id);
+    if state
+        .orchestrator
+        .get_thread_shell(&source_thread_id)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .is_none()
+    {
+        return Err(ApiError::not_found(format!(
+            "Thread {source_thread_id} not found."
+        )));
+    }
+    let request = payload.map(|Json(req)| req).unwrap_or_default();
+    let new_thread_id = ThreadId::generate();
+    let receipt = state
+        .orchestrator
+        .dispatch_with_ceiling(
+            OrchestrationCommand::ThreadFork {
+                command_id: cgear_contracts::CommandId::generate(),
+                source_thread_id: source_thread_id.clone(),
+                new_thread_id: new_thread_id.clone(),
+                up_to_run_id: request.up_to_run_id,
+                title: request.title,
+                workspace_mode: request.workspace_mode,
+                side_chat: false,
+            },
+            session.max_runtime_mode,
+        )
+        .await
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    if receipt.status != cgear_contracts::CommandReceiptStatus::Accepted {
+        return Err(ApiError::bad_request(
+            receipt
+                .error
+                .unwrap_or_else(|| "threadFork rejected".to_owned()),
+        ));
+    }
+    let thread = state
+        .orchestrator
+        .get_thread_shell(&new_thread_id)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .ok_or_else(|| ApiError::internal("Forked thread not found after commit."))?;
+    Ok(Json(ForkThreadResponse {
+        thread_id: new_thread_id,
+        thread,
+    }))
 }
 
 async fn get_thread_detail(
@@ -1894,6 +1949,7 @@ fn build_inner_router(state: AppState) -> Router {
             "/api/threads/{thread_id}/usage-limit-recovery/retry-now",
             post(crate::usage_limit_recovery::post_retry_usage_limit_recovery_now),
         )
+        .route("/api/threads/{thread_id}/fork", post(post_thread_fork))
         .route(
             "/api/threads/{thread_id}/create-project",
             post(workspace_api::post_create_project_from_thread),
@@ -1956,6 +2012,14 @@ fn build_inner_router(state: AppState) -> Router {
             get(workspace_api::get_project_pull_request),
         )
         .route(
+            "/api/pull-requests",
+            get(crate::inbox_api::get_global_pull_requests),
+        )
+        .route(
+            "/api/issues",
+            get(crate::inbox_api::get_global_issues),
+        )
+        .route(
             "/api/projects/{project_id}/issues",
             get(workspace_api::get_project_issues),
         )
@@ -2007,7 +2071,8 @@ fn build_inner_router(state: AppState) -> Router {
         )
         .route(
             "/api/threads/{thread_id}/pull-requests",
-            get(workspace_api::get_thread_pull_requests),
+            get(workspace_api::get_thread_pull_requests)
+                .post(crate::inbox_api::post_thread_pull_request_link),
         )
         .route(
             "/api/threads/{thread_id}/pull-request",

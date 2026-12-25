@@ -3,7 +3,8 @@ use cgear_contracts::{
     Actor, AggregateKind, ChatAttachment, CheckpointRecord, CheckpointStatus, CommandId,
     CommandReceipt, CommandReceiptStatus, CreationSource, DelegatedTaskId, DelegatedTaskRecord,
     DelegatedTaskWorkState, DelegatedWakePolicy, EffectLane, EnvironmentId, ForgeKind,
-    InteractionMode, IsoDateTime, IssueLinkSource, IssueState, LimitRecoveryState, LinkOrigin,
+    InboxLinkedThread, InteractionMode, IsoDateTime, IssueLinkSource, IssueState,
+    LimitRecoveryState, LinkOrigin,
     ModelSelection, OrchestrationEvent, OutboxEffect, ProjectId, ProjectShell, ProviderDriverKind,
     ProviderInstanceId, PullRequestInfo, PullRequestLinkSource, PullRequestState, RequestId, RunId,
     RunRecord, RunStatus, RuntimeMode, RuntimeRequest, SessionId, ThreadGroup, ThreadHandoffRecord,
@@ -386,7 +387,7 @@ impl ProjectionStore {
                     workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
                     queue_held, limit_recovery_json, settled_override, settled_at, unsettled_at,
                     snoozed_until, last_visited_at, unread_override, tags_json, group_json, side_chat,
-                    side_chat_context_thread_id
+                    side_chat_context_thread_id, forked_from_thread_id, forked_from_run_id
              FROM threads LEFT JOIN thread_settlements ON thread_settlements.thread_id = threads.id ORDER BY updated_at DESC"
         } else {
             "SELECT id, project_id, title, created_by, creation_source, provider_instance_id,
@@ -398,7 +399,7 @@ impl ProjectionStore {
                     workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
                     queue_held, limit_recovery_json, settled_override, settled_at, unsettled_at,
                     snoozed_until, last_visited_at, unread_override, tags_json, group_json, side_chat,
-                    side_chat_context_thread_id
+                    side_chat_context_thread_id, forked_from_thread_id, forked_from_run_id
              FROM threads LEFT JOIN thread_settlements ON thread_settlements.thread_id = threads.id WHERE archived_at IS NULL ORDER BY updated_at DESC"
         };
         let mut stmt = conn.prepare(sql)?;
@@ -438,7 +439,7 @@ impl ProjectionStore {
                     workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
                     queue_held, limit_recovery_json, settled_override, settled_at, unsettled_at,
                     snoozed_until, last_visited_at, unread_override, tags_json, group_json, side_chat,
-                    side_chat_context_thread_id
+                    side_chat_context_thread_id, forked_from_thread_id, forked_from_run_id
              FROM threads LEFT JOIN thread_settlements ON thread_settlements.thread_id = threads.id WHERE id = ?1",
                 [thread_id.as_str()],
                 map_thread_row,
@@ -463,7 +464,7 @@ impl ProjectionStore {
                     workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
                     queue_held, limit_recovery_json, settled_override, settled_at, unsettled_at,
                     snoozed_until, last_visited_at, unread_override, tags_json, group_json, side_chat,
-                    side_chat_context_thread_id
+                    side_chat_context_thread_id, forked_from_thread_id, forked_from_run_id
              FROM threads LEFT JOIN thread_settlements ON thread_settlements.thread_id = threads.id
              WHERE limit_recovery_json IS NOT NULL
              ORDER BY updated_at ASC",
@@ -536,8 +537,8 @@ impl ProjectionStore {
                 workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
                 queue_held, limit_recovery_json,
                 snoozed_until, last_visited_at, unread_override, tags_json, group_json, side_chat,
-                side_chat_context_thread_id
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37)
+                side_chat_context_thread_id, forked_from_thread_id, forked_from_run_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 provider_instance_id = excluded.provider_instance_id,
@@ -567,7 +568,9 @@ impl ProjectionStore {
                 tags_json = excluded.tags_json,
                 group_json = excluded.group_json,
                 side_chat = excluded.side_chat,
-                side_chat_context_thread_id = excluded.side_chat_context_thread_id",
+                side_chat_context_thread_id = excluded.side_chat_context_thread_id,
+                forked_from_thread_id = excluded.forked_from_thread_id,
+                forked_from_run_id = excluded.forked_from_run_id",
             params![
                 thread.id.as_str(),
                 thread.project_id.as_str(),
@@ -610,6 +613,11 @@ impl ProjectionStore {
                     .side_chat_context_thread_id
                     .as_ref()
                     .map(ThreadId::as_str),
+                thread
+                    .forked_from_thread_id
+                    .as_ref()
+                    .map(ThreadId::as_str),
+                thread.forked_from_run_id.as_ref().map(RunId::as_str),
             ],
         )?;
         if thread.settled_at.is_none() || thread.archived_at.is_some() {
@@ -2705,6 +2713,79 @@ impl ProjectionStore {
         Ok(())
     }
 
+    /// Lists `(host, repository, number, InboxLinkedThread)` across all unarchived threads
+    /// with linked pull requests (excluding dismissed stack links).
+    pub fn list_all_thread_pull_request_links(
+        conn: &Connection,
+    ) -> Result<Vec<(String, String, u64, InboxLinkedThread)>> {
+        let mut stmt = conn.prepare(
+            "SELECT p.host, p.repository, p.number, t.id, t.title, t.status
+             FROM thread_pull_requests p
+             INNER JOIN threads t ON t.id = p.thread_id
+             WHERE p.source != 'stack-dismissed'
+               AND t.archived_at IS NULL
+             ORDER BY t.updated_at DESC, t.id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                let host: String = row.get(0)?;
+                let repository: String = row.get(1)?;
+                let number: i64 = row.get(2)?;
+                let thread_id = ThreadId::new(row.get::<_, String>(3)?);
+                let title: String = row.get(4)?;
+                let status: ThreadStatus =
+                    enum_from_str(&row.get::<_, String>(5)?).map_err(from_sql_err)?;
+                Ok((
+                    host,
+                    repository,
+                    number.max(0) as u64,
+                    InboxLinkedThread {
+                        thread_id,
+                        title,
+                        status,
+                    },
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Lists `(host, repository, number, InboxLinkedThread)` across all unarchived threads
+    /// with linked issues.
+    pub fn list_all_thread_issue_links(
+        conn: &Connection,
+    ) -> Result<Vec<(String, String, u64, InboxLinkedThread)>> {
+        let mut stmt = conn.prepare(
+            "SELECT i.host, i.repository, i.number, t.id, t.title, t.status
+             FROM thread_issues i
+             INNER JOIN threads t ON t.id = i.thread_id
+             WHERE t.archived_at IS NULL
+             ORDER BY t.updated_at DESC, t.id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                let host: String = row.get(0)?;
+                let repository: String = row.get(1)?;
+                let number: i64 = row.get(2)?;
+                let thread_id = ThreadId::new(row.get::<_, String>(3)?);
+                let title: String = row.get(4)?;
+                let status: ThreadStatus =
+                    enum_from_str(&row.get::<_, String>(5)?).map_err(from_sql_err)?;
+                Ok((
+                    host,
+                    repository,
+                    number.max(0) as u64,
+                    InboxLinkedThread {
+                        thread_id,
+                        title,
+                        status,
+                    },
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// Lists all active watched PRs belonging to unarchived, unsettled threads.
     pub fn list_active_watched_pull_requests(
         conn: &Connection,
@@ -3244,6 +3325,8 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadShell> {
         .map_err(|e| from_sql_err(e.into()))?;
     let side_chat = row.get::<_, i64>(38)? != 0;
     let side_chat_context_thread_id = row.get::<_, Option<String>>(39)?.map(ThreadId::new);
+    let forked_from_thread_id = row.get::<_, Option<String>>(40)?.map(ThreadId::new);
+    let forked_from_run_id = row.get::<_, Option<String>>(41)?.map(RunId::new);
 
     Ok(ThreadShell {
         id: ThreadId::new(row.get::<_, String>(0)?),
@@ -3261,6 +3344,8 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadShell> {
             root_thread_id: ThreadId::new(root_thread_id),
             side_chat_context_thread_id,
         },
+        forked_from_thread_id,
+        forked_from_run_id,
         status,
         active_run_id: active_run_id.map(RunId::new),
         latest_run_id: latest_run_id.map(RunId::new),

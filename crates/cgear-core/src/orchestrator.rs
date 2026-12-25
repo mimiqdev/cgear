@@ -2162,6 +2162,8 @@ impl Orchestrator {
                     runtime_mode: RuntimeMode::ApprovalRequired,
                     interaction_mode: payload.thread.interaction_mode,
                     lineage: ThreadLineage::root(thread_id.clone()),
+                    forked_from_thread_id: None,
+                    forked_from_run_id: None,
                     status: ThreadStatus::Idle,
                     active_run_id: None,
                     latest_run_id: None,
@@ -5919,6 +5921,8 @@ fn build_command(
                 runtime_mode: effective_mode,
                 interaction_mode,
                 lineage: ThreadLineage::root(thread_id.clone()),
+                forked_from_thread_id: None,
+                forked_from_run_id: None,
                 status: ThreadStatus::Idle,
                 active_run_id: None,
                 latest_run_id: None,
@@ -6086,32 +6090,14 @@ fn build_command(
                     error: err,
                 });
             }
-            if side_chat {
-                if source.side_chat {
-                    return Ok(CommandDecision::Reject {
-                        aggregate_kind: AggregateKind::Thread,
-                        aggregate_id: source_thread_id.to_string(),
-                        command_type,
-                        error: "A side chat cannot start another side chat.".to_owned(),
-                    });
-                }
-                let is_delegated_child =
-                    source.lineage.relationship_to_parent == Some(ThreadRelationship::Subagent)
-                        || (source.lineage.parent_thread_id.is_some()
-                            && ProjectionStore::find_delegated_task_by_child_thread(
-                                tx,
-                                &source_thread_id,
-                            )?
-                            .is_some());
-                if is_delegated_child {
-                    return Ok(CommandDecision::Reject {
-                        aggregate_kind: AggregateKind::Thread,
-                        aggregate_id: source_thread_id.to_string(),
-                        command_type,
-                        error: "A subagent cannot start a side chat.".to_owned(),
-                    });
-                }
-            }
+            let is_delegated_child =
+                source.lineage.relationship_to_parent == Some(ThreadRelationship::Subagent)
+                    || (source.lineage.parent_thread_id.is_some()
+                        && ProjectionStore::find_delegated_task_by_child_thread(
+                            tx,
+                            &source_thread_id,
+                        )?
+                        .is_some());
             if ProjectionStore::get_thread_shell(tx, &new_thread_id)?.is_some() {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
@@ -6121,73 +6107,18 @@ fn build_command(
                 });
             }
 
-            let copied_items = if side_chat {
+            let source_runs = ProjectionStore::list_runs(tx, &source_thread_id)?;
+            let source_items = if side_chat {
                 Vec::new()
             } else {
-                let source_runs = ProjectionStore::list_runs(tx, &source_thread_id)?;
-                let source_items = ProjectionStore::list_context_items(tx, &source_thread_id)?;
-                if let Some(run_id) = up_to_run_id.as_ref() {
-                    let Some(target_run) = source_runs.iter().find(|run| &run.id == run_id) else {
-                        return Ok(CommandDecision::Reject {
-                            aggregate_kind: AggregateKind::Thread,
-                            aggregate_id: source_thread_id.to_string(),
-                            command_type,
-                            error: format!("run {run_id} not found in thread {source_thread_id}"),
-                        });
-                    };
-                    let cutoff = target_run.ordinal;
-                    let run_ordinals: HashMap<RunId, u64> = source_runs
-                        .iter()
-                        .map(|run| (run.id.clone(), run.ordinal))
-                        .collect();
-                    let last_index = source_items
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(index, item)| {
-                            turn_item_run_id(item)
-                                .and_then(|rid| run_ordinals.get(rid).copied())
-                                .filter(|ordinal| *ordinal <= cutoff)
-                                .map(|_| index)
-                        })
-                        .max();
-                    match last_index {
-                        Some(index) => source_items[..=index]
-                            .iter()
-                            .map(|item| fork_turn_item(item, &new_thread_id))
-                            .collect::<Vec<_>>(),
-                        None => source_items
-                            .iter()
-                            .filter(|item| {
-                                turn_item_run_id(item)
-                                    .and_then(|rid| run_ordinals.get(rid).copied())
-                                    .is_none_or(|ordinal| ordinal <= cutoff)
-                            })
-                            .map(|item| fork_turn_item(item, &new_thread_id))
-                            .collect::<Vec<_>>(),
-                    }
-                } else {
-                    source_items
-                        .iter()
-                        .map(|item| fork_turn_item(item, &new_thread_id))
-                        .collect::<Vec<_>>()
-                }
+                ProjectionStore::list_context_items(tx, &source_thread_id)?
             };
-
-            let effective_mode = narrow_runtime_mode(max_mode, source.runtime_mode);
-            let workspace = if side_chat {
-                source.workspace.clone()
-            } else if let Some(binding) = prepared_workspace {
-                Some(binding)
-            } else if let Some(mode) = workspace_mode {
-                let project = ProjectionStore::get_project_shell(tx, &source.project_id)?;
-                project.map(|project| WorkspaceBinding {
-                    mode,
-                    backend: WorkspaceBackendKind::GitWorktree,
-                    root_path: project.workspace_root,
-                    branch: None,
-                    base_commit: None,
-                    repositories: Vec::new(),
-                })
+            let project_workspace_root = if !side_chat
+                && prepared_workspace.is_none()
+                && workspace_mode.is_some()
+            {
+                ProjectionStore::get_project_shell(tx, &source.project_id)?
+                    .map(|project| project.workspace_root)
             } else {
                 None
             };
@@ -6198,13 +6129,34 @@ fn build_command(
             let explicit_non_placeholder_title = title
                 .as_deref()
                 .is_some_and(|candidate| !thread_title::is_placeholder_thread_title(candidate));
-            let fork_title = title.unwrap_or_else(|| {
-                if side_chat {
-                    "Side chat".to_owned()
-                } else {
-                    format!("{} (fork)", source.title)
+            let plan = match crate::thread_fork::plan_thread_fork(
+                crate::thread_fork::ThreadForkPlanInput {
+                    source: &source,
+                    source_runs: &source_runs,
+                    source_items: &source_items,
+                    project_workspace_root: project_workspace_root.as_deref(),
+                    new_thread_id: new_thread_id.clone(),
+                    up_to_run_id: up_to_run_id.as_ref(),
+                    title,
+                    workspace_mode,
+                    prepared_workspace,
+                    side_chat,
+                    is_delegated_child,
+                    max_runtime_mode: max_mode,
+                    link_origin: fork_link_origin,
+                    now: now.clone(),
+                },
+            ) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: source_thread_id.to_string(),
+                        command_type,
+                        error,
+                    });
                 }
-            });
+            };
             if explicit_non_placeholder_title {
                 thread_title::set_title_origin(
                     tx,
@@ -6213,68 +6165,20 @@ fn build_command(
                     &now,
                 )?;
             }
-            let item_count = copied_items.len() as u32;
-            let latest_message_preview = copied_items.iter().rev().find_map(turn_item_preview);
-            let side_chat_context_thread_id = if side_chat {
-                None
-            } else {
-                source.lineage.side_chat_context_thread_id(source.side_chat).cloned()
-            };
-            let thread = ThreadShell {
-                id: new_thread_id.clone(),
-                project_id: source.project_id.clone(),
-                title: fork_title,
-                created_by: Actor::User,
-                creation_source: CreationSource::Client,
-                provider_instance_id: source.provider_instance_id.clone(),
-                model_selection: source.model_selection.clone(),
-                runtime_mode: effective_mode,
-                interaction_mode: source.interaction_mode,
-                lineage: ThreadLineage {
-                    parent_thread_id: Some(source_thread_id.clone()),
-                    relationship_to_parent: Some(ThreadRelationship::Fork),
-                    root_thread_id: source.lineage.root_thread_id.clone(),
-                    side_chat_context_thread_id,
-                },
-                status: ThreadStatus::Idle,
-                active_run_id: None,
-                latest_run_id: None,
-                active_provider_thread_id: None,
-                pending_request_count: 0,
-                item_count,
-                last_error: None,
-                latest_message_preview,
-                created_at: now.clone(),
-                updated_at: now.clone(),
-                archived_at: None,
-                pinned_at: None,
-                settled_override: None,
-                settled_at: None,
-                unsettled_at: None,
-                snoozed_until: None,
-                last_visited_at: None,
-                unread_override: false,
-                tags: Vec::new(),
-                group: if side_chat {
-                    None
-                } else {
-                    source.group.clone()
-                },
-                workspace,
-                link_origin: fork_link_origin,
-                handoff: None,
-                goal: None,
-                side_chat,
-                queue_held: false,
-                limit_recovery: None,
-                issues: Vec::new(),
-            };
 
             let mut events = vec![thread_event(
                 &new_thread_id,
-                OrchestrationEvent::ThreadCreated { thread },
+                OrchestrationEvent::ThreadCreated {
+                    thread: plan.target_thread,
+                },
             )];
-            for item in copied_items {
+            for run in plan.cloned_runs {
+                events.push(thread_event(
+                    &new_thread_id,
+                    OrchestrationEvent::RunUpdated { run },
+                ));
+            }
+            for item in plan.cloned_items {
                 events.push(thread_event(
                     &new_thread_id,
                     OrchestrationEvent::TurnItemUpserted { item },
@@ -9647,6 +9551,8 @@ fn build_command(
                     root_thread_id: parent_thread.lineage.root_thread_id,
                     side_chat_context_thread_id: None,
                 },
+                forked_from_thread_id: None,
+                forked_from_run_id: None,
                 status: ThreadStatus::Running,
                 active_run_id: Some(child_run_id.clone()),
                 latest_run_id: Some(child_run_id.clone()),
@@ -11296,65 +11202,6 @@ fn turn_item_run_id(item: &TurnItem) -> Option<&RunId> {
         | TurnItem::SystemNote { run_id, .. }
         | TurnItem::SecretRequest { run_id, .. } => run_id.as_ref(),
     }
-}
-
-fn fork_turn_item(item: &TurnItem, new_thread_id: &ThreadId) -> TurnItem {
-    let mut cloned = item.clone();
-    match &mut cloned {
-        TurnItem::UserMessage {
-            id,
-            thread_id,
-            run_id,
-            ..
-        }
-        | TurnItem::AssistantMessage {
-            id,
-            thread_id,
-            run_id,
-            ..
-        }
-        | TurnItem::Reasoning {
-            id,
-            thread_id,
-            run_id,
-            ..
-        }
-        | TurnItem::ToolCall {
-            id,
-            thread_id,
-            run_id,
-            ..
-        }
-        | TurnItem::RuntimeRequest {
-            id,
-            thread_id,
-            run_id,
-            ..
-        }
-        | TurnItem::Error {
-            id,
-            thread_id,
-            run_id,
-            ..
-        }
-        | TurnItem::SystemNote {
-            id,
-            thread_id,
-            run_id,
-            ..
-        }
-        | TurnItem::SecretRequest {
-            id,
-            thread_id,
-            run_id,
-            ..
-        } => {
-            *id = TurnItemId::generate();
-            *thread_id = new_thread_id.clone();
-            *run_id = None;
-        }
-    }
-    cloned
 }
 
 fn set_turn_item_thread(item: &mut TurnItem, new_thread_id: ThreadId) {

@@ -2612,7 +2612,15 @@ async fn execute_effect(
                     setup.prepare(thread_id).await?;
                 }
                 // Read fresh state after setup. A waiting run may have been cancelled or archived.
-                let (thread, run, project, prior_runs, custom_instructions, extra_mcp_servers) = {
+                let (
+                    thread,
+                    run,
+                    project,
+                    prior_runs,
+                    succeeded_start_runs,
+                    custom_instructions,
+                    extra_mcp_servers,
+                ) = {
                     let db = orchestrator.db().lock().expect("database mutex poisoned");
                     let conn = db.connection();
                     let Some(thread) = ProjectionStore::get_thread_shell(conn, thread_id)? else {
@@ -2623,6 +2631,8 @@ async fn execute_effect(
                     };
                     let project = ProjectionStore::get_project_shell(conn, &thread.project_id)?;
                     let prior_runs = ProjectionStore::list_runs(conn, thread_id)?;
+                    let succeeded_start_runs =
+                        crate::orchestrator::list_succeeded_start_turn_run_ids(conn, thread_id)?;
                     let custom_instructions = SettingsStore::get_server_settings(conn)
                         .ok()
                         .and_then(|s| s.custom_instructions);
@@ -2639,6 +2649,7 @@ async fn execute_effect(
                         run,
                         project,
                         prior_runs,
+                        succeeded_start_runs,
                         custom_instructions,
                         extra_mcp_servers,
                     )
@@ -2738,9 +2749,12 @@ async fn execute_effect(
                     return Ok::<_, anyhow::Error>(EffectOutcome::StartSkipped);
                 };
 
-                let has_prior_completed_run = prior_runs
-                    .iter()
-                    .any(|r| r.id != *run_id && r.status == RunStatus::Completed);
+                // Cloned runs from a forked source thread have no succeeded startTurn effect here.
+                let has_prior_completed_run = prior_runs.iter().any(|r| {
+                    r.id != *run_id
+                        && r.status == RunStatus::Completed
+                        && succeeded_start_runs.contains(&r.id)
+                });
                 let is_side_chat_first_turn = thread.side_chat
                     && acquisition.resume_native_thread_id.is_none()
                     && !has_prior_completed_run;

@@ -1607,6 +1607,8 @@ mod tests {
                         runtime_mode: RuntimeMode::ApprovalRequired,
                         interaction_mode: InteractionMode::Default,
                         lineage: ThreadLineage::root(ThreadId::new(&tid)),
+                        forked_from_thread_id: None,
+                        forked_from_run_id: None,
                         status: ThreadStatus::Idle,
                         active_run_id: None,
                         latest_run_id: None,
