@@ -1,6 +1,8 @@
 # 移植差距与验收矩阵
 
-> **2026-12-25 现状更新**：Agent 工具链闭环 PR 1（`request_secret` 安全密钥请求卡片，对照 `/tmp/t3code@739704f1` 的 `SecretRequests.ts`、`SecretRequestRecord.test.ts`、`SecretRequestCard.tsx`）已落地：延迟 MCP 工具 `request_secret`（默认 `delivery="file"` 写入 `0700` 目录内 `0600` 临时文件并按 TTL 覆零删除，支持 `inline` 内存回传与 `Cancel`/超时过期）、`POST /api/threads/{thread_id}/secret-requests/{request_id}/respond`（`AuthScope::OrchestrationOperate` + E2E 保护，禁止外部 `/api/rpc/dispatch` 伪造 `secretRequestRecord`，密文零落库/零日志/零回显），前端 `SecretRequestCard` 接入 `Timeline` 与 `ApprovalBar` 遮罩密码输入、显隐切换、`Enter` 提交与 `Escape` 取消。
+> **2026-12-25 现状更新**：Agent 工具链闭环 PR 1 & PR 2（对照 `/tmp/t3code@739704f1`）已落地：
+> - **PR 1（`request_secret` 安全密钥请求卡片）**：延迟 MCP 工具 `request_secret`（默认 `delivery="file"` 写入 `0700` 目录内 `0600` 临时文件并按 TTL 覆零删除，支持 `inline` 内存回传与 `Cancel`/超时过期）、`POST /api/threads/{thread_id}/secret-requests/{request_id}/respond`（`AuthScope::OrchestrationOperate` + E2E 保护，禁止外部 `/api/rpc/dispatch` 伪造 `secretRequestRecord`，密文零落库/零日志/零回显），前端 `SecretRequestCard` 接入 `Timeline` 与 `ApprovalBar` 遮罩密码输入、显隐切换、`Enter` 提交与 `Escape` 取消。
+> - **PR 2（`cgear_mcp_server_update` 动态 MCP Server 管理与热生效）**：延迟 MCP 工具 `cgear_mcp_servers_read` 与 `cgear_mcp_server_update`（限定 `full-access` 顶层活跃线程、遵循 handoff 锁与 fenced peer link 保护、自动脱敏并支持 `"[REDACTED]"` 保值）、`ProviderSessionManager` 新增 `extra_mcp_fingerprint` 自动回收空闲缓存会话实现免重启热生效、新增 `POST /api/mcp-servers/{id}/probe`（`AuthScope::AccessWrite`）支持 HTTP/SSE 与 stdio 真实 `initialize` + `tools/list` 连通探测，前端 `McpSettingsPanel` 补齐即改即生效说明、单条 Test 按钮、连通状态/工具数/延迟徽章与可展开工具列表。
 
 > **2026-12-24 现状更新**：前端运行时已升级至 **NSH 0.11.0** 并接入 **`nsh-shadcn` 0.1.5** 原生组件库与 `nsh/base` 原生工作台视图（`DiffView`/`Tree`/`Editor`）；自定义终端前端已冻结移除（等待接入 `libghostty`，后端 `PtyManager` 保留）；一次性批次审计日志已清理（历史记录见 git log）。
 

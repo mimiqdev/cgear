@@ -1,14 +1,16 @@
 //! Phase 5 settings, MCP servers, scheduled tasks, sessions, and invite HTTP APIs.
 
+use std::collections::BTreeMap;
+
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use cgear_contracts::{
     AuthScope, AuthorizedSessionInfo, CreateInviteResponse, IsoDateTime, McpServerConfig,
-    McpTransport, ModelSelection, ProjectId, ProviderInstanceDescriptor, ProviderInstanceId,
-    RuntimeMode, ScheduledTaskRecord, ScheduledThreadStrategy, ServerSettings, SessionId, ThreadId,
-    UsageSummaryResponse, WorkspaceMode, narrow_runtime_mode,
+    McpServerProbeResult, McpTransport, ModelSelection, ProjectId, ProviderInstanceDescriptor,
+    ProviderInstanceId, RuntimeMode, ScheduledTaskRecord, ScheduledThreadStrategy, ServerSettings,
+    SessionId, ThreadId, UsageSummaryResponse, WorkspaceMode, narrow_runtime_mode,
 };
 use cgear_core::effect_worker::ProviderRefreshError;
 use cgear_core::{ProjectionStore, SettingsStore};
@@ -187,9 +189,383 @@ fn parse_optional_workspace_mode_field(
     Ok(Some(Some(parsed)))
 }
 
+pub(crate) const MAX_MCP_SERVER_NAME_LEN: usize = 120;
+pub(crate) const MCP_REDACTED_SENTINEL: &str = "[REDACTED]";
+
+pub(crate) fn is_sensitive_mcp_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const NEEDLES: &[&str] = &[
+        "token",
+        "secret",
+        "key",
+        "password",
+        "passwd",
+        "pwd",
+        "authorization",
+        "auth",
+        "cookie",
+        "credential",
+        "cred",
+        "private",
+        "bearer",
+        "signature",
+        "dsn",
+    ];
+    NEEDLES.iter().any(|needle| lower.contains(needle))
+}
+
+fn is_sensitive_query_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "api_key"
+            | "api-key"
+            | "apikey"
+            | "key"
+            | "token"
+            | "access_token"
+            | "access-token"
+            | "auth"
+            | "authorization"
+            | "secret"
+            | "password"
+            | "pwd"
+            | "client_secret"
+            | "signature"
+            | "sig"
+    )
+}
+
+pub(crate) fn collect_sensitive_mcp_values(transport: &McpTransport) -> Vec<String> {
+    let map = match transport {
+        McpTransport::Stdio { env, .. } => env,
+        McpTransport::Http { headers, .. } => headers,
+    };
+    map.iter()
+        .filter(|(k, v)| !v.is_empty() && is_sensitive_mcp_key(k))
+        .map(|(_, v)| v.clone())
+        .collect()
+}
+
+pub(crate) fn redact_sensitive_text(text: &str, sensitive_values: &[String]) -> String {
+    let mut values: Vec<&str> = sensitive_values
+        .iter()
+        .map(String::as_str)
+        .filter(|v| v.len() >= 4)
+        .collect();
+    values.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    values.dedup();
+    let mut out = text.to_owned();
+    for secret in values {
+        if out.contains(secret) {
+            out = out.replace(secret, MCP_REDACTED_SENTINEL);
+        }
+    }
+    out
+}
+
+pub(crate) fn redact_mcp_url_secrets(raw_url: &str) -> (String, bool) {
+    let Some(q_idx) = raw_url.find('?') else {
+        return (raw_url.to_owned(), false);
+    };
+    let (base, rest) = raw_url.split_at(q_idx);
+    let rest = &rest[1..];
+    let (query, fragment) = match rest.find('#') {
+        Some(h_idx) => (&rest[..h_idx], &rest[h_idx..]),
+        None => (rest, ""),
+    };
+    if query.is_empty() {
+        return (raw_url.to_owned(), false);
+    }
+    let mut redacted = false;
+    let parts: Vec<String> = query
+        .split('&')
+        .map(|part| {
+            let Some((k, v)) = part.split_once('=') else {
+                return part.to_owned();
+            };
+            if !v.is_empty() && is_sensitive_query_key(k) {
+                redacted = true;
+                format!("{k}={MCP_REDACTED_SENTINEL}")
+            } else {
+                part.to_owned()
+            }
+        })
+        .collect();
+    (format!("{base}?{}{fragment}", parts.join("&")), redacted)
+}
+
+pub(crate) fn redact_mcp_server_json(server: &McpServerConfig) -> Value {
+    let mut redacted = false;
+    let transport = match &server.transport {
+        McpTransport::Stdio { command, args, env } => {
+            let mut safe_env = serde_json::Map::new();
+            for (k, v) in env {
+                if !v.is_empty() && is_sensitive_mcp_key(k) {
+                    redacted = true;
+                    safe_env.insert(k.clone(), Value::String(MCP_REDACTED_SENTINEL.to_owned()));
+                } else {
+                    safe_env.insert(k.clone(), Value::String(v.clone()));
+                }
+            }
+            json!({
+                "type": "stdio",
+                "command": command,
+                "args": args,
+                "env": safe_env,
+            })
+        }
+        McpTransport::Http { url, headers } => {
+            let (safe_url, url_redacted) = redact_mcp_url_secrets(url);
+            if url_redacted {
+                redacted = true;
+            }
+            let mut safe_headers = serde_json::Map::new();
+            for (k, v) in headers {
+                if !v.is_empty() && is_sensitive_mcp_key(k) {
+                    redacted = true;
+                    safe_headers.insert(k.clone(), Value::String(MCP_REDACTED_SENTINEL.to_owned()));
+                } else {
+                    safe_headers.insert(k.clone(), Value::String(v.clone()));
+                }
+            }
+            json!({
+                "type": "http",
+                "url": safe_url,
+                "headers": safe_headers,
+            })
+        }
+    };
+    json!({
+        "id": server.id,
+        "name": server.name,
+        "enabled": server.enabled,
+        "redacted": redacted,
+        "transport": transport,
+        "createdAt": server.created_at,
+        "updatedAt": server.updated_at,
+    })
+}
+
+pub(crate) fn validate_mcp_server_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("MCP server `name` must be a non-empty string.".to_owned());
+    }
+    if trimmed.chars().count() > MAX_MCP_SERVER_NAME_LEN {
+        return Err(format!(
+            "MCP server `name` must be at most {MAX_MCP_SERVER_NAME_LEN} characters."
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("MCP server `name` must not contain control characters.".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub(crate) fn ensure_unique_mcp_server_name(
+    existing: &[McpServerConfig],
+    name: &str,
+    exclude_id: Option<&str>,
+) -> Result<(), String> {
+    let lower = name.trim().to_ascii_lowercase();
+    if existing.iter().any(|server| {
+        exclude_id != Some(server.id.as_str()) && server.name.trim().to_ascii_lowercase() == lower
+    }) {
+        return Err(format!(
+            "An MCP server named `{}` already exists.",
+            name.trim()
+        ));
+    }
+    Ok(())
+}
+
+fn validate_mcp_var_key(key: &str, kind: &str) -> Result<String, String> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{kind} name must not be empty."));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '=' || c == ':')
+    {
+        return Err(format!(
+            "{kind} name `{trimmed}` must not contain control characters, whitespace, `=`, or `:`."
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_mcp_http_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("HTTP MCP server `url` must not be empty.".to_owned());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("HTTP MCP server `url` must not contain whitespace or control characters.".to_owned());
+    }
+    let rest = if let Some(prefix) = trimmed.get(..8).filter(|p| p.eq_ignore_ascii_case("https://")) {
+        &trimmed[prefix.len()..]
+    } else if let Some(prefix) = trimmed.get(..7).filter(|p| p.eq_ignore_ascii_case("http://")) {
+        &trimmed[prefix.len()..]
+    } else {
+        return Err("HTTP MCP server `url` must start with http:// or https://.".to_owned());
+    };
+    let split = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..split];
+    let host_part = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some(end) = bracketed.find(']') else {
+            return Err("Invalid IPv6 host in HTTP MCP server `url`.".to_owned());
+        };
+        let after = &bracketed[end + 1..];
+        if !after.is_empty() {
+            let Some(port_str) = after.strip_prefix(':') else {
+                return Err("Invalid port in HTTP MCP server `url`.".to_owned());
+            };
+            if port_str.parse::<u16>().is_err() {
+                return Err("Invalid port in HTTP MCP server `url`.".to_owned());
+            }
+        }
+        &bracketed[..end]
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if p.parse::<u16>().is_err() {
+            return Err("Invalid port in HTTP MCP server `url`.".to_owned());
+        }
+        h
+    } else {
+        authority
+    };
+    if host_part.trim().is_empty() {
+        return Err("HTTP MCP server `url` must include a host.".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub(crate) fn validate_mcp_transport(transport: McpTransport) -> Result<McpTransport, String> {
+    match transport {
+        McpTransport::Stdio { command, args, env } => {
+            let command = command.trim().to_owned();
+            if command.is_empty() {
+                return Err("stdio MCP server `command` must not be empty.".to_owned());
+            }
+            if command.chars().any(char::is_control) {
+                return Err("stdio MCP server `command` must not contain control characters.".to_owned());
+            }
+            for arg in &args {
+                if arg.chars().any(char::is_control) {
+                    return Err("stdio MCP server `args` must not contain control characters.".to_owned());
+                }
+            }
+            let mut clean_env = BTreeMap::new();
+            for (k, v) in env {
+                let key = validate_mcp_var_key(&k, "env variable")?;
+                if v.chars().any(char::is_control) {
+                    return Err(format!(
+                        "env variable `{key}` value must not contain control characters."
+                    ));
+                }
+                if clean_env.insert(key.clone(), v).is_some() {
+                    return Err(format!("Duplicate env variable `{key}`."));
+                }
+            }
+            Ok(McpTransport::Stdio {
+                command,
+                args,
+                env: clean_env,
+            })
+        }
+        McpTransport::Http { url, headers } => {
+            let url = validate_mcp_http_url(&url)?;
+            let mut clean_headers = BTreeMap::new();
+            let mut seen_lower = std::collections::HashSet::new();
+            for (k, v) in headers {
+                let key = validate_mcp_var_key(&k, "header")?;
+                if !seen_lower.insert(key.to_ascii_lowercase()) {
+                    return Err(format!("Duplicate HTTP header `{key}`."));
+                }
+                if v.chars().any(char::is_control) {
+                    return Err(format!(
+                        "header `{key}` value must not contain control characters."
+                    ));
+                }
+                clean_headers.insert(key, v);
+            }
+            Ok(McpTransport::Http {
+                url,
+                headers: clean_headers,
+            })
+        }
+    }
+}
+
+pub(crate) fn restore_redacted_secrets(
+    next: McpTransport,
+    existing: Option<&McpTransport>,
+) -> Result<McpTransport, String> {
+    match (next, existing) {
+        (
+            McpTransport::Stdio {
+                command,
+                args,
+                mut env,
+            },
+            Some(McpTransport::Stdio { env: prev_env, .. }),
+        ) => {
+            for (k, v) in env.iter_mut() {
+                if v == MCP_REDACTED_SENTINEL {
+                    let Some(prev) = prev_env.get(k) else {
+                        return Err(format!("No stored secret exists for env variable `{k}`."));
+                    };
+                    *v = prev.clone();
+                }
+            }
+            Ok(McpTransport::Stdio { command, args, env })
+        }
+        (
+            McpTransport::Http {
+                url,
+                mut headers,
+            },
+            Some(McpTransport::Http {
+                headers: prev_headers,
+                ..
+            }),
+        ) => {
+            for (k, v) in headers.iter_mut() {
+                if v == MCP_REDACTED_SENTINEL {
+                    let prev = prev_headers
+                        .iter()
+                        .find(|(pk, _)| pk.eq_ignore_ascii_case(k))
+                        .map(|(_, pv)| pv);
+                    let Some(prev) = prev else {
+                        return Err(format!("No stored secret exists for header `{k}`."));
+                    };
+                    *v = prev.clone();
+                }
+            }
+            Ok(McpTransport::Http { url, headers })
+        }
+        (McpTransport::Stdio { env, .. }, _)
+            if env.values().any(|v| v == MCP_REDACTED_SENTINEL) =>
+        {
+            Err("Cannot use `[REDACTED]` sentinel when creating or changing transport type.".to_owned())
+        }
+        (McpTransport::Http { headers, .. }, _)
+            if headers.values().any(|v| v == MCP_REDACTED_SENTINEL) =>
+        {
+            Err("Cannot use `[REDACTED]` sentinel when creating or changing transport type.".to_owned())
+        }
+        (other, _) => Ok(other),
+    }
+}
+
 fn parse_transport(value: &Value) -> Result<McpTransport, ApiError> {
-    serde_json::from_value(value.clone())
-        .map_err(|err| ApiError::bad_request(format!("Invalid MCP transport: {err}")))
+    let parsed: McpTransport = serde_json::from_value(value.clone())
+        .map_err(|err| ApiError::bad_request(format!("Invalid MCP transport: {err}")))?;
+    validate_mcp_transport(parsed).map_err(ApiError::bad_request)
 }
 
 fn derive_task_name(prompt: &str) -> String {
@@ -307,8 +683,9 @@ pub(crate) async fn post_mcp_server(
             "MCP server body must be a JSON object.",
         ));
     };
-    let name = non_empty_string_field(obj, &["name"])?
+    let raw_name = non_empty_string_field(obj, &["name"])?
         .ok_or_else(|| ApiError::bad_request("Missing required string `name`."))?;
+    let name = validate_mcp_server_name(&raw_name).map_err(ApiError::bad_request)?;
     let transport_value = obj
         .get("transport")
         .ok_or_else(|| ApiError::bad_request("Missing required object `transport`."))?;
@@ -330,18 +707,15 @@ pub(crate) async fn post_mcp_server(
     let now = IsoDateTime::now();
     let config = McpServerConfig {
         id: id.clone(),
-        name,
+        name: name.clone(),
         transport,
         enabled,
         created_at: now.clone(),
         updated_at: now,
     };
     let db = state.db();
-    let exists = SettingsStore::list_mcp_servers(db.connection())
-        .map_err(storage_err)?
-        .iter()
-        .any(|existing| existing.id == id);
-    if exists {
+    let existing = SettingsStore::list_mcp_servers(db.connection()).map_err(storage_err)?;
+    if existing.iter().any(|server| server.id == id) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "conflict",
@@ -349,6 +723,9 @@ pub(crate) async fn post_mcp_server(
             false,
         ));
     }
+    ensure_unique_mcp_server_name(&existing, &name, None).map_err(|msg| {
+        ApiError::new(StatusCode::CONFLICT, "conflict", msg, false)
+    })?;
     SettingsStore::upsert_mcp_server(db.connection(), &config).map_err(storage_err)?;
     Ok(Json(config))
 }
@@ -367,16 +744,23 @@ pub(crate) async fn put_mcp_server(
         ));
     };
     let db = state.db();
-    let mut config = SettingsStore::list_mcp_servers(db.connection())
-        .map_err(storage_err)?
-        .into_iter()
+    let existing = SettingsStore::list_mcp_servers(db.connection()).map_err(storage_err)?;
+    let mut config = existing
+        .iter()
         .find(|server| server.id == id)
+        .cloned()
         .ok_or_else(|| ApiError::not_found(format!("MCP server {id} not found.")))?;
-    if let Some(name) = non_empty_string_field(obj, &["name"])? {
+    if let Some(raw_name) = non_empty_string_field(obj, &["name"])? {
+        let name = validate_mcp_server_name(&raw_name).map_err(ApiError::bad_request)?;
+        ensure_unique_mcp_server_name(&existing, &name, Some(&config.id)).map_err(|msg| {
+            ApiError::new(StatusCode::CONFLICT, "conflict", msg, false)
+        })?;
         config.name = name;
     }
     if let Some(value) = obj.get("transport") {
-        config.transport = parse_transport(value)?;
+        let parsed = parse_transport(value)?;
+        config.transport = restore_redacted_secrets(parsed, Some(&config.transport))
+            .map_err(ApiError::bad_request)?;
     }
     if let Some(value) = obj.get("enabled") {
         config.enabled = value
@@ -386,6 +770,26 @@ pub(crate) async fn put_mcp_server(
     config.updated_at = IsoDateTime::now();
     SettingsStore::upsert_mcp_server(db.connection(), &config).map_err(storage_err)?;
     Ok(Json(config))
+}
+
+pub(crate) async fn post_probe_mcp_server(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<McpServerProbeResult> {
+    authenticate_with_scope(&state, &headers, AuthScope::AccessWrite)?;
+    let config = {
+        let db = state.db();
+        SettingsStore::list_mcp_servers(db.connection())
+            .map_err(storage_err)?
+            .into_iter()
+            .find(|server| server.id == id)
+            .ok_or_else(|| ApiError::not_found(format!("MCP server {id} not found.")))?
+    };
+    let result =
+        crate::mcp_probe::probe_mcp_server(&config, crate::mcp_probe::DEFAULT_MCP_PROBE_TIMEOUT)
+            .await;
+    Ok(Json(result))
 }
 
 pub(crate) async fn delete_mcp_server(

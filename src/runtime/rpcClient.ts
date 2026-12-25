@@ -57,6 +57,7 @@ import type {
   IgnoredFilesResult,
   IsoDateTime,
   McpServerConfig,
+  McpServerProbeResult,
   McpTransport,
   ModelSelection,
   OrchestrationCommand,
@@ -2422,6 +2423,18 @@ export async function deleteMcpServer(
     { method: "DELETE", headers: authGetHeaders(token) },
   );
   return expectOk(payload, "MCP server delete");
+}
+
+export async function probeMcpServer(
+  baseUrl: string,
+  token: string,
+  id: string,
+): Promise<McpServerProbeResult> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, `/api/mcp-servers/${encodeURIComponent(id)}/probe`),
+    postJsonInit(token, {}),
+  );
+  return expectRecord<McpServerProbeResult>(payload, "MCP server probe");
 }
 
 export async function fetchScheduledTasks(

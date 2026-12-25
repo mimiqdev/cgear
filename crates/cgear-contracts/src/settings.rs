@@ -115,6 +115,37 @@ pub struct McpServerConfig {
     pub updated_at: IsoDateTime,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum McpServerProbeStatus {
+    Connected,
+    Disabled,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpProbeToolSummary {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerProbeResult {
+    pub server_id: String,
+    pub name: String,
+    pub ok: bool,
+    pub status: McpServerProbeStatus,
+    pub tool_count: usize,
+    #[serde(default)]
+    pub tools: Vec<McpProbeToolSummary>,
+    pub latency_ms: u64,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScheduledThreadStrategy {

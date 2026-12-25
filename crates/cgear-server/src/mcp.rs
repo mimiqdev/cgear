@@ -526,6 +526,22 @@ const TOOL_SPECS: &[ToolSpec] = &[
         hidden_from_subagents: false,
         search_aliases: &["secret", "password", "token", "api_key", "credential"],
     },
+    ToolSpec {
+        name: "cgear_mcp_servers_read",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["mcp", "mcp_server", "external_mcp", "tools"],
+    },
+    ToolSpec {
+        name: "cgear_mcp_server_update",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: true,
+        search_aliases: &["mcp", "mcp_server", "external_mcp", "tools"],
+    },
 ];
 
 fn find_tool_spec(name: &str) -> Option<&'static ToolSpec> {
@@ -666,6 +682,8 @@ pub const DEFERRED_TOOL_NAMES: &[&str] = &[
     "watch_pull_request",
     "unwatch_pull_request",
     "request_secret",
+    "cgear_mcp_servers_read",
+    "cgear_mcp_server_update",
 ];
 
 /// Every callable MCP tool name, eager and deferred.
@@ -725,6 +743,8 @@ pub const TOOL_NAMES: &[&str] = &[
     "watch_pull_request",
     "unwatch_pull_request",
     "request_secret",
+    "cgear_mcp_servers_read",
+    "cgear_mcp_server_update",
 ];
 
 /// Builds the loopback endpoint injected into provider sessions.
@@ -1169,6 +1189,8 @@ impl OrchestratorMcpService {
             "watch_pull_request" => self.watch_pull_request(args).await,
             "unwatch_pull_request" => self.unwatch_pull_request(args),
             "request_secret" => self.request_secret(args).await,
+            "cgear_mcp_servers_read" => self.cgear_mcp_servers_read(),
+            "cgear_mcp_server_update" => self.cgear_mcp_server_update(args).await,
             other => Err(McpToolError::new(
                 "unknown_tool",
                 format!("Unknown tool: {other}"),
@@ -4238,6 +4260,7 @@ pub fn all_tool_definitions() -> Vec<Value> {
         .map_or(defs.len(), |i| i + 1);
     defs.splice(org_insert..org_insert, organize_tools::definitions());
     defs.extend(secret_tools::definitions());
+    defs.extend(mcp_server_tools::definitions());
     defs
 }
 
@@ -4679,7 +4702,7 @@ mod tests {
         let deferred = deferred_tool_definitions();
         let bytes = utf8_json_bytes(&json!({ "tools": deferred }));
         // Informational sanity bound: ensures the deferred catalog stays reasonably sized.
-        assert!(bytes > 0 && bytes < 32_768, "unexpected deferred size: {bytes}");
+        assert!(bytes > 0 && bytes < 65_536, "unexpected deferred size: {bytes}");
     }
 }
 
@@ -4706,3 +4729,6 @@ mod organize_tools;
 
 #[path = "mcp/secret_tools.rs"]
 mod secret_tools;
+
+#[path = "mcp/mcp_server_tools.rs"]
+mod mcp_server_tools;
