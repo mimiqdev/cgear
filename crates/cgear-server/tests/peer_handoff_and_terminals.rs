@@ -1955,10 +1955,10 @@ async fn clean_peer_close_notifies_only_the_affected_subscription_once() -> Resu
     );
     tokio::time::timeout(Duration::from_secs(5), relay).await??;
     peer.await?;
-    let Some(axum::extract::ws::Message::Text(text)) = rx.recv().await else {
+    let Some(cgear_server::http_ws::WsOutItem::Frame(frame)) = rx.recv().await else {
         bail!("client did not receive relay closure");
     };
-    let WsServerFrame::Error { error, .. } = serde_json::from_str(&text)? else {
+    let WsServerFrame::Error { error, .. } = *frame else {
         bail!("expected scoped disconnect");
     };
     assert_eq!(error.code, "peer_disconnected");
@@ -2000,10 +2000,10 @@ async fn peer_handshake_retry_distinguishes_denial_from_outage() -> Result<()> {
         );
         tokio::time::timeout(Duration::from_secs(5), relay).await??;
         peer.await?;
-        let Some(axum::extract::ws::Message::Text(text)) = rx.recv().await else {
+        let Some(cgear_server::http_ws::WsOutItem::Frame(frame)) = rx.recv().await else {
             bail!("missing relay error");
         };
-        let WsServerFrame::Error { error, .. } = serde_json::from_str(&text)? else {
+        let WsServerFrame::Error { error, .. } = *frame else {
             bail!("expected handshake error");
         };
         assert_eq!(error.code, "peer_unreachable");

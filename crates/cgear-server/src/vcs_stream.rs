@@ -1,6 +1,5 @@
 //! Share local-only Git reads across sockets and threads bound to the same checkout.
 //! Only the per-thread forwarder reads checkpoints. The shared channel never contains them.
-use axum::extract::ws::Message;
 use cgear_contracts::{
     GitBranchesSnapshot, GitStatusSnapshot, ThreadId, VcsStatusSnapshot, WsServerFrame,
 };
@@ -13,12 +12,12 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{mpsc, watch},
+    sync::watch,
     task::JoinHandle,
 };
 
 use crate::{
-    http_ws::{AppState, queue_frame},
+    http_ws::{AppState, WsOutTx, queue_frame},
     workspace_api::resolve_thread_workspace_root,
 };
 
@@ -126,7 +125,7 @@ impl Streams {
         root: String,
         thread_id: ThreadId,
         subscription_id: String,
-        out: mpsc::UnboundedSender<Message>,
+        out: WsOutTx,
     ) -> JoinHandle<()> {
         let state = state.clone();
         let (feed, mut rx) = Self::feed(
@@ -166,7 +165,7 @@ impl Streams {
         root: String,
         thread_id: ThreadId,
         subscription_id: String,
-        out: mpsc::UnboundedSender<Message>,
+        out: WsOutTx,
         operator: Option<cgear_contracts::SessionId>,
     ) -> JoinHandle<()> {
         let state = state.clone();

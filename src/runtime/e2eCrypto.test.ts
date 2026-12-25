@@ -5,8 +5,12 @@ import { PROTOCOL_VERSION, type EnvironmentDescriptor, type PairingExchangeRespo
 import {
   E2E_HTTP_REQ_INFO,
   E2E_HTTP_RESP_INFO,
+  E2E_HTTP_SESS_ID_INFO,
+  E2E_HTTP_SESS_REQ_INFO,
+  E2E_HTTP_SESS_RESP_INFO,
   E2E_PAIRING_REQ_INFO,
   E2E_PAIRING_RESP_INFO,
+  E2E_SESSION_VERSION,
   E2E_VERSION,
   E2E_WS_C2S_INFO,
   E2E_WS_HELLO_INFO,
@@ -18,11 +22,13 @@ import {
   buildWsSeqNonce,
   derivePairingKeys,
   encryptHttpTunnel,
+  encryptHttpTunnelWithNewSession,
   encryptPairingExchange,
   isE2eCryptoAvailable,
   type E2eEnvelope,
   type E2eHttpRequest,
   type E2eHttpResponse,
+  type E2eSessionRequestEnvelope,
   type E2eWsDataFrame,
 } from "./e2eCrypto";
 import { EnvironmentStore } from "./environmentStore";
@@ -1369,5 +1375,196 @@ test("WS close distinguishes recoverable ticket expiration from terminal session
     expect(openCalled).toBe(true);
     expect(socket.isReady).toBe(true);
     await socket.close();
+  }
+});
+
+test("HTTP E2E v2 session fast-path negotiates once, reuses session, falls back on 409, and clears on pin change", async () => {
+  const serverKp = await generateKeyPair();
+  const baseUrl = "http://127.0.0.1:4991";
+  registerServerPublicKey(baseUrl, serverKp.publicKeyB64);
+
+  const sessions = new Map<string, { reqKey: TestCryptoKey; respKey: TestCryptoKey; seen: Set<number> }>();
+  const versionsSeen: number[] = [];
+  let failNextV2Status: { status: number; code: string } | null = null;
+  let tamperNextSessionId = false;
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input.toString();
+    expect(url).toBe(`${baseUrl}/api/e2e`);
+    const body = JSON.parse(String(init?.body)) as E2eEnvelope | E2eSessionRequestEnvelope;
+    versionsSeen.push(body.e2e);
+
+    if (body.e2e === E2E_VERSION) {
+      const clientPubRaw = base64UrlDecode(body.clientPubKey);
+      const shared = await x25519(serverKp.privateKey, clientPubRaw);
+      const salt = concatBytes(clientPubRaw, serverKp.publicKeyRaw);
+      const reqKey = await hkdfAesKey(shared, salt, E2E_HTTP_REQ_INFO);
+      const respKey = await hkdfAesKey(shared, salt, E2E_HTTP_RESP_INFO);
+      const decrypted = await gcmDecrypt(
+        reqKey,
+        base64UrlDecode(body.nonce),
+        base64UrlDecode(body.ciphertext),
+        E2E_HTTP_REQ_INFO,
+      );
+      const inner = JSON.parse(decoder.decode(decrypted)) as E2eHttpRequest;
+      expect(inner.headers.Authorization).toBe("Bearer tok-fast");
+      let sessionId: string | undefined;
+      if (body.establishSession) {
+        const hkdfBase = await globalThis.crypto.subtle.importKey("raw", toBuf(shared), "HKDF", false, ["deriveBits"]);
+        const sidBits = await globalThis.crypto.subtle.deriveBits(
+          { name: "HKDF", hash: "SHA-256", salt: toBuf(salt), info: toBuf(encoder.encode(E2E_HTTP_SESS_ID_INFO)) },
+          hkdfBase,
+          16 * 8,
+        );
+        sessionId = base64UrlEncode(new Uint8Array(sidBits));
+        const sessReqKey = await hkdfAesKey(shared, salt, E2E_HTTP_SESS_REQ_INFO);
+        const sessRespKey = await hkdfAesKey(shared, salt, E2E_HTTP_SESS_RESP_INFO);
+        sessions.set(sessionId, { reqKey: sessReqKey, respKey: sessRespKey, seen: new Set() });
+      }
+      const respPayload: E2eHttpResponse = {
+        status: 200,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ providers: [{ instanceId: "fast-v1" }] }),
+        bodyEncoding: "utf8",
+      };
+      const respNonce = randomNonce();
+      const respCt = await gcmEncrypt(respKey, respNonce, encoder.encode(JSON.stringify(respPayload)), E2E_HTTP_RESP_INFO);
+      return new Response(
+        JSON.stringify({
+          e2e: 1,
+          nonce: base64UrlEncode(respNonce),
+          ciphertext: base64UrlEncode(respCt),
+          ...(sessionId !== undefined
+            ? { sessionId: tamperNextSessionId ? "AAAAAAAAAAAAAAAAAAAAAA" : sessionId }
+            : {}),
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+
+    if (failNextV2Status !== null) {
+      const f = failNextV2Status;
+      failNextV2Status = null;
+      return new Response(
+        JSON.stringify({ code: f.code, message: f.code, retryable: f.status === 409 }),
+        { status: f.status, headers: { "content-type": "application/json" } },
+      );
+    }
+
+    const sess = sessions.get(body.sessionId);
+    if (sess === undefined) {
+      return new Response(
+        JSON.stringify({ code: "e2e_session_unknown", message: "missing", retryable: true }),
+        { status: 409, headers: { "content-type": "application/json" } },
+      );
+    }
+    expect(sess.seen.has(body.seq)).toBe(false);
+    const nonce = buildWsSeqNonce(body.seq);
+    const reqAad = `cgear-e2e-v2:http:req:${body.sessionId}:${body.seq}`;
+    const decrypted = await gcmDecrypt(sess.reqKey, nonce, base64UrlDecode(body.ciphertext), reqAad);
+    const inner = JSON.parse(decoder.decode(decrypted)) as E2eHttpRequest;
+    sess.seen.add(body.seq);
+    const respPayload: E2eHttpResponse = {
+      status: 200,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ providers: [{ instanceId: `fast-v2-${body.seq}` }] }),
+      bodyEncoding: "utf8",
+    };
+    const respAad = `cgear-e2e-v2:http:resp:${body.sessionId}:${body.seq}:${inner.method.toUpperCase()}:${inner.path}`;
+    const respCt = await gcmEncrypt(sess.respKey, nonce, encoder.encode(JSON.stringify(respPayload)), respAad);
+    return new Response(
+      JSON.stringify({
+        e2e: E2E_SESSION_VERSION,
+        sessionId: body.sessionId,
+        seq: body.seq,
+        ciphertext: base64UrlEncode(respCt),
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  };
+
+  try {
+    // 1. First request uses e2e:1 handshake; next three reuse e2e:2 with monotonic seqs.
+    const r0 = await fetchProviders(baseUrl, "tok-fast");
+    expect(r0[0]?.instanceId).toBe("fast-v1");
+    const r1 = await fetchProviders(baseUrl, "tok-fast");
+    expect(r1[0]?.instanceId).toBe("fast-v2-0");
+    const r2 = await fetchProviders(baseUrl, "tok-fast");
+    expect(r2[0]?.instanceId).toBe("fast-v2-1");
+    const r3 = await fetchProviders(baseUrl, "tok-fast");
+    expect(r3[0]?.instanceId).toBe("fast-v2-2");
+    expect(versionsSeen).toEqual([1, 2, 2, 2]);
+
+    // 2. Concurrent calls receive distinct monotonic seqs.
+    const [c1, c2, c3] = await Promise.all([
+      fetchProviders(baseUrl, "tok-fast"),
+      fetchProviders(baseUrl, "tok-fast"),
+      fetchProviders(baseUrl, "tok-fast"),
+    ]);
+    expect(new Set([c1[0]?.instanceId, c2[0]?.instanceId, c3[0]?.instanceId]).size).toBe(3);
+
+    // 3. Server restart / 409 e2e_session_unknown retries transparently with fresh e2e:1 handshake.
+    sessions.clear();
+    const recovered = await fetchProviders(baseUrl, "tok-fast");
+    expect(recovered[0]?.instanceId).toBe("fast-v1");
+    expect(versionsSeen.slice(-2)).toEqual([2, 1]);
+    const afterRecover = await fetchProviders(baseUrl, "tok-fast");
+    expect(afterRecover[0]?.instanceId).toBe("fast-v2-0");
+
+    // 4. 409 e2e_session_expired also retries once with e2e:1.
+    failNextV2Status = { status: 409, code: "e2e_session_expired" };
+    const renewed = await fetchProviders(baseUrl, "tok-fast");
+    expect(renewed[0]?.instanceId).toBe("fast-v1");
+
+    // 5. 400 e2e_replay_detected clears cached session and throws (never masked).
+    failNextV2Status = { status: 400, code: "e2e_replay_detected" };
+    let replayErr: unknown = null;
+    try {
+      await fetchProviders(baseUrl, "tok-fast");
+    } catch (err) {
+      replayErr = err;
+    }
+    expect(replayErr instanceof RpcHttpError).toBe(true);
+    expect((replayErr as RpcHttpError).code).toBe("e2e_replay_detected");
+
+    // 6. Tampered sessionId on handshake response is rejected.
+    tamperNextSessionId = true;
+    let tamperErr: unknown = null;
+    try {
+      const tx = await encryptHttpTunnelWithNewSession(serverKp.publicKeyB64, {
+        method: "GET",
+        path: "/api/providers",
+        headers: { Authorization: "Bearer tok-fast" },
+      });
+      const resp = await fetch(`${baseUrl}/api/e2e`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(tx.envelope),
+      });
+      await tx.decryptResponse(await resp.json());
+    } catch (err) {
+      tamperErr = err;
+    }
+    tamperNextSessionId = false;
+    expect(tamperErr).not.toBeNull();
+    expect(String(tamperErr)).toContain("unexpected E2E sessionId");
+
+    // 7. Re-registering pin clears cached session so next call handshakes fresh.
+    const countBefore = versionsSeen.length;
+    await fetchProviders(baseUrl, "tok-fast");
+    expect(versionsSeen[countBefore]).toBe(1);
+    await fetchProviders(baseUrl, "tok-fast");
+    expect(versionsSeen[countBefore + 1]).toBe(2);
+    registerServerPublicKey(baseUrl, serverKp.publicKeyB64); // same key preserves session
+    await fetchProviders(baseUrl, "tok-fast");
+    expect(versionsSeen[countBefore + 2]).toBe(2);
+    clearRegisteredServerPublicKey(baseUrl);
+    registerServerPublicKey(baseUrl, serverKp.publicKeyB64);
+    await fetchProviders(baseUrl, "tok-fast");
+    expect(versionsSeen[countBefore + 3]).toBe(1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearAllRegisteredServerPublicKeys();
   }
 });

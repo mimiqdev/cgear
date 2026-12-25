@@ -28,6 +28,7 @@ pub mod settings_api;
 pub mod storage_cleanup;
 pub mod usage_limit_recovery;
 pub mod workspace_api;
+pub mod ws_coalesce;
 
 pub use auth::{
     AuthError, AuthenticatedSession, WsTicketStore, authenticate_bearer, create_invite,
@@ -73,12 +74,16 @@ pub use workspace_api::WorkspaceCheckpointEngine;
 use std::future::Future;
 
 use anyhow::Result;
+use axum::serve::ListenerExt as _;
 use tokio::net::TcpListener;
 
 /// Serves the router on an already-bound listener until the task is aborted.
 pub async fn start_server(listener: TcpListener, state: AppState) -> Result<()> {
     state.settlement_scripts.recover()?;
     worktree_setup::resume_pending(&state)?;
+    let listener = listener.tap_io(|stream| {
+        let _ = stream.set_nodelay(true);
+    });
     axum::serve(listener, build_router(state)).await?;
     Ok(())
 }
@@ -112,6 +117,9 @@ where
     state.preview_browser.start_idle_reaper();
     let preview_browser = state.preview_browser.clone();
     let recovery = handoff::recover_handoffs(state.clone());
+    let listener = listener.tap_io(|stream| {
+        let _ = stream.set_nodelay(true);
+    });
     let server = axum::serve(listener, build_router(state)).with_graceful_shutdown(shutdown);
     let served = tokio::select! {
         result = async { server.await } => result,

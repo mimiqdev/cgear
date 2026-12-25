@@ -27,12 +27,16 @@ use zeroize::Zeroizing;
 
 pub const SERVER_IDENTITY_META_KEY: &str = "server_identity_x25519_sk";
 pub const E2E_VERSION: u8 = 1;
+pub const E2E_SESSION_VERSION: u8 = 2;
 pub const MAX_E2E_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 pub const INFO_PAIRING_REQ: &[u8] = b"cgear-e2e-v1:pairing:req";
 pub const INFO_PAIRING_RESP: &[u8] = b"cgear-e2e-v1:pairing:resp";
 pub const INFO_HTTP_REQ: &[u8] = b"cgear-e2e-v1:http:req";
 pub const INFO_HTTP_RESP: &[u8] = b"cgear-e2e-v1:http:resp";
+pub const INFO_HTTP_SESS_ID: &[u8] = b"cgear-e2e-v2:http-sess:id";
+pub const INFO_HTTP_SESS_REQ: &[u8] = b"cgear-e2e-v2:http-sess:req";
+pub const INFO_HTTP_SESS_RESP: &[u8] = b"cgear-e2e-v2:http-sess:resp";
 pub const INFO_WS_HELLO: &[u8] = b"cgear-e2e-v1:ws:hello";
 pub const INFO_WS_C2S: &[u8] = b"cgear-e2e-v1:ws:c2s";
 pub const INFO_WS_S2C: &[u8] = b"cgear-e2e-v1:ws:s2c";
@@ -43,6 +47,10 @@ pub const WS_CLOSE_TICKET_EXPIRED: u16 = 4408;
 
 pub const E2E_REPLAY_TTL: Duration = Duration::from_secs(10 * 60);
 pub const E2E_REPLAY_MAX_ENTRIES: usize = 16_384;
+
+pub const HTTP_E2E_SESSION_TTL: Duration = Duration::from_secs(10 * 60);
+pub const HTTP_E2E_SESSION_MAX_USES: u64 = 1024;
+pub const HTTP_E2E_MAX_SESSIONS: usize = 4_096;
 
 struct ReplayCacheInner {
     entries: HashMap<[u8; 44], Instant>,
@@ -232,6 +240,25 @@ pub struct E2eRequestEnvelope {
     pub client_pub_key: String,
     pub nonce: String,
     pub ciphertext: String,
+    #[serde(default)]
+    pub establish_session: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct E2eAnyRequestEnvelope {
+    pub e2e: u8,
+    #[serde(default)]
+    pub client_pub_key: Option<String>,
+    #[serde(default)]
+    pub establish_session: bool,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub seq: Option<u64>,
+    #[serde(default)]
+    pub nonce: Option<String>,
+    pub ciphertext: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -240,6 +267,225 @@ pub struct E2eResponseEnvelope {
     pub e2e: u8,
     pub nonce: String,
     pub ciphertext: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct E2eSessionResponseEnvelope {
+    pub e2e: u8,
+    pub session_id: String,
+    pub seq: u64,
+    pub ciphertext: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HttpE2eSessionError {
+    UnknownSession,
+    ExpiredSession,
+    ReplayDetected,
+    DecryptFailed(String),
+}
+
+impl fmt::Display for HttpE2eSessionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownSession => f.write_str("E2E session not found."),
+            Self::ExpiredSession => f.write_str("E2E session expired or exhausted."),
+            Self::ReplayDetected => f.write_str("Duplicate or out-of-window E2E session sequence rejected."),
+            Self::DecryptFailed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+/// 128-bit sliding anti-replay window for concurrent HTTP session requests.
+#[derive(Debug, Default)]
+struct SeqReplayWindow {
+    has_seen_any: bool,
+    highest_seq: u64,
+    bitmap: u128,
+}
+
+impl SeqReplayWindow {
+    fn can_accept(&self, seq: u64) -> bool {
+        if !self.has_seen_any || seq > self.highest_seq {
+            return true;
+        }
+        let diff = self.highest_seq - seq;
+        if diff >= 128 {
+            return false;
+        }
+        (self.bitmap & (1u128 << diff)) == 0
+    }
+
+    fn record(&mut self, seq: u64) -> bool {
+        if !self.has_seen_any {
+            self.has_seen_any = true;
+            self.highest_seq = seq;
+            self.bitmap = 1;
+            return true;
+        }
+        if seq > self.highest_seq {
+            let shift = seq - self.highest_seq;
+            self.bitmap = if shift >= 128 {
+                1
+            } else {
+                (self.bitmap << shift) | 1
+            };
+            self.highest_seq = seq;
+            return true;
+        }
+        let diff = self.highest_seq - seq;
+        if diff >= 128 {
+            return false;
+        }
+        let mask = 1u128 << diff;
+        if (self.bitmap & mask) != 0 {
+            return false;
+        }
+        self.bitmap |= mask;
+        true
+    }
+}
+
+struct HttpE2eSession {
+    req_key: Zeroizing<[u8; 32]>,
+    resp_key: Zeroizing<[u8; 32]>,
+    created_at: Instant,
+    expires_at: Instant,
+    uses: u64,
+    replay: SeqReplayWindow,
+}
+
+struct HttpE2eSessionStoreInner {
+    sessions: HashMap<String, HttpE2eSession>,
+    order: VecDeque<(String, Instant)>,
+}
+
+/// Bounded in-memory store for derived symmetric HTTP E2E tunnel sessions (`e2e: 2`).
+pub struct HttpE2eSessionStore {
+    ttl: Duration,
+    max_uses: u64,
+    max_sessions: usize,
+    inner: Mutex<HttpE2eSessionStoreInner>,
+}
+
+impl Default for HttpE2eSessionStore {
+    fn default() -> Self {
+        Self::new(
+            HTTP_E2E_SESSION_TTL,
+            HTTP_E2E_SESSION_MAX_USES,
+            HTTP_E2E_MAX_SESSIONS,
+        )
+    }
+}
+
+impl HttpE2eSessionStore {
+    pub fn new(ttl: Duration, max_uses: u64, max_sessions: usize) -> Self {
+        Self {
+            ttl,
+            max_uses,
+            max_sessions,
+            inner: Mutex::new(HttpE2eSessionStoreInner {
+                sessions: HashMap::new(),
+                order: VecDeque::new(),
+            }),
+        }
+    }
+
+    /// Inserts a newly derived HTTP E2E session (evicting expired then oldest entries if full).
+    pub fn insert(&self, session_id: String, req_key: Zeroizing<[u8; 32]>, resp_key: Zeroizing<[u8; 32]>) {
+        if self.max_sessions == 0 || self.max_uses == 0 {
+            return;
+        }
+        let mut inner = self.inner.lock().expect("http e2e session store mutex poisoned");
+        let now = Instant::now();
+        self.evict_expired(&mut inner, now);
+        while inner.sessions.len() >= self.max_sessions {
+            let Some((old_id, created_at)) = inner.order.pop_front() else {
+                break;
+            };
+            if inner
+                .sessions
+                .get(&old_id)
+                .is_some_and(|s| s.created_at == created_at)
+            {
+                inner.sessions.remove(&old_id);
+            }
+        }
+        let session = HttpE2eSession {
+            req_key,
+            resp_key,
+            created_at: now,
+            expires_at: now + self.ttl,
+            uses: 0,
+            replay: SeqReplayWindow::default(),
+        };
+        inner.order.push_back((session_id.clone(), now));
+        inner.sessions.insert(session_id, session);
+    }
+
+    /// Looks up session keys and pre-checks expiry, use cap, and replay window without mutating state.
+    /// Does not hold the lock during AEAD decryption or request dispatch.
+    fn snapshot_keys(
+        &self,
+        session_id: &str,
+        seq: u64,
+    ) -> Result<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>), HttpE2eSessionError> {
+        let mut inner = self.inner.lock().expect("http e2e session store mutex poisoned");
+        let now = Instant::now();
+        let Some(session) = inner.sessions.get(session_id) else {
+            return Err(HttpE2eSessionError::UnknownSession);
+        };
+        if now >= session.expires_at || session.uses >= self.max_uses || seq >= self.max_uses {
+            inner.sessions.remove(session_id);
+            return Err(HttpE2eSessionError::ExpiredSession);
+        }
+        if !session.replay.can_accept(seq) {
+            return Err(HttpE2eSessionError::ReplayDetected);
+        }
+        Ok((session.req_key.clone(), session.resp_key.clone()))
+    }
+
+    /// Atomically commits `seq` and increments `uses` after AEAD decryption succeeds.
+    fn commit_seq(&self, session_id: &str, seq: u64) -> Result<(), HttpE2eSessionError> {
+        let mut inner = self.inner.lock().expect("http e2e session store mutex poisoned");
+        let now = Instant::now();
+        let Some(session) = inner.sessions.get_mut(session_id) else {
+            return Err(HttpE2eSessionError::UnknownSession);
+        };
+        if now >= session.expires_at || session.uses >= self.max_uses || seq >= self.max_uses {
+            inner.sessions.remove(session_id);
+            return Err(HttpE2eSessionError::ExpiredSession);
+        }
+        if !session.replay.record(seq) {
+            return Err(HttpE2eSessionError::ReplayDetected);
+        }
+        session.uses += 1;
+        Ok(())
+    }
+
+    fn evict_expired(&self, inner: &mut HttpE2eSessionStoreInner, now: Instant) {
+        while let Some((old_id, created_at)) = inner.order.front().cloned() {
+            let remove = inner
+                .sessions
+                .get(&old_id)
+                .is_none_or(|s| s.created_at == created_at && now >= s.expires_at);
+            if remove {
+                inner.order.pop_front();
+                if inner
+                    .sessions
+                    .get(&old_id)
+                    .is_some_and(|s| s.created_at == created_at && now >= s.expires_at)
+                {
+                    inner.sessions.remove(&old_id);
+                }
+            } else {
+                break;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -357,10 +603,26 @@ pub struct OpenedRequestEnvelope {
     pub plaintext: Vec<u8>,
     pub resp_key: Zeroizing<[u8; 32]>,
     pub replay_key: [u8; 44],
+    pub new_session: Option<DerivedHttpSession>,
+}
+
+/// Newly derived symmetric HTTP tunnel session material returned when `establishSession` is set.
+pub struct DerivedHttpSession {
+    pub session_id: String,
+    pub req_key: Zeroizing<[u8; 32]>,
+    pub resp_key: Zeroizing<[u8; 32]>,
+}
+
+/// Authenticated result of decrypting an `e2e: 2` HTTP session fast-path request.
+pub struct OpenedSessionEnvelope {
+    pub plaintext: Vec<u8>,
+    pub session_id: String,
+    pub seq: u64,
+    pub resp_key: Zeroizing<[u8; 32]>,
 }
 
 /// Opens a stateless encrypted request envelope (pairing or HTTP tunnel) and returns
-/// the decrypted plaintext, response key, and decoded replay cache key.
+/// the decrypted plaintext, response key, decoded replay cache key, and optional derived session.
 pub fn open_request_envelope(
     identity: &ServerIdentity,
     envelope: &E2eRequestEnvelope,
@@ -385,6 +647,19 @@ pub fn open_request_envelope(
     let resp_key = hkdf_derive_32(&shared[..], &salt, resp_info)?;
     let plaintext = aead_decrypt(&req_key, &nonce, req_info, &ciphertext)?;
 
+    let new_session = if envelope.establish_session {
+        let sess_id_raw = hkdf_derive_bytes(&shared[..], &salt, INFO_HTTP_SESS_ID, 16)?;
+        let sess_req_key = hkdf_derive_32(&shared[..], &salt, INFO_HTTP_SESS_REQ)?;
+        let sess_resp_key = hkdf_derive_32(&shared[..], &salt, INFO_HTTP_SESS_RESP)?;
+        Some(DerivedHttpSession {
+            session_id: B64_URL.encode(&sess_id_raw[..]),
+            req_key: sess_req_key,
+            resp_key: sess_resp_key,
+        })
+    } else {
+        None
+    };
+
     let mut replay_key = [0u8; 44];
     replay_key[..32].copy_from_slice(&client_pub_raw);
     replay_key[32..].copy_from_slice(&nonce);
@@ -393,6 +668,34 @@ pub fn open_request_envelope(
         plaintext,
         resp_key,
         replay_key,
+        new_session,
+    })
+}
+
+/// Opens an `e2e: 2` session fast-path HTTP tunnel request.
+/// Replay state is updated atomically only after AEAD authentication succeeds.
+pub fn open_session_request_envelope(
+    sessions: &HttpE2eSessionStore,
+    session_id: &str,
+    seq: u64,
+    ciphertext_b64: &str,
+) -> Result<OpenedSessionEnvelope, HttpE2eSessionError> {
+    if session_id.is_empty() || session_id.len() > 64 {
+        return Err(HttpE2eSessionError::DecryptFailed("invalid sessionId".to_owned()));
+    }
+    let (req_key, resp_key) = sessions.snapshot_keys(session_id, seq)?;
+    let ciphertext = decode_b64_url(ciphertext_b64, "ciphertext")
+        .map_err(|e| HttpE2eSessionError::DecryptFailed(e.0))?;
+    let nonce = seq_to_nonce(seq);
+    let aad = format!("cgear-e2e-v2:http:req:{session_id}:{seq}");
+    let plaintext = aead_decrypt(&req_key, &nonce, aad.as_bytes(), &ciphertext)
+        .map_err(|e| HttpE2eSessionError::DecryptFailed(e.0))?;
+    sessions.commit_seq(session_id, seq)?;
+    Ok(OpenedSessionEnvelope {
+        plaintext,
+        session_id: session_id.to_owned(),
+        seq,
+        resp_key,
     })
 }
 
@@ -402,12 +705,43 @@ pub fn seal_response_envelope(
     resp_info: &[u8],
     plaintext: &[u8],
 ) -> Result<E2eResponseEnvelope, E2eError> {
+    seal_response_envelope_with_session(resp_key, resp_info, plaintext, None)
+}
+
+/// Seals a stateless encrypted response envelope and optionally includes the confirmed `sessionId`.
+pub fn seal_response_envelope_with_session(
+    resp_key: &[u8; 32],
+    resp_info: &[u8],
+    plaintext: &[u8],
+    session_id: Option<String>,
+) -> Result<E2eResponseEnvelope, E2eError> {
     let mut nonce = [0u8; 12];
     getrandom::fill(&mut nonce).map_err(|e| E2eError::new(format!("OS CSPRNG failure: {e}")))?;
     let ciphertext = aead_encrypt(resp_key, &nonce, resp_info, plaintext)?;
     Ok(E2eResponseEnvelope {
         e2e: E2E_VERSION,
         nonce: B64_URL.encode(nonce),
+        ciphertext: B64_URL.encode(ciphertext),
+        session_id,
+    })
+}
+
+/// Seals an `e2e: 2` session fast-path response bound to `(session_id, seq, method, path)`.
+pub fn seal_session_response_envelope(
+    resp_key: &[u8; 32],
+    session_id: &str,
+    seq: u64,
+    method: &str,
+    path: &str,
+    plaintext: &[u8],
+) -> Result<E2eSessionResponseEnvelope, E2eError> {
+    let nonce = seq_to_nonce(seq);
+    let aad = format!("cgear-e2e-v2:http:resp:{session_id}:{seq}:{method}:{path}");
+    let ciphertext = aead_encrypt(resp_key, &nonce, aad.as_bytes(), plaintext)?;
+    Ok(E2eSessionResponseEnvelope {
+        e2e: E2E_SESSION_VERSION,
+        session_id: session_id.to_owned(),
+        seq,
         ciphertext: B64_URL.encode(ciphertext),
     })
 }
@@ -616,6 +950,14 @@ fn hkdf_derive_32(ikm: &[u8], salt: &[u8], info: &[u8]) -> Result<Zeroizing<[u8;
     Ok(okm)
 }
 
+fn hkdf_derive_bytes(ikm: &[u8], salt: &[u8], info: &[u8], len: usize) -> Result<Zeroizing<Vec<u8>>, E2eError> {
+    let hk = Hkdf::<Sha256>::new(Some(salt), ikm);
+    let mut okm = Zeroizing::new(vec![0u8; len]);
+    hk.expand(info, &mut okm[..])
+        .map_err(|_| E2eError::new("HKDF expansion failed"))?;
+    Ok(okm)
+}
+
 fn aead_encrypt(
     key: &[u8; 32],
     nonce: &[u8; 12],
@@ -707,5 +1049,77 @@ mod tests {
         assert!(!cache.check_and_insert(key(3)));
         assert!(!cache.check_and_insert(key(4)));
         assert!(cache.check_and_insert(key(2)));
+    }
+
+    #[test]
+    fn session_replay_window_allows_out_of_order_and_rejects_duplicates_and_old_seqs() {
+        let mut win = SeqReplayWindow::default();
+        assert!(win.record(0));
+        assert!(!win.record(0));
+
+        // Out-of-order within window accepted once each.
+        assert!(win.record(5));
+        assert!(win.record(3));
+        assert!(win.record(1));
+        assert!(!win.record(3));
+        assert!(!win.record(5));
+
+        // Jump ahead by 128+: older entries fall outside the window.
+        assert!(win.record(200));
+        assert!(!win.record(72)); // 200 - 72 == 128
+        assert!(win.record(73)); // 200 - 73 == 127 (inside window)
+        assert!(!win.record(73));
+    }
+
+    #[test]
+    fn session_store_enforces_expiry_max_uses_and_tamper_does_not_advance_window() {
+        let store = HttpE2eSessionStore::new(Duration::from_millis(40), 3, 2);
+        let req_key = Zeroizing::new([7u8; 32]);
+        let resp_key = Zeroizing::new([9u8; 32]);
+        store.insert("sid-1".to_owned(), req_key.clone(), resp_key.clone());
+
+        // Tampered ciphertext must not consume sequence 0.
+        let err = open_session_request_envelope(&store, "sid-1", 0, "AAAA").err().expect("error");
+        assert!(matches!(err, HttpE2eSessionError::DecryptFailed(_)));
+
+        // Valid request with seq=0 succeeds right after failed tamper.
+        let aad0 = b"cgear-e2e-v2:http:req:sid-1:0";
+        let ct0 = aead_encrypt(&req_key, &seq_to_nonce(0), aad0, b"hello").unwrap();
+        let opened = open_session_request_envelope(&store, "sid-1", 0, &B64_URL.encode(&ct0)).ok().expect("opened");
+        assert_eq!(opened.plaintext, b"hello");
+
+        // Replaying seq=0 is rejected.
+        let replay = open_session_request_envelope(&store, "sid-1", 0, &B64_URL.encode(&ct0)).err().expect("replay");
+        assert_eq!(replay, HttpE2eSessionError::ReplayDetected);
+
+        // Two more valid requests reach max_uses == 3; fourth expires the session.
+        for seq in [1u64, 2] {
+            let aad = format!("cgear-e2e-v2:http:req:sid-1:{seq}");
+            let ct = aead_encrypt(&req_key, &seq_to_nonce(seq), aad.as_bytes(), b"ok").unwrap();
+            assert!(open_session_request_envelope(&store, "sid-1", seq, &B64_URL.encode(&ct)).is_ok());
+        }
+        let exhausted = open_session_request_envelope(&store, "sid-1", 2, &B64_URL.encode(&ct0)).err().expect("exhausted");
+        assert_eq!(exhausted, HttpE2eSessionError::ExpiredSession);
+
+        // TTL expiration.
+        store.insert("sid-ttl".to_owned(), req_key, resp_key);
+        std::thread::sleep(Duration::from_millis(55));
+        let expired = open_session_request_envelope(&store, "sid-ttl", 0, &B64_URL.encode(&ct0)).err().expect("expired");
+        assert_eq!(expired, HttpE2eSessionError::ExpiredSession);
+    }
+
+    #[test]
+    fn session_store_evicts_oldest_when_full() {
+        let store = HttpE2eSessionStore::new(Duration::from_secs(60), 10, 2);
+        store.insert("s1".to_owned(), Zeroizing::new([1u8; 32]), Zeroizing::new([2u8; 32]));
+        store.insert("s2".to_owned(), Zeroizing::new([3u8; 32]), Zeroizing::new([4u8; 32]));
+        store.insert("s3".to_owned(), Zeroizing::new([5u8; 32]), Zeroizing::new([6u8; 32]));
+
+        assert_eq!(
+            store.snapshot_keys("s1", 0).unwrap_err(),
+            HttpE2eSessionError::UnknownSession
+        );
+        assert!(store.snapshot_keys("s2", 0).is_ok());
+        assert!(store.snapshot_keys("s3", 0).is_ok());
     }
 }

@@ -6,18 +6,16 @@
 
 use std::time::Duration;
 
-use axum::extract::ws::Message;
 use cgear_contracts::{
     CommandOutputKind, RpcError, ThreadId, ThreadStreamMessage, ToolCallStatus, TurnItem,
     TurnItemId, WsServerFrame,
 };
 use cgear_core::ProjectionStore;
 use serde_json::Value;
-use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::http_ws::{AppState, queue_error, queue_frame};
+use crate::http_ws::{AppState, WsOutTx, queue_error, queue_frame};
 
 /// Bounded UTF-8 tail retained per command output frame/subscription (aligned
 /// with upstream `TERMINAL_OUTPUT_TAIL_CHARS = 64 * 1024`).
@@ -371,7 +369,7 @@ pub(crate) fn start_command_output_subscription(
     thread_id: ThreadId,
     item_id: TurnItemId,
     after_seq: Option<u64>,
-    out_tx: mpsc::UnboundedSender<Message>,
+    out_tx: WsOutTx,
 ) -> Result<JoinHandle<()>, RpcError> {
     let (head_seq, initial_text, initial_running) =
         read_tool_call_state(state, &thread_id, &item_id)?;

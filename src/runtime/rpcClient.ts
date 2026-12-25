@@ -3,9 +3,10 @@ import { connect, type WebSocketConnection } from "websocket";
 import { AUTH_SCOPES, PROTOCOL_VERSION, type AuthScope } from "../contracts";
 import {
   E2eCryptoUnavailableError,
+  HttpE2eClientSession,
   WsE2eClientSession,
   base64Decode,
-  encryptHttpTunnel,
+  encryptHttpTunnelWithNewSession,
   encryptPairingExchange,
   isE2eCryptoAvailable,
   type E2eHttpRequest,
@@ -162,6 +163,20 @@ export interface DirectTarget {
 }
 
 const serverPublicKeysByBaseUrl = new Map<string, string>();
+const httpE2eSessionsByKey = new Map<string, HttpE2eClientSession>();
+
+function httpE2eSessionCacheKey(origin: string, serverPublicKey: string): string {
+  return `${canonicalizeOrigin(origin)}\n${serverPublicKey}`;
+}
+
+function clearHttpE2eSessionsForOrigin(origin: string): void {
+  const prefix = `${canonicalizeOrigin(origin)}\n`;
+  for (const key of httpE2eSessionsByKey.keys()) {
+    if (key.startsWith(prefix)) {
+      httpE2eSessionsByKey.delete(key);
+    }
+  }
+}
 
 /** Canonicalizes a base URL to its origin (`scheme://host[:nonDefaultPort]`) for pin lookups. */
 export function canonicalizeOrigin(baseUrl: string): string {
@@ -177,6 +192,10 @@ export function canonicalizeOrigin(baseUrl: string): string {
 export function registerServerPublicKey(baseUrl: string, serverPublicKey?: string): void {
   const origin = canonicalizeOrigin(baseUrl);
   const trimmed = serverPublicKey?.trim();
+  const prev = serverPublicKeysByBaseUrl.get(origin);
+  if (prev !== trimmed) {
+    clearHttpE2eSessionsForOrigin(origin);
+  }
   if (trimmed) {
     serverPublicKeysByBaseUrl.set(origin, trimmed);
   } else {
@@ -189,11 +208,14 @@ export function getRegisteredServerPublicKey(baseUrl: string): string | undefine
 }
 
 export function clearRegisteredServerPublicKey(baseUrl: string): void {
-  serverPublicKeysByBaseUrl.delete(canonicalizeOrigin(baseUrl));
+  const origin = canonicalizeOrigin(baseUrl);
+  serverPublicKeysByBaseUrl.delete(origin);
+  clearHttpE2eSessionsForOrigin(origin);
 }
 
 export function clearAllRegisteredServerPublicKeys(): void {
   serverPublicKeysByBaseUrl.clear();
+  httpE2eSessionsByKey.clear();
 }
 
 export function formatHost(host: string): string {
@@ -543,6 +565,7 @@ async function requestE2eTunnel(
   parsedUrl: URL,
   serverPublicKey: string,
   init: RequestInit,
+  allowSessionRetry = true,
 ): Promise<E2eHttpResponse> {
   if (!isE2eCryptoAvailable()) {
     throw new E2eCryptoUnavailableError();
@@ -556,8 +579,57 @@ async function requestE2eTunnel(
     innerReq.body = init.body;
     innerReq.bodyEncoding = "utf8";
   }
-  const tx = await encryptHttpTunnel(serverPublicKey, innerReq);
+
   const tunnelUrl = joinUrl(parsedUrl.origin, "/api/e2e");
+  const cacheKey = httpE2eSessionCacheKey(parsedUrl.origin, serverPublicKey);
+  const cachedSession = httpE2eSessionsByKey.get(cacheKey);
+  if (cachedSession !== undefined) {
+    const fastTx = await cachedSession.encryptRequest(innerReq);
+    if (fastTx !== null) {
+      const response = await fetch(
+        tunnelUrl,
+        withTimeout({
+          method: "POST",
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(fastTx.envelope),
+          ...(init.signal !== undefined ? { signal: init.signal } : {}),
+          ...(init.cache !== undefined ? { cache: init.cache } : {}),
+          redirect: "error",
+        }),
+      );
+      assertSameOriginResponse(tunnelUrl, response);
+      const outerText = await response.text();
+      if (!response.ok) {
+        const httpErr = buildHttpError(response.status, response.statusText, outerText);
+        if (httpE2eSessionsByKey.get(cacheKey) === cachedSession) {
+          httpE2eSessionsByKey.delete(cacheKey);
+        }
+        if (
+          allowSessionRetry &&
+          response.status === 409 &&
+          (httpErr.code === "e2e_session_unknown" || httpErr.code === "e2e_session_expired")
+        ) {
+          return requestE2eTunnel(parsedUrl, serverPublicKey, init, false);
+        }
+        throw httpErr;
+      }
+      let outerJson: unknown;
+      try {
+        outerJson = JSON.parse(outerText) as unknown;
+      } catch {
+        throw new RpcHttpError(response.status, `Invalid JSON response from ${tunnelUrl}.`, null);
+      }
+      return fastTx.decryptResponse(outerJson);
+    }
+    if (httpE2eSessionsByKey.get(cacheKey) === cachedSession) {
+      httpE2eSessionsByKey.delete(cacheKey);
+    }
+  }
+
+  const tx = await encryptHttpTunnelWithNewSession(serverPublicKey, innerReq);
   const response = await fetch(
     tunnelUrl,
     withTimeout({
@@ -583,7 +655,11 @@ async function requestE2eTunnel(
   } catch {
     throw new RpcHttpError(response.status, `Invalid JSON response from ${tunnelUrl}.`, null);
   }
-  return tx.decryptResponse(outerJson);
+  const result = await tx.decryptResponse(outerJson);
+  if (result.session !== null) {
+    httpE2eSessionsByKey.set(cacheKey, result.session);
+  }
+  return result.response;
 }
 
 async function requestJson<T>(url: string, init: RequestInit): Promise<T> {
