@@ -167,7 +167,7 @@ pub fn classify_usage_limit_retry_secs(message: &str, code: Option<&str>) -> Opt
     classify_usage_limit_retry_secs_at(message, code, now_epoch_secs)
 }
 
-fn classify_usage_limit_retry_secs_at(
+pub fn classify_usage_limit_retry_secs_at(
     message: &str,
     code: Option<&str>,
     now_epoch_secs: i64,
@@ -180,6 +180,9 @@ fn classify_usage_limit_retry_secs_at(
     let is_rate_limit = contains_standalone_code(&lower, "429")
         || lower.contains("resource_exhausted")
         || lower.contains("quota_exhausted")
+        || lower.contains("quota exhausted")
+        || lower.contains("quota_exceeded")
+        || lower.contains("quota exceeded")
         || lower.contains("rate_limit")
         || lower.contains("rate limit")
         || lower.contains("usage_limit")
@@ -1032,6 +1035,7 @@ pub struct SessionAcquisition {
     pub adapter: Arc<dyn ProviderAdapter>,
     pub transition: ProviderSessionTransition,
     pub is_provider_switch: bool,
+    pub previous_provider_instance_id: Option<ProviderInstanceId>,
     pub resume_native_thread_id: Option<String>,
     pub pending_compaction_note: Option<String>,
     pub reused_existing: bool,
@@ -1258,7 +1262,7 @@ impl ProviderSessionManager {
         let target_available = target_registered.as_ref().is_some_and(|r| r.enabled);
         let target_driver_hint = target_registered.as_ref().map(|r| r.adapter.driver());
 
-        let (stale, stale_session_id, transition, is_provider_switch, resume_native_thread_id, pending_compaction_note, force_fresh, target_driver) = {
+        let (stale, stale_session_id, transition, is_provider_switch, previous_provider_instance_id, resume_native_thread_id, pending_compaction_note, force_fresh, target_driver) = {
             let mut map = self.sessions.lock().await;
             let live_exists = map.contains_key(thread_id);
             let (thread_check, run_active, latest_db_session, pending_compaction_note) = {
@@ -1314,7 +1318,7 @@ impl ProviderSessionManager {
             let has_pending_compaction = pending_compaction_note.is_some();
             let force_fresh = has_pending_compaction
                 || turn_context.as_ref().is_some_and(|ctx| ctx.fresh_context);
-            let (transition, is_provider_switch, resume_native_thread_id, target_driver) =
+            let (transition, is_provider_switch, previous_provider_instance_id, resume_native_thread_id, target_driver) =
                 if let Some(existing) = map.get(thread_id) {
                     let driver_for_target = target_driver_hint.unwrap_or(existing.driver);
                     let transition = decide_session_transition(&ProviderSessionTransitionInput {
@@ -1346,6 +1350,7 @@ impl ProviderSessionManager {
                             .supports_model_switch_in_session,
                     });
                     let is_provider_switch = transition == ProviderSessionTransition::CreateWithHandoff;
+                    let prev_instance = Some(existing.provider_instance_id.clone());
                     let resume_native_thread_id = resolve_resume_native_thread_id_from_parts(
                         existing.driver,
                         &existing.provider_instance_id,
@@ -1358,6 +1363,7 @@ impl ProviderSessionManager {
                     (
                         transition,
                         is_provider_switch,
+                        prev_instance,
                         resume_native_thread_id,
                         driver_for_target,
                     )
@@ -1404,6 +1410,9 @@ impl ProviderSessionManager {
                     });
                     let is_provider_switch = latest_db_session.is_some()
                         && transition == ProviderSessionTransition::CreateWithHandoff;
+                    let prev_instance = latest_db_session
+                        .as_ref()
+                        .map(|s| s.provider_instance_id.clone());
                     let resume_native_thread_id = resolve_resume_native_thread_id(
                         latest_db_session.as_ref(),
                         driver_for_target,
@@ -1414,6 +1423,7 @@ impl ProviderSessionManager {
                     (
                         transition,
                         is_provider_switch,
+                        prev_instance,
                         resume_native_thread_id,
                         driver_for_target,
                     )
@@ -1434,6 +1444,7 @@ impl ProviderSessionManager {
                         adapter: Arc::clone(&existing.adapter),
                         transition,
                         is_provider_switch: false,
+                        previous_provider_instance_id: None,
                         resume_native_thread_id,
                         pending_compaction_note: None,
                         reused_existing: true,
@@ -1468,6 +1479,7 @@ impl ProviderSessionManager {
                         adapter,
                         transition,
                         is_provider_switch: false,
+                        previous_provider_instance_id: None,
                         resume_native_thread_id,
                         pending_compaction_note: None,
                         reused_existing: true,
@@ -1486,6 +1498,7 @@ impl ProviderSessionManager {
                 stale_session_id,
                 transition,
                 is_provider_switch,
+                previous_provider_instance_id,
                 resume_native_thread_id,
                 pending_compaction_note,
                 force_fresh,
@@ -1548,6 +1561,7 @@ impl ProviderSessionManager {
                     adapter: Arc::clone(&existing.adapter),
                     transition,
                     is_provider_switch: false,
+                    previous_provider_instance_id: None,
                     resume_native_thread_id: existing.native_thread_id.clone(),
                     pending_compaction_note: None,
                     reused_existing: true,
@@ -1667,6 +1681,7 @@ impl ProviderSessionManager {
             adapter,
             transition,
             is_provider_switch,
+            previous_provider_instance_id,
             resume_native_thread_id,
             pending_compaction_note,
             reused_existing: false,
@@ -2743,8 +2758,7 @@ async fn execute_effect(
                 let include_side_chat_context =
                     is_side_chat_first_turn && !crate::side_chat::is_bare_slash_command(prompt);
 
-                let need_prior_items = acquisition.is_provider_switch || is_fork_first_turn;
-                let (digest, side_chat_context, pending_merge_fork_note) = {
+                let (digest, side_chat_context, pending_merge_fork_note, handoff_provider_pair) = {
                     let db = orchestrator.db().lock().expect("database mutex poisoned");
                     let conn = db.connection();
                     let all_items = ProjectionStore::list_context_items(conn, thread_id)?;
@@ -2752,24 +2766,55 @@ async fn execute_effect(
                         conn, thread_id, &stored.effect_id, &all_items,
                     )?;
                     // Provider switches and first fork turns already include imported history.
-                    let digest = if need_prior_items {
+                    let (digest, handoff_provider_pair) = if acquisition.is_provider_switch {
                         let prior_items: Vec<TurnItem> = all_items
                             .iter()
                             .filter(|item| turn_item_run_id(item) != Some(run_id))
                             .cloned()
                             .collect();
-                        Orchestrator::format_portable_context_digest(
+                        let from_provider = acquisition
+                            .previous_provider_instance_id
+                            .as_ref()
+                            .map(ProviderInstanceId::as_str)
+                            .unwrap_or("previous");
+                        let to_provider = run.provider_instance_id.as_str();
+                        let handoff = crate::context_handoff::build_context_handoff(
+                            from_provider,
+                            to_provider,
                             &prior_items,
-                            PORTABLE_HANDOFF_MAX_BYTES,
+                            crate::context_handoff::DEFAULT_HANDOFF_MAX_CHARS,
+                        );
+                        let pair = acquisition
+                            .previous_provider_instance_id
+                            .as_ref()
+                            .filter(|prev| *prev != &run.provider_instance_id)
+                            .map(|prev| (prev.as_str().to_owned(), to_provider.to_owned()));
+                        (handoff.map(|h| h.full_thread_summary), pair)
+                    } else if is_fork_first_turn {
+                        let prior_items: Vec<TurnItem> = all_items
+                            .iter()
+                            .filter(|item| turn_item_run_id(item) != Some(run_id))
+                            .cloned()
+                            .collect();
+                        (
+                            Orchestrator::format_portable_context_digest(
+                                &prior_items,
+                                PORTABLE_HANDOFF_MAX_BYTES,
+                            ),
+                            None,
                         )
                     } else if is_side_chat_first_turn {
-                        None
+                        (None, None)
                     } else {
-                        Orchestrator::format_portable_context_digest(
-                            &imported,
-                            PORTABLE_HANDOFF_MAX_BYTES,
+                        (
+                            Orchestrator::format_portable_context_digest(
+                                &imported,
+                                PORTABLE_HANDOFF_MAX_BYTES,
+                            ),
+                            None,
                         )
                     };
+
                     let side_chat_context = if include_side_chat_context {
                         thread.lineage.parent_thread_id.as_ref().map(|parent_id| {
                             let parent_runs =
@@ -2813,8 +2858,75 @@ async fn execute_effect(
                     } else {
                         None
                     };
-                    (digest, side_chat_context, pending_merge_fork_note)
+                    (digest, side_chat_context, pending_merge_fork_note, handoff_provider_pair)
                 };
+
+                if let Some((from_provider, to_provider)) = handoff_provider_pair
+                    && digest.is_some()
+                {
+                    let note_message = crate::context_handoff::format_provider_switch_note(
+                        &from_provider,
+                        &to_provider,
+                    );
+                    let run_id_clone = run_id.clone();
+                    let thread_id_clone = thread_id.clone();
+                    let _ = orchestrator.event_sink().write_internal_with(|tx| {
+                        let Some(mut thread_shell) =
+                            ProjectionStore::get_thread_shell(tx, &thread_id_clone)?
+                        else {
+                            return Ok(InternalWrite::default());
+                        };
+                        if thread_shell.archived_at.is_some()
+                            || thread_shell.active_run_id.as_ref() != Some(&run_id_clone)
+                        {
+                            return Ok(InternalWrite::default());
+                        }
+                        let existing_items =
+                            ProjectionStore::list_context_items(tx, &thread_id_clone)?;
+                        let already_recorded = existing_items.iter().any(|item| {
+                            matches!(
+                                item,
+                                TurnItem::SystemNote { run_id: note_run_id, message, .. }
+                                    if note_run_id.as_ref() == Some(&run_id_clone)
+                                        && crate::context_handoff::is_provider_switch_note(message)
+                            )
+                        });
+                        if already_recorded {
+                            return Ok(InternalWrite::default());
+                        }
+                        let now = IsoDateTime::now();
+                        let note = TurnItem::SystemNote {
+                            id: TurnItemId::generate(),
+                            thread_id: thread_id_clone.clone(),
+                            run_id: Some(run_id_clone),
+                            message: note_message,
+                            level: SystemNoteLevel::Info,
+                            created_at: now.clone(),
+                        };
+                        ProjectionStore::upsert_turn_item(tx, &note)?;
+                        thread_shell.item_count =
+                            ProjectionStore::count_turn_items(tx, &thread_id_clone)?;
+                        thread_shell.updated_at = now;
+                        ProjectionStore::upsert_thread(tx, &thread_shell)?;
+                        Ok(InternalWrite {
+                            events: vec![
+                                PendingEvent {
+                                    aggregate_kind: AggregateKind::Thread,
+                                    stream_id: thread_id_clone.to_string(),
+                                    event: OrchestrationEvent::TurnItemUpserted { item: note },
+                                },
+                                PendingEvent {
+                                    aggregate_kind: AggregateKind::Thread,
+                                    stream_id: thread_id_clone.to_string(),
+                                    event: OrchestrationEvent::ThreadUpdated {
+                                        thread: thread_shell,
+                                    },
+                                },
+                            ],
+                            ..Default::default()
+                        })
+                    });
+                }
 
                 let mut sections: Vec<String> = Vec::new();
                 let mut has_labeled_context = false;

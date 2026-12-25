@@ -1,5 +1,7 @@
 pub mod assistant_citations;
 pub mod attachments;
+pub mod compaction;
+pub mod context_handoff;
 pub mod effect_worker;
 pub mod event_sink;
 pub mod orchestrator;
@@ -24,22 +26,33 @@ pub use assistant_citations::{
 pub use attachments::{
     AttachmentStore, MAX_ATTACHMENT_BYTES, PendingAttachmentUpload, is_valid_attachment_id,
 };
+pub use compaction::{
+    COMPACTION_KEEP_RECENT_ITEMS, COMPACTION_MAX_SUMMARY_CHARS, COMPACTION_NOTE_PREFIX,
+    DEFAULT_AUTO_COMPACT_MIN_TURNS, DEFAULT_AUTO_COMPACT_THRESHOLD_TOKENS,
+    build_compaction_summary, conversation_items_since_boundary, items_since_compaction_boundary,
+    should_auto_compact,
+};
+pub use context_handoff::{
+    ContextHandoff, DEFAULT_HANDOFF_MAX_CHARS, PROVIDER_SWITCH_NOTE_PREFIX,
+    PROVIDER_SWITCH_NOTE_SUFFIX, build_context_handoff, format_provider_switch_note,
+    is_provider_switch_note,
+};
 pub use effect_worker::{
     EffectWorker, MAX_RESTART_RESENDS, MAX_RESTART_RESUME_AGE_SECS, MAX_USAGE_LIMIT_RETRIES,
     McpEnvInjection, McpSessionFactory, ProviderContinuationIdentity, ProviderEventIngestor,
     ProviderRegistry, ProviderRuntimeRecoveryService, ProviderSessionManager,
     ProviderSessionTransition, ProviderSessionTransitionInput, ProviderSessionTransitionState,
     RecoverySummary, RegisteredProvider, SessionAcquisition, USAGE_LIMIT_RETRY_NOTE_PREFIX,
-    build_orchestration_instructions, classify_usage_limit_retry_secs, decide_session_transition,
-    model_selections_equal,
+    build_orchestration_instructions, classify_usage_limit_retry_secs,
+    classify_usage_limit_retry_secs_at, decide_session_transition, model_selections_equal,
 };
 pub use event_sink::{
     CommandCommit, CommandDecision, CommitOutcome, EventSink, InternalWrite, PendingEffect,
     PendingEvent, StreamHub,
 };
 pub use orchestrator::{
-    CreateDelegatedTaskInput, DELEGATED_RESULT_INLINE_BYTES, Orchestrator, OrchestratorConfig,
-    delegated_completion_text, format_delegated_completion_wake,
+    CreateDelegatedTaskInput, DELEGATED_RESULT_INLINE_BYTES, MAX_OVERDUE_ARM_MS, Orchestrator,
+    OrchestratorConfig, delegated_completion_text, format_delegated_completion_wake,
 };
 pub use peer_store::PeerStore;
 pub use persistence::Database;

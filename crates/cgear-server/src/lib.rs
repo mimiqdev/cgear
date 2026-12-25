@@ -24,6 +24,7 @@ mod settle_scripts;
 mod worktree_setup;
 pub mod settings_api;
 pub mod storage_cleanup;
+pub mod usage_limit_recovery;
 pub mod workspace_api;
 
 pub use auth::{
@@ -60,6 +61,10 @@ pub use secret_requests::SecretRequestManager;
 pub use storage_cleanup::{
     StorageCleanupOptions, StorageCleanupWorker, inspect_storage, inspect_storage_with_options,
     run_storage_cleanup, run_storage_cleanup_with_options,
+};
+pub use usage_limit_recovery::{
+    MAX_OVERDUE_ARM_MS, UsageLimitRecoveryWorker, UsageLimitResetInfo,
+    is_recovery_within_overdue_limit, parse_usage_limit_reset,
 };
 pub use workspace_api::WorkspaceCheckpointEngine;
 
@@ -100,6 +105,8 @@ where
         state.telemetry_data_dir(),
     );
     let storage_cleanup_worker = StorageCleanupWorker::start(state.clone());
+    let usage_limit_recovery_worker =
+        UsageLimitRecoveryWorker::start(state.orchestrator.clone());
     state.preview_browser.start_idle_reaper();
     let preview_browser = state.preview_browser.clone();
     let recovery = handoff::recover_handoffs(state.clone());
@@ -111,6 +118,7 @@ where
     preview_browser.shutdown().await;
     telemetry_sampler.shutdown().await;
     storage_cleanup_worker.shutdown().await;
+    usage_limit_recovery_worker.shutdown().await;
     keep_awake.shutdown().await;
     pr_watcher.shutdown().await;
     scheduler.shutdown().await;

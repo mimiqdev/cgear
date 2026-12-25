@@ -120,6 +120,10 @@ pub struct Orchestrator {
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// Maximum overdue window (24 hours) for automatically arming/resuming a persisted
+/// usage-limit recovery entry, aligned with upstream `MAX_OVERDUE_ARM_MS`.
+pub const MAX_OVERDUE_ARM_MS: i64 = 24 * 60 * 60 * 1000;
+
 impl Orchestrator {
     pub fn new(db: Database, config: OrchestratorConfig) -> Self {
         let db = Arc::new(StdMutex::new(db));
@@ -582,12 +586,83 @@ impl Orchestrator {
         self.dispatch_internal(command, self.config.host_max_runtime_mode, None, Some(failed_run_id), None).await
     }
 
+    /// On-demand context compaction for `thread_id`.
+    ///
+    /// Persists a compaction boundary note so subsequent provider turns start from the
+    /// compacted summary plus recent turns instead of replaying full unbounded history.
+    pub async fn compact_thread(
+        &self,
+        thread_id: ThreadId,
+        summary: Option<String>,
+    ) -> Result<CommandReceipt> {
+        self.dispatch(OrchestrationCommand::ThreadCompact {
+            command_id: CommandId::generate(),
+            thread_id,
+            summary,
+        })
+        .await
+    }
+
+    /// Cancels a pending usage-limit auto-recovery on `thread_id`.
+    ///
+    /// Returns `Ok(true)` when a pending recovery was cancelled, or `Ok(false)` when none
+    /// was active.
+    pub async fn cancel_limit_recovery(&self, thread_id: ThreadId) -> Result<bool> {
+        let _guard = self.command_lock.lock().await;
+        let now = IsoDateTime::now();
+        let mut cancelled = false;
+        self.sink.write_internal_with(|tx| {
+            let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
+                anyhow::bail!("thread {thread_id} not found");
+            };
+            let Some(recovery) = thread.limit_recovery.take() else {
+                return Ok(InternalWrite::default());
+            };
+            let note = make_system_note(
+                &thread_id,
+                Some(recovery.failed_run_id),
+                "Usage-limit auto-resume cancelled.".to_owned(),
+                &now,
+            );
+            ProjectionStore::upsert_turn_item(tx, &note)?;
+            thread.item_count = ProjectionStore::count_turn_items(tx, &thread_id)?;
+            thread.updated_at = now.clone();
+            ProjectionStore::upsert_thread(tx, &thread)?;
+            cancelled = true;
+            Ok(InternalWrite {
+                events: vec![
+                    thread_event(&thread_id, OrchestrationEvent::TurnItemUpserted { item: note }),
+                    thread_event(&thread_id, OrchestrationEvent::ThreadUpdated { thread }),
+                ],
+                ..Default::default()
+            })
+        })?;
+        Ok(cancelled)
+    }
+
+    /// Immediately retries a thread's pending usage-limit recovery run, bypassing the
+    /// countdown wait while preserving idempotency and run eligibility checks.
+    pub async fn retry_limit_recovery_now(&self, thread_id: ThreadId) -> Result<CommandReceipt> {
+        let failed_run_id = {
+            let db = self.db.lock().expect("database mutex poisoned");
+            let conn = db.connection();
+            let thread = ProjectionStore::get_thread_shell(conn, &thread_id)?
+                .with_context(|| format!("thread {thread_id} not found"))?;
+            let recovery = thread
+                .limit_recovery
+                .with_context(|| format!("thread {thread_id} has no pending usage-limit recovery"))?;
+            recovery.failed_run_id
+        };
+        self.resume_after_usage_limit(thread_id, &failed_run_id).await
+    }
+
     /// Scans threads with a persisted `limit_recovery` entry whose `resume_at <= now`,
-    /// clears stale/ineligible entries, and dispatches deterministic retry commands
+    /// clears stale/ineligible/overdue entries, and dispatches deterministic retry commands
     /// for eligible threads. Safe to call repeatedly and across process restarts.
     pub async fn process_due_limit_recoveries(&self, now: &IsoDateTime) -> Result<usize> {
         let now_dt = chrono::DateTime::parse_from_rfc3339(now.as_str())
             .context("invalid `now` RFC3339 timestamp for limit recovery sweep")?;
+        let now_ms = now_dt.timestamp_millis();
         let due_candidates: Vec<(ThreadId, cgear_contracts::LimitRecoveryState, bool)> = {
             let db = self.db.lock().expect("database mutex poisoned");
             let conn = db.connection();
@@ -597,17 +672,23 @@ impl Orchestrator {
                 let Some(recovery) = thread.limit_recovery else {
                     continue;
                 };
-                let is_due = chrono::DateTime::parse_from_rfc3339(recovery.resume_at.as_str())
-                    .map(|resume_dt| resume_dt <= now_dt)
-                    .unwrap_or(true);
+                let (is_due, overdue) =
+                    match chrono::DateTime::parse_from_rfc3339(recovery.resume_at.as_str()) {
+                        Ok(resume_dt) => {
+                            let resume_ms = resume_dt.timestamp_millis();
+                            (resume_ms <= now_ms, now_ms - resume_ms > MAX_OVERDUE_ARM_MS)
+                        }
+                        Err(_) => (true, false),
+                    };
                 if !is_due {
                     continue;
                 }
-                let eligible = crate::effect_worker::is_usage_limit_retry_eligible(
-                    conn,
-                    &thread.id,
-                    &recovery.failed_run_id,
-                )?;
+                let eligible = !overdue
+                    && crate::effect_worker::is_usage_limit_retry_eligible(
+                        conn,
+                        &thread.id,
+                        &recovery.failed_run_id,
+                    )?;
                 out.push((thread.id, recovery, eligible));
             }
             out
@@ -4397,7 +4478,7 @@ fn make_system_note(
     }
 }
 
-pub(crate) const COMPACTION_NOTE_PREFIX: &str = "Context compacted";
+pub(crate) const COMPACTION_NOTE_PREFIX: &str = crate::compaction::COMPACTION_NOTE_PREFIX;
 pub(crate) const MERGE_FORK_NOTE_PREFIX: &str = "Merged fork ";
 const MERGE_FORK_DELTA_MAX_BYTES: usize = 8_000;
 const MERGE_FORK_DELTA_MAX_ITEMS: usize = 16;
@@ -4828,7 +4909,12 @@ fn needs_auto_compaction(
         })
         .fold(0u64, u64::saturating_add);
 
-    Ok(used_tokens >= threshold_tokens)
+    Ok(crate::compaction::should_auto_compact(
+        &items,
+        used_tokens,
+        threshold_tokens,
+        crate::compaction::DEFAULT_AUTO_COMPACT_MIN_TURNS,
+    ))
 }
 
 fn apply_compaction(
@@ -4839,39 +4925,12 @@ fn apply_compaction(
 ) -> Result<(Vec<PendingEvent>, Vec<PendingEffect>)> {
     let mut events = Vec::new();
     let mut effects = Vec::new();
-    let note_text = match summary.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(s) => format!("{COMPACTION_NOTE_PREFIX}: {s}"),
-        None => {
-            let items = ProjectionStore::list_context_items(tx, &thread.id)?;
-            let total = items.len();
-            let mut recent: Vec<String> = Vec::new();
-            for item in items.iter().rev() {
-                let line = match item {
-                    TurnItem::UserMessage { text, .. } => {
-                        Some(format!("user: {}", preview_text(text)))
-                    }
-                    TurnItem::AssistantMessage { text, .. } => {
-                        Some(format!("assistant: {}", preview_text(text)))
-                    }
-                    _ => None,
-                };
-                if let Some(line) = line {
-                    recent.push(line);
-                    if recent.len() == 3 {
-                        break;
-                    }
-                }
-            }
-            recent.reverse();
-            if total == 0 {
-                format!("{COMPACTION_NOTE_PREFIX} (no prior turns).")
-            } else if recent.is_empty() {
-                format!("{COMPACTION_NOTE_PREFIX} ({total} items).")
-            } else {
-                format!("{COMPACTION_NOTE_PREFIX} ({total} items): {}", recent.join(" | "))
-            }
-        }
-    };
+    let items = ProjectionStore::list_context_items(tx, &thread.id)?;
+    let note_text = crate::compaction::build_compaction_summary(
+        &items,
+        summary,
+        crate::compaction::COMPACTION_MAX_SUMMARY_CHARS,
+    );
     let note = make_system_note(&thread.id, None, note_text, now);
     ProjectionStore::upsert_turn_item(tx, &note)?;
     events.push(thread_event(
