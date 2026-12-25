@@ -112,7 +112,6 @@ import {
 } from "./logic";
 import {
   createReviewAnnotation,
-  formatReviewMessage,
   parseReviewPatchSections,
   reviewWorkspacePaths,
   resolveReviewAnnotations,
@@ -131,6 +130,24 @@ import {
   type ReviewSourceJump,
   type ReviewSourceSnapshot,
 } from "./reviewDiff";
+import {
+  addLocalDiffComment,
+  clearLocalDiffComments,
+  clearStoredLocalDiffComments,
+  countLocalDiffCommentsByFile,
+  extractDiffLineSnippet,
+  firstPatchLineRange,
+  formatLocalDiffReviewPrompt,
+  loadLocalDiffComments,
+  localDiffCommentRangeLabel,
+  parseLineRangeInput,
+  removeLocalDiffComment,
+  saveLocalDiffComments,
+  sendReviewButtonLabel,
+  updateLocalDiffComment,
+  type LocalDiffComment,
+  type LocalDiffCommentSide,
+} from "./localDiffComments";
 import {
   hydrateReviewSession,
   listReviewSessionAnnotations,
@@ -824,6 +841,18 @@ export function ChangesTab(props: ChangesTabProps) {
   const detectedBaseRef = signal<string | null>(null);
 
   const annotations = signal<ReviewAnnotation[]>([]);
+  const localComments = signal<LocalDiffComment[]>([]);
+  const fileCommentDraft = signal<{
+    readonly filePath: string;
+    readonly side: LocalDiffCommentSide;
+    readonly startLine: string;
+    readonly endLine: string;
+    readonly body: string;
+  } | null>(null);
+  const fileCommentError = signal<string | null>(null);
+  const editingCommentId = signal<string | null>(null);
+  const editingCommentKind = signal<"annotation" | "local" | null>(null);
+  const editingCommentDraft = signal("");
   const reviewHydratedKey = signal<string | null>(null);
   const commentTarget = signal<ReviewCommentTarget | null>(null);
   const commentDraft = signal("");
@@ -1523,6 +1552,36 @@ export function ChangesTab(props: ChangesTabProps) {
     }
     return map;
   });
+  const totalReviewCount = computed(
+    () => activeReviewAnnotations().length + localComments().length,
+  );
+  const fileCommentCounts = computed(() => {
+    const counts = new Map<string, number>();
+    for (const annotation of activeReviewAnnotations()) {
+      counts.set(
+        annotation.filePath,
+        (counts.get(annotation.filePath) ?? 0) + 1,
+      );
+    }
+    for (const [filePath, count] of countLocalDiffCommentsByFile(localComments())) {
+      counts.set(filePath, (counts.get(filePath) ?? 0) + count);
+    }
+    return counts;
+  });
+  const fileCommentPreviewSnippet = computed(() => {
+    const draft = fileCommentDraft();
+    if (draft === null) return "";
+    const parsedRange = parseLineRangeInput(draft.startLine, draft.endLine);
+    if (parsedRange === null) return "";
+    const entry = diffEntriesByPath().get(draft.filePath);
+    if (!entry || entry.binary || entry.patch.trim() === "") return "";
+    return extractDiffLineSnippet(
+      entry.patch,
+      draft.side,
+      parsedRange.startLine,
+      parsedRange.endLine,
+    );
+  });
   const diffAnnotations = computed<DiffAnnotation[]>(() => {
     const index = diffViewIndex();
     const list: DiffAnnotation[] = [];
@@ -1557,16 +1616,15 @@ export function ChangesTab(props: ChangesTabProps) {
     }
     return list;
   });
-  const canSendReview = computed(
-    () =>
-      activeReviewAnnotations().length > 0 &&
-      environmentId() !== null &&
-      threadId() !== null &&
-      diffIsCurrent() &&
-      !diffLoading() &&
-      diffError() === null &&
-      !reviewBusy(),
-  );
+  const canSendReview = computed(() => {
+    const hasAnchored = activeReviewAnnotations().length > 0;
+    const hasLocal = localComments().length > 0;
+    if (!hasAnchored && !hasLocal) return false;
+    if (environmentId() === null || threadId() === null || reviewBusy()) return false;
+    if (diffLoading() || diffError() !== null) return false;
+    if (hasAnchored && !diffIsCurrent()) return false;
+    return true;
+  });
   const detachedDraftLocation = computed(() => {
     const draft = detachedDraft();
     if (draft === null) return "";
@@ -2758,6 +2816,12 @@ export function ChangesTab(props: ChangesTabProps) {
         ? listReviewSessionAnnotations(env, tid)
         : [],
     );
+    localComments.set([]);
+    fileCommentDraft.set(null);
+    fileCommentError.set(null);
+    editingCommentId.set(null);
+    editingCommentKind.set(null);
+    editingCommentDraft.set("");
     const hydrationGeneration = reviewHydrationGeneration;
     if (env !== null && tid !== null) {
       const markHydrated = () => {
@@ -2773,6 +2837,17 @@ export function ChangesTab(props: ChangesTabProps) {
         reviewHydratedKey.set(JSON.stringify([env, tid]));
       };
       void hydrateReviewSession(env).then(markHydrated, markHydrated);
+      void loadLocalDiffComments(env, tid).then((loaded) => {
+        if (
+          !mounted ||
+          hydrationGeneration !== reviewHydrationGeneration ||
+          environmentId() !== env ||
+          threadId() !== tid
+        ) {
+          return;
+        }
+        localComments.set(loaded);
+      });
     }
     commentTarget.set(null);
     commentDraft.set("");
@@ -3833,8 +3908,129 @@ export function ChangesTab(props: ChangesTabProps) {
     detachedDraft.set(null);
   };
 
+  const openFileCommentComposer = (filePath: string) => {
+    const entry = diffEntriesByPath().get(filePath);
+    const defaultRange =
+      entry && !entry.binary && entry.patch.trim() !== ""
+        ? firstPatchLineRange(entry.patch, "new")
+        : { startLine: 1, endLine: 1 };
+    fileCommentError.set(null);
+    fileCommentDraft.set({
+      filePath,
+      side: "new",
+      startLine: String(defaultRange.startLine),
+      endLine: String(defaultRange.endLine),
+      body: "",
+    });
+    reviewDrawerOpen.set(true);
+  };
+
+  const cancelFileCommentComposer = () => {
+    fileCommentDraft.set(null);
+    fileCommentError.set(null);
+  };
+
+  const submitFileComment = () => {
+    const env = environmentId();
+    const tid = threadId();
+    const draft = fileCommentDraft();
+    if (env === null || tid === null || draft === null) return;
+    const range = parseLineRangeInput(draft.startLine, draft.endLine);
+    if (range === null) {
+      fileCommentError.set("Enter valid positive line numbers.");
+      return;
+    }
+    const body = draft.body.trim();
+    if (body === "") {
+      fileCommentError.set("Enter a review comment.");
+      return;
+    }
+    const entry = diffEntriesByPath().get(draft.filePath);
+    const lineSnippet =
+      entry && !entry.binary && entry.patch.trim() !== ""
+        ? extractDiffLineSnippet(entry.patch, draft.side, range.startLine, range.endLine)
+        : "";
+    const next = addLocalDiffComment(localComments(), {
+      id: crypto.randomUUID(),
+      filePath: draft.filePath,
+      side: draft.side,
+      startLine: range.startLine,
+      endLine: range.endLine,
+      lineSnippet,
+      body,
+    });
+    localComments.set(next);
+    void saveLocalDiffComments(env, tid, next);
+    fileCommentDraft.set(null);
+    fileCommentError.set(null);
+    reviewDrawerOpen.set(true);
+  };
+
+  const startEditAnnotation = (id: string, currentText: string) => {
+    editingCommentKind.set("annotation");
+    editingCommentId.set(id);
+    editingCommentDraft.set(currentText);
+  };
+
+  const startEditLocalComment = (id: string, currentText: string) => {
+    editingCommentKind.set("local");
+    editingCommentId.set(id);
+    editingCommentDraft.set(currentText);
+  };
+
+  const cancelEditComment = () => {
+    editingCommentId.set(null);
+    editingCommentKind.set(null);
+    editingCommentDraft.set("");
+  };
+
+  const saveEditComment = () => {
+    const id = editingCommentId();
+    const kind = editingCommentKind();
+    const nextText = editingCommentDraft().trim();
+    if (id === null || kind === null || nextText === "") return;
+    if (kind === "annotation") {
+      let updated: ReviewAnnotation | null = null;
+      annotations.update((list) =>
+        list.map((entry) => {
+          if (entry.id !== id) return entry;
+          updated = { ...entry, comment: nextText };
+          return updated;
+        }),
+      );
+      if (updated !== null) {
+        void saveReviewSessionAnnotation(updated);
+      }
+    } else {
+      const env = environmentId();
+      const tid = threadId();
+      const next = updateLocalDiffComment(localComments(), id, { body: nextText });
+      localComments.set(next);
+      if (env !== null && tid !== null) {
+        void saveLocalDiffComments(env, tid, next);
+      }
+    }
+    cancelEditComment();
+  };
+
+  const removeLocalComment = (id: string) => {
+    const env = environmentId();
+    const tid = threadId();
+    const next = removeLocalDiffComment(localComments(), id);
+    localComments.set(next);
+    if (editingCommentId() === id && editingCommentKind() === "local") {
+      cancelEditComment();
+    }
+    if (env !== null && tid !== null) {
+      void saveLocalDiffComments(env, tid, next);
+    }
+  };
+
   const removeAnnotation = (id: string) => {
     annotations.update((list) => list.filter((annotation) => annotation.id !== id));
+    if (editingCommentId() === id && editingCommentKind() === "annotation") {
+      cancelEditComment();
+    }
     const env = environmentId();
     const tid = threadId();
     if (env !== null && tid !== null) {
@@ -3843,42 +4039,91 @@ export function ChangesTab(props: ChangesTabProps) {
   };
 
   const clearAnnotations = () => {
+    const env = environmentId();
+    const tid = threadId();
     const context = activeReviewContext();
-    if (context === null) return;
-    const activeIds = new Set(
-      activeReviewAnnotations().map((annotation) => annotation.id),
-    );
-    annotations.update((list) =>
-      list.filter((annotation) => !activeIds.has(annotation.id)),
-    );
-    removeReviewSessionAnnotations(
-      context.environmentId,
-      context.threadId,
-      activeIds,
-    );
+    if (context !== null) {
+      const activeIds = new Set(
+        activeReviewAnnotations().map((annotation) => annotation.id),
+      );
+      if (activeIds.size > 0) {
+        annotations.update((list) =>
+          list.filter((annotation) => !activeIds.has(annotation.id)),
+        );
+        removeReviewSessionAnnotations(
+          context.environmentId,
+          context.threadId,
+          activeIds,
+        );
+      }
+    }
+    localComments.set(clearLocalDiffComments());
+    if (env !== null && tid !== null) {
+      void clearStoredLocalDiffComments(env, tid);
+    }
+    cancelFileCommentComposer();
+    cancelEditComment();
     discardCommentDraft();
+  };
+
+  const toLocalCommentFromResolved = (entry: ResolvedReviewAnnotation): LocalDiffComment => {
+    const annotation = entry.annotation;
+    const isRange = entry.lines.length > 1;
+    const lineSnippet = isRange
+      ? entry.lines
+          .map((line) => `${line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "}${line.lineText}`)
+          .join("\n")
+      : annotation.lineText;
+    const note =
+      entry.status === "unresolved"
+        ? `${annotation.comment}${annotation.comment !== "" ? "\n\n" : ""}_Line not found in current diff; anchored to the original quoted line._`
+        : annotation.comment !== ""
+          ? annotation.comment
+          : "(Quoted line)";
+    return {
+      id: annotation.id,
+      filePath: annotation.filePath,
+      side: annotation.side,
+      startLine: entry.startLineNumber,
+      endLine: entry.lineNumber,
+      lineSnippet,
+      body: note,
+      createdAt: "",
+    };
   };
 
   const sendReview = async () => {
     const env = environmentId();
     const tid = threadId();
     const context = activeReviewContext();
-    const pending = activeReviewAnnotations();
+    const pendingAnchored = activeReviewAnnotations();
+    const pendingLocal = localComments();
     if (
       env === null ||
       tid === null ||
-      context === null ||
-      pending.length === 0 ||
+      (pendingAnchored.length === 0 && pendingLocal.length === 0) ||
       reviewBusy() ||
-      !diffIsCurrent() ||
       diffLoading() ||
-      diffError() !== null
+      diffError() !== null ||
+      (pendingAnchored.length > 0 && (context === null || !diffIsCurrent()))
     ) {
       return;
     }
-    const contextKey = context.key;
-    const pendingIds = new Set(pending.map((annotation) => annotation.id));
-    const resolvedPending = resolveReviewAnnotations(pending, reviewDiffLines());
+    const contextKey = context?.key ?? null;
+    const pendingIds = new Set(pendingAnchored.map((annotation) => annotation.id));
+    const sentLocalIds = new Set(pendingLocal.map((comment) => comment.id));
+    const resolvedPending =
+      pendingAnchored.length > 0
+        ? resolveReviewAnnotations(pendingAnchored, reviewDiffLines())
+        : [];
+    const batch: LocalDiffComment[] = [
+      ...resolvedPending.map(toLocalCommentFromResolved),
+      ...pendingLocal,
+    ];
+    const prompt = formatLocalDiffReviewPrompt(batch, {
+      contextLabel: context?.label ?? null,
+    });
+    if (prompt === "") return;
     const mine = ++reviewGeneration;
     reviewBusy.set(true);
     actionError.set(null);
@@ -3887,7 +4132,7 @@ export function ChangesTab(props: ChangesTabProps) {
         type: "runSendMessage",
         threadId: tid,
         runId: crypto.randomUUID(),
-        text: formatReviewMessage(resolvedPending),
+        text: prompt,
         createdBy: "user",
         creationSource: "client",
         queueIfRunning: threadBusy(),
@@ -3899,14 +4144,29 @@ export function ChangesTab(props: ChangesTabProps) {
       ) {
         return;
       }
-      annotations.update((list) =>
-        list.filter(
-          (annotation) =>
-            !(annotation.contextKey === contextKey && pendingIds.has(annotation.id)),
-        ),
+      if (contextKey !== null && pendingIds.size > 0) {
+        annotations.update((list) =>
+          list.filter(
+            (annotation) =>
+              !(annotation.contextKey === contextKey && pendingIds.has(annotation.id)),
+          ),
+        );
+        removeReviewSessionAnnotations(env, tid, pendingIds);
+      }
+      if (sentLocalIds.size > 0) {
+        const remainingLocal = localComments().filter(
+          (comment) => !sentLocalIds.has(comment.id),
+        );
+        localComments.set(remainingLocal);
+        void saveLocalDiffComments(env, tid, remainingLocal);
+      }
+      cancelFileCommentComposer();
+      cancelEditComment();
+      toast.success(
+        batch.length === 1
+          ? "Sent 1 review comment"
+          : `Sent ${batch.length} review comments`,
       );
-      removeReviewSessionAnnotations(env, tid, pendingIds);
-      toast.success("Review comments sent");
     } catch (sendError) {
       if (
         mine === reviewGeneration &&
@@ -3921,10 +4181,24 @@ export function ChangesTab(props: ChangesTabProps) {
   };
 
   effect(() => {
-    if (commentTarget() === null) return;
+    if (
+      commentTarget() === null &&
+      fileCommentDraft() === null &&
+      editingCommentId() === null
+    ) {
+      return;
+    }
     const unbind = keymap.bind(
       "escape",
       () => {
+        if (editingCommentId() !== null) {
+          cancelEditComment();
+          return;
+        }
+        if (fileCommentDraft() !== null) {
+          cancelFileCommentComposer();
+          return;
+        }
         cancelComment();
       },
       { when: "always", overFocused: true, repeat: false },
@@ -3950,6 +4224,9 @@ export function ChangesTab(props: ChangesTabProps) {
     }
     const entry = resolvedAnnotationById().get(value.id);
     if (!entry) return <View />;
+    const isEditing = () =>
+      editingCommentKind() === "annotation" &&
+      editingCommentId() === entry.annotation.id;
     return (
       <View class="gap-1 border-l-2 border-primary/50 bg-background/95 px-2.5 py-1.5 shadow-xs">
         <View class="flex-row items-center gap-1.5">
@@ -3971,6 +4248,14 @@ export function ChangesTab(props: ChangesTabProps) {
             />
           </If>
           <UiIconButton
+            icon="pencil"
+            size="xs"
+            accessibilityLabel={`Edit review comment on ${resolvedAnnotationLocation(entry)}`}
+            onPress={() =>
+              startEditAnnotation(entry.annotation.id, entry.annotation.comment)
+            }
+          />
+          <UiIconButton
             icon="trash"
             size="xs"
             tone="danger"
@@ -3984,7 +4269,40 @@ export function ChangesTab(props: ChangesTabProps) {
             onPress={() => removeAnnotation(entry.annotation.id)}
           />
         </View>
-        <If when={entry.annotation.comment !== ""}>
+        <If when={isEditing()}>
+          <View class="gap-1 pt-0.5">
+            <BaseInput
+              value={editingCommentDraft()}
+              onChange={({ value: next }) => editingCommentDraft.set(next)}
+              onSubmit={saveEditComment}
+              onKeyDown={(event) => {
+                if (event.isComposing) return;
+                if (event.key === "Escape") cancelEditComment();
+              }}
+              autoFocus
+              placeholder="Edit review comment…"
+              class="h-7 w-full rounded-md border border-border/60 bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
+            />
+            <View class="flex-row items-center justify-end gap-1.5">
+              <Button
+                size="xs"
+                variant="ghost"
+                label="Cancel"
+                onPress={cancelEditComment}
+                class="h-6 px-2 text-xs"
+              />
+              <Button
+                size="xs"
+                variant="default"
+                label="Save"
+                disabled={editingCommentDraft().trim() === ""}
+                onPress={saveEditComment}
+                class="h-6 px-2 text-xs"
+              />
+            </View>
+          </View>
+        </If>
+        <If when={!isEditing() && entry.annotation.comment !== ""}>
           <Text class="text-xs text-foreground select-text">
             {entry.annotation.comment}
           </Text>
@@ -4135,6 +4453,38 @@ export function ChangesTab(props: ChangesTabProps) {
           />
         </If>
 
+        <If when={(fileCommentCounts().get(diffFile.path) ?? 0) > 0}>
+          <BaseButton
+            testID={`vcs-diff-file-comments-badge-${diffFile.path}`}
+            accessibilityLabel={`${fileCommentCounts().get(diffFile.path) ?? 0} review comments on ${diffFile.path}`}
+            onPress={() => {
+              jumpToFile(diffFile.path);
+              reviewDrawerOpen.set(true);
+            }}
+            class="shrink-0 rounded active:opacity-80"
+          >
+            <Badge
+              variant="secondary"
+              label={`${fileCommentCounts().get(diffFile.path) ?? 0} ${(fileCommentCounts().get(diffFile.path) ?? 0) === 1 ? "comment" : "comments"}`}
+              class="h-4 border border-primary/30 bg-primary/10 px-1.5 font-mono text-[10px] font-medium text-primary"
+            />
+          </BaseButton>
+        </If>
+
+        <UiTooltip
+          text="Add review comment"
+          side="bottom"
+          trigger={
+            <UiIconButton
+              icon="messageSquare"
+              size="xs"
+              accessibilityLabel={`Add review comment on ${diffFile.path}`}
+              onPress={() => openFileCommentComposer(diffFile.path)}
+              testID={`vcs-diff-comment-file-${diffFile.path}`}
+            />
+          }
+        />
+
         <UiTooltip
           text="Copy file path"
           side="bottom"
@@ -4243,7 +4593,8 @@ export function ChangesTab(props: ChangesTabProps) {
 
   const hasReviewBar = computed(
     () =>
-      activeReviewAnnotations().length > 0 ||
+      totalReviewCount() > 0 ||
+      fileCommentDraft() !== null ||
       detachedDraft() !== null ||
       reviewOpenNotice() !== null ||
       localReviewWrite() === "failed" ||
@@ -5535,7 +5886,7 @@ export function ChangesTab(props: ChangesTabProps) {
           </If>
         </View>
 
-        {/* Compact Review Annotations bar — shown ONLY when annotations or notices exist */}
+        {/* Compact Review Comments bar — shown when comments, composer, or notices exist */}
         <If when={hasReviewBar()}>
           <View
             testID="vcs-review-panel"
@@ -5545,7 +5896,7 @@ export function ChangesTab(props: ChangesTabProps) {
               <BaseButton
                 onPress={() => reviewDrawerOpen.update((open) => !open)}
                 accessibilityLabel={
-                  reviewDrawerOpen() ? "Collapse review annotations" : "Expand review annotations"
+                  reviewDrawerOpen() ? "Collapse review comments" : "Expand review comments"
                 }
                 class="flex-1 min-w-0 flex-row items-center gap-1.5"
               >
@@ -5553,15 +5904,15 @@ export function ChangesTab(props: ChangesTabProps) {
                   name={reviewDrawerOpen() ? "chevronDown" : "chevronRight"}
                   class="size-3.5 shrink-0 tint-muted-foreground"
                 />
-                <UiIcon name="quote" class="size-3.5 shrink-0 tint-muted-foreground" />
+                <UiIcon name="messageSquare" class="size-3.5 shrink-0 tint-muted-foreground" />
                 <If when={localReviewWrite() === "saving"} else={
                   <View class="flex-row items-center gap-1.5 min-w-0">
                     <Text class="truncate text-xs font-medium text-muted-foreground">
-                      Review annotations
+                      Review comments
                     </Text>
                     <Badge
                       variant="secondary"
-                      label={`${activeReviewAnnotations().length}`}
+                      label={`${totalReviewCount()}`}
                       class="h-4 px-1.5 font-mono text-[10px]"
                     />
                   </View>
@@ -5571,7 +5922,7 @@ export function ChangesTab(props: ChangesTabProps) {
                   </Text>
                 </If>
               </BaseButton>
-              <If when={activeReviewAnnotations().length > 0}>
+              <If when={totalReviewCount() > 0}>
                 <Button
                   size="xs"
                   variant="ghost"
@@ -5584,7 +5935,7 @@ export function ChangesTab(props: ChangesTabProps) {
               <Button
                 size="xs"
                 variant="default"
-                label={reviewBusy() ? "Sending…" : "Send review"}
+                label={sendReviewButtonLabel(totalReviewCount(), reviewBusy())}
                 disabled={!canSendReview()}
                 onPress={() => void sendReview()}
                 testID="vcs-send-review"
@@ -5595,6 +5946,119 @@ export function ChangesTab(props: ChangesTabProps) {
                 </If>
               </Button>
             </View>
+
+            <If when={fileCommentDraft() !== null}>
+              <Card
+                class="gap-0 rounded-md border-primary/40 bg-background py-0 shadow-none"
+                testID="vcs-file-comment-composer"
+              >
+                <CardContent class="gap-1.5 p-2">
+                  <View class="flex-row items-center gap-1.5">
+                    <UiIcon name="messageSquare" class="size-3 shrink-0 tint-primary" />
+                    <Text class="min-w-0 flex-1 truncate font-mono text-xs font-medium text-foreground">
+                      {fileCommentDraft()?.filePath ?? ""}
+                    </Text>
+                    <Select
+                      items={[
+                        { value: "new", title: "New" },
+                        { value: "old", title: "Old" },
+                      ]}
+                      value={fileCommentDraft()?.side ?? "new"}
+                      size="sm"
+                      onValueChange={({ value }) => {
+                        if (value !== "old" && value !== "new") return;
+                        fileCommentDraft.update((current) =>
+                          current === null ? null : { ...current, side: value },
+                        );
+                      }}
+                      accessibilityLabel="Diff side"
+                      testID="vcs-file-comment-side"
+                      class="h-6 w-[68px] text-xs"
+                    />
+                    <BaseInput
+                      value={fileCommentDraft()?.startLine ?? ""}
+                      onChange={({ value }) => {
+                        fileCommentError.set(null);
+                        fileCommentDraft.update((current) =>
+                          current === null ? null : { ...current, startLine: value },
+                        );
+                      }}
+                      placeholder="Start"
+                      accessibilityLabel="Start line"
+                      testID="vcs-file-comment-start-line"
+                      class="h-6 w-14 rounded-md border border-border/60 bg-background px-1.5 font-mono text-xs text-foreground"
+                    />
+                    <Text class="text-xs text-muted-foreground">–</Text>
+                    <BaseInput
+                      value={fileCommentDraft()?.endLine ?? ""}
+                      onChange={({ value }) => {
+                        fileCommentError.set(null);
+                        fileCommentDraft.update((current) =>
+                          current === null ? null : { ...current, endLine: value },
+                        );
+                      }}
+                      placeholder="End"
+                      accessibilityLabel="End line"
+                      testID="vcs-file-comment-end-line"
+                      class="h-6 w-14 rounded-md border border-border/60 bg-background px-1.5 font-mono text-xs text-foreground"
+                    />
+                  </View>
+                  <If when={fileCommentPreviewSnippet() !== ""}>
+                    <View class="rounded border border-border/50 bg-muted/40 px-2 py-1">
+                      <Text
+                        class="font-mono text-[11px] text-muted-foreground select-text"
+                        testID="vcs-file-comment-snippet"
+                      >
+                        {fileCommentPreviewSnippet()}
+                      </Text>
+                    </View>
+                  </If>
+                  <BaseInput
+                    value={fileCommentDraft()?.body ?? ""}
+                    onChange={({ value }) => {
+                      fileCommentError.set(null);
+                      fileCommentDraft.update((current) =>
+                        current === null ? null : { ...current, body: value },
+                      );
+                    }}
+                    onSubmit={submitFileComment}
+                    onKeyDown={(event) => {
+                      if (event.isComposing) return;
+                      if (event.key === "Escape") cancelFileCommentComposer();
+                    }}
+                    autoFocus
+                    placeholder="Add a review comment for this line range…"
+                    accessibilityLabel="Review comment body"
+                    testID="vcs-file-comment-body"
+                    class="h-7 w-full rounded-md border border-border/60 bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
+                  />
+                  <If when={fileCommentError() !== null}>
+                    <Text class="text-xs text-red-600 dark:text-red-400">
+                      {fileCommentError() ?? ""}
+                    </Text>
+                  </If>
+                  <View class="flex-row items-center justify-end gap-1.5">
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      label="Cancel"
+                      onPress={cancelFileCommentComposer}
+                      testID="vcs-file-comment-cancel"
+                      class="h-6 px-2 text-xs"
+                    />
+                    <Button
+                      size="xs"
+                      variant="default"
+                      label="Add comment"
+                      disabled={(fileCommentDraft()?.body ?? "").trim() === ""}
+                      onPress={submitFileComment}
+                      testID="vcs-file-comment-submit"
+                      class="h-6 px-2 text-xs"
+                    />
+                  </View>
+                </CardContent>
+              </Card>
+            </If>
 
             <If when={localReviewWrite() === "failed"}>
               <Alert variant="destructive" icon="circle-alert" class="px-2 py-1.5" testID="vcs-review-storage-failed">
@@ -5651,62 +6115,218 @@ export function ChangesTab(props: ChangesTabProps) {
               </Alert>
             </If>
 
-            <If when={reviewDrawerOpen() && activeReviewAnnotations().length > 0}>
-              <Scroll style={{ maxHeight: 160 }} contentClass="gap-1" testID="vcs-review-annotations">
+            <If when={reviewDrawerOpen() && totalReviewCount() > 0}>
+              <Scroll style={{ maxHeight: 200 }} contentClass="gap-1" testID="vcs-review-annotations">
                 <Each of={resolvedActiveAnnotations()} key={(entry) => entry.annotation.id}>
-                  {(entry) => (
-                    <View
-                      class="gap-1 rounded-md border border-border/60 bg-background px-2 py-1.5"
-                      testID={`vcs-review-annotation-${entry().annotation.id}`}
-                    >
-                      <View class="flex-row items-center gap-1.5">
-                        <BaseButton
-                          onPress={() => openAnnotationSource(entry().annotation.id)}
-                          accessibilityLabel={`Open ${resolvedAnnotationLocation(entry())} in Files`}
-                          testID={`vcs-review-annotation-open-${entry().annotation.id}`}
-                          class="flex-1 min-w-0 flex-row items-center gap-1.5 rounded-md active:opacity-80"
-                        >
-                          <UiIcon name="fileCode" class="size-3 shrink-0 tint-muted-foreground" />
-                          <Text class="flex-1 min-w-0 truncate text-xs font-mono font-medium text-foreground">
-                            {resolvedAnnotationLocation(entry())}
+                  {(entry) => {
+                    const isEditing = computed(
+                      () =>
+                        editingCommentKind() === "annotation" &&
+                        editingCommentId() === entry().annotation.id,
+                    );
+                    return (
+                      <View
+                        class="gap-1 rounded-md border border-border/60 bg-background px-2 py-1.5"
+                        testID={`vcs-review-annotation-${entry().annotation.id}`}
+                      >
+                        <View class="flex-row items-center gap-1.5">
+                          <BaseButton
+                            onPress={() => openAnnotationSource(entry().annotation.id)}
+                            accessibilityLabel={`Open ${resolvedAnnotationLocation(entry())} in Files`}
+                            testID={`vcs-review-annotation-open-${entry().annotation.id}`}
+                            class="flex-1 min-w-0 flex-row items-center gap-1.5 rounded-md active:opacity-80"
+                          >
+                            <UiIcon name="fileCode" class="size-3 shrink-0 tint-muted-foreground" />
+                            <Text class="flex-1 min-w-0 truncate text-xs font-mono font-medium text-foreground">
+                              {resolvedAnnotationLocation(entry())}
+                            </Text>
+                          </BaseButton>
+                          <Badge
+                            variant="secondary"
+                            label={`${entry().annotation.side} · ${
+                              entry().lines.length > 1
+                                ? entry().rangeLabel
+                                : entry().annotation.lineKind === "add"
+                                  ? "added"
+                                  : entry().annotation.lineKind === "del"
+                                    ? "deleted"
+                                    : "context"
+                            }`}
+                            class="h-4 shrink-0 px-1.5 text-[10px] font-normal"
+                          />
+                          <UiIconButton
+                            icon="pencil"
+                            size="xs"
+                            accessibilityLabel={`Edit review comment on ${resolvedAnnotationLocation(entry())}`}
+                            onPress={() =>
+                              startEditAnnotation(
+                                entry().annotation.id,
+                                entry().annotation.comment,
+                              )
+                            }
+                            testID={`vcs-review-annotation-edit-${entry().annotation.id}`}
+                          />
+                          <UiIconButton
+                            icon="trash"
+                            size="xs"
+                            tone="danger"
+                            accessibilityLabel={`Delete review comment on ${reviewLocationLabel({
+                              filePath: entry().annotation.filePath,
+                              lineNumber: entry().startLineNumber,
+                              endLineNumber: entry().lineNumber,
+                              repositoryName: entry().annotation.repositoryName,
+                              repositoryRelativePath:
+                                entry().annotation.repositoryRelativePath,
+                            })}`}
+                            onPress={() => removeAnnotation(entry().annotation.id)}
+                            testID={`vcs-review-annotation-delete-${entry().annotation.id}`}
+                          />
+                        </View>
+                        <If when={isEditing()}>
+                          <View class="gap-1 pt-0.5">
+                            <BaseInput
+                              value={editingCommentDraft()}
+                              onChange={({ value }) => editingCommentDraft.set(value)}
+                              onSubmit={saveEditComment}
+                              onKeyDown={(event) => {
+                                if (event.isComposing) return;
+                                if (event.key === "Escape") cancelEditComment();
+                              }}
+                              autoFocus
+                              placeholder="Edit review comment…"
+                              testID={`vcs-review-annotation-edit-input-${entry().annotation.id}`}
+                              class="h-7 w-full rounded-md border border-border/60 bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
+                            />
+                            <View class="flex-row items-center justify-end gap-1.5">
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                label="Cancel"
+                                onPress={cancelEditComment}
+                                class="h-6 px-2 text-xs"
+                              />
+                              <Button
+                                size="xs"
+                                variant="default"
+                                label="Save"
+                                disabled={editingCommentDraft().trim() === ""}
+                                onPress={saveEditComment}
+                                testID={`vcs-review-annotation-edit-save-${entry().annotation.id}`}
+                                class="h-6 px-2 text-xs"
+                              />
+                            </View>
+                          </View>
+                        </If>
+                        <If when={!isEditing() && entry().annotation.comment !== ""}>
+                          <Text class="text-xs text-foreground select-text">
+                            {entry().annotation.comment}
                           </Text>
-                        </BaseButton>
-                        <Badge
-                          variant="secondary"
-                          label={`${entry().annotation.side} · ${
-                            entry().lines.length > 1
-                              ? entry().rangeLabel
-                              : entry().annotation.lineKind === "add"
-                                ? "added"
-                                : entry().annotation.lineKind === "del"
-                                  ? "deleted"
-                                  : "context"
-                          }`}
-                          class="h-4 shrink-0 px-1.5 text-[10px] font-normal"
-                        />
-                        <UiIconButton
-                          icon="trash"
-                          size="xs"
-                          tone="danger"
-                          accessibilityLabel={`Delete review comment on ${reviewLocationLabel({
-                            filePath: entry().annotation.filePath,
-                            lineNumber: entry().startLineNumber,
-                            endLineNumber: entry().lineNumber,
-                            repositoryName: entry().annotation.repositoryName,
-                            repositoryRelativePath:
-                              entry().annotation.repositoryRelativePath,
-                          })}`}
-                          onPress={() => removeAnnotation(entry().annotation.id)}
-                          testID={`vcs-review-annotation-delete-${entry().annotation.id}`}
-                        />
+                        </If>
                       </View>
-                      <If when={entry().annotation.comment !== ""}>
-                        <Text class="text-xs text-foreground select-text">
-                          {entry().annotation.comment}
-                        </Text>
-                      </If>
-                    </View>
-                  )}
+                    );
+                  }}
+                </Each>
+
+                <Each of={localComments()} key={(comment) => comment.id}>
+                  {(comment) => {
+                    const rangeLabel = computed(() =>
+                      localDiffCommentRangeLabel(comment()),
+                    );
+                    const isEditing = computed(
+                      () =>
+                        editingCommentKind() === "local" &&
+                        editingCommentId() === comment().id,
+                    );
+                    return (
+                      <View
+                        class="gap-1 rounded-md border border-border/60 bg-background px-2 py-1.5"
+                        testID={`vcs-local-comment-${comment().id}`}
+                      >
+                        <View class="flex-row items-center gap-1.5">
+                          <BaseButton
+                            onPress={() => jumpToFile(comment().filePath)}
+                            accessibilityLabel={`Jump to ${comment().filePath}:${rangeLabel()}`}
+                            testID={`vcs-local-comment-open-${comment().id}`}
+                            class="flex-1 min-w-0 flex-row items-center gap-1.5 rounded-md active:opacity-80"
+                          >
+                            <UiIcon name="fileCode" class="size-3 shrink-0 tint-muted-foreground" />
+                            <Text class="flex-1 min-w-0 truncate text-xs font-mono font-medium text-foreground">
+                              {`${comment().filePath}:${rangeLabel()}`}
+                            </Text>
+                          </BaseButton>
+                          <Badge
+                            variant="secondary"
+                            label={`${comment().side} · ${rangeLabel()}`}
+                            class="h-4 shrink-0 px-1.5 text-[10px] font-normal"
+                          />
+                          <UiIconButton
+                            icon="pencil"
+                            size="xs"
+                            accessibilityLabel={`Edit review comment on ${comment().filePath}:${rangeLabel()}`}
+                            onPress={() =>
+                              startEditLocalComment(comment().id, comment().body)
+                            }
+                            testID={`vcs-local-comment-edit-${comment().id}`}
+                          />
+                          <UiIconButton
+                            icon="trash"
+                            size="xs"
+                            tone="danger"
+                            accessibilityLabel={`Delete review comment on ${comment().filePath}:${rangeLabel()}`}
+                            onPress={() => removeLocalComment(comment().id)}
+                            testID={`vcs-local-comment-delete-${comment().id}`}
+                          />
+                        </View>
+                        <If when={comment().lineSnippet.trim() !== ""}>
+                          <View class="rounded border border-border/40 bg-muted/35 px-2 py-1">
+                            <Text class="font-mono text-[11px] text-muted-foreground select-text">
+                              {comment().lineSnippet}
+                            </Text>
+                          </View>
+                        </If>
+                        <If when={isEditing()}>
+                          <View class="gap-1 pt-0.5">
+                            <BaseInput
+                              value={editingCommentDraft()}
+                              onChange={({ value }) => editingCommentDraft.set(value)}
+                              onSubmit={saveEditComment}
+                              onKeyDown={(event) => {
+                                if (event.isComposing) return;
+                                if (event.key === "Escape") cancelEditComment();
+                              }}
+                              autoFocus
+                              placeholder="Edit review comment…"
+                              testID={`vcs-local-comment-edit-input-${comment().id}`}
+                              class="h-7 w-full rounded-md border border-border/60 bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
+                            />
+                            <View class="flex-row items-center justify-end gap-1.5">
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                label="Cancel"
+                                onPress={cancelEditComment}
+                                class="h-6 px-2 text-xs"
+                              />
+                              <Button
+                                size="xs"
+                                variant="default"
+                                label="Save"
+                                disabled={editingCommentDraft().trim() === ""}
+                                onPress={saveEditComment}
+                                testID={`vcs-local-comment-edit-save-${comment().id}`}
+                                class="h-6 px-2 text-xs"
+                              />
+                            </View>
+                          </View>
+                        </If>
+                        <If when={!isEditing()}>
+                          <Text class="text-xs text-foreground select-text">
+                            {comment().body}
+                          </Text>
+                        </If>
+                      </View>
+                    );
+                  }}
                 </Each>
               </Scroll>
             </If>
