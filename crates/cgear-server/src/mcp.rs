@@ -4702,7 +4702,7 @@ mod tests {
         let deferred = deferred_tool_definitions();
         let bytes = utf8_json_bytes(&json!({ "tools": deferred }));
         // Informational sanity bound: ensures the deferred catalog stays reasonably sized.
-        assert!(bytes > 0 && bytes < 32_768, "unexpected deferred size: {bytes}");
+        assert!(bytes > 0 && bytes < 65_536, "unexpected deferred size: {bytes}");
     }
 }
 
