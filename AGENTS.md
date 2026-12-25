@@ -12,7 +12,7 @@ Direct-IP Rust + NSH 0.11.0 port of T3 Code (`/tmp/t3code`).
 ## Coordination and cost
 - Use Pi + auto/deepseek-v4.1-flash for routine searches, edits, docs and basic audits. Prefer agy + Gemini Helium for substantial implementation and agy + Neon for ideas and optimization research.
 - Choose Codex models by cost and complexity. Use economical models for focused changes and review. Reserve the strongest models for difficult architecture, debugging or integration. Check availability before dispatch and avoid duplicate repository scans and test runs.
-- Give parallel workers separate scopes or worktrees. Coordinate shared contracts and schema centrally. The coordinator may create branches and worktrees, commit, merge to main, push to origin and remove completed task worktrees. Preserve unrelated work.
+- Give parallel workers separate scopes or worktrees. Coordinate shared contracts and schema centrally. Always land changes through a feature branch and pull request into `main`—never commit directly to `main`, merge directly into `main`, or push directly to `origin/main` unless the user explicitly asks to bypass PRs. The coordinator may create feature branches and worktrees, commit, push feature branches, open PRs, and remove completed task worktrees. Preserve unrelated work.
 - The coordinator may repackage the UI, restart the development service via the script below and sync the local development DB as needed. Keep verification isolated from the live service and database.
 
 ## Layout
