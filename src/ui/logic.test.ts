@@ -51,7 +51,7 @@ import {
   computeSidebarFilterCounts,
   resolveEffectiveSnoozedUntil,
 } from "./sidebarSnooze";
-import { canSwitchThreadToWorktree } from "./branchToolbarLogic";
+import { canSwitchThreadWorkspaceMode } from "./branchToolbarLogic";
 import { canSteerQueuedRun } from "./composerQueue";
 import { summarizeWorkGroup } from "./Timeline";
 
@@ -659,7 +659,7 @@ test("classifyNonUserTimelineMessage classifies non-user user_message items", ()
   });
 });
 
-test("empty non-worktree threads are eligible for Local to Worktree switching", () => {
+test("empty threads are eligible for Local <-> Worktree workspace mode switching", () => {
   const emptyShared = thread({
     id: "t-empty",
     title: "New thread",
@@ -670,7 +670,7 @@ test("empty non-worktree threads are eligible for Local to Worktree switching", 
   });
 
   expect(
-    canSwitchThreadToWorktree({
+    canSwitchThreadWorkspaceMode({
       thread: emptyShared,
       detail: null,
       activeThreadId: "t-empty",
@@ -678,7 +678,7 @@ test("empty non-worktree threads are eligible for Local to Worktree switching", 
   ).toBe(true);
 
   expect(
-    canSwitchThreadToWorktree({
+    canSwitchThreadWorkspaceMode({
       thread: emptyShared,
       detail: { thread: { id: "t-empty" }, runs: [], items: [] },
       activeThreadId: "t-empty",
@@ -686,7 +686,7 @@ test("empty non-worktree threads are eligible for Local to Worktree switching", 
   ).toBe(true);
 
   expect(
-    canSwitchThreadToWorktree({
+    canSwitchThreadWorkspaceMode({
       thread: thread({
         id: "t-no-ws",
         title: "New thread",
@@ -701,66 +701,66 @@ test("empty non-worktree threads are eligible for Local to Worktree switching", 
 
   // Stale detail from a previously selected thread must not block switching.
   expect(
-    canSwitchThreadToWorktree({
+    canSwitchThreadWorkspaceMode({
       thread: emptyShared,
       detail: { thread: { id: "t-other" }, runs: [{}], items: [{}] },
       activeThreadId: "t-empty",
     }),
   ).toBe(true);
 
-  // Already a worktree thread.
+  // An empty worktree thread can switch back to Local or pick a different base branch.
   const worktreeThread: ThreadShell = {
     ...emptyShared,
     workspace: { mode: "worktree", backend: "git-worktree", rootPath: "/wt", branch: "feat/x" },
   };
   expect(
-    canSwitchThreadToWorktree({
+    canSwitchThreadWorkspaceMode({
       thread: worktreeThread,
       detail: { thread: { id: "t-empty" }, runs: [], items: [] },
       activeThreadId: "t-empty",
     }),
-  ).toBe(false);
+  ).toBe(true);
 
-  // Side chat threads cannot switch to worktree.
+  // Side chat threads cannot switch workspace mode.
   expect(
-    canSwitchThreadToWorktree({
+    canSwitchThreadWorkspaceMode({
       thread: { ...emptyShared, sideChat: true },
       detail: null,
       activeThreadId: "t-empty",
     }),
   ).toBe(false);
 
-  // Threads with runs or items are ineligible.
+  // Threads with runs or items are locked.
   expect(
-    canSwitchThreadToWorktree({
+    canSwitchThreadWorkspaceMode({
       thread: { ...emptyShared, itemCount: 1 },
       detail: null,
       activeThreadId: "t-empty",
     }),
   ).toBe(false);
   expect(
-    canSwitchThreadToWorktree({
+    canSwitchThreadWorkspaceMode({
       thread: { ...emptyShared, activeRunId: "r1" },
       detail: null,
       activeThreadId: "t-empty",
     }),
   ).toBe(false);
   expect(
-    canSwitchThreadToWorktree({
+    canSwitchThreadWorkspaceMode({
       thread: { ...emptyShared, latestRunId: "r1" },
       detail: null,
       activeThreadId: "t-empty",
     }),
   ).toBe(false);
   expect(
-    canSwitchThreadToWorktree({
+    canSwitchThreadWorkspaceMode({
       thread: emptyShared,
       detail: { thread: { id: "t-empty" }, runs: [{}], items: [] },
       activeThreadId: "t-empty",
     }),
   ).toBe(false);
   expect(
-    canSwitchThreadToWorktree({
+    canSwitchThreadWorkspaceMode({
       thread: emptyShared,
       detail: { thread: { id: "t-empty" }, runs: [], items: [{}] },
       activeThreadId: "t-empty",
@@ -769,10 +769,10 @@ test("empty non-worktree threads are eligible for Local to Worktree switching", 
 
   // Missing thread or activeThreadId.
   expect(
-    canSwitchThreadToWorktree({ thread: null, detail: null, activeThreadId: "t-empty" }),
+    canSwitchThreadWorkspaceMode({ thread: null, detail: null, activeThreadId: "t-empty" }),
   ).toBe(false);
   expect(
-    canSwitchThreadToWorktree({ thread: emptyShared, detail: null, activeThreadId: null }),
+    canSwitchThreadWorkspaceMode({ thread: emptyShared, detail: null, activeThreadId: null }),
   ).toBe(false);
 });
 

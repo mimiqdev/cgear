@@ -283,7 +283,7 @@ export function formatBranchLoadError(error: unknown): string {
   return trimmed === "" ? "Failed to load branches." : `Failed to load branches: ${trimmed}`;
 }
 
-export function canSwitchThreadToWorktree(input: {
+export function canSwitchThreadWorkspaceMode(input: {
   readonly thread: {
     readonly workspace?: { readonly mode?: string | null } | null;
     readonly itemCount?: number;
@@ -301,7 +301,6 @@ export function canSwitchThreadToWorktree(input: {
   const { thread, detail, activeThreadId } = input;
   if (thread === null || activeThreadId === null) return false;
   if (thread.sideChat === true) return false;
-  if (thread.workspace?.mode === "worktree") return false;
   if (thread.activeRunId != null || thread.latestRunId != null) return false;
   if ((thread.itemCount ?? 0) > 0) return false;
   if (

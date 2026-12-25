@@ -8,7 +8,7 @@ import {
   Text,
   View,
 } from "nsh";
-import { Combobox, Input, type ComboboxRef } from "nsh/base";
+import { Combobox, Input, Menu, MenuItem, MenuSeparator, type ComboboxRef } from "nsh/base";
 import {
   Alert,
   AlertDescription,
@@ -18,8 +18,7 @@ import {
   EmptyHeader,
   Separator,
   Spinner,
-  Tooltip,
-  TooltipContent,
+  toast,
 } from "nsh-shadcn";
 
 import type {
@@ -28,6 +27,7 @@ import type {
   GitBranchesSnapshot,
   GitRefKind,
   ThreadId,
+  WorkspaceMode,
 } from "../contracts";
 import { CommandRejectedError, type ClientRegistry } from "../runtime";
 import {
@@ -39,7 +39,7 @@ import {
   buildBranchComboboxItems,
   buildBranchListRequestOptions,
   canRequestBranchLoadMore,
-  canSwitchThreadToWorktree,
+  canSwitchThreadWorkspaceMode,
   filterBranchesForView,
   formatBranchLoadError,
   isCurrentLocalBranch,
@@ -51,7 +51,7 @@ import {
   sortBranchesForDisplay,
 } from "./branchToolbarLogic";
 import { UiIcon, UiIconButton } from "./icons";
-import { describeError, environmentById } from "./logic";
+import { describeError, environmentById, resolvePiModelSelection } from "./logic";
 import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
 import { WorktreeBaseDialog, type WorktreeTarget } from "./WorktreeBaseDialog";
 
@@ -86,6 +86,12 @@ const COMBOBOX_ITEM_CLASS =
   "group relative flex w-full cursor-default flex-col items-stretch rounded-md px-2 py-1 text-left text-xs font-normal outline-hidden select-none transition hover:bg-accent/60 focus:bg-accent focus:text-foreground selected:bg-accent/60 selected:text-foreground disabled:pointer-events-none disabled:opacity-50";
 const COMBOBOX_GROUP_CLASS = "px-1.5 pb-1 pt-0.5 text-xs font-medium text-muted-foreground";
 const COMBOBOX_FOOTER_CLASS = "flex-col gap-1.5 border-t border-border/60 p-1.5";
+const WORKSPACE_MENU_POPUP_CLASS =
+  "z-50 w-56 overflow-hidden rounded-lg border border-border bg-popover text-popover-foreground shadow-lg transition duration-150 ease-[cubic-bezier(0.25,0.1,0.25,1)] origin-bottom";
+const WORKSPACE_MENU_STARTING_CLASS = "opacity-0 scale-95 translate-y-1";
+const WORKSPACE_MENU_ENDING_CLASS = "opacity-0 scale-95";
+const WORKSPACE_MENU_ITEM_CLASS =
+  "relative flex h-7 cursor-default flex-row items-center gap-2 rounded-sm px-2 py-1 text-xs outline-hidden select-none transition hover:bg-accent focus:bg-accent focus:text-accent-foreground disabled:pointer-events-none disabled:opacity-50";
 
 export function BranchToolbar(props: BranchToolbarProps) {
   const open = signal(false);
@@ -110,6 +116,8 @@ export function BranchToolbar(props: BranchToolbarProps) {
   const refKind = signal<GitRefKind>("local");
   const newBranchOpen = signal(false);
   const newBranchName = signal("");
+  const workspaceMenuOpen = signal(false);
+  const switchingWorkspace = signal(false);
   const worktreeTargets = signal<BranchWorktreeTarget[]>([]);
 
   let generation = 0;
@@ -170,8 +178,8 @@ export function BranchToolbar(props: BranchToolbarProps) {
 
   const isWorktree = computed(() => activeThread()?.workspace?.mode === "worktree");
   const workspaceModeLabel = computed(() => (isWorktree() ? "Worktree" : "Local"));
-  const canSwitchToWorktree = computed(() =>
-    canSwitchThreadToWorktree({
+  const canSwitchWorkspaceMode = computed(() =>
+    canSwitchThreadWorkspaceMode({
       thread: activeThread(),
       detail: detail(),
       activeThreadId: threadId(),
@@ -188,9 +196,10 @@ export function BranchToolbar(props: BranchToolbarProps) {
     if (target && target.context !== worktreeContext()) worktreeTargets.set([]);
   });
   const openWorktreeDialog = () => {
+    workspaceMenuOpen.set(false);
     const env = environmentId();
     const thread = activeThread();
-    if (env === null || thread === null || !canSwitchToWorktree()) return;
+    if (env === null || thread === null || !canSwitchWorkspaceMode() || switchingWorkspace()) return;
     worktreeTargets.set([
       {
         environmentId: env,
@@ -199,6 +208,77 @@ export function BranchToolbar(props: BranchToolbarProps) {
         context: worktreeContext(),
       },
     ]);
+  };
+
+  const replaceEmptyThreadWith = async (
+    env: EnvironmentId,
+    projectId: string,
+    sourceThreadId: ThreadId,
+    nextThreadId: ThreadId,
+  ) => {
+    const unsentDraft = props.registry.getDraft(env, sourceThreadId);
+    if (unsentDraft !== "") {
+      void props.registry
+        .setDraft(env, nextThreadId, unsentDraft)
+        .catch(() => undefined);
+      void props.registry
+        .clearDraft(env, sourceThreadId)
+        .catch(() => undefined);
+    }
+    props.registry.selectEnvironmentProjectThread(env, projectId, nextThreadId);
+    // Clean up the replaced unused stub thread so switching Local <-> Worktree
+    // never leaves orphaned empty "New thread" rows in the sidebar.
+    void props.registry
+      .deleteThread(env, sourceThreadId, { onlyIfUnused: true })
+      .catch(() => undefined);
+  };
+
+  const switchWorkspaceMode = async (nextMode: WorkspaceMode) => {
+    workspaceMenuOpen.set(false);
+    const env = environmentId();
+    const thread = activeThread();
+    const envStore = store();
+    if (
+      env === null ||
+      thread === null ||
+      envStore === null ||
+      !canSwitchWorkspaceMode() ||
+      switchingWorkspace()
+    ) {
+      return;
+    }
+    if ((nextMode === "worktree") === isWorktree()) return;
+    const expectedContext = worktreeContext();
+    const nextThreadId = crypto.randomUUID();
+    const modelSelection =
+      thread.modelSelection ??
+      props.registry.getPreferredModelForProject(env, thread.projectId) ??
+      resolvePiModelSelection(envStore);
+    switchingWorkspace.set(true);
+    try {
+      const receipt = await props.registry.dispatchCommand(env, {
+        type: "threadCreate",
+        commandId: crypto.randomUUID(),
+        threadId: nextThreadId,
+        projectId: thread.projectId,
+        title: "New thread",
+        modelSelection,
+        runtimeMode: thread.runtimeMode ?? "full-access",
+        interactionMode: thread.interactionMode ?? "default",
+        createdBy: "user",
+        creationSource: "client",
+        workspaceMode: nextMode,
+      });
+      if (receipt.status !== "accepted") {
+        throw new CommandRejectedError(null, receipt);
+      }
+      if (worktreeContext() !== expectedContext) return;
+      await replaceEmptyThreadWith(env, thread.projectId, thread.id, nextThreadId);
+    } catch (error) {
+      toast.error(describeError(error));
+    } finally {
+      switchingWorkspace.set(false);
+    }
   };
 
   const currentBranch = computed(() =>
@@ -331,6 +411,8 @@ export function BranchToolbar(props: BranchToolbarProps) {
     keepOpenForPendingSelect = false;
     clearSearchTimer();
     open.set(false);
+    workspaceMenuOpen.set(false);
+    switchingWorkspace.set(false);
     searchQuery.set("");
     refKind.set("local");
     loadingMore.set(false);
@@ -774,34 +856,98 @@ export function BranchToolbar(props: BranchToolbarProps) {
 
           <If when={activeThread() !== null}>
             <If
-              when={canSwitchToWorktree()}
+              when={canSwitchWorkspaceMode()}
               else={
-                <View class="shrink-0 flex-row items-center gap-1">
-                  <UiIcon name="gitBranch" class="size-3 shrink-0 tint-muted-foreground" />
+                <View
+                  testID="composer-workspace-mode-locked"
+                  class="shrink-0 flex-row items-center gap-1"
+                >
+                  <UiIcon
+                    name={isWorktree() ? "gitBranch" : "folder"}
+                    class="size-3 shrink-0 tint-muted-foreground"
+                  />
                   <Text class="text-xs text-muted-foreground">{workspaceModeLabel()}</Text>
                 </View>
               }
             >
-              <Tooltip
-                side="top"
-                delayDuration={400}
+              <Menu
+                open={workspaceMenuOpen()}
+                onOpenChange={({ open: nextOpen }) => workspaceMenuOpen.set(nextOpen)}
+                presentation="popover"
+                placement="top"
+                align="start"
+                offset={6}
+                popupClass={WORKSPACE_MENU_POPUP_CLASS}
+                popupStartingClass={WORKSPACE_MENU_STARTING_CLASS}
+                popupEndingClass={WORKSPACE_MENU_ENDING_CLASS}
                 trigger={
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    accessibilityLabel="Local workspace, switch to Worktree"
-                    onPress={openWorktreeDialog}
+                  <View
+                    role="button"
+                    focusable
+                    accessibilityLabel={`Workspace: ${workspaceModeLabel()}, change workspace mode`}
                     testID="composer-workspace-mode"
-                    class="h-6 shrink-0 flex-row items-center gap-1 rounded-md px-1.5 text-xs font-normal text-muted-foreground transition hover:bg-accent/70 hover:text-foreground active:opacity-80"
+                    class="h-6 shrink-0 cursor-pointer flex-row items-center gap-1 rounded-md px-1.5 text-xs font-normal text-muted-foreground transition hover:bg-accent/70 hover:text-foreground active:opacity-80"
                   >
-                    <UiIcon name="gitBranch" class="size-3 shrink-0 tint-muted-foreground" />
-                    <Text class="text-xs text-muted-foreground">Local</Text>
+                    <If
+                      when={switchingWorkspace()}
+                      else={
+                        <UiIcon
+                          name={isWorktree() ? "gitBranch" : "folder"}
+                          class="size-3 shrink-0 tint-muted-foreground"
+                        />
+                      }
+                    >
+                      <Spinner class="size-3 shrink-0 text-muted-foreground" />
+                    </If>
+                    <Text class="text-xs text-muted-foreground">{workspaceModeLabel()}</Text>
                     <UiIcon name="chevronDown" class="size-3 shrink-0 tint-muted-foreground" />
-                  </Button>
+                  </View>
                 }
               >
-                <TooltipContent text="Switch to Worktree" />
-              </Tooltip>
+                <View class="p-1">
+                  <Text class="px-2 py-1 text-[11px] font-medium text-muted-foreground">
+                    Workspace
+                  </Text>
+                  <MenuItem
+                    testID="workspace-mode-local"
+                    disabled={switchingWorkspace()}
+                    class={WORKSPACE_MENU_ITEM_CLASS}
+                    onSelect={() => void switchWorkspaceMode("shared")}
+                  >
+                    <UiIcon name="folder" class="size-3.5 shrink-0 tint-muted-foreground" />
+                    <Text class="min-w-0 flex-1 truncate text-xs text-foreground">Local</Text>
+                    <If when={!isWorktree()}>
+                      <UiIcon name="check" class="size-3.5 shrink-0 tint-primary" />
+                    </If>
+                  </MenuItem>
+                  <MenuItem
+                    testID="workspace-mode-worktree"
+                    disabled={switchingWorkspace()}
+                    class={WORKSPACE_MENU_ITEM_CLASS}
+                    onSelect={() => void switchWorkspaceMode("worktree")}
+                  >
+                    <UiIcon name="gitBranch" class="size-3.5 shrink-0 tint-muted-foreground" />
+                    <Text class="min-w-0 flex-1 truncate text-xs text-foreground">
+                      New worktree
+                    </Text>
+                    <If when={isWorktree()}>
+                      <UiIcon name="check" class="size-3.5 shrink-0 tint-primary" />
+                    </If>
+                  </MenuItem>
+                  <MenuSeparator class="my-1 h-px bg-border/60" />
+                  <MenuItem
+                    testID="workspace-mode-worktree-custom"
+                    disabled={switchingWorkspace()}
+                    class={WORKSPACE_MENU_ITEM_CLASS}
+                    onSelect={openWorktreeDialog}
+                  >
+                    <UiIcon name="gitFork" class="size-3.5 shrink-0 tint-muted-foreground" />
+                    <Text class="min-w-0 flex-1 truncate text-xs text-foreground">
+                      From branch or PR…
+                    </Text>
+                  </MenuItem>
+                </View>
+              </Menu>
             </If>
           </If>
         </View>
@@ -1072,22 +1218,11 @@ export function BranchToolbar(props: BranchToolbarProps) {
               if (receipt.status !== "accepted") {
                 throw new CommandRejectedError(null, receipt);
               }
-              const unsentDraft = props.registry.getDraft(
-                owner.environmentId,
-                owner.sourceThreadId,
-              );
-              if (unsentDraft !== "") {
-                void props.registry
-                  .setDraft(owner.environmentId, command.threadId, unsentDraft)
-                  .catch(() => undefined);
-                void props.registry
-                  .clearDraft(owner.environmentId, owner.sourceThreadId)
-                  .catch(() => undefined);
-              }
               worktreeTargets.set([]);
-              props.registry.selectEnvironmentProjectThread(
+              await replaceEmptyThreadWith(
                 owner.environmentId,
                 owner.projectId,
+                owner.sourceThreadId,
                 command.threadId,
               );
             }}

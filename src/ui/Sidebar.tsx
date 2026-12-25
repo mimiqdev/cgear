@@ -1,4 +1,3 @@
-import { WorktreeBaseDialog, type WorktreeTarget } from "./WorktreeBaseDialog";
 import { onEnvironmentForgotten } from "../runtime/storage";
 import type { Accessor, ViewRef, PressEvent } from "nsh";
 import { cleanup, computed, effect, keymap, List, Scroll, setColorScheme, signal, Text, View } from "nsh";
@@ -35,11 +34,9 @@ import type {
   ThreadId,
   ThreadShell,
   ThreadStatus,
-  WorkspaceMode,
 } from "../contracts";
 import type { ClientRegistry, ConnectionState, ThemePreference } from "../runtime";
 import {
-  CommandRejectedError,
   loadCollapsedProjects,
   saveCollapsedProjects,
 } from "../runtime";
@@ -1007,24 +1004,10 @@ export function Sidebar(props: SidebarProps) {
     }
   };
 
-  const worktreeTargets = signal<WorktreeTarget[]>([]);
-  const worktreeContext = () => JSON.stringify([
-    props.registry.activeEnvironmentId(), props.registry.activeProjectId(), props.registry.activeThreadId(),
-  ]);
-  effect(() => {
-    const target = worktreeTargets()[0];
-    if (target && target.context !== worktreeContext()) worktreeTargets.set([]);
-  });
-  cleanup(() => worktreeTargets.set([]));
   const createThread = async (
     environmentId: EnvironmentId,
     projectId: ProjectId,
-    mode: WorkspaceMode,
   ) => {
-    if (mode === "worktree") {
-      worktreeTargets.set([{ environmentId, projectId, context: worktreeContext() }]);
-      return;
-    }
     const store = props.registry.getStore(environmentId);
     if (store === null) {
       sidebarError.set("Pair and connect a server before creating a thread.");
@@ -1050,7 +1033,7 @@ export function Sidebar(props: SidebarProps) {
         interactionMode: "default",
         createdBy: "user",
         creationSource: "client",
-        workspaceMode: mode,
+        workspaceMode: "shared",
       });
       clearIncompatibleScope(environmentId, projectId);
       props.registry.selectEnvironmentProjectThread(environmentId, projectId, threadId);
@@ -1062,13 +1045,7 @@ export function Sidebar(props: SidebarProps) {
   const createGlobalThread = () => {
     const target = newThreadTarget();
     if (target === null) return;
-    void createThread(target.environmentId, target.projectId, "shared");
-  };
-
-  const createGlobalWorktreeThread = () => {
-    const target = newThreadTarget();
-    if (target === null) return;
-    void createThread(target.environmentId, target.projectId, "worktree");
+    void createThread(target.environmentId, target.projectId);
   };
 
   const cycleTheme = () => {
@@ -2365,18 +2342,6 @@ export function Sidebar(props: SidebarProps) {
                         </If>
                       </Button>
                       <UiIconButton
-                        icon="gitBranch"
-                        size="xs"
-                        accessibilityLabel={`New worktree thread in ${item().project.title}`}
-                        onPress={() => {
-                          const target = item();
-                          scopeMenuOpen.set(false);
-                          projectScopeQuery.set("");
-                          void createThread(target.environmentId, target.project.id, "worktree");
-                        }}
-                        testID={`sidebar-scope-project-worktree-${item().project.id}`}
-                      />
-                      <UiIconButton
                         icon="settings"
                         size="xs"
                         accessibilityLabel={`Project settings for ${item().project.title}`}
@@ -2622,6 +2587,7 @@ export function Sidebar(props: SidebarProps) {
         <UiTooltip
           text="New thread"
           side="bottom"
+          align="end"
           trigger={
             <UiIconButton
               icon="squarePen"
@@ -2630,21 +2596,6 @@ export function Sidebar(props: SidebarProps) {
               accessibilityLabel="New thread"
               onPress={createGlobalThread}
               testID="sidebar-new-thread"
-            />
-          }
-        />
-        <UiTooltip
-          text="New worktree thread"
-          side="bottom"
-          align="end"
-          trigger={
-            <UiIconButton
-              icon="gitBranch"
-              size="sm"
-              disabled={newThreadTarget() === null}
-              accessibilityLabel="New worktree thread"
-              onPress={createGlobalWorktreeThread}
-              testID="sidebar-new-worktree-thread"
             />
           }
         />
@@ -3063,22 +3014,6 @@ export function Sidebar(props: SidebarProps) {
                               onPress={createGlobalThread}
                               testID="sidebar-empty-new-thread"
                             />
-                            <Button
-                              variant="outline"
-                              size="xs"
-                              leading={
-                                <UiIcon
-                                  name="gitBranch"
-                                  class="size-3 shrink-0 tint-foreground"
-                                />
-                              }
-                              label="New worktree thread"
-                              accessibilityLabel="New worktree thread"
-                              disabled={newThreadTarget() === null}
-                              onPress={createGlobalWorktreeThread}
-                              testID="sidebar-empty-new-worktree-thread"
-                              class="h-6 gap-1 rounded-md border border-border/70 px-2 text-xs font-medium"
-                            />
                           </View>
                         </EmptyContent>
                       </Empty>
@@ -3346,8 +3281,8 @@ export function Sidebar(props: SidebarProps) {
                     onToggleCollapsed={() =>
                       toggleProjectCollapsed(pRow().environmentId, pRow().project.id)
                     }
-                    onCreateThread={(projectId, mode) =>
-                      void createThread(pRow().environmentId, projectId, mode)
+                    onCreateThread={(projectId) =>
+                      void createThread(pRow().environmentId, projectId)
                     }
                     onOpenProjectSettings={(projectId) =>
                       openProjectSettingsFor(pRow().environmentId, projectId)
@@ -3384,8 +3319,8 @@ export function Sidebar(props: SidebarProps) {
                     row={gRow}
                     threadsByEnv={listedThreadsByEnv}
                     onToggleCollapsed={() => toggleGroupCollapsed(gRow().group.groupKey)}
-                    onCreateThread={(environmentId, projectId, mode) =>
-                      void createThread(environmentId, projectId, mode)
+                    onCreateThread={(environmentId, projectId) =>
+                      void createThread(environmentId, projectId)
                     }
                     onOpenProjectSettings={openProjectSettingsFor}
                     onRequestDeleteProject={(environmentId, project, threadCount) =>
@@ -3561,26 +3496,6 @@ export function Sidebar(props: SidebarProps) {
         </View>
       </View>
 
-      <Each of={worktreeTargets()} key={(target) => JSON.stringify([target.environmentId, target.projectId])}>
-        {(target) => (
-          <WorktreeBaseDialog
-            registry={props.registry}
-            target={target()}
-            onClose={() => worktreeTargets.set([])}
-            onCreate={async (command) => {
-              const owner = target();
-              const current = () => worktreeTargets()[0] === owner && owner.context === worktreeContext();
-              if (!current()) return;
-              const receipt = await props.registry.dispatchCommand(owner.environmentId, command);
-              if (!current()) return;
-              if (receipt.status !== "accepted") throw new CommandRejectedError(null, receipt);
-              worktreeTargets.set([]);
-              clearIncompatibleScope(owner.environmentId, owner.projectId);
-              props.registry.selectEnvironmentProjectThread(owner.environmentId, owner.projectId, command.threadId);
-            }}
-          />
-        )}
-      </Each>
       <AddProjectDialog
         registry={props.registry}
         environmentId={addProjectEnvId()}
@@ -3702,7 +3617,7 @@ interface SidebarSelectionContext {
 interface SidebarProjectHeaderRowProps {
   row: Accessor<Extract<SidebarListRow, { kind: "project_header" }>>;
   onToggleCollapsed: () => void;
-  onCreateThread: (projectId: ProjectId, mode: WorkspaceMode) => void;
+  onCreateThread: (projectId: ProjectId) => void;
   onOpenProjectSettings: (projectId: ProjectId) => void;
   onRequestDeleteProject: (project: ProjectShell, threadCount: number) => void;
   onMove: (direction: "up" | "down") => void;
@@ -3809,8 +3724,7 @@ function SidebarProjectHeaderRow(props: SidebarProjectHeaderRowProps) {
               groupingOverride: r.groupingOverride,
               canMoveUp: r.canMoveUp,
               canMoveDown: r.canMoveDown,
-              onNewThread: () => props.onCreateThread(p.id, "shared"),
-              onNewWorktreeThread: () => props.onCreateThread(p.id, "worktree"),
+              onNewThread: () => props.onCreateThread(p.id),
               onCopyPath: () => {
                 const pending = copyTextToClipboard(p.workspaceRoot);
                 if (pending !== null) {
@@ -3865,15 +3779,8 @@ function SidebarProjectHeaderRow(props: SidebarProjectHeaderRowProps) {
           icon="plus"
           size="xs"
           accessibilityLabel={`New thread in ${project().title}`}
-          onPress={() => props.onCreateThread(project().id, "shared")}
+          onPress={() => props.onCreateThread(project().id)}
           testID={`new-thread-${project().id}`}
-        />
-        <UiIconButton
-          icon="gitBranch"
-          size="xs"
-          accessibilityLabel={`New worktree thread in ${project().title}`}
-          onPress={() => props.onCreateThread(project().id, "worktree")}
-          testID={`new-worktree-thread-${project().id}`}
         />
       </View>
     </View>
@@ -3887,7 +3794,6 @@ interface SidebarGroupHeaderRowProps {
   onCreateThread: (
     environmentId: EnvironmentId,
     projectId: ProjectId,
-    mode: WorkspaceMode,
   ) => void;
   onOpenProjectSettings: (environmentId: EnvironmentId, projectId: ProjectId) => void;
   onRequestDeleteProject: (
@@ -4030,9 +3936,7 @@ function SidebarGroupHeaderRow(props: SidebarGroupHeaderRowProps) {
               canMoveUp: r.canMoveUp,
               canMoveDown: r.canMoveDown,
               onNewThread: () =>
-                props.onCreateThread(rep.environmentId, rep.project.id, "shared"),
-              onNewWorktreeThread: () =>
-                props.onCreateThread(rep.environmentId, rep.project.id, "worktree"),
+                props.onCreateThread(rep.environmentId, rep.project.id),
               onCopyPath: () => {
                 const pending = copyTextToClipboard(rep.project.workspaceRoot);
                 if (pending !== null) {
@@ -4103,23 +4007,9 @@ function SidebarGroupHeaderRow(props: SidebarGroupHeaderRowProps) {
             props.onCreateThread(
               group().representative.environmentId,
               group().representative.project.id,
-              "shared",
             )
           }
           testID={`project-group-new-thread-${group().domId}`}
-        />
-        <UiIconButton
-          icon="gitBranch"
-          size="xs"
-          accessibilityLabel={`New worktree thread in ${group().displayName}`}
-          onPress={() =>
-            props.onCreateThread(
-              group().representative.environmentId,
-              group().representative.project.id,
-              "worktree",
-            )
-          }
-          testID={`project-group-new-worktree-${group().domId}`}
         />
       </View>
     </View>
