@@ -43,6 +43,7 @@ export interface HostPressureIndicatorProps {
   registry: ClientRegistry;
 }
 
+const INITIAL_POLL_DELAY_MS = 2_500;
 const POLL_INTERVAL_MS = 20_000;
 const CLOCK_TICK_MS = 60_000;
 
@@ -311,12 +312,15 @@ export function HostPressureIndicator(props: HostPressureIndicatorProps) {
       }
     };
 
-    void fetchAll();
+    const initialTimer = setTimeout(() => {
+      void fetchAll();
+    }, INITIAL_POLL_DELAY_MS);
     const timer = setInterval(() => {
       void fetchAll();
     }, POLL_INTERVAL_MS);
 
     cleanup(() => {
+      clearTimeout(initialTimer);
       clearInterval(timer);
       activeController?.abort();
     });

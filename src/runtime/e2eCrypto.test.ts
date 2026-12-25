@@ -270,7 +270,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void
 
 test("base64url helpers encode unpadded and reject invalid input", () => {
   expect(isE2eCryptoAvailable()).toBe(true);
-  for (const len of [0, 1, 2, 3, 4, 32, 33, 64]) {
+  for (const len of [0, 1, 2, 3, 4, 32, 33, 64, 16_382, 16_383, 16_384, 16_385]) {
     const sample = new Uint8Array(len);
     for (let i = 0; i < len; i += 1) sample[i] = (i * 37 + 0xfb) & 0xff;
     const encoded = base64UrlEncode(sample);
@@ -282,6 +282,14 @@ test("base64url helpers encode unpadded and reject invalid input", () => {
   expect(() => base64UrlDecode("ab==")).toThrow();
   expect(() => base64UrlDecode("a")).toThrow();
   expect(() => base64UrlDecode("ab+c")).toThrow();
+  expect(() => base64UrlDecode("ab/c")).toThrow();
+  expect(() => base64UrlDecode("ab\nc")).toThrow();
+  expect(() => base64UrlDecode("a€")).toThrow();
+  // Non-canonical trailing bits must be rejected.
+  expect(() => base64UrlDecode("AB")).toThrow();
+  expect(() => base64UrlDecode("AAB")).toThrow();
+  expect(Array.from(base64UrlDecode("AQ"))).toEqual([1]);
+  expect(Array.from(base64UrlDecode("AAE"))).toEqual([0, 1]);
 });
 
 test("buildWsSeqNonce encodes 4 zero bytes plus big-endian uint64", () => {

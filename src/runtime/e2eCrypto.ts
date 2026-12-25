@@ -39,10 +39,15 @@ const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
 const B64URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const B64URL_CODES = new Uint8Array(64);
 const B64URL_DECODE_TABLE = new Int16Array(128).fill(-1);
 for (let i = 0; i < B64URL_ALPHABET.length; i += 1) {
-  B64URL_DECODE_TABLE[B64URL_ALPHABET.charCodeAt(i)] = i;
+  const code = B64URL_ALPHABET.charCodeAt(i);
+  B64URL_CODES[i] = code;
+  B64URL_DECODE_TABLE[code] = i;
 }
+// Multiple of 3 so chunked btoa emits no mid-stream padding.
+const B64_ENCODE_CHUNK_BYTES = 16_383;
 
 const B64_STD_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const B64_STD_DECODE_TABLE = new Int16Array(128).fill(-1);
@@ -218,29 +223,46 @@ export function isE2eCryptoAvailable(): boolean {
 /** Encodes raw bytes as unpadded base64url (`-` and `_`, no `=`). */
 export function base64UrlEncode(bytes: Uint8Array): string {
   const len = bytes.length;
-  let out = "";
+  if (len === 0) return "";
+  if (typeof btoa === "function") {
+    const parts: string[] = [];
+    for (let i = 0; i < len; i += B64_ENCODE_CHUNK_BYTES) {
+      const end = Math.min(i + B64_ENCODE_CHUNK_BYTES, len);
+      const bin = String.fromCharCode.apply(null, bytes.subarray(i, end) as unknown as number[]);
+      parts.push(btoa(bin));
+    }
+    return parts.join("").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+  const parts: string[] = [];
+  const charChunk = new Uint16Array((B64_ENCODE_CHUNK_BYTES / 3) * 4);
   let i = 0;
-  while (i + 2 < len) {
-    const n = (bytes[i]! << 16) | (bytes[i + 1]! << 8) | bytes[i + 2]!;
-    out +=
-      B64URL_ALPHABET[(n >>> 18) & 63]! +
-      B64URL_ALPHABET[(n >>> 12) & 63]! +
-      B64URL_ALPHABET[(n >>> 6) & 63]! +
-      B64URL_ALPHABET[n & 63]!;
-    i += 3;
+  while (i < len) {
+    const end = Math.min(i + B64_ENCODE_CHUNK_BYTES, len);
+    let pos = 0;
+    while (i + 2 < end) {
+      const n = (bytes[i]! << 16) | (bytes[i + 1]! << 8) | bytes[i + 2]!;
+      charChunk[pos++] = B64URL_CODES[(n >>> 18) & 63]!;
+      charChunk[pos++] = B64URL_CODES[(n >>> 12) & 63]!;
+      charChunk[pos++] = B64URL_CODES[(n >>> 6) & 63]!;
+      charChunk[pos++] = B64URL_CODES[n & 63]!;
+      i += 3;
+    }
+    const rem = end - i;
+    if (rem === 1) {
+      const n = bytes[i]! << 16;
+      charChunk[pos++] = B64URL_CODES[(n >>> 18) & 63]!;
+      charChunk[pos++] = B64URL_CODES[(n >>> 12) & 63]!;
+      i += 1;
+    } else if (rem === 2) {
+      const n = (bytes[i]! << 16) | (bytes[i + 1]! << 8);
+      charChunk[pos++] = B64URL_CODES[(n >>> 18) & 63]!;
+      charChunk[pos++] = B64URL_CODES[(n >>> 12) & 63]!;
+      charChunk[pos++] = B64URL_CODES[(n >>> 6) & 63]!;
+      i += 2;
+    }
+    parts.push(String.fromCharCode.apply(null, charChunk.subarray(0, pos) as unknown as number[]));
   }
-  const rem = len - i;
-  if (rem === 1) {
-    const n = bytes[i]! << 16;
-    out += B64URL_ALPHABET[(n >>> 18) & 63]! + B64URL_ALPHABET[(n >>> 12) & 63]!;
-  } else if (rem === 2) {
-    const n = (bytes[i]! << 16) | (bytes[i + 1]! << 8);
-    out +=
-      B64URL_ALPHABET[(n >>> 18) & 63]! +
-      B64URL_ALPHABET[(n >>> 12) & 63]! +
-      B64URL_ALPHABET[(n >>> 6) & 63]!;
-  }
-  return out;
+  return parts.join("");
 }
 
 /** Decodes unpadded base64url (`-` and `_`, no `=`) into raw bytes. */
@@ -250,32 +272,69 @@ export function base64UrlDecode(input: string): Uint8Array {
   }
   const len = input.length;
   if (len === 0) return new Uint8Array(0);
-  if (len % 4 === 1) {
+  const rem = len & 3;
+  if (rem === 1) {
     throw new Error("Invalid base64url length.");
   }
-  const outLen = Math.floor((len * 3) / 4);
+  const outLen = (len >>> 2) * 3 + (rem === 2 ? 1 : rem === 3 ? 2 : 0);
   const out = new Uint8Array(outLen);
+  const table = B64URL_DECODE_TABLE;
   let outPos = 0;
   let i = 0;
-  while (i < len) {
-    const c0 = decodeBase64Char(input, i, B64URL_DECODE_TABLE);
-    const c1 = decodeBase64Char(input, i + 1, B64URL_DECODE_TABLE);
-    const rem = len - i;
-    if (rem === 2) {
-      out[outPos++] = (c0 << 2) | (c1 >>> 4);
-      break;
+  const fullEnd = len - rem;
+  while (i < fullEnd) {
+    const c0 = input.charCodeAt(i);
+    const c1 = input.charCodeAt(i + 1);
+    const c2 = input.charCodeAt(i + 2);
+    const c3 = input.charCodeAt(i + 3);
+    if ((c0 | c1 | c2 | c3) >= 128) {
+      throw new Error("Invalid base64 character.");
     }
-    const c2 = decodeBase64Char(input, i + 2, B64URL_DECODE_TABLE);
-    if (rem === 3) {
-      out[outPos++] = (c0 << 2) | (c1 >>> 4);
-      out[outPos++] = ((c1 & 0x0f) << 4) | (c2 >>> 2);
-      break;
+    const v0 = table[c0]!;
+    const v1 = table[c1]!;
+    const v2 = table[c2]!;
+    const v3 = table[c3]!;
+    if ((v0 | v1 | v2 | v3) < 0) {
+      throw new Error("Invalid base64 character.");
     }
-    const c3 = decodeBase64Char(input, i + 3, B64URL_DECODE_TABLE);
-    out[outPos++] = (c0 << 2) | (c1 >>> 4);
-    out[outPos++] = ((c1 & 0x0f) << 4) | (c2 >>> 2);
-    out[outPos++] = ((c2 & 0x03) << 6) | c3;
+    out[outPos++] = (v0 << 2) | (v1 >>> 4);
+    out[outPos++] = ((v1 & 0x0f) << 4) | (v2 >>> 2);
+    out[outPos++] = ((v2 & 0x03) << 6) | v3;
     i += 4;
+  }
+  if (rem === 2) {
+    const c0 = input.charCodeAt(i);
+    const c1 = input.charCodeAt(i + 1);
+    if ((c0 | c1) >= 128) {
+      throw new Error("Invalid base64 character.");
+    }
+    const v0 = table[c0]!;
+    const v1 = table[c1]!;
+    if ((v0 | v1) < 0) {
+      throw new Error("Invalid base64 character.");
+    }
+    if ((v1 & 0x0f) !== 0) {
+      throw new Error("Invalid non-canonical base64url trailing bits.");
+    }
+    out[outPos++] = (v0 << 2) | (v1 >>> 4);
+  } else if (rem === 3) {
+    const c0 = input.charCodeAt(i);
+    const c1 = input.charCodeAt(i + 1);
+    const c2 = input.charCodeAt(i + 2);
+    if ((c0 | c1 | c2) >= 128) {
+      throw new Error("Invalid base64 character.");
+    }
+    const v0 = table[c0]!;
+    const v1 = table[c1]!;
+    const v2 = table[c2]!;
+    if ((v0 | v1 | v2) < 0) {
+      throw new Error("Invalid base64 character.");
+    }
+    if ((v2 & 0x03) !== 0) {
+      throw new Error("Invalid non-canonical base64url trailing bits.");
+    }
+    out[outPos++] = (v0 << 2) | (v1 >>> 4);
+    out[outPos++] = ((v1 & 0x0f) << 4) | (v2 >>> 2);
   }
   return out;
 }

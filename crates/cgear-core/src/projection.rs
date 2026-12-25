@@ -35,11 +35,11 @@ pub struct ThreadHistoryPagePolicy {
 }
 
 pub const INITIAL_THREAD_HISTORY_POLICY: ThreadHistoryPagePolicy = ThreadHistoryPagePolicy {
-    max_user_turns: 10,
+    max_user_turns: 4,
     max_raw_turns: THREAD_HISTORY_MAX_RAW_TURNS,
-    max_items: 75,
-    max_turn_items: 500,
-    max_encoded_bytes: 1_048_576,
+    max_items: 40,
+    max_turn_items: 120,
+    max_encoded_bytes: 262_144,
     trim_unmatched_turn: true,
 };
 
