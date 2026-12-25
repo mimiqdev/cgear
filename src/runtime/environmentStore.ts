@@ -5,6 +5,7 @@ import { batch, computed, signal, type Accessor, type Signal } from "nsh";
 
 import type {
   AuthScope,
+  ChatAttachment,
   EnvironmentDescriptor,
   EnvironmentId,
   GitHookProgress,
@@ -14,6 +15,7 @@ import type {
   ProviderInstanceId,
   ProviderModelInfo,
   ProjectShell,
+  RunId,
   ShellStreamMessage,
   TerminalId,
   TerminalReplayOptions,
@@ -37,6 +39,10 @@ export type ConnectionState =
 
 export function peerThreadKey(linkId: PeerLinkId, remoteThreadId: ThreadId): string {
   return `${encodeURIComponent(linkId)}:${encodeURIComponent(remoteThreadId)}`;
+}
+
+function optimisticUserItemId(runId: RunId): string {
+  return `optimistic:${runId}`;
 }
 
 function peerLinkKeyPrefix(linkId: PeerLinkId): string {
@@ -186,6 +192,7 @@ export class EnvironmentStore {
   readonly shellHydrated: Signal<boolean> = signal<boolean>(false);
   private hasShellSnapshot = false;
   private readonly threadSnapshotIds = new Set<ThreadId>();
+  private readonly optimisticUserItems = new Map<ThreadId, Map<RunId, TurnItem>>();
   private readonly peerThreadSnapshotKeys = new Set<string>();
   private readonly revokedPeerLinkIds = new Set<PeerLinkId>();
   private peerLinksEpoch = 0;
@@ -287,6 +294,7 @@ export class EnvironmentStore {
           this.threadDetails.delete(threadId);
           this.threadSeqMap.delete(threadId);
           this.threadSnapshotIds.delete(threadId);
+          this.optimisticUserItems.delete(threadId);
           pruned = true;
         }
       }
@@ -570,7 +578,8 @@ export class EnvironmentStore {
         existingShell !== undefined && !shouldApplyReconciledThread(existingShell, msg.detail.thread)
           ? existingShell
           : msg.detail.thread;
-      return { detail: { ...msg.detail, thread, seq: msg.seq }, seq: msg.seq };
+      const items = this.reconcileOptimisticWithSnapshot(thread.id, msg.detail.items);
+      return { detail: { ...msg.detail, thread, items, seq: msg.seq }, seq: msg.seq };
     }
 
     // Ephemeral text/reasoning deltas share the latest persisted sequence and must flow when seq >= currentSeq.
@@ -640,10 +649,11 @@ export class EnvironmentStore {
           item.type === "user_message" && item.createdBy === "agent" &&
           item.creationSource === "mcp" && item.threadId === detail.thread.id &&
           item.id === `${detail.thread.id}:continue` && item.runId !== null;
+        const items = this.upsertTurnItemReconcilingOptimistic(detail.thread.id, detail.items, item);
         return {
           ...detail,
           ...(startsImport ? { importSource: { ...source, continuationRunId: item.runId } } : {}),
-          items: upsertById(detail.items, item, (entry) => entry.id),
+          items,
           seq: msg.seq,
         };
       }
@@ -973,6 +983,127 @@ export class EnvironmentStore {
     this.detailsRevision.update((revision) => revision + 1);
   }
 
+  /** Inserts an optimistic user message bubble before the server echoes TurnItemUpserted. */
+  addOptimisticUserMessage(
+    threadId: ThreadId,
+    runId: RunId,
+    text: string,
+    attachments: readonly ChatAttachment[] = [],
+  ): TurnItem | null {
+    const existing = this.threadDetails.get(threadId);
+    const shell = existing?.thread ?? this.threads().find((thread) => thread.id === threadId);
+    if (shell === undefined) return null;
+    if (
+      existing?.items.some(
+        (item) => item.type === "user_message" && item.runId === runId,
+      )
+    ) {
+      return null;
+    }
+    const optimisticItem: TurnItem = {
+      type: "user_message",
+      id: optimisticUserItemId(runId),
+      threadId,
+      runId,
+      createdBy: "user",
+      creationSource: "client",
+      text,
+      attachments: attachments.map((attachment) => ({ ...attachment })),
+      createdAt: new Date().toISOString(),
+    };
+    let byRun = this.optimisticUserItems.get(threadId);
+    if (byRun === undefined) {
+      byRun = new Map<RunId, TurnItem>();
+      this.optimisticUserItems.set(threadId, byRun);
+    }
+    byRun.set(runId, optimisticItem);
+
+    const base: ThreadDetail = existing ?? {
+      thread: shell,
+      runs: [],
+      items: [],
+      pendingRequests: [],
+      delegatedTasks: [],
+      checkpoints: [],
+      seq: this.threadSeqMap.get(threadId) ?? 0,
+    };
+    this.threadDetails.set(threadId, {
+      ...base,
+      items: upsertById(base.items, optimisticItem, (entry) => entry.id),
+    });
+    this.detailsRevision.update((revision) => revision + 1);
+    return optimisticItem;
+  }
+
+  /** Removes a pending optimistic user message (e.g. if command dispatch fails). */
+  removeOptimisticUserMessage(threadId: ThreadId, runId: RunId): boolean {
+    const byRun = this.optimisticUserItems.get(threadId);
+    const removedPending = byRun?.delete(runId) ?? false;
+    if (byRun !== undefined && byRun.size === 0) {
+      this.optimisticUserItems.delete(threadId);
+    }
+    const detail = this.threadDetails.get(threadId);
+    if (detail === undefined) return removedPending;
+    const targetId = optimisticUserItemId(runId);
+    const filtered = detail.items.filter((item) => item.id !== targetId);
+    if (filtered.length === detail.items.length) return removedPending;
+    this.threadDetails.set(threadId, { ...detail, items: filtered });
+    this.detailsRevision.update((revision) => revision + 1);
+    return true;
+  }
+
+  private upsertTurnItemReconcilingOptimistic(
+    threadId: ThreadId,
+    existingItems: readonly TurnItem[],
+    incoming: TurnItem,
+  ): TurnItem[] {
+    if (incoming.type === "user_message" && incoming.runId !== null) {
+      const byRun = this.optimisticUserItems.get(threadId);
+      if (byRun !== undefined && byRun.has(incoming.runId)) {
+        byRun.delete(incoming.runId);
+        if (byRun.size === 0) {
+          this.optimisticUserItems.delete(threadId);
+        }
+        const targetId = optimisticUserItemId(incoming.runId);
+        const idx = existingItems.findIndex((entry) => entry.id === targetId);
+        if (idx !== -1) {
+          const replaced = existingItems.slice();
+          replaced[idx] = incoming;
+          return replaced;
+        }
+      }
+    }
+    return upsertById(existingItems, incoming, (entry) => entry.id);
+  }
+
+  private reconcileOptimisticWithSnapshot(
+    threadId: ThreadId,
+    snapshotItems: readonly TurnItem[],
+  ): TurnItem[] {
+    const byRun = this.optimisticUserItems.get(threadId);
+    if (byRun === undefined || byRun.size === 0) {
+      return [...snapshotItems];
+    }
+    const committedRunIds = new Set<RunId>();
+    for (const item of snapshotItems) {
+      if (item.type === "user_message" && item.runId !== null) {
+        committedRunIds.add(item.runId);
+      }
+    }
+    const pending: TurnItem[] = [];
+    for (const [runId, optimistic] of [...byRun.entries()]) {
+      if (committedRunIds.has(runId)) {
+        byRun.delete(runId);
+      } else {
+        pending.push(optimistic);
+      }
+    }
+    if (byRun.size === 0) {
+      this.optimisticUserItems.delete(threadId);
+    }
+    return pending.length > 0 ? [...snapshotItems, ...pending] : [...snapshotItems];
+  }
+
   /** Replaces a cached turn item in place (e.g. after lazy-loading full tool call details). */
   replaceTurnItem(threadId: ThreadId, item: TurnItem): boolean {
     const detail = this.threadDetails.get(threadId);
@@ -1038,6 +1169,7 @@ export class EnvironmentStore {
     this.threadDetails.clear();
     this.threadSeqMap.clear();
     this.threadSnapshotIds.clear();
+    this.optimisticUserItems.clear();
     this.peerThreadSeqMap.clear();
     this.peerThreadSnapshotKeys.clear();
     this.revokedPeerLinkIds.clear();

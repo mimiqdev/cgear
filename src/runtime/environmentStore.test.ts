@@ -6,6 +6,7 @@ import type {
   ProjectShell,
   ThreadDetail,
   ThreadShell,
+  TurnItem,
 } from "../contracts";
 import { EnvironmentStore, peerThreadKey } from "./environmentStore";
 
@@ -514,4 +515,81 @@ test("replaceTurnItem hydrates a truncated tool call in place", () => {
     expect(updated.output).toEqual(hydrated.output);
     expect(updated.input).toEqual(hydrated.input);
   }
+});
+
+test("optimistic user messages appear immediately, reconcile on server echo/snapshot, and roll back on removal", () => {
+  const store = new EnvironmentStore("env-1");
+  const t1 = makeThread("t1");
+  store.applyShellMessage({ type: "snapshot", seq: 1, projects: [project], threads: [t1] });
+  store.setActiveThread("t1");
+  store.applyThreadMessage("t1", {
+    type: "snapshot",
+    seq: 2,
+    detail: makeDetail(t1),
+  });
+
+  // 1. Optimistic insert appears immediately.
+  const optimistic = store.addOptimisticUserMessage("t1", "run-1", "hello instant");
+  expect(optimistic).not.toBeNull();
+  expect(store.activeThreadDetail()?.items.map((i) => i.id)).toEqual(["optimistic:run-1"]);
+
+  // 2. Concurrent snapshot before server commit preserves the in-flight optimistic item.
+  store.applyThreadMessage("t1", {
+    type: "snapshot",
+    seq: 3,
+    detail: makeDetail(t1),
+  });
+  expect(store.activeThreadDetail()?.items.map((i) => i.id)).toEqual(["optimistic:run-1"]);
+
+  // 3. Server itemUpserted with matching runId replaces optimistic item in place without duplication.
+  const serverUserItem: TurnItem = {
+    type: "user_message",
+    id: "server-item-1",
+    threadId: "t1",
+    runId: "run-1",
+    createdBy: "user",
+    creationSource: "client",
+    text: "hello instant",
+    attachments: [],
+    createdAt: "2026-01-01T00:00:01Z",
+  };
+  store.applyThreadMessage("t1", {
+    type: "itemUpserted",
+    seq: 4,
+    item: serverUserItem,
+  });
+  expect(store.activeThreadDetail()?.items.map((i) => i.id)).toEqual(["server-item-1"]);
+
+  // 4. Failed send rollback removes the optimistic item cleanly.
+  store.addOptimisticUserMessage("t1", "run-2", "will fail");
+  expect(store.activeThreadDetail()?.items.map((i) => i.id)).toEqual([
+    "server-item-1",
+    "optimistic:run-2",
+  ]);
+  expect(store.removeOptimisticUserMessage("t1", "run-2")).toBe(true);
+  expect(store.activeThreadDetail()?.items.map((i) => i.id)).toEqual(["server-item-1"]);
+
+  // 5. Snapshot that already contains the committed run reconciles and drops the optimistic entry.
+  store.addOptimisticUserMessage("t1", "run-3", "via snapshot");
+  expect(store.activeThreadDetail()?.items.length).toBe(2);
+  store.applyThreadMessage("t1", {
+    type: "snapshot",
+    seq: 5,
+    detail: {
+      ...makeDetail(t1),
+      items: [
+        serverUserItem,
+        {
+          ...serverUserItem,
+          id: "server-item-3",
+          runId: "run-3",
+          text: "via snapshot",
+        },
+      ],
+    },
+  });
+  expect(store.activeThreadDetail()?.items.map((i) => i.id)).toEqual([
+    "server-item-1",
+    "server-item-3",
+  ]);
 });

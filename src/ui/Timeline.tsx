@@ -979,14 +979,18 @@ export function Timeline(props: TimelineProps) {
     return map;
   });
 
-  // The queue owns unsent inputs. Promotion creates a separate steer item on
-  // the running turn. Keep delivered history and A24 notifications visible.
+  // The queue owns unsent follow-up inputs. The active run starts in `queued`
+  // while its provider turn is starting, so keep the active run's user message
+  // visible immediately (matching ChatComposer's queued-run filter).
   const items = computed(() => {
     const runs = runsById();
+    const activeRunId = detail()?.thread.activeRunId ?? thread()?.activeRunId ?? null;
     return loadedItems().filter(item => {
       if (item.type !== "user_message" || item.runId === null) return true;
       const run = runs.get(item.runId);
-      const unsent = run?.status === "queued" || (run?.status === "cancelled" && run.startedAt === null);
+      const unsent =
+        (run?.status === "queued" && run.id !== activeRunId) ||
+        (run?.status === "cancelled" && run.startedAt === null);
       return !unsent || isSubagentReturnMessage(item);
     });
   });

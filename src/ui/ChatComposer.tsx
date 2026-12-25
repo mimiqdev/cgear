@@ -3242,29 +3242,66 @@ export function ChatComposer(props: ChatComposerProps) {
         return;
       }
       if (kind === "send") {
-        await dispatchChecked(props.registry, environmentId, {
-          type: "runSendMessage",
-          threadId: thread.id,
-          runId: crypto.randomUUID(),
-          text: outgoingText,
-          createdBy: "user",
-          creationSource: "client",
-          queueIfRunning: false,
-          ...(currentAttachments.length > 0 ? { attachments: currentAttachments } : {}),
-        });
+        const runId = crypto.randomUUID();
+        const isSlashSystemCommand =
+          currentAttachments.length === 0 &&
+          /^\/(?:goal|compact)(?:\s|$)/i.test(outgoingText.trimStart());
+        const envStore = store();
+        const insertedOptimistic = !isSlashSystemCommand && envStore !== null
+          ? envStore.addOptimisticUserMessage(thread.id, runId, outgoingText, currentAttachments) !== null
+          : false;
+        const savedAttachmentStatuses = { ...attachmentStatuses() };
         recordSentHistoryForContext(originKey, text);
-        const draftUnchanged =
-          (currentComposerKey() === originKey
-            ? draft()
-            : props.registry.getDraft(environmentId, thread.id)) === originDraftRaw;
         clearComposer(true, {
           environmentId,
           threadId: thread.id,
           contextKey: originKey,
-          clearDraftText: draftUnchanged,
+          clearDraftText: true,
           consumedQuote: pendingQuote,
           consumedTerminalContextIds,
         });
+        try {
+          await dispatchChecked(props.registry, environmentId, {
+            type: "runSendMessage",
+            threadId: thread.id,
+            runId,
+            text: outgoingText,
+            createdBy: "user",
+            creationSource: "client",
+            queueIfRunning: false,
+            ...(currentAttachments.length > 0 ? { attachments: currentAttachments } : {}),
+          });
+        } catch (sendError) {
+          if (insertedOptimistic) {
+            envStore?.removeOptimisticUserMessage(thread.id, runId);
+          }
+          const currentDraftNow =
+            currentComposerKey() === originKey
+              ? draft()
+              : props.registry.getDraft(environmentId, thread.id);
+          if (currentDraftNow === "" && originDraftRaw !== "") {
+            if (currentComposerKey() === originKey) {
+              activeRowSetDraft?.(originDraftRaw);
+              draft.set(originDraftRaw);
+            } else {
+              void props.registry
+                .setDraft(environmentId, thread.id, originDraftRaw)
+                .catch(() => undefined);
+            }
+          }
+          if (currentAttachments.length > 0) {
+            const snap = getComposerSnapshot(props.registry, originKey);
+            if (snap.attachments.length === 0) {
+              snap.attachments = currentAttachments.slice();
+              snap.attachmentStatuses = savedAttachmentStatuses;
+              if (currentComposerKey() === originKey) {
+                attachments.set(currentAttachments.slice());
+                attachmentStatuses.set(savedAttachmentStatuses);
+              }
+            }
+          }
+          throw sendError;
+        }
       } else if (kind === "steer") {
         const targetRunId =
           thread.activeRunId ??
