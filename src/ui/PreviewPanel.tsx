@@ -36,7 +36,6 @@ import {
   EmptyHeader,
   EmptyMedia,
   EmptyTitle,
-  Select,
   Separator,
   Spinner,
   Tooltip,
@@ -44,6 +43,7 @@ import {
 } from "nsh-shadcn";
 import type { ClientRegistry } from "../runtime";
 import { UiIcon } from "./icons";
+import { CompactSelect } from "./primitives";
 import { resolvePreviewTarget, type PreviewTarget, type ScriptPreviewRequest } from "./previewTarget";
 import { resolveSyncedPreview } from "./previewSync";
 import {
@@ -321,15 +321,15 @@ function PreviewViewportPresetSelect(props: {
   onChange: (value: string | null) => void;
 }) {
   return (
-    <Select
-      size="sm"
+    <CompactSelect
+      size="xs"
       items={PREVIEW_VIEWPORT_SELECT_ITEMS}
       value={props.value()}
       placeholder={props.label()}
       onValueChange={({ value }) => props.onChange(value)}
       accessibilityLabel="Browser device preset"
       testID="preview-viewport-preset"
-      class="h-6 w-full text-xs"
+      class="w-full"
       contentClass="min-w-56"
     />
   );

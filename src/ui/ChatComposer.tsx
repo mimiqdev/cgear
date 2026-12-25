@@ -38,7 +38,6 @@ import {
   EmptyDescription,
   EmptyHeader,
   Kbd,
-  Select,
   Separator,
   Spinner,
   Tabs,
@@ -207,7 +206,13 @@ import {
   textOffsetToSelectionPos,
   type ContextChipSpec,
 } from "./composerRichEditor";
-import { UiButton, UiErrorBanner } from "./primitives";
+import {
+  COMPACT_TABS_LIST_CLASS,
+  COMPACT_TABS_TRIGGER_CLASS,
+  CompactSelect,
+  UiButton,
+  UiErrorBanner,
+} from "./primitives";
 import { parseSideChatCommand } from "./sideChat";
 
 export interface CitationInsertRequest {
@@ -4030,9 +4035,9 @@ export function ChatComposer(props: ChatComposerProps) {
                   }
                 }}
               >
-                <TabsList class="h-7 p-0.5" accessibilityLabel="Attachment source">
-                  <TabsTrigger value="file" label="Workspace file" class="h-6 px-2 text-xs" />
-                  <TabsTrigger value="image" label="Image data URL / base64" class="h-6 px-2 text-xs" />
+                <TabsList class={COMPACT_TABS_LIST_CLASS} accessibilityLabel="Attachment source">
+                  <TabsTrigger value="file" label="Workspace file" class={COMPACT_TABS_TRIGGER_CLASS} />
+                  <TabsTrigger value="image" label="Image data URL / base64" class={COMPACT_TABS_TRIGGER_CLASS} />
                 </TabsList>
               </Tabs>
               <View class="flex-1" />
@@ -4558,8 +4563,8 @@ export function ChatComposer(props: ChatComposerProps) {
                           <Text class="shrink-0 text-[11px] font-medium text-muted-foreground">
                             Model:
                           </Text>
-                          <Select
-                            size="sm"
+                          <CompactSelect
+                            size="xs"
                             items={queuedEditModelSelectItems()}
                             value={queuedEditModelValue()}
                             placeholder={queuedEditModelLabel()}
@@ -4579,7 +4584,7 @@ export function ChatComposer(props: ChatComposerProps) {
                             }}
                             accessibilityLabel="Queued message model"
                             testID={`queued-edit-model-${entry().run.id}`}
-                            class="h-6 max-w-48 text-[11px]"
+                            class="max-w-48"
                           />
                         </View>
                         <Text

@@ -23,7 +23,6 @@ import {
   DropdownMenuTrigger,
   Field,
   FieldLabel,
-  Select,
   Textarea,
   toast,
 } from "nsh-shadcn";
@@ -53,7 +52,7 @@ import {
 } from "./threadIssues";
 import { type IconName, UiIcon, UiIconButton } from "./icons";
 import { describeError, dispatchChecked } from "./logic";
-import { UiButton, UiErrorBanner, UiField, UiToggle, UiTooltip } from "./primitives";
+import { CompactSelect, UiButton, UiErrorBanner, UiField, UiToggle, UiTooltip } from "./primitives";
 import {
   EMPTY_PROJECT_SCRIPT_DRAFT,
   PROJECT_SCRIPT_CONFLICT_MESSAGE,
@@ -1973,7 +1972,7 @@ export function ChatHeader(props: ChatHeaderProps) {
               label="Merge up to turn"
               class="text-xs font-medium text-muted-foreground"
             />
-            <Select
+            <CompactSelect
               size="sm"
               items={mergeForkTurnItems()}
               value={mergeForkSourceRunId()}
@@ -1982,8 +1981,7 @@ export function ChatHeader(props: ChatHeaderProps) {
               }}
               accessibilityLabel="Merge up to turn"
               testID="merge-fork-source-turn"
-              class="h-7 w-full text-xs"
-              contentClass="rounded-lg border-border bg-popover p-1 text-popover-foreground shadow-md"
+              class="w-full"
             />
           </Field>
 
