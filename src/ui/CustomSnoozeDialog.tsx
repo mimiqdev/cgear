@@ -154,6 +154,18 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
     focusActiveView(props.initialView, "date");
   };
 
+  const finalizeClose = () => {
+    if (!wasOpen) return;
+    wasOpen = false;
+    if (focusTimer !== null) {
+      clearTimeout(focusTimer);
+      focusTimer = null;
+    }
+    const didMutate = mutatedInSession;
+    mutatedInSession = false;
+    props.onRestoreFocus?.(didMutate);
+  };
+
   effect(() => {
     const isOpen = props.open;
     if (isOpen && !wasOpen) {
@@ -162,15 +174,12 @@ export function CustomSnoozeDialog(props: SnoozeDialogProps) {
       return;
     }
     if (!isOpen && wasOpen) {
-      wasOpen = false;
-      if (focusTimer !== null) {
-        clearTimeout(focusTimer);
-        focusTimer = null;
-      }
-      const didMutate = mutatedInSession;
-      mutatedInSession = false;
-      props.onRestoreFocus?.(didMutate);
+      finalizeClose();
     }
+  });
+
+  cleanup(() => {
+    finalizeClose();
   });
 
   const presets = computed(() => shownPresets());

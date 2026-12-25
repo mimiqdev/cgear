@@ -389,6 +389,8 @@ const COMPACT_MARKDOWN_CLASSES: TextViewClasses = {
   heading3: "text-xs font-medium text-foreground",
 };
 
+const STREAM_MARKDOWN_THROTTLE_MS = 60;
+
 export function TimelineMarkdown(props: TimelineMarkdownProps) {
   const classes = computed<TextViewClasses>(() => {
     const base = props.compact === true ? COMPACT_MARKDOWN_CLASSES : DEFAULT_MARKDOWN_CLASSES;
@@ -403,9 +405,63 @@ export function TimelineMarkdown(props: TimelineMarkdownProps) {
     };
   });
 
+  // Coalesce high-frequency streaming token deltas so full-document markdown
+  // parsing and enhancement run at most ~16 fps while flushing immediately on
+  // the first chunk, resets, and stream completion.
+  const committedMarkdown = signal(props.markdown);
+  const committedStreaming = signal(props.streaming);
+  let pendingMarkdown = props.markdown;
+  let lastCommittedLength = props.markdown.length;
+  let lastCommitAt = Date.now();
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const commit = (markdown: string, streaming: boolean) => {
+    lastCommittedLength = markdown.length;
+    lastCommitAt = Date.now();
+    committedMarkdown.set(markdown);
+    committedStreaming.set(streaming);
+  };
+
+  const clearFlushTimer = () => {
+    if (flushTimer !== null) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+  };
+
+  effect(() => {
+    const nextMarkdown = props.markdown;
+    const nextStreaming = props.streaming;
+    pendingMarkdown = nextMarkdown;
+
+    if (!nextStreaming || nextMarkdown.length < lastCommittedLength) {
+      clearFlushTimer();
+      commit(nextMarkdown, nextStreaming);
+      return;
+    }
+
+    const elapsed = Date.now() - lastCommitAt;
+    if (elapsed >= STREAM_MARKDOWN_THROTTLE_MS) {
+      clearFlushTimer();
+      commit(nextMarkdown, nextStreaming);
+      return;
+    }
+
+    if (flushTimer === null) {
+      flushTimer = setTimeout(() => {
+        flushTimer = null;
+        commit(pendingMarkdown, props.streaming);
+      }, STREAM_MARKDOWN_THROTTLE_MS - elapsed);
+    }
+  });
+
+  cleanup(() => {
+    clearFlushTimer();
+  });
+
   const enhancedDocument = computed(() => {
-    const parsed = TextView.parse(props.markdown, {
-      streaming: props.streaming,
+    const parsed = TextView.parse(committedMarkdown(), {
+      streaming: committedStreaming(),
       preserveLineBreaks: true,
     });
     return enhanceMarkdownDocument(parsed, {

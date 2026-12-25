@@ -1550,6 +1550,29 @@ export function CommandPalette(props: CommandPaletteProps) {
     close();
   };
 
+  const finalizeClose = () => {
+    if (!wasOpen) return;
+    wasOpen = false;
+    const target = props.returnFocusTo?.() ?? savedFocusTarget;
+    savedFocusTarget = null;
+    const shouldRestore = shouldRestoreFocusOnClose({
+      suppressFocusRestore,
+      hasTarget: target !== null,
+    });
+    suppressFocusRestore = false;
+    searchState.set(createPaletteSearchState(""));
+    actionError.set(null);
+    statusMessage.set(null);
+    hasInteractedWithResults.set(false);
+    shownOrder.set(null);
+    searchSnapshot.set(searchCoordinator.cancel());
+    if (shouldRestore) {
+      queueMicrotask(() => {
+        restoreFocusTarget(target);
+      });
+    }
+  };
+
   // Focus capture/restore lifecycle.
   effect(() => {
     const open = props.open;
@@ -1564,26 +1587,12 @@ export function CommandPalette(props: CommandPaletteProps) {
       shownOrder.set(null);
       focusCommand();
     } else if (!open && wasOpen) {
-      wasOpen = false;
-      const target = props.returnFocusTo?.() ?? savedFocusTarget;
-      savedFocusTarget = null;
-      const shouldRestore = shouldRestoreFocusOnClose({
-        suppressFocusRestore,
-        hasTarget: target !== null,
-      });
-      suppressFocusRestore = false;
-      searchState.set(createPaletteSearchState(""));
-      actionError.set(null);
-      statusMessage.set(null);
-      hasInteractedWithResults.set(false);
-      shownOrder.set(null);
-      searchSnapshot.set(searchCoordinator.cancel());
-      if (shouldRestore) {
-        queueMicrotask(() => {
-          restoreFocusTarget(target);
-        });
-      }
+      finalizeClose();
     }
+  });
+
+  cleanup(() => {
+    finalizeClose();
   });
 
   // Bind Backspace to pop submenu ONLY while inside a submenu with an empty query.
