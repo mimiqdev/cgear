@@ -40,7 +40,6 @@ import {
   EmptyMedia,
   EmptyTitle,
   Input,
-  Select,
   Separator,
   Spinner,
   Switch,
@@ -171,7 +170,14 @@ import {
   buildPrDiffTree,
   formatDiffFileStatus,
 } from "./pullRequestDiff";
-import { UiBadge, UiErrorBanner, UiTooltip } from "./primitives";
+import {
+  COMPACT_TABS_LIST_CLASS,
+  COMPACT_TABS_TRIGGER_CLASS,
+  CompactSelect,
+  UiBadge,
+  UiErrorBanner,
+  UiTooltip,
+} from "./primitives";
 
 export interface ChangesTabProps {
   registry: ClientRegistry;
@@ -4669,16 +4675,16 @@ export function ChangesTab(props: ChangesTabProps) {
           testID="vcs-diff-toolbar"
         >
           <View class="min-w-0 flex-1 flex-row items-center gap-2">
-            <Select
+            <CompactSelect
               items={[...DIFF_SCOPE_ITEMS]}
               value={diffScope()}
-              size="sm"
+              size="xs"
               onValueChange={({ value }) => {
                 if (value !== null) setScope(value as GitDiffScope);
               }}
               accessibilityLabel="Diff scope"
               testID="vcs-scope-select"
-              class="h-6 min-w-[96px] max-w-[132px] text-xs font-medium"
+              class="min-w-[96px] max-w-[132px]"
             />
             <If when={diffScope() === "branch_base"}>
               <View
@@ -4691,10 +4697,10 @@ export function ChangesTab(props: ChangesTabProps) {
                   </Text>
                   <Text class="shrink-0 text-xs text-muted-foreground/60">→</Text>
                 </If>
-                <Select
+                <CompactSelect
                   items={[...branchBaseRefItems()]}
                   value={branchBaseRef() ?? AUTOMATIC_BASE_REF_VALUE}
-                  size="sm"
+                  size="xs"
                   onValueChange={({ value }) => {
                     if (value !== null) selectBranchBaseRef(value);
                   }}
@@ -4703,7 +4709,7 @@ export function ChangesTab(props: ChangesTabProps) {
                   }
                   accessibilityLabel={`Base reference: ${branchBaseRef() ?? "Automatic"}`}
                   testID="vcs-base-ref-select"
-                  class="h-6 min-w-[84px] max-w-[140px] font-mono text-xs"
+                  class="min-w-[84px] max-w-[140px] font-mono"
                 />
                 <If when={diffBaseRef() !== null && branchBaseRef() === null}>
                   <Text
@@ -4905,10 +4911,10 @@ export function ChangesTab(props: ChangesTabProps) {
             <View class="flex-row items-center gap-2">
               <Text class="shrink-0 text-xs text-muted-foreground">Commit</Text>
               <View class="flex-1 min-w-0">
-                <Select
+                <CompactSelect
                   items={commitItems()}
                   value={selectedCommitSha()}
-                  size="sm"
+                  size="xs"
                   placeholder={
                     commitsLoading() && commitItems().length === 0
                       ? "Loading commits…"
@@ -4920,7 +4926,7 @@ export function ChangesTab(props: ChangesTabProps) {
                   disabled={commitsLoading() || commitItems().length === 0}
                   accessibilityLabel="Select commit to diff"
                   testID="vcs-commit-select"
-                  class="h-6 w-full font-mono text-xs"
+                  class="w-full font-mono"
                 />
               </View>
             </View>
@@ -4949,14 +4955,14 @@ export function ChangesTab(props: ChangesTabProps) {
                 }
               }}
             >
-              <TabsList accessibilityLabel="Checkpoint diff mode" class="h-7 self-start p-0.5">
+              <TabsList accessibilityLabel="Checkpoint diff mode" class={`${COMPACT_TABS_LIST_CLASS} self-start`}>
                 <Each of={CHECKPOINT_MODE_ITEMS} key={(item) => item.value}>
                   {(item) => (
                     <TabsTrigger
                       value={item().value}
                       label={item().label}
                       testID={item().testID}
-                      class="h-6 px-2 text-xs"
+                      class={COMPACT_TABS_TRIGGER_CLASS}
                     />
                   )}
                 </Each>
@@ -4974,18 +4980,18 @@ export function ChangesTab(props: ChangesTabProps) {
               >
                 <Text class="shrink-0 text-xs text-muted-foreground">Repository</Text>
                 <View class="flex-1 min-w-0">
-                  <Select
+                  <CompactSelect
                     items={[...checkpointRepositoryOptions()]}
                     value={
                       checkpointRepositoryView().selectedKey ?? ALL_REPOSITORIES_KEY
                     }
-                    size="sm"
+                    size="xs"
                     onValueChange={({ value }) => {
                       if (value !== null) selectCheckpointRepository(value);
                     }}
                     accessibilityLabel={`Repository: ${checkpointRepositoryLabel()}`}
                     testID="vcs-checkpoint-repository-select"
-                    class="h-6 w-full text-xs"
+                    class="w-full"
                   />
                 </View>
               </View>
@@ -5001,32 +5007,32 @@ export function ChangesTab(props: ChangesTabProps) {
               <View class="flex-row items-center gap-1.5">
                 <Text class="shrink-0 text-xs text-muted-foreground">From</Text>
                 <View class="flex-1 min-w-0">
-                  <Select
+                  <CompactSelect
                     items={checkpointTurnItems()}
                     value={String(checkpointFromTurn())}
-                    size="sm"
+                    size="xs"
                     onValueChange={({ value }) => {
                       if (value !== null) selectCheckpointFromTurn(value);
                     }}
                     disabled={checkpointTurns().length === 0}
                     accessibilityLabel="From turn ordinal"
                     testID="vcs-checkpoint-from-turn"
-                    class="h-6 w-full font-mono text-xs"
+                    class="w-full font-mono"
                   />
                 </View>
                 <Text class="shrink-0 text-xs text-muted-foreground">To</Text>
                 <View class="flex-1 min-w-0">
-                  <Select
+                  <CompactSelect
                     items={checkpointTurnItems()}
                     value={String(checkpointToTurn())}
-                    size="sm"
+                    size="xs"
                     onValueChange={({ value }) => {
                       if (value !== null) selectCheckpointToTurn(value);
                     }}
                     disabled={checkpointTurns().length === 0}
                     accessibilityLabel="To turn ordinal"
                     testID="vcs-checkpoint-to-turn"
-                    class="h-6 w-full font-mono text-xs"
+                    class="w-full font-mono"
                   />
                 </View>
               </View>
@@ -5035,10 +5041,10 @@ export function ChangesTab(props: ChangesTabProps) {
               <View class="flex-row items-center gap-1.5">
                 <Text class="shrink-0 text-xs text-muted-foreground">Target</Text>
                 <View class="flex-1 min-w-0">
-                  <Select
+                  <CompactSelect
                     items={checkpointItems()}
                     value={selectedCheckpointRef()}
-                    size="sm"
+                    size="xs"
                     placeholder="No captured checkpoints"
                     onValueChange={({ value }) => {
                       if (value !== null) selectCheckpoint(value);
@@ -5046,7 +5052,7 @@ export function ChangesTab(props: ChangesTabProps) {
                     disabled={checkpointItems().length === 0}
                     accessibilityLabel="Select checkpoint to diff"
                     testID="vcs-checkpoint-select"
-                    class="h-6 w-full font-mono text-xs"
+                    class="w-full font-mono"
                   />
                 </View>
               </View>
@@ -5054,16 +5060,16 @@ export function ChangesTab(props: ChangesTabProps) {
                 <View class="flex-row items-center gap-1.5">
                   <Text class="shrink-0 text-xs text-muted-foreground">Compare</Text>
                   <View class="flex-1 min-w-0">
-                    <Select
+                    <CompactSelect
                       items={checkpointCompareItems()}
                       value={checkpointCompareRef()}
-                      size="sm"
+                      size="xs"
                       onValueChange={({ value }) => {
                         if (value !== null) selectCheckpointCompare(value);
                       }}
                       accessibilityLabel="Select checkpoint comparison target"
                       testID="vcs-checkpoint-compare-select"
-                      class="h-6 w-full text-xs"
+                      class="w-full"
                     />
                   </View>
                 </View>
@@ -5084,10 +5090,10 @@ export function ChangesTab(props: ChangesTabProps) {
             >
               <UiIcon name="gitBranch" class="size-3.5 shrink-0 tint-muted-foreground" />
               <View testID="vcs-branch" class="min-w-0 flex-row items-center">
-                <Select
+                <CompactSelect
                   items={branchItems()}
                   value={currentBranch()}
-                  size="sm"
+                  size="xs"
                   placeholder="detached"
                   onValueChange={({ value }) => {
                     if (value !== null) void switchBranch(value);
@@ -5095,7 +5101,7 @@ export function ChangesTab(props: ChangesTabProps) {
                   disabled={branchBusy() || (loading() && currentBranch() === null)}
                   accessibilityLabel="Current git branch"
                   testID="vcs-branch-select"
-                  class="h-6 min-w-[72px] max-w-[156px] font-mono text-xs"
+                  class="min-w-[72px] max-w-[156px] font-mono"
                 />
               </View>
               <Text
@@ -5390,17 +5396,17 @@ export function ChangesTab(props: ChangesTabProps) {
                       </View>
                     </If>
                     <View class="flex-row items-center gap-1.5">
-                      <Select
+                      <CompactSelect
                         items={[...STACKED_ACTION_ITEMS]}
                         value={stackedAction()}
-                        size="sm"
+                        size="xs"
                         onValueChange={({ value }) => {
                           if (value !== null) stackedAction.set(value as GitStackedAction);
                         }}
                         disabled={commitBusy()}
                         accessibilityLabel="Git stacked action"
                         testID="vcs-stacked-action-select"
-                        class="h-6 min-w-[116px] max-w-[172px] text-xs"
+                        class="min-w-[116px] max-w-[172px]"
                       />
                       <View class="flex-1" />
                       <Button
@@ -5665,10 +5671,10 @@ export function ChangesTab(props: ChangesTabProps) {
               class="h-6 px-2 text-xs"
             />
             <View class="flex-1 min-w-0">
-              <Select
+              <CompactSelect
                 items={windowItems()}
                 value={String(visibleWindow()?.start ?? 0)}
-                size="sm"
+                size="xs"
                 placeholder={`Files ${(visibleWindow()?.start ?? 0) + 1}–${visibleWindow()?.end} of ${windowItems().length}`}
                 onValueChange={({ value }) => {
                   if (value !== null) moveWindow(Number(value));
@@ -5676,7 +5682,7 @@ export function ChangesTab(props: ChangesTabProps) {
                 disabled={completingReview() || diffLoading()}
                 accessibilityLabel="Choose first file in review"
                 testID="vcs-review-file-select"
-                class="h-6 w-full text-xs"
+                class="w-full"
               />
             </View>
             <Button
@@ -5958,13 +5964,13 @@ export function ChangesTab(props: ChangesTabProps) {
                     <Text class="min-w-0 flex-1 truncate font-mono text-xs font-medium text-foreground">
                       {fileCommentDraft()?.filePath ?? ""}
                     </Text>
-                    <Select
+                    <CompactSelect
                       items={[
                         { value: "new", title: "New" },
                         { value: "old", title: "Old" },
                       ]}
                       value={fileCommentDraft()?.side ?? "new"}
-                      size="sm"
+                      size="xs"
                       onValueChange={({ value }) => {
                         if (value !== "old" && value !== "new") return;
                         fileCommentDraft.update((current) =>
@@ -5973,7 +5979,7 @@ export function ChangesTab(props: ChangesTabProps) {
                       }}
                       accessibilityLabel="Diff side"
                       testID="vcs-file-comment-side"
-                      class="h-6 w-[68px] text-xs"
+                      class="w-[68px]"
                     />
                     <BaseInput
                       value={fileCommentDraft()?.startLine ?? ""}

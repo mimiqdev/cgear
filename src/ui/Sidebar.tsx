@@ -2390,66 +2390,72 @@ export function Sidebar(props: SidebarProps) {
 
             <Separator />
 
-            <View class="gap-1 px-1">
+            <View class="gap-1.5 px-1">
               <Text class="px-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
                 View
               </Text>
-              <View class="flex-row flex-wrap items-center gap-1">
+              <View class="flex-row self-start items-center gap-0.5 rounded-md bg-muted/80 p-0.5 dark:bg-secondary/80">
                 <Each of={THREAD_LIST_MODE_OPTIONS} key={(option) => option.id}>
-                  {(option) => (
-                    <Button
-                      variant={orgPrefs().threadListMode === option().id ? "secondary" : "ghost"}
-                      size="xs"
-                      label={option().label}
-                      accessibilityLabel={option().accessibilityLabel}
-                      onPress={() => setThreadListMode(option().id)}
-                      accessibilityState={{ selected: orgPrefs().threadListMode === option().id }}
-                      testID={`sidebar-view-${option().id}`}
-                      class="h-6 rounded-md px-2 text-xs font-medium"
-                      classList={{
-                        "border border-border bg-accent text-accent-foreground":
-                          orgPrefs().threadListMode === option().id,
-                      }}
-                    />
-                  )}
+                  {(option) => {
+                    const active = () => orgPrefs().threadListMode === option().id;
+                    return (
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        label={option().label}
+                        accessibilityLabel={option().accessibilityLabel}
+                        onPress={() => setThreadListMode(option().id)}
+                        accessibilityState={{ selected: active() }}
+                        testID={`sidebar-view-${option().id}`}
+                        class="h-6 rounded-[5px] border-0 px-2.5 text-xs font-medium"
+                        classList={{
+                          "bg-background text-foreground shadow-xs dark:bg-accent": active(),
+                          "text-muted-foreground hover:bg-transparent hover:text-foreground": !active(),
+                        }}
+                      />
+                    );
+                  }}
                 </Each>
               </View>
             </View>
 
             <Separator />
 
-            <View class="gap-1 px-1">
+            <View class="gap-1.5 px-1">
               <Text class="px-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
                 Thread status
               </Text>
               <View class="flex-row flex-wrap items-center gap-1">
                 <Each of={FILTER_OPTIONS} key={(option) => option.id}>
-                  {(option) => (
-                    <Button
-                      variant={threadFilter() === option().id ? "secondary" : "ghost"}
-                      size="xs"
-                      label={option().shortLabel}
-                      accessibilityLabel={`Filter threads: ${option().label} (${filterCounts()[option().id]})`}
-                      onPress={() => {
-                        rowMoveGuard.recordUserInput();
-                        threadFilter.set(option().id);
-                      }}
-                      accessibilityState={{ selected: threadFilter() === option().id }}
-                      testID={`sidebar-scope-filter-${option().id}`}
-                      class="h-6 gap-1 rounded-md px-2 text-xs font-medium"
-                      classList={{
-                        "border border-border bg-accent text-accent-foreground":
-                          threadFilter() === option().id,
-                      }}
-                    >
-                      <Text
-                        testID={`sidebar-scope-filter-count-${option().id}`}
-                        class="text-[10px] tabular-nums opacity-75"
+                  {(option) => {
+                    const active = () => threadFilter() === option().id;
+                    return (
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        label={option().shortLabel}
+                        accessibilityLabel={`Filter threads: ${option().label} (${filterCounts()[option().id]})`}
+                        onPress={() => {
+                          rowMoveGuard.recordUserInput();
+                          threadFilter.set(option().id);
+                        }}
+                        accessibilityState={{ selected: active() }}
+                        testID={`sidebar-scope-filter-${option().id}`}
+                        class="h-6 gap-1 rounded-md border-0 px-2 text-xs font-medium"
+                        classList={{
+                          "bg-accent text-foreground": active(),
+                          "text-muted-foreground hover:bg-accent/50 hover:text-foreground": !active(),
+                        }}
                       >
-                        {String(filterCounts()[option().id])}
-                      </Text>
-                    </Button>
-                  )}
+                        <Text
+                          testID={`sidebar-scope-filter-count-${option().id}`}
+                          class="text-[10px] tabular-nums opacity-70"
+                        >
+                          {String(filterCounts()[option().id])}
+                        </Text>
+                      </Button>
+                    );
+                  }}
                 </Each>
               </View>
             </View>
@@ -2462,24 +2468,27 @@ export function Sidebar(props: SidebarProps) {
                   <Text class="px-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
                     Project grouping
                   </Text>
-                  <View class="flex-row flex-wrap items-center gap-1">
+                  <View class="flex-row self-start items-center gap-0.5 rounded-md bg-muted/80 p-0.5 dark:bg-secondary/80">
                     <Each of={GROUPING_MODE_OPTIONS} key={(option) => option.id}>
-                      {(option) => (
-                        <Button
-                          variant={orgPrefs().projectGroupingMode === option().id ? "secondary" : "ghost"}
-                          size="xs"
-                          label={option().label}
-                          accessibilityLabel={option().accessibilityLabel}
-                          onPress={() => setGroupingMode(option().id)}
-                          accessibilityState={{ selected: orgPrefs().projectGroupingMode === option().id }}
-                          testID={`sidebar-grouping-${option().id}`}
-                          class="h-6 rounded-md px-2 text-xs font-medium"
-                          classList={{
-                            "border border-border bg-accent text-accent-foreground":
-                              orgPrefs().projectGroupingMode === option().id,
-                          }}
-                        />
-                      )}
+                      {(option) => {
+                        const active = () => orgPrefs().projectGroupingMode === option().id;
+                        return (
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            label={option().label}
+                            accessibilityLabel={option().accessibilityLabel}
+                            onPress={() => setGroupingMode(option().id)}
+                            accessibilityState={{ selected: active() }}
+                            testID={`sidebar-grouping-${option().id}`}
+                            class="h-6 rounded-[5px] border-0 px-2.5 text-xs font-medium"
+                            classList={{
+                              "bg-background text-foreground shadow-xs dark:bg-accent": active(),
+                              "text-muted-foreground hover:bg-transparent hover:text-foreground": !active(),
+                            }}
+                          />
+                        );
+                      }}
                     </Each>
                   </View>
                 </View>
@@ -2508,22 +2517,25 @@ export function Sidebar(props: SidebarProps) {
                   </View>
                   <View class="flex-row flex-wrap items-center gap-1">
                     <Each of={PROJECT_SORT_OPTIONS} key={(option) => option.id}>
-                      {(option) => (
-                        <Button
-                          variant={orgPrefs().projectSortOrder === option().id ? "secondary" : "ghost"}
-                          size="xs"
-                          label={option().label}
-                          accessibilityLabel={option().accessibilityLabel}
-                          onPress={() => setProjectSortOrder(option().id)}
-                          accessibilityState={{ selected: orgPrefs().projectSortOrder === option().id }}
-                          testID={`sidebar-project-sort-${option().id}`}
-                          class="h-6 rounded-md px-2 text-xs font-medium"
-                          classList={{
-                            "border border-border bg-accent text-accent-foreground":
-                              orgPrefs().projectSortOrder === option().id,
-                          }}
-                        />
-                      )}
+                      {(option) => {
+                        const active = () => orgPrefs().projectSortOrder === option().id;
+                        return (
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            label={option().label}
+                            accessibilityLabel={option().accessibilityLabel}
+                            onPress={() => setProjectSortOrder(option().id)}
+                            accessibilityState={{ selected: active() }}
+                            testID={`sidebar-project-sort-${option().id}`}
+                            class="h-6 rounded-md border-0 px-2 text-xs font-medium"
+                            classList={{
+                              "bg-accent text-foreground": active(),
+                              "text-muted-foreground hover:bg-accent/50 hover:text-foreground": !active(),
+                            }}
+                          />
+                        );
+                      }}
                     </Each>
                   </View>
                 </View>

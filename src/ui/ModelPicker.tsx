@@ -13,7 +13,6 @@ import {
   EmptyDescription,
   EmptyHeader,
   EmptyTitle,
-  Select,
   Separator,
   Spinner,
   Switch,
@@ -29,6 +28,7 @@ import type {
 } from "../contracts";
 import type { ClientRegistry, ModelCatalogStatus } from "../runtime";
 import { UiIcon, UiIconButton } from "./icons";
+import { CompactSelect } from "./primitives";
 import {
   RUNTIME_MODES,
   modelsForInstance,
@@ -1265,7 +1265,7 @@ export function ModelPicker(props: ModelPickerProps) {
                       <UiIcon name="shield" class="size-3.5 shrink-0 tint-muted-foreground" />
                       <Text class="text-xs font-medium text-muted-foreground">Permissions</Text>
                     </View>
-                    <Select
+                    <CompactSelect
                       size="sm"
                       items={runtimeSelectItems()}
                       value={props.runtimeMode ?? "approval-required"}
@@ -1273,8 +1273,7 @@ export function ModelPicker(props: ModelPickerProps) {
                       onValueChange={({ value }) => handleRuntimeModeChange(value)}
                       accessibilityLabel="Permissions"
                       testID="model-picker-permissions-trigger"
-                      class="h-7 w-[176px] shrink-0 text-xs"
-                      contentClass="rounded-lg border-border/80 bg-popover p-1 text-popover-foreground shadow-md"
+                      class="w-[176px] shrink-0"
                     />
                     <If when={optionsState().runtimeModeSwitchRequiresRestart}>
                       <Text

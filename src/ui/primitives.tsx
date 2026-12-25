@@ -1,5 +1,6 @@
 import type { JSX, StyleProp, ViewStyle } from "nsh";
-import { Text, View } from "nsh";
+import { computed, signal, Text, View } from "nsh";
+import { Select as BaseSelect, type SelectEntry, type SelectItem } from "nsh/base";
 import {
   Alert,
   AlertDescription,
@@ -16,7 +17,15 @@ import {
   Tooltip,
 } from "nsh-shadcn";
 
+import { UiIcon } from "./icons";
 import type { Tone } from "./logic";
+
+/** Shared compact segmented Tabs classes — removes nsh-shadcn's stark dark-mode active border box. */
+export const COMPACT_TABS_LIST_CLASS =
+  "h-6 rounded-md border-0 bg-muted/80 p-0.5 dark:bg-secondary/80";
+
+export const COMPACT_TABS_TRIGGER_CLASS =
+  "h-5 rounded-[5px] border-0 px-2 text-[11px] font-medium text-muted-foreground hover:text-foreground selected:bg-background selected:text-foreground selected:shadow-xs dark:selected:border-transparent dark:selected:bg-accent dark:selected:text-foreground";
 
 export type ButtonVariant = "primary" | "secondary" | "ghost" | "danger";
 export type ButtonSize = "xs" | "sm" | "md" | "lg";
@@ -81,7 +90,7 @@ export function UiButton(props: UiButtonProps) {
         "border-border/70":
           (props.variant === "secondary" || props.variant === undefined) &&
           props.selected !== true,
-        "border-border bg-accent text-accent-foreground":
+        "border-transparent bg-accent text-accent-foreground":
           props.selected === true &&
           props.variant !== "primary" &&
           props.variant !== "danger",
@@ -272,6 +281,121 @@ export function UiToggle(props: UiToggleProps) {
       />
       <Text class="text-xs text-muted-foreground">{props.label}</Text>
     </View>
+  );
+}
+
+export interface CompactSelectProps {
+  items: readonly SelectItem[];
+  value?: string | null;
+  defaultValue?: string | null;
+  placeholder?: string | null;
+  size?: "xs" | "sm";
+  disabled?: boolean;
+  mono?: boolean;
+  accessibilityLabel?: string | null;
+  testID?: string;
+  class?: string;
+  contentClass?: string;
+  onValueChange?: (event: { value: string | null }) => void;
+}
+
+const COMPACT_SELECT_POPUP_BASE =
+  "relative z-50 min-w-[9.5rem] rounded-lg border border-border/80 bg-popover text-popover-foreground shadow-md";
+const COMPACT_SELECT_ITEM_CLASS =
+  "group relative flex-row w-full cursor-default items-center justify-between gap-2 rounded-sm py-1 px-2 text-xs outline-hidden select-none focus:bg-accent focus:text-accent-foreground disabled:opacity-40";
+const COMPACT_SELECT_GROUP_CLASS =
+  "px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground";
+
+/**
+ * Compact desktop-IDE Select built on `nsh/base`'s native `Select`.
+ * Matches T3's borderless soft-pill toolbar dropdown (`h-6`/`h-7`, `text-xs`)
+ * instead of `nsh-shadcn` 0.1.5's hardcoded `h-8 text-sm border-input` form trigger.
+ */
+export function CompactSelect(props: CompactSelectProps) {
+  const ownValue = signal<string | null>(props.defaultValue ?? null);
+  const currentValue = computed(() =>
+    props.value !== undefined ? props.value : ownValue(),
+  );
+  const selectedTitle = computed(() => {
+    const val = currentValue();
+    if (val === null || val === undefined) return null;
+    const match = props.items.find((item) => item.value === val);
+    return match?.title ?? null;
+  });
+  const isMono = () =>
+    props.mono === true || (props.class?.includes("font-mono") ?? false);
+  const sizeClass = () =>
+    props.size === "sm" ? "h-7 gap-1.5 px-2.5 text-xs" : "h-6 gap-1 px-2 text-xs";
+  const triggerClass = () =>
+    [
+      "flex-row items-center justify-between rounded-md font-medium transition outline-none",
+      "bg-secondary/90 text-foreground hover:bg-accent active:opacity-85",
+      "dark:bg-accent/70 dark:hover:bg-accent",
+      "focus-visible:ring-2 focus-visible:ring-ring/50",
+      "disabled:opacity-45",
+      sizeClass(),
+      props.class ?? "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+  const popupClass = () =>
+    props.contentClass
+      ? `${COMPACT_SELECT_POPUP_BASE} ${props.contentClass}`
+      : COMPACT_SELECT_POPUP_BASE;
+
+  return (
+    <BaseSelect
+      items={[...props.items]}
+      {...(props.value !== undefined ? { value: props.value } : {})}
+      defaultValue={props.defaultValue ?? null}
+      placeholder={props.placeholder ?? null}
+      disabled={props.disabled === true}
+      accessibilityLabel={props.accessibilityLabel ?? null}
+      testID={props.testID}
+      presentation="popover"
+      placement="bottom"
+      align="start"
+      offset={4}
+      popupClass={popupClass()}
+      listClass="p-1"
+      groupClass={COMPACT_SELECT_GROUP_CLASS}
+      itemClass={COMPACT_SELECT_ITEM_CLASS}
+      renderItem={(entry: SelectEntry) => (
+        <View class="flex-1 min-w-0 flex-row items-center justify-between gap-2">
+          <Text
+            class="min-w-0 flex-1 truncate text-xs text-popover-foreground"
+            classList={{ "font-mono": isMono() }}
+          >
+            {entry.title}
+          </Text>
+          <UiIcon
+            name="check"
+            class="size-3 shrink-0 tint-muted-foreground opacity-0 group-selected:opacity-100"
+          />
+        </View>
+      )}
+      trigger={
+        <View class={triggerClass()}>
+          <Text
+            class="min-w-0 flex-1 truncate text-xs"
+            classList={{
+              "text-muted-foreground": selectedTitle() === null,
+              "font-mono": isMono(),
+            }}
+          >
+            {selectedTitle() ?? props.placeholder ?? ""}
+          </Text>
+          <UiIcon
+            name="chevronDown"
+            class="size-3 shrink-0 tint-muted-foreground opacity-70"
+          />
+        </View>
+      }
+      onChange={({ value }) => {
+        if (props.value === undefined) ownValue.set(value);
+        props.onValueChange?.({ value });
+      }}
+    />
   );
 }
 

@@ -48,7 +48,6 @@ import {
   EmptyMedia,
   EmptyTitle,
   Input,
-  Select,
   Spinner,
   Tabs,
   TabsList,
@@ -160,7 +159,12 @@ import {
   formatFileConflictDiffSummary,
 } from "./filesConflict";
 import { UiIcon } from "./icons";
-import { UiTooltip } from "./primitives";
+import {
+  COMPACT_TABS_LIST_CLASS,
+  COMPACT_TABS_TRIGGER_CLASS,
+  CompactSelect,
+  UiTooltip,
+} from "./primitives";
 import { describeError } from "./logic";
 
 export interface FilesTabProps {
@@ -2502,38 +2506,38 @@ export function FilesTab(props: FilesTabProps) {
               }
             }}
           >
-            <TabsList accessibilityLabel="Search mode" class="h-6 p-0.5">
+            <TabsList accessibilityLabel="Search mode" class={COMPACT_TABS_LIST_CLASS}>
               <TabsTrigger
                 value="files"
                 label="Files"
                 accessibilityLabel="Search filenames"
                 testID="files-search-mode-files"
-                class="h-5 px-1.5 text-[11px]"
+                class={COMPACT_TABS_TRIGGER_CLASS}
               />
               <TabsTrigger
                 value="content"
                 label="Content"
                 accessibilityLabel="Search file contents"
                 testID="files-search-mode-content"
-                class="h-5 px-1.5 text-[11px]"
+                class={COMPACT_TABS_TRIGGER_CLASS}
               />
               <TabsTrigger
                 value="ignored"
                 label="Ignored"
                 accessibilityLabel="List git-ignored files"
                 testID="files-search-mode-ignored"
-                class="h-5 px-1.5 text-[11px]"
+                class={COMPACT_TABS_TRIGGER_CLASS}
               />
             </TabsList>
           </Tabs>
           <View class="flex-1" />
           <If when={searchMode() === "files"}>
-            <Select
+            <CompactSelect
               testID="files-entry-filter"
               accessibilityLabel="Filter names by type"
               items={ENTRY_MODE_ITEMS}
               value={entryMode()}
-              size="sm"
+              size="xs"
               onValueChange={({ value }) => {
                 if (
                   value !== "all" &&
@@ -2548,7 +2552,7 @@ export function FilesTab(props: FilesTabProps) {
                 clearSearchResults();
                 void runSearch();
               }}
-              class="h-6 min-w-[64px] max-w-[100px] text-xs"
+              class="min-w-[64px] max-w-[100px]"
             />
           </If>
           <If when={searchMode() === "content"}>
@@ -3225,7 +3229,7 @@ export function FilesTab(props: FilesTabProps) {
                   <TabsList
                     accessibilityLabel="File preview mode"
                     testID="files-preview-mode-toggle"
-                    class="h-6 shrink-0 p-0.5"
+                    class={`${COMPACT_TABS_LIST_CLASS} shrink-0`}
                   >
                     <Each
                       of={currentPreviewResolution()!.modes}
@@ -3237,7 +3241,7 @@ export function FilesTab(props: FilesTabProps) {
                           label={previewModeLabel(mode())}
                           accessibilityLabel={`Switch to ${previewModeLabel(mode())} view`}
                           testID={`files-preview-mode-${mode()}`}
-                          class="h-5 gap-1 px-1.5 text-[11px]"
+                          class={`${COMPACT_TABS_TRIGGER_CLASS} gap-1`}
                         />
                       )}
                     </Each>
