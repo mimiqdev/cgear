@@ -21,7 +21,9 @@ pub use assistant_citations::{
     MAX_CITATION_HREF_LENGTH, expand_assistant_citations_for_provider,
     parse_assistant_citation_href,
 };
-pub use attachments::{AttachmentStore, MAX_ATTACHMENT_BYTES, is_valid_attachment_id};
+pub use attachments::{
+    AttachmentStore, MAX_ATTACHMENT_BYTES, PendingAttachmentUpload, is_valid_attachment_id,
+};
 pub use effect_worker::{
     EffectWorker, MAX_RESTART_RESENDS, MAX_RESTART_RESUME_AGE_SECS, MAX_USAGE_LIMIT_RETRIES,
     McpEnvInjection, McpSessionFactory, ProviderContinuationIdentity, ProviderEventIngestor,

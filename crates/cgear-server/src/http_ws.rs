@@ -1651,6 +1651,8 @@ async fn ws_loop(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UploadAttachmentRequest {
+    #[serde(default)]
+    attachment_id: Option<String>,
     name: String,
     #[serde(default)]
     mime_type: String,
@@ -1670,8 +1672,11 @@ async fn post_attachment(
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let Json(req) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
     let store = state.attachment_store.clone();
-    let attachment = tokio::task::spawn_blocking(move || {
-        store.save_base64(&req.name, &req.mime_type, &req.data_base64)
+    let attachment = tokio::task::spawn_blocking(move || match req.attachment_id.as_deref() {
+        Some(id) if !id.trim().is_empty() => {
+            store.save_base64_with_id(id.trim(), &req.name, &req.mime_type, &req.data_base64)
+        }
+        _ => store.save_base64(&req.name, &req.mime_type, &req.data_base64),
     })
     .await
     .map_err(|err| ApiError::internal(format!("attachment worker panicked: {err}")))?

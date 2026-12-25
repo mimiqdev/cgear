@@ -702,6 +702,46 @@ const TOOL_SPECS: &[ToolSpec] = &[
         hidden_from_subagents: false,
         search_aliases: &["preview", "browser", "web", "dom", "screenshot", "console"],
     },
+    ToolSpec {
+        name: "cgear_attachment_prepare_upload",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["attachment", "attachments", "upload", "file", "image"],
+    },
+    ToolSpec {
+        name: "cgear_attachment_discard",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["attachment", "attachments", "discard", "delete", "upload"],
+    },
+    ToolSpec {
+        name: "cgear_thread_send_attachments",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["attachment", "attachments", "send", "thread", "upload", "image"],
+    },
+    ToolSpec {
+        name: "html_preview",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["html", "preview", "render", "chart", "diagram", "visual"],
+    },
+    ToolSpec {
+        name: "html_render",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["html", "render", "preview", "screenshot", "png", "visual"],
+    },
 ];
 
 fn find_tool_spec(name: &str) -> Option<&'static ToolSpec> {
@@ -864,6 +904,11 @@ pub const DEFERRED_TOOL_NAMES: &[&str] = &[
     "preview_type",
     "preview_screenshot",
     "preview_console",
+    "cgear_attachment_prepare_upload",
+    "cgear_attachment_discard",
+    "cgear_thread_send_attachments",
+    "html_preview",
+    "html_render",
 ];
 
 /// Every callable MCP tool name, eager and deferred.
@@ -945,6 +990,11 @@ pub const TOOL_NAMES: &[&str] = &[
     "preview_type",
     "preview_screenshot",
     "preview_console",
+    "cgear_attachment_prepare_upload",
+    "cgear_attachment_discard",
+    "cgear_thread_send_attachments",
+    "html_preview",
+    "html_render",
 ];
 
 /// Builds the loopback endpoint injected into provider sessions.
@@ -1432,6 +1482,11 @@ impl OrchestratorMcpService {
             "preview_type" => self.preview_type(args).await,
             "preview_screenshot" => self.preview_screenshot(args).await,
             "preview_console" => self.preview_console(args).await,
+            "cgear_attachment_prepare_upload" => self.cgear_attachment_prepare_upload(args).await,
+            "cgear_attachment_discard" => self.cgear_attachment_discard(args).await,
+            "cgear_thread_send_attachments" => self.cgear_thread_send_attachments(args).await,
+            "html_preview" => self.html_preview(args).await,
+            "html_render" => self.html_render(args).await,
             other => Err(McpToolError::new(
                 "unknown_tool",
                 format!("Unknown tool: {other}"),
@@ -4504,6 +4559,8 @@ pub fn all_tool_definitions() -> Vec<Value> {
     defs.extend(mcp_server_tools::definitions());
     defs.extend(issue_tools::definitions());
     defs.extend(preview_tools::definitions());
+    defs.extend(attachment_tools::definitions());
+    defs.extend(html_tools::definitions());
     defs
 }
 
@@ -4982,6 +5039,12 @@ mod issue_tools;
 
 #[path = "mcp/preview_tools.rs"]
 mod preview_tools;
+
+#[path = "mcp/attachment_tools.rs"]
+mod attachment_tools;
+
+#[path = "mcp/html_tools.rs"]
+mod html_tools;
 
 #[path = "mcp/organize_tools.rs"]
 mod organize_tools;

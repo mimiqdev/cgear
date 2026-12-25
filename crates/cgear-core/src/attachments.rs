@@ -4,8 +4,10 @@
 //! atomically to `<data_dir>/attachments/<id>.<ext>` instead of bloating SQLite
 //! `runs.attachments_json` or `turn_items.payload_json` with inline base64 blobs.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 use cgear_contracts::ChatAttachment;
@@ -15,22 +17,136 @@ pub const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
 const MAX_ATTACHMENT_ID_LEN: usize = 128;
 
 #[derive(Debug, Clone)]
+pub struct PendingAttachmentUpload {
+    pub id: String,
+    pub name: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub ext: String,
+    pub owner_thread_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct AttachmentStore {
     root_dir: PathBuf,
+    pending: Arc<Mutex<HashMap<String, PendingAttachmentUpload>>>,
 }
 
 impl AttachmentStore {
     pub fn new(root_dir: PathBuf) -> Self {
-        Self { root_dir }
+        Self {
+            root_dir,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 
     pub fn root_dir(&self) -> &Path {
         &self.root_dir
     }
 
+    /// Reserves a fresh attachment ID for an upcoming upload without writing bytes yet.
+    pub fn reserve_upload(
+        &self,
+        name: &str,
+        mime_type: &str,
+        size_bytes: u64,
+        owner_thread_id: Option<String>,
+    ) -> Result<PendingAttachmentUpload> {
+        if size_bytes == 0 {
+            bail!("attachment sizeBytes must be greater than 0");
+        }
+        if size_bytes > MAX_ATTACHMENT_BYTES as u64 {
+            bail!(
+                "attachment exceeds maximum allowed size of {} bytes",
+                MAX_ATTACHMENT_BYTES
+            );
+        }
+        let normalized_mime = normalize_mime_type(mime_type, name);
+        let ext = infer_extension(&normalized_mime, name);
+        let id = format!("att-{}-{}", Uuid::new_v4(), ext);
+        let display_name = sanitize_display_name(name, &ext);
+        let record = PendingAttachmentUpload {
+            id: id.clone(),
+            name: display_name,
+            mime_type: normalized_mime,
+            size_bytes,
+            ext,
+            owner_thread_id,
+        };
+        self.pending
+            .lock()
+            .expect("pending uploads lock poisoned")
+            .insert(id, record.clone());
+        Ok(record)
+    }
+
+    pub fn get_pending_upload(&self, id: &str) -> Option<PendingAttachmentUpload> {
+        self.pending
+            .lock()
+            .expect("pending uploads lock poisoned")
+            .get(id)
+            .cloned()
+    }
+
+    pub fn take_pending_upload(&self, id: &str) -> Option<PendingAttachmentUpload> {
+        self.pending
+            .lock()
+            .expect("pending uploads lock poisoned")
+            .remove(id)
+    }
+
     /// Saves raw bytes atomically to disk and returns a lightweight `ChatAttachment`
     /// without `data_base64`.
     pub fn save_bytes(&self, name: &str, mime_type: &str, bytes: &[u8]) -> Result<ChatAttachment> {
+        let normalized_mime = normalize_mime_type(mime_type, name);
+        let ext = infer_extension(&normalized_mime, name);
+        let id = format!("att-{}-{}", Uuid::new_v4(), ext);
+        self.save_bytes_inner(&id, &ext, name, &normalized_mime, bytes, true)
+    }
+
+    /// Saves raw bytes atomically using a caller-supplied (typically reserved) attachment ID.
+    /// Fails if the ID is invalid or already exists on disk.
+    pub fn save_bytes_with_id(
+        &self,
+        id: &str,
+        name: &str,
+        mime_type: &str,
+        bytes: &[u8],
+    ) -> Result<ChatAttachment> {
+        if !is_valid_attachment_id(id) {
+            bail!("invalid attachment id `{id}`");
+        }
+        let pending = self.get_pending_upload(id);
+        let normalized_mime = if mime_type.trim().is_empty() {
+            pending
+                .as_ref()
+                .map(|p| p.mime_type.clone())
+                .unwrap_or_else(|| normalize_mime_type(mime_type, name))
+        } else {
+            normalize_mime_type(mime_type, name)
+        };
+        let ext = pending
+            .as_ref()
+            .map(|p| p.ext.clone())
+            .or_else(|| extension_from_id(id).map(ToOwned::to_owned))
+            .unwrap_or_else(|| infer_extension(&normalized_mime, name));
+        if self.resolve_existing_path(id)?.is_some() {
+            bail!("attachment `{id}` already exists");
+        }
+        let saved = self.save_bytes_inner(id, &ext, name, &normalized_mime, bytes, false)?;
+        let _ = self.take_pending_upload(id);
+        Ok(saved)
+    }
+
+    fn save_bytes_inner(
+        &self,
+        id: &str,
+        ext: &str,
+        name: &str,
+        normalized_mime: &str,
+        bytes: &[u8],
+        allow_overwrite: bool,
+    ) -> Result<ChatAttachment> {
         if bytes.is_empty() {
             bail!("attachment payload is empty");
         }
@@ -41,10 +157,7 @@ impl AttachmentStore {
             );
         }
 
-        let normalized_mime = normalize_mime_type(mime_type, name);
-        let ext = infer_extension(&normalized_mime, name);
-        let id = format!("att-{}-{}", Uuid::new_v4(), ext);
-        let display_name = sanitize_display_name(name, &ext);
+        let display_name = sanitize_display_name(name, ext);
 
         fs::create_dir_all(&self.root_dir).with_context(|| {
             format!(
@@ -54,6 +167,9 @@ impl AttachmentStore {
         })?;
 
         let final_path = self.root_dir.join(format!("{id}.{ext}"));
+        if !allow_overwrite && final_path.exists() {
+            bail!("attachment `{id}` already exists");
+        }
         let temp_path = self.root_dir.join(format!("{id}.part"));
 
         fs::write(&temp_path, bytes).with_context(|| {
@@ -74,9 +190,9 @@ impl AttachmentStore {
         }
 
         Ok(ChatAttachment {
-            id,
+            id: id.to_owned(),
             name: display_name,
-            mime_type: normalized_mime,
+            mime_type: normalized_mime.to_owned(),
             data_base64: None,
             file_path: None,
             size_bytes: Some(bytes.len() as u64),
@@ -98,6 +214,43 @@ impl AttachmentStore {
         };
         let bytes = base64_decode(payload)?;
         self.save_bytes(name, effective_mime, &bytes)
+    }
+
+    /// Decodes a base64 string and writes it under a caller-supplied (typically reserved) ID.
+    pub fn save_base64_with_id(
+        &self,
+        id: &str,
+        name: &str,
+        mime_type: &str,
+        raw_base64: &str,
+    ) -> Result<ChatAttachment> {
+        let (detected_mime, payload) = strip_data_url_prefix(raw_base64);
+        let effective_mime = if mime_type.trim().is_empty() {
+            detected_mime.unwrap_or("")
+        } else {
+            mime_type.trim()
+        };
+        let bytes = base64_decode(payload)?;
+        self.save_bytes_with_id(id, name, effective_mime, &bytes)
+    }
+
+    /// Removes a stored attachment file (and any pending upload reservation) by ID.
+    /// Returns `Ok(true)` if either a pending reservation or stored file was deleted.
+    pub fn delete(&self, id: &str) -> Result<bool> {
+        if !is_valid_attachment_id(id) {
+            bail!("invalid attachment id `{id}`");
+        }
+        let had_pending = self.take_pending_upload(id).is_some();
+        let Some((path, _)) = self.resolve_existing_path(id)? else {
+            return Ok(had_pending);
+        };
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(had_pending),
+            Err(err) => Err(err).with_context(|| {
+                format!("failed to delete attachment {}", path.display())
+            }),
+        }
     }
 
     /// Resolve the same regular file as GET without reading its contents.
