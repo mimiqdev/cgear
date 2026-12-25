@@ -144,6 +144,65 @@ pub enum RequestStatus {
     Cancelled,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretDeliveryMode {
+    #[default]
+    File,
+    Inline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretRequestStatus {
+    Pending,
+    Saved,
+    Declined,
+    Expired,
+    Cancelled,
+}
+
+impl SecretRequestStatus {
+    pub const fn is_terminal(self) -> bool {
+        !matches!(self, Self::Pending)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Saved => "saved",
+            Self::Declined => "declined",
+            Self::Expired => "expired",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Request body for `POST /api/threads/{thread_id}/secret-requests/{request_id}/respond`.
+/// Intentionally implements `Debug` without exposing secret values.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum SecretRequestRespondRequest {
+    Submit { value: String },
+    Cancel,
+}
+
+impl std::fmt::Debug for SecretRequestRespondRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Submit { .. } => f.debug_struct("Submit").field("value", &"[REDACTED]").finish(),
+            Self::Cancel => f.write_str("Cancel"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretRequestRespondResponse {
+    pub ok: bool,
+    pub status: SecretRequestStatus,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ApprovalDecision {
@@ -497,6 +556,27 @@ pub enum TurnItem {
         message: String,
         level: SystemNoteLevel,
         created_at: IsoDateTime,
+    },
+    /// Metadata-only secret prompt card. MUST NEVER carry secret values, plaintext, or file contents.
+    #[serde(rename_all = "camelCase")]
+    SecretRequest {
+        id: TurnItemId,
+        thread_id: ThreadId,
+        run_id: Option<RunId>,
+        request_id: String,
+        label: String,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+        delivery: SecretDeliveryMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placeholder: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        ttl_seconds: u64,
+        status: SecretRequestStatus,
+        created_at: IsoDateTime,
+        resolved_at: Option<IsoDateTime>,
     },
 }
 
@@ -931,6 +1011,28 @@ pub enum OrchestrationCommand {
         thread_id: ThreadId,
         request_id: RequestId,
     },
+    /// Records metadata and status only for a `TurnItem::SecretRequest`. Never contains secret values.
+    #[serde(rename_all = "camelCase")]
+    SecretRequestRecord {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        run_id: Option<RunId>,
+        turn_item_id: TurnItemId,
+        request_id: String,
+        label: String,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+        delivery: SecretDeliveryMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placeholder: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        ttl_seconds: u64,
+        status: SecretRequestStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_at: Option<IsoDateTime>,
+    },
     #[serde(rename_all = "camelCase")]
     DelegatedTaskCreate {
         command_id: CommandId,
@@ -1034,6 +1136,7 @@ impl OrchestrationCommand {
             | Self::RunReorderQueued { command_id, .. }
             | Self::RuntimeRequestRespond { command_id, .. }
             | Self::ThreadUserInputDismiss { command_id, .. }
+            | Self::SecretRequestRecord { command_id, .. }
             | Self::DelegatedTaskCreate { command_id, .. }
             | Self::DelegatedTaskCancel { command_id, .. }
             | Self::DelegatedTaskUpdateWakePolicy { command_id, .. }
@@ -1078,6 +1181,7 @@ impl OrchestrationCommand {
             Self::RunReorderQueued { .. } => "runReorderQueued",
             Self::RuntimeRequestRespond { .. } => "runtimeRequestRespond",
             Self::ThreadUserInputDismiss { .. } => "threadUserInputDismiss",
+            Self::SecretRequestRecord { .. } => "secretRequestRecord",
             Self::DelegatedTaskCreate { .. } => "delegatedTaskCreate",
             Self::DelegatedTaskCancel { .. } => "delegatedTaskCancel",
             Self::DelegatedTaskUpdateWakePolicy { .. } => "delegatedTaskUpdateWakePolicy",

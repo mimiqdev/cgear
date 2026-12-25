@@ -63,6 +63,7 @@ pub struct AppState {
     pub state_dir: Option<PathBuf>,
     pub(crate) receive_locks: Arc<[tokio::sync::Mutex<()>; 64]>,
     pub attachment_store: Arc<AttachmentStore>,
+    pub secret_requests: crate::secret_requests::SecretRequestManager,
     pub pr_watcher: PrWatcher,
     pub(crate) keep_awake_notify: Arc<tokio::sync::Notify>,
     pub(crate) tailscale_cache: crate::exposure::TailscaleCache,
@@ -171,6 +172,7 @@ impl AppState {
             .map(PathBuf::from);
 
         let (session_revocations, _) = tokio::sync::broadcast::channel(64);
+        let secret_requests = crate::secret_requests::SecretRequestManager::new(state_dir.as_deref());
         Self {
             orchestrator,
             registry,
@@ -185,6 +187,7 @@ impl AppState {
             state_dir,
             receive_locks: Arc::new(std::array::from_fn(|_| tokio::sync::Mutex::new(()))),
             attachment_store,
+            secret_requests,
             pr_watcher: PrWatcher::new(),
             keep_awake_notify: Arc::new(tokio::sync::Notify::new()),
             tailscale_cache: crate::exposure::TailscaleCache::new(),
@@ -202,6 +205,7 @@ impl AppState {
     }
 
     pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
+        self.secret_requests.set_files_dir(data_dir.join("secret-files"));
         self.state_dir = Some(data_dir);
         self
     }
@@ -700,6 +704,14 @@ async fn post_rpc_dispatch(
     };
 
     let Json(command) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    if matches!(command, OrchestrationCommand::SecretRequestRecord { .. }) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "secretRequestRecord is server-internal; use the secret-requests respond endpoint.",
+            false,
+        ));
+    }
     let receipt = match link_origin {
         Some(origin) => {
             state
@@ -1715,6 +1727,10 @@ fn build_inner_router(state: AppState) -> Router {
             post(workspace_api::post_create_project_from_thread),
         )
         .route("/api/threads/{thread_id}/items", get(get_thread_items))
+        .route(
+            "/api/threads/{thread_id}/secret-requests/{request_id}/respond",
+            post(crate::secret_requests::post_secret_request_respond),
+        )
         .route("/api/providers", get(get_providers))
         .route("/api/providers/{id}/models", get(get_provider_models))
         .route("/api/ws-ticket", post(post_ws_ticket))

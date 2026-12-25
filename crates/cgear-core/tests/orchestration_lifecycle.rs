@@ -1081,7 +1081,8 @@ async fn thread_update_pin_fork_and_run_attachments() {
             | TurnItem::ToolCall { id, .. }
             | TurnItem::RuntimeRequest { id, .. }
             | TurnItem::Error { id, .. }
-            | TurnItem::SystemNote { id, .. } => id,
+            | TurnItem::SystemNote { id, .. }
+            | TurnItem::SecretRequest { id, .. } => id,
         })
         .collect();
     for item in &fork_detail.items {
@@ -1092,7 +1093,8 @@ async fn thread_update_pin_fork_and_run_attachments() {
             | TurnItem::ToolCall { id, thread_id, .. }
             | TurnItem::RuntimeRequest { id, thread_id, .. }
             | TurnItem::Error { id, thread_id, .. }
-            | TurnItem::SystemNote { id, thread_id, .. } => (thread_id, id),
+            | TurnItem::SystemNote { id, thread_id, .. }
+            | TurnItem::SecretRequest { id, thread_id, .. } => (thread_id, id),
         };
         assert_eq!(item_thread_id, &fork_thread_id);
         assert!(!source_item_ids.contains(&item_id));

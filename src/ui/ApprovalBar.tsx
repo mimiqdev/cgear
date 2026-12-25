@@ -42,6 +42,8 @@ import type {
 } from "../contracts";
 import { CommandRejectedError, RpcHttpError, type ClientRegistry } from "../runtime";
 import { UiIcon } from "./icons";
+import { SecretRequestCard } from "./SecretRequestCard";
+import { extractPendingSecretRequests } from "./secretRequest";
 import {
   describeError,
   formatPayload,
@@ -528,11 +530,17 @@ export function ApprovalBar(props: ApprovalBarProps) {
       (task) => environmentStore.getThreadDetail(task.childThreadId) === null,
     );
   });
+  const pendingSecretRequests = computed(() => {
+    const currentDetail = detail();
+    if (currentDetail === null) return [];
+    return extractPendingSecretRequests(currentDetail.items);
+  });
   const hasAny = computed(
     () =>
       currentEntries().length > 0 ||
       childEntries().length > 0 ||
-      unloadedChildTasks().length > 0,
+      unloadedChildTasks().length > 0 ||
+      pendingSecretRequests().length > 0,
   );
 
   // Subscribe to delegated child threads that report pending requests.
@@ -668,6 +676,16 @@ export function ApprovalBar(props: ApprovalBarProps) {
       <View class="shrink-0 bg-background px-4 pt-2 pb-1">
         <View class="w-full self-center gap-1.5" style={{ maxWidth: 736 }}>
           <Scroll style={{ maxHeight: 280 }} contentClass="gap-1.5">
+            <Each of={pendingSecretRequests()} key={(item) => `${activeEnvId() ?? ""}\0secret\0${item.requestId}`}>
+              {(item) => (
+                <SecretRequestCard
+                  registry={props.registry}
+                  environmentId={activeEnvId}
+                  item={item}
+                  testIDSuffix="-bar"
+                />
+              )}
+            </Each>
             <Each of={currentEntries()} key={(entry) => entry.key}>
               {(entry) => (
                 <RequestCard

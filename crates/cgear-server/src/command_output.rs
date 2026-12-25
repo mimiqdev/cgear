@@ -316,7 +316,8 @@ fn turn_item_id(item: &TurnItem) -> &TurnItemId {
         | TurnItem::ToolCall { id, .. }
         | TurnItem::RuntimeRequest { id, .. }
         | TurnItem::Error { id, .. }
-        | TurnItem::SystemNote { id, .. } => id,
+        | TurnItem::SystemNote { id, .. }
+        | TurnItem::SecretRequest { id, .. } => id,
     }
 }
 

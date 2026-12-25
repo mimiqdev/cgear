@@ -518,6 +518,14 @@ const TOOL_SPECS: &[ToolSpec] = &[
         hidden_from_subagents: true,
         search_aliases: &["pr", "github", "forgejo", "forge", "unwatch", "watch"],
     },
+    ToolSpec {
+        name: "request_secret",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["secret", "password", "token", "api_key", "credential"],
+    },
 ];
 
 fn find_tool_spec(name: &str) -> Option<&'static ToolSpec> {
@@ -657,6 +665,7 @@ pub const DEFERRED_TOOL_NAMES: &[&str] = &[
     "ci_rerun",
     "watch_pull_request",
     "unwatch_pull_request",
+    "request_secret",
 ];
 
 /// Every callable MCP tool name, eager and deferred.
@@ -715,6 +724,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "ci_rerun",
     "watch_pull_request",
     "unwatch_pull_request",
+    "request_secret",
 ];
 
 /// Builds the loopback endpoint injected into provider sessions.
@@ -942,6 +952,7 @@ pub struct OrchestratorMcpService {
     pr_watcher: crate::pr_watcher::PrWatcher,
     workspace_gates: crate::workspace_api::WorkspaceGates,
     pty_manager: Option<std::sync::Arc<cgear_workspace::PtyManager>>,
+    secret_requests: Option<crate::secret_requests::SecretRequestManager>,
 }
 
 impl OrchestratorMcpService {
@@ -954,7 +965,16 @@ impl OrchestratorMcpService {
             pr_watcher: crate::pr_watcher::PrWatcher::new(),
             workspace_gates: crate::workspace_api::WorkspaceGates::default(),
             pty_manager: None,
+            secret_requests: None,
         }
+    }
+
+    pub fn with_secret_requests(
+        mut self,
+        secret_requests: crate::secret_requests::SecretRequestManager,
+    ) -> Self {
+        self.secret_requests = Some(secret_requests);
+        self
     }
 
     pub fn with_http_client(mut self, client: crate::peer_http::PeerHttpClient) -> Self {
@@ -1148,6 +1168,7 @@ impl OrchestratorMcpService {
             "ci_rerun" => self.ci_rerun(args).await,
             "watch_pull_request" => self.watch_pull_request(args).await,
             "unwatch_pull_request" => self.unwatch_pull_request(args),
+            "request_secret" => self.request_secret(args).await,
             other => Err(McpToolError::new(
                 "unknown_tool",
                 format!("Unknown tool: {other}"),
@@ -4216,6 +4237,7 @@ pub fn all_tool_definitions() -> Vec<Value> {
         .position(|t| t.get("name").and_then(Value::as_str) == Some("cgear_thread_update"))
         .map_or(defs.len(), |i| i + 1);
     defs.splice(org_insert..org_insert, organize_tools::definitions());
+    defs.extend(secret_tools::definitions());
     defs
 }
 
@@ -4515,7 +4537,8 @@ pub async fn handle_mcp(state: &AppState, headers: &HeaderMap, body: &str) -> Re
             )
             .with_http_client(state.http_client.clone())
             .with_pr_watcher(state.pr_watcher.clone())
-            .with_handoff_runtime(state.workspace_gates.clone(), state.pty_manager.clone());
+            .with_handoff_runtime(state.workspace_gates.clone(), state.pty_manager.clone())
+            .with_secret_requests(state.secret_requests.clone());
             rpc_result(id, json!({ "tools": service.list_tools_for_mode(exposure) }))
         }
         "tools/call" => {
@@ -4537,7 +4560,8 @@ pub async fn handle_mcp(state: &AppState, headers: &HeaderMap, body: &str) -> Re
             )
             .with_http_client(state.http_client.clone())
             .with_pr_watcher(state.pr_watcher.clone())
-            .with_handoff_runtime(state.workspace_gates.clone(), state.pty_manager.clone());
+            .with_handoff_runtime(state.workspace_gates.clone(), state.pty_manager.clone())
+            .with_secret_requests(state.secret_requests.clone());
             let result = service.call_tool(name, &args).await;
             match result {
                 Ok(value) => rpc_result(
@@ -4679,3 +4703,6 @@ mod pr_tools;
 
 #[path = "mcp/organize_tools.rs"]
 mod organize_tools;
+
+#[path = "mcp/secret_tools.rs"]
+mod secret_tools;

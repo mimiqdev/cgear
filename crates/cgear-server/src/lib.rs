@@ -15,6 +15,7 @@ pub mod peer_http;
 pub mod pr_watcher;
 pub mod provider_config;
 pub mod scheduler;
+pub mod secret_requests;
 mod settle_scripts;
 mod worktree_setup;
 pub mod settings_api;
@@ -45,6 +46,7 @@ pub use provider_config::{
     ProviderLaunchSpec,
 };
 pub use scheduler::TaskScheduler;
+pub use secret_requests::SecretRequestManager;
 pub use workspace_api::WorkspaceCheckpointEngine;
 
 use std::future::Future;

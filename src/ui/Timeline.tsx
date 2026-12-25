@@ -1,6 +1,8 @@
 import { FileQuoteLinks } from "./FileQuoteLinks";
 import { FileReadResult } from "./FileReadResult";
 import { fileReadExcerpt } from "./fileReadExcerpt";
+import { SecretRequestCard } from "./SecretRequestCard";
+import type { SecretRequestItem } from "./secretRequest";
 import type { Accessor, Bounds, ListRef, Modifiers, ScrollEvent, ScrollRef, ViewRef, ViewToken } from "nsh";
 import { cleanup, computed, effect, Image, keymap, List, Scroll, signal, Text, View } from "nsh";
 import {
@@ -603,6 +605,8 @@ function turnItemSearchText(item: TurnItem): string {
       return `${item.message}\n${item.code ?? ""}`;
     case "system_note":
       return item.message;
+    case "secret_request":
+      return [item.label, item.reason, item.kind ?? ""].join("\n");
   }
 }
 
@@ -2850,6 +2854,7 @@ export function Timeline(props: TimelineProps) {
                       </If>
                       <If when={!isImportContinuation(item())}>
                         <NonWorkTimelineItem
+                          registry={props.registry}
                           item={item}
                           environmentId={computed(() => props.registry.activeEnvironmentId())}
                           threadId={targetThreadId}
@@ -3358,6 +3363,7 @@ function WorkGroupView(props: {
 }
 
 function NonWorkTimelineItem(props: {
+  registry: ClientRegistry;
   item: Accessor<NonWorkLogItem>;
   environmentId: Accessor<string | null>;
   threadId: Accessor<ThreadId | null>;
@@ -3464,6 +3470,14 @@ function NonWorkTimelineItem(props: {
       </If>
       <If when={props.item().type === "runtime_request"}>
         <RuntimeRequestRow item={props.item as Accessor<RuntimeRequestItem>} />
+      </If>
+      <If when={props.item().type === "secret_request"}>
+        <SecretRequestCard
+          registry={props.registry}
+          environmentId={props.environmentId}
+          item={props.item as Accessor<SecretRequestItem>}
+          onLinkPress={(url) => props.onLinkPress(url)}
+        />
       </If>
       <If when={props.item().type === "error"}>
         <ErrorRow item={props.item as Accessor<ErrorItem>} />
