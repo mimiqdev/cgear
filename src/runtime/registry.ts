@@ -88,6 +88,9 @@ import type {
   SecretRequestRespondResponse,
   ServerSettings,
   SessionId,
+  StorageCleanupReport,
+  StorageCleanupRequest,
+  StorageSummaryResponse,
   TerminalCreateRequest,
   TerminalId,
   TaskFolderInspection,
@@ -181,6 +184,8 @@ import {
   fetchServerSettings as fetchServerSettingsHttp,
   fetchHostResources as fetchHostResourcesHttp,
   fetchUsageSummary as fetchUsageSummaryHttp,
+  getStorageSummary as getStorageSummaryHttp,
+  runStorageCleanup as runStorageCleanupHttp,
   fetchTaskFolderInspection,
   fetchTerminals as fetchTerminalsHttp,
   fetchThreadItemsPage as fetchThreadItemsPageHttp,
@@ -3453,6 +3458,30 @@ export class ClientRegistry {
       buildHttpBaseUrl(targetOf(connection.saved)),
       connection.saved.token,
       options,
+    );
+  }
+
+  async getStorageSummary(
+    environmentId: EnvironmentId,
+    signal?: AbortSignal,
+  ): Promise<StorageSummaryResponse> {
+    const connection = this.requireConnection(environmentId);
+    return getStorageSummaryHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      signal,
+    );
+  }
+
+  async runStorageCleanup(
+    environmentId: EnvironmentId,
+    request: StorageCleanupRequest,
+  ): Promise<StorageCleanupReport> {
+    const connection = this.requireConnection(environmentId);
+    return runStorageCleanupHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      request,
     );
   }
 

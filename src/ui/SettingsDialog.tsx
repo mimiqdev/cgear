@@ -102,6 +102,7 @@ import { LocalServerSettingsCard } from "./LocalServerSettingsCard";
 import { DesktopUpdatesCard } from "./DesktopUpdatesCard";
 import { McpSettingsPanel } from "./McpSettingsPanel";
 import { ProjectProfilePanel } from "./ProjectProfilePanel";
+import { StorageSettingsPanel } from "./StorageSettingsPanel";
 import { UsagePanel } from "./UsagePanel";
 import { UiIcon } from "./icons";
 import type { IconName } from "./icons";
@@ -144,6 +145,7 @@ const VALID_SECTIONS: readonly SettingsSection[] = [
   "mcp",
   "environments",
   "scheduler",
+  "storage",
   "usage",
   "diagnostics",
 ];
@@ -209,6 +211,12 @@ const SECTION_NAV: readonly SectionNavItem[] = [
     icon: "clock",
   },
   {
+    id: "storage",
+    label: SETTINGS_SECTION_LABELS.storage,
+    description: "Disk usage & cleanup",
+    icon: "archive",
+  },
+  {
     id: "usage",
     label: SETTINGS_SECTION_LABELS.usage,
     description: "Tokens, cache & cost",
@@ -248,7 +256,7 @@ const NAV_GROUPS: readonly SectionNavGroup[] = [
     id: "system",
     heading: "More",
     headingHidden: true,
-    items: ["usage", "diagnostics"],
+    items: ["storage", "usage", "diagnostics"],
   },
 ];
 
@@ -423,6 +431,8 @@ function shadcnNavIcon(id: SettingsSection): ShadcnIconName {
       return "lock";
     case "scheduler":
       return "clock";
+    case "storage":
+      return "inbox";
     case "usage":
       return "chart-pie";
     case "diagnostics":
@@ -1415,6 +1425,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
       case "scheduler":
         return scheduledTasks().length > 0 ? String(scheduledTasks().length) : null;
       case "general":
+      case "storage":
       case "usage":
       case "diagnostics":
         return null;
@@ -4164,7 +4175,22 @@ export function SettingsDialog(props: SettingsDialogProps) {
               </View>
             </If>
 
-            {/* 6. Usage */}
+            {/* 6. Storage */}
+            <If when={section() === "storage"}>
+              <TargetAnchor
+                id="storage-overview"
+                highlighted={highlightedTargetId() === "storage-overview"}
+                onTargetRef={registerTargetRef}
+              >
+                <StorageSettingsPanel
+                  registry={props.registry}
+                  environmentId={activeEnvironmentId()}
+                  open={props.open && section() === "storage"}
+                />
+              </TargetAnchor>
+            </If>
+
+            {/* 7. Usage */}
             <If when={section() === "usage"}>
               <TargetAnchor
                 id="usage-dashboard"

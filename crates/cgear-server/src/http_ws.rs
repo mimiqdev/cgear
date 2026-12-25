@@ -2156,6 +2156,14 @@ fn build_inner_router(state: AppState) -> Router {
             get(crate::resource_telemetry::get_host_resources),
         )
         .route(
+            "/api/storage/summary",
+            get(crate::storage_cleanup::get_storage_summary),
+        )
+        .route(
+            "/api/storage/cleanup",
+            post(crate::storage_cleanup::post_storage_cleanup),
+        )
+        .route(
             "/api/agent-sessions/scan",
             get(crate::agent_sessions::get_scan_agent_sessions),
         )

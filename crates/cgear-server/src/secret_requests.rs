@@ -199,6 +199,15 @@ impl SecretRequestManager {
             .clone()
     }
 
+    /// Snapshot of ephemeral secret file paths currently active.
+    pub fn active_file_paths(&self) -> HashSet<PathBuf> {
+        self.inner
+            .active_files
+            .lock()
+            .expect("secret active_files mutex poisoned")
+            .clone()
+    }
+
     /// Registers a pending secret request and returns a drop guard plus the oneshot receiver.
     pub fn register(
         &self,

@@ -103,6 +103,9 @@ import type {
   ServerSettings,
   SessionId,
   ShellStreamMessage,
+  StorageCleanupReport,
+  StorageCleanupRequest,
+  StorageSummaryResponse,
   TerminalCreateRequest,
   TerminalId,
   TaskFolderInspection,
@@ -2545,6 +2548,30 @@ export async function fetchHostResources(
     getInit(token, options?.signal),
   );
   return expectRecord<HostResourcesResponse>(payload, "host resources");
+}
+
+export async function getStorageSummary(
+  baseUrl: string,
+  token: string,
+  signal?: AbortSignal,
+): Promise<StorageSummaryResponse> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, "/api/storage/summary"),
+    getInit(token, signal),
+  );
+  return expectRecord<StorageSummaryResponse>(payload, "storage summary");
+}
+
+export async function runStorageCleanup(
+  baseUrl: string,
+  token: string,
+  request: StorageCleanupRequest,
+): Promise<StorageCleanupReport> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, "/api/storage/cleanup"),
+    postJsonInit(token, request),
+  );
+  return expectRecord<StorageCleanupReport>(payload, "storage cleanup report");
 }
 
 export interface ScanAgentSessionsOptions {

@@ -568,3 +568,99 @@ pub struct HostResourcesResponse {
     pub current: HostResourceSample,
     pub history: Vec<HostResourceSample>,
 }
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageCleanupAction {
+    Deleted,
+    WouldDelete,
+    Checkpointed,
+    Skipped,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageSummaryResponse {
+    pub data_dir: String,
+    pub measured_at: IsoDateTime,
+    pub database_bytes: u64,
+    pub wal_bytes: u64,
+    pub shm_bytes: u64,
+    pub attachments_bytes: u64,
+    pub attachment_count: u64,
+    pub orphan_attachment_bytes: u64,
+    pub orphan_attachment_count: u64,
+    pub worktrees_bytes: u64,
+    pub worktree_count: u64,
+    pub worktree_target_bytes: u64,
+    pub worktree_target_count: u64,
+    pub archived_clean_worktree_bytes: u64,
+    pub archived_clean_worktree_count: u64,
+    pub temp_bytes: u64,
+    pub disk_total_bytes: u64,
+    pub disk_available_bytes: u64,
+    pub disk_used_percent: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_cleanup_at: Option<IsoDateTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reclaimed_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageCleanupRequest {
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default = "default_true")]
+    pub orphan_attachments: bool,
+    #[serde(default = "default_true")]
+    pub wal_checkpoint: bool,
+    #[serde(default)]
+    pub vacuum: bool,
+    #[serde(default)]
+    pub stale_worktree_targets: bool,
+    #[serde(default)]
+    pub archived_clean_worktrees: bool,
+    #[serde(default = "default_true")]
+    pub temp_files: bool,
+}
+
+impl Default for StorageCleanupRequest {
+    fn default() -> Self {
+        Self {
+            dry_run: false,
+            orphan_attachments: true,
+            wal_checkpoint: true,
+            vacuum: false,
+            stale_worktree_targets: false,
+            archived_clean_worktrees: false,
+            temp_files: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageCleanupEntry {
+    pub category: String,
+    pub path: String,
+    pub bytes: u64,
+    pub action: StorageCleanupAction,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageCleanupReport {
+    pub dry_run: bool,
+    pub executed_at: IsoDateTime,
+    pub reclaimed_bytes: u64,
+    pub deleted_count: u64,
+    pub skipped_count: u64,
+    pub entries: Vec<StorageCleanupEntry>,
+    pub summary_after: StorageSummaryResponse,
+}

@@ -2472,3 +2472,59 @@ export interface HostResourcesResponse {
   current: HostResourceSample;
   history: HostResourceSample[];
 }
+
+// --- storage cleanup & disk governance ---
+
+export type StorageCleanupAction = "deleted" | "would_delete" | "checkpointed" | "skipped";
+
+export interface StorageSummaryResponse {
+  dataDir: string;
+  measuredAt: IsoDateTime;
+  databaseBytes: number;
+  walBytes: number;
+  shmBytes: number;
+  attachmentsBytes: number;
+  attachmentCount: number;
+  orphanAttachmentBytes: number;
+  orphanAttachmentCount: number;
+  worktreesBytes: number;
+  worktreeCount: number;
+  worktreeTargetBytes: number;
+  worktreeTargetCount: number;
+  archivedCleanWorktreeBytes: number;
+  archivedCleanWorktreeCount: number;
+  tempBytes: number;
+  diskTotalBytes: number;
+  diskAvailableBytes: number;
+  diskUsedPercent: number;
+  lastCleanupAt?: IsoDateTime;
+  lastReclaimedBytes?: number;
+}
+
+export interface StorageCleanupRequest {
+  dryRun: boolean;
+  orphanAttachments: boolean;
+  walCheckpoint: boolean;
+  vacuum: boolean;
+  staleWorktreeTargets: boolean;
+  archivedCleanWorktrees: boolean;
+  tempFiles: boolean;
+}
+
+export interface StorageCleanupEntry {
+  category: string;
+  path: string;
+  bytes: number;
+  action: StorageCleanupAction;
+  reason: string;
+}
+
+export interface StorageCleanupReport {
+  dryRun: boolean;
+  executedAt: IsoDateTime;
+  reclaimedBytes: number;
+  deletedCount: number;
+  skippedCount: number;
+  entries: StorageCleanupEntry[];
+  summaryAfter: StorageSummaryResponse;
+}

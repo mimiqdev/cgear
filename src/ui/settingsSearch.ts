@@ -14,6 +14,7 @@ export type SettingsSection =
   | "mcp"
   | "environments"
   | "scheduler"
+  | "storage"
   | "usage"
   | "diagnostics";
 
@@ -59,6 +60,7 @@ export type SettingsTargetId =
   | "scheduled-task-runtime-mode"
   | "scheduled-task-workspace-mode"
   | "scheduled-task-prompt"
+  | "storage-overview"
   | "usage-dashboard"
   | "keybindings-reference"
   | "server-diagnostics"
@@ -71,6 +73,7 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsSection, string>> 
   mcp: "MCP Servers",
   environments: "Environments & Sessions",
   scheduler: "Scheduled Tasks",
+  storage: "Storage",
   usage: "Usage",
   diagnostics: "Keybindings & Diagnostics",
 };
@@ -446,6 +449,18 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     requiresEnvironment: true,
     secondary: true,
     terms: ["task", "prompt", "schedule", "message"],
+  },
+
+  // Storage
+  {
+    id: "storage-overview",
+    title: "Storage & Disk Cleanup",
+    description: "Inspect disk usage and clean up SQLite WAL, orphan attachments, temp files, and idle worktrees",
+    section: "storage",
+    targetId: "storage-overview",
+    scope: "environment",
+    requiresEnvironment: true,
+    terms: ["storage", "disk", "cleanup", "wal", "vacuum", "attachments", "orphan", "worktree", "target", "cache", "space", "temp"],
   },
 
   // Usage
