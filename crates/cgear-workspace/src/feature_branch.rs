@@ -132,6 +132,7 @@ pub(crate) fn checkout(
     }
     args.push("--");
     vcs::run_git_stdout(root, &args)?;
+    vcs::invalidate_vcs_cache(root);
     ensure!(
         vcs::current_branch(root).as_deref() == Some(&name) && vcs::current_head(root) == head,
         "Checkout changed after creating {name}. Review the new branch before continuing."

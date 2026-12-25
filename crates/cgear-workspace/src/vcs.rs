@@ -106,6 +106,9 @@ pub(crate) fn git_succeeds(cwd: &Path, args: &[&str]) -> bool {
 }
 
 pub(crate) fn current_branch(root: &Path) -> Option<String> {
+    if let fast_refs::FastLookup::Value(branch) = fast_refs::read_current_branch(root) {
+        return branch;
+    }
     let output = run_git_output(root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok()?;
     if !output.status.success() {
         return None;
@@ -116,6 +119,9 @@ pub(crate) fn current_branch(root: &Path) -> Option<String> {
 
 /// A branch-only subscription must not enumerate files, refs or remotes.
 pub fn branch_snapshot(root: &Path) -> Option<cgear_contracts::VcsBranchSnapshot> {
+    if let fast_refs::FastLookup::Value(snap) = fast_refs::read_branch_snapshot(root) {
+        return Some(snap);
+    }
     let current = current_branch(root);
     let is_repo = if current.is_some() {
         true
@@ -131,6 +137,9 @@ pub fn branch_snapshot(root: &Path) -> Option<cgear_contracts::VcsBranchSnapshot
 }
 
 pub(crate) fn current_head(root: &Path) -> Option<String> {
+    if let fast_refs::FastLookup::Value(head) = fast_refs::read_current_head(root) {
+        return head;
+    }
     let output = run_git_output(root, &["rev-parse", "--verify", "HEAD^{commit}"]).ok()?;
     if !output.status.success() {
         return None;
@@ -139,9 +148,29 @@ pub(crate) fn current_head(root: &Path) -> Option<String> {
     if sha.is_empty() { None } else { Some(sha) }
 }
 
-fn count_ahead_of_default(root: &Path, default_branch: Option<String>, remote: &str) -> u32 {
+fn count_ahead_of_default(
+    root: &Path,
+    default_branch: Option<String>,
+    remote: &str,
+    head_commit: Option<&str>,
+    fast_repo: Option<&fast_refs::RepoSnapshot>,
+) -> u32 {
     let base = if let Some(name) = default_branch {
-        Some(format!("refs/remotes/{remote}/{name}"))
+        let full = format!("refs/remotes/{remote}/{name}");
+        if let Some(repo) = fast_repo {
+            match repo.resolve_ref_oid(&full) {
+                fast_refs::FastLookup::Value(Some(oid)) => {
+                    if head_commit == Some(oid.as_str()) {
+                        return 0;
+                    }
+                    Some(full)
+                }
+                fast_refs::FastLookup::Value(None) => return 0,
+                fast_refs::FastLookup::Fallback => Some(full),
+            }
+        } else {
+            Some(full)
+        }
     } else {
         let candidates = [
             format!("refs/remotes/{remote}/main"),
@@ -149,13 +178,45 @@ fn count_ahead_of_default(root: &Path, default_branch: Option<String>, remote: &
             "refs/heads/main".into(),
             "refs/heads/master".into(),
         ];
-        let mut args = vec!["for-each-ref", "--format=%(refname)"];
-        args.extend(candidates.iter().map(String::as_str));
-        run_git_stdout(root, &args).ok().and_then(|names| {
-            candidates
-                .into_iter()
-                .find(|name| names.lines().any(|line| line == name))
-        })
+        if let Some(repo) = fast_repo {
+            let mut found = None;
+            let mut fallback = false;
+            for candidate in &candidates {
+                match repo.resolve_ref_oid(candidate) {
+                    fast_refs::FastLookup::Value(Some(oid)) => {
+                        if head_commit == Some(oid.as_str()) {
+                            return 0;
+                        }
+                        found = Some(candidate.clone());
+                        break;
+                    }
+                    fast_refs::FastLookup::Value(None) => {}
+                    fast_refs::FastLookup::Fallback => {
+                        fallback = true;
+                        break;
+                    }
+                }
+            }
+            if !fallback {
+                found
+            } else {
+                let mut args = vec!["for-each-ref", "--format=%(refname)"];
+                args.extend(candidates.iter().map(String::as_str));
+                run_git_stdout(root, &args).ok().and_then(|names| {
+                    candidates
+                        .into_iter()
+                        .find(|name| names.lines().any(|line| line == name))
+                })
+            }
+        } else {
+            let mut args = vec!["for-each-ref", "--format=%(refname)"];
+            args.extend(candidates.iter().map(String::as_str));
+            run_git_stdout(root, &args).ok().and_then(|names| {
+                candidates
+                    .into_iter()
+                    .find(|name| names.lines().any(|line| line == name))
+            })
+        }
     };
     base.and_then(|name| {
         run_git_stdout(
@@ -174,16 +235,58 @@ fn count_ahead_of_default(root: &Path, default_branch: Option<String>, remote: &
 }
 
 /// Inspect Git status for `root_path`: branch, HEAD, upstream divergence, and change entries.
+///
+/// Uses the pure-Rust Git ref/config fast path when possible and caches the snapshot in a bounded,
+/// `inotify`-invalidated cache on Linux.
 pub fn git_status(root_path: impl AsRef<Path>) -> Result<GitStatusSnapshot> {
     let root = root_path.as_ref();
-    let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let branch = current_branch(root);
-    let head_commit = current_head(root);
+    cache::get_or_build_status(root, git_status_uncached)
+}
 
-    let remotes = list_remote_names(root);
+fn git_status_uncached(
+    root: &Path,
+    layout: Option<fast_refs::RepoLayout>,
+) -> Result<GitStatusSnapshot> {
+    let fast_repo = match layout {
+        Some(layout) => match fast_refs::read_repo_snapshot_for_layout(layout) {
+            fast_refs::FastLookup::Value(snap) => Some(snap),
+            fast_refs::FastLookup::Fallback => None,
+        },
+        None => match fast_refs::read_repo_snapshot(root) {
+            fast_refs::FastLookup::Value(Some(snap)) => Some(snap),
+            _ => None,
+        },
+    };
+
+    let (branch, head_commit) = if let Some(ref repo) = fast_repo {
+        match repo.read_head() {
+            fast_refs::FastLookup::Value(fast_refs::HeadTarget::Branch { name, oid }) => {
+                (Some(name), oid)
+            }
+            fast_refs::FastLookup::Value(fast_refs::HeadTarget::Detached) => {
+                (None, current_head(root))
+            }
+            fast_refs::FastLookup::Fallback => (current_branch(root), current_head(root)),
+        }
+    } else {
+        (current_branch(root), current_head(root))
+    };
+
+    let remotes = if let Some(ref repo) = fast_repo {
+        repo.config.remotes.clone()
+    } else {
+        list_remote_names(root)
+    };
     let has_primary_remote = !remotes.is_empty();
     let (default_branch, remote) = if has_primary_remote {
-        resolve_default_branch(root, &remotes)
+        if let Some(ref repo) = fast_repo {
+            match repo.resolve_default_branch() {
+                fast_refs::FastLookup::Value(val) => val,
+                fast_refs::FastLookup::Fallback => resolve_default_branch(root, &remotes),
+            }
+        } else {
+            resolve_default_branch(root, &remotes)
+        }
     } else {
         (None, "origin".to_owned())
     };
@@ -192,7 +295,18 @@ pub fn git_status(root_path: impl AsRef<Path>) -> Result<GitStatusSnapshot> {
             .as_deref()
             .map_or(matches!(name, "main" | "master"), |base| base == name)
     });
-    let upstream_ref = upstream_ref(root).map(|name| {
+    let upstream_full = if let Some(ref repo) = fast_repo {
+        match branch.as_deref() {
+            Some(branch_name) => match repo.resolve_upstream_ref(branch_name) {
+                fast_refs::FastLookup::Value(val) => val,
+                fast_refs::FastLookup::Fallback => upstream_ref(root),
+            },
+            None => None,
+        }
+    } else {
+        upstream_ref(root)
+    };
+    let upstream_ref = upstream_full.map(|name| {
         name.strip_prefix("refs/remotes/")
             .or_else(|| name.strip_prefix("refs/heads/"))
             .unwrap_or(&name)
@@ -201,7 +315,13 @@ pub fn git_status(root_path: impl AsRef<Path>) -> Result<GitStatusSnapshot> {
     // Keep upstream divergence distinct from commits unique to this branch.
     // Use fully qualified refs so a same-named tag cannot become the base.
     let ahead_of_default_count = if !is_default_ref && branch.is_some() && head_commit.is_some() {
-        count_ahead_of_default(root, default_branch, &remote)
+        count_ahead_of_default(
+            root,
+            default_branch,
+            &remote,
+            head_commit.as_deref(),
+            fast_repo.as_ref(),
+        )
     } else {
         0
     };
@@ -242,7 +362,7 @@ pub fn git_status(root_path: impl AsRef<Path>) -> Result<GitStatusSnapshot> {
     let entries = parse_porcelain_v1_z(&status_output.stdout);
 
     Ok(GitStatusSnapshot {
-        root_path: canonical.to_string_lossy().into_owned(),
+        root_path: root.to_string_lossy().into_owned(),
         branch,
         head_commit,
         has_primary_remote,
@@ -801,7 +921,9 @@ pub fn git_file_diff(
 /// Stage all working-tree changes (`git add -A`).
 pub fn git_stage_all(root_path: impl AsRef<Path>) -> Result<()> {
     let root = root_path.as_ref();
-    run_git_stdout(root, &["add", "-A"]).map(|_| ())
+    let result = run_git_stdout(root, &["add", "-A"]).map(|_| ());
+    cache::invalidate_vcs_cache(root);
+    result
 }
 
 /// Stage one workspace-relative file.
@@ -811,7 +933,11 @@ pub fn git_stage_file(root_path: impl AsRef<Path>, rel_path: &str) -> Result<()>
         bail!("path must name a file: {rel_path}");
     }
     let root = root_path.as_ref();
-    run_git_stdout(root, &["--literal-pathspecs", "add", "--", normalized.as_str()]).map(|_| ())
+    let result =
+        run_git_stdout(root, &["--literal-pathspecs", "add", "--", normalized.as_str()])
+            .map(|_| ());
+    cache::invalidate_vcs_cache(root);
+    result
 }
 
 /// Unstage one workspace-relative file.
@@ -821,11 +947,13 @@ pub fn git_unstage_file(root_path: impl AsRef<Path>, rel_path: &str) -> Result<(
         bail!("path must name a file: {rel_path}");
     }
     let root = root_path.as_ref();
-    if git_succeeds(root, &["rev-parse", "--verify", "--quiet", "HEAD"]) {
+    let result = if git_succeeds(root, &["rev-parse", "--verify", "--quiet", "HEAD"]) {
         run_git_stdout(root, &["--literal-pathspecs", "reset", "-q", "HEAD", "--", normalized.as_str()]).map(|_| ())
     } else {
         run_git_stdout(root, &["--literal-pathspecs", "rm", "--cached", "-q", "--", normalized.as_str()]).map(|_| ())
-    }
+    };
+    cache::invalidate_vcs_cache(root);
+    result
 }
 
 fn contains_git_metadata(dir: &Path) -> Result<bool, WorkspaceBackendError> {
@@ -943,13 +1071,8 @@ pub fn git_discard_file(
         remove_discard_target(&target)?;
     }
 
+    cache::invalidate_vcs_cache(root);
     git_status(root).map_err(|error| WorkspaceBackendError::CommandFailed(error.to_string()))
-}
-
-/// Internal branch record used for upstream-compatible ordering, shadowing, and pagination.
-struct BranchEntry {
-    info: GitBranchInfo,
-    last_commit: i64,
 }
 
 /// Fold a ref-name query the way upstream `foldRefSearchText` does: lowercase, then turn
@@ -1096,23 +1219,6 @@ fn derive_local_branch_name_from_remote_ref(remote_ref: &str) -> Option<&str> {
     }
 }
 
-fn is_origin_ref_shadowed_by_local(entry: &BranchEntry, local_names: &HashSet<String>) -> bool {
-    if !entry.info.is_remote || entry.info.remote_name.as_deref() != Some("origin") {
-        return false;
-    }
-    derive_local_branch_name_from_remote_ref(&entry.info.name)
-        .is_some_and(|local_branch| local_names.contains(local_branch))
-}
-
-fn sort_branch_entries(entries: &mut [BranchEntry]) {
-    entries.sort_by(|left, right| {
-        right
-            .last_commit
-            .cmp(&left.last_commit)
-            .then_with(|| left.info.name.cmp(&right.info.name))
-    });
-}
-
 // A detached checkout owns no branch except while Git is rebasing or
 // bisecting. Resolve its private administrative directory, including linked
 // worktrees, without interpreting the operation's start ref as a revision.
@@ -1188,8 +1294,9 @@ pub fn git_list_branches_filtered(
 /// cursor/limit pagination (`limit == 0` returns all remaining refs), and optional matching remote
 /// refs when `ref_kind == GitRefKind::Local` with a query.
 ///
-/// `refresh` only forces re-reading the local ref snapshot. Like upstream `listRefs`, it never
-/// fetches from remotes; remote-tracking updates belong to the server's remote poller/refresh flow.
+/// Uses the pure-Rust Git ref/config/worktree fast path on cold reads and caches the raw ref
+/// snapshot in a bounded, `inotify`-invalidated cache on Linux. When `refresh` is `true`, bypasses
+/// the cache and re-reads local refs without fetching from remotes.
 pub fn git_list_branches_paged(
     root: &Path,
     ref_kind: GitRefKind,
@@ -1199,41 +1306,125 @@ pub fn git_list_branches_paged(
     refresh: bool,
     include_matching_remote_refs: bool,
 ) -> Result<GitBranchesSnapshot, WorkspaceBackendError> {
-    // Every call reads live ref files, so refresh is a local-only no-op rather than a fetch.
-    let _ = refresh;
+    let raw = cache::get_or_build_branches(root, refresh, read_raw_branches)?;
+    Ok(filter_and_page_branches(
+        &raw,
+        ref_kind,
+        query,
+        cursor,
+        limit,
+        include_matching_remote_refs,
+    ))
+}
 
-    let trimmed_query = query.map(str::trim).filter(|value| !value.is_empty());
-    let query_matcher = trimmed_query.map(RefSearchMatcher::new);
-    let include_remotes = match ref_kind {
-        GitRefKind::Local => include_matching_remote_refs && query_matcher.is_some(),
-        GitRefKind::All | GitRefKind::Remote => true,
-    };
-
-    let probe_args = ["rev-parse", "--show-prefix", "--is-inside-work-tree"];
-    let probe = git_base_command(root).env("LC_ALL", "C").args(probe_args).output()
-        .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?;
-    if !probe.status.success() {
-        if stderr_trim(&probe.stderr).starts_with("fatal: not a git repository") {
-            return Ok(GitBranchesSnapshot {
+fn read_raw_branches(
+    root: &Path,
+    layout_lookup: fast_refs::FastLookup<Option<fast_refs::RepoLayout>>,
+) -> Result<cache::RawBranchesSnapshot, WorkspaceBackendError> {
+    let fast_repo = match layout_lookup {
+        fast_refs::FastLookup::Value(None) => {
+            return Ok(cache::RawBranchesSnapshot {
                 refs_revision: 0,
-                is_repo: false, has_primary_remote: false, is_at_repository_root: None,
-                current: None, branches: Vec::new(), has_more: false, next_cursor: None, total_count: 0,
+                is_repo: false,
+                has_primary_remote: false,
+                is_at_repository_root: None,
+                current: None,
+                locals: Vec::new(),
+                remotes: Vec::new(),
             });
         }
-        return Err(WorkspaceBackendError::CommandFailed(command_failure(&probe_args, &probe).to_string()));
-    }
-    let is_at_repository_root = probe.stdout.strip_suffix(b"true\n").map(|prefix| prefix == b"\n");
-    let worktrees = if ref_kind == GitRefKind::Remote {
-        HashMap::new()
+        fast_refs::FastLookup::Value(Some(layout)) => {
+            match fast_refs::read_repo_snapshot_for_layout(layout) {
+                fast_refs::FastLookup::Value(snap) => Some(snap),
+                fast_refs::FastLookup::Fallback => None,
+            }
+        }
+        fast_refs::FastLookup::Fallback => None,
+    };
+
+    let is_at_repository_root = if let Some(ref repo) = fast_repo {
+        Some(repo.layout.is_at_repository_root)
+    } else {
+        let probe_args = ["rev-parse", "--show-prefix", "--is-inside-work-tree"];
+        let probe = git_base_command(root)
+            .env("LC_ALL", "C")
+            .args(probe_args)
+            .output()
+            .map_err(|err| WorkspaceBackendError::CommandFailed(err.to_string()))?;
+        if !probe.status.success() {
+            if stderr_trim(&probe.stderr).starts_with("fatal: not a git repository") {
+                return Ok(cache::RawBranchesSnapshot {
+                    refs_revision: 0,
+                    is_repo: false,
+                    has_primary_remote: false,
+                    is_at_repository_root: None,
+                    current: None,
+                    locals: Vec::new(),
+                    remotes: Vec::new(),
+                });
+            }
+            return Err(WorkspaceBackendError::CommandFailed(
+                command_failure(&probe_args, &probe).to_string(),
+            ));
+        }
+        probe
+            .stdout
+            .strip_suffix(b"true\n")
+            .map(|prefix| prefix == b"\n")
+    };
+
+    let worktrees = if let Some(ref repo) = fast_repo {
+        match repo.list_worktrees() {
+            fast_refs::FastLookup::Value(map) => map,
+            fast_refs::FastLookup::Fallback => branch_worktrees(root)?,
+        }
     } else {
         branch_worktrees(root)?
     };
-    let remote_names_in_order = list_remote_names(root);
+    let remote_names_in_order = if let Some(ref repo) = fast_repo {
+        repo.config.remotes.clone()
+    } else {
+        list_remote_names(root)
+    };
     let mut remote_names_by_length = remote_names_in_order.clone();
     remote_names_by_length
         .sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
-    let (default_branch, default_remote_name) =
-        resolve_default_branch(root, &remote_names_in_order);
+    let (default_branch, default_remote_name) = if let Some(ref repo) = fast_repo {
+        match repo.resolve_default_branch() {
+            fast_refs::FastLookup::Value(val) => val,
+            fast_refs::FastLookup::Fallback => resolve_default_branch(root, &remote_names_in_order),
+        }
+    } else {
+        resolve_default_branch(root, &remote_names_in_order)
+    };
+
+    let current = if let Some(ref repo) = fast_repo {
+        match repo.read_head() {
+            fast_refs::FastLookup::Value(fast_refs::HeadTarget::Branch { name, .. }) => Some(name),
+            fast_refs::FastLookup::Value(fast_refs::HeadTarget::Detached) => None,
+            fast_refs::FastLookup::Fallback => current_branch(root),
+        }
+    } else {
+        current_branch(root)
+    };
+
+    // Unborn repository with zero refs needs zero `git` subprocesses.
+    if fast_repo
+        .as_ref()
+        .is_some_and(|repo| !repo.has_any_branch_or_remote_ref())
+    {
+        let refs_revision = u64::from_str_radix(&sha256_hex(&[])[..13], 16)
+            .expect("13 hex digits fit in 52 bits");
+        return Ok(cache::RawBranchesSnapshot {
+            refs_revision,
+            is_repo: true,
+            has_primary_remote: !remote_names_in_order.is_empty(),
+            is_at_repository_root,
+            current,
+            locals: Vec::new(),
+            remotes: Vec::new(),
+        });
+    }
 
     let args = [
         "for-each-ref",
@@ -1253,7 +1444,6 @@ pub fn git_list_branches_paged(
     // for local-only status, so an update need not change HEAD or ahead/behind.
     let refs_revision = u64::from_str_radix(&sha256_hex(&output.stdout)[..13], 16)
         .expect("13 hex digits fit in 52 bits");
-    let current = current_branch(root);
     let mut locals = Vec::new();
     let mut remotes = Vec::new();
     let mut seen_locals = HashSet::new();
@@ -1284,7 +1474,7 @@ pub fn git_list_branches_paged(
             if name.is_empty() || !seen_locals.insert(name.to_owned()) {
                 continue;
             }
-            locals.push(BranchEntry {
+            locals.push(cache::RawBranchEntry {
                 info: GitBranchInfo {
                     name: name.to_owned(),
                     current: current.as_deref() == Some(name),
@@ -1326,7 +1516,7 @@ pub fn git_list_branches_paged(
             };
         let is_default = default_branch.as_deref() == Some(branch_name.as_str())
             && remote_name.as_deref() == Some(default_remote_name.as_str());
-        remotes.push(BranchEntry {
+        remotes.push(cache::RawBranchEntry {
             info: GitBranchInfo {
                 name: remote_ref.to_owned(),
                 current: false,
@@ -1341,21 +1531,75 @@ pub fn git_list_branches_paged(
         });
     }
 
-    sort_branch_entries(&mut locals);
-    sort_branch_entries(&mut remotes);
+    locals.sort_by(|left, right| {
+        right
+            .last_commit
+            .cmp(&left.last_commit)
+            .then_with(|| left.info.name.cmp(&right.info.name))
+    });
+    remotes.sort_by(|left, right| {
+        right
+            .last_commit
+            .cmp(&left.last_commit)
+            .then_with(|| left.info.name.cmp(&right.info.name))
+    });
 
-    let local_names: HashSet<String> = locals.iter().map(|entry| entry.info.name.clone()).collect();
+    Ok(cache::RawBranchesSnapshot {
+        refs_revision,
+        is_repo: true,
+        has_primary_remote: !remote_names_in_order.is_empty(),
+        is_at_repository_root,
+        current,
+        locals,
+        remotes,
+    })
+}
+
+fn filter_and_page_branches(
+    raw: &cache::RawBranchesSnapshot,
+    ref_kind: GitRefKind,
+    query: Option<&str>,
+    cursor: usize,
+    limit: usize,
+    include_matching_remote_refs: bool,
+) -> GitBranchesSnapshot {
+    if !raw.is_repo {
+        return GitBranchesSnapshot {
+            refs_revision: 0,
+            is_repo: false,
+            has_primary_remote: false,
+            is_at_repository_root: None,
+            current: None,
+            branches: Vec::new(),
+            has_more: false,
+            next_cursor: None,
+            total_count: 0,
+        };
+    }
+
+    let trimmed_query = query.map(str::trim).filter(|value| !value.is_empty());
+    let query_matcher = trimmed_query.map(RefSearchMatcher::new);
+    let include_remotes = match ref_kind {
+        GitRefKind::Local => include_matching_remote_refs && query_matcher.is_some(),
+        GitRefKind::All | GitRefKind::Remote => true,
+    };
+
+    let local_names: HashSet<&str> = raw
+        .locals
+        .iter()
+        .map(|entry| entry.info.name.as_str())
+        .collect();
 
     let mut current_locals = Vec::new();
     let mut default_locals = Vec::new();
     let mut other_locals = Vec::new();
-    for entry in locals {
+    for entry in &raw.locals {
         if entry.info.current {
-            current_locals.push(entry);
+            current_locals.push(&entry.info);
         } else if entry.info.is_default {
-            default_locals.push(entry);
+            default_locals.push(&entry.info);
         } else {
-            other_locals.push(entry);
+            other_locals.push(&entry.info);
         }
     }
 
@@ -1363,25 +1607,27 @@ pub fn git_list_branches_paged(
     let mut other_remotes = Vec::new();
     if include_remotes {
         let remote_only_view = !include_matching_remote_refs && ref_kind == GitRefKind::Remote;
-        for entry in remotes {
+        for entry in &raw.remotes {
             if !include_matching_remote_refs {
-                // Mixed view hides exact local/remote name collisions; both Mixed and Remote hide
-                // origin remotes shadowed by a same-named local branch.
                 let exact_local_collision =
-                    !remote_only_view && local_names.contains(&entry.info.name);
-                if exact_local_collision || is_origin_ref_shadowed_by_local(&entry, &local_names) {
+                    !remote_only_view && local_names.contains(entry.info.name.as_str());
+                let shadowed_origin = entry.info.is_remote
+                    && entry.info.remote_name.as_deref() == Some("origin")
+                    && derive_local_branch_name_from_remote_ref(&entry.info.name)
+                        .is_some_and(|local_branch| local_names.contains(local_branch));
+                if exact_local_collision || shadowed_origin {
                     continue;
                 }
             }
             if entry.info.is_default {
-                default_remotes.push(entry);
+                default_remotes.push(&entry.info);
             } else {
-                other_remotes.push(entry);
+                other_remotes.push(&entry.info);
             }
         }
     }
 
-    let segments: Vec<Vec<BranchEntry>> = match ref_kind {
+    let segments: Vec<Vec<&GitBranchInfo>> = match ref_kind {
         GitRefKind::Local if include_remotes => {
             vec![
                 current_locals,
@@ -1402,15 +1648,14 @@ pub fn git_list_branches_paged(
         ],
     };
 
-    // Each namespace was deduplicated while reading refs. Preserve local/remote name collisions.
     let mut branches = Vec::new();
-    for entry in segments.into_iter().flatten() {
+    for info in segments.into_iter().flatten() {
         if let Some(matcher) = query_matcher.as_ref()
-            && !matcher.matches(&entry.info.name)
+            && !matcher.matches(&info.name)
         {
             continue;
         }
-        branches.push(entry.info);
+        branches.push(info.clone());
     }
 
     let total_count = branches.len();
@@ -1424,17 +1669,17 @@ pub fn git_list_branches_paged(
     let next_cursor = if has_more { Some(end) } else { None };
     let branches = branches.into_iter().skip(start).take(end - start).collect();
 
-    Ok(GitBranchesSnapshot {
-        refs_revision,
+    GitBranchesSnapshot {
+        refs_revision: raw.refs_revision,
         is_repo: true,
-        has_primary_remote: !remote_names_in_order.is_empty(),
-        is_at_repository_root,
-        current,
+        has_primary_remote: raw.has_primary_remote,
+        is_at_repository_root: raw.is_at_repository_root,
+        current: raw.current.clone(),
         branches,
         has_more,
         next_cursor,
         total_count,
-    })
+    }
 }
 
 /// Classify a Git stderr message into a structured [`GitActionErrorKind`].
@@ -1518,6 +1763,7 @@ fn validate_git_ref_arg(reference: &str, label: &str) -> Result<String> {
 pub fn git_init(root_path: impl AsRef<Path>) -> Result<GitOperationResult> {
     let root = root_path.as_ref();
     let output = run_git_output(root, &["init"])?;
+    cache::invalidate_vcs_cache(root);
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     let stderr = stderr_trim(&output.stderr);
     let ok = output.status.success();
@@ -1579,6 +1825,7 @@ pub fn git_pull(root_path: impl AsRef<Path>) -> Result<GitOperationResult> {
         });
     }
     let output = run_git_output(root, &["pull", "--no-rebase", "--no-edit"])?;
+    cache::invalidate_vcs_cache(root);
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     let stderr = stderr_trim(&output.stderr);
     let ok = output.status.success();
@@ -1676,6 +1923,7 @@ pub(crate) fn push_branch(root: &Path, set_upstream: bool, pr_head: Option<&str>
     };
     let args: Vec<&str> = owned_args.iter().map(String::as_str).collect();
     let output = run_git_output(root, &args)?;
+    cache::invalidate_vcs_cache(root);
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     let stderr = stderr_trim(&output.stderr);
     let ok = output.status.success();
@@ -1836,7 +2084,11 @@ pub fn git_diff_scoped(
 
 enum ReviewMode { Patch, Metadata { fingerprints: bool, tracked_only: bool } }
 
+mod cache;
+mod fast_refs;
 mod review_index;
+
+pub(crate) use cache::invalidate_vcs_cache;
 
 mod metadata;
 pub use metadata::{git_diff_group, git_review_file_contents};
@@ -2114,6 +2366,7 @@ pub fn git_checkout_branch(
     };
     let output = run_git_output(root, &args)
         .map_err(|error| WorkspaceBackendError::CommandFailed(error.to_string()))?;
+    cache::invalidate_vcs_cache(root);
     if !output.status.success() {
         return Err(WorkspaceBackendError::CommandFailed(
             command_failure(&args, &output).to_string(),
@@ -2180,6 +2433,7 @@ pub(crate) fn commit_with(
             .env("GIT_COMMITTER_EMAIL", "mmq@localhost");
     }
     let output = execute(&mut command).context("failed to run git commit")?;
+    cache::invalidate_vcs_cache(root);
     if !output.status.success() {
         return Err(command_failure(&["commit", "-m", message], &output));
     }
@@ -2567,6 +2821,7 @@ pub fn apply_handoff_bundle(
         }
         created_worktree = Some(worktree_path.clone());
         created_branch = Some(branch.clone());
+        cache::invalidate_vcs_cache(target_repo);
 
         if let Some(patch) = bundle.dirty_patch.as_deref().filter(|patch| !patch.trim().is_empty()) {
             if patch.len() as u64 > MAX_HANDOFF_BUNDLE_BYTES {

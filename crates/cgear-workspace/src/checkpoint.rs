@@ -1300,6 +1300,7 @@ fn restore_tree(root: &Path, tree_sha: &str, cleanup: &[PathBuf]) -> Result<()> 
             tree_sha,
         ],
     )?;
+    crate::vcs::invalidate_vcs_cache(root);
     if !output.status.success() {
         bail!(
             "git read-tree failed: {}",
