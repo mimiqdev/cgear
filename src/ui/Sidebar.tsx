@@ -117,6 +117,7 @@ import {
 } from "./sidebarListRows";
 import {
   getVisibleUnifiedEntries,
+  isSubagentChildThread,
   loadSettledShelfExpanded,
   partitionSidebarThreadSections,
   saveSettledShelfExpanded,
@@ -645,12 +646,14 @@ export function Sidebar(props: SidebarProps) {
       ? projectIdentityKey(scoped.environmentId, scoped.project.id)
       : null;
   });
-  const activeThreadKey = computed<string | null>(() => {
+  const activeSubagentThreadKey = computed<string | null>(() => {
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
-    return envId !== null && threadId !== null
-      ? threadIdentityKey(envId, threadId)
-      : null;
+    if (envId === null || threadId === null) return null;
+    const entry = entries().find((item) => item.environmentId === envId);
+    const thread = entry?.store.threads().find((item) => item.id === threadId);
+    if (thread === undefined || !isSubagentChildThread(thread)) return null;
+    return threadIdentityKey(envId, threadId);
   });
   const showProjectBadge = computed(() => effectiveScopedProject() === null);
   const unifiedSnoozedExpanded = computed(
@@ -679,7 +682,7 @@ export function Sidebar(props: SidebarProps) {
       scopedProjectKey: scopedProjectKey(),
       searchQuery: searchQuery(),
       threadFilter: threadFilter(),
-      activeThreadKey: activeThreadKey(),
+      activeThreadKey: activeSubagentThreadKey(),
       settledVisibleCount: settledVisibleCount(),
     }),
   );

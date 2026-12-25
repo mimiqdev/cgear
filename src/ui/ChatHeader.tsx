@@ -1,7 +1,7 @@
 import { scriptPreviewRequest, type ScriptPreviewRequest } from "./previewTarget";
 import { prCiColorClass, prCiSummary } from "./PullRequestPanel";
 import type { JSX, PressEvent } from "nsh";
-import { cleanup, computed, effect, lifecycle, setColorScheme, signal, Text, untracked, View } from "nsh";
+import { batch, cleanup, computed, effect, lifecycle, setColorScheme, signal, Text, untracked, View } from "nsh";
 import { Input, TitleBar } from "nsh/base";
 import { isAvailable as isDesktopAvailable } from "nsh/desktop";
 import {
@@ -454,23 +454,33 @@ export function ChatHeader(props: ChatHeaderProps) {
     const scope = JSON.stringify([envId, threadId]);
     if (scope !== lastThreadScope) {
       lastThreadScope = scope;
-      menuOpen.set(false);
-      scriptsMenuOpen.set(false);
       clearTitleClickTimer();
       clearScriptNoticeTimer();
-      scriptNotice.set(null);
       renameDismissed = false;
-      editingTitle.set(false);
-      titleDraft.set("");
-      actionError.set(null);
       adoptGeneration += 1;
-      adoptConfirming.set(false);
-      adoptBusy.set(false);
-      adoptError.set(null);
-      resetPrUiState();
-      resetMergeForkState();
+      batch(() => {
+        if (untracked(menuOpen)) menuOpen.set(false);
+        if (untracked(scriptsMenuOpen)) scriptsMenuOpen.set(false);
+        if (untracked(scriptNotice) !== null) scriptNotice.set(null);
+        if (untracked(editingTitle)) editingTitle.set(false);
+        if (untracked(titleDraft) !== "") titleDraft.set("");
+        if (untracked(actionError) !== null) actionError.set(null);
+        if (untracked(adoptConfirming)) adoptConfirming.set(false);
+        if (untracked(adoptBusy)) adoptBusy.set(false);
+        if (untracked(adoptError) !== null) adoptError.set(null);
+        resetPrUiState();
+        resetMergeForkState();
+      });
       if (envId !== null && threadId !== null) {
-        void refreshPullRequest(false);
+        const timer = setTimeout(() => {
+          if (
+            props.registry.activeEnvironmentId() === envId &&
+            props.registry.activeThreadId() === threadId
+          ) {
+            void refreshPullRequest(false);
+          }
+        }, 0);
+        cleanup(() => clearTimeout(timer));
       }
     }
   });
@@ -561,27 +571,36 @@ export function ChatHeader(props: ChatHeaderProps) {
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
     const mine = ++scriptsGeneration;
-    projectScripts.set([]);
-    scriptWarnings.set([]);
-    scriptsRevision.set("");
-    worktreeSetup.set(null);
-    retryingSetup.set(false);
-    scriptsLoading.set(true);
-    scriptsBusy.set(false);
+    batch(() => {
+      if (untracked(projectScripts).length > 0) projectScripts.set([]);
+      if (untracked(scriptWarnings).length > 0) scriptWarnings.set([]);
+      if (untracked(scriptsRevision) !== "") scriptsRevision.set("");
+      if (untracked(worktreeSetup) !== null) worktreeSetup.set(null);
+      if (untracked(retryingSetup)) retryingSetup.set(false);
+      if (untracked(scriptsBusy)) scriptsBusy.set(false);
+      const nextLoading = envId !== null && threadId !== null;
+      if (untracked(scriptsLoading) !== nextLoading) scriptsLoading.set(nextLoading);
+    });
     if (envId === null || threadId === null) {
-      scriptsLoading.set(false);
       return;
     }
-    void props.registry.listProjectScripts(envId, threadId).then(snapshot => {
+    const timer = setTimeout(() => {
       if (mine !== scriptsGeneration) return;
-      applyScriptsSnapshot(snapshot);
-      scriptsLoading.set(false);
-    }).catch(() => {
-      if (mine === scriptsGeneration) {
-        scriptWarnings.set(["Unable to load project scripts."]);
-        scriptsLoading.set(false);
-      }
-    });
+      void props.registry.listProjectScripts(envId, threadId).then(snapshot => {
+        if (mine !== scriptsGeneration) return;
+        batch(() => {
+          applyScriptsSnapshot(snapshot);
+        });
+      }).catch(() => {
+        if (mine === scriptsGeneration) {
+          batch(() => {
+            scriptWarnings.set(["Unable to load project scripts."]);
+            scriptsLoading.set(false);
+          });
+        }
+      });
+    }, 0);
+    cleanup(() => clearTimeout(timer));
   });
 
   const setupFailed = computed(() =>

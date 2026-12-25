@@ -4,7 +4,7 @@ import { fileReadExcerpt } from "./fileReadExcerpt";
 import { SecretRequestCard } from "./SecretRequestCard";
 import type { SecretRequestItem } from "./secretRequest";
 import type { Accessor, Bounds, ListRef, Modifiers, ScrollEvent, ScrollRef, ViewRef, ViewToken } from "nsh";
-import { cleanup, computed, effect, Image, keymap, List, Scroll, signal, Text, View } from "nsh";
+import { batch, cleanup, computed, effect, Image, keymap, List, Scroll, signal, Text, untracked, View } from "nsh";
 import {
   Dialog,
   TextView,
@@ -1803,31 +1803,8 @@ export function Timeline(props: TimelineProps) {
     if (context !== lastContext) {
       lastContext = context;
       lastScrolledListContext = null;
-      stickToBottom.set(true);
-      loadingEarlier.set(false);
-      loadEarlierError.set(null);
-      forkError.set(null);
-      forkingRunId.set(null);
-      searchOpen.set(false);
-      searchQuery.set("");
-      activeMatchIndex.set(0);
-      selectionQuote.set(null);
       toolbarPointerInside = false;
-      toolbarSelection.set(null);
-      citationHighlight.set(null);
-      citationNotice.set(null);
-      expandedWorkGroups.set({});
-      expandedDelegationNotifications.set({});
-      highlightedItemId.set(null);
-      minimapVisibleStart.set(null);
-      minimapVisibleEnd.set(null);
-      minimapCurrentIndex.set(null);
-      minimapAtEnd.set(true);
       minimapConsumedEscape = false;
-      previewMedia.set(null);
-      quickPreviewFile.set(null);
-      htmlPreview.set(null);
-      activeCitationExpand.set(null);
       if (escapePreviewTimer !== null) {
         clearTimeout(escapePreviewTimer);
         escapePreviewTimer = null;
@@ -1845,7 +1822,36 @@ export function Timeline(props: TimelineProps) {
       lastCitationKey = null;
       lastCitationCursorId = null;
       lastScrolledSearchKey = null;
-      readyContext.set(context);
+      batch(() => {
+        if (!untracked(stickToBottom)) stickToBottom.set(true);
+        if (untracked(loadingEarlier)) loadingEarlier.set(false);
+        if (untracked(loadEarlierError) !== null) loadEarlierError.set(null);
+        if (untracked(forkError) !== null) forkError.set(null);
+        if (untracked(forkingRunId) !== null) forkingRunId.set(null);
+        if (untracked(searchOpen)) searchOpen.set(false);
+        if (untracked(searchQuery) !== "") searchQuery.set("");
+        if (untracked(activeMatchIndex) !== 0) activeMatchIndex.set(0);
+        if (untracked(selectionQuote) !== null) selectionQuote.set(null);
+        if (untracked(toolbarSelection) !== null) toolbarSelection.set(null);
+        if (untracked(citationHighlight) !== null) citationHighlight.set(null);
+        if (untracked(citationNotice) !== null) citationNotice.set(null);
+        if (Object.keys(untracked(expandedWorkGroups)).length > 0) {
+          expandedWorkGroups.set({});
+        }
+        if (Object.keys(untracked(expandedDelegationNotifications)).length > 0) {
+          expandedDelegationNotifications.set({});
+        }
+        if (untracked(highlightedItemId) !== null) highlightedItemId.set(null);
+        if (untracked(minimapVisibleStart) !== null) minimapVisibleStart.set(null);
+        if (untracked(minimapVisibleEnd) !== null) minimapVisibleEnd.set(null);
+        if (untracked(minimapCurrentIndex) !== null) minimapCurrentIndex.set(null);
+        if (!untracked(minimapAtEnd)) minimapAtEnd.set(true);
+        if (untracked(previewMedia) !== null) previewMedia.set(null);
+        if (untracked(quickPreviewFile) !== null) quickPreviewFile.set(null);
+        if (untracked(htmlPreview) !== null) htmlPreview.set(null);
+        if (untracked(activeCitationExpand) !== null) activeCitationExpand.set(null);
+        readyContext.set(context);
+      });
     }
   });
 
@@ -1871,19 +1877,24 @@ export function Timeline(props: TimelineProps) {
     const turns = minimapItems();
     const total = items().length;
     if (turns.length === 0 || total === 0) {
-      minimapVisibleStart.set(null);
-      minimapVisibleEnd.set(null);
-      minimapCurrentIndex.set(null);
-      minimapAtEnd.set(true);
+      batch(() => {
+        if (untracked(minimapVisibleStart) !== null) minimapVisibleStart.set(null);
+        if (untracked(minimapVisibleEnd) !== null) minimapVisibleEnd.set(null);
+        if (untracked(minimapCurrentIndex) !== null) minimapCurrentIndex.set(null);
+        if (!untracked(minimapAtEnd)) minimapAtEnd.set(true);
+      });
       return;
     }
     if (stickToBottom()) {
-      minimapAtEnd.set(true);
-      minimapCurrentIndex.set(turns.length - 1);
-      if (minimapVisibleEnd() === null) {
-        minimapVisibleStart.set(Math.max(0, total - 1));
-        minimapVisibleEnd.set(total - 1);
-      }
+      const targetIndex = turns.length - 1;
+      batch(() => {
+        if (!untracked(minimapAtEnd)) minimapAtEnd.set(true);
+        if (untracked(minimapCurrentIndex) !== targetIndex) minimapCurrentIndex.set(targetIndex);
+        if (untracked(minimapVisibleEnd) === null) {
+          minimapVisibleStart.set(Math.max(0, total - 1));
+          minimapVisibleEnd.set(total - 1);
+        }
+      });
       return;
     }
     const current = minimapCurrentIndex();
