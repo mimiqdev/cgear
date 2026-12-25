@@ -2430,3 +2430,45 @@ export interface ImportAgentSessionsResponse {
   imported: ImportedAgentSessionEntry[];
   skipped: SkippedAgentSessionEntry[];
 }
+
+// --- host resource telemetry & pressure ---
+
+export type HostPressureLevel = "calm" | "elevated" | "severe";
+
+export type HostPressureKind = "cpu" | "memory" | "disk";
+
+export interface HostPressure {
+  level: HostPressureLevel;
+  kinds: HostPressureKind[];
+  summary: string | null;
+  sampledAt: string;
+}
+
+export interface HostDiskMetrics {
+  mountPath: string;
+  totalBytes: number;
+  availableBytes: number;
+  usedBytes: number;
+  usedPercent: number;
+}
+
+export interface HostResourceSample {
+  sampledAt: string;
+  cpuPercent: number;
+  cpuCores: number;
+  loadAvg1m: number;
+  loadAvg5m: number;
+  loadAvg15m: number;
+  memoryTotalBytes: number;
+  memoryUsedBytes: number;
+  memoryAvailableBytes: number;
+  memoryUsedPercent: number;
+  disk: HostDiskMetrics;
+  activeRuns: number;
+  pressure: HostPressure;
+}
+
+export interface HostResourcesResponse {
+  current: HostResourceSample;
+  history: HostResourceSample[];
+}

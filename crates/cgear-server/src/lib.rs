@@ -17,6 +17,7 @@ pub mod peer_http;
 pub mod pr_watcher;
 pub mod preview_browser;
 pub mod provider_config;
+pub mod resource_telemetry;
 pub mod scheduler;
 pub mod secret_requests;
 mod settle_scripts;
@@ -47,6 +48,11 @@ pub use pr_watcher::{
 pub use provider_config::{
     AntigravityLaunchSpec, CodexLaunchSpec, ConfiguredProviderRebuilder, PiLaunchSpec,
     ProviderLaunchSpec,
+};
+pub use resource_telemetry::{
+    MAX_HISTORY_SAMPLES, ResourceTelemetrySampler, ResourceTelemetryStore, SAMPLE_INTERVAL,
+    compute_cpu_percent, evaluate_host_pressure, parse_proc_loadavg, parse_proc_meminfo,
+    parse_proc_stat_cpu, sample_disk_metrics,
 };
 pub use scheduler::TaskScheduler;
 pub use secret_requests::SecretRequestManager;
@@ -83,6 +89,11 @@ where
         state.pr_watcher.clone(),
         state.keep_awake_notify.clone(),
     );
+    let telemetry_sampler = ResourceTelemetrySampler::start(
+        state.resource_telemetry.clone(),
+        state.orchestrator.clone(),
+        state.telemetry_data_dir(),
+    );
     state.preview_browser.start_idle_reaper();
     let preview_browser = state.preview_browser.clone();
     let recovery = handoff::recover_handoffs(state.clone());
@@ -92,6 +103,7 @@ where
         _ = recovery => unreachable!("handoff recovery loop terminated"),
     };
     preview_browser.shutdown().await;
+    telemetry_sampler.shutdown().await;
     keep_awake.shutdown().await;
     pr_watcher.shutdown().await;
     scheduler.shutdown().await;

@@ -506,3 +506,65 @@ pub struct ImportAgentSessionsResponse {
     pub imported: Vec<ImportedAgentSessionEntry>,
     pub skipped: Vec<SkippedAgentSessionEntry>,
 }
+
+/// Host resource pressure severity level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HostPressureLevel {
+    Calm,
+    Elevated,
+    Severe,
+}
+
+/// Host resource dimension contributing to pressure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HostPressureKind {
+    Cpu,
+    Memory,
+    Disk,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostPressure {
+    pub level: HostPressureLevel,
+    pub kinds: Vec<HostPressureKind>,
+    pub summary: Option<String>,
+    pub sampled_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostDiskMetrics {
+    pub mount_path: String,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub used_bytes: u64,
+    pub used_percent: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostResourceSample {
+    pub sampled_at: String,
+    pub cpu_percent: f64,
+    pub cpu_cores: u32,
+    pub load_avg_1m: f64,
+    pub load_avg_5m: f64,
+    pub load_avg_15m: f64,
+    pub memory_total_bytes: u64,
+    pub memory_used_bytes: u64,
+    pub memory_available_bytes: u64,
+    pub memory_used_percent: f64,
+    pub disk: HostDiskMetrics,
+    pub active_runs: u32,
+    pub pressure: HostPressure,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostResourcesResponse {
+    pub current: HostResourceSample,
+    pub history: Vec<HostResourceSample>,
+}
