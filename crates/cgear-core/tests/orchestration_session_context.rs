@@ -341,11 +341,18 @@ async fn developer_instructions_parent_child_and_custom_settings() {
     assert!(parent_text.ends_with("</cgear_instructions>"));
     assert!(parent_text.contains("orchestrator_capabilities"));
     assert!(parent_text.contains("Do NOT poll `task_status`"));
+    assert!(parent_text.contains("watch_pull_request"));
+    assert!(parent_text.contains("unwatch_pull_request"));
+    assert!(parent_text.contains("request_secret"));
+    assert!(parent_text.contains("preview_*"));
+    assert!(parent_text.contains("cgear_mcp_server_update"));
     assert!(parent_text.contains("Always prefer Rust."));
 
     let child_text = build_orchestration_instructions(true, Some("Child custom rule."));
     assert!(child_text.contains("delegated child agent"));
     assert!(!child_text.contains("delegate_task"));
+    assert!(!child_text.contains("watch_pull_request"));
+    assert!(child_text.contains("request_secret"));
     assert!(child_text.contains("Child custom rule."));
 
     let orch = make_orchestrator();

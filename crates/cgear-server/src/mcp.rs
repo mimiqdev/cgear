@@ -4122,7 +4122,7 @@ pub fn all_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "tool_search",
-            "description": "Find deferred orchestration tools by name or purpose within the response size budget. Pass a targeted query to see a tool's full inputSchema; then invoke it with `tool_call`.",
+            "description": "Find deferred orchestration tools by name or purpose within the response size budget. Searchable domains: PR/CI (`watch_pull_request`, `unwatch_pull_request`, `ci_logs`, `ci_rerun`, `pull_request_*`), issues (`link_issue`, `unlink_issue`, `issue_read`, `issue_list`, `issue_comment`), browser preview (`preview_*`), secrets (`request_secret`), MCP config (`cgear_mcp_server_update`), threads/projects (`cgear_thread_*`, `cgear_project_*`, `cgear_pending_request_*`), `task_cancel`, `schedule_task`, and `html_preview`. Pass a targeted query to see a tool's full inputSchema; then invoke it with `tool_call`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
