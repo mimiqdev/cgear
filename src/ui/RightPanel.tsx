@@ -69,6 +69,7 @@ import {
 import { TerminalTab } from "./TerminalTab";
 import { PreviewPanel } from "./PreviewPanel";
 import { PullRequestPanel } from "./PullRequestPanel";
+import { IssueDetailPanel, type RequestedIssueTarget } from "./IssueDetailPanel";
 import {
   createRightPanelSessionCache,
   DEFAULT_BUILT_IN_SURFACE,
@@ -120,6 +121,8 @@ export interface RightPanelProps {
   onAddSideChatToParent?: (thread: ThreadShell) => void;
   requestedPullRequest?: RequestedPullRequest | null;
   onClearRequestedPullRequest?: () => void;
+  requestedIssue?: RequestedIssueTarget | null;
+  onClearRequestedIssue?: () => void;
   requestedChanges?: { nonce: number } | null;
   onClearRequestedChanges?: () => void;
   onCreatePullRequest?: () => void;
@@ -173,6 +176,8 @@ function surfaceIcon(kind: RightPanelSurface["kind"]): IconName {
       return "server";
     case "pull-request":
       return "gitPullRequest";
+    case "issue":
+      return "circleDot";
   }
 }
 
@@ -185,6 +190,7 @@ function surfaceTestId(surface: RightPanelSurface): string {
     case "preview":
     case "peers":
     case "pull-request":
+    case "issue":
       return `inspector-tab-${surface.kind}`;
     case "thread":
       return `inspector-tab-thread-${surface.threadId}`;
@@ -307,6 +313,7 @@ export function RightPanel(props: RightPanelProps) {
     readonly url?: string;
     readonly nonce: number;
   } | null>(null);
+  const requestedIssueTarget = signal<RequestedIssueTarget | null>(null);
   effect(() => {
     const key = contextKey();
     if (key !== loadedKey) {
@@ -314,6 +321,7 @@ export function RightPanel(props: RightPanelProps) {
       loadedKey = key;
       changedFileCount.set(0);
       requestedPrTarget.set(null);
+      requestedIssueTarget.set(null);
       hoveredTabId.set(null);
       focusedTabId.set(null);
       clearSelections();
@@ -445,6 +453,12 @@ export function RightPanel(props: RightPanelProps) {
       case "pull-request": {
         const pr = activePullRequest();
         return pr !== null ? `PR #${pr.number}` : "Pull Request";
+      }
+      case "issue": {
+        const target = requestedIssueTarget();
+        if (target !== null) return `#${target.number}`;
+        const first = store()?.threads().find((candidate) => candidate.id === threadId())?.issues?.[0];
+        return first !== undefined ? first.displayKey || `#${first.number}` : "Issue";
       }
       case "thread": {
         const thread = findThreadById(surface.threadId);
@@ -984,6 +998,17 @@ export function RightPanel(props: RightPanelProps) {
   });
 
   effect(() => {
+    const requested = props.requestedIssue ?? null;
+    if (requested !== null) {
+      untracked(() => {
+        requestedIssueTarget.set(requested);
+        openOrActivateSurface({ id: "issue", kind: "issue" });
+        props.onClearRequestedIssue?.();
+      });
+    }
+  });
+
+  effect(() => {
     const requested = props.requestedChanges ?? null;
     if (requested !== null) {
       untracked(() => {
@@ -1012,6 +1037,7 @@ export function RightPanel(props: RightPanelProps) {
     { surface: { id: "preview", kind: "preview" }, label: "Preview", icon: "monitor" },
     { surface: { id: "peers", kind: "peers" }, label: "Peers", icon: "server" },
     { surface: { id: "pull-request", kind: "pull-request" }, label: "Pull Request", icon: "gitPullRequest" },
+    { surface: { id: "issue", kind: "issue" }, label: "Issue", icon: "circleDot" },
   ];
   const subagentAddChoices = computed<{ surface: RightPanelSurface; label: string; icon: IconName }[]>(() =>
     subagentSummary()
@@ -1649,6 +1675,33 @@ export function RightPanel(props: RightPanelProps) {
               onCreatePullRequest={props.onCreatePullRequest}
               targetPullRequest={requestedPrTarget()}
               onClearTargetPullRequest={() => requestedPrTarget.set(null)}
+            />
+          </If>
+          <If when={activeSurface().kind === "issue"}>
+            <IssueDetailPanel
+              registry={props.registry}
+              targetIssue={requestedIssueTarget()}
+              onSelectIssue={(link) =>
+                requestedIssueTarget.set({
+                  number: link.number,
+                  host: link.host,
+                  repository: link.repository,
+                  url: link.url,
+                  title: link.title,
+                  nonce: Date.now(),
+                })
+              }
+              onUnlinked={(removed) => {
+                const cur = requestedIssueTarget();
+                if (
+                  cur &&
+                  cur.number === removed.number &&
+                  (!cur.host || cur.host.toLowerCase() === removed.host.toLowerCase()) &&
+                  (!cur.repository || cur.repository.toLowerCase() === removed.repository.toLowerCase())
+                ) {
+                  requestedIssueTarget.set(null);
+                }
+              }}
             />
           </If>
           <If when={activeThreadSurfaceId()}>

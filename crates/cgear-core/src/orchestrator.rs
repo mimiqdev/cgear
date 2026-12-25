@@ -296,6 +296,63 @@ impl Orchestrator {
         ProjectionStore::get_thread_shell(db.connection(), thread_id)
     }
 
+    /// Idempotently links an issue to a thread and broadcasts `ThreadUpdated`.
+    pub fn link_thread_issue(
+        &self,
+        link: &cgear_contracts::ThreadIssueLink,
+    ) -> Result<(cgear_contracts::ThreadIssueLink, bool)> {
+        let mut outcome: Option<(cgear_contracts::ThreadIssueLink, bool)> = None;
+        self.sink.write_internal_with(|tx| {
+            let (saved, already_linked) = ProjectionStore::link_thread_issue(tx, link)?;
+            let mut events = Vec::new();
+            if let Some(shell) = ProjectionStore::get_thread_shell(tx, &link.thread_id)? {
+                events.push(thread_event(
+                    &link.thread_id,
+                    OrchestrationEvent::ThreadUpdated { thread: shell },
+                ));
+            }
+            outcome = Some((saved, already_linked));
+            Ok(InternalWrite {
+                command_id: None,
+                events,
+                effects: Vec::new(),
+                notifications: Vec::new(),
+            })
+        })?;
+        outcome.context("link_thread_issue outcome missing")
+    }
+
+    /// Unlinks an issue from a thread and broadcasts `ThreadUpdated` if removed.
+    pub fn unlink_thread_issue(
+        &self,
+        thread_id: &ThreadId,
+        host: &str,
+        repository: &str,
+        number: u64,
+    ) -> Result<bool> {
+        let mut was_linked = false;
+        self.sink.write_internal_with(|tx| {
+            let removed = ProjectionStore::unlink_thread_issue(tx, thread_id, host, repository, number)?;
+            was_linked = removed;
+            let mut events = Vec::new();
+            if removed
+                && let Some(shell) = ProjectionStore::get_thread_shell(tx, thread_id)?
+            {
+                events.push(thread_event(
+                    thread_id,
+                    OrchestrationEvent::ThreadUpdated { thread: shell },
+                ));
+            }
+            Ok(InternalWrite {
+                command_id: None,
+                events,
+                effects: Vec::new(),
+                notifications: Vec::new(),
+            })
+        })?;
+        Ok(was_linked)
+    }
+
     pub fn get_thread_detail(&self, thread_id: &ThreadId) -> Result<Option<ThreadDetail>> {
         let db = self.db.lock().expect("database mutex poisoned");
         ProjectionStore::get_thread_detail(db.connection(), thread_id)
@@ -1964,6 +2021,7 @@ impl Orchestrator {
                     side_chat: false,
                     queue_held: false,
                     limit_recovery: None,
+                    issues: Vec::new(),
                 };
 
                 // Insert thread row before handoff and turn items for FK constraints.
@@ -5742,6 +5800,7 @@ fn build_command(
                 side_chat: false,
                 queue_held: false,
                 limit_recovery: None,
+                issues: Vec::new(),
             };
 
             let mut events = vec![thread_event(
@@ -6062,6 +6121,7 @@ fn build_command(
                 side_chat,
                 queue_held: false,
                 limit_recovery: None,
+                issues: Vec::new(),
             };
 
             let mut events = vec![thread_event(
@@ -9468,6 +9528,7 @@ fn build_command(
                 side_chat: false,
                 queue_held: false,
                 limit_recovery: None,
+                issues: Vec::new(),
             };
             let child_run = RunRecord {
                 id: child_run_id.clone(),

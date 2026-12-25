@@ -2,14 +2,15 @@ use anyhow::{Context, Result};
 use cgear_contracts::{
     Actor, AggregateKind, ChatAttachment, CheckpointRecord, CheckpointStatus, CommandId,
     CommandReceipt, CommandReceiptStatus, CreationSource, DelegatedTaskId, DelegatedTaskRecord,
-    DelegatedTaskWorkState, DelegatedWakePolicy, EffectLane, EnvironmentId, InteractionMode,
-    IsoDateTime, LimitRecoveryState, LinkOrigin, ModelSelection, OrchestrationEvent, OutboxEffect, ProjectId,
-    ProjectShell, ProviderDriverKind, ProviderInstanceId, PullRequestInfo, PullRequestLinkSource,
-    PullRequestState, RequestId, RunId, RunRecord, RunStatus, RuntimeMode, RuntimeRequest,
-    SessionId, ThreadGroup, ThreadHandoffRecord, ThreadId, ThreadItemsPage, ThreadLineage,
-    ThreadPullRequestLink, ThreadPullRequestWatch, ThreadRelationship, ThreadSearchResult,
-    ThreadShell, ThreadStatus, TokenUsage, TurnItem, TurnItemId, UsageDailyBucket,
-    UsageModelBucket, UsageProjectBucket, UsageSummaryResponse, UsageTotals, WorkspaceBinding,
+    DelegatedTaskWorkState, DelegatedWakePolicy, EffectLane, EnvironmentId, ForgeKind,
+    InteractionMode, IsoDateTime, IssueLinkSource, IssueState, LimitRecoveryState, LinkOrigin,
+    ModelSelection, OrchestrationEvent, OutboxEffect, ProjectId, ProjectShell, ProviderDriverKind,
+    ProviderInstanceId, PullRequestInfo, PullRequestLinkSource, PullRequestState, RequestId, RunId,
+    RunRecord, RunStatus, RuntimeMode, RuntimeRequest, SessionId, ThreadGroup, ThreadHandoffRecord,
+    ThreadId, ThreadIssueLink, ThreadItemsPage, ThreadLineage, ThreadPullRequestLink,
+    ThreadPullRequestWatch, ThreadRelationship, ThreadSearchResult, ThreadShell, ThreadStatus,
+    TokenUsage, TurnItem, TurnItemId, UsageDailyBucket, UsageModelBucket, UsageProjectBucket,
+    UsageSummaryResponse, UsageTotals, WorkspaceBinding,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Serialize;
@@ -406,6 +407,7 @@ impl ProjectionStore {
         for row in rows {
             out.push(row?);
         }
+        Self::hydrate_thread_issues(conn, &mut out)?;
         Ok(out)
     }
 
@@ -425,8 +427,9 @@ impl ProjectionStore {
         conn: &Connection,
         thread_id: &ThreadId,
     ) -> Result<Option<ThreadShell>> {
-        conn.query_row(
-            "SELECT id, project_id, title, created_by, creation_source, provider_instance_id,
+        let Some(mut shell) = conn
+            .query_row(
+                "SELECT id, project_id, title, created_by, creation_source, provider_instance_id,
                     model_selection_json, runtime_mode, interaction_mode,
                     parent_thread_id, relationship_to_parent, root_thread_id,
                     status, active_run_id, latest_run_id, active_provider_thread_id,
@@ -437,11 +440,16 @@ impl ProjectionStore {
                     snoozed_until, last_visited_at, unread_override, tags_json, group_json, side_chat,
                     side_chat_context_thread_id
              FROM threads LEFT JOIN thread_settlements ON thread_settlements.thread_id = threads.id WHERE id = ?1",
-            [thread_id.as_str()],
-            map_thread_row,
-        )
-        .optional()
-        .context("failed to query thread shell")
+                [thread_id.as_str()],
+                map_thread_row,
+            )
+            .optional()
+            .context("failed to query thread shell")?
+        else {
+            return Ok(None);
+        };
+        shell.issues = Self::list_thread_issues(conn, &shell.id)?;
+        Ok(Some(shell))
     }
 
     pub fn list_threads_with_limit_recovery(conn: &Connection) -> Result<Vec<ThreadShell>> {
@@ -465,6 +473,7 @@ impl ProjectionStore {
         for row in rows {
             out.push(row?);
         }
+        Self::hydrate_thread_issues(conn, &mut out)?;
         Ok(out)
     }
 
@@ -2519,6 +2528,183 @@ impl ProjectionStore {
             .collect())
     }
 
+    pub fn list_thread_issues(
+        conn: &Connection,
+        thread_id: &ThreadId,
+    ) -> Result<Vec<ThreadIssueLink>> {
+        let mut stmt = conn.prepare(
+            "SELECT thread_id, forge, host, repository, number, url, display_key,
+                    title, state, source, linked_at
+             FROM thread_issues
+             WHERE thread_id = ?1
+             ORDER BY linked_at DESC, host ASC, repository ASC, number ASC",
+        )?;
+        let rows = stmt
+            .query_map([thread_id.as_str()], map_thread_issue_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_thread_issue(
+        conn: &Connection,
+        thread_id: &ThreadId,
+        host: &str,
+        repository: &str,
+        number: u64,
+    ) -> Result<Option<ThreadIssueLink>> {
+        let host_norm = host.trim().to_ascii_lowercase();
+        let repo_norm = repository.trim();
+        let row = conn
+            .query_row(
+                "SELECT thread_id, forge, host, repository, number, url, display_key,
+                        title, state, source, linked_at
+                 FROM thread_issues
+                 WHERE thread_id = ?1
+                   AND lower(host) = ?2
+                   AND lower(repository) = lower(?3)
+                   AND number = ?4",
+                params![thread_id.as_str(), host_norm, repo_norm, number as i64],
+                map_thread_issue_row,
+            )
+            .optional()
+            .context("failed to query thread issue link")?;
+        Ok(row)
+    }
+
+    /// Idempotently links an issue to a thread. Returns `(link, already_linked)`.
+    /// When already linked, refreshes canonical metadata (`url`, `display_key`, `title`, `state`)
+    /// while preserving the original `source` and `linked_at`.
+    pub fn link_thread_issue(
+        conn: &Connection,
+        link: &ThreadIssueLink,
+    ) -> Result<(ThreadIssueLink, bool)> {
+        let host_norm = link.host.trim().to_ascii_lowercase();
+        let repo_norm = link.repository.trim();
+        let forge_str = enum_to_str(&link.forge)?;
+
+        if let Some(existing) =
+            Self::get_thread_issue(conn, &link.thread_id, &host_norm, repo_norm, link.number)?
+        {
+            conn.execute(
+                "UPDATE thread_issues
+                 SET forge = ?5,
+                     url = ?6,
+                     display_key = ?7,
+                     title = ?8,
+                     state = ?9
+                 WHERE thread_id = ?1
+                   AND host = ?2
+                   AND repository = ?3
+                   AND number = ?4",
+                params![
+                    link.thread_id.as_str(),
+                    existing.host,
+                    existing.repository,
+                    link.number as i64,
+                    forge_str,
+                    link.url.trim(),
+                    link.display_key.trim(),
+                    link.title.trim(),
+                    link.state.as_str(),
+                ],
+            )?;
+            let updated = Self::get_thread_issue(
+                conn,
+                &link.thread_id,
+                &existing.host,
+                &existing.repository,
+                link.number,
+            )?
+            .context("updated thread_issues row missing")?;
+            return Ok((updated, true));
+        }
+
+        conn.execute(
+            "INSERT INTO thread_issues (
+                thread_id, forge, host, repository, number, url, display_key,
+                title, state, source, linked_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                link.thread_id.as_str(),
+                forge_str,
+                host_norm,
+                repo_norm,
+                link.number as i64,
+                link.url.trim(),
+                link.display_key.trim(),
+                link.title.trim(),
+                link.state.as_str(),
+                link.source.as_str(),
+                link.linked_at.as_str(),
+            ],
+        )?;
+        let created =
+            Self::get_thread_issue(conn, &link.thread_id, &host_norm, repo_norm, link.number)?
+                .context("inserted thread_issues row missing")?;
+        Ok((created, false))
+    }
+
+    /// Unlinks an issue from a thread. Returns `true` if a link was removed.
+    pub fn unlink_thread_issue(
+        conn: &Connection,
+        thread_id: &ThreadId,
+        host: &str,
+        repository: &str,
+        number: u64,
+    ) -> Result<bool> {
+        let Some(existing) =
+            Self::get_thread_issue(conn, thread_id, host, repository, number)?
+        else {
+            return Ok(false);
+        };
+        let deleted = conn.execute(
+            "DELETE FROM thread_issues
+             WHERE thread_id = ?1
+               AND host = ?2
+               AND repository = ?3
+               AND number = ?4",
+            params![
+                thread_id.as_str(),
+                existing.host,
+                existing.repository,
+                number as i64,
+            ],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    fn hydrate_thread_issues(conn: &Connection, threads: &mut [ThreadShell]) -> Result<()> {
+        if threads.is_empty() {
+            return Ok(());
+        }
+        let mut stmt = conn.prepare(
+            "SELECT thread_id, forge, host, repository, number, url, display_key,
+                    title, state, source, linked_at
+             FROM thread_issues
+             ORDER BY linked_at DESC, host ASC, repository ASC, number ASC",
+        )?;
+        let rows = stmt
+            .query_map([], map_thread_issue_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut by_thread: std::collections::HashMap<ThreadId, Vec<ThreadIssueLink>> =
+            std::collections::HashMap::new();
+        for issue in rows {
+            by_thread
+                .entry(issue.thread_id.clone())
+                .or_default()
+                .push(issue);
+        }
+        for thread in threads {
+            if let Some(issues) = by_thread.remove(&thread.id) {
+                thread.issues = issues;
+            }
+        }
+        Ok(())
+    }
+
     /// Lists all active watched PRs belonging to unarchived, unsettled threads.
     pub fn list_active_watched_pull_requests(
         conn: &Connection,
@@ -2921,6 +3107,36 @@ fn map_thread_pull_request_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Thre
     })
 }
 
+fn map_thread_issue_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadIssueLink> {
+    let forge_raw: String = row.get(1)?;
+    let forge: ForgeKind = enum_from_str(&forge_raw).map_err(from_sql_err)?;
+    let state_raw: String = row.get(8)?;
+    let state = IssueState::parse(&state_raw).ok_or_else(|| {
+        from_sql_err(anyhow::anyhow!(
+            "invalid thread_issues state `{state_raw}`"
+        ))
+    })?;
+    let source_raw: String = row.get(9)?;
+    let source = IssueLinkSource::parse(&source_raw).ok_or_else(|| {
+        from_sql_err(anyhow::anyhow!(
+            "invalid thread_issues source `{source_raw}`"
+        ))
+    })?;
+    Ok(ThreadIssueLink {
+        thread_id: ThreadId::new(row.get::<_, String>(0)?),
+        forge,
+        host: row.get(2)?,
+        repository: row.get(3)?,
+        number: row.get::<_, i64>(4)?.max(0) as u64,
+        url: row.get(5)?,
+        display_key: row.get(6)?,
+        title: row.get(7)?,
+        state,
+        source,
+        linked_at: IsoDateTime::new(row.get::<_, String>(10)?),
+    })
+}
+
 pub fn enum_to_str<T: Serialize>(value: &T) -> Result<String> {
     match serde_json::to_value(value)? {
         serde_json::Value::String(s) => Ok(s),
@@ -3072,6 +3288,7 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadShell> {
         side_chat,
         queue_held,
         limit_recovery,
+        issues: Vec::new(),
     })
 }
 

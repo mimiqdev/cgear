@@ -530,3 +530,21 @@ CREATE TABLE IF NOT EXISTS thread_pull_requests (
 CREATE INDEX IF NOT EXISTS idx_thread_pull_requests_active_watch
     ON thread_pull_requests(thread_id)
     WHERE watch_json IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS thread_issues (
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    forge TEXT NOT NULL,
+    host TEXT NOT NULL,
+    repository TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    url TEXT NOT NULL,
+    display_key TEXT NOT NULL,
+    title TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('open', 'closed')),
+    source TEXT NOT NULL CHECK (source IN ('manual', 'agent')),
+    linked_at TEXT NOT NULL,
+    PRIMARY KEY (thread_id, host, repository, number)
+);
+
+CREATE INDEX IF NOT EXISTS idx_thread_issues_thread_id
+    ON thread_issues(thread_id, linked_at DESC);

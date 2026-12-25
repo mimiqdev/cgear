@@ -34,6 +34,7 @@ import type {
   WorktreeSetupSnapshot,
   RunRecord,
   ThreadId,
+  ThreadIssueLink,
   ThreadGoal,
   ThreadGoalAction,
   ThreadGoalStatus,
@@ -43,6 +44,12 @@ import { isAuthHttpError, type ClientRegistry } from "../runtime";
 import { keybindingsStore } from "./keybindings";
 import { resolveCommandShortcutLabel } from "./commandPaletteLogic";
 import { ThreadDetailsPanel } from "./ThreadDetailsPanel";
+import {
+  formatIssueChipLabel,
+  formatIssueTooltip,
+  issueLinkKey,
+  issueStateDotClass,
+} from "./threadIssues";
 import { type IconName, UiIcon, UiIconButton } from "./icons";
 import { describeError, dispatchChecked } from "./logic";
 import { UiButton, UiErrorBanner, UiField, UiToggle, UiTooltip } from "./primitives";
@@ -72,6 +79,7 @@ export interface ChatHeaderProps {
   registry: ClientRegistry;
   onOpenSubagent?: (threadId: ThreadId | null) => void;
   onOpenPullRequest?: () => void;
+  onOpenIssue?: (link: ThreadIssueLink) => void;
   onOpenChanges?: () => void;
   createPrRequestNonce?: number;
   inspectorOpen?: boolean;
@@ -1411,6 +1419,34 @@ export function ChatHeader(props: ChatHeaderProps) {
             }}
           </If>
 
+          <If when={(activeThread()?.issues?.length ?? 0) > 0}>
+            <Each of={activeThread()?.issues ?? []} key={(issue) => issueLinkKey(issue)}>
+              {(issue) => (
+                <UiTooltip
+                  text={formatIssueTooltip(issue())}
+                  side="bottom"
+                  trigger={
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      onPress={() => props.onOpenIssue?.(issue())}
+                      accessibilityLabel={`Inspect issue ${formatIssueChipLabel(issue())}: ${issue().title}`}
+                      testID={`header-issue-chip-${issue().number}`}
+                      class="h-6 shrink-0 gap-1 rounded-full border-border/60 bg-muted/40 px-2 hover:bg-accent/70"
+                    >
+                      <View class="flex-row items-center gap-1">
+                        <View class={`size-1.5 shrink-0 rounded-full ${issueStateDotClass(issue().state)}`} />
+                        <Text class="text-xs font-mono font-medium text-foreground">
+                          {formatIssueChipLabel(issue())}
+                        </Text>
+                      </View>
+                    </Button>
+                  }
+                />
+              )}
+            </Each>
+          </If>
+
           <If when={latestUsage()}>
             {(usage) => (
               <Badge
@@ -1603,6 +1639,7 @@ export function ChatHeader(props: ChatHeaderProps) {
               registry={props.registry}
               onOpenSubagent={(id) => props.onOpenSubagent?.(id)}
               onOpenPullRequest={props.onOpenPullRequest}
+              onOpenIssue={props.onOpenIssue}
               onOpenChanges={props.onOpenChanges}
               onRunProjectScript={(script) => void runProjectScript(script)}
               onOpenProjectScripts={openAddScriptEditor}

@@ -288,6 +288,7 @@ mod tests {
         "scheduled_tasks",
         "restart_recovery_state",
         "thread_pull_requests",
+        "thread_issues",
     ];
 
     #[test]
