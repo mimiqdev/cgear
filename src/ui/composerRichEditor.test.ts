@@ -1,5 +1,5 @@
 import { expect, test } from "nsh/test";
-import { createRichEditor, setTextSelection } from "nsh/base";
+import { createRichEditor, deleteRange, insertContentAt, setTextSelection } from "nsh/base";
 
 import {
   createAssistantCitationFromMessage,
@@ -9,24 +9,31 @@ import {
 import { MAX_ATTACHMENT_BYTES, formatTooLargeFileError } from "./composerAttachments";
 import {
   ASSISTANT_CITATION_NODE_TYPE,
+  CONTEXT_CHIP_NODE_TYPE,
   createAssistantCitationNode,
   createComposerDocFromText,
   createComposerExtensions,
   createComposerSchema,
+  createContextChipNode,
   createEmptyComposerDoc,
   deserializeDraftToComposerDoc,
   docIsEmptyOrWhitespace,
   extractComposerDocCitations,
+  extractComposerDocContextChips,
   extractComposerDocPlainText,
   getComposerDocEndPos,
   hasComposerDocContent,
+  isPosImmediatelyAfterContextChip,
+  middleTruncateChipLabel,
   nodeAttrsToAssistantCitation,
+  nodeAttrsToContextChip,
   normalizeRichEditorPasteFiles,
   selectionPosToTextOffset,
   serializeComposerDocToDraft,
   serializeComposerDocToDraftJson,
   serializeComposerDocToPrompt,
   serializeComposerDocToWireText,
+  serializeContextChip,
   shouldInsertLeadingSpaceBeforeCitation,
   textOffsetToSelectionPos,
 } from "./composerRichEditor";
@@ -326,4 +333,291 @@ test("normalizeRichEditorPasteFiles preserves pasted bytes, renames generic imag
     formatTooLargeFileError({ name: "video.mp4", size: MAX_ATTACHMENT_BYTES + 10 }),
   ]);
   expect(result.uris).toEqual([]);
+});
+
+test("contextChip attrs validation, quoting, and middle truncation", () => {
+  expect(nodeAttrsToContextChip(undefined)).toBeNull();
+  expect(nodeAttrsToContextChip({ kind: "bogus", path: "a.ts" })).toBeNull();
+  expect(nodeAttrsToContextChip({ kind: "file", path: "" })).toBeNull();
+  expect(nodeAttrsToContextChip({ kind: "file", path: "bad\npath.ts" })).toBeNull();
+  expect(nodeAttrsToContextChip({ kind: "thread", threadId: "   " })).toBeNull();
+
+  const fileAttrs = nodeAttrsToContextChip({
+    kind: "file",
+    path: "src/ui/ChatComposer.tsx",
+  });
+  expect(fileAttrs).toEqual({
+    kind: "file",
+    path: "src/ui/ChatComposer.tsx",
+    label: "ChatComposer.tsx",
+    threadId: "",
+    environmentId: "",
+  });
+  expect(serializeContextChip(fileAttrs!)).toBe("@src/ui/ChatComposer.tsx");
+
+  const spacedFile = nodeAttrsToContextChip({
+    kind: "file",
+    path: 'docs/My "Quoted" Notes.md',
+  });
+  expect(serializeContextChip(spacedFile!)).toBe('@"docs/My \\"Quoted\\" Notes.md"');
+
+  const threadAttrs = nodeAttrsToContextChip({
+    kind: "thread",
+    threadId: "thread-42",
+    label: "Fix auth flow",
+    environmentId: "env-local",
+  });
+  expect(threadAttrs).toEqual({
+    kind: "thread",
+    path: "",
+    label: "Fix auth flow",
+    threadId: "thread-42",
+    environmentId: "env-local",
+  });
+  expect(serializeContextChip(threadAttrs!)).toBe("@thread:thread-42");
+
+  expect(middleTruncateChipLabel("short.ts", 36)).toBe("short.ts");
+  expect(middleTruncateChipLabel("a".repeat(36), 36).length).toBe(36);
+  const truncated = middleTruncateChipLabel("very-long-component-filename-for-composer-tests.tsx", 24);
+  expect(truncated.length).toBe(24);
+  expect(truncated.includes("…")).toBe(true);
+  expect(truncated.endsWith(".tsx")).toBe(true);
+  expect(middleTruncateChipLabel("abc", 1)).toBe("…");
+  expect(middleTruncateChipLabel("abc", 0)).toBe("");
+});
+
+test("contextChip serializes cleanly alongside assistantCitation in wire text and prompts", () => {
+  const source = "Keep mention tokens inline with citations.";
+  const citation = makeCitation("msg-chip", source, 5, 19, "Check placement");
+  const fileChip = createContextChipNode({
+    kind: "file",
+    path: "src/ui/ChatComposer.tsx",
+  });
+  const spacedChip = createContextChipNode({
+    kind: "file",
+    path: "docs/My Notes.md",
+  });
+  const threadChip = createContextChipNode({
+    kind: "thread",
+    threadId: "thread-99",
+    label: "Release checklist",
+    environmentId: "env-local",
+  });
+
+  const doc = {
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [
+          { type: "text", text: "Compare " },
+          fileChip,
+          { type: "text", text: " and " },
+          spacedChip,
+          { type: "text", text: " from " },
+          threadChip,
+          { type: "text", text: " about " },
+          createAssistantCitationNode(citation),
+          { type: "text", text: "." },
+        ],
+      },
+    ],
+  };
+
+  const wire = serializeComposerDocToWireText(doc);
+  expect(wire).toBe(
+    `Compare @src/ui/ChatComposer.tsx and @"docs/My Notes.md" from @thread:thread-99 about ${serializeAssistantCitation(citation)}.`,
+  );
+
+  const prompt = serializeComposerDocToPrompt(doc);
+  expect(
+    prompt.startsWith(
+      'Compare @src/ui/ChatComposer.tsx and @"docs/My Notes.md" from @thread:thread-99 about [assistant-quote-1].\n\n<assistant_citations>\n',
+    ),
+  ).toBe(true);
+  expect(prompt.includes('"id": "assistant-quote-1"')).toBe(true);
+  expect(prompt.includes('"comment": "Check placement"')).toBe(true);
+  expect(extractComposerDocPlainText(doc)).toBe("Compare  and  from  about .");
+});
+
+test("draft round-trip handles rich JSON and plain-text @file / @thread mentions without breaking citations", () => {
+  const source = "Roundtrip citation text here.";
+  const citation = makeCitation("msg-rt", source, 0, 18);
+  const original = {
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [
+          { type: "text", text: "See " },
+          createContextChipNode({ kind: "file", path: "src/ui/composerRichEditor.ts" }),
+          { type: "text", text: ", " },
+          createContextChipNode({ kind: "file", path: "notes/todo list.md" }),
+          { type: "text", text: ", " },
+          createContextChipNode({
+            kind: "thread",
+            threadId: "thread-7",
+            label: "Perf investigation",
+            environmentId: "env-prod",
+          }),
+          { type: "text", text: " and " },
+          createAssistantCitationNode(citation),
+        ],
+      },
+    ],
+  };
+
+  // Rich JSON draft preserves full metadata (including thread label and environmentId)
+  const richJson = serializeComposerDocToDraftJson(original);
+  const fromJson = deserializeDraftToComposerDoc(richJson);
+  expect(extractComposerDocContextChips(fromJson)).toEqual([
+    {
+      kind: "file",
+      path: "src/ui/composerRichEditor.ts",
+      label: "composerRichEditor.ts",
+      threadId: "",
+      environmentId: "",
+    },
+    {
+      kind: "file",
+      path: "notes/todo list.md",
+      label: "todo list.md",
+      threadId: "",
+      environmentId: "",
+    },
+    {
+      kind: "thread",
+      path: "",
+      label: "Perf investigation",
+      threadId: "thread-7",
+      environmentId: "env-prod",
+    },
+  ]);
+  expect(extractComposerDocCitations(fromJson)).toEqual([citation]);
+
+  // Plain-text wire draft round-trips mentions and citations
+  const wireDraft = serializeComposerDocToDraft(original);
+  const fromWire = deserializeDraftToComposerDoc(wireDraft);
+  expect(extractComposerDocContextChips(fromWire).map((c) => [c.kind, c.path, c.threadId])).toEqual([
+    ["file", "src/ui/composerRichEditor.ts", ""],
+    ["file", "notes/todo list.md", ""],
+    ["thread", "", "thread-7"],
+  ]);
+  expect(extractComposerDocCitations(fromWire)).toEqual([citation]);
+  expect(serializeComposerDocToDraft(fromWire)).toBe(wireDraft);
+
+  // Emails, bare words, directory drilldowns, and invalid punctuation remain plain text
+  const tricky =
+    "Email user@example.com, tag @alice, dir @src/ui/, file (@README.md), route @src/(app)/page.tsx.";
+  const parsedTricky = deserializeDraftToComposerDoc(tricky);
+  expect(extractComposerDocContextChips(parsedTricky).map((c) => c.path)).toEqual([
+    "README.md",
+    "src/(app)/page.tsx",
+  ]);
+  expect(serializeComposerDocToWireText(parsedTricky)).toBe(tricky);
+});
+
+test("hasComposerDocContent treats valid contextChip-only docs as non-empty", () => {
+  const fileOnly = {
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [createContextChipNode({ kind: "file", path: "README.md" })],
+      },
+    ],
+  };
+  expect(hasComposerDocContent(fileOnly)).toBe(true);
+  expect(docIsEmptyOrWhitespace(fileOnly)).toBe(false);
+
+  const threadOnly = {
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [createContextChipNode({ kind: "thread", threadId: "thread-1" })],
+      },
+    ],
+  };
+  expect(hasComposerDocContent(threadOnly)).toBe(true);
+
+  const invalidChipOnly = {
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [{ type: CONTEXT_CHIP_NODE_TYPE, attrs: { kind: "file", path: "" } }],
+      },
+    ],
+  };
+  expect(hasComposerDocContent(invalidChipOnly)).toBe(false);
+});
+
+test("RichEditorSession supports contextChip schema, insertContentAt replacement, deletion, and position mapping", () => {
+  const schema = createComposerSchema();
+  expect(schema.nodes.includes(CONTEXT_CHIP_NODE_TYPE)).toBe(true);
+  expect(schema.nodes.includes(ASSISTANT_CITATION_NODE_TYPE)).toBe(true);
+
+  const editor = createRichEditor({
+    extensions: createComposerExtensions(),
+    doc: createComposerDocFromText("Check @comp next"),
+  });
+  try {
+    // "Check " ends at offset 6, "@comp" ends at offset 11
+    const docBefore = editor.getJSON();
+    const from = textOffsetToSelectionPos(docBefore, 6);
+    const to = textOffsetToSelectionPos(docBefore, 12); // swallow existing trailing space
+    const inserted = editor.run(
+      insertContentAt(
+        { from, to },
+        [
+          createContextChipNode({ kind: "file", path: "src/ui/ChatComposer.tsx" }),
+          { type: "text", text: " " },
+        ],
+        { updateSelection: true },
+      ),
+    );
+    expect(inserted).toBe(true);
+    const docAfter = editor.getJSON();
+    expect(serializeComposerDocToWireText(docAfter)).toBe("Check @src/ui/ChatComposer.tsx next");
+    expect(extractComposerDocContextChips(docAfter)).toEqual([
+      {
+        kind: "file",
+        path: "src/ui/ChatComposer.tsx",
+        label: "ChatComposer.tsx",
+        threadId: "",
+        environmentId: "",
+      },
+    ]);
+
+    // Check position mapping and caret-after-chip detection
+    // Paragraph opens at 1: "Check " = 1..7, chip = 7..8, " next" = 8..13
+    expect(isPosImmediatelyAfterContextChip(docAfter, 7)).toBe(false);
+    expect(isPosImmediatelyAfterContextChip(docAfter, 8)).toBe(true);
+    expect(isPosImmediatelyAfterContextChip(docAfter, 9)).toBe(false);
+    expect(selectionPosToTextOffset(docAfter, 7)).toBe(6);
+    expect(selectionPosToTextOffset(docAfter, 8)).toBe(6 + "@src/ui/ChatComposer.tsx".length);
+    expect(selectionPosToTextOffset(docAfter, 9)).toBe(6 + "@src/ui/ChatComposer.tsx ".length);
+    expect(textOffsetToSelectionPos(docAfter, 6 + "@src/ui/ChatComposer.tsx".length)).toBe(8);
+
+    // Deleting the chip atom node removes only the chip
+    expect(editor.run(deleteRange({ from: 7, to: 8 }))).toBe(true);
+    expect(serializeComposerDocToWireText(editor.getJSON())).toBe("Check  next");
+    expect(extractComposerDocContextChips(editor.getJSON())).toEqual([]);
+
+    // Chip-only doc reports non-empty via both helper and RichEditorSession
+    editor.setContent({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [createContextChipNode({ kind: "thread", threadId: "t-1", label: "Demo" })],
+        },
+      ],
+    });
+    expect(hasComposerDocContent(editor.getJSON())).toBe(true);
+    expect(editor.isEmpty).toBe(false);
+  } finally {
+    editor.dispose();
+  }
 });
