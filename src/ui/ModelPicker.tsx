@@ -1045,7 +1045,7 @@ export function ModelPicker(props: ModelPickerProps) {
                           </View>
                         </View>
                         <View
-                          class="flex-row items-center gap-0.5 rounded-md bg-muted/70 p-0.5"
+                          class="flex-row items-center gap-0.5 rounded-md bg-muted p-0.5 dark:bg-secondary"
                           classList={{
                             "flex-wrap": !compactRow(),
                           }}
@@ -1183,7 +1183,7 @@ export function ModelPicker(props: ModelPickerProps) {
                     <ToggleGroup
                       axis="horizontal"
                       disabled={props.disabled === true || props.onSelectEffort === undefined}
-                      class="flex-row items-center gap-0.5 rounded-md bg-muted/70 p-0.5"
+                      class="flex-row items-center gap-0.5 rounded-md bg-muted p-0.5 dark:bg-secondary"
                       classList={{
                         "flex-wrap": optionsState().legacyEffort!.values.length > 6,
                       }}

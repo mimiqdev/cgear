@@ -93,6 +93,7 @@ import {
   type AppearanceSaveKind,
 } from "./appearanceSettingsLogic";
 import { KeybindingsSettings } from "./KeybindingsSettings";
+import { CompactSelect, UiBadge } from "./primitives";
 import type { KeybindingsStore } from "./keybindings";
 import type { VimModeStore } from "./vimMode";
 import { copyTextToClipboard } from "./commandPaletteLogic";
@@ -2304,7 +2305,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
         >
           <View class="gap-3 p-3 pb-2">
             {/* Search bar */}
-            <View class="h-9 shrink-0 flex-row items-center gap-2 rounded-md border border-input bg-background px-2.5 shadow-xs focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/50">
+            <View class="h-8 shrink-0 flex-row items-center gap-2 rounded-md border border-border bg-background px-2.5 shadow-none focus-within:border-ring focus-within:ring-1 focus-within:ring-ring/35">
               <UiIcon name="search" class="size-4 shrink-0 tint-muted-foreground" />
               <BaseInput
                 ref={(el) => {
@@ -2366,30 +2367,29 @@ export function SettingsDialog(props: SettingsDialogProps) {
             </View>
 
             {/* Settings Scope Switcher */}
-            <View class="gap-2 rounded-lg border border-sidebar-border/80 bg-background/60 p-2.5">
+            <View class="gap-2 px-1 pt-0.5">
               <If
                 when={environments().length > 1}
                 else={
-                  <View class="flex-row items-center gap-2 px-1 py-0.5">
+                  <View class="flex-row items-center gap-2 py-0.5">
                     <UiIcon name="monitor" class="size-3.5 shrink-0 tint-muted-foreground" />
                     <Text class="flex-1 min-w-0 truncate text-xs font-medium text-foreground">
                       {activeEnvironment()?.displayName ?? "No environment"}
                     </Text>
                     <If when={activeEnvironment() !== null}>
-                      <Badge
+                      <UiBadge
                         label={connectionStatus().label}
-                        variant={badgeVariantForTone(connectionStatus().tone)}
-                        class={badgeToneClass(connectionStatus().tone)}
+                        tone={connectionStatus().tone}
                       />
                     </If>
                   </View>
                 }
               >
                 <View class="gap-1">
-                  <Text class="px-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                  <Text class="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
                     Environment
                   </Text>
-                  <Select
+                  <CompactSelect
                     items={environmentScopeItems()}
                     value={environmentAxisSelectValue(requestedScope(), effectiveScope())}
                     size="sm"
@@ -2408,10 +2408,10 @@ export function SettingsDialog(props: SettingsDialogProps) {
 
               <If when={effectiveScope().environmentId !== null && !isAllMachinesEffective()}>
                 <View class="gap-1">
-                  <Text class="px-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                  <Text class="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
                     Project scope
                   </Text>
-                  <Select
+                  <CompactSelect
                     items={projectScopeItems()}
                     value={scopedProject()?.id ?? ALL_PROJECTS_SCOPE_VALUE}
                     size="sm"
@@ -2430,6 +2430,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                 </View>
               </If>
             </View>
+            <Separator class="opacity-70" />
           </View>
 
           <Scroll class="flex-1 min-h-0" contentClass="gap-4 px-3 pb-3 pt-1">
@@ -2467,15 +2468,13 @@ export function SettingsDialog(props: SettingsDialogProps) {
                                       ? "settings-tab-projects"
                                       : `settings-nav-${item().id}`
                                   }
-                                  class="h-9 w-full justify-start rounded-md px-2.5 text-sm font-medium"
+                                  class="h-8 w-full justify-start gap-2 rounded-md border-0 px-2.5 text-[13px] font-normal text-muted-foreground hover:bg-accent/60 hover:text-foreground selected:bg-accent selected:font-medium selected:text-foreground selected:shadow-none dark:selected:border-transparent dark:selected:bg-accent dark:selected:text-foreground"
                                 >
                                   <If when={navBadgeFor(item().id)}>
                                     {(count) => (
-                                      <Badge
-                                        label={count()}
-                                        variant="secondary"
-                                        class="ml-auto font-mono text-[10px]"
-                                      />
+                                      <Text class="ml-auto font-mono text-[11px] tabular-nums text-muted-foreground/75">
+                                        {count()}
+                                      </Text>
                                     )}
                                   </If>
                                 </TabsTrigger>
@@ -3403,18 +3402,15 @@ export function SettingsDialog(props: SettingsDialogProps) {
                                       <Text class="text-sm font-medium text-foreground truncate">
                                         {provider().displayName}
                                       </Text>
-                                      <Badge
-                                        label={provider().driver}
-                                        variant="secondary"
-                                        class="font-mono"
-                                      />
-                                      <Badge
+                                      <Text class="font-mono text-xs text-muted-foreground">
+                                        {provider().driver}
+                                      </Text>
+                                      <UiBadge
                                         label={providerStatusMeta(provider().status).label}
-                                        variant={badgeVariantForTone(providerStatusMeta(provider().status).tone)}
-                                        class={badgeToneClass(providerStatusMeta(provider().status).tone)}
+                                        tone={providerStatusMeta(provider().status).tone}
                                       />
                                       <If when={!provider().enabled}>
-                                        <Badge label="Disabled" variant="secondary" />
+                                        <UiBadge label="Disabled" tone="neutral" />
                                       </If>
                                     </View>
                                     <View class="flex-row flex-wrap items-center gap-2">

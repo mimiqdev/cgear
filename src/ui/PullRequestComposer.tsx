@@ -14,7 +14,14 @@ import type { PullRequestInfo } from "../contracts";
 import type { ClientRegistry, PullRequestReviewVerdict } from "../runtime";
 import { UiIcon, UiIconButton } from "./icons";
 import { describeError } from "./logic";
-import { UiErrorBanner, UiTooltip } from "./primitives";
+import {
+  COMPACT_SEGMENT_ACTIVE_CLASS,
+  COMPACT_SEGMENT_TRACK_CLASS,
+  GHOST_TOOLBAR_BUTTON_CLASS,
+  PRIMARY_ACTION_BUTTON_CLASS,
+  UiErrorBanner,
+  UiTooltip,
+} from "./primitives";
 
 const REVIEW_VERDICT_OPTIONS: { value: PullRequestReviewVerdict; label: string }[] = [
   { value: "comment", label: "Comment" },
@@ -137,7 +144,7 @@ export function PullRequestComposer(props: PullRequestComposerProps) {
       >
         <PopoverContent class="w-80 gap-2.5 p-3">
           <View class="flex-row items-center justify-between gap-2">
-            <View class="flex-row items-center gap-0.5 rounded-lg bg-muted/60 p-0.5">
+            <View class={COMPACT_SEGMENT_TRACK_CLASS}>
               <Button
                 size="xs"
                 variant="ghost"
@@ -147,9 +154,9 @@ export function PullRequestComposer(props: PullRequestComposerProps) {
                   mode.set("comment");
                   error.set(null);
                 }}
-                class={`h-6 rounded-md px-2.5 text-xs ${
+                class={`h-6 rounded-[5px] border-0 px-2.5 text-xs font-medium ${
                   mode() === "comment"
-                    ? "bg-background font-medium text-foreground shadow-xs hover:bg-background"
+                    ? `${COMPACT_SEGMENT_ACTIVE_CLASS} hover:bg-background dark:hover:bg-accent`
                     : "text-muted-foreground hover:bg-transparent hover:text-foreground"
                 }`}
               />
@@ -162,9 +169,9 @@ export function PullRequestComposer(props: PullRequestComposerProps) {
                   mode.set("review");
                   error.set(null);
                 }}
-                class={`h-6 rounded-md px-2.5 text-xs ${
+                class={`h-6 rounded-[5px] border-0 px-2.5 text-xs font-medium ${
                   mode() === "review"
-                    ? "bg-background font-medium text-foreground shadow-xs hover:bg-background"
+                    ? `${COMPACT_SEGMENT_ACTIVE_CLASS} hover:bg-background dark:hover:bg-accent`
                     : "text-muted-foreground hover:bg-transparent hover:text-foreground"
                 }`}
               />
@@ -189,7 +196,7 @@ export function PullRequestComposer(props: PullRequestComposerProps) {
                 onChange={({ value }) => commentBody.set(value)}
                 placeholder="Leave a comment…"
                 disabled={submitting()}
-                class="min-h-20 w-full rounded-md border border-input bg-background px-2.5 py-2 text-xs text-foreground placeholder:text-muted-foreground"
+                class="min-h-20 w-full rounded-md border border-border bg-background px-2.5 py-2 text-xs md:text-xs text-foreground shadow-none placeholder:text-muted-foreground/80 focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring/35"
               />
               <View class="flex-row items-center justify-end gap-1.5">
                 <Button
@@ -197,7 +204,7 @@ export function PullRequestComposer(props: PullRequestComposerProps) {
                   variant="ghost"
                   label="Cancel"
                   disabled={submitting()}
-                  class="h-6 px-2 text-xs"
+                  class={`h-6 px-2 text-xs ${GHOST_TOOLBAR_BUTTON_CLASS}`}
                   onPress={() => open.set(false)}
                 />
                 <Button
@@ -206,7 +213,7 @@ export function PullRequestComposer(props: PullRequestComposerProps) {
                   label={submitting() ? "Posting…" : "Post comment"}
                   disabled={!canSubmitComment()}
                   testID="pr-comment-submit"
-                  class="h-6 px-2.5 text-xs"
+                  class={`h-6 px-2.5 text-xs font-medium ${PRIMARY_ACTION_BUTTON_CLASS}`}
                   onPress={() => void submitComment()}
                 >
                   <If when={submitting()}>
@@ -247,7 +254,7 @@ export function PullRequestComposer(props: PullRequestComposerProps) {
                     : "Summarize your review"
                 }
                 disabled={submitting()}
-                class="min-h-20 w-full rounded-md border border-input bg-background px-2.5 py-2 text-xs text-foreground placeholder:text-muted-foreground"
+                class="min-h-20 w-full rounded-md border border-border bg-background px-2.5 py-2 text-xs md:text-xs text-foreground shadow-none placeholder:text-muted-foreground/80 focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring/35"
               />
               <View class="flex-row items-center justify-between gap-2">
                 <Text class="text-[11px] text-muted-foreground">
@@ -259,7 +266,7 @@ export function PullRequestComposer(props: PullRequestComposerProps) {
                     variant="ghost"
                     label="Cancel"
                     disabled={submitting()}
-                    class="h-6 px-2 text-xs"
+                    class={`h-6 px-2 text-xs ${GHOST_TOOLBAR_BUTTON_CLASS}`}
                     onPress={() => open.set(false)}
                   />
                   <Button
@@ -268,7 +275,7 @@ export function PullRequestComposer(props: PullRequestComposerProps) {
                     label={submitting() ? "Submitting…" : "Submit review"}
                     disabled={!canSubmitReview()}
                     testID="pr-review-submit"
-                    class="h-6 px-2.5 text-xs"
+                    class={`h-6 px-2.5 text-xs font-medium ${PRIMARY_ACTION_BUTTON_CLASS}`}
                     onPress={() => void submitReview()}
                   >
                     <If when={submitting()}>
