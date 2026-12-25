@@ -8,6 +8,7 @@ import {
   command,
   createRichEditor,
   deleteRange,
+  insertContentAt,
   keymap as richKeymap,
   setNodeAttribute,
   setTextSelection,
@@ -189,16 +190,22 @@ import {
 import {
   createAssistantCitationNode,
   createComposerExtensions,
+  createContextChipNode,
   deserializeDraftToComposerDoc,
   extractComposerDocCitations,
   getComposerDocEndPos,
   hasComposerDocContent,
+  isPosImmediatelyAfterContextChip,
+  middleTruncateChipLabel,
   nodeAttrsToAssistantCitation,
+  nodeAttrsToContextChip,
   normalizeRichEditorPasteFiles,
   selectionPosToTextOffset,
   serializeComposerDocToDraft,
+  serializeComposerDocToWireText,
   shouldInsertLeadingSpaceBeforeCitation,
   textOffsetToSelectionPos,
+  type ContextChipSpec,
 } from "./composerRichEditor";
 import { UiButton, UiErrorBanner } from "./primitives";
 import { parseSideChatCommand } from "./sideChat";
@@ -219,6 +226,12 @@ interface ComposerEditorHandle {
     citation: AssistantCitation,
     options?: { openComment?: boolean; sourceBounds?: Bounds },
   ): void;
+  replaceRangeWithContextChip(
+    rangeStart: number,
+    rangeEnd: number,
+    chip: ContextChipSpec,
+    trailingSpace?: boolean,
+  ): boolean;
 }
 
 interface InlineCitationEditorState {
@@ -263,9 +276,16 @@ interface MentionSuggestion {
   source: "file" | "dir" | "match";
 }
 
+interface ThreadMentionSuggestion {
+  threadId: ThreadId;
+  environmentId: EnvironmentId;
+  title: string;
+}
+
 type CompletionEntry =
   | { id: string; kind: "slash-command"; item: ComposerSlashCommandItem }
-  | { id: string; kind: "path"; item: MentionSuggestion };
+  | { id: string; kind: "path"; item: MentionSuggestion }
+  | { id: string; kind: "thread"; item: ThreadMentionSuggestion };
 
 function parseImageAttachmentInput(
   raw: string,
@@ -482,6 +502,7 @@ export function ChatComposer(props: ChatComposerProps) {
   const highlightedCompletionSearchKey = signal<string | null>(null);
   const mentionSuggestions = signal<MentionSuggestion[]>([]);
   const mentionLoading = signal(false);
+  const cursorAfterContextChip = signal(false);
   const dismissedCompletionKey = signal<string | null>(null);
   const cachedDirEntries = new Map<string, MentionSuggestion[]>();
   let mentionGeneration = 0;
@@ -858,6 +879,7 @@ export function ChatComposer(props: ChatComposerProps) {
     const cursor = sel !== null ? clampSelectionRange(sel, currentDraft.length).start : currentDraft.length;
     const trigger = detectComposerCompletionTrigger(currentDraft, cursor, sel);
     if (trigger === null) return null;
+    if (trigger.kind === "path" && cursorAfterContextChip()) return null;
     if (dismissedCompletionKey() === dismissedCompletionToken(currentDraft, cursor, trigger)) {
       return null;
     }
@@ -869,11 +891,47 @@ export function ChatComposer(props: ChatComposerProps) {
     return trigger !== null && trigger.kind === "path" ? trigger : null;
   });
 
+  const isThreadMentionQuery = computed(() => {
+    const mention = activePathMention();
+    return mention !== null && mention.query.toLowerCase().startsWith("thread:");
+  });
+
+  const threadSuggestions = computed<ThreadMentionSuggestion[]>(() => {
+    const mention = activePathMention();
+    if (mention === null) return [];
+    const lowerQuery = mention.query.toLowerCase();
+    if (!lowerQuery.startsWith("thread:")) return [];
+    const environmentId = props.registry.activeEnvironmentId();
+    if (environmentId === null) return [];
+    const currentId = targetThreadId();
+    const filter = lowerQuery.slice("thread:".length).trim();
+    const matches: ThreadMentionSuggestion[] = [];
+    for (const thread of threads()) {
+      if (thread.id === currentId || thread.archivedAt !== null) continue;
+      const title = thread.title.trim() || thread.id;
+      if (
+        filter !== "" &&
+        !title.toLowerCase().includes(filter) &&
+        !thread.id.toLowerCase().includes(filter)
+      ) {
+        continue;
+      }
+      matches.push({ threadId: thread.id, environmentId, title });
+      if (matches.length >= 8) break;
+    }
+    return matches;
+  });
+
   effect(() => {
     const mention = activePathMention();
     const environmentId = props.registry.activeEnvironmentId();
     const threadId = targetThreadId();
-    if (mention === null || environmentId === null || threadId === null) {
+    if (
+      mention === null ||
+      mention.query.toLowerCase().startsWith("thread:") ||
+      environmentId === null ||
+      threadId === null
+    ) {
       mentionGeneration += 1;
       mentionSuggestions.set([]);
       mentionLoading.set(false);
@@ -1284,6 +1342,13 @@ export function ChatComposer(props: ChatComposerProps) {
         item,
       }));
     }
+    if (trigger.query.toLowerCase().startsWith("thread:")) {
+      return threadSuggestions().map((item) => ({
+        id: `thread:${item.environmentId}:${item.threadId}`,
+        kind: "thread",
+        item,
+      }));
+    }
     return mentionSuggestions().map((item) => ({
       id: `path:${item.source}:${item.path}`,
       kind: "path",
@@ -1307,6 +1372,9 @@ export function ChatComposer(props: ChatComposerProps) {
     if (trigger === null) return false;
     if (trigger.kind === "slash-command") {
       return slashCommandSuggestions().length > 0;
+    }
+    if (trigger.query.toLowerCase().startsWith("thread:")) {
+      return threadSuggestions().length > 0;
     }
     return mentionSuggestions().length > 0 || mentionLoading();
   });
@@ -1910,20 +1978,59 @@ export function ChatComposer(props: ChatComposerProps) {
   const applyCompletion = (entry: CompletionEntry) => {
     const trigger = activeTrigger();
     if (trigger === null) return;
+    highlightedCompletionId.set(null);
+    highlightedCompletionSearchKey.set(null);
+
+    if (entry.kind === "thread") {
+      mentionSuggestions.set([]);
+      dismissedCompletionKey.set(null);
+      const inserted = composerInput?.replaceRangeWithContextChip(
+        trigger.rangeStart,
+        trigger.rangeEnd,
+        {
+          kind: "thread",
+          threadId: entry.item.threadId,
+          label: entry.item.title,
+          environmentId: entry.item.environmentId,
+        },
+        true,
+      );
+      if (inserted === true) {
+        return;
+      }
+    }
+
+    if (entry.kind === "path" && entry.item.source !== "dir") {
+      mentionSuggestions.set([]);
+      dismissedCompletionKey.set(null);
+      const inserted = composerInput?.replaceRangeWithContextChip(
+        trigger.rangeStart,
+        trigger.rangeEnd,
+        {
+          kind: "file",
+          path: entry.item.path,
+        },
+        true,
+      );
+      if (inserted === true) {
+        return;
+      }
+    }
+
     const currentDraft = draft();
     const insertText =
       entry.kind === "slash-command"
         ? entry.item.insertText
-        : entry.item.source === "dir"
-          ? `@${entry.item.path}/`
-          : `@${entry.item.path} `;
+        : entry.kind === "thread"
+          ? `@thread:${entry.item.threadId} `
+          : entry.item.source === "dir"
+            ? `@${entry.item.path}/`
+            : `@${entry.item.path} `;
     const result = applyComposerCompletion(currentDraft, trigger, insertText);
     const isDirDrilldown = entry.kind === "path" && entry.item.source === "dir";
 
     activeRowSetDraft?.(result.text);
     composerSelection.set({ start: result.cursor, end: result.cursor });
-    highlightedCompletionId.set(null);
-    highlightedCompletionSearchKey.set(null);
     if (isDirDrilldown) {
       dismissedCompletionKey.set(null);
     } else {
@@ -1934,7 +2041,7 @@ export function ChatComposer(props: ChatComposerProps) {
       dismissedCompletionKey.set(
         dismissedCompletionToken(result.text, result.cursor, nextTrigger),
       );
-      if (entry.kind === "path") {
+      if (entry.kind === "path" || entry.kind === "thread") {
         mentionSuggestions.set([]);
       }
     }
@@ -2952,7 +3059,7 @@ export function ChatComposer(props: ChatComposerProps) {
       pendingQuote !== null && pendingQuote.text.trim() !== ""
         ? formatQuotedPrefix(pendingQuote.text)
         : "";
-    const outgoingText = `${quotePrefix}${text}`;
+    const outgoingText = `${quotePrefix}${serializeComposerDocToWireText(deserializeDraftToComposerDoc(text))}`;
     const pendingWorktree =
       kind !== "steer" &&
       canSwitchThreadWorkspaceMode({
@@ -3800,9 +3907,11 @@ export function ChatComposer(props: ChatComposerProps) {
               <Text class="text-xs font-medium text-muted-foreground">
                 {activeTrigger()?.kind === "slash-command"
                   ? "Commands"
-                  : mentionLoading()
-                    ? "Searching files…"
-                    : "Mention file"}
+                  : isThreadMentionQuery()
+                    ? "Mention thread"
+                    : mentionLoading()
+                      ? "Searching files…"
+                      : "Mention file"}
               </Text>
               <View class="flex-1" />
               <UiIconButton
@@ -3820,14 +3929,20 @@ export function ChatComposer(props: ChatComposerProps) {
                     role="button"
                     accessibilityLabel={(() => {
                       const current = entry();
-                      return current.kind === "path" ? current.item.path : current.item.label;
+                      if (current.kind === "path") return current.item.path;
+                      if (current.kind === "thread") return current.item.title;
+                      return current.item.label;
                     })()}
                     accessibilityState={{ selected: activeCompletionIndex() === index() }}
                     testID={(() => {
                       const current = entry();
-                      return current.kind === "slash-command"
-                        ? `composer-command-${current.item.id}`
-                        : undefined;
+                      if (current.kind === "slash-command") {
+                        return `composer-command-${current.item.id}`;
+                      }
+                      if (current.kind === "thread") {
+                        return `composer-thread-mention-${current.item.threadId}`;
+                      }
+                      return undefined;
                     })()}
                     onPress={() => applyCompletion(entry())}
                     class={`h-7 flex-row items-center gap-2 rounded-lg px-2 hover:bg-accent/70 active:opacity-80 ${activeCompletionIndex() === index() ? "bg-accent" : ""}`}
@@ -3871,6 +3986,23 @@ export function ChatComposer(props: ChatComposerProps) {
                             />
                             <Text class="flex-1 min-w-0 truncate text-xs font-mono text-foreground">
                               {file.item.path}
+                            </Text>
+                          </>
+                        );
+                      }}
+                    </If>
+                    <If when={entry().kind === "thread"}>
+                      {() => {
+                        const threadEntry = entry();
+                        if (threadEntry.kind !== "thread") return null;
+                        return (
+                          <>
+                            <UiIcon
+                              name="messageSquare"
+                              class="size-3.5 shrink-0 tint-muted-foreground"
+                            />
+                            <Text class="flex-1 min-w-0 truncate text-xs font-medium text-foreground">
+                              {threadEntry.item.title}
                             </Text>
                           </>
                         );
@@ -5074,6 +5206,100 @@ export function ChatComposer(props: ChatComposerProps) {
                 );
               };
 
+              const renderContextChipNodeView = (nodeProps: RichNodeViewProps) => {
+                const chip = computed(() =>
+                  nodeAttrsToContextChip(nodeProps.node.attrs),
+                );
+                const isThread = computed(() => chip()?.kind === "thread");
+                const fullLabel = computed(() => {
+                  const current = chip();
+                  if (current === null) return "";
+                  return current.label;
+                });
+                const displayLabel = computed(() =>
+                  middleTruncateChipLabel(fullLabel(), 36),
+                );
+                const activateChip = () => {
+                  const current = chip();
+                  if (current === null) return;
+                  if (current.kind === "file") {
+                    props.onOpenFile?.(current.path);
+                    return;
+                  }
+                  const envId = (current.environmentId || props.registry.activeEnvironmentId()) as
+                    | EnvironmentId
+                    | null;
+                  if (envId === null) return;
+                  const target = threads().find((t) => t.id === current.threadId);
+                  if (target !== undefined) {
+                    props.registry.selectEnvironmentProjectThread(
+                      envId,
+                      target.projectId,
+                      target.id,
+                    );
+                  }
+                };
+                const removeChip = () => {
+                  nodeProps.deleteNode();
+                  queueMicrotask(() => {
+                    syncFromEditor();
+                    rowEditor.focus();
+                  });
+                };
+
+                return (
+                  <View
+                    testID="composer-context-chip"
+                    class="mx-0.5 inline-flex flex-row items-center gap-1 rounded-md border border-border/70 bg-muted/70 px-1.5 py-0.5 align-middle"
+                    classList={{
+                      "ring-2 ring-primary/60 border-primary/50": nodeProps.selected,
+                    }}
+                  >
+                    <View
+                      role="button"
+                      focusable
+                      accessibilityLabel={
+                        isThread()
+                          ? `Open thread: ${fullLabel()}`
+                          : `Open file: ${chip()?.path ?? fullLabel()}`
+                      }
+                      testID={
+                        isThread()
+                          ? "composer-context-chip-thread"
+                          : "composer-context-chip-file"
+                      }
+                      onPress={activateChip}
+                      class="flex-row items-center gap-1 rounded-sm hover:opacity-85 active:opacity-75"
+                    >
+                      <UiIcon
+                        name={isThread() ? "messageSquare" : "fileCode"}
+                        class="size-3 shrink-0 tint-muted-foreground"
+                      />
+                      <Text
+                        class="max-w-44 truncate text-xs font-medium text-foreground"
+                        testID="composer-context-chip-label"
+                      >
+                        {displayLabel()}
+                      </Text>
+                    </View>
+                    <View
+                      role="button"
+                      focusable
+                      accessibilityLabel={
+                        isThread()
+                          ? `Remove thread reference ${fullLabel()}`
+                          : `Remove file reference ${fullLabel()}`
+                      }
+                      testID="composer-context-chip-remove"
+                      onPress={removeChip}
+                      class="ml-0.5 items-center justify-center rounded-sm p-0.5 text-muted-foreground hover:bg-accent/80 hover:text-foreground"
+                    >
+                      <UiIcon name="x" class="size-2.5 shrink-0 tint-muted-foreground" />
+                    </View>
+                  </View>
+                );
+              };
+
               const keyPlugin = new RichEditorPlugin("composerKeys");
               keyPlugin.capturing = true;
               keyPlugin.captureKeys(
@@ -5148,6 +5374,7 @@ export function ChatComposer(props: ChatComposerProps) {
               const rowEditor = createRichEditor({
                 extensions: createComposerExtensions({
                   renderCitationNodeView,
+                  renderContextChipNodeView,
                 }),
                 plugins: [
                   keyPlugin,
@@ -5164,6 +5391,7 @@ export function ChatComposer(props: ChatComposerProps) {
                 const sel = rowEditor.selection;
                 const headPos = typeof sel.head === "number" ? sel.head : getComposerDocEndPos(doc);
                 const cursorOffset = selectionPosToTextOffset(doc, headPos);
+                const afterChip = isPosImmediatelyAfterContextChip(doc, headPos);
                 latestRowDraft = value;
                 if (currentComposerKey() === rowKey) {
                   if (untracked(() => stashPanelOpen())) {
@@ -5174,6 +5402,7 @@ export function ChatComposer(props: ChatComposerProps) {
                   if (untracked(() => historyIndex()) !== -1) {
                     resetHistoryNavigation();
                   }
+                  cursorAfterContextChip.set(afterChip);
                   composerSelection.set({ start: cursorOffset, end: cursorOffset });
                   draft.set(value);
                   draftKey.set(rowKey);
@@ -5279,6 +5508,48 @@ export function ChatComposer(props: ChatComposerProps) {
                     });
                   }
                 },
+                replaceRangeWithContextChip: (rangeStart, rangeEnd, chip, trailingSpace = true) => {
+                  if (disposed || rowEnvId === null || rowThreadId === null) return false;
+                  const doc = rowEditor.getJSON();
+                  const wireText = serializeComposerDocToWireText(doc);
+                  const from = textOffsetToSelectionPos(doc, rangeStart);
+                  const hasNextSpace = trailingSpace && wireText[rangeEnd] === " ";
+                  const to = textOffsetToSelectionPos(
+                    doc,
+                    hasNextSpace ? rangeEnd + 1 : rangeEnd,
+                  );
+                  const nodes: RichNodeJSON[] = [createContextChipNode(chip)];
+                  if (trailingSpace) {
+                    nodes.push({ type: "text", text: " " });
+                  }
+                  let ok = rowEditor.run(
+                    insertContentAt({ from, to }, nodes, { updateSelection: true }),
+                  );
+                  if (!ok) {
+                    const deleted = rowEditor.run(deleteRange({ from, to }));
+                    rowEditor.run(setTextSelection(from, from));
+                    ok = deleted && rowEditor.insertContent(nodes);
+                  }
+                  if (!ok) return false;
+                  syncFromEditor();
+                  const nextDoc = rowEditor.getJSON();
+                  const headPos =
+                    typeof rowEditor.selection.head === "number"
+                      ? rowEditor.selection.head
+                      : getComposerDocEndPos(nextDoc);
+                  const cursorOffset = selectionPosToTextOffset(nextDoc, headPos);
+                  if (currentComposerKey() === rowKey) {
+                    cursorAfterContextChip.set(isPosImmediatelyAfterContextChip(nextDoc, headPos));
+                    composerSelection.set({ start: cursorOffset, end: cursorOffset });
+                    persistComposerSelection(props.registry, rowKey, {
+                      start: cursorOffset,
+                      end: cursorOffset,
+                    });
+                  }
+                  rowEditor.focus();
+                  rowEditorRef?.focus();
+                  return true;
+                },
               };
 
               composerInput = rowHandle;
@@ -5313,6 +5584,7 @@ export function ChatComposer(props: ChatComposerProps) {
                   activeRowKey = null;
                   activeRowSyncSelection = null;
                   activeRowSetDraft = null;
+                  cursorAfterContextChip.set(false);
                   imeComposing.set(false);
                   composerFocusWithin.set(false);
                 }
@@ -5359,6 +5631,10 @@ export function ChatComposer(props: ChatComposerProps) {
                       return;
                     }
                     if (currentComposerKey() === rowKey) {
+                      cursorAfterContextChip.set(
+                        selection.from === selection.to &&
+                          isPosImmediatelyAfterContextChip(doc, selection.to),
+                      );
                       composerSelection.set({ start, end });
                     }
                     persistComposerSelection(props.registry, rowKey, { start, end });
