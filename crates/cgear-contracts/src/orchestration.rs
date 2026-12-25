@@ -1327,6 +1327,24 @@ pub enum ShellStreamMessage {
     Synchronized { seq: u64 },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadPreviewState {
+    pub thread_id: ThreadId,
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport_height: Option<u32>,
+    pub updated_at: IsoDateTime,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ThreadStreamMessage {
@@ -1351,6 +1369,11 @@ pub enum ThreadStreamMessage {
     RequestUpdated { seq: u64, request: RuntimeRequest },
     #[serde(rename_all = "camelCase")]
     DelegatedTaskUpdated { seq: u64, task: DelegatedTaskRecord },
+    #[serde(rename_all = "camelCase")]
+    PreviewStateUpdated {
+        seq: u64,
+        state: ThreadPreviewState,
+    },
     #[serde(rename_all = "camelCase")]
     Synchronized { seq: u64 },
 }

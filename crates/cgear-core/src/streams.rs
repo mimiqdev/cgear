@@ -252,6 +252,7 @@ impl ThreadSubscription {
         match msg {
             // Ephemeral streaming deltas share the latest persisted seq and must always flow.
             ThreadStreamMessage::TextDelta { seq, .. } => *seq >= self.head_seq,
+            ThreadStreamMessage::PreviewStateUpdated { .. } => true,
             other => {
                 let seq = thread_msg_seq(other);
                 if seq <= self.head_seq {
@@ -475,6 +476,7 @@ fn thread_msg_seq(msg: &ThreadStreamMessage) -> u64 {
         | ThreadStreamMessage::TextDelta { seq, .. }
         | ThreadStreamMessage::RequestUpdated { seq, .. }
         | ThreadStreamMessage::DelegatedTaskUpdated { seq, .. }
+        | ThreadStreamMessage::PreviewStateUpdated { seq, .. }
         | ThreadStreamMessage::Synchronized { seq } => *seq,
     }
 }

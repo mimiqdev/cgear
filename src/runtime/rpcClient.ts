@@ -105,6 +105,7 @@ import type {
   ThreadIssueLink,
   ThreadIssuesResponse,
   ThreadItemsPage,
+  ThreadPreviewState,
   ThreadPullRequestLink,
   ThreadPullRequestSnapshot,
   IssueComment,
@@ -1507,6 +1508,35 @@ export async function respondSecretRequest(
     postJsonInit(token, request),
   );
   return expectRecord<SecretRequestRespondResponse>(payload, "secret request respond");
+}
+
+export async function fetchThreadPreview(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  signal?: AbortSignal,
+): Promise<ThreadPreviewState> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/preview"),
+    getInit(token, signal),
+  );
+  return expectRecord<ThreadPreviewState>(payload, "thread preview");
+}
+
+export async function closeThreadPreview(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  signal?: AbortSignal,
+): Promise<ThreadPreviewState> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/preview/close"),
+    {
+      ...postJsonInit(token, {}),
+      signal,
+    },
+  );
+  return expectRecord<ThreadPreviewState>(payload, "thread preview close");
 }
 
 export async function reviewThreadPullRequest(

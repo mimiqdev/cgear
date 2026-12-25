@@ -1804,6 +1804,17 @@ export type ShellStreamMessage =
       seq: number;
     };
 
+export interface ThreadPreviewState {
+  threadId: ThreadId;
+  active: boolean;
+  tabId?: string;
+  url?: string;
+  title?: string;
+  viewportWidth?: number;
+  viewportHeight?: number;
+  updatedAt: IsoDateTime;
+}
+
 export type ThreadStreamMessage =
   | {
       type: "snapshot";
@@ -1843,6 +1854,11 @@ export type ThreadStreamMessage =
       type: "delegatedTaskUpdated";
       seq: number;
       task: DelegatedTaskRecord;
+    }
+  | {
+      type: "previewStateUpdated";
+      seq: number;
+      state: ThreadPreviewState;
     }
   | {
       type: "synchronized";

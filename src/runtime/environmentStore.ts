@@ -22,6 +22,7 @@ import type {
   ThreadDetail,
   ThreadId,
   ThreadItemsPage,
+  ThreadPreviewState,
   ThreadShell,
   ThreadStreamMessage,
   TurnItem,
@@ -103,6 +104,8 @@ function inferThreadId(msg: ThreadStreamMessage): ThreadId | null {
       return msg.request.threadId;
     case "delegatedTaskUpdated":
       return msg.task.parentThreadId;
+    case "previewStateUpdated":
+      return msg.state.threadId;
     case "synchronized":
       return null;
   }
@@ -171,6 +174,8 @@ export class EnvironmentStore {
 
   /** Per-thread detail cache, keyed by thread id. */
   readonly threadDetails = new Map<ThreadId, ThreadDetail>();
+  /** Latest server-side agent preview state per thread (ephemeral, synced via WS). */
+  readonly threadPreviewStates = signal<Record<string, ThreadPreviewState>>({});
   /** Last committed thread stream sequence per thread. */
   readonly threadSeqMap = new Map<ThreadId, number>();
   /** Last committed peer thread stream sequence per `${linkId}:${remoteThreadId}`. */
@@ -501,6 +506,10 @@ export class EnvironmentStore {
     if (this.removedThreadShellSeq.has(threadId)) return;
     const inferred = inferThreadId(msg);
     if (inferred !== null && inferred !== threadId) return;
+    if (msg.type === "previewStateUpdated") {
+      this.setThreadPreviewState(threadId, msg.state);
+      return;
+    }
     const currentSeq = this.threadSeqMap.get(threadId) ?? 0;
     const hasSnapshot = this.threadSnapshotIds.has(threadId);
     const result = this.applyStreamMessage(
@@ -657,6 +666,9 @@ export class EnvironmentStore {
           delegatedTasks: upsertById(detail.delegatedTasks, msg.task, (task) => task.taskId),
           seq: msg.seq,
         };
+
+      case "previewStateUpdated":
+        return detail;
 
       case "synchronized":
         return { ...detail, seq: msg.seq };
@@ -917,6 +929,22 @@ export class EnvironmentStore {
     this.activeThreadId.set(threadId);
   }
 
+  setThreadPreviewState(threadId: ThreadId, state: ThreadPreviewState): void {
+    this.threadPreviewStates.update((current) => {
+      if (!state.active) {
+        if (!(threadId in current)) return current;
+        const next = { ...current };
+        delete next[threadId];
+        return next;
+      }
+      return { ...current, [threadId]: state };
+    });
+  }
+
+  getThreadPreviewState(threadId: ThreadId): ThreadPreviewState | null {
+    return this.threadPreviewStates()[threadId] ?? null;
+  }
+
   getThreadDetail(threadId: ThreadId): ThreadDetail | null {
     this.detailsRevision();
     return this.threadDetails.get(threadId) ?? null;
@@ -981,6 +1009,7 @@ export class EnvironmentStore {
       this.peerLinks.set([]);
       this.peerThreadDetails.set({});
       this.terminalBuffers.set({});
+      this.threadPreviewStates.set({});
       this.detailsRevision.update((revision) => revision + 1);
     });
     this.hasShellSnapshot = false;

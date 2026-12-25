@@ -63,6 +63,7 @@ pub struct AppState {
     pub state_dir: Option<PathBuf>,
     pub(crate) receive_locks: Arc<[tokio::sync::Mutex<()>; 64]>,
     pub attachment_store: Arc<AttachmentStore>,
+    pub preview_browser: crate::preview_browser::PreviewBrowserManager,
     pub secret_requests: crate::secret_requests::SecretRequestManager,
     pub pr_watcher: PrWatcher,
     pub(crate) keep_awake_notify: Arc<tokio::sync::Notify>,
@@ -120,6 +121,9 @@ impl AppState {
         orchestrator.set_mcp_sessions(mcp_registry.clone());
 
         let pty_manager = Arc::new(PtyManager::new());
+        let preview_browser = crate::preview_browser::PreviewBrowserManager::new(
+            crate::preview_browser::PreviewBrowserConfig::from_env(listen_addr.port()),
+        );
         let workspace_gates = crate::workspace_api::WorkspaceGates::default();
         let setup = crate::worktree_setup::SetupRunner::new(
             orchestrator.db().clone(), pty_manager.clone(), worktrees_root.clone(),
@@ -134,8 +138,10 @@ impl AppState {
         );
         let terminals = pty_manager.clone();
         let scripts = settlement_scripts.clone();
+        let previews = preview_browser.clone();
         orchestrator.set_terminal_cleanup(move |owners| {
             terminals.detach_threads(owners);
+            previews.schedule_close_threads(owners);
             scripts.wake();
         });
         let terminals = pty_manager.clone();
@@ -187,6 +193,7 @@ impl AppState {
             state_dir,
             receive_locks: Arc::new(std::array::from_fn(|_| tokio::sync::Mutex::new(()))),
             attachment_store,
+            preview_browser,
             secret_requests,
             pr_watcher: PrWatcher::new(),
             keep_awake_notify: Arc::new(tokio::sync::Notify::new()),
@@ -214,6 +221,14 @@ impl AppState {
         let store = Arc::new(AttachmentStore::new(attachments_dir));
         self.orchestrator.set_attachment_store(store.clone());
         self.attachment_store = store;
+        self
+    }
+
+    pub fn with_preview_browser_config(
+        self,
+        config: crate::preview_browser::PreviewBrowserConfig,
+    ) -> Self {
+        self.preview_browser.set_config(config);
         self
     }
 
@@ -1306,10 +1321,63 @@ async fn ws_loop(
                                                 }
                                                 let tx = out_tx.clone();
                                                 let tid = thread_id.clone();
+                                                let can_preview = session.has_scope(AuthScope::PreviewOperate);
+                                                let mut preview_rx = can_preview.then(|| state.preview_browser.subscribe());
+                                                let initial_preview = can_preview
+                                                    .then(|| state.preview_browser.thread_preview_state(&tid))
+                                                    .filter(|s| s.active);
                                                 let handle = tokio::spawn(async move {
-                                                    while let Some(message) = sub.recv().await {
-                                                        if !queue_frame(&tx, &WsServerFrame::ThreadEvent { thread_id: tid.clone(), message }) {
-                                                            break;
+                                                    if let Some(preview_state) = initial_preview {
+                                                        let _ = queue_frame(
+                                                            &tx,
+                                                            &WsServerFrame::ThreadEvent {
+                                                                thread_id: tid.clone(),
+                                                                message: cgear_contracts::ThreadStreamMessage::PreviewStateUpdated {
+                                                                    seq: 0,
+                                                                    state: preview_state,
+                                                                },
+                                                            },
+                                                        );
+                                                    }
+                                                    loop {
+                                                        tokio::select! {
+                                                            maybe_msg = sub.recv() => {
+                                                                match maybe_msg {
+                                                                    Some(message) => {
+                                                                        if !queue_frame(&tx, &WsServerFrame::ThreadEvent { thread_id: tid.clone(), message }) {
+                                                                            break;
+                                                                        }
+                                                                    }
+                                                                    None => break,
+                                                                }
+                                                            }
+                                                            maybe_preview = async {
+                                                                match preview_rx.as_mut() {
+                                                                    Some(rx) => rx.recv().await,
+                                                                    None => std::future::pending().await,
+                                                                }
+                                                            } => {
+                                                                match maybe_preview {
+                                                                    Ok((ev_tid, preview_state)) if ev_tid == tid => {
+                                                                        if !queue_frame(
+                                                                            &tx,
+                                                                            &WsServerFrame::ThreadEvent {
+                                                                                thread_id: tid.clone(),
+                                                                                message: cgear_contracts::ThreadStreamMessage::PreviewStateUpdated {
+                                                                                    seq: 0,
+                                                                                    state: preview_state,
+                                                                                },
+                                                                            },
+                                                                        ) {
+                                                                            break;
+                                                                        }
+                                                                    }
+                                                                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                                                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                                                        preview_rx = None;
+                                                                    }
+                                                                }
+                                                            }
                                                         }
                                                     }
                                                 });
@@ -1676,6 +1744,26 @@ async fn get_attachment(
     Ok(build_byte_range_response(body, total, mime, cache_control, range, csp))
 }
 
+async fn get_thread_preview(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+) -> ApiResult<cgear_contracts::ThreadPreviewState> {
+    authenticate_with_scope(&state, &headers, AuthScope::PreviewOperate)?;
+    let tid = ThreadId::new(thread_id);
+    Ok(Json(state.preview_browser.thread_preview_state(&tid)))
+}
+
+async fn post_thread_preview_close(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+) -> ApiResult<cgear_contracts::ThreadPreviewState> {
+    authenticate_with_scope(&state, &headers, AuthScope::PreviewOperate)?;
+    let tid = ThreadId::new(thread_id);
+    Ok(Json(state.preview_browser.close_thread(&tid).await))
+}
+
 async fn post_mcp(State(state): State<AppState>, headers: HeaderMap, body: String) -> Response {
     mcp::handle_mcp(&state, &headers, &body).await
 }
@@ -1730,6 +1818,14 @@ fn build_inner_router(state: AppState) -> Router {
         .route(
             "/api/threads/{thread_id}/secret-requests/{request_id}/respond",
             post(crate::secret_requests::post_secret_request_respond),
+        )
+        .route(
+            "/api/threads/{thread_id}/preview",
+            get(get_thread_preview),
+        )
+        .route(
+            "/api/threads/{thread_id}/preview/close",
+            post(post_thread_preview_close),
         )
         .route("/api/providers", get(get_providers))
         .route("/api/providers/{id}/models", get(get_provider_models))

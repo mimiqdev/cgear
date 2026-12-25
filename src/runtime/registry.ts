@@ -175,6 +175,8 @@ import {
   fetchTaskFolderInspection,
   fetchTerminals as fetchTerminalsHttp,
   fetchThreadItemsPage as fetchThreadItemsPageHttp,
+  fetchThreadPreview as fetchThreadPreviewHttp,
+  closeThreadPreview as closeThreadPreviewHttp,
   fastForwardReview as fastForwardReviewHttp,
   fetchThreadPullRequest as fetchThreadPullRequestHttp,
   fetchThreadPullRequests as fetchThreadPullRequestsHttp,
@@ -2743,6 +2745,45 @@ export class ClientRegistry {
       threadId,
       signal,
     );
+  }
+
+  getThreadPreviewState(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+  ): import("../contracts").ThreadPreviewState | null {
+    return this.getStore(environmentId)?.getThreadPreviewState(threadId) ?? null;
+  }
+
+  async fetchThreadPreview(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    signal?: AbortSignal,
+  ): Promise<import("../contracts").ThreadPreviewState> {
+    const connection = this.requireConnection(environmentId);
+    const state = await fetchThreadPreviewHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      signal,
+    );
+    connection.store.setThreadPreviewState(threadId, state);
+    return state;
+  }
+
+  async closeThreadPreview(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    signal?: AbortSignal,
+  ): Promise<import("../contracts").ThreadPreviewState> {
+    const connection = this.requireConnection(environmentId);
+    const state = await closeThreadPreviewHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      signal,
+    );
+    connection.store.setThreadPreviewState(threadId, state);
+    return state;
   }
 
   async getWorktreeSetup(environmentId: EnvironmentId, threadId: ThreadId, signal?: AbortSignal) {
