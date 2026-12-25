@@ -368,7 +368,6 @@ export interface SidebarProjectMenuInput {
   canMoveUp: boolean;
   canMoveDown: boolean;
   onNewThread: () => void;
-  onNewWorktreeThread: () => void;
   onCopyPath: () => void;
   onMoveUp: () => void;
   onMoveDown: () => void;
@@ -384,12 +383,6 @@ export function buildProjectMenuEntries(input: SidebarProjectMenuInput): Sidebar
       id: "project-new-thread",
       label: "New thread",
       onSelect: input.onNewThread,
-    },
-    {
-      kind: "action",
-      id: "project-new-worktree",
-      label: "New worktree thread",
-      onSelect: input.onNewWorktreeThread,
     },
     {
       kind: "action",
@@ -469,7 +462,6 @@ export interface SidebarGroupMenuInput {
   canMoveUp: boolean;
   canMoveDown: boolean;
   onNewThread: () => void;
-  onNewWorktreeThread: () => void;
   onCopyPath: () => void;
   onMoveUp: () => void;
   onMoveDown: () => void;
@@ -486,12 +478,6 @@ export function buildGroupMenuEntries(input: SidebarGroupMenuInput): SidebarMenu
       id: "group-new-thread",
       label: "New thread",
       onSelect: input.onNewThread,
-    },
-    {
-      kind: "action",
-      id: "group-new-worktree",
-      label: "New worktree thread",
-      onSelect: input.onNewWorktreeThread,
     },
     {
       kind: "action",
