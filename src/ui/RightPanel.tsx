@@ -126,6 +126,9 @@ export interface RightPanelProps {
   onClearRequestedIssue?: () => void;
   requestedChanges?: { nonce: number } | null;
   onClearRequestedChanges?: () => void;
+  requestedSurface?: { kind: "changes" | "files" | "terminal"; nonce: number } | null;
+  onClearRequestedSurface?: () => void;
+  onTerminalFocusChange?: (focused: boolean) => void;
   onCreatePullRequest?: () => void;
   onOpenFile?: (path: string, line?: number) => void;
   onAttachTerminalContext?: (chip: TerminalContextChip) => void;
@@ -1020,12 +1023,32 @@ export function RightPanel(props: RightPanelProps) {
     }
   });
 
+  effect(() => {
+    const requested = props.requestedSurface ?? null;
+    if (requested !== null) {
+      untracked(() => {
+        openOrActivateSurface({ id: requested.kind, kind: requested.kind });
+        props.onClearRequestedSurface?.();
+      });
+    }
+  });
+
   const activeSurface = computed<RightPanelSurface>(
     () =>
       surfaces().find((entry) => entry.id === activeSurfaceId()) ??
       surfaces()[0] ??
       DEFAULT_SURFACE,
   );
+  effect(() => {
+    if (activeSurface().kind !== "terminal") {
+      props.onTerminalFocusChange?.(false);
+    }
+  });
+
+  cleanup(() => {
+    props.onTerminalFocusChange?.(false);
+  });
+
   const activeThreadSurfaceId = computed<ThreadId | null>(() => {
     const surface = activeSurface();
     return surface.kind === "thread" ? surface.threadId : null;
@@ -1667,7 +1690,8 @@ export function RightPanel(props: RightPanelProps) {
             <TerminalTab registry={props.registry}
               onOpenFile={props.onOpenFile === undefined ? undefined : openPanelFile}
               requestedTerminalId={props.requestedTerminalId} onTerminalOpened={props.onTerminalOpened}
-              onAttachTerminalContext={props.onAttachTerminalContext} />
+              onAttachTerminalContext={props.onAttachTerminalContext}
+              onTerminalFocusChange={props.onTerminalFocusChange} />
           </If>
           <If when={activeSurface().kind === "peers"}>
             <PeersPanel registry={props.registry} />

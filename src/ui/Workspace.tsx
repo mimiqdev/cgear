@@ -44,7 +44,7 @@ import {
 import { MainSubagentStatus } from "./SubagentsTab";
 import { ApprovalBar } from "./ApprovalBar";
 import { clearComposerCache } from "./composerDraftState";
-import { ChatComposer, type CitationInsertRequest } from "./ChatComposer";
+import { ChatComposer, type CitationInsertRequest, type ComposerVimHandle } from "./ChatComposer";
 import { ChatHeader } from "./ChatHeader";
 import { CommandPalette } from "./CommandPalette";
 import { HandoffDialog } from "./HandoffDialog";
@@ -62,7 +62,7 @@ import type { RequestedIssueTarget } from "./IssueDetailPanel";
 import { SettingsDialog } from "./SettingsDialog";
 import { IssuesPage } from "./IssuesPage";
 import { PullRequestsPage } from "./PullRequestsPage";
-import { Sidebar, type SidebarMainPage } from "./Sidebar";
+import { Sidebar, type SidebarMainPage, type SidebarVimController } from "./Sidebar";
 import {
   formatAssistantCitationsForPrompt,
   type AssistantCitation,
@@ -74,7 +74,9 @@ import {
   resolveThreadOpenRoute,
 } from "./sideChat";
 import { createSideChatController } from "./useSideChat";
-import { Timeline, type QuotedSnippet } from "./Timeline";
+import { Timeline, type QuotedSnippet, type TimelineVimController } from "./Timeline";
+import { VimModeOverlay } from "./VimModeOverlay";
+import { vimModeStore as defaultVimModeStore, type VimAction, type VimModeStore } from "./vimMode";
 import { UiIcon, UiIconButton } from "./icons";
 import { UiBadge, UiButton } from "./primitives";
 
@@ -122,6 +124,8 @@ export interface WorkspaceProps {
   storage?: WebStorageLike;
   /** Optional keybindings store override (used by isolated tests). */
   keybindings?: KeybindingsStore;
+  /** Optional Vim mode store override (used by isolated tests). */
+  vimMode?: VimModeStore;
   /** Optional reactive viewport width override (used by headless resize tests). */
   viewportWidthOverride?: Accessor<number | null>;
   /** Optional managed local server controller (desktop only). */
@@ -145,6 +149,7 @@ export function Workspace(props: WorkspaceProps) {
   })();
   const storage = props.storage;
   const activeKeybindings = props.keybindings ?? defaultKeybindingsStore;
+  const activeVimMode = props.vimMode ?? defaultVimModeStore;
   const closedViews = createClosedPanelViews(storage);
   const requestedView = signal<ClosedPanelView | null>(null);
   const activeMainPage = signal<SidebarMainPage>("chat");
@@ -242,7 +247,18 @@ export function Workspace(props: WorkspaceProps) {
   let inspectorContainer: FocusableElementLike | null = null;
   let sidebarFocusWithin = false;
   let inspectorFocusWithin = false;
-  let focusedEditor: { focus: () => void } | null = null;
+  let focusedEditor: { focus: () => void; blur?: () => void } | null = null;
+  let composerVimHandle: ComposerVimHandle | null = null;
+  let sidebarVimController: SidebarVimController | null = null;
+  let timelineVimController: TimelineVimController | null = null;
+  const composerFocused = signal(false);
+  const terminalFocused = signal(false);
+  const otherInputFocused = signal(false);
+  const vimCursorKey = signal<string | null>(null);
+  const vimPaneIndicatorVisible = (pane: "sidebar" | "timeline" | "right") =>
+    activeVimMode.enabled() &&
+    activeVimMode.mode() === "normal" &&
+    activeVimMode.activePane() === pane;
 
   const handleContainerFocusOut = (
     containerRef: () => FocusableElementLike | null,
@@ -440,6 +456,7 @@ export function Workspace(props: WorkspaceProps) {
   const requestedPullRequest = signal<RequestedPullRequest | null>(null);
   const requestedIssue = signal<RequestedIssueTarget | null>(null);
   const requestedChanges = signal<{ nonce: number } | null>(null);
+  const requestedSurface = signal<{ kind: "changes" | "files" | "terminal"; nonce: number } | null>(null);
   const createPrRequestNonce = signal(0);
   const requestedItemId = signal<TurnItemId | null>(null);
   let citationActivationCounter = 0;
@@ -1066,8 +1083,226 @@ export function Workspace(props: WorkspaceProps) {
   // Hydrate persisted keybindings from NSH Storage and stay synced across windows.
   effect(() => {
     void activeKeybindings.hydrate();
+    void activeVimMode.hydrate();
     const unsubscribe = activeKeybindings.subscribeStorageChanges();
-    return () => unsubscribe();
+    return () => {
+      unsubscribe();
+      activeVimMode.dispose();
+    };
+  });
+
+  // Keep Vim mode synced with composer, terminal, and other editable inputs.
+  effect(() => {
+    if (!activeVimMode.enabled()) {
+      activeVimMode.mode.set("normal");
+      return;
+    }
+    if (terminalFocused() && inspectorOpen()) {
+      activeVimMode.clearPending();
+      activeVimMode.mode.set("terminal");
+      return;
+    }
+    if (composerFocused() || otherInputFocused()) {
+      activeVimMode.clearPending();
+      activeVimMode.mode.set("insert");
+      return;
+    }
+    activeVimMode.mode.set("normal");
+  });
+
+  // Reset terminal focus when the right panel closes.
+  effect(() => {
+    if (!inspectorOpen() && terminalFocused()) {
+      terminalFocused.set(false);
+    }
+  });
+
+  // Keep active Vim pane on a visible pane whenever sidebar or right panel closes.
+  effect(() => {
+    if (!activeVimMode.enabled()) return;
+    const pane = activeVimMode.activePane();
+    if (pane === "sidebar" && !sidebarOpen()) {
+      activeVimMode.activePane.set("timeline");
+    } else if (pane === "right" && !inspectorOpen()) {
+      activeVimMode.activePane.set("timeline");
+    }
+  });
+
+  const dispatchVimAction = (action: VimAction) => {
+    switch (action.type) {
+      case "none":
+      case "cancel":
+      case "toggleCheatSheet":
+      case "switchPane":
+        return;
+      case "focusComposer":
+        activeMainPage.set("chat");
+        composerVimHandle?.focus();
+        return;
+      case "move":
+        if (action.pane === "sidebar") {
+          sidebarVimController?.moveCursor(action.delta);
+        } else if (action.pane === "timeline") {
+          timelineVimController?.scrollBy(action.delta);
+        }
+        return;
+      case "halfPage": {
+        const sign = action.direction === "down" ? 1 : -1;
+        if (action.pane === "sidebar") {
+          sidebarVimController?.moveCursor(sign * 8 * action.count);
+        } else if (action.pane === "timeline") {
+          timelineVimController?.scrollBy(sign * 320 * action.count);
+        }
+        return;
+      }
+      case "jumpTop":
+        if (action.pane === "sidebar") sidebarVimController?.jumpTop();
+        else if (action.pane === "timeline") timelineVimController?.scrollToTop();
+        return;
+      case "jumpBottom":
+        if (action.pane === "sidebar") sidebarVimController?.jumpBottom();
+        else if (action.pane === "timeline") timelineVimController?.scrollToBottom();
+        return;
+      case "jumpTurn":
+        timelineVimController?.jumpTurn(action.direction, action.count);
+        return;
+      case "openPage":
+        activeMainPage.set(action.page);
+        activeVimMode.activePane.set("timeline");
+        return;
+      case "openRightPanelTab":
+        requestedSurface.update((prev) => ({ kind: action.tab, nonce: (prev?.nonce ?? 0) + 1 }));
+        openInspector();
+        activeVimMode.activePane.set("right");
+        return;
+      case "openSettings":
+        openGeneralSettings();
+        return;
+      case "toggleSidebar":
+        setSidebarOpen(!sidebarOpen());
+        return;
+      case "sidebarOpen":
+        if (sidebarVimController?.openCursor() && action.focusTimeline) {
+          activeVimMode.activePane.set("timeline");
+        }
+        return;
+      case "sidebarNewThread":
+        sidebarVimController?.createNewThread();
+        return;
+      case "timelineFind":
+        timelineVimController?.openSearch();
+        return;
+    }
+  };
+
+  // Bind NORMAL-mode Vim keys only when enabled, in normal mode, and no dialog/recorder is active.
+  effect(() => {
+    if (
+      !activeVimMode.enabled() ||
+      activeVimMode.mode() !== "normal" ||
+      isAnyDialogOpen() ||
+      citationEditorOpen() ||
+      activeKeybindings.isRecording()
+    ) {
+      return;
+    }
+    const pendingPrefix = activeVimMode.pendingPrefix();
+    const unbinders: Array<() => void> = [];
+    const bindKey = (keymapKey: string, vimKey: string, repeat: boolean) => {
+      try {
+        unbinders.push(
+          keymap.bind(
+            keymapKey,
+            () => {
+              const action = activeVimMode.handleNormalKey(vimKey, {
+                activePane: activeVimMode.activePane(),
+                sidebarOpen: sidebarOpen(),
+                rightPanelOpen: inspectorOpen(),
+              });
+              dispatchVimAction(action);
+            },
+            { when: "notEditing", repeat },
+          ),
+        );
+      } catch {
+        // Ignore platform-rejected chords.
+      }
+    };
+
+    // If the cheat sheet is open, only allow ? and Escape so background panes stay put.
+    if (activeVimMode.cheatSheetOpen()) {
+      bindKey("shift+/", "?", false);
+      bindKey("escape", "escape", false);
+      return () => {
+        for (const unbind of unbinders) unbind();
+      };
+    }
+
+    // Repeating navigation keys.
+    bindKey("j", "j", true);
+    bindKey("k", "k", true);
+    bindKey("ctrl+d", "ctrl+d", true);
+    bindKey("ctrl+u", "ctrl+u", true);
+
+    // Non-repeating normal-mode keys.
+    bindKey("i", "i", false);
+    bindKey("a", "a", false);
+    bindKey("h", "h", false);
+    bindKey("l", "l", false);
+    bindKey("ctrl+h", "ctrl+h", false);
+    bindKey("ctrl+l", "ctrl+l", false);
+    bindKey("g", "g", false);
+    bindKey("shift+g", "G", false);
+    bindKey("[", "[", false);
+    bindKey("]", "]", false);
+    bindKey("o", "o", false);
+    bindKey("n", "n", false);
+    bindKey("enter", "enter", false);
+    bindKey("/", "/", false);
+    bindKey("shift+/", "?", false);
+    bindKey("escape", "escape", false);
+    for (let d = 0; d <= 9; d += 1) {
+      bindKey(String(d), String(d), false);
+    }
+
+    // Bind chord second keys only while a prefix is pending.
+    if (pendingPrefix === "g") {
+      bindKey("p", "p", false);
+      bindKey("c", "c", false);
+      bindKey("f", "f", false);
+      bindKey("t", "t", false);
+      bindKey("s", "s", false);
+      bindKey("b", "b", false);
+    }
+
+    return () => {
+      for (const unbind of unbinders) unbind();
+    };
+  });
+
+  // Escape in INSERT mode blurs the composer back to NORMAL (menus/IME still close first).
+  effect(() => {
+    if (
+      !activeVimMode.enabled() ||
+      activeVimMode.mode() !== "insert" ||
+      !composerFocused() ||
+      isAnyDialogOpen() ||
+      citationEditorOpen() ||
+      activeKeybindings.isRecording()
+    ) {
+      return;
+    }
+    return keymap.bind(
+      "escape",
+      () => {
+        if (composerVimHandle?.isComposing() || composerVimHandle?.hasActiveMenu()) {
+          return;
+        }
+        composerVimHandle?.blur();
+        activeVimMode.mode.set("normal");
+      },
+      { when: "always", overFocused: true, repeat: false },
+    );
   });
 
   // NSH can consume Escape before the browser's window listener runs.
@@ -1203,14 +1438,25 @@ export function Workspace(props: WorkspaceProps) {
     const onFocusIn = (raw: unknown) => {
       const target = (raw as { target?: FocusableElementLike | null } | null)?.target ?? null;
       rememberCurrentNavFocus(target);
+      otherInputFocused.set(
+        isEditableElementLike(target as FocusableHintElementLike | null),
+      );
+    };
+    const onFocusOut = () => {
+      queueMicrotask(() => {
+        const active = captureDomActiveElement() as FocusableHintElementLike | null;
+        otherInputFocused.set(isEditableElementLike(active));
+      });
     };
     const onPointerDown = () => {
       cancelPendingNavFocusRestore();
     };
     doc.addEventListener("focusin", onFocusIn, true);
+    doc.addEventListener("focusout", onFocusOut, true);
     doc.addEventListener("pointerdown", onPointerDown, true);
     cleanup(() => {
       doc.removeEventListener?.("focusin", onFocusIn, true);
+      doc.removeEventListener?.("focusout", onFocusOut, true);
       doc.removeEventListener?.("pointerdown", onPointerDown, true);
     });
   }
@@ -1381,6 +1627,7 @@ export function Workspace(props: WorkspaceProps) {
             }}
             onFocusIn={() => {
               sidebarFocusWithin = true;
+              if (activeVimMode.enabled()) activeVimMode.activePane.set("sidebar");
             }}
             onFocusOut={() => {
               handleContainerFocusOut(
@@ -1390,9 +1637,12 @@ export function Workspace(props: WorkspaceProps) {
                 },
               );
             }}
-            class="h-full w-full"
+            class="relative h-full w-full"
             testID="workspace-sidebar-panel"
           >
+            <If when={vimPaneIndicatorVisible("sidebar")}>
+              <View class="pointer-events-none absolute top-0 left-0 right-0 z-30 h-0.5 bg-primary/60" />
+            </If>
             <If when={!compact()}>
               <Sidebar
                 notifications={notifications}
@@ -1407,6 +1657,12 @@ export function Workspace(props: WorkspaceProps) {
                 onCollapseSidebar={() => setSidebarOpen(false)}
                 onResetSidebarWidth={resetSidebarWidth}
                 titleBarLeftInset={titleBarInsets().sidebarLeftInset}
+                vimActive={computed(() => vimPaneIndicatorVisible("sidebar"))}
+                vimCursorKey={vimCursorKey}
+                onVimCursorKeyChange={(key) => vimCursorKey.set(key)}
+                onVimController={(controller) => {
+                  sidebarVimController = controller;
+                }}
                 onOpenSideChat={({ environmentId, parentThreadId, threadId }) => {
                   activeMainPage.set("chat");
                   const parent = findThreadShell(environmentId, parentThreadId);
@@ -1427,7 +1683,13 @@ export function Workspace(props: WorkspaceProps) {
           <View
             class="relative h-full flex-1 flex-col min-w-0 bg-background"
             testID="workspace-chat-panel"
+            onFocusIn={() => {
+              if (activeVimMode.enabled()) activeVimMode.activePane.set("timeline");
+            }}
           >
+            <If when={vimPaneIndicatorVisible("timeline")}>
+              <View class="pointer-events-none absolute top-0 left-0 right-0 z-30 h-0.5 bg-primary/60" />
+            </If>
             <If when={!sidebarOpen()}>
               <View
                 class="absolute left-3 top-2.5 z-20 rounded-md bg-background/90"
@@ -1633,6 +1895,9 @@ export function Workspace(props: WorkspaceProps) {
                 onClearRequestedItem={() => requestedItemId.set(null)}
                 requestedCitation={requestedCitation()}
                 onClearRequestedCitation={() => requestedCitation.set(null)}
+                onVimController={(controller) => {
+                  timelineVimController = controller;
+                }}
               />
               <If when={activeThread()?.lineage.relationshipToParent === "subagent"}>
                 <MainSubagentStatus registry={registry} />
@@ -1641,7 +1906,13 @@ export function Workspace(props: WorkspaceProps) {
               <ChatComposer
                 registry={registry}
                 onOpenFile={openFileInInspector}
-                onEditorFocus={(editor) => { focusedEditor = editor; }}
+                onEditorFocus={(editor) => {
+                  focusedEditor = editor;
+                  composerFocused.set(editor !== null);
+                }}
+                onVimHandle={(handle) => {
+                  composerVimHandle = handle;
+                }}
                 pendingQuote={pendingQuote()}
                 onClearQuote={clearActiveQuote}
                 pendingTerminalContexts={pendingTerminalContexts()}
@@ -1710,6 +1981,7 @@ export function Workspace(props: WorkspaceProps) {
             }}
             onFocusIn={() => {
               inspectorFocusWithin = true;
+              if (activeVimMode.enabled()) activeVimMode.activePane.set("right");
             }}
             onFocusOut={() => {
               handleContainerFocusOut(
@@ -1719,9 +1991,12 @@ export function Workspace(props: WorkspaceProps) {
                 },
               );
             }}
-            class="h-full w-full"
+            class="relative h-full w-full"
             testID="workspace-inspector-panel"
           >
+            <If when={vimPaneIndicatorVisible("right")}>
+              <View class="pointer-events-none absolute top-0 left-0 right-0 z-30 h-0.5 bg-primary/60" />
+            </If>
             <If when={layout().inlineInspectorVisible}>
               <RightPanel
                 registry={registry}
@@ -1751,6 +2026,9 @@ export function Workspace(props: WorkspaceProps) {
                 onClearRequestedIssue={() => requestedIssue.set(null)}
                 requestedChanges={requestedChanges()}
                 onClearRequestedChanges={() => requestedChanges.set(null)}
+                requestedSurface={requestedSurface()}
+                onClearRequestedSurface={() => requestedSurface.set(null)}
+                onTerminalFocusChange={(focused) => terminalFocused.set(focused)}
                 onCreatePullRequest={requestCreatePullRequest}
                 onOpenFile={openFileInInspector}
                 onAttachTerminalContext={attachTerminalContext}
@@ -1807,6 +2085,12 @@ export function Workspace(props: WorkspaceProps) {
               onCollapseSidebar={() => closeMobileSidebar(true)}
               onResetSidebarWidth={resetSidebarWidth}
               titleBarLeftInset={expandedSidebarLeftInset()}
+              vimActive={computed(() => vimPaneIndicatorVisible("sidebar"))}
+              vimCursorKey={vimCursorKey}
+              onVimCursorKeyChange={(key) => vimCursorKey.set(key)}
+              onVimController={(controller) => {
+                sidebarVimController = controller;
+              }}
               onOpenSideChat={({ environmentId, parentThreadId, threadId }) => {
                 activeMainPage.set("chat");
                 closeMobileSidebar(false);
@@ -1890,6 +2174,9 @@ export function Workspace(props: WorkspaceProps) {
               onClearRequestedIssue={() => requestedIssue.set(null)}
               requestedChanges={requestedChanges()}
               onClearRequestedChanges={() => requestedChanges.set(null)}
+              requestedSurface={requestedSurface()}
+              onClearRequestedSurface={() => requestedSurface.set(null)}
+              onTerminalFocusChange={(focused) => terminalFocused.set(focused)}
               onCreatePullRequest={requestCreatePullRequest}
               onOpenFile={openFileInInspector}
               onAttachTerminalContext={attachTerminalContext}
@@ -1945,6 +2232,7 @@ export function Workspace(props: WorkspaceProps) {
         notifications={notifications}
         initialTarget={settingsInitialTarget()}
         keybindings={activeKeybindings}
+        vimMode={activeVimMode}
         registry={registry}
         localBackendManager={props.localBackendManager}
         updater={updater}
@@ -1965,6 +2253,7 @@ export function Workspace(props: WorkspaceProps) {
           openPairingDialog();
         }}
       />
+      <VimModeOverlay vimMode={activeVimMode} />
     </View>
   );
 }

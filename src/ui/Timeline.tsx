@@ -155,6 +155,14 @@ import {
 
 export type QuotedSnippet = { text: string; author: string };
 
+export interface TimelineVimController {
+  scrollBy: (delta: number) => void;
+  scrollToTop: () => void;
+  scrollToBottom: () => void;
+  jumpTurn: (direction: -1 | 1, count?: number) => void;
+  openSearch: () => void;
+}
+
 export interface TimelineProps {
   registry: ClientRegistry;
   threadId?: ThreadId | null;
@@ -173,6 +181,7 @@ export interface TimelineProps {
   modalOpen?: boolean;
   requestedCitation?: AssistantCitationJumpRequest | null;
   onClearRequestedCitation?: () => void;
+  onVimController?: (controller: TimelineVimController | null) => void;
 }
 
 type UserMessageItem = Extract<TurnItem, { type: "user_message" }>;
@@ -656,6 +665,9 @@ export function Timeline(props: TimelineProps) {
     if (map.get(key) === ref) map.delete(key);
   };
   let listRef: ListRef | undefined;
+  let lastScrollOffsetY = 0;
+  let lastViewportHeight = 600;
+  let lastContentHeight = 0;
   let lastContext: string | null = null;
   let lastScrolledListContext: string | null = null;
   const readyContext = signal<string | null>(null);
@@ -1956,6 +1968,9 @@ export function Timeline(props: TimelineProps) {
   };
 
   const handleScroll = (event: ScrollEvent) => {
+    lastScrollOffsetY = event.offset.y;
+    if (event.size.height > 0) lastViewportHeight = event.size.height;
+    if (event.contentSize.height > 0) lastContentHeight = event.contentSize.height;
     if (toolbarSelection() !== null) {
       dismissToolbarSelection(false);
     }
@@ -2328,6 +2343,58 @@ export function Timeline(props: TimelineProps) {
     }
     listRef?.scrollToEnd({ animated: true });
   };
+
+  if (props.onVimController !== undefined) {
+    const scrollTimelineBy = (delta: number) => {
+      if (listRef === undefined) return;
+      const step = delta === 0 ? 0 : delta;
+      const maxOffset = Math.max(0, lastContentHeight - lastViewportHeight);
+      const nextOffset = Math.max(
+        0,
+        lastContentHeight > 0 ? Math.min(maxOffset, lastScrollOffsetY + step) : lastScrollOffsetY + step,
+      );
+      lastScrollOffsetY = nextOffset;
+      stickToBottom.set(lastContentHeight > 0 && maxOffset - nextOffset <= 32);
+      listRef.scrollToOffset({ offset: nextOffset, animated: false });
+    };
+    const scrollTimelineToTop = () => {
+      if (listRef === undefined) return;
+      pendingPaginationAnchor = null;
+      stickToBottom.set(false);
+      minimapAtEnd.set(false);
+      lastScrollOffsetY = 0;
+      const turns = minimapItems();
+      if (turns.length > 0) minimapCurrentIndex.set(0);
+      listRef.scrollToIndex({ index: 0, viewPosition: 0, animated: false });
+    };
+    const jumpTimelineTurn = (direction: -1 | 1, count = 1) => {
+      const turns = minimapItems();
+      if (turns.length === 0) return;
+      const current = minimapCurrentIndex() ?? (stickToBottom() ? turns.length - 1 : 0);
+      const targetIndex = Math.max(0, Math.min(turns.length - 1, current + direction * Math.max(1, count)));
+      const target = turns[targetIndex];
+      if (target !== undefined) {
+        handleMinimapSelect(target, targetIndex);
+      }
+    };
+    props.onVimController({
+      scrollBy: (delta) => {
+        // Scaled step so j/k move comfortably; large deltas pass through directly (half-page).
+        if (Math.abs(delta) >= 120) {
+          scrollTimelineBy(delta);
+        } else {
+          scrollTimelineBy(delta * 96);
+        }
+      },
+      scrollToTop: scrollTimelineToTop,
+      scrollToBottom: () => {
+        jumpToLatest();
+      },
+      jumpTurn: jumpTimelineTurn,
+      openSearch,
+    });
+    cleanup(() => props.onVimController?.(null));
+  }
 
   const handleMinimapSelect = (item: { id: TurnItemId; itemIndex: number }, position: number) => {
     pendingPaginationAnchor = null;

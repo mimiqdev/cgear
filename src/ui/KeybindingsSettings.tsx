@@ -23,6 +23,7 @@ import {
   EmptyTitle,
   Kbd,
   Separator,
+  Switch,
 } from "nsh-shadcn";
 
 import {
@@ -36,6 +37,7 @@ import {
   type KeybindingWhen,
   type KeybindingsStore,
 } from "./keybindings";
+import { vimModeStore, type VimModeStore } from "./vimMode";
 
 // Upstream reference: /tmp/t3code@739704f1
 // - apps/web/src/components/settings/KeybindingsSettings.tsx
@@ -51,6 +53,8 @@ const SHADCN_INPUT_CLASS =
 export interface KeybindingsSettingsProps {
   /** Optional isolated store (defaults to the workspace singleton backed by NSH Storage). */
   store?: KeybindingsStore;
+  /** Optional isolated Vim mode store (defaults to the workspace singleton backed by NSH Storage). */
+  vimMode?: VimModeStore;
   /** Optional external search query (e.g. passed down from SettingsDialog). */
   filterQuery?: string;
   /** Optional platform override used for formatting and conflict detection in tests. */
@@ -63,6 +67,7 @@ export interface KeybindingsSettingsProps {
 
 export function KeybindingsSettings(props: KeybindingsSettingsProps) {
   const store = props.store ?? keybindingsStore;
+  const vimMode = props.vimMode ?? vimModeStore;
   const localQuery = signal("");
   const searchFocused = signal(false);
   const recordingRuleId = signal<string | null>(null);
@@ -239,6 +244,7 @@ export function KeybindingsSettings(props: KeybindingsSettingsProps) {
   // Hydrate from NSH Storage on mount and keep in sync with cross-window updates.
   effect(() => {
     void store.hydrate();
+    void vimMode.hydrate();
     const unsub = store.subscribeStorageChanges();
     return () => unsub();
   });
@@ -344,6 +350,45 @@ export function KeybindingsSettings(props: KeybindingsSettingsProps) {
 
   return (
     <CardContent class="gap-4" testID="keybindings-settings">
+      <Card class="py-0 gap-0" testID="keybindings-vim-mode-card">
+        <View class="flex-row items-center justify-between gap-4 px-4 py-3">
+          <View class="flex-1 min-w-0 gap-0.5">
+            <View class="flex-row items-center gap-2">
+              <Text class="text-sm font-medium text-foreground">Vim Mode</Text>
+              <If when={vimMode.enabled()}>
+                <Badge
+                  label="Enabled"
+                  variant="outline"
+                  class="border-primary/30 bg-primary/10 text-primary"
+                />
+              </If>
+            </View>
+            <Text class="text-xs text-muted-foreground">
+              Navigate Sidebar, Timeline, and Right Panel with hjkl, gg/G, g chords, and ?. Disabled automatically inside inputs and the terminal.
+            </Text>
+          </View>
+          <View class="shrink-0 flex-row items-center gap-3">
+            <If when={vimMode.enabled()}>
+              <Button
+                variant="outline"
+                size="sm"
+                label="Cheat sheet (?)"
+                onPress={() => vimMode.cheatSheetOpen.set(true)}
+                testID="keybindings-vim-cheat-sheet"
+              />
+            </If>
+            <Switch
+              checked={vimMode.enabled()}
+              onCheckedChange={({ checked }) => {
+                void vimMode.setEnabled(checked);
+              }}
+              accessibilityLabel="Toggle Vim Mode"
+              testID="keybindings-vim-mode-switch"
+            />
+          </View>
+        </View>
+      </Card>
+
       <View class="flex-row items-center justify-between gap-3">
         <If when={props.filterQuery === undefined}>
           <View class="flex-1 min-w-0">
