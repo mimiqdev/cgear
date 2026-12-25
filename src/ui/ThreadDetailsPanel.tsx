@@ -708,18 +708,17 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
             <Button
               variant="default"
               size="xs"
+              label={issueLinking() ? "Adding…" : "Add"}
+              leading={
+                issueLinking() ? (
+                  <Spinner class="size-3" accessibilityLabel="Linking issue" />
+                ) : undefined
+              }
               disabled={issueLinking() || issueInputText().trim() === ""}
               onPress={() => void handleLinkIssue()}
               testID="thread-details-link-issue-submit"
               class="h-7 shrink-0 px-2 text-xs"
-            >
-              <If when={issueLinking()}>
-                <Spinner class="size-3" accessibilityLabel="Linking issue" />
-              </If>
-              <If when={!issueLinking()}>
-                <Text class="text-xs">Add</Text>
-              </If>
-            </Button>
+            />
           </View>
           <If when={issueLinkError() !== null}>
             <Text class="text-[11px] text-red-600 dark:text-red-400">

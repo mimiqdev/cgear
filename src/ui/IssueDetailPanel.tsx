@@ -519,18 +519,17 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
                       <Button
                         variant="default"
                         size="xs"
+                        label={commenting() ? "Posting…" : "Comment"}
+                        leading={
+                          commenting() ? (
+                            <Spinner class="size-3" accessibilityLabel="Posting comment" />
+                          ) : undefined
+                        }
                         disabled={commenting() || commentDraft().trim() === ""}
                         onPress={() => void handleCommentSubmit()}
                         testID="issue-comment-submit"
-                        class="h-7 gap-1 px-3 text-xs"
-                      >
-                        <If when={commenting()}>
-                          <Spinner class="size-3" accessibilityLabel="Posting comment" />
-                        </If>
-                        <Text class="text-xs">
-                          {commenting() ? "Posting…" : "Comment"}
-                        </Text>
-                      </Button>
+                        class="h-7 px-3 text-xs"
+                      />
                     </View>
                   </View>
                 </If>
