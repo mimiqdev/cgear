@@ -110,6 +110,7 @@ import {
   type SidebarThreadListMode,
   type WebStorageLike,
 } from "./sidebarOrganization";
+import { resolveSidebarThreadPullRequest } from "./sidebarPullRequest";
 import {
   buildSidebarListRows,
   type SidebarListEnvironmentInput,
@@ -4522,9 +4523,11 @@ function ThreadRow(props: ThreadRowProps) {
   });
   const groupIcon = computed(() => resolveThreadGroupIcon(thread().group?.icon));
   const forkSideChatAllowed = computed(() => canForkAsSideChat(thread()));
-  const pullRequest = computed(
-    () =>
-      props.registry.getThreadPullRequest(props.environmentId(), thread().id)?.pullRequest ?? null,
+  const pullRequest = computed(() =>
+    resolveSidebarThreadPullRequest(
+      thread(),
+      props.registry.getThreadPullRequest(props.environmentId(), thread().id),
+    ),
   );
   const statusBadge = computed(() => threadStatusBadge(thread().status));
   const branchLabel = computed(() => visibleBranchLabel(thread()));

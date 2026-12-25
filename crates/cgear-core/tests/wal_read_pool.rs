@@ -107,6 +107,7 @@ fn seed_thread(orch: &Orchestrator, project_id: &str, thread_id: &str, run_id: &
                                 forked_from_thread_id: None,
                                 forked_from_run_id: None,
                                 issues: Vec::new(),
+                                pull_requests: Vec::new(),
                             },
                         },
                     },

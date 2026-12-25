@@ -1301,6 +1301,7 @@ export interface ThreadShell {
   queueHeld?: boolean;
   limitRecovery?: LimitRecoveryState;
   issues?: ThreadIssueLink[];
+  pullRequests?: ThreadPullRequestLink[];
 }
 
 export interface RunRecord {

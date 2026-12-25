@@ -419,6 +419,7 @@ pub(crate) async fn post_thread_pull_request_link(
         )
         .map_err(|err| ApiError::internal(err.to_string()))?
     };
+    let _ = state.orchestrator.broadcast_thread_updated(&tid);
 
     Ok(Json(json!({
         "pullRequest": saved,

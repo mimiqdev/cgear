@@ -2902,17 +2902,23 @@ pub(crate) async fn post_thread_pr_merge(
             target.number,
             outcome.updated_info.as_ref(),
         );
-    } else if let Some(ref info) = outcome.updated_info
-        && let Ok(db) = state.orchestrator.db().lock()
-    {
-        let _ = ProjectionStore::update_thread_pull_request_snapshot(
-            db.connection(),
-            &tid,
-            &target.host,
-            &target.repository,
-            target.number,
-            info,
-        );
+    } else if let Some(ref info) = outcome.updated_info {
+        let updated = if let Ok(db) = state.orchestrator.db().lock() {
+            ProjectionStore::update_thread_pull_request_snapshot(
+                db.connection(),
+                &tid,
+                &target.host,
+                &target.repository,
+                target.number,
+                info,
+            )
+            .unwrap_or(false)
+        } else {
+            false
+        };
+        if updated {
+            let _ = state.orchestrator.broadcast_thread_updated(&tid);
+        }
     }
 
     let mut out = json!({
@@ -2988,6 +2994,41 @@ pub(crate) async fn post_thread_pull_request(
         .map_err(|err| ApiError::internal(err.to_string()))?
         .map_err(|err| map_workspace_err("forge_error", err))?;
     state.pr_watcher.invalidate_workspace(&root);
+    let target = forge::parse_pull_request_url(&pr.url).ok();
+    let (host, repo, number, url) = match target {
+        Some(t) => (t.host, t.repository, t.number, t.url),
+        None => {
+            let detected_host = forge::detect_forge_remote(&root)
+                .map(|r| r.host.to_ascii_lowercase())
+                .unwrap_or_else(|| match pr.forge {
+                    cgear_contracts::ForgeKind::Github => "github.com".to_owned(),
+                    cgear_contracts::ForgeKind::Forgejo => "codeberg.org".to_owned(),
+                });
+            (detected_host, pr.repo.clone(), pr.number, pr.url.clone())
+        }
+    };
+    if number > 0 && !url.trim().is_empty() {
+        let now = cgear_contracts::IsoDateTime::now();
+        let linked = if let Ok(db) = state.orchestrator.db().lock() {
+            ProjectionStore::upsert_thread_pull_request(
+                db.connection(),
+                &tid,
+                &host,
+                &repo,
+                number,
+                &url,
+                cgear_contracts::PullRequestLinkSource::Created,
+                &now,
+                Some(&pr),
+            )
+            .is_ok()
+        } else {
+            false
+        };
+        if linked {
+            let _ = state.orchestrator.broadcast_thread_updated(&tid);
+        }
+    }
     Ok(Json(pr))
 }
 

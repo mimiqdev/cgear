@@ -620,3 +620,78 @@ async fn shell_snapshot_retains_archived_threads_for_restore() {
         .expect("restored thread present");
     assert!(restored.archived_at.is_none());
 }
+
+#[tokio::test]
+async fn shell_snapshot_hydrates_thread_pull_requests_isolated_per_thread() {
+    let orch = make_orchestrator(Database::open_in_memory().expect("open memory db"));
+    let (project_id, thread_a) = setup_thread(&orch, "Thread A with PR").await;
+    let thread_b = ThreadId::generate();
+    let receipt = orch
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: thread_b.clone(),
+            project_id,
+            title: "Thread B without PR".to_owned(),
+            model_selection: model_selection(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: None,
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: None,
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .expect("thread B create");
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+
+    let now = IsoDateTime::new("2026-12-26T00:00:00Z");
+    {
+        let db = orch.db().lock().expect("db lock");
+        cgear_core::ProjectionStore::upsert_thread_pull_request(
+            db.connection(),
+            &thread_a,
+            "github.com",
+            "mimiqdev/cgear",
+            100,
+            "https://github.com/mimiqdev/cgear/pull/100",
+            cgear_contracts::PullRequestLinkSource::Created,
+            &now,
+            None,
+        )
+        .expect("upsert PR on thread A");
+        cgear_core::ProjectionStore::upsert_thread_pull_request(
+            db.connection(),
+            &thread_a,
+            "github.com",
+            "mimiqdev/cgear",
+            101,
+            "https://github.com/mimiqdev/cgear/pull/101",
+            cgear_contracts::PullRequestLinkSource::Stack,
+            &now,
+            None,
+        )
+        .expect("upsert stack PR on thread A");
+        cgear_core::ProjectionStore::unlink_thread_pull_request(
+            db.connection(),
+            &thread_a,
+            "github.com",
+            "mimiqdev/cgear",
+            101,
+        )
+        .expect("dismiss stack PR 101");
+    }
+
+    let snap = orch.get_shell_snapshot().expect("shell snapshot");
+    let shell_a = snap.threads.iter().find(|t| t.id == thread_a).expect("thread A");
+    let shell_b = snap.threads.iter().find(|t| t.id == thread_b).expect("thread B");
+
+    assert_eq!(shell_a.pull_requests.len(), 1);
+    assert_eq!(shell_a.pull_requests[0].number, 100);
+    assert!(shell_b.pull_requests.is_empty());
+}

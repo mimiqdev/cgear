@@ -1637,6 +1637,7 @@ mod tests {
                         queue_held: false,
                         limit_recovery: None,
                         issues: Vec::new(),
+                        pull_requests: Vec::new(),
                     },
                 )?;
                 crate::ProjectionStore::upsert_turn_item(

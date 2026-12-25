@@ -1582,8 +1582,8 @@ impl OrchestratorMcpService {
         };
         if number > 0 && !url.trim().is_empty() {
             let now = IsoDateTime::now();
-            if let Ok(db) = self.orchestrator.db().lock() {
-                let _ = ProjectionStore::upsert_thread_pull_request(
+            let linked = if let Ok(db) = self.orchestrator.db().lock() {
+                ProjectionStore::upsert_thread_pull_request(
                     db.connection(),
                     &thread_id,
                     &host,
@@ -1593,7 +1593,13 @@ impl OrchestratorMcpService {
                     cgear_contracts::PullRequestLinkSource::Created,
                     &now,
                     Some(&pr),
-                );
+                )
+                .is_ok()
+            } else {
+                false
+            };
+            if linked {
+                let _ = self.orchestrator.broadcast_thread_updated(&thread_id);
             }
         }
         serde_json::to_value(&pr).map_err(|e| McpToolError::internal(e.to_string()))
@@ -1646,6 +1652,7 @@ impl OrchestratorMcpService {
             .map_err(|e| McpToolError::internal(e.to_string()))?;
             already
         };
+        let _ = self.orchestrator.broadcast_thread_updated(&thread_id);
         Ok(json!({
             "host": target.host,
             "repository": target.repository,
@@ -1710,6 +1717,9 @@ impl OrchestratorMcpService {
                 }
             }
         }
+        if !targets.is_empty() {
+            let _ = self.orchestrator.broadcast_thread_updated(&thread_id);
+        }
 
         let group_by_repo = |items: &[cgear_workspace::forge::ParsedPullRequestTarget]| -> Vec<Value> {
             let mut groups: BTreeMap<(String, String), Vec<u64>> = BTreeMap::new();
@@ -1760,6 +1770,9 @@ impl OrchestratorMcpService {
             )
             .map_err(|e| McpToolError::internal(e.to_string()))?
         };
+        if was_linked {
+            let _ = self.orchestrator.broadcast_thread_updated(&thread_id);
+        }
         Ok(json!({
             "host": target.host,
             "repository": target.repository,
@@ -1795,6 +1808,9 @@ impl OrchestratorMcpService {
                 .len();
             (unlinked, left)
         };
+        if !unlinked_rows.is_empty() {
+            let _ = self.orchestrator.broadcast_thread_updated(&thread_id);
+        }
 
         let mut groups: BTreeMap<(String, String, String), Vec<u64>> = BTreeMap::new();
         for link in &unlinked_rows {

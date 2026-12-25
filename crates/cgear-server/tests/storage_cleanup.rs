@@ -283,6 +283,7 @@ fn seed_thread_and_run(
                 limit_recovery: None,
                 side_chat: false,
                 issues: vec![],
+                pull_requests: vec![],
             },
         )?;
         if let (Some(rid), Some(status)) = (run_id, run_status) {

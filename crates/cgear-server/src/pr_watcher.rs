@@ -1062,6 +1062,7 @@ impl PrWatcher {
                 (was_watching, None, checks_state_of(&info))
             }
         };
+        let _ = orchestrator.broadcast_thread_updated(thread_id);
 
         if let Some(state) = ended_state {
             let next = if state == "merged" {
@@ -1162,6 +1163,9 @@ impl PrWatcher {
             }
             (was_watching, link.url)
         };
+        if was_watching {
+            let _ = orchestrator.broadcast_thread_updated(thread_id);
+        }
 
         let key = WatchKey {
             thread_id: thread_id.as_str().to_owned(),
@@ -1238,6 +1242,9 @@ impl PrWatcher {
                 false
             }
         };
+        if suppressed || updated_info.is_some() {
+            let _ = orchestrator.broadcast_thread_updated(thread_id);
+        }
 
         if suppressed {
             let key = WatchKey {
@@ -1407,6 +1414,7 @@ impl PrWatcher {
                     true
                 }
             };
+            let _ = orchestrator.broadcast_thread_updated(&link.thread_id);
 
             if eval.should_stop {
                 let mut guard = self.state.lock().expect("pr_watcher mutex poisoned");

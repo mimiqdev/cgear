@@ -387,6 +387,7 @@ async fn get_host_resources_enforces_auth_and_returns_camel_case_payload() {
                     queue_held: false,
                     limit_recovery: None,
                     issues: Vec::new(),
+                    pull_requests: Vec::new(),
                 },
             )?;
             ProjectionStore::upsert_run(

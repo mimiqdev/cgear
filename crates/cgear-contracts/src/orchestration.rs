@@ -474,6 +474,8 @@ pub struct ThreadShell {
     pub limit_recovery: Option<LimitRecoveryState>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub issues: Vec<crate::workspace::ThreadIssueLink>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pull_requests: Vec<crate::workspace::ThreadPullRequestLink>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

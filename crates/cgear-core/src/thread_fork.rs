@@ -375,6 +375,7 @@ pub fn plan_thread_fork(input: ThreadForkPlanInput<'_>) -> Result<ThreadForkPlan
         queue_held: false,
         limit_recovery: None,
         issues: Vec::new(),
+        pull_requests: Vec::new(),
     };
 
     Ok(ThreadForkPlan {
