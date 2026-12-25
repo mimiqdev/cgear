@@ -86,7 +86,7 @@ export type SidebarListRow =
   | {
       readonly kind: "collapsible_section_header";
       readonly key: string;
-      readonly section: "snoozed" | "settled" | "archived" | "bottom_snoozed";
+      readonly section: "snoozed" | "settled" | "bottom_snoozed";
       readonly label: string;
       readonly count: number;
       readonly expanded: boolean;
@@ -189,7 +189,6 @@ export interface BuildSidebarListRowsInput {
   readonly unifiedSections: SidebarThreadSectionPartition;
   readonly unifiedSnoozedExpanded: boolean;
   readonly unifiedSettledExpanded: boolean;
-  readonly unifiedArchivedExpanded?: boolean;
   readonly visibleProjectGroups: readonly SidebarProjectGroup[];
   readonly visibleGroupKeyRows: readonly (readonly string[])[];
   readonly threadsByEnv: ReadonlyMap<EnvironmentId, readonly ThreadShell[]>;
@@ -388,35 +387,6 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
               key: "settled:show-more",
               remainingCount: remainingSettledCount,
               nextBatchCount: Math.min(remainingSettledCount, SETTLED_SHELF_PAGE_SIZE),
-            });
-          }
-        }
-      }
-
-      if (archived.length > 0) {
-        const archivedExpanded = input.unifiedArchivedExpanded === true;
-        rows.push({
-          kind: "collapsible_section_header",
-          key: "sec:archived",
-          section: "archived",
-          label: "Archived",
-          count: archived.length,
-          expanded: archivedExpanded,
-          accessibilityLabel: archivedExpanded
-            ? `Collapse archived threads (${archived.length})`
-            : `Expand archived threads (${archived.length})`,
-          headerTestID: "sidebar-archived-header",
-          countTestID: "sidebar-archived-count",
-          topBorder: false,
-        });
-        if (archivedExpanded) {
-          for (const entry of archived) {
-            rows.push({
-              kind: "unified_thread",
-              key: `u:${entry.key}`,
-              entry,
-              showProjectBadge: input.showProjectBadge,
-              showEnvironmentLabel: showEnvLabel,
             });
           }
         }

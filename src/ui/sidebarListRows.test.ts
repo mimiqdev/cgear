@@ -418,10 +418,11 @@ test("grouped project mode emits member chips for multi-environment groups and b
   assertUniqueKeys(rows);
 });
 
-test("unified mode renders collapsed-by-default archived shelf and expands archived threads", () => {
+test("unified mode omits archived rows from main list while avoiding false empty search state", () => {
   const p1 = makeProject("p1", "App");
   const active = makeThread("t-active", "p1");
   const archived = makeThread("t-archived", "p1", {
+    title: "Legacy archived task",
     archivedAt: "2026-01-03T00:00:00Z",
   });
   const env1 = makeEnvInput("env1", "Local", [p1]);
@@ -443,35 +444,46 @@ test("unified mode renders collapsed-by-default archived shelf and expands archi
     settledVisibleCount: 20,
   });
 
-  const collapsed = buildSidebarListRows(
+  const rows = buildSidebarListRows(
     baseInput({
       environments: [env1],
       visibleEnvironments: [env1],
       allProjectCount: 1,
       isUnifiedMode: true,
       unifiedSections: partition,
-      unifiedArchivedExpanded: false,
     }),
   );
-  expect(collapsed.map((r) => r.key)).toEqual([
-    'u:["env1","t-active"]',
-    "sec:archived",
-  ]);
+  expect(rows.map((r) => r.key)).toEqual(['u:["env1","t-active"]']);
+  assertUniqueKeys(rows);
 
-  const expanded = buildSidebarListRows(
+  const searchPartition = partitionSidebarThreadSections({
+    environments: [
+      {
+        environmentId: env1.environmentId,
+        environmentName: env1.displayName,
+        projects: [p1],
+        threads: [active, archived],
+      },
+    ],
+    snoozedKeys: new Set(),
+    snoozeEntries: {},
+    scopedProjectKey: null,
+    searchQuery: "legacy",
+    threadFilter: "all",
+    activeThreadKey: null,
+    settledVisibleCount: 20,
+  });
+  expect(searchPartition.archived.map((e) => e.thread.id)).toEqual(["t-archived"]);
+
+  const searchRows = buildSidebarListRows(
     baseInput({
       environments: [env1],
       visibleEnvironments: [env1],
       allProjectCount: 1,
       isUnifiedMode: true,
-      unifiedSections: partition,
-      unifiedArchivedExpanded: true,
+      searchQuery: "legacy",
+      unifiedSections: searchPartition,
     }),
   );
-  expect(expanded.map((r) => r.key)).toEqual([
-    'u:["env1","t-active"]',
-    "sec:archived",
-    'u:["env1","t-archived"]',
-  ]);
-  assertUniqueKeys(expanded);
+  expect(searchRows.some((r) => r.key === "empty:search")).toBe(false);
 });

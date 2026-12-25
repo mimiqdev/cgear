@@ -1193,6 +1193,10 @@ export function Sidebar(props: SidebarProps) {
   const showSnoozedShelf = computed(
     () => !isUnifiedMode() && threadFilter() === "all" && snoozedShelfEntries().length > 0,
   );
+  const archivedDockEntries = computed(() => unifiedSections().archived);
+  const showArchivedDock = computed(
+    () => entries().length > 0 && threadFilter() === "all" && archivedDockEntries().length > 0,
+  );
 
   const orderedVisibleThreads = computed<SidebarVisibleThreadEntry[]>(() => {
     if (isUnifiedMode()) {
@@ -1200,7 +1204,7 @@ export function Sidebar(props: SidebarProps) {
         threadFilter: threadFilter(),
         snoozedExpanded: unifiedSnoozedExpanded(),
         settledExpanded: unifiedSettledExpanded(),
-        archivedExpanded: unifiedArchivedExpanded(),
+        archivedExpanded: showArchivedDock() && unifiedArchivedExpanded(),
       });
     }
     const base = buildOrderedVisibleThreadEntries({
@@ -1225,10 +1229,14 @@ export function Sidebar(props: SidebarProps) {
       groupedProjects: groupedProjects(),
       snoozedKeys: effectiveSnoozedKeys(),
     });
+    const extra: SidebarVisibleThreadEntry[] = [];
     if (showSnoozedShelf() && snoozeState().shelfExpanded) {
-      return [...base, ...snoozedShelfEntries()];
+      extra.push(...snoozedShelfEntries());
     }
-    return base;
+    if (showArchivedDock() && unifiedArchivedExpanded()) {
+      extra.push(...archivedDockEntries());
+    }
+    return extra.length > 0 ? [...base, ...extra] : base;
   });
   const orderedVisibleKeys = computed<string[]>(() =>
     orderedVisibleThreads().map((item) => item.key),
@@ -2029,7 +2037,6 @@ export function Sidebar(props: SidebarProps) {
       unifiedSections: unifiedSections(),
       unifiedSnoozedExpanded: unifiedSnoozedExpanded(),
       unifiedSettledExpanded: unifiedSettledExpanded(),
-      unifiedArchivedExpanded: unifiedArchivedExpanded(),
       visibleProjectGroups: visibleProjectGroups(),
       visibleGroupKeyRows: visibleGroupKeyRows(),
       threadsByEnv: listedThreadsByEnv(),
@@ -3225,7 +3232,6 @@ export function Sidebar(props: SidebarProps) {
                       size="sm"
                       onPress={() => {
                         if (header().section === "settled") toggleSettledShelf();
-                        else if (header().section === "archived") toggleArchivedShelf();
                         else toggleSnoozedShelf();
                       }}
                       accessibilityLabel={header().accessibilityLabel}
@@ -3234,13 +3240,7 @@ export function Sidebar(props: SidebarProps) {
                       class="h-7 w-full flex-row items-center gap-1.5 rounded-md px-2 font-normal transition hover:bg-sidebar-accent/60 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                     >
                       <UiIcon
-                        name={
-                          header().section === "settled"
-                            ? "check"
-                            : header().section === "archived"
-                              ? "archive"
-                              : "clock"
-                        }
+                        name={header().section === "settled" ? "check" : "clock"}
                         class="size-3 shrink-0 tint-muted-foreground"
                       />
                       <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
@@ -3526,6 +3526,87 @@ export function Sidebar(props: SidebarProps) {
           </View>
         )}
       </List>
+
+      <If when={showArchivedDock()}>
+        <View
+          testID="sidebar-archived-dock"
+          class="shrink-0 border-t border-sidebar-border/80 bg-sidebar"
+        >
+          <View class="px-2 py-1">
+            <Button
+              variant="ghost"
+              size="sm"
+              onPress={toggleArchivedShelf}
+              accessibilityLabel={
+                unifiedArchivedExpanded()
+                  ? `Collapse archived threads (${archivedDockEntries().length})`
+                  : `Expand archived threads (${archivedDockEntries().length})`
+              }
+              accessibilityState={{ expanded: unifiedArchivedExpanded() }}
+              testID="sidebar-archived-header"
+              class="h-7 w-full flex-row items-center gap-1.5 rounded-md px-2 font-normal transition hover:bg-sidebar-accent/60 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            >
+              <UiIcon name="archive" class="size-3 shrink-0 tint-muted-foreground" />
+              <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
+                <Text class="truncate text-xs font-medium text-muted-foreground">
+                  Archived
+                </Text>
+                <Badge
+                  variant="secondary"
+                  label={String(archivedDockEntries().length)}
+                  testID="sidebar-archived-count"
+                  class="h-4 shrink-0 px-1 py-0 text-[10px] font-medium tabular-nums text-muted-foreground"
+                />
+              </View>
+              <UiIcon
+                name="chevronDown"
+                rotateDeg={() => (unifiedArchivedExpanded() ? 0 : 180)}
+                recycleKey={() => "dock:archived"}
+                class="size-3 shrink-0 tint-muted-foreground"
+              />
+            </Button>
+          </View>
+          <If when={unifiedArchivedExpanded()}>
+            <Scroll
+              testID="sidebar-archived-scroll"
+              style={{ maxHeight: 220 }}
+              contentClass="px-2 pb-1.5 gap-0.5"
+            >
+              <Each of={archivedDockEntries()} key={(entry) => entry.key}>
+                {(entry) => {
+                  const treeRow = computed<ThreadTreeRow>(() => ({
+                    thread: entry().thread,
+                    depth: 0,
+                    childCount: 0,
+                  }));
+                  return (
+                    <ThreadRow
+                      registry={props.registry}
+                      environmentId={computed(() => entry().environmentId)}
+                      environmentName={computed(() => entry().environmentName)}
+                      environmentLabel={computed(() =>
+                        entries().length > 1 ? entry().environmentName : undefined,
+                      )}
+                      projectLabel={computed(() =>
+                        showProjectBadge() && entry().projectTitle !== ""
+                          ? entry().projectTitle
+                          : undefined,
+                      )}
+                      inset={computed(() => "unified" as const)}
+                      scopeKey={computed(() => entry().scopeKey)}
+                      row={treeRow}
+                      runningSubagentCount={computed(() => entry().runningSubagentCount)}
+                      selection={selectionContext}
+                      snooze={snoozeContext}
+                      onOpenSideChat={props.onOpenSideChat}
+                    />
+                  );
+                }}
+              </Each>
+            </Scroll>
+          </If>
+        </View>
+      </If>
 
       <ThreadNotificationToasts
         items={notificationCoordinator.toasts()}
