@@ -320,6 +320,7 @@ export function buildChangesDiffModel(options: {
   readonly statusRows?: readonly VcsEntryRow[] | null;
   readonly hideTestFiles: boolean;
   readonly filterQuery: string;
+  readonly includeCombinedPatch?: boolean;
 }): {
   readonly allEntries: readonly ChangesDiffFileEntry[];
   readonly visibleEntries: readonly ChangesDiffFileEntry[];
@@ -349,7 +350,10 @@ export function buildChangesDiffModel(options: {
   const visibleEntries = nonTestEntries.filter((entry) => allowedPaths.has(entry.path));
   const visiblePrFiles = toPullRequestDiffFiles(visibleEntries);
 
-  const combinedPatch = buildCombinedPullRequestPatch(visiblePrFiles);
+  const combinedPatch =
+    options.includeCombinedPatch === false
+      ? ""
+      : buildCombinedPullRequestPatch(visiblePrFiles);
 
   let totalAdditions = 0;
   let totalDeletions = 0;
