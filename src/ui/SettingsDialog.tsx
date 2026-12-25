@@ -108,6 +108,20 @@ import { UsagePanel } from "./UsagePanel";
 import { UiIcon } from "./icons";
 import type { IconName } from "./icons";
 import {
+  ALL_MACHINES_SCOPE_VALUE,
+  MIXED_SETTING_LABEL,
+  allMachinesSelectLabel,
+  computeMixedSettingKeys,
+  environmentAxisSelectValue,
+  hasMixedSettingKey,
+  initialSettingsScope,
+  resolveEffectiveSettingsScope,
+  scopeToStorageScope,
+  storageScopeToSettingsScope,
+  type SettingsScope,
+  type SettingsScopeEnvironment,
+} from "./settingsScopeLogic";
+import {
   SETTINGS_SEARCH_ITEMS,
   SETTINGS_SECTION_LABELS,
   computeProjectModelInheritance,
@@ -625,6 +639,7 @@ interface SettingsRowProps {
   targetId?: SettingsTargetId;
   scope?: SettingsFieldScope;
   showScopeBadge?: boolean;
+  mixed?: boolean;
   highlighted?: boolean;
   onTargetRef?: (id: SettingsTargetId, el: ViewRef | null) => void;
 }
@@ -650,6 +665,14 @@ function SettingsRow(props: SettingsRowProps) {
                 label={settingsScopeBadgeLabel(props.scope!)}
                 variant={badgeVariantForTone(settingsScopeBadgeTone(props.scope!))}
                 class={badgeToneClass(settingsScopeBadgeTone(props.scope!))}
+              />
+            </If>
+            <If when={props.mixed === true}>
+              <Badge
+                label={MIXED_SETTING_LABEL}
+                variant="outline"
+                class={badgeToneClass("warning")}
+                testID={props.targetId ? `settings-mixed-${props.targetId}` : undefined}
               />
             </If>
           </View>
@@ -686,26 +709,79 @@ function TargetAnchor(props: {
   );
 }
 
+function SettingsScopeNotice(props: {
+  message: string;
+  items: { value: string; title: string }[];
+  value: string | null;
+  onSelectMachine: (environmentId: EnvironmentId) => void;
+}) {
+  return (
+    <View
+      testID="settings-scope-notice"
+      role="status"
+      class="flex-row flex-wrap items-center justify-between gap-2.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5"
+    >
+      <View class="min-w-0 flex-1 flex-row items-center gap-2">
+        <UiIcon name="monitor" class="size-3.5 shrink-0 tint-amber-700 dark:tint-amber-300" />
+        <Text class="flex-1 min-w-0 text-xs font-medium text-amber-900 dark:text-amber-200">
+          {props.message}
+        </Text>
+      </View>
+      <Select
+        items={props.items}
+        value={props.value}
+        size="sm"
+        onValueChange={({ value }) => {
+          if (value !== null) {
+            props.onSelectMachine(value as EnvironmentId);
+          }
+        }}
+        placeholder="Switch machine"
+        accessibilityLabel="Switch machine"
+        testID="settings-scope-notice-machine"
+        class="w-[180px]"
+      />
+    </View>
+  );
+}
+
 function SettingsScopeBanner(props: {
   environmentName: string;
   scopedProject: ProjectShell | null;
   section: SettingsSection;
+  allMachinesCount?: number;
+  mixedCount?: number;
   onOpenProjectProfile: () => void;
   onClearProjectScope: () => void;
 }) {
+  const isAllMachines = props.allMachinesCount !== undefined;
   return (
     <View
       testID="settings-scope-banner"
       class="flex-row flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3.5 py-2.5"
     >
       <Text class="flex-1 min-w-0 text-xs text-muted-foreground">
-        {props.scopedProject !== null
-          ? `Viewing “${props.scopedProject.title}” on ${props.environmentName}. Server settings apply to all projects. You can choose a default model for this project. Theme stays local to this device.`
-          : props.section === "general"
-            ? `Applying server defaults for All projects on ${props.environmentName}. Theme is saved locally on this device.`
-            : `Applying settings for All projects on ${props.environmentName}.`}
+        {isAllMachines
+          ? props.section === "usage"
+            ? `All machines selected (${props.allMachinesCount} connected). Usage currently displays ${props.environmentName}.`
+            : props.mixedCount !== undefined && props.mixedCount > 0
+              ? `All machines selected (${props.allMachinesCount} connected). Changes to server defaults apply to all connected machines. Theme stays local to this device.`
+              : `Applying server defaults across ${props.allMachinesCount} connected machines. Theme is saved locally on this device.`
+          : props.scopedProject !== null
+            ? `Viewing “${props.scopedProject.title}” on ${props.environmentName}. Server settings apply to all projects. You can choose a default model for this project. Theme stays local to this device.`
+            : props.section === "general"
+              ? `Applying server defaults for All projects on ${props.environmentName}. Theme is saved locally on this device.`
+              : `Applying settings for All projects on ${props.environmentName}.`}
       </Text>
-      <If when={props.scopedProject !== null}>
+      <If when={isAllMachines && props.mixedCount !== undefined && props.mixedCount > 0}>
+        <Badge
+          label={MIXED_SETTING_LABEL}
+          variant="outline"
+          class={badgeToneClass("warning")}
+          testID="settings-scope-mixed-badge"
+        />
+      </If>
+      <If when={!isAllMachines && props.scopedProject !== null}>
         <View class="shrink-0 flex-row items-center gap-2">
           <Button
             size="sm"
@@ -857,6 +933,39 @@ export function SettingsDialog(props: SettingsDialogProps) {
 
   const activeEnvironmentId = computed(() => props.registry.activeEnvironmentId());
   const environments = computed(() => props.registry.environments());
+  const scopeEnvironments = computed<SettingsScopeEnvironment[]>(() =>
+    props.registry.allEnvironmentEntries().map((entry) => ({
+      environmentId: entry.environmentId,
+      displayName: entry.saved.displayName,
+      connected: entry.store.connectionState() === "connected",
+    })),
+  );
+  const connectedEnvironments = computed(() =>
+    scopeEnvironments().filter((entry) => entry.connected === true),
+  );
+  const connectedEnvironmentCount = computed(() => connectedEnvironments().length);
+  const connectedEnvKey = computed(() =>
+    connectedEnvironments()
+      .map((entry) => entry.environmentId)
+      .sort()
+      .join("\n"),
+  );
+  const requestedScope = signal<SettingsScope>({ kind: "all_machines" });
+  const effectiveScope = computed(() =>
+    resolveEffectiveSettingsScope(
+      requestedScope(),
+      section(),
+      scopeEnvironments(),
+      activeEnvironmentId(),
+    ),
+  );
+  const isAllMachinesEffective = computed(
+    () => effectiveScope().effectiveKind === "all_machines",
+  );
+  const settingsByEnv = signal<Record<string, ServerSettings | null>>({});
+  const mixedSettingKeys = computed(() =>
+    isAllMachinesEffective() ? computeMixedSettingKeys(settingsByEnv()) : [],
+  );
   const activeEnvironment = computed(() => {
     const id = activeEnvironmentId();
     if (id === null) return null;
@@ -1020,7 +1129,9 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const editTaskSaving = signal(false);
 
   let loadGeneration = 0;
+  let allSettingsGeneration = 0;
   let lastLoadKey = "";
+  let lastAllSettingsKey = "";
   let settingsWriteQueue: Promise<void> = Promise.resolve();
   let generalSaveSeq = 0;
   let instructionsSaveSeq = 0;
@@ -1068,12 +1179,35 @@ export function SettingsDialog(props: SettingsDialogProps) {
       const loaded = await props.registry.getServerSettings(envId);
       if (gen !== loadGeneration) return;
       applySettingsToForm(loaded);
+      settingsByEnv.update((prev) => ({ ...prev, [envId]: loaded }));
     } catch (error) {
       if (gen !== loadGeneration) return;
       settingsError.set(describeError(error));
     } finally {
       if (gen === loadGeneration) settingsLoading.set(false);
     }
+  };
+
+  const loadAllConnectedSettings = async (envIds: readonly EnvironmentId[]) => {
+    const gen = ++allSettingsGeneration;
+    if (envIds.length === 0) return;
+    const settled = await Promise.allSettled(
+      envIds.map(async (id) => ({
+        id,
+        settings: await props.registry.getServerSettings(id),
+      })),
+    );
+    if (gen !== allSettingsGeneration) return;
+    settingsByEnv.update((prev) => {
+      const next = { ...prev };
+      for (let i = 0; i < settled.length; i++) {
+        const result = settled[i]!;
+        if (result.status === "fulfilled") {
+          next[result.value.id] = result.value.settings;
+        }
+      }
+      return next;
+    });
   };
 
   const loadMcpServers = async (envId: EnvironmentId, gen: number) => {
@@ -1173,6 +1307,8 @@ export function SettingsDialog(props: SettingsDialogProps) {
     if (!open) {
       wasDialogOpen = false;
       lastLoadKey = "";
+      lastAllSettingsKey = "";
+      allSettingsGeneration += 1;
       if (hasActiveThemePreview(appearanceState())) {
         const saved = appearanceState().savedTheme;
         appearanceState.update((state) => revertThemePreview(state));
@@ -1202,11 +1338,22 @@ export function SettingsDialog(props: SettingsDialogProps) {
         section.set(targetSection);
       }
       scopedProjectId.set(initialProj);
+      requestedScope.set(
+        initialSettingsScope({
+          initialSection: targetSection ?? section(),
+          initialProjectId: initialProj,
+          activeEnvironmentId: envId,
+          environments: scopeEnvironments(),
+        }),
+      );
     }
     const key = envId ?? "__none__";
     if (key === lastLoadKey) return;
     const isInitialOpenLoad = lastLoadKey === "";
     lastLoadKey = key;
+    if (!isInitialOpenLoad && requestedScope().kind !== "all_machines" && envId !== null) {
+      requestedScope.set({ kind: "machine", environmentId: envId });
+    }
     generatedInvite.set(null);
     resetInviteCopyStatus();
     resetEndpointCopyStatus();
@@ -1237,6 +1384,19 @@ export function SettingsDialog(props: SettingsDialogProps) {
     loadAll(envId);
   });
 
+  // Load settings across connected machines when viewing General in All machines scope.
+  effect(() => {
+    const open = props.open;
+    const allMode = isAllMachinesEffective();
+    const sec = section();
+    const key = connectedEnvKey();
+    if (!open || !allMode || sec !== "general" || key === "") return;
+    if (key === lastAllSettingsKey) return;
+    lastAllSettingsKey = key;
+    const ids = connectedEnvironments().map((entry) => entry.environmentId);
+    void loadAllConnectedSettings(ids);
+  });
+
   // When scopedProjectId is null, stay unscoped ("Choose a project" view).
   const scopedProject = computed<ProjectShell | null>(() => {
     const id = scopedProjectId();
@@ -1244,12 +1404,26 @@ export function SettingsDialog(props: SettingsDialogProps) {
     return projects().find((project) => project.id === id) ?? null;
   });
 
-  const environmentScopeItems = computed(() =>
+  const machineOnlyScopeItems = computed(() =>
     environments().map((env) => ({
       value: env.environmentId,
       title: env.displayName,
     })),
   );
+
+  const environmentScopeItems = computed(() => {
+    const items = machineOnlyScopeItems();
+    if (effectiveScope().showAllMachinesOption) {
+      return [
+        {
+          value: ALL_MACHINES_SCOPE_VALUE,
+          title: allMachinesSelectLabel(connectedEnvironmentCount()),
+        },
+        ...items,
+      ];
+    }
+    return items;
+  });
 
   const projectScopeItems = computed(() => [
     { value: ALL_PROJECTS_SCOPE_VALUE, title: "All projects" },
@@ -1265,6 +1439,34 @@ export function SettingsDialog(props: SettingsDialogProps) {
     scopedProjectId.set(projectId);
     modelInheritanceError.set(null);
     modelInheritanceSuccess.set(null);
+    const envId = effectiveScope().environmentId;
+    if (envId !== null && requestedScope().kind !== "all_machines") {
+      requestedScope.set(
+        projectId === null
+          ? { kind: "machine", environmentId: envId }
+          : { kind: "project", environmentId: envId, projectId },
+      );
+    }
+  };
+
+  const selectEnvironmentScope = (envId: EnvironmentId) => {
+    requestedScope.set({ kind: "machine", environmentId: envId });
+    props.registry.selectEnvironment(envId);
+    scopedProjectId.set(null);
+    modelInheritanceError.set(null);
+    modelInheritanceSuccess.set(null);
+  };
+
+  const selectScopeFromAxis = (value: string) => {
+    if (value === ALL_MACHINES_SCOPE_VALUE) {
+      requestedScope.set({ kind: "all_machines" });
+      scopedProjectId.set(null);
+      modelInheritanceError.set(null);
+      modelInheritanceSuccess.set(null);
+      lastAllSettingsKey = "";
+      return;
+    }
+    selectEnvironmentScope(value as EnvironmentId);
   };
 
   const clearSearch = (refocus: boolean) => {
@@ -1537,9 +1739,10 @@ export function SettingsDialog(props: SettingsDialogProps) {
     commitTheme(state.failedTheme, state.failedKind);
   };
 
-  const saveGeneralDefaults = () => {
+  const saveGeneralDefaults = (patch?: Partial<ServerSettings>) => {
+    const allMode = isAllMachinesEffective();
     const envId = activeEnvironmentId();
-    if (envId === null) return;
+    if (!allMode && envId === null) return;
     const gen = loadGeneration;
     const seq = ++generalSaveSeq;
     const sameEnvironment = () => gen === loadGeneration && envId === activeEnvironmentId();
@@ -1547,7 +1750,51 @@ export function SettingsDialog(props: SettingsDialogProps) {
     generalSuccess.set(null);
     clearSavedPill();
     enqueueSettingsWrite(async () => {
-      if (seq !== generalSaveSeq || !sameEnvironment()) return;
+      if (seq !== generalSaveSeq) return;
+      if (allMode && patch !== undefined) {
+        const targets = connectedEnvironments().map((entry) => entry.environmentId);
+        if (targets.length === 0) return;
+        const mapSnapshot = settingsByEnv();
+        const settled = await Promise.allSettled(
+          targets.map(async (targetId) => {
+            const baseline =
+              mapSnapshot[targetId] ?? (await props.registry.getServerSettings(targetId));
+            const saved = await props.registry.saveServerSettings(targetId, {
+              ...baseline,
+              ...patch,
+            });
+            return { targetId, saved };
+          }),
+        );
+        const failures: string[] = [];
+        settingsByEnv.update((prev) => {
+          const next = { ...prev };
+          for (let i = 0; i < settled.length; i++) {
+            const result = settled[i]!;
+            if (result.status === "fulfilled") {
+              next[result.value.targetId] = result.value.saved;
+              if (result.value.targetId === activeEnvironmentId()) {
+                settingsBase.set(result.value.saved);
+              }
+            } else {
+              failures.push(describeError(result.reason));
+            }
+          }
+          return next;
+        });
+        if (seq === generalSaveSeq) {
+          if (failures.length > 0) {
+            generalError.set(
+              `Saved on ${settled.length - failures.length}/${settled.length} machines. ${failures[0]}`,
+            );
+          } else {
+            flashSavedPill();
+            toast.success(`Settings saved on ${settled.length} connected machines`);
+          }
+        }
+        return;
+      }
+      if (envId === null || !sameEnvironment()) return;
       try {
         const payload: ServerSettings = {
           ...settingsBase(),
@@ -1563,6 +1810,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
         const saved = await props.registry.saveServerSettings(envId, payload);
         if (!sameEnvironment()) return;
         settingsBase.set(saved);
+        settingsByEnv.update((prev) => ({ ...prev, [envId]: saved }));
         if (seq === generalSaveSeq) {
           flashSavedPill();
           toast.success("Settings saved");
@@ -1587,25 +1835,72 @@ export function SettingsDialog(props: SettingsDialogProps) {
     fetchDraft.set(ms / 1000);
     if (ms === fetchMs()) return;
     fetchMs.set(ms);
-    saveGeneralDefaults();
+    saveGeneralDefaults({ automaticGitFetchInterval: ms });
   };
 
   const saveCustomInstructions = () => {
+    const allMode = isAllMachinesEffective();
     const envId = activeEnvironmentId();
-    if (envId === null || instructionsSaving()) return;
+    if ((!allMode && envId === null) || instructionsSaving()) return;
     const seq = ++instructionsSaveSeq;
     instructionsSaving.set(true);
     generalError.set(null);
     generalSuccess.set(null);
     clearSavedPill();
     enqueueSettingsWrite(async () => {
+      const normalized = normalizeOptionalString(customInstructions());
       try {
+        if (allMode) {
+          const targets = connectedEnvironments().map((entry) => entry.environmentId);
+          const mapSnapshot = settingsByEnv();
+          const settled = await Promise.allSettled(
+            targets.map(async (targetId) => {
+              const baseline =
+                mapSnapshot[targetId] ?? (await props.registry.getServerSettings(targetId));
+              const saved = await props.registry.saveServerSettings(targetId, {
+                ...baseline,
+                customInstructions: normalized,
+              });
+              return { targetId, saved };
+            }),
+          );
+          const failures: string[] = [];
+          settingsByEnv.update((prev) => {
+            const next = { ...prev };
+            for (const result of settled) {
+              if (result.status === "fulfilled") {
+                next[result.value.targetId] = result.value.saved;
+                if (result.value.targetId === activeEnvironmentId()) {
+                  settingsBase.set(result.value.saved);
+                  customInstructions.set(result.value.saved.customInstructions ?? "");
+                }
+              } else {
+                failures.push(describeError(result.reason));
+              }
+            }
+            return next;
+          });
+          if (seq === instructionsSaveSeq) {
+            if (failures.length > 0) {
+              generalError.set(
+                `Saved instructions on ${settled.length - failures.length}/${settled.length} machines. ${failures[0]}`,
+              );
+            } else {
+              generalSuccess.set(`Custom instructions saved on ${settled.length} machines.`);
+              flashSavedPill();
+              toast.success("Custom instructions saved on all machines");
+            }
+          }
+          return;
+        }
+        if (envId === null) return;
         const payload: ServerSettings = {
           ...settingsBase(),
-          customInstructions: normalizeOptionalString(customInstructions()),
+          customInstructions: normalized,
         };
         const saved = await props.registry.saveServerSettings(envId, payload);
         settingsBase.set(saved);
+        settingsByEnv.update((prev) => ({ ...prev, [envId]: saved }));
         customInstructions.set(saved.customInstructions ?? "");
         if (seq === instructionsSaveSeq) {
           generalSuccess.set("Custom instructions saved.");
@@ -2094,12 +2389,11 @@ export function SettingsDialog(props: SettingsDialogProps) {
                   </Text>
                   <Select
                     items={environmentScopeItems()}
-                    value={activeEnvironmentId()}
+                    value={environmentAxisSelectValue(requestedScope(), effectiveScope())}
                     size="sm"
                     onValueChange={({ value }) => {
                       if (value !== null) {
-                        props.registry.selectEnvironment(value as EnvironmentId);
-                        selectProjectScope(null);
+                        selectScopeFromAxis(value);
                       }
                     }}
                     placeholder="Select environment"
@@ -2110,7 +2404,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                 </View>
               </If>
 
-              <If when={activeEnvironmentId() !== null}>
+              <If when={effectiveScope().environmentId !== null && !isAllMachinesEffective()}>
                 <View class="gap-1">
                   <Text class="px-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
                     Project scope
@@ -2328,17 +2622,31 @@ export function SettingsDialog(props: SettingsDialogProps) {
           </View>
 
           <Scroll class="flex-1 min-w-0 min-h-0" contentClass="gap-5 p-6">
+            <If when={effectiveScope().fallbackNotice !== null}>
+              <SettingsScopeNotice
+                message={effectiveScope().fallbackNotice!}
+                items={machineOnlyScopeItems()}
+                value={effectiveScope().environmentId}
+                onSelectMachine={selectEnvironmentScope}
+              />
+            </If>
             <If
               when={
+                effectiveScope().fallbackNotice === null &&
                 activeEnvironmentId() !== null &&
                 section() !== "projects" &&
-                section() !== "diagnostics"
+                section() !== "diagnostics" &&
+                section() !== "storage"
               }
             >
               <SettingsScopeBanner
                 environmentName={activeEnvironment()?.displayName ?? "active server"}
                 scopedProject={scopedProject()}
                 section={section()}
+                allMachinesCount={
+                  isAllMachinesEffective() ? connectedEnvironmentCount() : undefined
+                }
+                mixedCount={isAllMachinesEffective() ? mixedSettingKeys().length : undefined}
                 onOpenProjectProfile={() => {
                   const project = scopedProject();
                   if (project !== null) openProjectInProjects(project.id);
@@ -2468,6 +2776,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         targetId="default-runtime-mode"
                         scope="environment"
                         showScopeBadge={scopedProject() !== null}
+                        mixed={hasMixedSettingKey(mixedSettingKeys(), "defaultRuntimeMode")}
                         highlighted={highlightedTargetId() === "default-runtime-mode"}
                         onTargetRef={registerTargetRef}
                         title="Default runtime mode"
@@ -2479,7 +2788,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                             onValueChange={({ value }) => {
                               if (value !== null && RUNTIME_MODES.includes(value as RuntimeMode)) {
                                 defaultRuntimeMode.set(value as RuntimeMode);
-                                saveGeneralDefaults();
+                                saveGeneralDefaults({ defaultRuntimeMode: value as RuntimeMode });
                               }
                             }}
                             accessibilityLabel="Default runtime mode"
@@ -2492,6 +2801,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         targetId="default-workspace-mode"
                         scope="environment"
                         showScopeBadge={scopedProject() !== null}
+                        mixed={hasMixedSettingKey(mixedSettingKeys(), "defaultWorkspaceMode")}
                         highlighted={highlightedTargetId() === "default-workspace-mode"}
                         onTargetRef={registerTargetRef}
                         title="Default workspace mode"
@@ -2506,7 +2816,9 @@ export function SettingsDialog(props: SettingsDialogProps) {
                                 WORKSPACE_MODES.includes(value as WorkspaceMode)
                               ) {
                                 defaultWorkspaceMode.set(value as WorkspaceMode);
-                                saveGeneralDefaults();
+                                saveGeneralDefaults({
+                                  defaultWorkspaceMode: value as WorkspaceMode,
+                                });
                               }
                             }}
                             accessibilityLabel="Default workspace mode"
@@ -2519,6 +2831,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         targetId="auto-title"
                         scope="environment"
                         showScopeBadge={scopedProject() !== null}
+                        mixed={hasMixedSettingKey(mixedSettingKeys(), "autoTitleEnabled")}
                         highlighted={highlightedTargetId() === "auto-title"}
                         onTargetRef={registerTargetRef}
                         title="Automatic thread titles"
@@ -2528,7 +2841,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                             checked={autoTitleEnabled()}
                             onChange={(checked) => {
                               autoTitleEnabled.set(checked);
-                              saveGeneralDefaults();
+                              saveGeneralDefaults({ autoTitleEnabled: checked });
                             }}
                             accessibilityLabel="Auto title enabled"
                             testID="settings-auto-title"
@@ -2539,6 +2852,10 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         targetId="keep-awake"
                         scope="environment"
                         showScopeBadge={scopedProject() !== null}
+                        mixed={hasMixedSettingKey(
+                          mixedSettingKeys(),
+                          "keepAwakeWhileAgentsWork",
+                        )}
                         highlighted={highlightedTargetId() === "keep-awake"}
                         onTargetRef={registerTargetRef}
                         title="Keep awake while agents work"
@@ -2548,7 +2865,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                             checked={keepAwakeWhileAgentsWork()}
                             onChange={(checked) => {
                               keepAwakeWhileAgentsWork.set(checked);
-                              saveGeneralDefaults();
+                              saveGeneralDefaults({ keepAwakeWhileAgentsWork: checked });
                             }}
                             accessibilityLabel="Keep awake while agents work"
                             testID="settings-keep-awake"
@@ -2559,6 +2876,10 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         targetId="continue-threads-after-restart"
                         scope="environment"
                         showScopeBadge={scopedProject() !== null}
+                        mixed={hasMixedSettingKey(
+                          mixedSettingKeys(),
+                          "continueThreadsAfterServerUpdate",
+                        )}
                         highlighted={highlightedTargetId() === "continue-threads-after-restart"}
                         onTargetRef={registerTargetRef}
                         title="Continue threads after server restart"
@@ -2568,7 +2889,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                             checked={continueThreadsAfterServerUpdate()}
                             onChange={(checked) => {
                               continueThreadsAfterServerUpdate.set(checked);
-                              saveGeneralDefaults();
+                              saveGeneralDefaults({ continueThreadsAfterServerUpdate: checked });
                             }}
                             accessibilityLabel="Continue threads after server restart"
                             testID="settings-continue-threads-after-restart"
@@ -2579,6 +2900,10 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         targetId="git-fetch-interval"
                         scope="environment"
                         showScopeBadge={scopedProject() !== null}
+                        mixed={hasMixedSettingKey(
+                          mixedSettingKeys(),
+                          "automaticGitFetchInterval",
+                        )}
                         highlighted={highlightedTargetId() === "git-fetch-interval"}
                         onTargetRef={registerTargetRef}
                         title="Git fetch interval"
@@ -2620,6 +2945,10 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         targetId="auto-compact-threshold"
                         scope="environment"
                         showScopeBadge={scopedProject() !== null}
+                        mixed={hasMixedSettingKey(
+                          mixedSettingKeys(),
+                          "autoCompactThresholdTokens",
+                        )}
                         highlighted={highlightedTargetId() === "auto-compact-threshold"}
                         onTargetRef={registerTargetRef}
                         title="Auto-compact threshold"
@@ -2632,13 +2961,13 @@ export function SettingsDialog(props: SettingsDialogProps) {
                               if (value === null) return;
                               if (value === "off") {
                                 autoCompactThresholdTokens.set(null);
-                                saveGeneralDefaults();
+                                saveGeneralDefaults({ autoCompactThresholdTokens: null });
                                 return;
                               }
                               const parsed = Number(value);
                               if (Number.isFinite(parsed) && parsed > 0) {
                                 autoCompactThresholdTokens.set(parsed);
-                                saveGeneralDefaults();
+                                saveGeneralDefaults({ autoCompactThresholdTokens: parsed });
                               }
                             }}
                             accessibilityLabel="Auto-compact threshold"
@@ -2651,6 +2980,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         targetId="auto-compact-idle"
                         scope="environment"
                         showScopeBadge={scopedProject() !== null}
+                        mixed={hasMixedSettingKey(mixedSettingKeys(), "autoCompactIdleMinutes")}
                         highlighted={highlightedTargetId() === "auto-compact-idle"}
                         onTargetRef={registerTargetRef}
                         title="Auto-compact idle window"
@@ -2663,13 +2993,13 @@ export function SettingsDialog(props: SettingsDialogProps) {
                               if (value === null) return;
                               if (value === "off") {
                                 autoCompactIdleMinutes.set(null);
-                                saveGeneralDefaults();
+                                saveGeneralDefaults({ autoCompactIdleMinutes: null });
                                 return;
                               }
                               const parsed = Number(value);
                               if (Number.isFinite(parsed) && parsed > 0) {
                                 autoCompactIdleMinutes.set(parsed);
-                                saveGeneralDefaults();
+                                saveGeneralDefaults({ autoCompactIdleMinutes: parsed });
                               }
                             }}
                             accessibilityLabel="Auto-compact idle window"
@@ -2930,6 +3260,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         targetId="custom-instructions"
                         scope="environment"
                         showScopeBadge={scopedProject() !== null}
+                        mixed={hasMixedSettingKey(mixedSettingKeys(), "customInstructions")}
                         highlighted={highlightedTargetId() === "custom-instructions"}
                         onTargetRef={registerTargetRef}
                         title="Custom instructions"
@@ -4210,8 +4541,16 @@ export function SettingsDialog(props: SettingsDialogProps) {
               >
                 <StorageSettingsPanel
                   registry={props.registry}
-                  environmentId={activeEnvironmentId()}
+                  environmentId={effectiveScope().environmentId}
                   open={props.open && section() === "storage"}
+                  scope={scopeToStorageScope(requestedScope())}
+                  onScopeChange={(next) => {
+                    const nextScope = storageScopeToSettingsScope(next);
+                    requestedScope.set(nextScope);
+                    if (nextScope.kind === "machine") {
+                      props.registry.selectEnvironment(nextScope.environmentId);
+                    }
+                  }}
                 />
               </TargetAnchor>
             </If>
@@ -4225,7 +4564,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
               >
                 <UsagePanel
                   registry={props.registry}
-                  environmentId={activeEnvironmentId()}
+                  environmentId={effectiveScope().environmentId}
                   open={props.open && section() === "usage"}
                 />
               </TargetAnchor>

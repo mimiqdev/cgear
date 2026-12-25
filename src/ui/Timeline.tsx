@@ -118,6 +118,8 @@ import {
   resolveMarkdownImageTarget,
   type HtmlPreviewRequest,
 } from "./markdownExtensionsLogic";
+import { HtmlRenderFrame } from "./HtmlRenderFrame";
+import { parseHtmlRenderCard, type HtmlRenderCardData } from "./htmlRenderCards";
 import { HtmlPreviewDialog, TimelineMarkdown } from "./MarkdownExtensions";
 import {
   ASSISTANT_CITATION_HIGHLIGHT_TOTAL_MS,
@@ -2607,6 +2609,7 @@ export function Timeline(props: TimelineProps) {
                       <WorkGroupView
                         root={workspaceRoot}
                         defaultRepo={defaultRepo}
+                        environmentId={computed(() => props.registry.activeEnvironmentId())}
                         registry={props.registry}
                         group={group}
                         expanded={computed(() => expandedWorkGroups()[group().key] === true)}
@@ -3094,6 +3097,7 @@ function DelegationNotificationRow(props: {
 function WorkGroupView(props: {
   root: Accessor<string | null>;
   defaultRepo: Accessor<string | null>;
+  environmentId: Accessor<string | null>;
   registry: ClientRegistry;
   group: Accessor<Extract<TimelineSegment, { kind: "work_group" }>>;
   expanded: Accessor<boolean>;
@@ -3110,6 +3114,15 @@ function WorkGroupView(props: {
   const hasHighlightedItem = computed(() => {
     const reqId = props.highlightedItemId();
     return reqId !== null && props.group().items.some((entry) => entry.id === reqId);
+  });
+  const promotedHtmlRenders = computed<Array<{ id: TurnItemId; card: HtmlRenderCardData }>>(() => {
+    const out: Array<{ id: TurnItemId; card: HtmlRenderCardData }> = [];
+    for (const entry of props.group().items) {
+      if (entry.type !== "tool_call") continue;
+      const card = parseHtmlRenderCard(entry);
+      if (card !== null) out.push({ id: entry.id, card });
+    }
+    return out;
   });
 
   return (
@@ -3196,6 +3209,7 @@ function WorkGroupView(props: {
                 <If when={entry().type === "tool_call"}>
                   <ToolCallRow
                     root={props.root}
+                    environmentId={props.environmentId}
                     registry={props.registry}
                     expanded={props.expanded}
                     item={entry as Accessor<ToolCallItem>}
@@ -3208,6 +3222,19 @@ function WorkGroupView(props: {
           </Each>
         </CollapsibleContent>
       </Collapsible>
+      <If when={!props.expanded() && promotedHtmlRenders().length > 0}>
+        <View class="ml-5 mt-1 gap-1.5">
+          <Each of={promotedHtmlRenders()} key={(entry) => entry.id}>
+            {(entry) => (
+              <HtmlRenderFrame
+                registry={props.registry}
+                environmentId={props.environmentId()}
+                card={entry().card}
+              />
+            )}
+          </Each>
+        </View>
+      </If>
     </View>
   );
 }
@@ -4155,6 +4182,7 @@ function ReasoningRow(props: {
 
 function ToolCallRow(props: {
   root: Accessor<string | null>;
+  environmentId: Accessor<string | null>;
   registry: ClientRegistry;
   expanded: Accessor<boolean>;
   item: Accessor<ToolCallItem>;
@@ -4165,6 +4193,7 @@ function ToolCallRow(props: {
     props.item().id;
     open.set(false);
   });
+  const htmlRenderCard = computed(() => parseHtmlRenderCard(props.item()));
   const excerpt = computed(() => open() && props.expanded() ? fileReadExcerpt(props.item()) : null);
   const inputText = computed(() => formatPayload(props.item().input));
   let outputScroll: ScrollRef | undefined;
@@ -4247,6 +4276,13 @@ function ToolCallRow(props: {
           />
         </CollapsibleTrigger>
         <CollapsibleContent contentClass="ml-5 mb-1 mt-0.5">
+          <If when={htmlRenderCard() !== null}>
+            <HtmlRenderFrame
+              registry={props.registry}
+              environmentId={props.environmentId()}
+              card={htmlRenderCard()!}
+            />
+          </If>
           <Card class="gap-2 rounded-lg border-border/50 bg-muted/35 px-3 py-2 shadow-none">
             <If when={excerpt() !== null}>
               <FileReadResult excerpt={excerpt()!} root={props.root()} onOpenFile={props.onOpenFile} />

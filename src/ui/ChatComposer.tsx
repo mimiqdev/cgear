@@ -38,7 +38,6 @@ import {
   EmptyDescription,
   EmptyHeader,
   Kbd,
-  Select,
   Separator,
   Spinner,
   Tabs,
@@ -70,6 +69,11 @@ import {
   type MediaPreviewItem,
 } from "./AttachmentPreviewDialog";
 import { BranchToolbar } from "./BranchToolbar";
+import { TerminalContextInlineChip } from "./TerminalContextInlineChip";
+import {
+  formatTerminalContextsForPrompt,
+  type TerminalContextChip,
+} from "./terminalContextChips";
 import { canSwitchThreadWorkspaceMode } from "./branchToolbarLogic";
 import { selectionForModelSwitch } from "./modelPickerOptions";
 import { ModelPicker } from "./ModelPicker";
@@ -213,7 +217,13 @@ import {
   redactSecretOccurrences,
   type DetectedPastedSecret,
 } from "./pastedSecretDetection";
-import { UiButton, UiErrorBanner } from "./primitives";
+import {
+  COMPACT_TABS_LIST_CLASS,
+  COMPACT_TABS_TRIGGER_CLASS,
+  CompactSelect,
+  UiButton,
+  UiErrorBanner,
+} from "./primitives";
 import { parseSideChatCommand } from "./sideChat";
 
 export interface CitationInsertRequest {
@@ -256,6 +266,9 @@ export interface ChatComposerProps {
   embedded?: boolean;
   pendingQuote?: { text: string; author: string; onConsumed?: () => void } | null;
   onClearQuote?: () => void;
+  pendingTerminalContexts?: readonly TerminalContextChip[];
+  onRemoveTerminalContext?: (chipId: string) => void;
+  onClearTerminalContexts?: (consumedIds?: readonly string[]) => void;
   citationInsertRequest?: CitationInsertRequest | null;
   onCitationEditorOpenChange?: (open: boolean) => void;
   onJumpToCitation?: (citation: AssistantCitation) => void;
@@ -1097,12 +1110,17 @@ export function ChatComposer(props: ChatComposerProps) {
   const hasContent = computed(
     () =>
       attachments().length > 0 ||
+      (props.pendingTerminalContexts?.length ?? 0) > 0 ||
       hasComposerDocContent(deserializeDraftToComposerDoc(draft())),
   );
   const promptLengthValidation = computed(() => {
     const quote = props.pendingQuote?.text;
     const baseText = (quote?.trim() ? formatQuotedPrefix(quote) : "") + draft().trim();
-    return getPromptLengthValidation(baseText);
+    const withTerminals = formatTerminalContextsForPrompt(
+      props.pendingTerminalContexts ?? [],
+      baseText,
+    );
+    return getPromptLengthValidation(withTerminals);
   });
   const composerAttachmentBlockReason = computed(() => {
     const list = attachments();
@@ -2845,6 +2863,7 @@ export function ChatComposer(props: ChatComposerProps) {
     contextKey: string;
     clearDraftText: boolean;
     consumedQuote: ChatComposerProps["pendingQuote"];
+    consumedTerminalContextIds?: readonly string[];
   }) => {
     const environmentId = target?.environmentId ?? props.registry.activeEnvironmentId();
     const threadId = target?.threadId ?? targetThreadId();
@@ -2901,6 +2920,13 @@ export function ChatComposer(props: ChatComposerProps) {
     const consumed = target?.consumedQuote;
     if (consumed?.onConsumed) consumed.onConsumed();
     else if (isCurrent && consumed && props.pendingQuote === consumed) props.onClearQuote?.();
+    if (
+      isCurrent &&
+      target?.consumedTerminalContextIds &&
+      target.consumedTerminalContextIds.length > 0
+    ) {
+      props.onClearTerminalContexts?.(target.consumedTerminalContextIds);
+    }
     if (isCurrent && shouldClearDraftText) {
       inlineCitationEditor.set(null);
     }
@@ -2988,9 +3014,16 @@ export function ChatComposer(props: ChatComposerProps) {
     const text = draft().trim();
     if (pendingImages() > 0) return;
     const currentAttachments = attachments();
+    const currentTerminalContexts = (props.pendingTerminalContexts ?? []).slice();
+    const consumedTerminalContextIds = currentTerminalContexts.map((chip) => chip.id);
     const docHasContent = hasComposerDocContent(deserializeDraftToComposerDoc(text));
-    if (kind === "steer" && !docHasContent) return;
-    if (kind !== "steer" && !docHasContent && currentAttachments.length === 0) {
+    if (kind === "steer" && !docHasContent && currentTerminalContexts.length === 0) return;
+    if (
+      kind !== "steer" &&
+      !docHasContent &&
+      currentAttachments.length === 0 &&
+      currentTerminalContexts.length === 0
+    ) {
       return;
     }
 
@@ -3012,7 +3045,10 @@ export function ChatComposer(props: ChatComposerProps) {
           pendingQuote !== null && pendingQuote.text.trim() !== ""
             ? formatQuotedPrefix(pendingQuote.text)
             : "";
-        const sidePrompt = `${quotePrefix}${sideChatCommand.prompt}`.trim();
+        const sidePrompt = formatTerminalContextsForPrompt(
+          currentTerminalContexts,
+          `${quotePrefix}${sideChatCommand.prompt}`.trim(),
+        );
         const sideCitations = extractComposerDocCitations(
           deserializeDraftToComposerDoc(sidePrompt),
         );
@@ -3034,6 +3070,7 @@ export function ChatComposer(props: ChatComposerProps) {
               contextKey: originKey,
               clearDraftText: draftUnchanged,
               consumedQuote: pendingQuote,
+              consumedTerminalContextIds,
             });
           }
         } catch (actionError) {
@@ -3083,7 +3120,10 @@ export function ChatComposer(props: ChatComposerProps) {
       pendingQuote !== null && pendingQuote.text.trim() !== ""
         ? formatQuotedPrefix(pendingQuote.text)
         : "";
-    const outgoingText = `${quotePrefix}${serializeComposerDocToWireText(deserializeDraftToComposerDoc(text))}`;
+    const outgoingText = formatTerminalContextsForPrompt(
+      currentTerminalContexts,
+      `${quotePrefix}${serializeComposerDocToWireText(deserializeDraftToComposerDoc(text))}`,
+    );
     const pendingWorktree =
       kind !== "steer" &&
       canSwitchThreadWorkspaceMode({
@@ -3187,6 +3227,7 @@ export function ChatComposer(props: ChatComposerProps) {
           contextKey: originKey,
           clearDraftText: true,
           consumedQuote: pendingQuote,
+          consumedTerminalContextIds,
         });
         if (stayedOnOrigin) {
           props.registry.selectEnvironmentProjectThread(
@@ -3222,6 +3263,7 @@ export function ChatComposer(props: ChatComposerProps) {
           contextKey: originKey,
           clearDraftText: draftUnchanged,
           consumedQuote: pendingQuote,
+          consumedTerminalContextIds,
         });
       } else if (kind === "steer") {
         const targetRunId =
@@ -3250,6 +3292,7 @@ export function ChatComposer(props: ChatComposerProps) {
           contextKey: originKey,
           clearDraftText: draftUnchanged,
           consumedQuote: pendingQuote,
+          consumedTerminalContextIds,
         });
       } else {
         await dispatchChecked(props.registry, environmentId, {
@@ -3273,6 +3316,7 @@ export function ChatComposer(props: ChatComposerProps) {
           contextKey: originKey,
           clearDraftText: draftUnchanged,
           consumedQuote: pendingQuote,
+          consumedTerminalContextIds,
         });
       }
     } catch (actionError) {
@@ -4054,9 +4098,9 @@ export function ChatComposer(props: ChatComposerProps) {
                   }
                 }}
               >
-                <TabsList class="h-7 p-0.5" accessibilityLabel="Attachment source">
-                  <TabsTrigger value="file" label="Workspace file" class="h-6 px-2 text-xs" />
-                  <TabsTrigger value="image" label="Image data URL / base64" class="h-6 px-2 text-xs" />
+                <TabsList class={COMPACT_TABS_LIST_CLASS} accessibilityLabel="Attachment source">
+                  <TabsTrigger value="file" label="Workspace file" class={COMPACT_TABS_TRIGGER_CLASS} />
+                  <TabsTrigger value="image" label="Image data URL / base64" class={COMPACT_TABS_TRIGGER_CLASS} />
                 </TabsList>
               </Tabs>
               <View class="flex-1" />
@@ -4582,8 +4626,8 @@ export function ChatComposer(props: ChatComposerProps) {
                           <Text class="shrink-0 text-[11px] font-medium text-muted-foreground">
                             Model:
                           </Text>
-                          <Select
-                            size="sm"
+                          <CompactSelect
+                            size="xs"
                             items={queuedEditModelSelectItems()}
                             value={queuedEditModelValue()}
                             placeholder={queuedEditModelLabel()}
@@ -4603,7 +4647,7 @@ export function ChatComposer(props: ChatComposerProps) {
                             }}
                             accessibilityLabel="Queued message model"
                             testID={`queued-edit-model-${entry().run.id}`}
-                            class="h-6 max-w-48 text-[11px]"
+                            class="max-w-48"
                           />
                         </View>
                         <Text
@@ -4954,8 +4998,29 @@ export function ChatComposer(props: ChatComposerProps) {
             }}
           >
             <FileQuoteLinks text={draft()} testPrefix="composer-file-quote" onOpenFile={props.onOpenFile} />
-            <If when={(props.pendingQuote ?? null) !== null || attachments().length > 0}>
+            <If
+              when={
+                (props.pendingQuote ?? null) !== null ||
+                (props.pendingTerminalContexts?.length ?? 0) > 0 ||
+                attachments().length > 0
+              }
+            >
               <View class="mb-2 gap-1.5">
+                <If when={(props.pendingTerminalContexts?.length ?? 0) > 0}>
+                  <View
+                    testID="composer-terminal-contexts"
+                    class="flex-row flex-wrap items-center gap-1.5"
+                  >
+                    <Each of={props.pendingTerminalContexts ?? []} key={(chip) => chip.id}>
+                      {(chip) => (
+                        <TerminalContextInlineChip
+                          chip={chip()}
+                          onRemove={(chipId) => props.onRemoveTerminalContext?.(chipId)}
+                        />
+                      )}
+                    </Each>
+                  </View>
+                </If>
                 <If when={props.pendingQuote ?? null}>
                   {(quote) => (
                     <Card
