@@ -584,6 +584,8 @@ pub enum TurnItem {
         status: ToolCallStatus,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exit_code: Option<i32>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        details_truncated: bool,
         started_at: Option<IsoDateTime>,
         completed_at: Option<IsoDateTime>,
         updated_at: IsoDateTime,

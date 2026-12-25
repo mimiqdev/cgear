@@ -139,6 +139,8 @@ import type {
   ThreadShell,
   ThreadStreamMessage,
   ThreadTurnDiff,
+  TurnItem,
+  TurnItemId,
   UsageSummaryQuery,
   UsageSummaryResponse,
   WorkspaceMode,
@@ -1128,6 +1130,20 @@ export async function fetchThreadItemsPage(
     getInit(token, signal),
   );
   return expectRecord<ThreadItemsPage>(payload, "thread items page");
+}
+
+export async function fetchThreadTurnItem(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  itemId: TurnItemId,
+  signal?: AbortSignal,
+): Promise<TurnItem> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, `/items/${encodeURIComponent(itemId)}`),
+    getInit(token, signal),
+  );
+  return expectRecord<TurnItem>(payload, "turn item");
 }
 
 export async function fetchVcsStatus(

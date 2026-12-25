@@ -455,3 +455,63 @@ test("background thread activity marks unread and selection clears it", async ()
     globalThis.fetch = originalFetch;
   }
 });
+
+test("replaceTurnItem hydrates a truncated tool call in place", () => {
+  const store = new EnvironmentStore("env-1");
+  const t1 = makeThread("t1");
+  store.applyShellMessage({ type: "snapshot", seq: 1, projects: [project], threads: [t1] });
+  store.setActiveThread("t1");
+
+  const truncated = {
+    type: "tool_call" as const,
+    id: "tc-1",
+    threadId: "t1",
+    runId: "r1",
+    toolName: "read_file",
+    input: { path: "/src/main.rs" },
+    status: "completed" as const,
+    detailsTruncated: true,
+    startedAt: "2026-12-25T00:00:00Z",
+    completedAt: "2026-12-25T00:00:01Z",
+    updatedAt: "2026-12-25T00:00:01Z",
+  };
+  const trailing = {
+    type: "assistant_message" as const,
+    id: "a-1",
+    threadId: "t1",
+    runId: "r1",
+    text: "Done.",
+    streaming: false,
+    createdAt: "2026-12-25T00:00:02Z",
+    updatedAt: "2026-12-25T00:00:02Z",
+  };
+
+  store.applyThreadMessage("t1", {
+    type: "snapshot",
+    seq: 2,
+    detail: { ...makeDetail(t1), items: [truncated, trailing] },
+  });
+
+  const hydrated = {
+    ...truncated,
+    input: { path: "/src/main.rs", offset: 1, limit: 200 },
+    output: { text: "fn main() {}\n".repeat(300) },
+    detailsTruncated: false,
+  };
+
+  expect(store.replaceTurnItem("missing-thread", hydrated)).toBe(false);
+  expect(store.replaceTurnItem("t1", { ...hydrated, id: "missing-item" })).toBe(false);
+  expect(store.replaceTurnItem("t1", hydrated)).toBe(true);
+
+  const items = store.activeThreadDetail()?.items ?? [];
+  expect(items.length).toBe(2);
+  expect(items[0]?.id).toBe("tc-1");
+  expect(items[1]?.id).toBe("a-1");
+  const updated = items[0];
+  expect(updated?.type).toBe("tool_call");
+  if (updated?.type === "tool_call") {
+    expect(updated.detailsTruncated).toBe(false);
+    expect(updated.output).toEqual(hydrated.output);
+    expect(updated.input).toEqual(hydrated.input);
+  }
+});

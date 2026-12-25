@@ -973,6 +973,25 @@ export class EnvironmentStore {
     this.detailsRevision.update((revision) => revision + 1);
   }
 
+  /** Replaces a cached turn item in place (e.g. after lazy-loading full tool call details). */
+  replaceTurnItem(threadId: ThreadId, item: TurnItem): boolean {
+    const detail = this.threadDetails.get(threadId);
+    if (detail === undefined) return false;
+    let index = -1;
+    for (let i = detail.items.length - 1; i >= 0; i -= 1) {
+      if (detail.items[i]!.id === item.id) {
+        index = i;
+        break;
+      }
+    }
+    if (index === -1) return false;
+    const items = detail.items.slice();
+    items[index] = item;
+    this.threadDetails.set(threadId, { ...detail, items });
+    this.detailsRevision.update((revision) => revision + 1);
+    return true;
+  }
+
   getThreadSeq(threadId: ThreadId): number {
     return this.threadSeqMap.get(threadId) ?? 0;
   }

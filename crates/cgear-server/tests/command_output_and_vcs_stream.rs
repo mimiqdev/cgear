@@ -439,6 +439,7 @@ fn make_tool_item(
         } else {
             None
         },
+        details_truncated: false,
         started_at: Some(now.clone()),
         completed_at: if matches!(
             status,

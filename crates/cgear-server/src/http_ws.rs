@@ -969,6 +969,24 @@ async fn get_thread_items(
     Ok(Json(page))
 }
 
+async fn get_thread_item(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((thread_id, item_id)): Path<(String, String)>,
+) -> ApiResult<cgear_contracts::TurnItem> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let tid = ThreadId::new(thread_id);
+    let iid = TurnItemId::new(item_id);
+    let item = state
+        .orchestrator
+        .get_turn_item(&tid, &iid)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .ok_or_else(|| {
+            ApiError::not_found(format!("Turn item {iid} not found in thread {tid}."))
+        })?;
+    Ok(Json(item))
+}
+
 async fn get_providers(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1958,6 +1976,10 @@ fn build_inner_router(state: AppState) -> Router {
             post(workspace_api::post_create_project_from_thread),
         )
         .route("/api/threads/{thread_id}/items", get(get_thread_items))
+        .route(
+            "/api/threads/{thread_id}/items/{item_id}",
+            get(get_thread_item),
+        )
         .route(
             "/api/secrets",
             get(crate::saved_secrets::get_saved_secrets)

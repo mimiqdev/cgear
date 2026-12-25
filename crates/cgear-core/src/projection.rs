@@ -1104,13 +1104,21 @@ impl ProjectionStore {
                 }
             }
 
-            let item_bytes = row.payload_json.len();
+            let raw_item_bytes = row.payload_json.len();
+            let item: TurnItem = serde_json::from_str(&row.payload_json)?;
+            let item = compact_tool_call_for_page(item);
+            let item_bytes = match &item {
+                TurnItem::ToolCall {
+                    details_truncated: true,
+                    ..
+                } => serde_json::to_vec(&item)?.len(),
+                _ => raw_item_bytes,
+            };
             if !selected.is_empty()
                 && encoded_bytes.saturating_add(item_bytes) > policy.max_encoded_bytes
             {
                 break;
             }
-            let item: TurnItem = serde_json::from_str(&row.payload_json)?;
 
             let (is_user_turn, is_raw_turn) =
                 classify_history_turn_item(&item, row.ordinal, &first_input_ord);
@@ -3996,6 +4004,188 @@ pub fn shell_message_from_event(stored: &StoredEvent) -> Option<cgear_contracts:
     }
 }
 
+pub const TOOL_CALL_COMPACT_THRESHOLD_BYTES: usize = 2_048;
+const TOOL_CALL_SUMMARY_STRING_MAX_CHARS: usize = 256;
+const TOOL_CALL_SUMMARY_KEYS: &[&str] = &[
+    "path",
+    "Path",
+    "filePath",
+    "file_path",
+    "target_file",
+    "filename",
+    "file",
+    "command",
+    "CommandLine",
+    "cmd",
+    "script",
+    "toolSummary",
+    "query",
+    "Query",
+    "url",
+    "pattern",
+    "title",
+    "name",
+    "description",
+    "cwd",
+    "action",
+    "Action",
+    "method",
+    "target",
+    "Target",
+];
+
+fn is_html_preview_token(raw: &str) -> bool {
+    let lowered = raw.trim().to_ascii_lowercase();
+    if lowered == "html_render" || lowered == "html_preview" {
+        return true;
+    }
+    lowered.ends_with("_html_render")
+        || lowered.ends_with("_html_preview")
+        || lowered.ends_with(":html_render")
+        || lowered.ends_with(":html_preview")
+        || lowered.ends_with(".html_render")
+        || lowered.ends_with(".html_preview")
+        || lowered.ends_with("/html_render")
+        || lowered.ends_with("/html_preview")
+}
+
+fn is_inline_preview_tool(tool_name: &str, input: &serde_json::Value) -> bool {
+    if is_html_preview_token(tool_name) {
+        return true;
+    }
+    let lowered = tool_name.trim().to_ascii_lowercase();
+    if lowered == "tool_call"
+        || lowered.ends_with("__tool_call")
+        || lowered.ends_with(":tool_call")
+    {
+        if let Some(wrapped) = input
+            .as_object()
+            .and_then(|obj| obj.get("name").or_else(|| obj.get("toolName")))
+            .and_then(serde_json::Value::as_str)
+        {
+            return is_html_preview_token(wrapped);
+        }
+    }
+    false
+}
+
+/// Compacts large terminal `TurnItem::ToolCall` entries for thread snapshot and history pages.
+///
+/// Leaves non-`ToolCall` items, pending/in-progress tool calls, inline preview tools
+/// (`html_render`, `html_preview`, and prefixed variants), and tool calls whose serialized
+/// `input` + `output` fits within [`TOOL_CALL_COMPACT_THRESHOLD_BYTES`] untouched.
+pub fn compact_tool_call_for_page(item: TurnItem) -> TurnItem {
+    let TurnItem::ToolCall {
+        id,
+        thread_id,
+        run_id,
+        native_item_id,
+        tool_name,
+        input,
+        output,
+        status,
+        exit_code,
+        details_truncated,
+        started_at,
+        completed_at,
+        updated_at,
+    } = item
+    else {
+        return item;
+    };
+
+    if details_truncated
+        || matches!(
+            status,
+            cgear_contracts::ToolCallStatus::Pending
+                | cgear_contracts::ToolCallStatus::InProgress
+        )
+        || is_inline_preview_tool(&tool_name, &input)
+    {
+        return TurnItem::ToolCall {
+            id,
+            thread_id,
+            run_id,
+            native_item_id,
+            tool_name,
+            input,
+            output,
+            status,
+            exit_code,
+            details_truncated,
+            started_at,
+            completed_at,
+            updated_at,
+        };
+    }
+
+    let input_bytes = serde_json::to_vec(&input).map(|b| b.len()).unwrap_or(0);
+    let output_bytes = output
+        .as_ref()
+        .and_then(|v| serde_json::to_vec(v).ok())
+        .map(|b| b.len())
+        .unwrap_or(0);
+    if input_bytes.saturating_add(output_bytes) <= TOOL_CALL_COMPACT_THRESHOLD_BYTES {
+        return TurnItem::ToolCall {
+            id,
+            thread_id,
+            run_id,
+            native_item_id,
+            tool_name,
+            input,
+            output,
+            status,
+            exit_code,
+            details_truncated: false,
+            started_at,
+            completed_at,
+            updated_at,
+        };
+    }
+
+    let mut compact_input = serde_json::Map::new();
+    if let Some(obj) = input.as_object() {
+        for &key in TOOL_CALL_SUMMARY_KEYS {
+            if let Some(val) = obj.get(key) {
+                match val {
+                    serde_json::Value::String(s) => {
+                        let capped = if s.chars().count() > TOOL_CALL_SUMMARY_STRING_MAX_CHARS {
+                            s.chars()
+                                .take(TOOL_CALL_SUMMARY_STRING_MAX_CHARS)
+                                .collect::<String>()
+                        } else {
+                            s.clone()
+                        };
+                        compact_input.insert(key.to_owned(), serde_json::Value::String(capped));
+                    }
+                    serde_json::Value::Bool(_)
+                    | serde_json::Value::Number(_)
+                    | serde_json::Value::Null => {
+                        compact_input.insert(key.to_owned(), val.clone());
+                    }
+                    serde_json::Value::Array(_) | serde_json::Value::Object(_) => {}
+                }
+            }
+        }
+    }
+
+    TurnItem::ToolCall {
+        id,
+        thread_id,
+        run_id,
+        native_item_id,
+        tool_name,
+        input: serde_json::Value::Object(compact_input),
+        output: None,
+        status,
+        exit_code,
+        details_truncated: true,
+        started_at,
+        completed_at,
+        updated_at,
+    }
+}
+
 pub fn thread_message_from_event(
     stored: &StoredEvent,
 ) -> Option<(ThreadId, cgear_contracts::ThreadStreamMessage)> {
@@ -4043,5 +4233,332 @@ pub fn thread_message_from_event(
         OrchestrationEvent::ProjectUpserted { .. }
         | OrchestrationEvent::ProjectDeleted { .. }
         | OrchestrationEvent::ThreadDeleted { .. } => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cgear_contracts::ToolCallStatus;
+    use serde_json::json;
+
+    fn sample_tool_call(
+        id: &str,
+        thread_id: &str,
+        tool_name: &str,
+        input: serde_json::Value,
+        output: Option<serde_json::Value>,
+        status: ToolCallStatus,
+    ) -> TurnItem {
+        let ts = IsoDateTime::new("2026-12-25T00:00:00.000Z");
+        TurnItem::ToolCall {
+            id: TurnItemId::new(id),
+            thread_id: ThreadId::new(thread_id),
+            run_id: None,
+            native_item_id: None,
+            tool_name: tool_name.to_owned(),
+            input,
+            output,
+            status,
+            exit_code: Some(0),
+            details_truncated: false,
+            started_at: Some(ts.clone()),
+            completed_at: matches!(
+                status,
+                ToolCallStatus::Completed
+                    | ToolCallStatus::Failed
+                    | ToolCallStatus::Declined
+                    | ToolCallStatus::Cancelled
+            )
+            .then(|| ts.clone()),
+            updated_at: ts,
+        }
+    }
+
+    #[test]
+    fn compact_tool_call_truncates_large_terminal_calls_and_preserves_summary_keys() {
+        let long_path = format!("/workspace/{}.rs", "a".repeat(300));
+        let large_output = "line\n".repeat(1_000);
+        let item = sample_tool_call(
+            "tc-1",
+            "t-1",
+            "read_file",
+            json!({
+                "path": long_path,
+                "CommandLine": "cargo test --workspace",
+                "toolSummary": "Run tests",
+                "content": "ignored huge input".repeat(200),
+                "nested": { "big": "x".repeat(500) },
+                "target": { "nested_obj": true },
+            }),
+            Some(json!({ "text": large_output })),
+            ToolCallStatus::Completed,
+        );
+
+        let compacted = compact_tool_call_for_page(item);
+        match compacted {
+            TurnItem::ToolCall {
+                input,
+                output,
+                details_truncated,
+                ..
+            } => {
+                assert!(details_truncated);
+                assert!(output.is_none());
+                let obj = input.as_object().expect("input object");
+                assert_eq!(obj.get("CommandLine").and_then(|v| v.as_str()), Some("cargo test --workspace"));
+                assert_eq!(obj.get("toolSummary").and_then(|v| v.as_str()), Some("Run tests"));
+                assert_eq!(
+                    obj.get("path").and_then(|v| v.as_str()).map(|s| s.chars().count()),
+                    Some(TOOL_CALL_SUMMARY_STRING_MAX_CHARS)
+                );
+                assert!(!obj.contains_key("content"));
+                assert!(!obj.contains_key("nested"));
+                assert!(!obj.contains_key("target"));
+            }
+            other => panic!("expected ToolCall, got {other:?}"),
+        }
+
+        // Failed and cancelled large tool calls are also compacted.
+        for status in [ToolCallStatus::Failed, ToolCallStatus::Cancelled, ToolCallStatus::Declined] {
+            let item = sample_tool_call(
+                "tc-term",
+                "t-1",
+                "bash",
+                json!({ "command": "false" }),
+                Some(json!("x".repeat(3_000))),
+                status,
+            );
+            match compact_tool_call_for_page(item) {
+                TurnItem::ToolCall {
+                    details_truncated,
+                    output,
+                    ..
+                } => {
+                    assert!(details_truncated, "status {status:?} should be truncated");
+                    assert!(output.is_none());
+                }
+                _ => panic!("expected ToolCall"),
+            }
+        }
+    }
+
+    #[test]
+    fn compact_tool_call_preserves_small_active_preview_and_non_tool_items() {
+        let small = sample_tool_call(
+            "tc-small",
+            "t-1",
+            "read_file",
+            json!({ "path": "/tmp/a.rs" }),
+            Some(json!({ "text": "ok" })),
+            ToolCallStatus::Completed,
+        );
+        assert_eq!(compact_tool_call_for_page(small.clone()), small);
+
+        for status in [ToolCallStatus::Pending, ToolCallStatus::InProgress] {
+            let active = sample_tool_call(
+                "tc-active",
+                "t-1",
+                "bash",
+                json!({ "command": "cargo build" }),
+                Some(json!("x".repeat(4_000))),
+                status,
+            );
+            assert_eq!(compact_tool_call_for_page(active.clone()), active);
+        }
+
+        for name in [
+            "html_render",
+            "html_preview",
+            "mcp__cgear__html_render",
+            "mcp_custom_html_preview",
+        ] {
+            let preview = sample_tool_call(
+                "tc-preview",
+                "t-1",
+                name,
+                json!({ "html": "<div>hello</div>" }),
+                Some(json!({ "attachmentId": "att-1", "extra": "x".repeat(4_000) })),
+                ToolCallStatus::Completed,
+            );
+            assert_eq!(
+                compact_tool_call_for_page(preview.clone()),
+                preview,
+                "preview tool {name} must not be truncated"
+            );
+        }
+
+        let wrapped_preview = sample_tool_call(
+            "tc-wrapped",
+            "t-1",
+            "mcp__cgear__tool_call",
+            json!({ "name": "html_render", "arguments": { "html": "<h1>hi</h1>" } }),
+            Some(json!("x".repeat(4_000))),
+            ToolCallStatus::Completed,
+        );
+        assert_eq!(
+            compact_tool_call_for_page(wrapped_preview.clone()),
+            wrapped_preview
+        );
+
+        let ts = IsoDateTime::new("2026-12-25T00:00:00.000Z");
+        let msg = TurnItem::AssistantMessage {
+            id: TurnItemId::new("a-1"),
+            thread_id: ThreadId::new("t-1"),
+            run_id: None,
+            text: "x".repeat(4_000),
+            streaming: false,
+            created_at: ts.clone(),
+            updated_at: ts,
+        };
+        assert_eq!(compact_tool_call_for_page(msg.clone()), msg);
+    }
+
+    #[test]
+    fn list_turn_items_with_policy_compacts_before_budget_and_keeps_full_item_in_sqlite() {
+        let mut db = crate::persistence::Database::open_in_memory().expect("open db");
+        let project_id = ProjectId::new("p-compact");
+        let thread_id = ThreadId::new("t-compact");
+        let ts = IsoDateTime::new("2026-12-25T00:00:00.000Z");
+        let large_output = "o".repeat(5_000);
+
+        db.transaction(|tx| -> Result<()> {
+            ProjectionStore::upsert_project(
+                tx,
+                &ProjectShell {
+                    id: project_id.clone(),
+                    title: "Compact".to_owned(),
+                    workspace_root: "/tmp/compact".to_owned(),
+                    default_model_selection: None,
+                    created_at: ts.clone(),
+                    updated_at: ts.clone(),
+                    archived_at: None,
+                },
+            )?;
+            ProjectionStore::upsert_thread(
+                tx,
+                &ThreadShell {
+                    id: thread_id.clone(),
+                    project_id: project_id.clone(),
+                    title: "Compact thread".to_owned(),
+                    created_by: Actor::User,
+                    creation_source: CreationSource::Client,
+                    provider_instance_id: ProviderInstanceId::new("pi"),
+                    model_selection: ModelSelection {
+                        instance_id: ProviderInstanceId::new("pi"),
+                        model: "test".to_owned(),
+                        options: Vec::new(),
+                    },
+                    runtime_mode: RuntimeMode::Auto,
+                    interaction_mode: InteractionMode::Default,
+                    lineage: ThreadLineage::root(thread_id.clone()),
+                    forked_from_thread_id: None,
+                    forked_from_run_id: None,
+                    status: ThreadStatus::Idle,
+                    active_run_id: None,
+                    latest_run_id: None,
+                    active_provider_thread_id: None,
+                    pending_request_count: 0,
+                    item_count: 0,
+                    last_error: None,
+                    latest_message_preview: None,
+                    created_at: ts.clone(),
+                    updated_at: ts.clone(),
+                    archived_at: None,
+                    pinned_at: None,
+                    settled_override: None,
+                    settled_at: None,
+                    unsettled_at: None,
+                    snoozed_until: None,
+                    last_visited_at: None,
+                    unread_override: false,
+                    tags: Vec::new(),
+                    group: None,
+                    workspace: None,
+                    link_origin: None,
+                    handoff: None,
+                    goal: None,
+                    side_chat: false,
+                    queue_held: false,
+                    limit_recovery: None,
+                    issues: Vec::new(),
+                },
+            )?;
+            for i in 1..=3 {
+                ProjectionStore::upsert_turn_item(
+                    tx,
+                    &sample_tool_call(
+                        &format!("tc-{i}"),
+                        thread_id.as_str(),
+                        "bash",
+                        json!({ "command": format!("cmd-{i}"), "extra": "e".repeat(1_000) }),
+                        Some(json!({ "stdout": large_output })),
+                        ToolCallStatus::Completed,
+                    ),
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed db");
+
+        // Tight budget would only fit 0-1 uncompacted items, but all 3 compacted items fit easily.
+        let policy = ThreadHistoryPagePolicy {
+            max_user_turns: 10,
+            max_raw_turns: 10,
+            max_items: 10,
+            max_turn_items: 10,
+            max_encoded_bytes: 2_000,
+            trim_unmatched_turn: false,
+        };
+        let page = ProjectionStore::list_turn_items_with_policy(
+            db.connection(),
+            &thread_id,
+            None,
+            policy,
+        )
+        .expect("page");
+        assert_eq!(page.items.len(), 3);
+        assert!(page.encoded_bytes < 2_000);
+        for item in &page.items {
+            match item {
+                TurnItem::ToolCall {
+                    details_truncated,
+                    output,
+                    input,
+                    ..
+                } => {
+                    assert!(*details_truncated);
+                    assert!(output.is_none());
+                    assert!(input.get("command").is_some());
+                    assert!(input.get("extra").is_none());
+                }
+                other => panic!("expected ToolCall, got {other:?}"),
+            }
+        }
+
+        // Single-item read returns the full un-truncated payload from SQLite.
+        let full = ProjectionStore::get_turn_item_for_thread(
+            db.connection(),
+            &thread_id,
+            &TurnItemId::new("tc-2"),
+        )
+        .expect("get_turn_item_for_thread")
+        .expect("item exists");
+        match full {
+            TurnItem::ToolCall {
+                details_truncated,
+                output,
+                input,
+                ..
+            } => {
+                assert!(!details_truncated);
+                assert_eq!(
+                    output.as_ref().and_then(|v| v.get("stdout")).and_then(|v| v.as_str()),
+                    Some(large_output.as_str())
+                );
+                assert!(input.get("extra").is_some());
+            }
+            other => panic!("expected ToolCall, got {other:?}"),
+        }
     }
 }

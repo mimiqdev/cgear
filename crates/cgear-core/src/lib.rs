@@ -62,7 +62,7 @@ pub use projection::{
     INITIAL_THREAD_HISTORY_POLICY, NotificationMailboxEntry, OLDER_THREAD_HISTORY_MAX_RAW_TURNS,
     OLDER_THREAD_HISTORY_POLICY, ProjectionStore, ProviderSessionRecord, RestartRecoveryState,
     ShellSnapshotData, StoredEvent, StoredOutboxEffect, THREAD_HISTORY_MAX_RAW_TURNS,
-    ThreadHistoryPagePolicy,
+    TOOL_CALL_COMPACT_THRESHOLD_BYTES, ThreadHistoryPagePolicy, compact_tool_call_for_page,
 };
 pub use run_output::{
     MAX_OUTPUT_SCHEMA_BYTES, output_instructions, validate_output_against_schema,

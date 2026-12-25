@@ -1378,6 +1378,7 @@ export type TurnItem =
       output?: unknown;
       status: ToolCallStatus;
       exitCode?: number;
+      detailsTruncated?: boolean;
       startedAt: IsoDateTime | null;
       completedAt: IsoDateTime | null;
       updatedAt: IsoDateTime;
