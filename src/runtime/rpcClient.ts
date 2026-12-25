@@ -39,6 +39,8 @@ import type {
   FileEntrySearchResult,
   FileWriteRequest,
   FileWriteResult,
+  ForkThreadRequest,
+  ForkThreadResponse,
   FsBrowseResult,
   GitBranchesSnapshot,
   WorkspaceScanFoldersResult,
@@ -2078,6 +2080,23 @@ export async function createProjectFromThread(
     postJsonInit(token, body),
   );
   return expectRecord<CreateProjectFromThreadResponse>(payload, "create project from thread");
+}
+
+export async function forkThread(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  request: ForkThreadRequest = {},
+): Promise<ForkThreadResponse> {
+  const body: ForkThreadRequest = {};
+  if (request.upToRunId !== undefined) body.upToRunId = request.upToRunId;
+  if (request.title !== undefined) body.title = request.title;
+  if (request.workspaceMode !== undefined) body.workspaceMode = request.workspaceMode;
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/fork"),
+    postJsonInit(token, body),
+  );
+  return expectRecord<ForkThreadResponse>(payload, "fork thread");
 }
 
 export async function searchFileEntries(

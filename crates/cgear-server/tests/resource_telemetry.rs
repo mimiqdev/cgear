@@ -357,6 +357,8 @@ async fn get_host_resources_enforces_auth_and_returns_camel_case_payload() {
                         root_thread_id: thread_id.clone(),
                         side_chat_context_thread_id: None,
                     },
+                    forked_from_thread_id: None,
+                    forked_from_run_id: None,
                     status: ThreadStatus::Running,
                     active_run_id: Some(RunId::new("run-active-1")),
                     latest_run_id: Some(RunId::new("run-active-1")),

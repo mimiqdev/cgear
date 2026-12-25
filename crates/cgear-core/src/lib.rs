@@ -10,6 +10,7 @@ pub mod run_output;
 pub mod settings_store;
 pub mod side_chat;
 pub mod streams;
+pub mod thread_fork;
 mod thread_search;
 mod thread_title;
 pub mod workspace_hooks;
@@ -62,5 +63,9 @@ pub use side_chat::{
 pub use streams::{
     MAX_SHELL_REPLAY_GAP, MAX_THREAD_REPLAY_GAP, ShellStream, ShellSubscription, ThreadStream,
     ThreadSubscription,
+};
+pub use thread_fork::{
+    ThreadForkPlan, ThreadForkPlanInput, forkable_source_run_status_error,
+    is_forkable_source_run_status, plan_thread_fork,
 };
 pub use workspace_hooks::CheckpointEngine;

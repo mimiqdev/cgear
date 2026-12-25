@@ -1065,10 +1065,23 @@ async fn thread_update_pin_fork_and_run_attachments() {
         Some(ThreadRelationship::Fork)
     );
     assert_eq!(fork_detail.thread.lineage.root_thread_id, thread_id);
+    assert_eq!(
+        fork_detail.thread.forked_from_thread_id.as_ref(),
+        Some(&thread_id)
+    );
+    assert_eq!(fork_detail.thread.forked_from_run_id.as_ref(), Some(&run1));
     assert_eq!(fork_detail.thread.item_count, 2);
     assert_eq!(fork_detail.items.len(), 2);
-    assert!(fork_detail.runs.is_empty());
+    assert_eq!(fork_detail.runs.len(), 1);
+    assert_ne!(fork_detail.runs[0].id, run1);
+    assert_eq!(fork_detail.runs[0].status, RunStatus::Completed);
+    assert_eq!(fork_detail.runs[0].ordinal, 1);
+    assert!(fork_detail.thread.active_provider_thread_id.is_none());
     assert!(fork_detail.thread.active_run_id.is_none());
+    assert_eq!(
+        fork_detail.thread.latest_run_id.as_ref(),
+        Some(&fork_detail.runs[0].id)
+    );
     assert_eq!(fork_detail.thread.status, ThreadStatus::Idle);
 
     let source_item_ids: Vec<&TurnItemId> = source_detail

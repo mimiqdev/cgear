@@ -180,6 +180,8 @@ fn seed_project_and_thread(
                     root_thread_id: tid,
                     side_chat_context_thread_id: None,
                 },
+                forked_from_thread_id: None,
+                forked_from_run_id: None,
                 status: ThreadStatus::Idle,
                 active_run_id: None,
                 latest_run_id: None,

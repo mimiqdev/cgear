@@ -250,6 +250,8 @@ fn seed_thread_and_run(
                     root_thread_id: tid.clone(),
                     side_chat_context_thread_id: None,
                 },
+                forked_from_thread_id: None,
+                forked_from_run_id: None,
                 status: match run_status {
                     Some(RunStatus::Running) => ThreadStatus::Running,
                     _ => ThreadStatus::Idle,

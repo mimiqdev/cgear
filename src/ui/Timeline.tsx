@@ -7,7 +7,6 @@ import type { Accessor, Bounds, ListRef, Modifiers, ScrollEvent, ScrollRef, View
 import { cleanup, computed, effect, Image, keymap, List, Scroll, signal, Text, View } from "nsh";
 import {
   Dialog,
-  Input,
   TextView,
   type TextViewRange,
   type TextViewRef,
@@ -37,7 +36,6 @@ import {
   EmptyHeader,
   EmptyMedia,
   EmptyTitle,
-  Kbd,
   Marker,
   MarkerContent,
   MarkerIcon,
@@ -144,6 +142,14 @@ import {
   splitAssistantMessagePlanSegments,
 } from "./proposedPlan";
 import { ProposedPlanCard } from "./ProposedPlanCard";
+import { ThreadFindBar } from "./ThreadFindBar";
+import {
+  extractTurnItemSearchText,
+  findMatches,
+  indexTurnItems,
+  nextMatchIndex,
+  prevMatchIndex,
+} from "./threadFindLogic";
 
 export type QuotedSnippet = { text: string; author: string };
 
@@ -162,6 +168,7 @@ export interface TimelineProps {
   onClearRequestedItem?: () => void;
   onOpenThread?: (threadId: ThreadId | null) => void;
   citationEditorOpen?: boolean;
+  modalOpen?: boolean;
   requestedCitation?: AssistantCitationJumpRequest | null;
   onClearRequestedCitation?: () => void;
 }
@@ -577,39 +584,6 @@ function citationMatchesMessageText(
   return strippedQuote.trim() !== "" && strippedMessage.includes(strippedQuote);
 }
 
-function turnItemSearchText(item: TurnItem): string {
-  switch (item.type) {
-    case "user_message":
-      return [item.text, ...(item.attachments ?? []).map((attachment) => attachment.name)].join("\n");
-    case "assistant_message":
-    case "reasoning":
-      return item.text;
-    case "tool_call":
-      return [
-        item.toolName,
-        formatPayload(item.input),
-        item.output === undefined ? "" : formatPayload(item.output),
-      ].join("\n");
-    case "runtime_request": {
-      const parts = [item.prompt ?? "", item.reason ?? ""];
-      for (const question of item.questions ?? []) {
-        parts.push(question.header, question.question);
-        for (const option of question.options) {
-          parts.push(option.label, option.description);
-        }
-      }
-      if (item.answers !== undefined) parts.push(formatPayload(item.answers));
-      return parts.join("\n");
-    }
-    case "error":
-      return `${item.message}\n${item.code ?? ""}`;
-    case "system_note":
-      return item.message;
-    case "secret_request":
-      return [item.label, item.reason, item.kind ?? ""].join("\n");
-  }
-}
-
 export function Timeline(props: TimelineProps) {
   const stickToBottom = signal(true);
   const loadingEarlier = signal(false);
@@ -619,6 +593,7 @@ export function Timeline(props: TimelineProps) {
   const searchOpen = signal(false);
   const searchQuery = signal("");
   const activeMatchIndex = signal(0);
+  const searchFocusRequestId = signal(0);
   const selectionQuote = signal<SelectionQuoteState | null>(null);
   const toolbarSelection = signal<AssistantSelectionSnapshot | null>(null);
   const citationHighlight = signal<CitationTextHighlight | null>(null);
@@ -682,8 +657,6 @@ export function Timeline(props: TimelineProps) {
   let lastContext: string | null = null;
   let lastScrolledListContext: string | null = null;
   const readyContext = signal<string | null>(null);
-  let ignoreSubmitFromShiftEnter = false;
-  let ignoreSubmitTimer: ReturnType<typeof setTimeout> | null = null;
   let escapePreviewTimer: ReturnType<typeof setTimeout> | null = null;
   let minimapConsumedEscape = false;
   let highlightTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1043,13 +1016,19 @@ export function Timeline(props: TimelineProps) {
     return null;
   });
 
-  const searchMatchIds = computed(() => {
-    const query = searchQuery().trim().toLowerCase();
-    if (!searchOpen() || query === "") return [];
-    return items()
-      .filter((item) => (isImportContinuation(item) ? importLabel() : turnItemSearchText(item)).toLowerCase().includes(query))
-      .map((item) => item.id);
+  const searchEntries = computed(() =>
+    indexTurnItems(items(), {
+      getItemText: (item) =>
+        isImportContinuation(item) ? importLabel() : extractTurnItemSearchText(item),
+    }),
+  );
+
+  const searchMatches = computed(() => {
+    if (!searchOpen()) return [];
+    return findMatches(searchEntries(), searchQuery());
   });
+
+  const searchMatchIds = computed(() => searchMatches().map((match) => match.itemId));
 
   const searchMatchSet = computed(() => new Set(searchMatchIds()));
   const searchMatchCount = computed(() => searchMatchIds().length);
@@ -1273,12 +1252,21 @@ export function Timeline(props: TimelineProps) {
     }
   };
 
+  const isFindBlockedByModal = () =>
+    props.modalOpen === true ||
+    props.citationEditorOpen === true ||
+    htmlPreview() !== null ||
+    previewMedia() !== null ||
+    planSaveDialogOpen();
+
   const openSearch = () => {
+    if (thread() === null || isFindBlockedByModal()) return;
     if (!searchOpen()) {
       const active = props.focusedEditor?.() ?? browserGlobal.document?.activeElement;
       savedFocusBeforeSearch = active !== undefined && active !== null ? active : null;
     }
     searchOpen.set(true);
+    searchFocusRequestId.update((n) => n + 1);
   };
 
   const closeSearch = () => {
@@ -1294,7 +1282,7 @@ export function Timeline(props: TimelineProps) {
   const goToNextMatch = () => {
     const count = searchMatchCount();
     if (count === 0) return;
-    const nextIdx = (activeSearchMatchIndex() + 1) % count;
+    const nextIdx = nextMatchIndex(activeSearchMatchIndex(), count);
     activeMatchIndex.set(nextIdx);
     const matchId = searchMatchIds()[nextIdx];
     if (matchId !== undefined) {
@@ -1307,7 +1295,7 @@ export function Timeline(props: TimelineProps) {
   const goToPreviousMatch = () => {
     const count = searchMatchCount();
     if (count === 0) return;
-    const prevIdx = (activeSearchMatchIndex() - 1 + count) % count;
+    const prevIdx = prevMatchIndex(activeSearchMatchIndex(), count);
     activeMatchIndex.set(prevIdx);
     const matchId = searchMatchIds()[prevIdx];
     if (matchId !== undefined) {
@@ -1658,13 +1646,7 @@ export function Timeline(props: TimelineProps) {
   if (props.embedded !== true) {
     cleanup(keymap.bind("mod+f", openSearch, { when: "always" }));
     effect(() => {
-      if (
-        searchOpen() &&
-        !props.citationEditorOpen &&
-        htmlPreview() === null &&
-        previewMedia() === null &&
-        !planSaveDialogOpen()
-      ) {
+      if (searchOpen() && !isFindBlockedByModal()) {
         return keymap.bind("escape", closeSearch, { when: "always" });
       }
     });
@@ -1684,12 +1666,7 @@ export function Timeline(props: TimelineProps) {
     if (event.isComposing === true || event.defaultPrevented === true) return;
     const key = (event.key ?? "").toLowerCase();
     if (key === "escape") {
-      if (
-        props.citationEditorOpen ||
-        previewMedia() !== null ||
-        htmlPreview() !== null ||
-        planSaveDialogOpen()
-      ) {
+      if (isFindBlockedByModal()) {
         return;
       }
       if (minimapConsumedEscape) {
@@ -1792,10 +1769,6 @@ export function Timeline(props: TimelineProps) {
       browserGlobal.removeEventListener?.("keydown", onGlobalKeyDown);
     }
     browserDocument?.removeEventListener?.("selectionchange", refreshSelectionQuote);
-    if (ignoreSubmitTimer !== null) {
-      clearTimeout(ignoreSubmitTimer);
-      ignoreSubmitTimer = null;
-    }
     if (escapePreviewTimer !== null) {
       clearTimeout(escapePreviewTimer);
       escapePreviewTimer = null;
@@ -2377,21 +2350,33 @@ export function Timeline(props: TimelineProps) {
     forkingRunId.set(runId);
     try {
       await props.registry.forkThread(environmentId, activeThread.id, { upToRunId: runId });
+      toast.success("Forked thread created");
     } catch (error) {
-      forkError.set(describeError(error));
+      const message = describeError(error);
+      forkError.set(message);
+      toast.error(message);
     } finally {
       forkingRunId.set(null);
     }
   };
 
   const canForkItem = (item: TurnItem): boolean => {
-    if (item.type !== "assistant_message" || item.streaming || item.runId === null) {
-      return false;
-    }
-    if (lastAssistantIdByRun().get(item.runId) !== item.id) return false;
+    if (item.runId === null) return false;
     const run = runsById().get(item.runId);
-    if (run !== undefined) return run.status === "completed";
-    return true;
+    const isCompleted = run === undefined || run.status === "completed";
+    if (!isCompleted) return false;
+    if (item.type === "assistant_message") {
+      if (item.streaming) return false;
+      return lastAssistantIdByRun().get(item.runId) === item.id;
+    }
+    if (item.type === "user_message") {
+      return (
+        item.createdBy === "user" &&
+        !isSubagentReturnMessage(item) &&
+        !isImportContinuation(item)
+      );
+    }
+    return false;
   };
 
   return (
@@ -2429,113 +2414,20 @@ export function Timeline(props: TimelineProps) {
         selectionWasDragging = false;
       }}
     >
-      <If when={searchOpen()}>
-        <View
-          class="shrink-0 border-b border-border/60 bg-background/95 px-5 py-1.5"
-          testID="timeline-search-bar"
-        >
-          <View class="w-full self-center flex-row items-center gap-1.5" style={{ maxWidth: 736 }}>
-            <UiIcon name="search" class="size-3.5 shrink-0 tint-muted-foreground" />
-            <Input
-              value={searchQuery()}
-              onChange={({ value }) => {
-                searchQuery.set(value);
-                activeMatchIndex.set(0);
-              }}
-              onSubmit={() => {
-                if (ignoreSubmitFromShiftEnter) {
-                  ignoreSubmitFromShiftEnter = false;
-                  return;
-                }
-                goToNextMatch();
-              }}
-              onKeyDown={(event) => {
-                if (event.isComposing) return;
-                if (event.key === "Escape") {
-                  closeSearch();
-                  return;
-                }
-                if (event.key !== "Enter") return;
-                if (event.modifiers.shift) {
-                  ignoreSubmitFromShiftEnter = true;
-                  if (ignoreSubmitTimer !== null) clearTimeout(ignoreSubmitTimer);
-                  ignoreSubmitTimer = setTimeout(() => {
-                    ignoreSubmitTimer = null;
-                    ignoreSubmitFromShiftEnter = false;
-                  }, 0);
-                  goToPreviousMatch();
-                } else {
-                  ignoreSubmitFromShiftEnter = false;
-                }
-              }}
-              placeholder="Search in thread…"
-              autoFocus
-              autoCapitalize="none"
-              autoCorrect={false}
-              submitBehavior="submit"
-              testID="timeline-search-input"
-              class="h-7 flex-1 min-w-0 rounded-md border border-border/70 bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-1 focus:ring-ring"
-            />
-            <Text
-              testID="timeline-search-count"
-              class="shrink-0 px-1 text-xs font-mono tabular-nums text-muted-foreground"
-            >
-              {searchMatchCount() === 0
-                ? "0 / 0"
-                : `${activeSearchMatchIndex() + 1} / ${searchMatchCount()}`}
-            </Text>
-            <Tooltip
-              side="bottom"
-              delayDuration={400}
-              trigger={
-                <Button
-                  variant="ghost"
-                  size="icon-xs"
-                  icon="chevron-up"
-                  accessibilityLabel="Previous match"
-                  onPress={goToPreviousMatch}
-                  testID="timeline-search-prev"
-                />
-              }
-            >
-              <TooltipContent text="Previous match" />
-            </Tooltip>
-            <Tooltip
-              side="bottom"
-              delayDuration={400}
-              trigger={
-                <Button
-                  variant="ghost"
-                  size="icon-xs"
-                  icon="chevron-down"
-                  accessibilityLabel="Next match"
-                  onPress={goToNextMatch}
-                  testID="timeline-search-next"
-                />
-              }
-            >
-              <TooltipContent text="Next match" />
-            </Tooltip>
-            <Kbd key="Esc" accessibilityLabel="Escape" class="text-[10px]" />
-            <Tooltip
-              side="bottom"
-              delayDuration={400}
-              trigger={
-                <Button
-                  variant="ghost"
-                  size="icon-xs"
-                  icon="x"
-                  accessibilityLabel="Close thread search"
-                  onPress={closeSearch}
-                  testID="timeline-search-close"
-                />
-              }
-            >
-              <TooltipContent text="Close search" />
-            </Tooltip>
-          </View>
-        </View>
-      </If>
+      <ThreadFindBar
+        open={searchOpen()}
+        query={searchQuery()}
+        matchCount={searchMatchCount()}
+        activeIndex={activeSearchMatchIndex()}
+        focusRequestId={searchFocusRequestId()}
+        onQueryChange={(value) => {
+          searchQuery.set(value);
+          activeMatchIndex.set(0);
+        }}
+        onNext={goToNextMatch}
+        onPrev={goToPreviousMatch}
+        onClose={closeSearch}
+      />
 
       <View class="absolute top-0 bottom-0 left-2 z-20 justify-center">
         <If when={props.embedded !== true}>
@@ -3433,6 +3325,9 @@ function NonWorkTimelineItem(props: {
                   onJumpToCitation={props.onJumpToCitation}
                   resolveImageSrc={props.resolveImageSrc}
                   onPreviewAttachment={props.onPreviewAttachment}
+                  showFork={props.showFork}
+                  forking={props.forking}
+                  onFork={props.onFork}
                 />
               </If>
             </>
@@ -3670,6 +3565,9 @@ function UserMessageRow(props: {
   onJumpToCitation: (citation: AssistantCitation) => void;
   resolveImageSrc: (attachment: ChatAttachment) => string | null;
   onPreviewAttachment: (attachment: ChatAttachment, src?: string | null) => void;
+  showFork: boolean;
+  forking: boolean;
+  onFork: () => void;
 }) {
   const hovered = signal(false);
   effect(() => {
@@ -3803,6 +3701,25 @@ function UserMessageRow(props: {
                 }
               >
                 <TooltipContent text="Quote message" />
+              </Tooltip>
+            </If>
+            <If when={props.showFork}>
+              <Tooltip
+                side="top"
+                delayDuration={400}
+                trigger={
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    accessibilityLabel="Fork from here"
+                    disabled={props.forking}
+                    leading={<UiIcon name="gitFork" class="size-3 shrink-0 tint-muted-foreground" />}
+                    onPress={props.onFork}
+                    testID={`fork-from-user-${props.item().id}`}
+                  />
+                }
+              >
+                <TooltipContent text="Fork from here" />
               </Tooltip>
             </If>
             <Tooltip
