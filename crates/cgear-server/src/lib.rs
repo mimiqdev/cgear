@@ -14,6 +14,7 @@ pub mod mcp_probe;
 pub mod peer;
 pub mod peer_http;
 pub mod pr_watcher;
+pub mod preview_browser;
 pub mod provider_config;
 pub mod scheduler;
 pub mod secret_requests;
@@ -81,12 +82,15 @@ where
         state.pr_watcher.clone(),
         state.keep_awake_notify.clone(),
     );
+    state.preview_browser.start_idle_reaper();
+    let preview_browser = state.preview_browser.clone();
     let recovery = handoff::recover_handoffs(state.clone());
     let server = axum::serve(listener, build_router(state)).with_graceful_shutdown(shutdown);
     let served = tokio::select! {
         result = async { server.await } => result,
         _ = recovery => unreachable!("handoff recovery loop terminated"),
     };
+    preview_browser.shutdown().await;
     keep_awake.shutdown().await;
     pr_watcher.shutdown().await;
     scheduler.shutdown().await;

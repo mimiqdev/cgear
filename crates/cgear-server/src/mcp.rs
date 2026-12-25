@@ -582,6 +582,70 @@ const TOOL_SPECS: &[ToolSpec] = &[
         hidden_from_subagents: false,
         search_aliases: &["issue", "issues", "github", "forgejo", "forge", "comment"],
     },
+    ToolSpec {
+        name: "preview_status",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["preview", "browser", "web", "dom", "screenshot", "console"],
+    },
+    ToolSpec {
+        name: "preview_open",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["preview", "browser", "web", "dom", "screenshot", "console"],
+    },
+    ToolSpec {
+        name: "preview_navigate",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["preview", "browser", "web", "dom", "screenshot", "console"],
+    },
+    ToolSpec {
+        name: "preview_snapshot",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["preview", "browser", "web", "dom", "screenshot", "console"],
+    },
+    ToolSpec {
+        name: "preview_click",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["preview", "browser", "web", "dom", "screenshot", "console"],
+    },
+    ToolSpec {
+        name: "preview_type",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["preview", "browser", "web", "dom", "screenshot", "console"],
+    },
+    ToolSpec {
+        name: "preview_screenshot",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["preview", "browser", "web", "dom", "screenshot", "console"],
+    },
+    ToolSpec {
+        name: "preview_console",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["preview", "browser", "web", "dom", "screenshot", "console"],
+    },
 ];
 
 fn find_tool_spec(name: &str) -> Option<&'static ToolSpec> {
@@ -729,6 +793,14 @@ pub const DEFERRED_TOOL_NAMES: &[&str] = &[
     "issue_read",
     "issue_list",
     "issue_comment",
+    "preview_status",
+    "preview_open",
+    "preview_navigate",
+    "preview_snapshot",
+    "preview_click",
+    "preview_type",
+    "preview_screenshot",
+    "preview_console",
 ];
 
 /// Every callable MCP tool name, eager and deferred.
@@ -795,6 +867,14 @@ pub const TOOL_NAMES: &[&str] = &[
     "issue_read",
     "issue_list",
     "issue_comment",
+    "preview_status",
+    "preview_open",
+    "preview_navigate",
+    "preview_snapshot",
+    "preview_click",
+    "preview_type",
+    "preview_screenshot",
+    "preview_console",
 ];
 
 /// Builds the loopback endpoint injected into provider sessions.
@@ -1023,6 +1103,8 @@ pub struct OrchestratorMcpService {
     workspace_gates: crate::workspace_api::WorkspaceGates,
     pty_manager: Option<std::sync::Arc<cgear_workspace::PtyManager>>,
     secret_requests: Option<crate::secret_requests::SecretRequestManager>,
+    preview_browser: Option<crate::preview_browser::PreviewBrowserManager>,
+    attachment_store: Option<std::sync::Arc<cgear_core::AttachmentStore>>,
 }
 
 impl OrchestratorMcpService {
@@ -1036,7 +1118,19 @@ impl OrchestratorMcpService {
             workspace_gates: crate::workspace_api::WorkspaceGates::default(),
             pty_manager: None,
             secret_requests: None,
+            preview_browser: None,
+            attachment_store: None,
         }
+    }
+
+    pub fn with_preview_browser(
+        mut self,
+        preview_browser: crate::preview_browser::PreviewBrowserManager,
+        attachment_store: std::sync::Arc<cgear_core::AttachmentStore>,
+    ) -> Self {
+        self.preview_browser = Some(preview_browser);
+        self.attachment_store = Some(attachment_store);
+        self
     }
 
     pub fn with_secret_requests(
@@ -1246,6 +1340,14 @@ impl OrchestratorMcpService {
             "issue_read" => self.issue_read(args).await,
             "issue_list" => self.issue_list(args).await,
             "issue_comment" => self.issue_comment(args).await,
+            "preview_status" => self.preview_status(args).await,
+            "preview_open" => self.preview_open(args).await,
+            "preview_navigate" => self.preview_navigate(args).await,
+            "preview_snapshot" => self.preview_snapshot(args).await,
+            "preview_click" => self.preview_click(args).await,
+            "preview_type" => self.preview_type(args).await,
+            "preview_screenshot" => self.preview_screenshot(args).await,
+            "preview_console" => self.preview_console(args).await,
             other => Err(McpToolError::new(
                 "unknown_tool",
                 format!("Unknown tool: {other}"),
@@ -4317,6 +4419,7 @@ pub fn all_tool_definitions() -> Vec<Value> {
     defs.extend(secret_tools::definitions());
     defs.extend(mcp_server_tools::definitions());
     defs.extend(issue_tools::definitions());
+    defs.extend(preview_tools::definitions());
     defs
 }
 
@@ -4617,7 +4720,11 @@ pub async fn handle_mcp(state: &AppState, headers: &HeaderMap, body: &str) -> Re
             .with_http_client(state.http_client.clone())
             .with_pr_watcher(state.pr_watcher.clone())
             .with_handoff_runtime(state.workspace_gates.clone(), state.pty_manager.clone())
-            .with_secret_requests(state.secret_requests.clone());
+            .with_secret_requests(state.secret_requests.clone())
+            .with_preview_browser(
+                state.preview_browser.clone(),
+                state.attachment_store.clone(),
+            );
             rpc_result(id, json!({ "tools": service.list_tools_for_mode(exposure) }))
         }
         "tools/call" => {
@@ -4640,7 +4747,11 @@ pub async fn handle_mcp(state: &AppState, headers: &HeaderMap, body: &str) -> Re
             .with_http_client(state.http_client.clone())
             .with_pr_watcher(state.pr_watcher.clone())
             .with_handoff_runtime(state.workspace_gates.clone(), state.pty_manager.clone())
-            .with_secret_requests(state.secret_requests.clone());
+            .with_secret_requests(state.secret_requests.clone())
+            .with_preview_browser(
+                state.preview_browser.clone(),
+                state.attachment_store.clone(),
+            );
             let result = service.call_tool(name, &args).await;
             match result {
                 Ok(value) => rpc_result(
@@ -4782,6 +4893,9 @@ mod pr_tools;
 
 #[path = "mcp/issue_tools.rs"]
 mod issue_tools;
+
+#[path = "mcp/preview_tools.rs"]
+mod preview_tools;
 
 #[path = "mcp/organize_tools.rs"]
 mod organize_tools;

@@ -45,6 +45,7 @@ import {
 import type { ClientRegistry } from "../runtime";
 import { UiIcon } from "./icons";
 import { resolvePreviewTarget, type PreviewTarget, type ScriptPreviewRequest } from "./previewTarget";
+import { resolveSyncedPreview } from "./previewSync";
 import {
   FILL_PREVIEW_VIEWPORT,
   PREVIEW_VIEWPORT_MAX_DIMENSION,
@@ -552,6 +553,8 @@ export function PreviewPanel(props: {
           const viewportArea = signal({ width: 0, height: 0 });
           const panelWidth = signal(0);
           const panelFocused = signal(false);
+          const agentSyncedBadge = signal(false);
+          let lastSyncedKey: string | null = null;
           let addressInputRef: InputRef | null = null;
           let webViewRef: WebViewRef | null = null;
           let generation = 0;
@@ -677,6 +680,30 @@ export function PreviewPanel(props: {
             });
             choices.set([...new Set(urls)]);
           }).catch(() => { if (!controller.signal.aborted) scriptsError.set(true); });
+
+          void props.registry.fetchThreadPreview(env, thread, controller.signal).catch(() => undefined);
+
+          effect(() => {
+            const synced = props.registry.getThreadPreviewState(env, thread);
+            if (controller.signal.aborted) return;
+            const decision = resolveSyncedPreview(synced, {
+              hasPreviewOperate: props.registry.hasSessionScope(env, "preview:operate"),
+              host,
+              serverPort: port,
+              lastAppliedKey: lastSyncedKey,
+            });
+            if (!decision) {
+              if (!synced || !synced.active) {
+                agentSyncedBadge.set(false);
+              }
+              return;
+            }
+            if (decision.shouldOpen) {
+              lastSyncedKey = decision.syncKey;
+              agentSyncedBadge.set(true);
+              untracked(() => open(decision.target.url));
+            }
+          });
 
           function persistViewportPreference(
             setting: PreviewViewportSetting,
@@ -997,6 +1024,7 @@ export function PreviewPanel(props: {
             error.set("");
             drag.set(null);
             clearDraft();
+            agentSyncedBadge.set(false);
             queueMicrotask(() => {
               if (controller.signal.aborted) return;
               addressInputRef?.focus();
@@ -1080,6 +1108,14 @@ export function PreviewPanel(props: {
                     <TooltipContent text="Reload page" />
                   </Tooltip>
                   <Separator orientation="vertical" class="mx-0.5 h-3.5" />
+                  <If when={agentSyncedBadge()}>
+                    <Badge
+                      variant="secondary"
+                      testID="preview-agent-synced-badge"
+                      label="Agent preview synced"
+                      class="h-5 px-1.5 text-[10px] font-medium"
+                    />
+                  </If>
                   <Button
                     size="xs"
                     variant="ghost"

@@ -94,6 +94,15 @@ struct ServeArgs {
     /// Optional directory containing packaged NSH Web UI assets (e.g. `.nsh/out/web/c-gear`).
     #[arg(long)]
     web_dir: Option<PathBuf>,
+    /// Optional Chromium binary path for server-side `preview_*` tools (also read from `CGEAR_PREVIEW_BROWSER_BIN`).
+    #[arg(long)]
+    preview_browser_bin: Option<PathBuf>,
+    /// Idle timeout in seconds before reaping the lazy preview Chromium process (default: 600).
+    #[arg(long)]
+    preview_idle_timeout_secs: Option<u64>,
+    /// Comma-separated additional allowed origins (`scheme://host[:port]`) for `preview_*` tools.
+    #[arg(long)]
+    preview_allowed_origins: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -353,6 +362,18 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
         .with_context(|| format!("failed to bind {}:{}", args.host, args.port))?;
     let addr = listener.local_addr()?;
     server_lock.update_endpoint(&addr.ip().to_string(), addr.port())?;
+    let mut preview_config =
+        cgear_server::preview_browser::PreviewBrowserConfig::from_env(addr.port());
+    if let Some(bin) = args.preview_browser_bin.clone() {
+        preview_config.browser_bin = Some(bin);
+    }
+    if let Some(secs) = args.preview_idle_timeout_secs {
+        preview_config.idle_timeout = std::time::Duration::from_secs(secs.max(1));
+    }
+    if let Some(raw_origins) = args.preview_allowed_origins.as_deref() {
+        preview_config.allowed_origins =
+            cgear_server::preview_browser::parse_allowed_origins_env(raw_origins);
+    }
     let state = AppState::new_with_worktrees_root(
         orchestrator.clone(),
         registry.clone(),
@@ -360,7 +381,8 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
         data_dir.join("worktrees"),
     )
     .with_data_dir(data_dir.clone())
-    .with_web_dir(args.web_dir.clone());
+    .with_web_dir(args.web_dir.clone())
+    .with_preview_browser_config(preview_config);
     let worker = EffectWorker::start(orchestrator.clone(), registry.clone());
     let shutdown_handle = worker.shutdown_handle();
     let shutdown_orch = orchestrator.clone();
