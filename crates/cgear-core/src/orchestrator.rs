@@ -25,7 +25,7 @@ use crate::event_sink::{
     StreamHub,
 };
 use crate::peer_store::PeerStore;
-use crate::persistence::Database;
+use crate::persistence::{Database, ReadPool};
 use crate::projection::{
     EnvironmentMeta, NotificationMailboxEntry, ProjectionStore, ShellSnapshotData,
 };
@@ -103,6 +103,7 @@ type TerminalCleanup = dyn Fn(&[ThreadId]) + Send + Sync;
 pub struct Orchestrator {
     config: OrchestratorConfig,
     db: Arc<StdMutex<Database>>,
+    read_pool: ReadPool,
     hub: Arc<StreamHub>,
     sink: EventSink,
     shell_stream: ShellStream,
@@ -126,6 +127,7 @@ pub const MAX_OVERDUE_ARM_MS: i64 = 24 * 60 * 60 * 1000;
 
 impl Orchestrator {
     pub fn new(db: Database, config: OrchestratorConfig) -> Self {
+        let read_pool = db.read_pool();
         let db = Arc::new(StdMutex::new(db));
         let hub = Arc::new(StreamHub::new());
         let sink = EventSink::new(Arc::clone(&db), Arc::clone(&hub))
@@ -135,6 +137,7 @@ impl Orchestrator {
         Self {
             config,
             db,
+            read_pool,
             hub,
             sink,
             shell_stream,
@@ -260,6 +263,24 @@ impl Orchestrator {
         &self.db
     }
 
+    pub fn read_pool(&self) -> &ReadPool {
+        &self.read_pool
+    }
+
+    pub fn with_read_connection<T, F>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&Connection) -> Result<T>,
+    {
+        self.read_pool.with_connection(&self.db, f)
+    }
+
+    pub fn with_read_transaction<T, F>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&Transaction<'_>) -> Result<T>,
+    {
+        self.read_pool.with_read_transaction(&self.db, f)
+    }
+
     pub fn hub(&self) -> &Arc<StreamHub> {
         &self.hub
     }
@@ -286,18 +307,15 @@ impl Orchestrator {
     }
 
     pub fn get_shell_snapshot(&self) -> Result<ShellSnapshotData> {
-        let db = self.db.lock().expect("database mutex poisoned");
-        ProjectionStore::get_shell_snapshot(db.connection())
+        self.with_read_transaction(|tx| ProjectionStore::get_shell_snapshot(tx))
     }
 
     pub fn get_project_shell(&self, project_id: &ProjectId) -> Result<Option<ProjectShell>> {
-        let db = self.db.lock().expect("database mutex poisoned");
-        ProjectionStore::get_project_shell(db.connection(), project_id)
+        self.with_read_connection(|conn| ProjectionStore::get_project_shell(conn, project_id))
     }
 
     pub fn get_thread_shell(&self, thread_id: &ThreadId) -> Result<Option<ThreadShell>> {
-        let db = self.db.lock().expect("database mutex poisoned");
-        ProjectionStore::get_thread_shell(db.connection(), thread_id)
+        self.with_read_connection(|conn| ProjectionStore::get_thread_shell(conn, thread_id))
     }
 
     /// Idempotently links an issue to a thread and broadcasts `ThreadUpdated`.
@@ -445,8 +463,7 @@ impl Orchestrator {
     }
 
     pub fn get_thread_detail(&self, thread_id: &ThreadId) -> Result<Option<ThreadDetail>> {
-        let db = self.db.lock().expect("database mutex poisoned");
-        ProjectionStore::get_thread_detail(db.connection(), thread_id)
+        self.with_read_transaction(|tx| ProjectionStore::get_thread_detail(tx, thread_id))
     }
 
     pub fn get_turn_item(
@@ -454,8 +471,9 @@ impl Orchestrator {
         thread_id: &ThreadId,
         item_id: &TurnItemId,
     ) -> Result<Option<TurnItem>> {
-        let db = self.db.lock().expect("database mutex poisoned");
-        ProjectionStore::get_turn_item_for_thread(db.connection(), thread_id, item_id)
+        self.with_read_connection(|conn| {
+            ProjectionStore::get_turn_item_for_thread(conn, thread_id, item_id)
+        })
     }
 
     pub fn get_thread_items_page(
@@ -464,17 +482,17 @@ impl Orchestrator {
         before_item_id: Option<&str>,
         limit: usize,
     ) -> Result<Option<ThreadItemsPage>> {
-        let db = self.db.lock().expect("database mutex poisoned");
-        let conn = db.connection();
-        if ProjectionStore::get_thread_shell(conn, thread_id)?.is_none() {
-            return Ok(None);
-        }
-        Ok(Some(ProjectionStore::list_turn_items_page(
-            conn,
-            thread_id,
-            before_item_id,
-            limit,
-        )?))
+        self.with_read_transaction(|tx| {
+            if ProjectionStore::get_thread_shell(tx, thread_id)?.is_none() {
+                return Ok(None);
+            }
+            Ok(Some(ProjectionStore::list_turn_items_page(
+                tx,
+                thread_id,
+                before_item_id,
+                limit,
+            )?))
+        })
     }
 
     pub fn get_thread_items_page_with_policy(
@@ -483,17 +501,17 @@ impl Orchestrator {
         before_item_id: Option<&str>,
         policy: crate::projection::ThreadHistoryPagePolicy,
     ) -> Result<Option<ThreadItemsPage>> {
-        let db = self.db.lock().expect("database mutex poisoned");
-        let conn = db.connection();
-        if ProjectionStore::get_thread_shell(conn, thread_id)?.is_none() {
-            return Ok(None);
-        }
-        Ok(Some(ProjectionStore::list_turn_items_with_policy(
-            conn,
-            thread_id,
-            before_item_id,
-            policy,
-        )?))
+        self.with_read_transaction(|tx| {
+            if ProjectionStore::get_thread_shell(tx, thread_id)?.is_none() {
+                return Ok(None);
+            }
+            Ok(Some(ProjectionStore::list_turn_items_with_policy(
+                tx,
+                thread_id,
+                before_item_id,
+                policy,
+            )?))
+        })
     }
 
     pub fn get_thread_items_until(
@@ -502,17 +520,17 @@ impl Orchestrator {
         before_item_id: Option<&str>,
         until_item_id: &str,
     ) -> Result<Option<ThreadItemsPage>> {
-        let db = self.db.lock().expect("database mutex poisoned");
-        let conn = db.connection();
-        if ProjectionStore::get_thread_shell(conn, thread_id)?.is_none() {
-            return Ok(None);
-        }
-        Ok(Some(ProjectionStore::list_turn_items_until_item(
-            conn,
-            thread_id,
-            before_item_id,
-            until_item_id,
-        )?))
+        self.with_read_transaction(|tx| {
+            if ProjectionStore::get_thread_shell(tx, thread_id)?.is_none() {
+                return Ok(None);
+            }
+            Ok(Some(ProjectionStore::list_turn_items_until_item(
+                tx,
+                thread_id,
+                before_item_id,
+                until_item_id,
+            )?))
+        })
     }
 
     pub fn search_threads(
@@ -521,24 +539,25 @@ impl Orchestrator {
         project_id: Option<&str>,
         limit: usize,
     ) -> Result<ThreadSearchResult> {
-        let db = self.db.lock().expect("database mutex poisoned");
-        ProjectionStore::search_threads(db.connection(), query, project_id, limit)
+        self.with_read_connection(|conn| {
+            ProjectionStore::search_threads(conn, query, project_id, limit)
+        })
     }
 
     pub fn list_delegated_tasks(
         &self,
         parent_thread_id: &ThreadId,
     ) -> Result<Vec<DelegatedTaskRecord>> {
-        let db = self.db.lock().expect("database mutex poisoned");
-        ProjectionStore::list_delegated_tasks(db.connection(), parent_thread_id)
+        self.with_read_connection(|conn| {
+            ProjectionStore::list_delegated_tasks(conn, parent_thread_id)
+        })
     }
 
     pub fn get_delegated_task(
         &self,
         task_id: &DelegatedTaskId,
     ) -> Result<Option<DelegatedTaskRecord>> {
-        let db = self.db.lock().expect("database mutex poisoned");
-        ProjectionStore::get_delegated_task(db.connection(), task_id)
+        self.with_read_connection(|conn| ProjectionStore::get_delegated_task(conn, task_id))
     }
 
     /// Dispatches a command with the host's configured maximum runtime mode.
@@ -652,16 +671,14 @@ impl Orchestrator {
     /// Immediately retries a thread's pending usage-limit recovery run, bypassing the
     /// countdown wait while preserving idempotency and run eligibility checks.
     pub async fn retry_limit_recovery_now(&self, thread_id: ThreadId) -> Result<CommandReceipt> {
-        let failed_run_id = {
-            let db = self.db.lock().expect("database mutex poisoned");
-            let conn = db.connection();
+        let failed_run_id = self.with_read_connection(|conn| {
             let thread = ProjectionStore::get_thread_shell(conn, &thread_id)?
                 .with_context(|| format!("thread {thread_id} not found"))?;
             let recovery = thread
                 .limit_recovery
                 .with_context(|| format!("thread {thread_id} has no pending usage-limit recovery"))?;
-            recovery.failed_run_id
-        };
+            Ok(recovery.failed_run_id)
+        })?;
         self.resume_after_usage_limit(thread_id, &failed_run_id).await
     }
 
@@ -672,36 +689,35 @@ impl Orchestrator {
         let now_dt = chrono::DateTime::parse_from_rfc3339(now.as_str())
             .context("invalid `now` RFC3339 timestamp for limit recovery sweep")?;
         let now_ms = now_dt.timestamp_millis();
-        let due_candidates: Vec<(ThreadId, cgear_contracts::LimitRecoveryState, bool)> = {
-            let db = self.db.lock().expect("database mutex poisoned");
-            let conn = db.connection();
-            let threads = ProjectionStore::list_threads_with_limit_recovery(conn)?;
-            let mut out = Vec::new();
-            for thread in threads {
-                let Some(recovery) = thread.limit_recovery else {
-                    continue;
-                };
-                let (is_due, overdue) =
-                    match chrono::DateTime::parse_from_rfc3339(recovery.resume_at.as_str()) {
-                        Ok(resume_dt) => {
-                            let resume_ms = resume_dt.timestamp_millis();
-                            (resume_ms <= now_ms, now_ms - resume_ms > MAX_OVERDUE_ARM_MS)
-                        }
-                        Err(_) => (true, false),
+        let due_candidates: Vec<(ThreadId, cgear_contracts::LimitRecoveryState, bool)> =
+            self.with_read_transaction(|conn| {
+                let threads = ProjectionStore::list_threads_with_limit_recovery(conn)?;
+                let mut out = Vec::new();
+                for thread in threads {
+                    let Some(recovery) = thread.limit_recovery else {
+                        continue;
                     };
-                if !is_due {
-                    continue;
+                    let (is_due, overdue) =
+                        match chrono::DateTime::parse_from_rfc3339(recovery.resume_at.as_str()) {
+                            Ok(resume_dt) => {
+                                let resume_ms = resume_dt.timestamp_millis();
+                                (resume_ms <= now_ms, now_ms - resume_ms > MAX_OVERDUE_ARM_MS)
+                            }
+                            Err(_) => (true, false),
+                        };
+                    if !is_due {
+                        continue;
+                    }
+                    let eligible = !overdue
+                        && crate::effect_worker::is_usage_limit_retry_eligible(
+                            conn,
+                            &thread.id,
+                            &recovery.failed_run_id,
+                        )?;
+                    out.push((thread.id, recovery, eligible));
                 }
-                let eligible = !overdue
-                    && crate::effect_worker::is_usage_limit_retry_eligible(
-                        conn,
-                        &thread.id,
-                        &recovery.failed_run_id,
-                    )?;
-                out.push((thread.id, recovery, eligible));
-            }
-            out
-        };
+                Ok(out)
+            })?;
 
         let mut resumed = 0usize;
         for (thread_id, recovery, eligible) in due_candidates {
@@ -805,12 +821,14 @@ impl Orchestrator {
             workspace_mode: Some(WorkspaceMode::Worktree), worktree_base_ref: None,
             worktree_repositories, worktree_branch: None | Some(WorktreeBranch::New { .. }), ..
         } = &command && worktree_repositories.is_empty() {
-            {
-                let db = self.db.lock().expect("database mutex poisoned");
-                if let Some(existing) = ProjectionStore::get_command_receipt(db.connection(), command_id)? {
-                    verify_existing_command_receipt(db.connection(), &expected_receipt, &existing)?;
-                    return Ok(existing);
+            if let Some(existing) = self.with_read_connection(|conn| {
+                if let Some(existing) = ProjectionStore::get_command_receipt(conn, command_id)? {
+                    verify_existing_command_receipt(conn, &expected_receipt, &existing)?;
+                    return Ok(Some(existing));
                 }
+                Ok(None)
+            })? {
+                return Ok(existing);
             }
             if let (Some(backend), Some(project), None) = (
                 self.workspace_backend(), self.get_project_shell(project_id)?, self.get_thread_shell(thread_id)?,
@@ -831,25 +849,24 @@ impl Orchestrator {
             run_id,
         } = command
         {
-            {
-                let db = self.db.lock().expect("database mutex poisoned");
-                if let Some(existing) =
-                    ProjectionStore::get_command_receipt(db.connection(), &command_id)?
-                {
-                    verify_existing_command_receipt(db.connection(), &expected_receipt, &existing)?;
-                    return Ok(existing);
+            if let Some(existing) = self.with_read_connection(|conn| {
+                if let Some(existing) = ProjectionStore::get_command_receipt(conn, &command_id)? {
+                    verify_existing_command_receipt(conn, &expected_receipt, &existing)?;
+                    return Ok(Some(existing));
                 }
+                Ok(None)
+            })? {
+                return Ok(existing);
             }
             if let Some(origin) = caller_link_origin.as_ref().filter(|o| o.fenced) {
-                let allowed = {
-                    let db = self.db.lock().expect("database mutex poisoned");
-                    ProjectionStore::get_thread_shell(db.connection(), &thread_id)?
+                let allowed = self.with_read_connection(|conn| {
+                    Ok(ProjectionStore::get_thread_shell(conn, &thread_id)?
                         .and_then(|t| t.link_origin)
                         .is_some_and(|existing| {
                             existing.source_environment_id == origin.source_environment_id
                                 && existing.link_id == origin.link_id
-                        })
-                };
+                        }))
+                })?;
                 if !allowed {
                     let outcome = self.sink.commit_command_checked(
                         &command_id,
@@ -870,8 +887,10 @@ impl Orchestrator {
             }
             match self.rollback_locked(&thread_id, &run_id, Some(&command_id)).await {
                 Ok(()) => {
-                    let db = self.db.lock().expect("database mutex poisoned");
-                    return ProjectionStore::get_command_receipt(db.connection(), &command_id)?
+                    return self
+                        .with_read_connection(|conn| {
+                            ProjectionStore::get_command_receipt(conn, &command_id)
+                        })?
                         .context("missing checkpoint rollback receipt");
                 }
                 Err(err) => {
@@ -1063,29 +1082,31 @@ impl Orchestrator {
                 workspace_mode: Some(WorkspaceMode::Worktree),
                 ..
             } => {
-                let db = self.db.lock().expect("database mutex poisoned");
-                let conn = db.connection();
-                if ProjectionStore::get_command_receipt(conn, command_id)
-                    .ok()
-                    .flatten()
-                    .is_some()
-                {
-                    return Ok(None);
-                }
-                if ProjectionStore::get_thread_shell(conn, thread_id)
-                    .ok()
-                    .flatten()
-                    .is_some()
-                {
-                    return Ok(None);
-                }
-                let Some(project) = ProjectionStore::get_project_shell(conn, project_id)
-                    .ok()
-                    .flatten()
+                let Some(root) = self.with_read_connection(|conn| {
+                    if ProjectionStore::get_command_receipt(conn, command_id)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
+                        return Ok(None);
+                    }
+                    if ProjectionStore::get_thread_shell(conn, thread_id)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
+                        return Ok(None);
+                    }
+                    Ok(ProjectionStore::get_project_shell(conn, project_id)
+                        .ok()
+                        .flatten()
+                        .map(|project| project.workspace_root))
+                })
+                .map_err(|err| (thread_id.to_string(), err.to_string()))?
                 else {
                     return Ok(None);
                 };
-                (thread_id.clone(), project.workspace_root)
+                (thread_id.clone(), root)
             }
             OrchestrationCommand::ThreadFork {
                 command_id,
@@ -1095,52 +1116,55 @@ impl Orchestrator {
                 side_chat: false,
                 ..
             } => {
-                let db = self.db.lock().expect("database mutex poisoned");
-                let conn = db.connection();
-                if ProjectionStore::get_command_receipt(conn, command_id)
-                    .ok()
-                    .flatten()
-                    .is_some()
-                {
-                    return Ok(None);
-                }
-                if ProjectionStore::get_thread_shell(conn, new_thread_id)
-                    .ok()
-                    .flatten()
-                    .is_some()
-                {
-                    return Ok(None);
-                }
-                let Some(source) = ProjectionStore::get_thread_shell(conn, source_thread_id)
-                    .ok()
-                    .flatten()
+                let Some(root) = self.with_read_connection(|conn| {
+                    if ProjectionStore::get_command_receipt(conn, command_id)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
+                        return Ok(None);
+                    }
+                    if ProjectionStore::get_thread_shell(conn, new_thread_id)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
+                        return Ok(None);
+                    }
+                    let Some(source) = ProjectionStore::get_thread_shell(conn, source_thread_id)
+                        .ok()
+                        .flatten()
+                    else {
+                        return Ok(None);
+                    };
+                    if check_link_origin_for_thread(fencing_origin, &source).is_some() {
+                        return Ok(None);
+                    }
+                    if let OrchestrationCommand::ThreadFork { side_chat: true, .. } = &command
+                        && (source.side_chat
+                            || source.lineage.relationship_to_parent
+                                == Some(ThreadRelationship::Subagent)
+                            || (source.lineage.parent_thread_id.is_some()
+                                && ProjectionStore::find_delegated_task_by_child_thread(
+                                    conn,
+                                    source_thread_id,
+                                )
+                                .ok()
+                                .flatten()
+                                .is_some()))
+                    {
+                        return Ok(None);
+                    }
+                    Ok(ProjectionStore::get_project_shell(conn, &source.project_id)
+                        .ok()
+                        .flatten()
+                        .map(|project| project.workspace_root))
+                })
+                .map_err(|err| (new_thread_id.to_string(), err.to_string()))?
                 else {
                     return Ok(None);
                 };
-                if check_link_origin_for_thread(fencing_origin, &source).is_some() {
-                    return Ok(None);
-                }
-                if let OrchestrationCommand::ThreadFork { side_chat: true, .. } = &command
-                    && (source.side_chat
-                        || source.lineage.relationship_to_parent == Some(ThreadRelationship::Subagent)
-                        || (source.lineage.parent_thread_id.is_some()
-                            && ProjectionStore::find_delegated_task_by_child_thread(
-                                conn,
-                                source_thread_id,
-                            )
-                            .ok()
-                            .flatten()
-                            .is_some()))
-                {
-                    return Ok(None);
-                }
-                let Some(project) = ProjectionStore::get_project_shell(conn, &source.project_id)
-                    .ok()
-                    .flatten()
-                else {
-                    return Ok(None);
-                };
-                (new_thread_id.clone(), project.workspace_root)
+                (new_thread_id.clone(), root)
             }
             OrchestrationCommand::DelegatedTaskCreate {
                 command_id,
@@ -1151,50 +1175,52 @@ impl Orchestrator {
                 isolation: Some(WorkspaceMode::Worktree),
                 ..
             } => {
-                let db = self.db.lock().expect("database mutex poisoned");
-                let conn = db.connection();
-                if ProjectionStore::get_command_receipt(conn, command_id)
-                    .ok()
-                    .flatten()
-                    .is_some()
-                {
-                    return Ok(None);
-                }
-                if let Some(req_id) = client_request_id
-                    && ProjectionStore::find_delegated_task_by_client_request(
-                        conn,
-                        parent_run_id,
-                        req_id,
-                    )
-                    .ok()
-                    .flatten()
-                    .is_some()
-                {
-                    return Ok(None);
-                }
-                let Some(parent) = ProjectionStore::get_thread_shell(conn, parent_thread_id)
-                    .ok()
-                    .flatten()
+                let Some(root) = self.with_read_connection(|conn| {
+                    if ProjectionStore::get_command_receipt(conn, command_id)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
+                        return Ok(None);
+                    }
+                    if let Some(req_id) = client_request_id
+                        && ProjectionStore::find_delegated_task_by_client_request(
+                            conn,
+                            parent_run_id,
+                            req_id,
+                        )
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
+                        return Ok(None);
+                    }
+                    let Some(parent) = ProjectionStore::get_thread_shell(conn, parent_thread_id)
+                        .ok()
+                        .flatten()
+                    else {
+                        return Ok(None);
+                    };
+                    if check_link_origin_for_thread(fencing_origin, &parent).is_some() {
+                        return Ok(None);
+                    }
+                    if ProjectionStore::get_run(conn, parent_run_id)
+                        .ok()
+                        .flatten()
+                        .is_none()
+                    {
+                        return Ok(None);
+                    }
+                    Ok(ProjectionStore::get_project_shell(conn, &parent.project_id)
+                        .ok()
+                        .flatten()
+                        .map(|project| project.workspace_root))
+                })
+                .map_err(|err| (child_thread_id.to_string(), err.to_string()))?
                 else {
                     return Ok(None);
                 };
-                if check_link_origin_for_thread(fencing_origin, &parent).is_some() {
-                    return Ok(None);
-                }
-                if ProjectionStore::get_run(conn, parent_run_id)
-                    .ok()
-                    .flatten()
-                    .is_none()
-                {
-                    return Ok(None);
-                }
-                let Some(project) = ProjectionStore::get_project_shell(conn, &parent.project_id)
-                    .ok()
-                    .flatten()
-                else {
-                    return Ok(None);
-                };
-                (child_thread_id.clone(), project.workspace_root)
+                (child_thread_id.clone(), root)
             }
             _ => return Ok(None),
         };
@@ -1294,9 +1320,7 @@ impl Orchestrator {
             .checkpoint_engine()
             .context("no CheckpointEngine registered")?;
 
-        let (root_path, checkpoint, rewind, pending) = {
-            let db = self.db.lock().expect("database mutex poisoned");
-            let conn = db.connection();
+        let (root_path, checkpoint, rewind, pending) = self.with_read_transaction(|conn| {
             let thread = ProjectionStore::get_thread_shell(conn, thread_id)?
                 .with_context(|| format!("thread {thread_id} not found"))?;
             if let Some(reason) = check_handoff_mutation_lock(&thread) {
@@ -1343,8 +1367,8 @@ impl Orchestrator {
                 .or_else(|| project.map(|p| p.workspace_root))
                 .with_context(|| format!("no workspace root path for thread {thread_id}"))?;
             let rewind = plan_checkpoint_rewind(conn, &thread, target, &runs, pending.is_some())?;
-            (root_path, cp, rewind, pending)
-        };
+            Ok((root_path, cp, rewind, pending))
+        })?;
 
         let safety = engine
             .check_rollback_safety(&root_path, &checkpoint.git_ref)
@@ -1579,10 +1603,14 @@ impl Orchestrator {
 
     /// Read the original export without consulting the potentially missing checkout.
     pub fn pending_handoff_export(&self, record: &ThreadHandoffRecord) -> Result<HandoffTransferPayload> {
-        let bytes: Vec<u8> = self.db.lock().expect("database mutex poisoned").connection()
-            .query_row("SELECT payload FROM pending_handoff_exports WHERE handoff_id = ?1",
-                [record.id.as_str()], |row| row.get(0))
-            .context("pending handoff export unavailable")?;
+        let bytes: Vec<u8> = self.with_read_connection(|conn| {
+            conn.query_row(
+                "SELECT payload FROM pending_handoff_exports WHERE handoff_id = ?1",
+                [record.id.as_str()],
+                |row| row.get(0),
+            )
+            .context("pending handoff export unavailable")
+        })?;
         let payload: HandoffTransferPayload = serde_json::from_slice(&bytes)?;
         validate_handoff_export(&payload, record)?;
         Ok(payload)
@@ -2496,19 +2524,19 @@ impl Orchestrator {
         let max_mode = self.config.host_max_runtime_mode;
 
         if let Some(ref req_id) = input.client_request_id {
-            let existing = {
-                let db = self.db.lock().expect("database mutex poisoned");
-                ProjectionStore::find_delegated_task_by_client_request(
-                    db.connection(),
+            let existing = self.with_read_connection(|conn| {
+                let Some(task) = ProjectionStore::find_delegated_task_by_client_request(
+                    conn,
                     &input.parent_run_id,
                     req_id,
                 )?
-            };
-            if let Some(task) = existing {
-                let seq = {
-                    let db = self.db.lock().expect("database mutex poisoned");
-                    ProjectionStore::latest_seq(db.connection())?
+                else {
+                    return Ok(None);
                 };
+                let seq = ProjectionStore::latest_seq(conn)?;
+                Ok(Some((task, seq)))
+            })?;
+            if let Some((task, seq)) = existing {
                 let receipt = CommandReceipt {
                     command_id: input.command_id.unwrap_or_else(CommandId::generate),
                     aggregate_kind: AggregateKind::Thread,
@@ -2553,8 +2581,8 @@ impl Orchestrator {
                 build_command(tx, cmd, max_mode, None, None, &mut _lifecycle_cleanup, None)
             })?;
 
-        let db = self.db.lock().expect("database mutex poisoned");
-        let task = ProjectionStore::get_delegated_task(db.connection(), &task_id)?
+        let task = self
+            .with_read_connection(|conn| ProjectionStore::get_delegated_task(conn, &task_id))?
             .with_context(|| {
                 format!(
                     "delegated task {task_id} was not persisted (receipt status: {:?}, error: {:?})",
@@ -3031,23 +3059,21 @@ impl Orchestrator {
     pub async fn maybe_idle_compact(&self) -> Result<usize> {
         let _guard = self.command_lock.lock().await;
         let now = IsoDateTime::now();
-        let (threshold, idle_minutes) = {
-            let db = self.db.lock().expect("database mutex poisoned");
-            let settings = SettingsStore::get_server_settings(db.connection())?;
-            (
+        let (threshold, idle_minutes) = self.with_read_connection(|conn| {
+            let settings = SettingsStore::get_server_settings(conn)?;
+            Ok((
                 settings.auto_compact_threshold_tokens,
                 settings.auto_compact_idle_minutes,
-            )
-        };
+            ))
+        })?;
         let Some(threshold) = threshold.filter(|t| *t > 0) else {
             return Ok(0);
         };
         let min_idle_secs: Option<i64> = idle_minutes
             .filter(|m| *m > 0)
             .map(|m| i64::from(m) * 60);
-        let candidate_ids: Vec<ThreadId> = {
-            let db = self.db.lock().expect("database mutex poisoned");
-            ProjectionStore::list_threads(db.connection(), false)?
+        let candidate_ids: Vec<ThreadId> = self.with_read_connection(|conn| {
+            Ok(ProjectionStore::list_threads(conn, false)?
                 .into_iter()
                 .filter(|t| {
                     t.status == ThreadStatus::Idle
@@ -3059,8 +3085,8 @@ impl Orchestrator {
                         && check_handoff_mutation_lock(t).is_none()
                 })
                 .map(|t| t.id)
-                .collect()
-        };
+                .collect())
+        })?;
 
         let mut compacted = 0usize;
         for thread_id in candidate_ids {
@@ -4130,8 +4156,7 @@ impl Orchestrator {
         let thread_exists = if self.has_streaming_buffer(&thread_id) {
             true
         } else {
-            let db = self.db.lock().expect("database mutex poisoned");
-            ProjectionStore::thread_exists(db.connection(), &thread_id)?
+            self.with_read_connection(|conn| ProjectionStore::thread_exists(conn, &thread_id))?
         };
         if !thread_exists {
             self.clear_streaming_buffers(&thread_id);

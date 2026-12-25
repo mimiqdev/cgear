@@ -4,11 +4,10 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use cgear_contracts::{ShellStreamMessage, ThreadId, ThreadStreamMessage};
-use rusqlite::TransactionBehavior;
 use tokio::sync::broadcast;
 
 use crate::event_sink::StreamHub;
-use crate::persistence::Database;
+use crate::persistence::{Database, ReadPool};
 use crate::projection::{
     ProjectionStore, shell_message_from_event, thread_message_from_event,
 };
@@ -58,6 +57,7 @@ fn should_fallback_after_prune_recheck(cursor: u64, head: u64, pruned_after: u64
 /// authoritative snapshot) before delivering live deltas with sequence deduplication.
 pub struct ShellSubscription {
     db: Arc<Mutex<Database>>,
+    read_pool: ReadPool,
     initial: VecDeque<ShellStreamMessage>,
     live: broadcast::Receiver<ShellStreamMessage>,
     head_seq: u64,
@@ -66,12 +66,10 @@ pub struct ShellSubscription {
 
 impl ShellSubscription {
     fn resync_snapshot(&mut self) -> Option<ShellStreamMessage> {
-        let mut db = self.db.lock().expect("database mutex poisoned");
-        let tx = db
-            .connection_mut()
-            .transaction_with_behavior(TransactionBehavior::Deferred)
+        let snap = self
+            .read_pool
+            .with_read_transaction(&self.db, |tx| ProjectionStore::get_shell_snapshot(tx))
             .ok()?;
-        let snap = ProjectionStore::get_shell_snapshot(&tx).ok()?;
         self.head_seq = self.head_seq.max(snap.seq);
         self.needs_resync = false;
         Some(ShellStreamMessage::Snapshot {
@@ -145,6 +143,7 @@ impl ShellSubscription {
 /// `TextDelta` forwarding.
 pub struct ThreadSubscription {
     db: Arc<Mutex<Database>>,
+    read_pool: ReadPool,
     thread_id: ThreadId,
     initial: VecDeque<ThreadStreamMessage>,
     live: broadcast::Receiver<ThreadStreamMessage>,
@@ -159,14 +158,11 @@ impl ThreadSubscription {
     }
 
     fn resync_snapshot(&mut self) -> (ThreadResync, Option<ThreadStreamMessage>) {
-        let mut db = self.db.lock().expect("database mutex poisoned");
-        let Ok(tx) = db
-            .connection_mut()
-            .transaction_with_behavior(TransactionBehavior::Deferred)
-        else {
-            return (ThreadResync::RetryLater, None);
-        };
-        match ProjectionStore::get_thread_detail(&tx, &self.thread_id) {
+        let thread_id = self.thread_id.clone();
+        match self
+            .read_pool
+            .with_read_transaction(&self.db, |tx| ProjectionStore::get_thread_detail(tx, &thread_id))
+        {
             Ok(Some(detail)) => {
                 let seq = detail.seq;
                 self.head_seq = self.head_seq.max(seq);
@@ -269,25 +265,23 @@ impl ThreadSubscription {
 #[derive(Clone)]
 pub struct ShellStream {
     db: Arc<Mutex<Database>>,
+    read_pool: ReadPool,
     hub: Arc<StreamHub>,
 }
 
 impl ShellStream {
     pub fn new(db: Arc<Mutex<Database>>, hub: Arc<StreamHub>) -> Self {
-        Self { db, hub }
+        let read_pool = db.lock().expect("database mutex poisoned").read_pool();
+        Self { db, read_pool, hub }
     }
 
     /// Subscribes to shell events. Subscribes to the live broadcast channel *before*
     /// reading SQLite so no committed event can slip through the gap.
     pub fn subscribe(&self, after_seq: Option<i64>) -> Result<ShellSubscription> {
         let live = self.hub.subscribe_shell_raw();
-        let (initial, head_seq) = {
-            let mut db = self.db.lock().expect("database mutex poisoned");
-            let tx = db
-                .connection_mut()
-                .transaction_with_behavior(TransactionBehavior::Deferred)?;
-            let head = ProjectionStore::latest_seq(&tx)?;
-            let pruned = ProjectionStore::pruned_through_seq(&tx)?;
+        let (initial, head_seq) = self.read_pool.with_read_transaction(&self.db, |tx| {
+            let head = ProjectionStore::latest_seq(tx)?;
+            let pruned = ProjectionStore::pruned_through_seq(tx)?;
 
             let mut queue = VecDeque::new();
             let resolved_head = match classify_cursor(after_seq, head, pruned, MAX_SHELL_REPLAY_GAP) {
@@ -297,12 +291,12 @@ impl ShellStream {
                 }
                 ReplayDecision::Replay(cursor) => {
                     let (count, raw_bytes) =
-                        ProjectionStore::read_replay_stats(&tx, cursor, head, None, true)?;
+                        ProjectionStore::read_replay_stats(tx, cursor, head, None, true)?;
                     if count <= MAX_SHELL_REPLAY_GAP && raw_bytes <= MAX_SHELL_REPLAY_RAW_BYTES {
-                        let events = ProjectionStore::read_shell_events_range(&tx, cursor, head)?;
-                        let pruned_after = ProjectionStore::pruned_through_seq(&tx)?;
+                        let events = ProjectionStore::read_shell_events_range(tx, cursor, head)?;
+                        let pruned_after = ProjectionStore::pruned_through_seq(tx)?;
                         if should_fallback_after_prune_recheck(cursor, head, pruned_after) {
-                            let snap = ProjectionStore::get_shell_snapshot(&tx)?;
+                            let snap = ProjectionStore::get_shell_snapshot(tx)?;
                             queue.push_back(ShellStreamMessage::Snapshot {
                                 seq: snap.seq,
                                 projects: snap.projects,
@@ -320,7 +314,7 @@ impl ShellStream {
                             head
                         }
                     } else {
-                        let snap = ProjectionStore::get_shell_snapshot(&tx)?;
+                        let snap = ProjectionStore::get_shell_snapshot(tx)?;
                         queue.push_back(ShellStreamMessage::Snapshot {
                             seq: snap.seq,
                             projects: snap.projects,
@@ -331,7 +325,7 @@ impl ShellStream {
                     }
                 }
                 ReplayDecision::Snapshot => {
-                    let snap = ProjectionStore::get_shell_snapshot(&tx)?;
+                    let snap = ProjectionStore::get_shell_snapshot(tx)?;
                     queue.push_back(ShellStreamMessage::Snapshot {
                         seq: snap.seq,
                         projects: snap.projects,
@@ -341,11 +335,12 @@ impl ShellStream {
                     snap.seq
                 }
             };
-            (queue, resolved_head)
-        };
+            Ok((queue, resolved_head))
+        })?;
 
         Ok(ShellSubscription {
             db: Arc::clone(&self.db),
+            read_pool: self.read_pool.clone(),
             initial,
             live,
             head_seq,
@@ -357,12 +352,14 @@ impl ShellStream {
 #[derive(Clone)]
 pub struct ThreadStream {
     db: Arc<Mutex<Database>>,
+    read_pool: ReadPool,
     hub: Arc<StreamHub>,
 }
 
 impl ThreadStream {
     pub fn new(db: Arc<Mutex<Database>>, hub: Arc<StreamHub>) -> Self {
-        Self { db, hub }
+        let read_pool = db.lock().expect("database mutex poisoned").read_pool();
+        Self { db, read_pool, hub }
     }
 
     /// Subscribes to a single thread's updates and ephemeral text/reasoning deltas.
@@ -373,37 +370,76 @@ impl ThreadStream {
         after_seq: Option<i64>,
     ) -> Result<Option<ThreadSubscription>> {
         let live = self.hub.subscribe_thread_raw(thread_id);
-        let (initial, head_seq) = {
-            let mut db = self.db.lock().expect("database mutex poisoned");
-            let tx = db
-                .connection_mut()
-                .transaction_with_behavior(TransactionBehavior::Deferred)?;
-            let head = ProjectionStore::latest_seq(&tx)?;
-            let pruned = ProjectionStore::pruned_through_seq(&tx)?;
+        let Some((initial, head_seq)) =
+            self.read_pool.with_read_transaction(&self.db, |tx| {
+                let head = ProjectionStore::latest_seq(tx)?;
+                let pruned = ProjectionStore::pruned_through_seq(tx)?;
 
-            let mut queue = VecDeque::new();
-            let resolved_head = match classify_cursor(after_seq, head, pruned, MAX_THREAD_REPLAY_GAP)
-            {
-                ReplayDecision::UpToDate => {
-                    if ProjectionStore::get_thread_shell(&tx, thread_id)?.is_none() {
-                        return Ok(None);
-                    }
-                    queue.push_back(ThreadStreamMessage::Synchronized { seq: head });
-                    head
-                }
-                ReplayDecision::Replay(cursor) => {
-                    // Verify thread still exists before replaying.
-                    if ProjectionStore::get_thread_shell(&tx, thread_id)?.is_none() {
-                        return Ok(None);
-                    }
-                    let (count, raw_bytes) =
-                        ProjectionStore::read_replay_stats(&tx, cursor, head, Some(thread_id), false)?;
-                    if count <= MAX_THREAD_REPLAY_GAP && raw_bytes <= MAX_THREAD_REPLAY_RAW_BYTES {
-                        let events =
-                            ProjectionStore::read_events_range(&tx, cursor, head, Some(thread_id))?;
-                        let pruned_after = ProjectionStore::pruned_through_seq(&tx)?;
-                        if should_fallback_after_prune_recheck(cursor, head, pruned_after) {
-                            let Some(detail) = ProjectionStore::get_thread_detail(&tx, thread_id)?
+                let mut queue = VecDeque::new();
+                let resolved_head =
+                    match classify_cursor(after_seq, head, pruned, MAX_THREAD_REPLAY_GAP) {
+                        ReplayDecision::UpToDate => {
+                            if ProjectionStore::get_thread_shell(tx, thread_id)?.is_none() {
+                                return Ok(None);
+                            }
+                            queue.push_back(ThreadStreamMessage::Synchronized { seq: head });
+                            head
+                        }
+                        ReplayDecision::Replay(cursor) => {
+                            // Verify thread still exists before replaying.
+                            if ProjectionStore::get_thread_shell(tx, thread_id)?.is_none() {
+                                return Ok(None);
+                            }
+                            let (count, raw_bytes) = ProjectionStore::read_replay_stats(
+                                tx,
+                                cursor,
+                                head,
+                                Some(thread_id),
+                                false,
+                            )?;
+                            if count <= MAX_THREAD_REPLAY_GAP
+                                && raw_bytes <= MAX_THREAD_REPLAY_RAW_BYTES
+                            {
+                                let events = ProjectionStore::read_events_range(
+                                    tx,
+                                    cursor,
+                                    head,
+                                    Some(thread_id),
+                                )?;
+                                let pruned_after = ProjectionStore::pruned_through_seq(tx)?;
+                                if should_fallback_after_prune_recheck(cursor, head, pruned_after) {
+                                    let Some(detail) =
+                                        ProjectionStore::get_thread_detail(tx, thread_id)?
+                                    else {
+                                        return Ok(None);
+                                    };
+                                    let seq = detail.seq;
+                                    queue.push_back(ThreadStreamMessage::Snapshot { seq, detail });
+                                    queue.push_back(ThreadStreamMessage::Synchronized { seq });
+                                    seq
+                                } else {
+                                    for ev in &events {
+                                        if let Some((_, msg)) = thread_message_from_event(ev) {
+                                            queue.push_back(msg);
+                                        }
+                                    }
+                                    queue.push_back(ThreadStreamMessage::Synchronized { seq: head });
+                                    head
+                                }
+                            } else {
+                                let Some(detail) =
+                                    ProjectionStore::get_thread_detail(tx, thread_id)?
+                                else {
+                                    return Ok(None);
+                                };
+                                let seq = detail.seq;
+                                queue.push_back(ThreadStreamMessage::Snapshot { seq, detail });
+                                queue.push_back(ThreadStreamMessage::Synchronized { seq });
+                                seq
+                            }
+                        }
+                        ReplayDecision::Snapshot => {
+                            let Some(detail) = ProjectionStore::get_thread_detail(tx, thread_id)?
                             else {
                                 return Ok(None);
                             };
@@ -411,41 +447,17 @@ impl ThreadStream {
                             queue.push_back(ThreadStreamMessage::Snapshot { seq, detail });
                             queue.push_back(ThreadStreamMessage::Synchronized { seq });
                             seq
-                        } else {
-                            for ev in &events {
-                                if let Some((_, msg)) = thread_message_from_event(ev) {
-                                    queue.push_back(msg);
-                                }
-                            }
-                            queue.push_back(ThreadStreamMessage::Synchronized { seq: head });
-                            head
                         }
-                    } else {
-                        let Some(detail) = ProjectionStore::get_thread_detail(&tx, thread_id)?
-                        else {
-                            return Ok(None);
-                        };
-                        let seq = detail.seq;
-                        queue.push_back(ThreadStreamMessage::Snapshot { seq, detail });
-                        queue.push_back(ThreadStreamMessage::Synchronized { seq });
-                        seq
-                    }
-                }
-                ReplayDecision::Snapshot => {
-                    let Some(detail) = ProjectionStore::get_thread_detail(&tx, thread_id)? else {
-                        return Ok(None);
                     };
-                    let seq = detail.seq;
-                    queue.push_back(ThreadStreamMessage::Snapshot { seq, detail });
-                    queue.push_back(ThreadStreamMessage::Synchronized { seq });
-                    seq
-                }
-            };
-            (queue, resolved_head)
+                Ok(Some((queue, resolved_head)))
+            })?
+        else {
+            return Ok(None);
         };
 
         Ok(Some(ThreadSubscription {
             db: Arc::clone(&self.db),
+            read_pool: self.read_pool.clone(),
             thread_id: thread_id.clone(),
             initial,
             live,

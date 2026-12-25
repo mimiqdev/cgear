@@ -1,7 +1,15 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, Transaction};
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
+
+/// Default bounded size of the read-only WAL connection pool for file-backed databases.
+pub const DEFAULT_READ_POOL_SIZE: usize = 6;
+const PREPARED_STMT_CACHE_CAPACITY: usize = 64;
+const READER_MMAP_SIZE_BYTES: i64 = 268_435_456;
+const READER_CACHE_SIZE_KIB: i64 = -16_000;
+const BUSY_TIMEOUT_MS: i64 = 5_000;
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
 
@@ -82,9 +90,184 @@ fn tighten_database_files(path: &Path) -> Result<()> {
     Ok(())
 }
 
+struct ReadPoolState {
+    idle: Vec<Connection>,
+    open_count: usize,
+    max_size: usize,
+}
+
+struct ReadPoolInner {
+    path: PathBuf,
+    state: Mutex<ReadPoolState>,
+    available: Condvar,
+}
+
+impl ReadPoolInner {
+    fn open_reader_connection(&self) -> Result<Connection> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&self.path, flags).with_context(|| {
+            format!(
+                "failed to open read-only sqlite connection {}",
+                self.path.display()
+            )
+        })?;
+        conn.pragma_update(None, "query_only", "ON")
+            .context("failed to enable query_only on read connection")?;
+        conn.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)
+            .context("failed to set busy_timeout on read connection")?;
+        let _ = conn.pragma_update(None, "mmap_size", READER_MMAP_SIZE_BYTES);
+        let _ = conn.pragma_update(None, "cache_size", READER_CACHE_SIZE_KIB);
+        let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+        conn.set_prepared_statement_cache_capacity(PREPARED_STMT_CACHE_CAPACITY);
+        Ok(conn)
+    }
+
+    fn checkout(&self) -> Result<ReadGuard<'_>> {
+        let mut state = self.state.lock().expect("read pool mutex poisoned");
+        loop {
+            if let Some(conn) = state.idle.pop() {
+                return Ok(ReadGuard {
+                    pool: self,
+                    conn: Some(conn),
+                });
+            }
+            if state.open_count < state.max_size {
+                state.open_count += 1;
+                drop(state);
+                match self.open_reader_connection() {
+                    Ok(conn) => {
+                        return Ok(ReadGuard {
+                            pool: self,
+                            conn: Some(conn),
+                        });
+                    }
+                    Err(err) => {
+                        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        state.open_count -= 1;
+                        self.available.notify_one();
+                        return Err(err);
+                    }
+                }
+            }
+            state = self.available.wait(state).expect("read pool mutex poisoned");
+        }
+    }
+}
+
+struct ReadGuard<'a> {
+    pool: &'a ReadPoolInner,
+    conn: Option<Connection>,
+}
+
+impl std::ops::Deref for ReadGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        self.conn.as_ref().expect("read guard connection missing")
+    }
+}
+
+impl std::ops::DerefMut for ReadGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.conn.as_mut().expect("read guard connection missing")
+    }
+}
+
+impl Drop for ReadGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.idle.push(conn);
+            self.pool.available.notify_one();
+        }
+    }
+}
+
+/// Cheaply cloneable bounded pool of read-only SQLite WAL connections.
+///
+/// File-backed databases use dedicated `SQLITE_OPEN_READ_ONLY` connections so reads never
+/// block on the writer mutex. In-memory databases store `None` and transparently fall back
+/// to the primary `Mutex<Database>`.
+#[derive(Clone)]
+pub struct ReadPool {
+    inner: Option<Arc<ReadPoolInner>>,
+}
+
+impl ReadPool {
+    /// Returns a no-op pool that always falls back to the primary writer connection.
+    pub fn none() -> Self {
+        Self { inner: None }
+    }
+
+    /// Creates a lazy bounded read-only pool pointing at a WAL-mode database file.
+    pub fn for_file(path: PathBuf, max_size: usize) -> Self {
+        Self {
+            inner: Some(Arc::new(ReadPoolInner {
+                path,
+                state: Mutex::new(ReadPoolState {
+                    idle: Vec::with_capacity(max_size.max(1)),
+                    open_count: 0,
+                    max_size: max_size.max(1),
+                }),
+                available: Condvar::new(),
+            })),
+        }
+    }
+
+    /// Returns `true` when this pool serves reads on separate WAL read-only connections.
+    pub fn is_pooled(&self) -> bool {
+        self.inner.is_some()
+    }
+
+    /// Executes a read-only closure on a pooled WAL connection (never locking `writer`),
+    /// or falls back to locking `writer` for `:memory:` databases.
+    pub fn with_connection<T, F>(&self, writer: &Mutex<Database>, f: F) -> Result<T>
+    where
+        F: FnOnce(&Connection) -> Result<T>,
+    {
+        if let Some(inner) = &self.inner {
+            let guard = inner.checkout()?;
+            f(&guard)
+        } else {
+            let db = writer.lock().expect("database mutex poisoned");
+            f(db.connection())
+        }
+    }
+
+    /// Executes a read-only closure with `&mut Connection` on a pooled WAL connection,
+    /// or falls back to locking `writer` for `:memory:` databases.
+    pub fn with_connection_mut<T, F>(&self, writer: &Mutex<Database>, f: F) -> Result<T>
+    where
+        F: FnOnce(&mut Connection) -> Result<T>,
+    {
+        if let Some(inner) = &self.inner {
+            let mut guard = inner.checkout()?;
+            f(&mut guard)
+        } else {
+            let mut db = writer.lock().expect("database mutex poisoned");
+            f(db.connection_mut())
+        }
+    }
+
+    /// Executes a read-only closure inside a `DEFERRED` SQLite transaction so multiple
+    /// queries observe a single consistent WAL snapshot without locking `writer`.
+    pub fn with_read_transaction<T, F>(&self, writer: &Mutex<Database>, f: F) -> Result<T>
+    where
+        F: FnOnce(&Transaction<'_>) -> Result<T>,
+    {
+        self.with_connection_mut(writer, |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            let out = f(&tx)?;
+            drop(tx);
+            Ok(out)
+        })
+    }
+}
+
 /// SQLite persistence handle for cgear-server.
 pub struct Database {
     conn: Connection,
+    read_pool: ReadPool,
 }
 
 impl Database {
@@ -102,9 +285,11 @@ impl Database {
         precreate_private_file(path)?;
         let conn = Connection::open(path)
             .with_context(|| format!("failed to open sqlite database {}", path.display()))?;
-        let db = Self::init(conn, true)?;
+        let mut db = Self::init(conn, true)?;
         #[cfg(unix)]
         tighten_database_files(path)?;
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        db.read_pool = ReadPool::for_file(resolved, DEFAULT_READ_POOL_SIZE);
         Ok(db)
     }
 
@@ -120,14 +305,15 @@ impl Database {
                 .context("failed to enable WAL mode")?;
             conn.pragma_update(None, "synchronous", "NORMAL")
                 .context("failed to set synchronous=NORMAL")?;
-            let _ = conn.pragma_update(None, "mmap_size", 268_435_456i64);
+            let _ = conn.pragma_update(None, "mmap_size", READER_MMAP_SIZE_BYTES);
         }
         conn.pragma_update(None, "foreign_keys", "ON")
             .context("failed to enable foreign_keys")?;
-        conn.pragma_update(None, "busy_timeout", 5000)
+        conn.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)
             .context("failed to set busy_timeout")?;
         let _ = conn.pragma_update(None, "cache_size", -64_000i64);
         let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+        conn.set_prepared_statement_cache_capacity(PREPARED_STMT_CACHE_CAPACITY);
         conn.execute_batch(SCHEMA_SQL)
             .context("failed to initialize sqlite schema")?;
         Self::ensure_column(&conn, "runs", "queue_order", "INTEGER")?;
@@ -212,7 +398,10 @@ impl Database {
         Self::ensure_column(&conn, "peer_links", "last_checked_at", "TEXT")?;
         Self::ensure_column(&conn, "peer_links", "last_reachable_at", "TEXT")?;
         Self::ensure_column(&conn, "peer_links", "last_error", "TEXT")?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            read_pool: ReadPool::none(),
+        })
     }
 
     fn ensure_column(
@@ -244,6 +433,26 @@ impl Database {
 
     pub fn connection_mut(&mut self) -> &mut Connection {
         &mut self.conn
+    }
+
+    /// Returns a clone of the bounded WAL read-only connection pool (or a fallback pool
+    /// for in-memory databases).
+    pub fn read_pool(&self) -> ReadPool {
+        self.read_pool.clone()
+    }
+
+    /// Runs a read-only closure on a pooled WAL read connection when file-backed,
+    /// falling back to the primary connection for in-memory databases.
+    pub fn with_read_connection<T, F>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&Connection) -> Result<T>,
+    {
+        if let Some(inner) = &self.read_pool.inner {
+            let guard = inner.checkout()?;
+            f(&guard)
+        } else {
+            f(&self.conn)
+        }
     }
 
     /// Runs `f` inside an immediate SQLite transaction, committing on `Ok` and rolling back on `Err`.

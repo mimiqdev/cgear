@@ -56,7 +56,7 @@ pub use orchestrator::{
     OrchestratorConfig, delegated_completion_text, format_delegated_completion_wake,
 };
 pub use peer_store::PeerStore;
-pub use persistence::Database;
+pub use persistence::{DEFAULT_READ_POOL_SIZE, Database, ReadPool};
 pub use projection::{
     DEFAULT_EVENT_RETENTION, DEFAULT_INITIAL_THREAD_ITEMS_LIMIT, EnvironmentMeta,
     INITIAL_THREAD_HISTORY_POLICY, NotificationMailboxEntry, OLDER_THREAD_HISTORY_MAX_RAW_TURNS,

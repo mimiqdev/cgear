@@ -19,6 +19,29 @@ use serde::de::DeserializeOwned;
 
 use crate::thread_search;
 
+fn query_row_cached<T, P, F>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+    f: F,
+) -> rusqlite::Result<T>
+where
+    P: rusqlite::Params,
+    F: FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+{
+    let mut stmt = conn.prepare_cached(sql)?;
+    stmt.query_row(params, f)
+}
+
+fn execute_cached<P: rusqlite::Params>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+) -> rusqlite::Result<usize> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    stmt.execute(params)
+}
+
 pub const DEFAULT_EVENT_RETENTION: i64 = 2_000;
 pub const DEFAULT_INITIAL_THREAD_ITEMS_LIMIT: usize = 150;
 
@@ -215,7 +238,8 @@ impl ProjectionStore {
     }
 
     pub fn latest_seq(conn: &Connection) -> Result<u64> {
-        let seq: i64 = conn.query_row(
+        let seq: i64 = query_row_cached(
+            conn,
             "SELECT MAX(
                 COALESCE((SELECT MAX(sequence) FROM events), 0),
                 COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'events'), 0)
@@ -227,13 +251,13 @@ impl ProjectionStore {
     }
 
     pub fn pruned_through_seq(conn: &Connection) -> Result<u64> {
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT value FROM environment_meta WHERE key = ?1",
-                [META_PRUNED_THROUGH_SEQ],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let raw: Option<String> = query_row_cached(
+            conn,
+            "SELECT value FROM environment_meta WHERE key = ?1",
+            [META_PRUNED_THROUGH_SEQ],
+            |row| row.get(0),
+        )
+        .optional()?;
         Ok(raw.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0))
     }
 
@@ -280,7 +304,8 @@ impl ProjectionStore {
         stream_id: &str,
     ) -> Result<u64> {
         let kind_str = enum_to_str(&aggregate_kind)?;
-        let current: i64 = tx.query_row(
+        let current: i64 = query_row_cached(
+            tx,
             "SELECT COALESCE(MAX(stream_version), 0) FROM events
              WHERE aggregate_kind = ?1 AND stream_id = ?2",
             params![kind_str, stream_id],
@@ -308,7 +333,7 @@ impl ProjectionStore {
             "SELECT id, title, workspace_root, default_model_selection_json, created_at, updated_at, archived_at
              FROM projects WHERE archived_at IS NULL ORDER BY updated_at DESC"
         };
-        let mut stmt = conn.prepare(sql)?;
+        let mut stmt = conn.prepare_cached(sql)?;
         let rows = stmt.query_map([], map_project_row)?;
         let mut out = Vec::new();
         for row in rows {
@@ -321,7 +346,8 @@ impl ProjectionStore {
         conn: &Connection,
         project_id: &ProjectId,
     ) -> Result<Option<ProjectShell>> {
-        conn.query_row(
+        query_row_cached(
+            conn,
             "SELECT id, title, workspace_root, default_model_selection_json, created_at, updated_at, archived_at
              FROM projects WHERE id = ?1",
             [project_id.as_str()],
@@ -402,7 +428,7 @@ impl ProjectionStore {
                     side_chat_context_thread_id, forked_from_thread_id, forked_from_run_id
              FROM threads LEFT JOIN thread_settlements ON thread_settlements.thread_id = threads.id WHERE archived_at IS NULL ORDER BY updated_at DESC"
         };
-        let mut stmt = conn.prepare(sql)?;
+        let mut stmt = conn.prepare_cached(sql)?;
         let rows = stmt.query_map([], map_thread_row)?;
         let mut out = Vec::new();
         for row in rows {
@@ -413,14 +439,14 @@ impl ProjectionStore {
     }
 
     pub fn thread_exists(conn: &Connection, thread_id: &ThreadId) -> Result<bool> {
-        let found: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM threads WHERE id = ?1 LIMIT 1",
-                [thread_id.as_str()],
-                |row| row.get(0),
-            )
-            .optional()
-            .context("failed to check thread existence")?;
+        let found: Option<i64> = query_row_cached(
+            conn,
+            "SELECT 1 FROM threads WHERE id = ?1 LIMIT 1",
+            [thread_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("failed to check thread existence")?;
         Ok(found.is_some())
     }
 
@@ -428,9 +454,9 @@ impl ProjectionStore {
         conn: &Connection,
         thread_id: &ThreadId,
     ) -> Result<Option<ThreadShell>> {
-        let Some(mut shell) = conn
-            .query_row(
-                "SELECT id, project_id, title, created_by, creation_source, provider_instance_id,
+        let Some(mut shell) = query_row_cached(
+            conn,
+            "SELECT id, project_id, title, created_by, creation_source, provider_instance_id,
                     model_selection_json, runtime_mode, interaction_mode,
                     parent_thread_id, relationship_to_parent, root_thread_id,
                     status, active_run_id, latest_run_id, active_provider_thread_id,
@@ -526,7 +552,8 @@ impl ProjectionStore {
             .map(serde_json::to_string)
             .transpose()?;
 
-        tx.execute(
+        execute_cached(
+            tx,
             "INSERT INTO threads (
                 id, project_id, title, created_by, creation_source, provider_instance_id,
                 model_selection_json, runtime_mode, interaction_mode,
@@ -783,7 +810,8 @@ impl ProjectionStore {
         let delegated_tasks = Self::list_delegated_tasks(conn, thread_id)?;
         let checkpoints = Self::list_checkpoints(conn, thread_id)?;
         let seq = Self::latest_seq(conn)?;
-        let import_source = conn.query_row(
+        let import_source = query_row_cached(
+            conn,
             "SELECT source_environment, source_thread, continuation_run_id
              FROM thread_imports WHERE thread_id=?1",
             [thread_id.as_str()],
@@ -812,7 +840,7 @@ impl ProjectionStore {
         conn: &Connection,
         thread_id: &ThreadId,
     ) -> Result<Vec<CheckpointRecord>> {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, thread_id, run_id, git_ref, tree_sha, status, error, created_at
              FROM checkpoints WHERE thread_id = ?1 ORDER BY created_at ASC",
         )?;
@@ -873,7 +901,7 @@ impl ProjectionStore {
     }
 
     pub fn list_runs(conn: &Connection, thread_id: &ThreadId) -> Result<Vec<RunRecord>> {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, thread_id, ordinal, status, provider_instance_id, model_selection_json,
                     runtime_mode, interaction_mode, created_by, creation_source,
                     parent_run_id, delegated_task_id, requested_at, started_at, completed_at, error,
@@ -907,7 +935,8 @@ impl ProjectionStore {
     }
 
     pub fn get_run(conn: &Connection, run_id: &RunId) -> Result<Option<RunRecord>> {
-        conn.query_row(
+        query_row_cached(
+            conn,
             "SELECT id, thread_id, ordinal, status, provider_instance_id, model_selection_json,
                     runtime_mode, interaction_mode, created_by, creation_source,
                     parent_run_id, delegated_task_id, requested_at, started_at, completed_at, error,
@@ -949,7 +978,8 @@ impl ProjectionStore {
             .map(serde_json::to_string)
             .transpose()?;
 
-        tx.execute(
+        execute_cached(
+            tx,
             "INSERT INTO runs (
                 id, thread_id, ordinal, status, provider_instance_id, model_selection_json,
                 runtime_mode, interaction_mode, created_by, creation_source,
@@ -1422,16 +1452,17 @@ impl ProjectionStore {
     pub fn upsert_turn_item(tx: &Transaction<'_>, item: &TurnItem) -> Result<()> {
         let (id, thread_id, run_id, item_type, created_at, updated_at) = turn_item_meta(item);
         let payload_json = serde_json::to_string(item)?;
-        let existing_ordinal: Option<i64> = tx
-            .query_row(
-                "SELECT ordinal FROM turn_items WHERE id = ?1",
-                [id.as_str()],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let existing_ordinal: Option<i64> = query_row_cached(
+            tx,
+            "SELECT ordinal FROM turn_items WHERE id = ?1",
+            [id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
 
         if let Some(ordinal) = existing_ordinal {
-            tx.execute(
+            execute_cached(
+                tx,
                 "UPDATE turn_items SET payload_json = ?1, updated_at = ?2, item_type = ?3, run_id = ?4
                  WHERE id = ?5 AND ordinal = ?6",
                 params![
@@ -1444,12 +1475,14 @@ impl ProjectionStore {
                 ],
             )?;
         } else {
-            let next_ordinal: i64 = tx.query_row(
+            let next_ordinal: i64 = query_row_cached(
+                tx,
                 "SELECT COALESCE(MAX(ordinal), 0) + 1 FROM turn_items WHERE thread_id = ?1",
                 [thread_id.as_str()],
                 |row| row.get(0),
             )?;
-            tx.execute(
+            execute_cached(
+                tx,
                 "INSERT INTO turn_items (id, thread_id, run_id, ordinal, item_type, payload_json, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
@@ -1468,7 +1501,8 @@ impl ProjectionStore {
     }
 
     pub fn count_turn_items(conn: &Connection, thread_id: &ThreadId) -> Result<u32> {
-        let count: i64 = conn.query_row(
+        let count: i64 = query_row_cached(
+            conn,
             "SELECT COUNT(*) FROM turn_items WHERE thread_id = ?1",
             [thread_id.as_str()],
             |row| row.get(0),
@@ -1518,7 +1552,7 @@ impl ProjectionStore {
         conn: &Connection,
         thread_id: &ThreadId,
     ) -> Result<Vec<RuntimeRequest>> {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT payload_json FROM runtime_requests
              WHERE thread_id = ?1 AND status = 'pending' ORDER BY created_at ASC",
         )?;
@@ -1546,7 +1580,8 @@ impl ProjectionStore {
     }
 
     pub fn count_pending_requests(conn: &Connection, thread_id: &ThreadId) -> Result<u32> {
-        let count: i64 = conn.query_row(
+        let count: i64 = query_row_cached(
+            conn,
             "SELECT COUNT(*) FROM runtime_requests WHERE thread_id = ?1 AND status = 'pending'",
             [thread_id.as_str()],
             |row| row.get(0),
@@ -1650,7 +1685,7 @@ impl ProjectionStore {
         conn: &Connection,
         parent_thread_id: &ThreadId,
     ) -> Result<Vec<DelegatedTaskRecord>> {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT task_id, parent_thread_id, parent_run_id, child_thread_id, child_run_id,
                     title, role, model_selection_json, runtime_mode, interaction_mode,
                     work_state, status, summary, has_pending_question, has_pending_approval,
@@ -1993,7 +2028,8 @@ impl ProjectionStore {
         conn: &Connection,
         command_id: &CommandId,
     ) -> Result<Option<CommandReceipt>> {
-        conn.query_row(
+        query_row_cached(
+            conn,
             "SELECT command_id, aggregate_kind, aggregate_id, command_type, accepted_at, result_sequence, status, error
              FROM command_receipts WHERE command_id = ?1",
             [command_id.as_str()],
@@ -2006,7 +2042,8 @@ impl ProjectionStore {
     pub fn insert_command_receipt(tx: &Transaction<'_>, receipt: &CommandReceipt) -> Result<()> {
         let aggregate_kind = enum_to_str(&receipt.aggregate_kind)?;
         let status = enum_to_str(&receipt.status)?;
-        tx.execute(
+        execute_cached(
+            tx,
             "INSERT INTO command_receipts (
                 command_id, aggregate_kind, aggregate_id, command_type, accepted_at, result_sequence, status, error
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -2038,7 +2075,8 @@ impl ProjectionStore {
         let event_type = orchestration_event_type(event);
         let payload_json = serde_json::to_string(event)?;
 
-        tx.execute(
+        execute_cached(
+            tx,
             "INSERT INTO events (event_id, aggregate_kind, stream_id, stream_version, event_type, command_id, payload_json, occurred_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
@@ -2096,7 +2134,8 @@ impl ProjectionStore {
             return Ok((0, 0));
         }
         let (count, raw_bytes): (i64, i64) = if let Some(tid) = thread_id {
-            conn.query_row(
+            query_row_cached(
+                conn,
                 "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0)
                  FROM events
                  WHERE aggregate_kind = 'thread' AND stream_id = ?1
@@ -2105,7 +2144,8 @@ impl ProjectionStore {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?
         } else if shell_only {
-            conn.query_row(
+            query_row_cached(
+                conn,
                 "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0)
                  FROM events
                  WHERE sequence > ?1 AND sequence <= ?2
@@ -2114,7 +2154,8 @@ impl ProjectionStore {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?
         } else {
-            conn.query_row(
+            query_row_cached(
+                conn,
                 "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0)
                  FROM events
                  WHERE sequence > ?1 AND sequence <= ?2",
@@ -2133,7 +2174,7 @@ impl ProjectionStore {
         if through_seq <= after_seq {
             return Ok(Vec::new());
         }
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT sequence, event_id, aggregate_kind, stream_id, stream_version, payload_json, command_id, occurred_at
              FROM events
              WHERE sequence > ?1 AND sequence <= ?2
@@ -2159,7 +2200,7 @@ impl ProjectionStore {
     ) -> Result<Vec<StoredEvent>> {
         let mut out = Vec::new();
         if let Some(tid) = thread_id {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT sequence, event_id, aggregate_kind, stream_id, stream_version, payload_json, command_id, occurred_at
                  FROM events
                  WHERE aggregate_kind = 'thread' AND stream_id = ?1 AND sequence > ?2 AND sequence <= ?3
@@ -2173,7 +2214,7 @@ impl ProjectionStore {
                 out.push(row?);
             }
         } else {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT sequence, event_id, aggregate_kind, stream_id, stream_version, payload_json, command_id, occurred_at
                  FROM events
                  WHERE sequence > ?1 AND sequence <= ?2
@@ -2201,7 +2242,8 @@ impl ProjectionStore {
         let lane = enum_to_str(&effect.lane())?;
         let effect_type = outbox_effect_type(effect);
         let payload_json = serde_json::to_string(effect)?;
-        tx.execute(
+        execute_cached(
+            tx,
             "INSERT INTO effect_outbox (
                 effect_id, command_id, thread_id, lane, effect_type, payload_json,
                 status, attempt_count, available_at, created_at, updated_at
@@ -2548,7 +2590,7 @@ impl ProjectionStore {
         conn: &Connection,
         thread_id: &ThreadId,
     ) -> Result<Vec<ThreadIssueLink>> {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT thread_id, forge, host, repository, number, url, display_key,
                     title, state, source, linked_at
              FROM thread_issues
@@ -2693,7 +2735,7 @@ impl ProjectionStore {
         if threads.is_empty() {
             return Ok(());
         }
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT thread_id, forge, host, repository, number, url, display_key,
                     title, state, source, linked_at
              FROM thread_issues
@@ -3661,7 +3703,8 @@ fn find_turn_item_ordinal(
     thread_id: &ThreadId,
     item_id: &str,
 ) -> Result<Option<i64>> {
-    conn.query_row(
+    query_row_cached(
+        conn,
         "SELECT ordinal FROM turn_items WHERE thread_id = ?1 AND id = ?2",
         params![thread_id.as_str(), item_id],
         |row| row.get(0),
@@ -3687,7 +3730,7 @@ fn fetch_turn_item_rows_desc(
     };
     let mut out = Vec::new();
     if let Some(ord) = upper_ordinal {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, run_id, ordinal, payload_json FROM turn_items
              WHERE thread_id = ?1 AND ordinal < ?2
              ORDER BY ordinal DESC LIMIT ?3",
@@ -3696,7 +3739,7 @@ fn fetch_turn_item_rows_desc(
             out.push(row?);
         }
     } else {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, run_id, ordinal, payload_json FROM turn_items
              WHERE thread_id = ?1
              ORDER BY ordinal DESC LIMIT ?2",
@@ -3757,9 +3800,9 @@ fn has_earlier_user_turn(
     thread_id: &ThreadId,
     upper_ordinal: Option<i64>,
 ) -> Result<bool> {
-    let found: Option<i64> = conn
-        .query_row(
-            "SELECT 1
+    let found: Option<i64> = query_row_cached(
+        conn,
+        "SELECT 1
              FROM turn_items ti
              WHERE ti.thread_id = ?1
                AND (?2 IS NULL OR ti.ordinal < ?2)
