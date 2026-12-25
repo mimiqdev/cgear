@@ -111,6 +111,12 @@ export function StorageSettingsPanel(props: StorageSettingsPanelProps) {
 
   const anySelected = computed(() => hasSelectedCleanupCategory(options()));
 
+  const activeEnv = computed(() => {
+    const envId = props.environmentId;
+    if (envId === null) return null;
+    return props.registry.environments().find((entry) => entry.environmentId === envId) ?? null;
+  });
+
   async function refreshSummary(envId: EnvironmentId): Promise<void> {
     const gen = ++loadGeneration;
     loading.set(true);
@@ -159,6 +165,8 @@ export function StorageSettingsPanel(props: StorageSettingsPanelProps) {
       loading.set(false);
       return;
     }
+    summary.set(null);
+    report.set(null);
     void refreshSummary(envId);
   });
 
@@ -167,7 +175,18 @@ export function StorageSettingsPanel(props: StorageSettingsPanelProps) {
       {/* Header */}
       <View class="flex-row flex-wrap items-start justify-between gap-3">
         <View class="min-w-0 flex-1 gap-1">
-          <Text class="text-xl font-semibold tracking-tight text-foreground">Storage</Text>
+          <View class="flex-row flex-wrap items-center gap-2">
+            <Text class="text-xl font-semibold tracking-tight text-foreground">Storage</Text>
+            <If when={activeEnv()}>
+              {(env) => (
+                <Badge
+                  variant="secondary"
+                  label={env().displayName}
+                  testID="storage-environment-badge"
+                />
+              )}
+            </If>
+          </View>
           <Text class="text-sm text-muted-foreground">
             Monitor disk usage and reclaim space from SQLite WAL, orphan attachments, temp files, and idle worktrees.
           </Text>
@@ -238,7 +257,11 @@ export function StorageSettingsPanel(props: StorageSettingsPanelProps) {
                   />
                 </View>
                 <CardDescription
-                  description={`Data directory: ${current().dataDir}`}
+                  description={
+                    activeEnv()
+                      ? `${activeEnv()!.displayName} (${activeEnv()!.host}:${activeEnv()!.port}) · ${current().dataDir}`
+                      : `Data directory: ${current().dataDir}`
+                  }
                 />
               </CardHeader>
               <CardContent class="gap-2.5 pt-0">

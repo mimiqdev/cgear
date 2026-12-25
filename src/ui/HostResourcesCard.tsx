@@ -151,12 +151,26 @@ export function HostResourcesCard(props: HostResourcesCardProps) {
 
   const current = computed<HostResourceSample | null>(() => data()?.current ?? null);
   const historyCount = computed(() => data()?.history.length ?? 0);
+  const activeEnv = computed(() => {
+    const envId = props.environmentId;
+    if (envId === null) return null;
+    return props.registry.environments().find((entry) => entry.environmentId === envId) ?? null;
+  });
 
   return (
     <Card testID="settings-host-resources-card" class="overflow-hidden">
       <CardHeader class="gap-1.5">
-        <View class="flex-row items-center gap-2">
+        <View class="flex-row flex-wrap items-center gap-2">
           <CardTitle>Host Resources</CardTitle>
+          <If when={activeEnv()}>
+            {(env) => (
+              <Badge
+                variant="secondary"
+                label={env().displayName}
+                testID="host-resources-environment-badge"
+              />
+            )}
+          </If>
           <If when={current() !== null}>
             <Badge
               variant={pressureBadgeVariant(current()!.pressure.level)}
@@ -167,7 +181,9 @@ export function HostResourcesCard(props: HostResourcesCardProps) {
           </If>
         </View>
         <CardDescription>
-          Live CPU, memory, and disk telemetry sampled on the connected host.
+          {activeEnv()
+            ? `Live CPU, memory, and disk telemetry sampled on ${activeEnv()!.displayName} (${activeEnv()!.host}:${activeEnv()!.port}).`
+            : "Live CPU, memory, and disk telemetry sampled on the connected host."}
         </CardDescription>
         <CardAction>
           <Button
