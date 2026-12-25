@@ -67,6 +67,7 @@ import {
   type SubagentListEntry,
 } from "./SubagentsTab";
 import { TerminalTab } from "./TerminalTab";
+import type { TerminalContextChip } from "./terminalContextChips";
 import { PreviewPanel } from "./PreviewPanel";
 import { PullRequestPanel } from "./PullRequestPanel";
 import { IssueDetailPanel, type RequestedIssueTarget } from "./IssueDetailPanel";
@@ -127,6 +128,7 @@ export interface RightPanelProps {
   onClearRequestedChanges?: () => void;
   onCreatePullRequest?: () => void;
   onOpenFile?: (path: string, line?: number) => void;
+  onAttachTerminalContext?: (chip: TerminalContextChip) => void;
   autoFocusOnMount?: boolean;
   storage?: WebStorageLike;
   sessionCache?: ReturnType<typeof createRightPanelSessionCache>;
@@ -1664,7 +1666,8 @@ export function RightPanel(props: RightPanelProps) {
           <If when={activeSurface().kind === "terminal"}>
             <TerminalTab registry={props.registry}
               onOpenFile={props.onOpenFile === undefined ? undefined : openPanelFile}
-              requestedTerminalId={props.requestedTerminalId} onTerminalOpened={props.onTerminalOpened} />
+              requestedTerminalId={props.requestedTerminalId} onTerminalOpened={props.onTerminalOpened}
+              onAttachTerminalContext={props.onAttachTerminalContext} />
           </If>
           <If when={activeSurface().kind === "peers"}>
             <PeersPanel registry={props.registry} />

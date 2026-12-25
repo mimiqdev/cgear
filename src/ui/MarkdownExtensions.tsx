@@ -35,6 +35,7 @@ import {
 
 import { enhanceMarkdownDocument } from "./chatMarkdownLinks";
 import { UiIcon, UiIconButton } from "./icons";
+import { MermaidDiagram } from "./MermaidDiagram";
 import {
   formatBlockedImagePlaceholder,
   formatHtmlIsolationSummary,
@@ -436,15 +437,29 @@ export function TimelineMarkdown(props: TimelineMarkdownProps) {
       currentSearchMatch={props.currentSearchMatch}
       onSelectionChange={props.onSelectionChange}
       onLinkPress={({ url, modifiers }) => props.onLinkPress(url, modifiers)}
-      renderCodeBlock={(block) => (
-        <MarkdownCodeBlock
-          block={block}
-          streaming={props.streaming}
-          compact={props.compact}
-          onOpenHtmlPreview={props.onOpenHtmlPreview}
-          onCopyText={props.onCopyText}
-        />
-      )}
+      renderCodeBlock={(block) => {
+        const meta = resolveCodeBlockDisplayMeta(block, props.streaming);
+        if (meta.kind === "mermaid") {
+          return (
+            <MermaidDiagram
+              source={block.code}
+              fenceTitle={meta.fenceTitle}
+              streaming={props.streaming}
+              compact={props.compact}
+              onCopyText={props.onCopyText}
+            />
+          );
+        }
+        return (
+          <MarkdownCodeBlock
+            block={block}
+            streaming={props.streaming}
+            compact={props.compact}
+            onOpenHtmlPreview={props.onOpenHtmlPreview}
+            onCopyText={props.onCopyText}
+          />
+        );
+      }}
       renderImage={(image) => {
         if (props.resolveImageUrl === undefined) {
           return renderBlockedImage(image);
