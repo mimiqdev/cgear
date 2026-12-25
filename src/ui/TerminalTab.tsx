@@ -25,12 +25,17 @@ import {
   planTerminalWrite,
   type TerminalWriteCursor,
 } from "./terminalBufferSync";
+import {
+  createTerminalContextChip,
+  type TerminalContextChip,
+} from "./terminalContextChips";
 
 export interface TerminalTabProps {
   registry: ClientRegistry;
   onOpenFile?: ((path: string, line?: number) => void) | undefined;
   requestedTerminalId?: TerminalId | null | undefined;
   onTerminalOpened?: ((terminalId: TerminalId) => void) | undefined;
+  onAttachTerminalContext?: ((chip: TerminalContextChip) => void) | undefined;
 }
 
 const RESIZE_DEBOUNCE_MS = 50;
@@ -79,6 +84,25 @@ export function TerminalTab(props: TerminalTabProps) {
   const activeSession = computed(
     () => terminals().find((t) => t.id === activeId()) ?? null,
   );
+
+  const attachActiveOutputToChat = () => {
+    const callback = props.onAttachTerminalContext;
+    const session = activeSession();
+    const buffer = activeBuffer();
+    if (callback === undefined || session === null || buffer === null) return;
+    const tabTitle = titlesById()[session.id]?.trim() || session.id.slice(0, 8);
+    const chip = createTerminalContextChip({
+      terminalId: session.id,
+      terminalLabel: tabTitle,
+      rawOutput: buffer.output,
+    });
+    if (chip === null) {
+      toast.info("Terminal output is empty.");
+      return;
+    }
+    callback(chip);
+    toast.success(`Attached ${tabTitle} output to chat`);
+  };
 
   const flushResize = () => {
     const pending = pendingResize;
@@ -327,6 +351,27 @@ export function TerminalTab(props: TerminalTabProps) {
         </If>
         <If when={busy()}>
           <Spinner class="size-3.5 shrink-0 text-muted-foreground" />
+        </If>
+        <If when={activeSession() !== null && props.onAttachTerminalContext !== undefined}>
+          <Tooltip
+            side="bottom"
+            delayDuration={400}
+            trigger={
+              <Button
+                variant="ghost"
+                size="xs"
+                icon="paperclip"
+                label="Attach to chat"
+                disabled={busy() || (activeBuffer()?.output ?? "").trim() === ""}
+                accessibilityLabel="Attach terminal output to chat"
+                onPress={attachActiveOutputToChat}
+                testID="terminal-attach-to-chat"
+                class="h-6 shrink-0 px-2 text-xs"
+              />
+            }
+          >
+            <TooltipContent text="Attach recent terminal output (up to 80 lines) to chat" />
+          </Tooltip>
         </If>
         {() =>
           canOperate() ? (

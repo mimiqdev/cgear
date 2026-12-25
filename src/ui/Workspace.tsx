@@ -57,6 +57,7 @@ import {
 } from "./desktopShell";
 import { PairingDialog } from "./PairingDialog";
 import { RightPanel, type RequestedPullRequest } from "./RightPanel";
+import type { TerminalContextChip } from "./terminalContextChips";
 import type { RequestedIssueTarget } from "./IssueDetailPanel";
 import { SettingsDialog } from "./SettingsDialog";
 import { IssuesPage } from "./IssuesPage";
@@ -444,6 +445,61 @@ export function Workspace(props: WorkspaceProps) {
   let citationActivationCounter = 0;
   let citationInsertNonce = 0;
   const plainQuote = signal<QuotedSnippet | null>(null);
+  const terminalContextsByScope = signal<Record<string, TerminalContextChip[]>>({});
+  const activeTerminalContextKey = computed(() => {
+    const envId = registry.activeEnvironmentId();
+    const tid = registry.activeThreadId();
+    return envId !== null && tid !== null ? `${envId}:${tid}` : null;
+  });
+  const pendingTerminalContexts = computed<readonly TerminalContextChip[]>(() => {
+    const key = activeTerminalContextKey();
+    if (key === null) return [];
+    return terminalContextsByScope()[key] ?? [];
+  });
+  const attachTerminalContext = (chip: TerminalContextChip) => {
+    const key = activeTerminalContextKey();
+    if (key === null) return;
+    terminalContextsByScope.update((prev) => ({
+      ...prev,
+      [key]: [...(prev[key] ?? []), chip],
+    }));
+  };
+  const removeTerminalContext = (chipId: string) => {
+    const key = activeTerminalContextKey();
+    if (key === null) return;
+    terminalContextsByScope.update((prev) => {
+      const list = prev[key];
+      if (!list) return prev;
+      const next = list.filter((entry) => entry.id !== chipId);
+      if (next.length === 0) {
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
+      }
+      return { ...prev, [key]: next };
+    });
+  };
+  const clearTerminalContexts = (consumedIds?: readonly string[]) => {
+    const key = activeTerminalContextKey();
+    if (key === null) return;
+    terminalContextsByScope.update((prev) => {
+      const list = prev[key];
+      if (!list) return prev;
+      if (consumedIds === undefined) {
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
+      }
+      const consumedSet = new Set(consumedIds);
+      const next = list.filter((entry) => !consumedSet.has(entry.id));
+      if (next.length === 0) {
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
+      }
+      return { ...prev, [key]: next };
+    });
+  };
   const requestedCitation = signal<AssistantCitationJumpRequest | null>(null);
   const citationEditorOpen = signal(false);
   const citationInsertRequest = signal<CitationInsertRequest | null>(null);
@@ -1588,6 +1644,9 @@ export function Workspace(props: WorkspaceProps) {
                 onEditorFocus={(editor) => { focusedEditor = editor; }}
                 pendingQuote={pendingQuote()}
                 onClearQuote={clearActiveQuote}
+                pendingTerminalContexts={pendingTerminalContexts()}
+                onRemoveTerminalContext={removeTerminalContext}
+                onClearTerminalContexts={clearTerminalContexts}
                 citationInsertRequest={citationInsertRequest()}
                 onCitationEditorOpenChange={(open) => citationEditorOpen.set(open)}
                 onJumpToCitation={jumpToCitationSource}
@@ -1694,6 +1753,7 @@ export function Workspace(props: WorkspaceProps) {
                 onClearRequestedChanges={() => requestedChanges.set(null)}
                 onCreatePullRequest={requestCreatePullRequest}
                 onOpenFile={openFileInInspector}
+                onAttachTerminalContext={attachTerminalContext}
                 storage={storage}
                 closedViews={closedViews}
                 requestedView={requestedView()}
@@ -1832,6 +1892,7 @@ export function Workspace(props: WorkspaceProps) {
               onClearRequestedChanges={() => requestedChanges.set(null)}
               onCreatePullRequest={requestCreatePullRequest}
               onOpenFile={openFileInInspector}
+              onAttachTerminalContext={attachTerminalContext}
               storage={storage}
               closedViews={closedViews}
               requestedView={requestedView()}
