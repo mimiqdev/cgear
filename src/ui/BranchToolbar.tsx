@@ -1,4 +1,5 @@
 import {
+  batch,
   cleanup,
   computed,
   effect,
@@ -457,6 +458,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
     }
   };
 
+  let lastBranchRepoKey: string | null = null;
   effect(() => {
     const env = environmentId();
     const tid = threadId();
@@ -465,31 +467,54 @@ export function BranchToolbar(props: BranchToolbarProps) {
     generation += 1;
     keepOpenForPendingSelect = false;
     clearSearchTimer();
-    open.set(false);
-    workspaceMenuOpen.set(false);
-    switchingWorkspace.set(false);
-    searchQuery.set("");
-    refKind.set("local");
-    loadingMore.set(false);
-    loading.set(false);
-    newBranchOpen.set(false);
-    newBranchName.set("");
-    clearTarget();
-    actionError.set(null);
-    loadError.set(null);
-    failedLoad.set(null);
-    loadedKey.set(null);
-    branches.set(null);
-    hasGitRepo.set(false);
-    busy.set(false);
+    const thread = activeThread();
+    const nextRoot = thread?.workspace?.rootPath;
+    const projectRoot =
+      thread !== null && (nextRoot === undefined || nextRoot === "")
+        ? untracked(() => store())?.projects().find((p) => p.id === thread.projectId)?.workspaceRoot
+        : undefined;
+    const resolvedRoot = typeof nextRoot === "string" && nextRoot !== "" ? nextRoot : (projectRoot ?? "");
+    const nextRepoKey = env !== null && resolvedRoot !== "" ? JSON.stringify([env, resolvedRoot]) : null;
+    const sameRepo =
+      nextRepoKey !== null &&
+      lastBranchRepoKey !== null &&
+      nextRepoKey === lastBranchRepoKey &&
+      untracked(branches) !== null;
+    lastBranchRepoKey = nextRepoKey;
+    batch(() => {
+      if (untracked(open)) open.set(false);
+      if (untracked(workspaceMenuOpen)) workspaceMenuOpen.set(false);
+      if (untracked(switchingWorkspace)) switchingWorkspace.set(false);
+      if (untracked(searchQuery) !== "") searchQuery.set("");
+      if (untracked(refKind) !== "local") refKind.set("local");
+      if (untracked(loadingMore)) loadingMore.set(false);
+      if (untracked(loading)) loading.set(false);
+      if (untracked(newBranchOpen)) newBranchOpen.set(false);
+      if (untracked(newBranchName) !== "") newBranchName.set("");
+      clearTarget();
+      if (untracked(actionError) !== null) actionError.set(null);
+      if (untracked(loadError) !== null) loadError.set(null);
+      if (untracked(failedLoad) !== null) failedLoad.set(null);
+      if (!sameRepo) {
+        if (untracked(loadedKey) !== null) loadedKey.set(null);
+        if (untracked(branches) !== null) branches.set(null);
+        if (untracked(hasGitRepo)) hasGitRepo.set(false);
+      }
+      if (untracked(busy)) busy.set(false);
+    });
     if (env === null || tid === null) {
       return;
     }
-    void loadBranches(env, tid, {
-      showSpinner: false,
-      refKind: "local",
-      query: "",
-    });
+    const epoch = contextEpoch;
+    const timer = setTimeout(() => {
+      if (!isCurrentContext(env, tid, epoch)) return;
+      void loadBranches(env, tid, {
+        showSpinner: false,
+        refKind: "local",
+        query: "",
+      });
+    }, 80);
+    cleanup(() => clearTimeout(timer));
   });
 
   effect(() => {

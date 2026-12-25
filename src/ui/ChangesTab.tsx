@@ -1,5 +1,5 @@
 import type { Accessor, InputRef, JSX, ListRef, PressEvent } from "nsh";
-import { cleanup, Clipboard, computed, effect, keymap, lifecycle, List, Scroll, signal, Text, untracked, View } from "nsh";
+import { batch, cleanup, Clipboard, computed, effect, keymap, lifecycle, List, Scroll, signal, Text, untracked, View } from "nsh";
 import {
   Button as BaseButton,
   DiffView,
@@ -1232,6 +1232,7 @@ export function ChangesTab(props: ChangesTabProps) {
   const reviewWindow = signal<ReviewFileWindow | null>(null);
   const diff = signal<GitFilePatch | VcsDiffSnapshot | null>(null);
   const diffLoadedKey = signal<string | null>(null);
+  const loadedWorkingDiffRepo = signal<string | null>(null);
   const diffLoading = signal(false);
   const diffError = signal<string | null>(null);
   const detectedBaseRef = signal<string | null>(null);
@@ -1317,6 +1318,27 @@ export function ChangesTab(props: ChangesTabProps) {
   } | null = null;
   let lastRefreshCompletedAt = 0;
   let receivingVcs = false;
+  let lastRepoScopeKey: string | null = null;
+  let switchSettling = false;
+  let pendingSwitchSnapshot: VcsStatusSnapshot | null = null;
+  const CHANGES_THREAD_SWITCH_REFRESH_DELAY_MS = 120;
+
+  const repoScopeKeyForThread = (env: string | null, tid: string | null): string | null => {
+    if (env === null || tid === null) return null;
+    const currentStore = untracked(() => store());
+    const thread = currentStore?.threads().find((entry) => entry.id === tid);
+    const threadRoot = thread?.workspace?.rootPath;
+    if (typeof threadRoot === "string" && threadRoot !== "") {
+      return JSON.stringify([env, threadRoot]);
+    }
+    if (thread !== undefined) {
+      const project = currentStore?.projects().find((entry) => entry.id === thread.projectId);
+      if (project !== undefined && project.workspaceRoot !== "") {
+        return JSON.stringify([env, project.workspaceRoot]);
+      }
+    }
+    return null;
+  };
 
   const rows = computed(() => vcsEntryRows(status()));
   const commitFileCandidates = computed(() => selectableCommitFiles(status()));
@@ -1459,11 +1481,13 @@ export function ChangesTab(props: ChangesTabProps) {
   const diffIsCurrent = computed(() => {
     const current = diff();
     const loadedKey = diffLoadedKey();
-    return (
-      current !== null &&
-      loadedKey !== null &&
-      loadedKey === expectedDiffKey()
-    );
+    if (current === null || loadedKey === null) return false;
+    if (loadedKey === expectedDiffKey()) return true;
+    if (diffScope() !== "working" || selectedKey() !== allFilesKey) return false;
+    const loadedRepo = loadedWorkingDiffRepo();
+    if (loadedRepo === null) return false;
+    const currentRepo = repoScopeKeyForThread(environmentId(), threadId());
+    return currentRepo !== null && currentRepo === loadedRepo;
   });
   const displayDiff = computed<GitFilePatch | VcsDiffSnapshot | null>(() => {
     if (!diffIsCurrent()) return null;
@@ -2011,6 +2035,18 @@ export function ChangesTab(props: ChangesTabProps) {
     () =>
       `${activeReviewContext()?.key ?? ""}\u0000${checkpointRepositoryKey() ?? ""}\u0000${selectedKey() ?? ""}`,
   );
+  // Key the virtualized List on repo/scope/selection rather than threadId so
+  // switching threads inside the same working tree reuses the existing List
+  // instance instead of tearing down and remounting every visible row.
+  const changesListKey = computed(() =>
+    JSON.stringify([
+      environmentId(),
+      workspaceRoot(),
+      diffScope(),
+      checkpointRepositoryKey() ?? "",
+      selectedKey() ?? "",
+    ]),
+  );
 
   const revealDraft = () => {
     const target = commentTarget();
@@ -2364,6 +2400,11 @@ export function ChangesTab(props: ChangesTabProps) {
           if (result.end > start) {
             diff.set(patch);
             diffLoadedKey.set(keyBox.key);
+            loadedWorkingDiffRepo.set(
+              scope === "working" && selectedKey() === allFilesKey
+                ? repoScopeKeyForThread(env, tid)
+                : null,
+            );
             diffLoading.set(false);
           }
           const current = () => mine === diffGeneration && !controller.signal.aborted && mounted &&
@@ -2396,6 +2437,11 @@ export function ChangesTab(props: ChangesTabProps) {
       }
       diff.set(patch);
       diffLoadedKey.set(keyBox.key);
+      loadedWorkingDiffRepo.set(
+        scope === "working" && selectedKey() === allFilesKey
+          ? repoScopeKeyForThread(env, tid)
+          : null,
+      );
     } catch (fetchError) {
       if (
         mine !== diffGeneration ||
@@ -3170,6 +3216,16 @@ export function ChangesTab(props: ChangesTabProps) {
       activeCommitsController.abort();
       activeCommitsController = null;
     }
+    const nextRepoScopeKey = repoScopeKeyForThread(env, tid);
+    const sameWorkingRepo =
+      nextRepoScopeKey !== null &&
+      lastRepoScopeKey !== null &&
+      nextRepoScopeKey === lastRepoScopeKey &&
+      untracked(diffScope) === "working" &&
+      untracked(status) !== null;
+    lastRepoScopeKey = nextRepoScopeKey;
+    pendingSwitchSnapshot = null;
+    switchSettling = env !== null && tid !== null;
     lastRefreshCompletedAt = 0;
     generation += 1;
     diffGeneration += 1;
@@ -3187,80 +3243,118 @@ export function ChangesTab(props: ChangesTabProps) {
     rangeEndpointLine = null;
     rangeEndpointContextKey = null;
     pendingLineFocusKey = null;
-    composerAutoFocus.set(true);
-    reviewOpenNotice.set(null);
-    status.set(null);
-    notAGitRepo.set(false);
-    checkpoints.set([]);
-    branches.set(null);
-    loading.set(false);
-    error.set(null);
-    actionError.set(null);
-    branchError.set(null);
-    branchBusy.set(false);
-    newBranchOpen.set(false);
-    newBranchName.set("");
-    gitOpBusy.set(null);
-    gitOpFeedback.set(null);
-    pendingPush.set(null);
-    pushGeneration += 1;
-    stackedGeneration += 1;
-    retryAction.set(null);
-    commitMessage.set("");
-    commitBusy.set(false);
-    stackedAction.set("commit");
-    stageAll.set(false);
-    fileSelectionOpen.set(false);
-    chosenCommitPaths.set(new Set());
-    prTitle.set("");
-    prBase.set("");
-    stackedResult.set(null);
-    diffScope.set("working");
-    commits.set([]);
-    commitsLoading.set(false);
-    commitsError.set(null);
-    commitsTruncated.set(false);
-    selectedCommitSha.set(null);
-    branchBaseRef.set(null);
-    branchBaseRefs.set(null);
-    branchBaseRefsLoading.set(false);
-    checkpointMode.set("full_thread");
-    checkpointFromTurn.set(0);
-    checkpointToTurn.set(0);
-    selectedCheckpointRef.set(null);
-    checkpointCompareRef.set(WORKING_TREE_COMPARE_VALUE);
-    checkpointTurnDiff.set(null);
-    checkpointRepositoryKey.set(null);
-    hideTestFiles.set(false);
-    expandedPaths.set(new Set());
-    fileTreeOpen.set(false);
-    fileTreeFilterQuery.set("");
-    collapsedTreeDirs.set(new Set());
-    selectedTreeId.set(null);
-    gitDrawerOpen.set(false);
-    reviewDrawerOpen.set(false);
-    patchCache.clear();
-    selectedKey.set(allFilesKey);
-    reviewWindow.set(null);
-    diff.set(null);
-    diffLoadedKey.set(null);
-    detectedBaseRef.set(null);
-    diffError.set(null);
-    diffLoading.set(false);
-    reviewHydratedKey.set(null);
-    annotations.set(
+    const nextAnnotations =
       env !== null && tid !== null
         ? listReviewSessionAnnotations(env, tid)
-        : [],
-    );
-    localComments.set([]);
-    fileCommentDraft.set(null);
-    fileCommentError.set(null);
-    editingCommentId.set(null);
-    editingCommentKind.set(null);
-    editingCommentDraft.set("");
+        : [];
+    batch(() => {
+      if (!untracked(composerAutoFocus)) composerAutoFocus.set(true);
+      if (untracked(reviewOpenNotice) !== null) reviewOpenNotice.set(null);
+      if (!sameWorkingRepo) {
+        if (untracked(status) !== null) status.set(null);
+        if (untracked(notAGitRepo)) notAGitRepo.set(false);
+        if (untracked(branches) !== null) branches.set(null);
+        if (untracked(commits).length > 0) commits.set([]);
+        if (untracked(commitsTruncated)) commitsTruncated.set(false);
+        if (untracked(diff) !== null) diff.set(null);
+        if (untracked(diffLoadedKey) !== null) diffLoadedKey.set(null);
+        if (untracked(loadedWorkingDiffRepo) !== null) loadedWorkingDiffRepo.set(null);
+        if (untracked(detectedBaseRef) !== null) detectedBaseRef.set(null);
+      } else if (
+        untracked(selectedKey) === allFilesKey &&
+        untracked(diff) !== null &&
+        untracked(diffLoadedKey) !== null
+      ) {
+        // Re-key the cached working-tree diff onto the new thread in the same
+        // repo so diffIsCurrent() stays true and changesModel() does not
+        // recompute 2,000+ entries synchronously during the click frame.
+        const nextWorkingKey = untracked(() => buildDiffRequestKey("working", {}));
+        if (nextWorkingKey !== null && untracked(diffLoadedKey) !== nextWorkingKey) {
+          diffLoadedKey.set(nextWorkingKey);
+        }
+        if (untracked(loadedWorkingDiffRepo) !== nextRepoScopeKey) {
+          loadedWorkingDiffRepo.set(nextRepoScopeKey);
+        }
+      }
+      if (untracked(checkpoints).length > 0) checkpoints.set([]);
+      if (untracked(loading)) loading.set(false);
+      if (untracked(error) !== null) error.set(null);
+      if (untracked(actionError) !== null) actionError.set(null);
+      if (untracked(branchError) !== null) branchError.set(null);
+      if (untracked(branchBusy)) branchBusy.set(false);
+      if (untracked(newBranchOpen)) newBranchOpen.set(false);
+      if (untracked(newBranchName) !== "") newBranchName.set("");
+      if (untracked(gitOpBusy) !== null) gitOpBusy.set(null);
+      if (untracked(gitOpFeedback) !== null) gitOpFeedback.set(null);
+      if (untracked(pendingPush) !== null) pendingPush.set(null);
+      if (untracked(retryAction) !== null) retryAction.set(null);
+      if (untracked(commitMessage) !== "") commitMessage.set("");
+      if (untracked(commitBusy)) commitBusy.set(false);
+      if (untracked(stackedAction) !== "commit") stackedAction.set("commit");
+      if (untracked(stageAll)) stageAll.set(false);
+      if (untracked(fileSelectionOpen)) fileSelectionOpen.set(false);
+      if (untracked(chosenCommitPaths).size > 0) chosenCommitPaths.set(new Set());
+      if (untracked(prTitle) !== "") prTitle.set("");
+      if (untracked(prBase) !== "") prBase.set("");
+      if (untracked(stackedResult) !== null) stackedResult.set(null);
+      if (untracked(diffScope) !== "working") diffScope.set("working");
+      if (untracked(commitsLoading)) commitsLoading.set(false);
+      if (untracked(commitsError) !== null) commitsError.set(null);
+      if (untracked(selectedCommitSha) !== null) selectedCommitSha.set(null);
+      if (untracked(branchBaseRef) !== null) branchBaseRef.set(null);
+      if (untracked(branchBaseRefs) !== null) branchBaseRefs.set(null);
+      if (untracked(branchBaseRefsLoading)) branchBaseRefsLoading.set(false);
+      if (untracked(checkpointMode) !== "full_thread") checkpointMode.set("full_thread");
+      if (untracked(checkpointFromTurn) !== 0) checkpointFromTurn.set(0);
+      if (untracked(checkpointToTurn) !== 0) checkpointToTurn.set(0);
+      if (untracked(selectedCheckpointRef) !== null) selectedCheckpointRef.set(null);
+      if (untracked(checkpointCompareRef) !== WORKING_TREE_COMPARE_VALUE) {
+        checkpointCompareRef.set(WORKING_TREE_COMPARE_VALUE);
+      }
+      if (untracked(checkpointTurnDiff) !== null) checkpointTurnDiff.set(null);
+      if (untracked(checkpointRepositoryKey) !== null) checkpointRepositoryKey.set(null);
+      if (untracked(hideTestFiles)) hideTestFiles.set(false);
+      if (untracked(expandedPaths).size > 0) expandedPaths.set(new Set());
+      if (untracked(fileTreeOpen)) fileTreeOpen.set(false);
+      if (untracked(fileTreeFilterQuery) !== "") fileTreeFilterQuery.set("");
+      if (untracked(collapsedTreeDirs).size > 0) collapsedTreeDirs.set(new Set());
+      if (untracked(selectedTreeId) !== null) selectedTreeId.set(null);
+      if (untracked(gitDrawerOpen)) gitDrawerOpen.set(false);
+      if (untracked(reviewDrawerOpen)) reviewDrawerOpen.set(false);
+      if (untracked(selectedKey) !== allFilesKey) selectedKey.set(allFilesKey);
+      if (untracked(reviewWindow) !== null) reviewWindow.set(null);
+      if (untracked(diffError) !== null) diffError.set(null);
+      if (untracked(diffLoading)) diffLoading.set(false);
+      if (untracked(reviewHydratedKey) !== null) reviewHydratedKey.set(null);
+      if (nextAnnotations.length > 0 || untracked(annotations).length > 0) {
+        annotations.set(nextAnnotations);
+      }
+      if (untracked(localComments).length > 0) localComments.set([]);
+      if (untracked(fileCommentDraft) !== null) fileCommentDraft.set(null);
+      if (untracked(fileCommentError) !== null) fileCommentError.set(null);
+      if (untracked(editingCommentId) !== null) editingCommentId.set(null);
+      if (untracked(editingCommentKind) !== null) editingCommentKind.set(null);
+      if (untracked(editingCommentDraft) !== "") editingCommentDraft.set("");
+      if (untracked(commentTarget) !== null) commentTarget.set(null);
+      if (untracked(commentDraft) !== "") commentDraft.set("");
+      if (untracked(detachedDraft) !== null) detachedDraft.set(null);
+      if (untracked(reviewBusy)) reviewBusy.set(false);
+      if (untracked(stagingKey) !== null) stagingKey.set(null);
+      if (untracked(discardingKey) !== null) discardingKey.set(null);
+      if (untracked(confirmDiscardKey) !== null) confirmDiscardKey.set(null);
+      if (untracked(pendingRollback) !== null) pendingRollback.set(null);
+      if (untracked(rollingBackId) !== null) rollingBackId.set(null);
+      if (untracked(rollbackError) !== null) rollbackError.set(null);
+      if (untracked(rollbackSuccess) !== null) rollbackSuccess.set(null);
+    });
+    pushGeneration += 1;
+    stackedGeneration += 1;
+    patchCache.clear();
+    activeDraftAnchor = null;
+    lastDraftRestoreState = null;
     const hydrationGeneration = reviewHydrationGeneration;
     if (env !== null && tid !== null) {
+      const switchGen = generation;
       const markHydrated = () => {
         if (
           !mounted ||
@@ -3270,8 +3364,13 @@ export function ChangesTab(props: ChangesTabProps) {
         ) {
           return;
         }
-        annotations.set(listReviewSessionAnnotations(env, tid));
-        reviewHydratedKey.set(JSON.stringify([env, tid]));
+        batch(() => {
+          const refreshed = listReviewSessionAnnotations(env, tid);
+          if (refreshed.length > 0 || untracked(annotations).length > 0) {
+            annotations.set(refreshed);
+          }
+          reviewHydratedKey.set(JSON.stringify([env, tid]));
+        });
       };
       void hydrateReviewSession(env).then(markHydrated, markHydrated);
       void loadLocalDiffComments(env, tid).then((loaded) => {
@@ -3283,24 +3382,33 @@ export function ChangesTab(props: ChangesTabProps) {
         ) {
           return;
         }
-        localComments.set(loaded);
+        if (loaded.length > 0 || untracked(localComments).length > 0) {
+          localComments.set(loaded);
+        }
       });
-    }
-    commentTarget.set(null);
-    commentDraft.set("");
-    detachedDraft.set(null);
-    activeDraftAnchor = null;
-    lastDraftRestoreState = null;
-    reviewBusy.set(false);
-    stagingKey.set(null);
-    discardingKey.set(null);
-    confirmDiscardKey.set(null);
-    pendingRollback.set(null);
-    rollingBackId.set(null);
-    rollbackError.set(null);
-    rollbackSuccess.set(null);
-    if (env !== null && tid !== null) {
-      void refresh("manual");
+      // Defer the thread-switch VCS refresh slightly so Timeline and Sidebar
+      // paint first without competing with a large repository diff rebuild.
+      const switchRefreshTimer = setTimeout(() => {
+        switchSettling = false;
+        const buffered = pendingSwitchSnapshot;
+        pendingSwitchSnapshot = null;
+        if (
+          !mounted ||
+          generation !== switchGen ||
+          environmentId() !== env ||
+          threadId() !== tid
+        ) {
+          return;
+        }
+        if (buffered !== null) {
+          void refresh("background", buffered);
+        } else {
+          void refresh(sameWorkingRepo ? "background" : "manual");
+        }
+      }, CHANGES_THREAD_SWITCH_REFRESH_DELAY_MS);
+      cleanup(() => {
+        clearTimeout(switchRefreshTimer);
+      });
     }
   });
 
@@ -3511,6 +3619,10 @@ export function ChangesTab(props: ChangesTabProps) {
       if (loading() || backgroundRefreshMutationBusy() || !isChangesRefreshVisible(lifecycleState)) return;
       receivingVcs = true;
       clearAutoRefreshTimer();
+      if (switchSettling) {
+        pendingSwitchSnapshot = snapshot;
+        return;
+      }
       if (activeRefresh?.mode === "background") {
         generation += 1;
         activeRefresh.controller.abort();
@@ -6034,7 +6146,7 @@ export function ChangesTab(props: ChangesTabProps) {
                 </If>
 
                 <If when={changesModel().visibleEntries.length > 0}>
-                  <Each of={[reviewListKey()]} key={(key) => key}>
+                  <Each of={[changesListKey()]} key={(key) => key}>
                     {() => (
                       <List
                         ref={(node) => {

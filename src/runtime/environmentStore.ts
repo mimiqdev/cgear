@@ -939,6 +939,7 @@ export class EnvironmentStore {
   // --- selection / cache helpers -------------------------------------------
 
   setActiveThread(threadId: ThreadId | null): void {
+    if (this.activeThreadId() === threadId) return;
     this.activeThreadId.set(threadId);
   }
 

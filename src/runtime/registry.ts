@@ -1414,43 +1414,46 @@ export class ClientRegistry {
   ): void {
     const previousEnvironmentId = this.activeEnvironmentId();
     const previousThreadId = this.activeThreadId();
+    const previousConnection =
+      previousEnvironmentId !== null && previousEnvironmentId !== environmentId
+        ? this.connections.get(previousEnvironmentId)
+        : undefined;
+    const nextConnection =
+      environmentId === null ? undefined : this.connections.get(environmentId);
+    const threadChanged =
+      previousEnvironmentId !== environmentId || previousThreadId !== threadId;
 
-    if (previousEnvironmentId !== null && previousEnvironmentId !== environmentId) {
-      const previous = this.connections.get(previousEnvironmentId);
-      if (previous !== undefined) {
-        if (previousThreadId !== null) previous.supervisor.unsubscribeThread(previousThreadId);
-        previous.store.setActiveThread(null);
-      }
+    // Kick off WebSocket subscribe/unsubscribe before reactive UI flushes so
+    // the server snapshot fetch overlaps with client-side rendering.
+    if (previousConnection !== undefined && previousThreadId !== null) {
+      previousConnection.supervisor.unsubscribeThread(previousThreadId);
     } else if (
       previousEnvironmentId === environmentId &&
-      environmentId !== null &&
+      nextConnection !== undefined &&
       previousThreadId !== null &&
       previousThreadId !== threadId
     ) {
-      const connection = this.connections.get(environmentId);
-      connection?.supervisor.unsubscribeThread(previousThreadId);
+      nextConnection.supervisor.unsubscribeThread(previousThreadId);
+    }
+    if (nextConnection !== undefined && threadId !== null && threadChanged) {
+      nextConnection.supervisor.subscribeThread(threadId);
     }
 
     batch(() => {
+      if (previousConnection !== undefined) {
+        previousConnection.store.setActiveThread(null);
+      }
       this.activeEnvironmentId.set(environmentId);
       this.activeProjectId.set(projectId);
       this.activeThreadId.set(threadId);
-    });
-
-    if (environmentId !== null) {
-      this.pushNavigationHistory({ environmentId, projectId, threadId });
-    }
-
-    const connection = environmentId === null ? undefined : this.connections.get(environmentId);
-    if (connection !== undefined) {
-      connection.store.setActiveThread(threadId);
-      if (threadId !== null) connection.store.markThreadRead(threadId);
-      const threadChanged =
-        previousEnvironmentId !== environmentId || previousThreadId !== threadId;
-      if (threadId !== null && threadChanged) {
-        connection.supervisor.subscribeThread(threadId);
+      if (environmentId !== null) {
+        this.pushNavigationHistory({ environmentId, projectId, threadId });
       }
-    }
+      if (nextConnection !== undefined) {
+        nextConnection.store.setActiveThread(threadId);
+        if (threadId !== null) nextConnection.store.markThreadRead(threadId);
+      }
+    });
 
     this.setLastSelection({ environmentId, projectId, threadId });
   }

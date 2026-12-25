@@ -107,6 +107,7 @@ function useTransientCopied(onCopyText?: CopyTextFn, toastMessage = "Copied to c
 
 export function MarkdownCodeBlock(props: MarkdownCodeBlockProps) {
   const wrapped = signal(props.block.wrap === true);
+  const controlsHovered = signal(false);
   const { copied, copy } = useTransientCopied(props.onCopyText, "Code copied");
   const meta = computed(() => resolveCodeBlockDisplayMeta(props.block, props.streaming));
   const codeDoc = computed(() => ({
@@ -131,6 +132,40 @@ export function MarkdownCodeBlock(props: MarkdownCodeBlockProps) {
     });
   };
 
+  const renderPreviewButton = () => (
+    <Button
+      size="xs"
+      variant="outline"
+      label="Preview"
+      accessibilityLabel="Preview HTML"
+      onPress={openPreview}
+      testID="markdown-code-preview"
+      class="h-6 px-2 text-xs"
+    />
+  );
+
+  const renderWrapButton = () => (
+    <UiIconButton
+      icon="wrapText"
+      size="xs"
+      active={wrapped()}
+      accessibilityLabel={wrapped() ? "Disable line wrap" : "Wrap lines"}
+      onPress={() => wrapped.update((value) => !value)}
+      testID={`markdown-code-wrap-${meta().language}`}
+    />
+  );
+
+  const renderCopyButton = () => (
+    <UiIconButton
+      icon={copied() ? "check" : "copy"}
+      iconMotion={copied() ? "pop" : undefined}
+      size="xs"
+      accessibilityLabel={copied() ? "Copied code" : "Copy code"}
+      onPress={() => copy(meta().codeForCopy)}
+      testID={`markdown-code-copy-${meta().language}`}
+    />
+  );
+
   return (
     <Card
       testID={`markdown-code-block-${meta().language}`}
@@ -139,6 +174,10 @@ export function MarkdownCodeBlock(props: MarkdownCodeBlockProps) {
       <View
         selectable={false}
         class="flex-row items-center justify-between gap-2 bg-muted/45 px-2.5 py-1"
+        onMouseEnter={() => controlsHovered.set(true)}
+        onMouseLeave={() => controlsHovered.set(false)}
+        onFocusIn={() => controlsHovered.set(true)}
+        onFocusOut={() => controlsHovered.set(false)}
       >
         <View selectable={false} class="min-w-0 flex-1 flex-row items-center gap-1.5">
           <If when={meta().fenceTitle !== null}>
@@ -162,56 +201,22 @@ export function MarkdownCodeBlock(props: MarkdownCodeBlockProps) {
         </View>
         <ButtonGroup accessibilityLabel="Code block actions" class="shrink-0 items-center gap-0.5">
           <If when={meta().canPreviewHtml && props.onOpenHtmlPreview !== undefined}>
-            <Tooltip
-              side="top"
-              delayDuration={400}
-              trigger={
-                <Button
-                  size="xs"
-                  variant="outline"
-                  label="Preview"
-                  accessibilityLabel="Preview HTML"
-                  onPress={openPreview}
-                  testID="markdown-code-preview"
-                  class="h-6 px-2 text-xs"
-                />
-              }
-            >
-              <TooltipContent text="Open isolated HTML preview" />
+            <If when={controlsHovered()} else={renderPreviewButton()}>
+              <Tooltip side="top" delayDuration={400} trigger={renderPreviewButton()}>
+                <TooltipContent text="Open isolated HTML preview" />
+              </Tooltip>
+            </If>
+          </If>
+          <If when={controlsHovered()} else={renderWrapButton()}>
+            <Tooltip side="top" delayDuration={400} trigger={renderWrapButton()}>
+              <TooltipContent text={wrapped() ? "Disable line wrap" : "Wrap lines"} />
             </Tooltip>
           </If>
-          <Tooltip
-            side="top"
-            delayDuration={400}
-            trigger={
-              <UiIconButton
-                icon="wrapText"
-                size="xs"
-                active={wrapped()}
-                accessibilityLabel={wrapped() ? "Disable line wrap" : "Wrap lines"}
-                onPress={() => wrapped.update((value) => !value)}
-                testID={`markdown-code-wrap-${meta().language}`}
-              />
-            }
-          >
-            <TooltipContent text={wrapped() ? "Disable line wrap" : "Wrap lines"} />
-          </Tooltip>
-          <Tooltip
-            side="top"
-            delayDuration={400}
-            trigger={
-              <UiIconButton
-                icon={copied() ? "check" : "copy"}
-                iconMotion={copied() ? "pop" : undefined}
-                size="xs"
-                accessibilityLabel={copied() ? "Copied code" : "Copy code"}
-                onPress={() => copy(meta().codeForCopy)}
-                testID={`markdown-code-copy-${meta().language}`}
-              />
-            }
-          >
-            <TooltipContent text={copied() ? "Copied" : "Copy code"} />
-          </Tooltip>
+          <If when={controlsHovered()} else={renderCopyButton()}>
+            <Tooltip side="top" delayDuration={400} trigger={renderCopyButton()}>
+              <TooltipContent text={copied() ? "Copied" : "Copy code"} />
+            </Tooltip>
+          </If>
         </ButtonGroup>
       </View>
 
@@ -390,6 +395,42 @@ const COMPACT_MARKDOWN_CLASSES: TextViewClasses = {
 };
 
 const STREAM_MARKDOWN_THROTTLE_MS = 60;
+const ENHANCED_MARKDOWN_CACHE_LIMIT = 160;
+const enhancedMarkdownCache = new Map<string, ReturnType<typeof enhanceMarkdownDocument>>();
+
+function parseAndEnhanceMarkdownCached(
+  markdown: string,
+  streaming: boolean,
+  workspaceRoot?: string | null,
+  defaultRepo?: string | null,
+): ReturnType<typeof enhanceMarkdownDocument> {
+  if (streaming) {
+    const parsed = TextView.parse(markdown, {
+      streaming: true,
+      preserveLineBreaks: true,
+    });
+    return enhanceMarkdownDocument(parsed, { workspaceRoot, defaultRepo });
+  }
+  const key = `${workspaceRoot ?? ""}\u0000${defaultRepo ?? ""}\u0000${markdown}`;
+  const hit = enhancedMarkdownCache.get(key);
+  if (hit !== undefined) {
+    // Refresh insertion order for simple LRU eviction.
+    enhancedMarkdownCache.delete(key);
+    enhancedMarkdownCache.set(key, hit);
+    return hit;
+  }
+  const parsed = TextView.parse(markdown, {
+    streaming: false,
+    preserveLineBreaks: true,
+  });
+  const enhanced = enhanceMarkdownDocument(parsed, { workspaceRoot, defaultRepo });
+  enhancedMarkdownCache.set(key, enhanced);
+  if (enhancedMarkdownCache.size > ENHANCED_MARKDOWN_CACHE_LIMIT) {
+    const oldestKey = enhancedMarkdownCache.keys().next().value;
+    if (oldestKey !== undefined) enhancedMarkdownCache.delete(oldestKey);
+  }
+  return enhanced;
+}
 
 export function TimelineMarkdown(props: TimelineMarkdownProps) {
   const classes = computed<TextViewClasses>(() => {
@@ -459,16 +500,14 @@ export function TimelineMarkdown(props: TimelineMarkdownProps) {
     clearFlushTimer();
   });
 
-  const enhancedDocument = computed(() => {
-    const parsed = TextView.parse(committedMarkdown(), {
-      streaming: committedStreaming(),
-      preserveLineBreaks: true,
-    });
-    return enhanceMarkdownDocument(parsed, {
-      workspaceRoot: props.workspaceRoot,
-      defaultRepo: props.defaultRepo,
-    });
-  });
+  const enhancedDocument = computed(() =>
+    parseAndEnhanceMarkdownCached(
+      committedMarkdown(),
+      committedStreaming(),
+      props.workspaceRoot,
+      props.defaultRepo,
+    ),
+  );
 
   const renderBlockedImage = (image: TextViewImage) => (
     <View selectable={false} class="my-0.5 flex-row">
