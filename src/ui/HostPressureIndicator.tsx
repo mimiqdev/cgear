@@ -2,39 +2,45 @@ import { cleanup, computed, effect, keymap, signal, Storage, Text, View } from "
 import { Popover, Progress } from "nsh/base";
 import { Badge, Button, Separator } from "nsh-shadcn";
 
-import type { EnvironmentId, HostResourcesResponse } from "../contracts";
-import type { ClientRegistry, ConnectionState } from "../runtime";
+import type { EnvironmentId, HostPressure, HostResourceSample } from "../contracts";
+import type { ClientRegistry } from "../runtime";
 import {
   HOST_PRESSURE_DISMISSALS_KEY,
+  canDismissUntilClear,
   clampPercent,
-  dismissHostPressure,
+  collectDistinctPressureKinds,
+  collectStrainedMachines,
+  dismissStrainedMachines,
   formatBytes,
   formatCpuPercent,
   formatDiskFree,
   formatLoadAverage,
+  formatMachineCompactMetrics,
   formatMemoryUsage,
+  highestPressureLevel,
+  hostPressureExplanation,
   metricPressureLevel,
+  multiMachinePressureTitle,
   parseHostPressureDismissals,
   pressureBadgeLabel,
   pressureBadgeToneClass,
   pressureBadgeVariant,
-  pressureIndicatorTitle,
+  pressureKindLabel,
   pressureProgressIndicatorClass,
-  pruneHostPressureDismissals,
-  shouldShowHostPressure,
+  pruneAllHostPressureDismissals,
   type HostPressureDismissChoice,
   type HostPressureDismissal,
+  type StrainedHostMachine,
 } from "./hostPressureLogic";
 import { UiIcon, type IconName } from "./icons";
 import { UiTooltip } from "./primitives";
 
 // Upstream reference: /tmp/t3code@739704f1
 // - apps/web/src/components/sidebar/SidebarHostPressureWarning.tsx
+// - packages/client-runtime/src/hostPressureDismissals.ts
 
 export interface HostPressureIndicatorProps {
   registry: ClientRegistry;
-  environmentId: EnvironmentId | null;
-  connectionState: ConnectionState;
 }
 
 const POLL_INTERVAL_MS = 20_000;
@@ -71,13 +77,131 @@ function PopoverMetricRow(props: {
   );
 }
 
+function SingleMachineDetails(props: { machine: StrainedHostMachine; title: string }) {
+  const sample = computed<HostResourceSample>(() => props.machine.sample);
+  const kinds = computed(() => props.machine.pressure.kinds);
+
+  return (
+    <View class="gap-2.5">
+      <View class="gap-1">
+        <View class="flex-row items-start justify-between gap-2">
+          <Text class="min-w-0 flex-1 text-xs font-semibold text-foreground">{props.title}</Text>
+          <Badge
+            variant={pressureBadgeVariant(sample().pressure.level)}
+            label={pressureBadgeLabel(sample().pressure.level)}
+            class={pressureBadgeToneClass(sample().pressure.level)}
+          />
+        </View>
+        {kinds().map((kind) => (
+          <Text class="text-[11px] leading-snug text-muted-foreground">
+            {hostPressureExplanation(kind)}
+          </Text>
+        ))}
+      </View>
+
+      <Separator />
+
+      <View class="gap-2">
+        <PopoverMetricRow
+          icon="cpu"
+          label="CPU"
+          value={formatCpuPercent(sample().cpuPercent)}
+          detail={`${sample().cpuCores} cores · Load ${formatLoadAverage(sample().loadAvg1m, sample().loadAvg5m, sample().loadAvg15m)}`}
+          percent={sample().cpuPercent}
+          level={metricPressureLevel("cpu", sample())}
+        />
+        <PopoverMetricRow
+          icon="activity"
+          label="Memory"
+          value={formatMemoryUsage(
+            sample().memoryUsedBytes,
+            sample().memoryTotalBytes,
+            sample().memoryUsedPercent,
+          )}
+          detail={
+            sample().memoryTotalBytes > 0
+              ? `${formatBytes(sample().memoryAvailableBytes)} free`
+              : undefined
+          }
+          percent={sample().memoryUsedPercent}
+          level={metricPressureLevel("memory", sample())}
+        />
+        <PopoverMetricRow
+          icon="hardDrive"
+          label="Disk"
+          value={formatDiskFree(sample().disk.availableBytes, sample().disk.usedPercent)}
+          detail={sample().disk.mountPath}
+          percent={sample().disk.usedPercent}
+          level={metricPressureLevel("disk", sample())}
+        />
+      </View>
+
+      <Text class="text-[11px] text-muted-foreground">
+        Active runs: <Text class="font-mono text-foreground">{sample().activeRuns}</Text>
+      </Text>
+    </View>
+  );
+}
+
+function MultiMachineDetails(props: { machines: readonly StrainedHostMachine[]; title: string }) {
+  const activeKinds = computed(() => collectDistinctPressureKinds(props.machines));
+  const highest = computed(() => highestPressureLevel(props.machines));
+
+  return (
+    <View class="gap-2.5">
+      <View class="gap-1">
+        <View class="flex-row items-center justify-between gap-2">
+          <Text class="min-w-0 flex-1 text-xs font-semibold text-foreground">{props.title}</Text>
+          <Badge
+            variant={pressureBadgeVariant(highest())}
+            label={pressureBadgeLabel(highest())}
+            class={pressureBadgeToneClass(highest())}
+          />
+        </View>
+        {activeKinds().map((kind) => (
+          <Text class="text-[11px] leading-snug text-muted-foreground">
+            <Text class="font-medium text-foreground">{pressureKindLabel(kind)}: </Text>
+            {hostPressureExplanation(kind)}
+          </Text>
+        ))}
+      </View>
+
+      <View class="gap-2">
+        {props.machines.map((machine) => (
+          <View
+            testID={`host-pressure-machine-${machine.environmentId}`}
+            class="gap-1 border-t border-border/60 pt-2"
+          >
+            <View class="flex-row items-center justify-between gap-2">
+              <Text class="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
+                {machine.label}
+              </Text>
+              <Badge
+                variant={pressureBadgeVariant(machine.pressure.level)}
+                label={machine.pressure.kinds.map(pressureKindLabel).join(" & ")}
+                class={pressureBadgeToneClass(machine.pressure.level)}
+              />
+            </View>
+            <Text class="font-mono text-[11px] tabular-nums text-muted-foreground">
+              {formatMachineCompactMetrics(machine.sample)}
+            </Text>
+            <Text class="text-[11px] text-muted-foreground">
+              Active runs: <Text class="font-mono text-foreground">{machine.sample.activeRuns}</Text>
+            </Text>
+          </View>
+        ))}
+      </View>
+    </View>
+  );
+}
+
 export function HostPressureIndicator(props: HostPressureIndicatorProps) {
-  const resources = signal<HostResourcesResponse | null>(null);
+  const samplesByEnv = signal<Record<string, HostResourceSample>>({});
   const dismissals = signal<HostPressureDismissal[]>([]);
   const dismissalsLoaded = signal(false);
   const open = signal(false);
   const nowMs = signal(Date.now());
-  let requestSeq = 0;
+  let pollGeneration = 0;
   let activeController: AbortController | null = null;
 
   const persistDismissals = (next: HostPressureDismissal[]) => {
@@ -105,57 +229,126 @@ export function HostPressureIndicator(props: HostPressureIndicatorProps) {
     });
   });
 
+  const connectedEntries = computed(() =>
+    props.registry
+      .allEnvironmentEntries()
+      .filter((entry) => entry.store.connectionState() === "connected"),
+  );
+
+  const connectedEnvKey = computed(() =>
+    connectedEntries()
+      .map((entry) => entry.environmentId)
+      .sort()
+      .join("\n"),
+  );
+
   effect(() => {
-    const envId = props.environmentId;
-    const connected = props.connectionState === "connected";
+    const key = connectedEnvKey();
+    const connectedIds = new Set(key === "" ? [] : key.split("\n"));
 
     activeController?.abort();
     activeController = null;
-    requestSeq += 1;
+    pollGeneration += 1;
 
-    if (envId === null || !connected) {
-      resources.set(null);
+    // Immediately drop disconnected environments so stale warnings never linger.
+    samplesByEnv.update((prev) => {
+      let changed = false;
+      const next: Record<string, HostResourceSample> = {};
+      for (const [id, sample] of Object.entries(prev)) {
+        if (connectedIds.has(id)) {
+          next[id] = sample;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+
+    if (connectedIds.size === 0) {
       open.set(false);
       return;
     }
 
-    const fetchSample = async () => {
+    const fetchAll = async () => {
       activeController?.abort();
       const controller = new AbortController();
       activeController = controller;
-      const seq = ++requestSeq;
-      try {
-        const snapshot = await props.registry.getHostResources(envId, {
-          signal: controller.signal,
-        });
-        if (seq !== requestSeq || props.environmentId !== envId) return;
-        resources.set(snapshot);
+      const gen = ++pollGeneration;
+      const targets = props.registry
+        .allEnvironmentEntries()
+        .filter((entry) => entry.store.connectionState() === "connected");
+      if (targets.length === 0) return;
+
+      const settled = await Promise.allSettled(
+        targets.map(async (entry) => ({
+          environmentId: entry.environmentId,
+          response: await props.registry.getHostResources(entry.environmentId, {
+            signal: controller.signal,
+          }),
+        })),
+      );
+      if (gen !== pollGeneration || controller.signal.aborted) return;
+
+      const updates: Record<string, HostResourceSample> = {};
+      const pressures: Record<string, HostPressure> = {};
+      for (const result of settled) {
+        if (result.status === "fulfilled") {
+          const { environmentId, response } = result.value;
+          updates[environmentId] = response.current;
+          pressures[environmentId] = response.current.pressure;
+        }
+      }
+
+      if (Object.keys(updates).length > 0) {
+        samplesByEnv.update((prev) => ({ ...prev, ...updates }));
         const now = Date.now();
         nowMs.set(now);
         const currentDismissals = dismissals();
-        const pruned = pruneHostPressureDismissals(
-          currentDismissals,
-          envId,
-          snapshot.current.pressure,
-          now,
-        );
+        const pruned = pruneAllHostPressureDismissals(currentDismissals, pressures, now);
         if (pruned.length !== currentDismissals.length) {
           persistDismissals(pruned);
         }
-      } catch {
-        // Silent background polling: transient failures leave the last state intact.
       }
     };
 
-    void fetchSample();
+    void fetchAll();
     const timer = setInterval(() => {
-      void fetchSample();
+      void fetchAll();
     }, POLL_INTERVAL_MS);
 
     cleanup(() => {
       clearInterval(timer);
       activeController?.abort();
     });
+  });
+
+  const strained = computed<StrainedHostMachine[]>(() => {
+    if (!dismissalsLoaded()) return [];
+    const samples = samplesByEnv();
+    const candidates: StrainedHostMachine[] = [];
+    for (const entry of connectedEntries()) {
+      const sample = samples[entry.environmentId];
+      if (!sample) continue;
+      candidates.push({
+        environmentId: entry.environmentId,
+        label: entry.saved.displayName,
+        sample,
+        pressure: sample.pressure,
+      });
+    }
+    return collectStrainedMachines(candidates, dismissals(), nowMs());
+  });
+
+  const visible = computed(() => strained().length > 0);
+  const only = computed(() => (strained().length === 1 ? strained()[0]! : null));
+  const title = computed(() => multiMachinePressureTitle(strained()));
+  const isSevere = computed(() => highestPressureLevel(strained()) === "severe");
+  const showUntilClear = computed(() => canDismissUntilClear(strained()));
+
+  effect(() => {
+    if (!visible() && open()) {
+      open.set(false);
+    }
   });
 
   effect(() => {
@@ -168,39 +361,10 @@ export function HostPressureIndicator(props: HostPressureIndicatorProps) {
     return () => unbind();
   });
 
-  const sample = computed(() => resources()?.current ?? null);
-
-  const visible = computed(() => {
-    if (props.connectionState !== "connected" || props.environmentId === null) return false;
-    if (!dismissalsLoaded()) return false;
-    const current = sample();
-    if (!current) return false;
-    return shouldShowHostPressure(
-      dismissals(),
-      props.environmentId,
-      current.pressure,
-      nowMs(),
-    );
-  });
-
-  const title = computed(() => {
-    const current = sample();
-    return current ? pressureIndicatorTitle(current.pressure) : "Host resources healthy";
-  });
-
-  const isSevere = computed(() => sample()?.pressure.level === "severe");
-
   const handleDismiss = (choice: HostPressureDismissChoice) => {
-    const envId = props.environmentId;
-    const current = sample();
-    if (envId === null || !current) return;
-    const next = dismissHostPressure(
-      dismissals(),
-      envId,
-      current.pressure,
-      choice,
-      Date.now(),
-    );
+    const current = strained();
+    if (current.length === 0) return;
+    const next = dismissStrainedMachines(dismissals(), current, choice, Date.now());
     persistDismissals(next);
     open.set(false);
   };
@@ -221,7 +385,7 @@ export function HostPressureIndicator(props: HostPressureIndicatorProps) {
               align="end"
               offset={6}
               margin={8}
-              popupClass="w-72 overflow-hidden rounded-xl border border-border/80 bg-popover p-3 text-popover-foreground shadow-xl"
+              popupClass="w-80 overflow-hidden rounded-xl border border-border/80 bg-popover p-3 text-popover-foreground shadow-xl"
               trigger={
                 <View
                   role="button"
@@ -246,98 +410,51 @@ export function HostPressureIndicator(props: HostPressureIndicatorProps) {
                 </View>
               }
             >
-              <If when={sample()}>
-                {(current) => (
-                  <View class="gap-2.5" testID="sidebar-host-pressure-popover">
-                    <View class="flex-row items-center justify-between gap-2">
-                      <Text class="min-w-0 flex-1 text-xs font-semibold text-foreground">
-                        {title()}
-                      </Text>
-                      <Badge
-                        variant={pressureBadgeVariant(current().pressure.level)}
-                        label={pressureBadgeLabel(current().pressure.level)}
-                        class={pressureBadgeToneClass(current().pressure.level)}
-                      />
-                    </View>
+              <View class="gap-2.5" testID="sidebar-host-pressure-popover">
+                <If
+                  when={only()}
+                  else={<MultiMachineDetails machines={strained()} title={title()} />}
+                >
+                  {(machine) => <SingleMachineDetails machine={machine()} title={title()} />}
+                </If>
 
-                    <If when={current().pressure.summary !== null}>
-                      <Text class="text-[11px] leading-snug text-muted-foreground">
-                        {current().pressure.summary}
-                      </Text>
+                <View class="border-t border-border/60 pt-2 gap-1">
+                  <Text class="text-[11px] font-medium text-muted-foreground">
+                    Dismiss notice
+                  </Text>
+                  <View class="-mx-1 gap-0.5">
+                    <If when={showUntilClear()}>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        label="Until it clears"
+                        leading={<UiIcon name="checkCircle" class="size-3.5 shrink-0 tint-muted-foreground" />}
+                        class="h-7 w-full justify-start text-xs"
+                        onPress={() => handleDismiss("hide_until_clear")}
+                        testID="host-pressure-hide-until-clear"
+                      />
                     </If>
-
-                    <Separator />
-
-                    <View class="gap-2">
-                      <PopoverMetricRow
-                        icon="cpu"
-                        label="CPU"
-                        value={formatCpuPercent(current().cpuPercent)}
-                        detail={`${current().cpuCores} cores · Load ${formatLoadAverage(current().loadAvg1m, current().loadAvg5m, current().loadAvg15m)}`}
-                        percent={current().cpuPercent}
-                        level={metricPressureLevel("cpu", current())}
-                      />
-                      <PopoverMetricRow
-                        icon="activity"
-                        label="Memory"
-                        value={formatMemoryUsage(
-                          current().memoryUsedBytes,
-                          current().memoryTotalBytes,
-                          current().memoryUsedPercent,
-                        )}
-                        detail={
-                          current().memoryTotalBytes > 0
-                            ? `${formatBytes(current().memoryAvailableBytes)} free`
-                            : undefined
-                        }
-                        percent={current().memoryUsedPercent}
-                        level={metricPressureLevel("memory", current())}
-                      />
-                      <PopoverMetricRow
-                        icon="hardDrive"
-                        label="Disk"
-                        value={formatDiskFree(
-                          current().disk.availableBytes,
-                          current().disk.usedPercent,
-                        )}
-                        detail={current().disk.mountPath}
-                        percent={current().disk.usedPercent}
-                        level={metricPressureLevel("disk", current())}
-                      />
-                    </View>
-
-                    <Text class="text-[11px] text-muted-foreground">
-                      Active runs: <Text class="font-mono text-foreground">{current().activeRuns}</Text>
-                    </Text>
-
-                    <Separator />
-
-                    <View class="gap-1">
-                      <Text class="text-[11px] font-medium text-muted-foreground">
-                        Dismiss notice
-                      </Text>
-                      <View class="flex-row items-center gap-1.5">
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          label="Hide for 1h"
-                          class="h-7 flex-1 text-xs"
-                          onPress={() => handleDismiss("hide_1h")}
-                          testID="host-pressure-hide-1h"
-                        />
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          label="Hide until clear"
-                          class="h-7 flex-1 text-xs"
-                          onPress={() => handleDismiss("hide_until_clear")}
-                          testID="host-pressure-hide-until-clear"
-                        />
-                      </View>
-                    </View>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      label="For 1 hour"
+                      leading={<UiIcon name="clock" class="size-3.5 shrink-0 tint-muted-foreground" />}
+                      class="h-7 w-full justify-start text-xs"
+                      onPress={() => handleDismiss("hide_1h")}
+                      testID="host-pressure-hide-1h"
+                    />
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      label="Until tomorrow"
+                      leading={<UiIcon name="calendar" class="size-3.5 shrink-0 tint-muted-foreground" />}
+                      class="h-7 w-full justify-start text-xs"
+                      onPress={() => handleDismiss("tomorrow")}
+                      testID="host-pressure-hide-tomorrow"
+                    />
                   </View>
-                )}
-              </If>
+                </View>
+              </View>
             </Popover>
           }
         />

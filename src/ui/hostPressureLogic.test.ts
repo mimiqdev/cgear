@@ -3,19 +3,30 @@ import { describe, expect, test } from "nsh/test";
 import type { EnvironmentId, HostPressure, HostResourceSample } from "../contracts";
 import {
   HOST_PRESSURE_ONE_HOUR_MS,
+  canDismissUntilClear,
+  collectDistinctPressureKinds,
+  collectStrainedMachines,
   dismissHostPressure,
+  dismissStrainedMachines,
   formatBytes,
   formatCpuPercent,
   formatDiskFree,
   formatLoadAverage,
+  formatMachineCompactMetrics,
   formatMemoryUsage,
+  highestPressureLevel,
+  hostPressureExplanation,
   metricPressureLevel,
+  multiMachinePressureTitle,
   parseHostPressureDismissals,
   pressureBadgeLabel,
   pressureBadgeVariant,
   pressureIndicatorTitle,
+  pruneAllHostPressureDismissals,
   pruneHostPressureDismissals,
   shouldShowHostPressure,
+  tomorrowMorningMs,
+  type StrainedHostMachine,
 } from "./hostPressureLogic";
 
 const ENV_A = "env-a" as EnvironmentId;
@@ -199,5 +210,115 @@ describe("hostPressureLogic", () => {
     expect(metricPressureLevel("cpu", sample)).toBe("severe");
     expect(metricPressureLevel("memory", sample)).toBe("elevated");
     expect(metricPressureLevel("disk", sample)).toBe("elevated");
+  });
+
+  test("supports tomorrow dismissal expiring at 9:00 AM next local day", () => {
+    const start = new Date(2026, 11, 25, 17, 30, 0, 0).getTime();
+    const expectedTomorrow = new Date(2026, 11, 26, 9, 0, 0, 0).getTime();
+    expect(tomorrowMorningMs(start)).toBe(expectedTomorrow);
+
+    const pressure = makePressure({ level: "elevated", kinds: ["disk"] });
+    const dismissals = dismissHostPressure([], ENV_A, pressure, "tomorrow", start);
+    expect(dismissals[0]?.expiresAt).toBe(expectedTomorrow);
+
+    expect(shouldShowHostPressure(dismissals, ENV_A, pressure, expectedTomorrow - 1)).toBe(false);
+    expect(shouldShowHostPressure(dismissals, ENV_A, pressure, expectedTomorrow)).toBe(true);
+
+    // Persists and parses cleanly.
+    const reparsed = parseHostPressureDismissals(JSON.stringify(dismissals));
+    expect(reparsed).toHaveLength(1);
+    expect(reparsed[0]?.choice).toBe("tomorrow");
+    expect(reparsed[0]?.expiresAt).toBe(expectedTomorrow);
+  });
+
+  test("aggregates, sorts, dismisses, and auto-resurfaces multiple strained machines", () => {
+    const start = 1_000_000;
+    const diskPressure = makePressure({ level: "elevated", kinds: ["disk"] });
+    const severeMem = makePressure({ level: "severe", kinds: ["memory", "cpu"] });
+    const calmPressure = makePressure({ level: "calm", kinds: [] });
+
+    const candidates: StrainedHostMachine[] = [
+      {
+        environmentId: ENV_A,
+        label: "Zebra VPS",
+        sample: makeSample({
+          disk: {
+            mountPath: "/data",
+            totalBytes: 100 * GIB,
+            availableBytes: 6 * GIB,
+            usedBytes: 94 * GIB,
+            usedPercent: 94,
+          },
+          memoryUsedPercent: 60,
+          cpuPercent: 45,
+          pressure: diskPressure,
+        }),
+        pressure: diskPressure,
+      },
+      {
+        environmentId: ENV_B,
+        label: "Alpha Mac",
+        sample: makeSample({
+          memoryUsedPercent: 95,
+          cpuPercent: 92,
+          pressure: severeMem,
+        }),
+        pressure: severeMem,
+      },
+      {
+        environmentId: "env-c" as EnvironmentId,
+        label: "Calm Node",
+        sample: makeSample({ pressure: calmPressure }),
+        pressure: calmPressure,
+      },
+    ];
+
+    const strained = collectStrainedMachines(candidates, [], start);
+    // Severe sorts first, calm omitted.
+    expect(strained.map((m) => m.environmentId)).toEqual([ENV_B, ENV_A]);
+    expect(highestPressureLevel(strained)).toBe("severe");
+    expect(collectDistinctPressureKinds(strained)).toEqual(["disk", "memory", "cpu"]);
+    expect(multiMachinePressureTitle(strained)).toBe("2 machines under pressure");
+    expect(multiMachinePressureTitle([strained[1]!])).toBe("Elevated Disk pressure on Zebra VPS");
+    expect(hostPressureExplanation("disk").length).toBeGreaterThan(0);
+    expect(canDismissUntilClear(strained)).toBe(true);
+    expect(formatMachineCompactMetrics(strained[0]!.sample)).toContain("RAM 95%");
+    expect(formatMachineCompactMetrics(strained[1]!.sample)).toContain("Disk 94% · 6.0 GiB free");
+
+    // Dismissing all currently shown strained machines hides both.
+    const dismissed = dismissStrainedMachines([], strained, "hide_until_clear", start);
+    expect(collectStrainedMachines(candidates, dismissed, start + 5000)).toEqual([]);
+
+    // Escalation on ENV_A resurfaces only ENV_A.
+    const escalated = candidates.map((m) =>
+      m.environmentId === ENV_A
+        ? { ...m, pressure: makePressure({ level: "severe", kinds: ["disk"] }) }
+        : m,
+    );
+    expect(
+      collectStrainedMachines(escalated, dismissed, start + 5000).map((m) => m.environmentId),
+    ).toEqual([ENV_A]);
+
+    // A brand new strained machine resurfaces immediately.
+    const withNewMachine: StrainedHostMachine[] = [
+      ...candidates,
+      {
+        environmentId: "env-d" as EnvironmentId,
+        label: "New Runner",
+        sample: makeSample({ pressure: makePressure({ level: "elevated", kinds: ["cpu"] }) }),
+        pressure: makePressure({ level: "elevated", kinds: ["cpu"] }),
+      },
+    ];
+    expect(
+      collectStrainedMachines(withNewMachine, dismissed, start + 5000).map((m) => m.environmentId),
+    ).toEqual(["env-d"]);
+
+    // Pruning clears hide_until_clear for ENV_A once it reports calm, preserving ENV_B.
+    const pruned = pruneAllHostPressureDismissals(
+      dismissed,
+      { [ENV_A]: calmPressure, [ENV_B]: severeMem },
+      start + 5000,
+    );
+    expect(pruned.map((d) => d.environmentId)).toEqual([ENV_B]);
   });
 });

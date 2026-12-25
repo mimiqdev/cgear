@@ -16,6 +16,7 @@ import {
   EmptyHeader,
   EmptyMedia,
   EmptyTitle,
+  Select,
   Separator,
   Spinner,
 } from "nsh-shadcn";
@@ -37,7 +38,7 @@ import {
   pressureProgressIndicatorClass,
 } from "./hostPressureLogic";
 import { UiIcon, type IconName } from "./icons";
-import { describeError } from "./logic";
+import { describeError, formatHostPort } from "./logic";
 
 // Upstream reference: /tmp/t3code@739704f1
 // - apps/web/src/components/settings/ResourceTelemetryDiagnostics.tsx
@@ -83,21 +84,60 @@ function ResourceMeterRow(props: {
 }
 
 export function HostResourcesCard(props: HostResourcesCardProps) {
+  const selectedEnvId = signal<EnvironmentId | null>(props.environmentId);
   const data = signal<HostResourcesResponse | null>(null);
   const loading = signal(false);
   const error = signal<string | null>(null);
+  let lastPropEnvId: EnvironmentId | null = props.environmentId;
+  let lastActiveEnvId: EnvironmentId | null = null;
   let requestSeq = 0;
   let activeController: AbortController | null = null;
 
+  const envEntries = computed(() => props.registry.allEnvironmentEntries());
+  const environments = computed(() => envEntries().map((entry) => entry.saved));
+
+  effect(() => {
+    const propEnvId = props.environmentId;
+    if (propEnvId !== lastPropEnvId) {
+      lastPropEnvId = propEnvId;
+      selectedEnvId.set(propEnvId);
+    }
+  });
+
+  const effectiveEnvId = computed<EnvironmentId | null>(() => {
+    const list = environments();
+    const chosen = selectedEnvId();
+    if (chosen !== null && list.some((env) => env.environmentId === chosen)) {
+      return chosen;
+    }
+    if (
+      props.environmentId !== null &&
+      list.some((env) => env.environmentId === props.environmentId)
+    ) {
+      return props.environmentId;
+    }
+    return list[0]?.environmentId ?? null;
+  });
+
+  const environmentSelectItems = computed(() =>
+    envEntries().map((entry) => ({
+      value: entry.saved.environmentId,
+      title:
+        entry.store.connectionState() === "connected"
+          ? entry.saved.displayName
+          : `${entry.saved.displayName} (Offline)`,
+    })),
+  );
+
   const isConnected = computed(() => {
-    const envId = props.environmentId;
+    const envId = effectiveEnvId();
     if (envId === null) return false;
-    const entry = props.registry.allEnvironmentEntries().find((e) => e.environmentId === envId);
+    const entry = envEntries().find((e) => e.environmentId === envId);
     return entry?.store.connectionState() === "connected";
   });
 
   const refresh = async (opts?: { silent?: boolean }) => {
-    const envId = props.environmentId;
+    const envId = effectiveEnvId();
     if (envId === null || !isConnected()) {
       return;
     }
@@ -111,7 +151,7 @@ export function HostResourcesCard(props: HostResourcesCardProps) {
       const response = await props.registry.getHostResources(envId, {
         signal: controller.signal,
       });
-      if (seq !== requestSeq || props.environmentId !== envId) return;
+      if (seq !== requestSeq || effectiveEnvId() !== envId) return;
       data.set(response);
     } catch (err) {
       if (controller.signal.aborted || seq !== requestSeq) return;
@@ -122,13 +162,20 @@ export function HostResourcesCard(props: HostResourcesCardProps) {
   };
 
   effect(() => {
-    const envId = props.environmentId;
+    const envId = effectiveEnvId();
     const connected = isConnected();
     const open = props.open ?? true;
 
     activeController?.abort();
     activeController = null;
     requestSeq += 1;
+
+    if (envId !== lastActiveEnvId) {
+      lastActiveEnvId = envId;
+      data.set(null);
+      error.set(null);
+      loading.set(false);
+    }
 
     if (envId === null) {
       data.set(null);
@@ -152,9 +199,9 @@ export function HostResourcesCard(props: HostResourcesCardProps) {
   const current = computed<HostResourceSample | null>(() => data()?.current ?? null);
   const historyCount = computed(() => data()?.history.length ?? 0);
   const activeEnv = computed(() => {
-    const envId = props.environmentId;
+    const envId = effectiveEnvId();
     if (envId === null) return null;
-    return props.registry.environments().find((entry) => entry.environmentId === envId) ?? null;
+    return environments().find((entry) => entry.environmentId === envId) ?? null;
   });
 
   return (
@@ -162,14 +209,12 @@ export function HostResourcesCard(props: HostResourcesCardProps) {
       <CardHeader class="gap-1.5">
         <View class="flex-row flex-wrap items-center gap-2">
           <CardTitle>Host Resources</CardTitle>
-          <If when={activeEnv()}>
-            {(env) => (
-              <Badge
-                variant="secondary"
-                label={env().displayName}
-                testID="host-resources-environment-badge"
-              />
-            )}
+          <If when={environments().length === 1 && activeEnv() !== null}>
+            <Badge
+              variant="secondary"
+              label={activeEnv()!.displayName}
+              testID="host-resources-environment-badge"
+            />
           </If>
           <If when={current() !== null}>
             <Badge
@@ -182,29 +227,47 @@ export function HostResourcesCard(props: HostResourcesCardProps) {
         </View>
         <CardDescription>
           {activeEnv()
-            ? `Live CPU, memory, and disk telemetry sampled on ${activeEnv()!.displayName} (${activeEnv()!.host}:${activeEnv()!.port}).`
+            ? `Live CPU, memory, and disk telemetry sampled on ${activeEnv()!.displayName} (${formatHostPort(activeEnv()!)}).`
             : "Live CPU, memory, and disk telemetry sampled on the connected host."}
         </CardDescription>
         <CardAction>
-          <Button
-            size="sm"
-            variant="outline"
-            label={loading() ? "Refreshing…" : "Refresh"}
-            disabled={!isConnected() || loading()}
-            leading={
-              loading()
-                ? <Spinner class="size-3.5" />
-                : <UiIcon name="refresh" class="size-3.5 shrink-0 tint-foreground" />
-            }
-            onPress={() => void refresh()}
-            testID="host-resources-refresh"
-          />
+          <View class="flex-row items-center gap-2">
+            <If when={environments().length > 1}>
+              <Select
+                items={environmentSelectItems()}
+                value={effectiveEnvId()}
+                size="sm"
+                onValueChange={({ value }) => {
+                  if (value !== null) {
+                    selectedEnvId.set(value as EnvironmentId);
+                  }
+                }}
+                placeholder="Select machine"
+                accessibilityLabel="Host resources environment"
+                testID="host-resources-environment-select"
+                class="w-[180px]"
+              />
+            </If>
+            <Button
+              size="sm"
+              variant="outline"
+              label={loading() ? "Refreshing…" : "Refresh"}
+              disabled={!isConnected() || loading()}
+              leading={
+                loading()
+                  ? <Spinner class="size-3.5" />
+                  : <UiIcon name="refresh" class="size-3.5 shrink-0 tint-foreground" />
+              }
+              onPress={() => void refresh()}
+              testID="host-resources-refresh"
+            />
+          </View>
         </CardAction>
       </CardHeader>
 
       <Separator />
 
-      <If when={props.environmentId === null}>
+      <If when={effectiveEnvId() === null}>
         <CardContent class="py-8">
           <Empty>
             <EmptyHeader>
@@ -220,7 +283,7 @@ export function HostResourcesCard(props: HostResourcesCardProps) {
         </CardContent>
       </If>
 
-      <If when={props.environmentId !== null && error() !== null}>
+      <If when={effectiveEnvId() !== null && error() !== null}>
         <CardContent class="pt-4">
           <Alert variant="destructive">
             <AlertDescription>{error()}</AlertDescription>
@@ -228,14 +291,14 @@ export function HostResourcesCard(props: HostResourcesCardProps) {
         </CardContent>
       </If>
 
-      <If when={props.environmentId !== null && current() === null && loading()}>
+      <If when={effectiveEnvId() !== null && current() === null && loading()}>
         <CardContent class="flex-row items-center justify-center gap-2 py-8">
           <Spinner class="size-4" />
           <Text class="text-sm text-muted-foreground">Sampling host resources…</Text>
         </CardContent>
       </If>
 
-      <If when={props.environmentId !== null && current() === null && !loading() && error() === null}>
+      <If when={effectiveEnvId() !== null && current() === null && !loading() && error() === null}>
         <CardContent class="py-8">
           <Empty>
             <EmptyHeader>
