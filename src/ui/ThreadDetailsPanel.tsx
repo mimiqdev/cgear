@@ -285,6 +285,28 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
     if (!open()) customizing.set(false);
   });
 
+  // --- Base active entities ---
+  const store = computed(() => registry.activeStore());
+  const activeEnvironment = computed(() => {
+    const envId = registry.activeEnvironmentId();
+    if (envId === null) return null;
+    return registry.environments().find((env) => env.environmentId === envId) ?? null;
+  });
+  const detail = computed(() => {
+    const s = store();
+    const tid = registry.activeThreadId();
+    if (!s || !tid) return null;
+    return s.getThreadDetail(tid);
+  });
+  const activeThread = computed(() => {
+    const s = store();
+    const tid = registry.activeThreadId();
+    if (!s || !tid) return null;
+    const d = detail();
+    if (d && d.thread.id === tid) return d.thread;
+    return s.threads().find((t) => t.id === tid) ?? null;
+  });
+
   const canCompactContext = computed(() => {
     const t = activeThread();
     if (!t) return false;
@@ -316,28 +338,6 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
       compacting.set(false);
     }
   };
-
-  // --- Base active entities ---
-  const store = computed(() => registry.activeStore());
-  const activeEnvironment = computed(() => {
-    const envId = registry.activeEnvironmentId();
-    if (envId === null) return null;
-    return registry.environments().find((env) => env.environmentId === envId) ?? null;
-  });
-  const detail = computed(() => {
-    const s = store();
-    const tid = registry.activeThreadId();
-    if (!s || !tid) return null;
-    return s.getThreadDetail(tid);
-  });
-  const activeThread = computed(() => {
-    const s = store();
-    const tid = registry.activeThreadId();
-    if (!s || !tid) return null;
-    const d = detail();
-    if (d && d.thread.id === tid) return d.thread;
-    return s.threads().find((t) => t.id === tid) ?? null;
-  });
   const activeProject = computed(() => {
     const s = store();
     const projectId = activeThread()?.projectId ?? registry.activeProjectId();
