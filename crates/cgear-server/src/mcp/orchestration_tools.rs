@@ -116,6 +116,25 @@ pub(super) fn definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "cgear_thread_fork",
+            "description": "Fork a thread into a new thread in the same project, cloning completed runs and turn items up to `upToRunId` (defaults to the latest completed run) with a fresh provider session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "threadId": { "type": "string", "description": "Source thread ID (defaults to this thread)." },
+                    "upToRunId": { "type": "string", "description": "Optional run ID boundary (inclusive)." },
+                    "sourceRunId": { "type": "string", "description": "Alias for upToRunId." },
+                    "title": { "type": "string", "description": "Optional title for the forked thread." },
+                    "workspaceMode": { "type": "string", "enum": ["shared", "worktree"], "description": "Optional workspace mode override; inherits source workspace when omitted." }
+                },
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Fork a thread",
+                "destructiveHint": true
+            }
+        }),
+        json!({
             "name": "cgear_thread_handoff",
             "description": "Hand off a thread to a linked peer environment using the server handoff transfer protocol. Optionally send a `continuationPrompt` once adopted on the remote peer.",
             "inputSchema": {
@@ -667,6 +686,41 @@ impl OrchestratorMcpService {
             "modelSelection": updated.model_selection,
             "runtimeMode": updated.runtime_mode,
             "interactionMode": updated.interaction_mode,
+        }))
+    }
+
+    pub(super) async fn cgear_thread_fork(&self, args: &Value) -> Result<Value, McpToolError> {
+        let source_thread_id = optional_str(args, &["threadId", "thread_id"])?
+            .map(ThreadId::new)
+            .unwrap_or_else(|| self.scope.parent_thread_id.clone());
+        let up_to_run_id =
+            optional_str(args, &["upToRunId", "up_to_run_id", "sourceRunId", "source_run_id"])?
+                .map(RunId::new);
+        let title = optional_str(args, &["title"])?;
+        let workspace_mode = match optional_str(args, &["workspaceMode", "workspace_mode"])? {
+            Some(raw) => match raw.trim() {
+                "shared" => Some(WorkspaceMode::Shared),
+                "worktree" => Some(WorkspaceMode::Worktree),
+                other => {
+                    return Err(McpToolError::invalid(format!(
+                        "Invalid workspaceMode `{other}`; expected `shared` or `worktree`."
+                    )));
+                }
+            },
+            None => None,
+        };
+
+        self.ensure_thread_accessible(&source_thread_id)?;
+
+        let forked = self
+            .orchestrator
+            .fork_thread(source_thread_id.clone(), up_to_run_id, title, workspace_mode)
+            .await
+            .map_err(|e| McpToolError::new("thread_fork_rejected", e.to_string()))?;
+        Ok(json!({
+            "sourceThreadId": source_thread_id,
+            "threadId": forked.thread_id,
+            "thread": forked.thread,
         }))
     }
 

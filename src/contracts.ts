@@ -1108,6 +1108,17 @@ export interface CloneProjectResponse {
   branch?: string;
 }
 
+export interface ForkThreadRequest {
+  upToRunId?: RunId;
+  title?: string;
+  workspaceMode?: WorkspaceMode;
+}
+
+export interface ForkThreadResponse {
+  threadId: ThreadId;
+  thread: ThreadShell;
+}
+
 export interface CreateProjectFromThreadRequest {
   title?: string;
 }
@@ -1155,6 +1166,8 @@ export interface ThreadShell {
   runtimeMode: RuntimeMode;
   interactionMode: InteractionMode;
   lineage: ThreadLineage;
+  forkedFromThreadId?: ThreadId | null;
+  forkedFromRunId?: RunId | null;
   status: ThreadStatus;
   activeRunId: RunId | null;
   latestRunId: RunId | null;

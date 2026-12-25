@@ -25,6 +25,7 @@ import {
   FieldLabel,
   Select,
   Textarea,
+  toast,
 } from "nsh-shadcn";
 
 import type {
@@ -1027,8 +1028,11 @@ export function ChatHeader(props: ChatHeaderProps) {
     actionBusy.set("fork");
     try {
       await props.registry.forkThread(environmentId, thread.id);
+      toast.success("Forked thread created");
     } catch (forkError) {
-      actionError.set(describeError(forkError));
+      const message = describeError(forkError);
+      actionError.set(message);
+      toast.error(message);
     } finally {
       actionBusy.set(null);
     }

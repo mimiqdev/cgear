@@ -359,6 +359,10 @@ pub struct ThreadShell {
     pub runtime_mode: RuntimeMode,
     pub interaction_mode: InteractionMode,
     pub lineage: ThreadLineage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from_thread_id: Option<ThreadId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from_run_id: Option<RunId>,
     pub status: ThreadStatus,
     pub active_run_id: Option<RunId>,
     pub latest_run_id: Option<RunId>,
@@ -1424,6 +1428,24 @@ pub struct CreateProjectFromThreadRequest {
 #[serde(rename_all = "camelCase")]
 pub struct CreateProjectFromThreadResponse {
     pub project: ProjectShell,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkThreadRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up_to_run_id: Option<RunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_mode: Option<WorkspaceMode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkThreadResponse {
+    pub thread_id: ThreadId,
+    pub thread: ThreadShell,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

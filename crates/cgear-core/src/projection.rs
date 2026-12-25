@@ -386,7 +386,7 @@ impl ProjectionStore {
                     workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
                     queue_held, limit_recovery_json, settled_override, settled_at, unsettled_at,
                     snoozed_until, last_visited_at, unread_override, tags_json, group_json, side_chat,
-                    side_chat_context_thread_id
+                    side_chat_context_thread_id, forked_from_thread_id, forked_from_run_id
              FROM threads LEFT JOIN thread_settlements ON thread_settlements.thread_id = threads.id ORDER BY updated_at DESC"
         } else {
             "SELECT id, project_id, title, created_by, creation_source, provider_instance_id,
@@ -398,7 +398,7 @@ impl ProjectionStore {
                     workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
                     queue_held, limit_recovery_json, settled_override, settled_at, unsettled_at,
                     snoozed_until, last_visited_at, unread_override, tags_json, group_json, side_chat,
-                    side_chat_context_thread_id
+                    side_chat_context_thread_id, forked_from_thread_id, forked_from_run_id
              FROM threads LEFT JOIN thread_settlements ON thread_settlements.thread_id = threads.id WHERE archived_at IS NULL ORDER BY updated_at DESC"
         };
         let mut stmt = conn.prepare(sql)?;
@@ -438,7 +438,7 @@ impl ProjectionStore {
                     workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
                     queue_held, limit_recovery_json, settled_override, settled_at, unsettled_at,
                     snoozed_until, last_visited_at, unread_override, tags_json, group_json, side_chat,
-                    side_chat_context_thread_id
+                    side_chat_context_thread_id, forked_from_thread_id, forked_from_run_id
              FROM threads LEFT JOIN thread_settlements ON thread_settlements.thread_id = threads.id WHERE id = ?1",
                 [thread_id.as_str()],
                 map_thread_row,
@@ -463,7 +463,7 @@ impl ProjectionStore {
                     workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
                     queue_held, limit_recovery_json, settled_override, settled_at, unsettled_at,
                     snoozed_until, last_visited_at, unread_override, tags_json, group_json, side_chat,
-                    side_chat_context_thread_id
+                    side_chat_context_thread_id, forked_from_thread_id, forked_from_run_id
              FROM threads LEFT JOIN thread_settlements ON thread_settlements.thread_id = threads.id
              WHERE limit_recovery_json IS NOT NULL
              ORDER BY updated_at ASC",
@@ -536,8 +536,8 @@ impl ProjectionStore {
                 workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
                 queue_held, limit_recovery_json,
                 snoozed_until, last_visited_at, unread_override, tags_json, group_json, side_chat,
-                side_chat_context_thread_id
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37)
+                side_chat_context_thread_id, forked_from_thread_id, forked_from_run_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 provider_instance_id = excluded.provider_instance_id,
@@ -567,7 +567,9 @@ impl ProjectionStore {
                 tags_json = excluded.tags_json,
                 group_json = excluded.group_json,
                 side_chat = excluded.side_chat,
-                side_chat_context_thread_id = excluded.side_chat_context_thread_id",
+                side_chat_context_thread_id = excluded.side_chat_context_thread_id,
+                forked_from_thread_id = excluded.forked_from_thread_id,
+                forked_from_run_id = excluded.forked_from_run_id",
             params![
                 thread.id.as_str(),
                 thread.project_id.as_str(),
@@ -610,6 +612,11 @@ impl ProjectionStore {
                     .side_chat_context_thread_id
                     .as_ref()
                     .map(ThreadId::as_str),
+                thread
+                    .forked_from_thread_id
+                    .as_ref()
+                    .map(ThreadId::as_str),
+                thread.forked_from_run_id.as_ref().map(RunId::as_str),
             ],
         )?;
         if thread.settled_at.is_none() || thread.archived_at.is_some() {
@@ -3244,6 +3251,8 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadShell> {
         .map_err(|e| from_sql_err(e.into()))?;
     let side_chat = row.get::<_, i64>(38)? != 0;
     let side_chat_context_thread_id = row.get::<_, Option<String>>(39)?.map(ThreadId::new);
+    let forked_from_thread_id = row.get::<_, Option<String>>(40)?.map(ThreadId::new);
+    let forked_from_run_id = row.get::<_, Option<String>>(41)?.map(RunId::new);
 
     Ok(ThreadShell {
         id: ThreadId::new(row.get::<_, String>(0)?),
@@ -3261,6 +3270,8 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadShell> {
             root_thread_id: ThreadId::new(root_thread_id),
             side_chat_context_thread_id,
         },
+        forked_from_thread_id,
+        forked_from_run_id,
         status,
         active_run_id: active_run_id.map(RunId::new),
         latest_run_id: latest_run_id.map(RunId::new),

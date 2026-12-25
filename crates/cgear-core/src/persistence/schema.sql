@@ -33,6 +33,8 @@ CREATE TABLE IF NOT EXISTS threads (
     parent_thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
     relationship_to_parent TEXT CHECK (relationship_to_parent IS NULL OR relationship_to_parent IN ('fork', 'subagent')),
     root_thread_id TEXT NOT NULL,
+    forked_from_thread_id TEXT,
+    forked_from_run_id TEXT,
     status TEXT NOT NULL CHECK (status IN ('idle', 'running', 'waiting_approval', 'error', 'interrupted')),
     active_run_id TEXT,
     latest_run_id TEXT,

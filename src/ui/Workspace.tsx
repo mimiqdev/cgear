@@ -1520,6 +1520,7 @@ export function Workspace(props: WorkspaceProps) {
                   plainQuote.set(quote);
                 }}
                 citationEditorOpen={citationEditorOpen()}
+                modalOpen={isAnyDialogOpen()}
                 onQuoteCitation={addActiveCitation}
                 onAskInSideChat={
                   sideChatAvailable()
