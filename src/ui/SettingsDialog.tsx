@@ -96,6 +96,7 @@ import { KeybindingsSettings } from "./KeybindingsSettings";
 import type { KeybindingsStore } from "./keybindings";
 import { copyTextToClipboard } from "./commandPaletteLogic";
 import { ConnectionDiagnostics } from "./ConnectionDiagnostics";
+import { HostResourcesCard } from "./HostResourcesCard";
 import { ImportSessionsDialog } from "./ImportSessionsDialog";
 import { LocalServerSettingsCard } from "./LocalServerSettingsCard";
 import { DesktopUpdatesCard } from "./DesktopUpdatesCard";
@@ -4237,6 +4238,18 @@ export function SettingsDialog(props: SettingsDialogProps) {
                     registry={props.registry}
                     environmentId={activeEnvironmentId()}
                     onOpenPairing={props.onOpenPairing ? openPairing : undefined}
+                  />
+                </TargetAnchor>
+
+                <TargetAnchor
+                  id="host-resources"
+                  highlighted={highlightedTargetId() === "host-resources"}
+                  onTargetRef={registerTargetRef}
+                >
+                  <HostResourcesCard
+                    registry={props.registry}
+                    environmentId={activeEnvironmentId()}
+                    open={props.open && section() === "diagnostics"}
                   />
                 </TargetAnchor>
               </View>

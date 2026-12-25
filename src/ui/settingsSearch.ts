@@ -63,7 +63,8 @@ export type SettingsTargetId =
   | "storage-overview"
   | "usage-dashboard"
   | "keybindings-reference"
-  | "server-diagnostics";
+  | "server-diagnostics"
+  | "host-resources";
 
 export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsSection, string>> = {
   general: "General",
@@ -495,6 +496,17 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     requiresEnvironment: true,
     secondary: true,
     terms: ["diagnostics", "status", "connection", "protocol version", "server version", "host", "port", "check session", "retry connection", "credential", "redacted report"],
+  },
+  {
+    id: "host-resources",
+    title: "Host resources & pressure",
+    description: "Monitor live CPU, memory, disk usage, load average and pressure warnings",
+    section: "diagnostics",
+    targetId: "host-resources",
+    scope: "reference",
+    requiresEnvironment: true,
+    secondary: true,
+    terms: ["host", "resources", "telemetry", "cpu", "memory", "ram", "disk", "load", "pressure", "warning"],
   },
 ];
 

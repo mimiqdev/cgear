@@ -48,6 +48,7 @@ import type {
   GitStackedActionResult,
   GitStatusSnapshot,
   HandoffId,
+  HostResourcesResponse,
   IgnoredFilesResult,
   ImportAgentSessionsRequest,
   ImportAgentSessionsResponse,
@@ -181,6 +182,7 @@ import {
   fetchPullRequestCiLogs as fetchPullRequestCiLogsHttp,
   fetchScheduledTasks as fetchScheduledTasksHttp,
   fetchServerSettings as fetchServerSettingsHttp,
+  fetchHostResources as fetchHostResourcesHttp,
   fetchUsageSummary as fetchUsageSummaryHttp,
   getStorageSummary as getStorageSummaryHttp,
   runStorageCleanup as runStorageCleanupHttp,
@@ -3444,6 +3446,18 @@ export class ClientRegistry {
       buildHttpBaseUrl(targetOf(connection.saved)),
       connection.saved.token,
       query,
+    );
+  }
+
+  async getHostResources(
+    environmentId: EnvironmentId,
+    options?: { signal?: AbortSignal },
+  ): Promise<HostResourcesResponse> {
+    const connection = this.requireConnection(environmentId);
+    return fetchHostResourcesHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      options,
     );
   }
 

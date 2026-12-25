@@ -66,6 +66,7 @@ pub struct AppState {
     pub preview_browser: crate::preview_browser::PreviewBrowserManager,
     pub secret_requests: crate::secret_requests::SecretRequestManager,
     pub pr_watcher: PrWatcher,
+    pub resource_telemetry: Arc<std::sync::RwLock<crate::resource_telemetry::ResourceTelemetryStore>>,
     pub(crate) keep_awake_notify: Arc<tokio::sync::Notify>,
     pub(crate) tailscale_cache: crate::exposure::TailscaleCache,
     pub(crate) git_progress: tokio::sync::broadcast::Sender<(SessionId, WsServerFrame)>,
@@ -196,6 +197,9 @@ impl AppState {
             preview_browser,
             secret_requests,
             pr_watcher: PrWatcher::new(),
+            resource_telemetry: Arc::new(std::sync::RwLock::new(
+                crate::resource_telemetry::ResourceTelemetryStore::new(),
+            )),
             keep_awake_notify: Arc::new(tokio::sync::Notify::new()),
             tailscale_cache: crate::exposure::TailscaleCache::new(),
             git_progress: tokio::sync::broadcast::channel(128).0,
@@ -255,6 +259,12 @@ impl AppState {
             .parent()
             .unwrap_or(&self.worktrees_root)
             .join("projects")
+    }
+
+    pub fn telemetry_data_dir(&self) -> PathBuf {
+        self.state_dir
+            .clone()
+            .unwrap_or_else(|| self.worktrees_root.clone())
     }
 
     pub(crate) fn db(&self) -> std::sync::MutexGuard<'_, cgear_core::Database> {
@@ -2141,6 +2151,10 @@ fn build_inner_router(state: AppState) -> Router {
             post(settings_api::post_provider_refresh),
         )
         .route("/api/usage/summary", get(settings_api::get_usage_summary))
+        .route(
+            "/api/host/resources",
+            get(crate::resource_telemetry::get_host_resources),
+        )
         .route(
             "/api/storage/summary",
             get(crate::storage_cleanup::get_storage_summary),

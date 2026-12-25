@@ -58,6 +58,7 @@ import type {
   GitStatusSnapshot,
   HandoffId,
   HandoffWorkspaceSummary,
+  HostResourcesResponse,
   IgnoredFilesResult,
   ImportAgentSessionsRequest,
   ImportAgentSessionsResponse,
@@ -2535,6 +2536,18 @@ export async function fetchUsageSummary(
     getInit(token),
   );
   return expectRecord<UsageSummaryResponse>(payload, "usage summary");
+}
+
+export async function fetchHostResources(
+  baseUrl: string,
+  token: string,
+  options?: { signal?: AbortSignal },
+): Promise<HostResourcesResponse> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, "/api/host/resources"),
+    getInit(token, options?.signal),
+  );
+  return expectRecord<HostResourcesResponse>(payload, "host resources");
 }
 
 export async function getStorageSummary(
