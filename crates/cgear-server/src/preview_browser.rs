@@ -152,6 +152,15 @@ pub enum ClickTarget {
 }
 
 #[derive(Debug, Clone)]
+pub struct HtmlRenderOutput {
+    pub png_bytes: Vec<u8>,
+    pub width: u32,
+    pub content_height: u32,
+    pub captured_height: u32,
+    pub console_messages: Vec<PreviewConsoleEntry>,
+}
+
+#[derive(Debug, Clone)]
 pub struct PreviewError {
     pub code: &'static str,
     pub message: String,
@@ -1144,6 +1153,242 @@ impl PreviewBrowserManager {
             "cleared": clear,
         }))
     }
+
+    /// Renders self-contained HTML to a PNG screenshot in a disposable headless Chromium tab.
+    /// Blocks all external network requests via CDP `Fetch.enable` / `Fetch.failRequest`
+    /// (allowing only `data:`, `blob:`, and `about:blank`).
+    pub async fn render_html_to_png(
+        &self,
+        html: &str,
+        width: u32,
+        height: Option<u32>,
+    ) -> Result<HtmlRenderOutput, PreviewError> {
+        let clamped_width = width.clamp(240, 1600);
+        let initial_height = height.unwrap_or(800).clamp(80, 4000);
+
+        let mut guard = self.inner.process.lock().await;
+        let proc = self.ensure_process_locked(&mut guard).await?;
+        proc.touch();
+
+        let created = proc
+            .cdp
+            .send(
+                None,
+                "Target.createTarget",
+                json!({ "url": "about:blank" }),
+                CDP_TIMEOUT,
+            )
+            .await
+            .map_err(PreviewError::cdp)?;
+        let target_id = created
+            .get("targetId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| PreviewError::cdp("Target.createTarget missing targetId."))?
+            .to_owned();
+
+        let attached = proc
+            .cdp
+            .send(
+                None,
+                "Target.attachToTarget",
+                json!({ "targetId": target_id, "flatten": true }),
+                CDP_TIMEOUT,
+            )
+            .await
+            .map_err(PreviewError::cdp);
+        let session_id = match attached {
+            Ok(val) => match val.get("sessionId").and_then(Value::as_str) {
+                Some(s) => s.to_owned(),
+                None => {
+                    let _ = proc
+                        .cdp
+                        .send(
+                            None,
+                            "Target.closeTarget",
+                            json!({ "targetId": target_id }),
+                            Duration::from_secs(3),
+                        )
+                        .await;
+                    return Err(PreviewError::cdp("Target.attachToTarget missing sessionId."));
+                }
+            },
+            Err(err) => {
+                let _ = proc
+                    .cdp
+                    .send(
+                        None,
+                        "Target.closeTarget",
+                        json!({ "targetId": target_id }),
+                        Duration::from_secs(3),
+                    )
+                    .await;
+                return Err(err);
+            }
+        };
+
+        let events = proc.cdp.register_session(&session_id).await;
+        events.lock().await.block_network = true;
+
+        let result = render_html_in_session(
+            &proc.cdp,
+            &session_id,
+            &events,
+            html,
+            clamped_width,
+            initial_height,
+            height,
+        )
+        .await;
+
+        proc.cdp.unregister_session(&session_id).await;
+        let _ = proc
+            .cdp
+            .send(
+                None,
+                "Target.closeTarget",
+                json!({ "targetId": target_id }),
+                Duration::from_secs(3),
+            )
+            .await;
+        proc.touch();
+        result
+    }
+}
+
+async fn render_html_in_session(
+    cdp: &Arc<CdpClient>,
+    session_id: &str,
+    events: &Arc<Mutex<SessionEventState>>,
+    html: &str,
+    width: u32,
+    initial_height: u32,
+    explicit_height: Option<u32>,
+) -> Result<HtmlRenderOutput, PreviewError> {
+    for domain in ["Page.enable", "Runtime.enable", "Log.enable"] {
+        cdp.send(Some(session_id), domain, json!({}), CDP_TIMEOUT)
+            .await
+            .map_err(PreviewError::cdp)?;
+    }
+    cdp.send(
+        Some(session_id),
+        "Fetch.enable",
+        json!({
+            "patterns": [{ "urlPattern": "*", "requestStage": "Request" }]
+        }),
+        CDP_TIMEOUT,
+    )
+    .await
+    .map_err(PreviewError::cdp)?;
+
+    apply_viewport(
+        cdp,
+        session_id,
+        &PreviewViewport {
+            width,
+            height: initial_height,
+        },
+    )
+    .await?;
+
+    let frame_tree = cdp
+        .send(Some(session_id), "Page.getFrameTree", json!({}), CDP_TIMEOUT)
+        .await
+        .map_err(PreviewError::cdp)?;
+    let frame_id = frame_tree
+        .pointer("/frameTree/frame/id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| PreviewError::cdp("Page.getFrameTree missing main frame id."))?
+        .to_owned();
+
+    cdp.send(
+        Some(session_id),
+        "Page.setDocumentContent",
+        json!({
+            "frameId": frame_id,
+            "html": html,
+        }),
+        CDP_TIMEOUT,
+    )
+    .await
+    .map_err(PreviewError::cdp)?;
+
+    let _ = eval_json(
+        cdp,
+        session_id,
+        "document.fonts.ready.then(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true)))))",
+    )
+    .await;
+
+    let measured = eval_json(
+        cdp,
+        session_id,
+        "(() => { const root = document.documentElement; if (!root) return 0; const box = root.getBoundingClientRect().height || 0; return Math.ceil(root.scrollHeight > root.clientHeight ? root.scrollHeight : box); })()",
+    )
+    .await
+    .ok()
+    .and_then(|v| v.as_f64())
+    .unwrap_or(initial_height as f64);
+
+    let content_height = (measured.round() as u32).clamp(80, 4000);
+    let captured_height = explicit_height.unwrap_or(content_height).clamp(80, 4000);
+
+    if captured_height != initial_height {
+        apply_viewport(
+            cdp,
+            session_id,
+            &PreviewViewport {
+                width,
+                height: captured_height,
+            },
+        )
+        .await?;
+    }
+
+    let shot = cdp
+        .send(
+            Some(session_id),
+            "Page.captureScreenshot",
+            json!({
+                "format": "png",
+                "captureBeyondViewport": false,
+                "clip": {
+                    "x": 0,
+                    "y": 0,
+                    "width": width,
+                    "height": captured_height,
+                    "scale": 1,
+                }
+            }),
+            CDP_TIMEOUT,
+        )
+        .await
+        .map_err(PreviewError::cdp)?;
+
+    let data_b64 = shot
+        .get("data")
+        .and_then(Value::as_str)
+        .ok_or_else(|| PreviewError::cdp("CDP screenshot response did not include `data`."))?;
+    let png_bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_b64)
+        .map_err(|err| PreviewError::cdp(format!("Failed to decode screenshot PNG: {err}")))?;
+
+    let (png_w, png_h) = parse_png_dimensions(&png_bytes).unwrap_or((width, captured_height));
+    let console_messages: Vec<PreviewConsoleEntry> = events
+        .lock()
+        .await
+        .console
+        .iter()
+        .take(20)
+        .cloned()
+        .collect();
+
+    Ok(HtmlRenderOutput {
+        png_bytes,
+        width: png_w,
+        content_height,
+        captured_height: png_h,
+        console_messages,
+    })
 }
 
 fn is_running_as_root() -> bool {

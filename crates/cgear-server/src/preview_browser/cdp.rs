@@ -35,6 +35,7 @@ pub struct SessionEventState {
     pub load_seq: u64,
     pub loading: bool,
     pub destroyed: bool,
+    pub block_network: bool,
     pub load_notify: Arc<Notify>,
 }
 
@@ -61,8 +62,8 @@ type WsSink = futures_util::stream::SplitSink<
 >;
 
 pub struct CdpClient {
-    writer: Mutex<WsSink>,
-    next_id: AtomicU64,
+    writer: Arc<Mutex<WsSink>>,
+    next_id: Arc<AtomicU64>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
     sessions: Arc<Mutex<HashMap<String, Arc<Mutex<SessionEventState>>>>>,
     reader_task: Mutex<Option<JoinHandle<()>>>,
@@ -74,11 +75,15 @@ impl CdpClient {
             .await
             .map_err(|err| format!("Failed to connect to Chromium DevTools WS `{ws_url}`: {err}"))?;
         let (writer, mut reader) = ws_stream.split();
+        let writer = Arc::new(Mutex::new(writer));
+        let next_id = Arc::new(AtomicU64::new(1));
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let sessions: Arc<Mutex<HashMap<String, Arc<Mutex<SessionEventState>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
+        let writer_bg = Arc::clone(&writer);
+        let next_id_bg = Arc::clone(&next_id);
         let pending_bg = Arc::clone(&pending);
         let sessions_bg = Arc::clone(&sessions);
         let reader_task = tokio::spawn(async move {
@@ -113,7 +118,7 @@ impl CdpClient {
                     continue;
                 }
                 if let Some(method) = value.get("method").and_then(Value::as_str) {
-                    handle_cdp_event(&sessions_bg, method, &value).await;
+                    handle_cdp_event(&writer_bg, &next_id_bg, &sessions_bg, method, &value).await;
                 }
             }
             // Fail all inflight commands if WS disconnects.
@@ -130,8 +135,8 @@ impl CdpClient {
         });
 
         Ok(Arc::new(Self {
-            writer: Mutex::new(writer),
-            next_id: AtomicU64::new(1),
+            writer,
+            next_id,
             pending,
             sessions,
             reader_task: Mutex::new(Some(reader_task)),
@@ -201,6 +206,8 @@ impl CdpClient {
 }
 
 async fn handle_cdp_event(
+    writer: &Arc<Mutex<WsSink>>,
+    next_id: &Arc<AtomicU64>,
     sessions: &Arc<Mutex<HashMap<String, Arc<Mutex<SessionEventState>>>>>,
     method: &str,
     msg: &Value,
@@ -304,6 +311,57 @@ async fn handle_cdp_event(
                 url,
                 line_number,
                 timestamp_ms: now_ms,
+            });
+        }
+        "Fetch.requestPaused" => {
+            let block_network = state.lock().await.block_network;
+            if !block_network {
+                return;
+            }
+            let Some(request_id) = params.get("requestId").and_then(Value::as_str) else {
+                return;
+            };
+            let url = params
+                .pointer("/request/url")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let allowed = url.starts_with("data:")
+                || url.starts_with("blob:")
+                || url == "about:blank";
+            let (reply_method, reply_params) = if allowed {
+                (
+                    "Fetch.continueRequest",
+                    json!({ "requestId": request_id }),
+                )
+            } else {
+                state.lock().await.push_console(PreviewConsoleEntry {
+                    level: "warning".to_owned(),
+                    source: "network".to_owned(),
+                    text: format!("Blocked external request during isolated HTML render: {}", truncate_text(url, 240)),
+                    url: (!url.is_empty()).then(|| truncate_text(url, 240)),
+                    line_number: None,
+                    timestamp_ms: now_ms,
+                });
+                (
+                    "Fetch.failRequest",
+                    json!({
+                        "requestId": request_id,
+                        "errorReason": "BlockedByClient",
+                    }),
+                )
+            };
+            let id = next_id.fetch_add(1, Ordering::Relaxed);
+            let payload = json!({
+                "id": id,
+                "method": reply_method,
+                "sessionId": sid,
+                "params": reply_params,
+            })
+            .to_string();
+            let writer_clone = Arc::clone(writer);
+            tokio::spawn(async move {
+                let mut w = writer_clone.lock().await;
+                let _ = w.send(Message::Text(payload.into())).await;
             });
         }
         "Log.entryAdded" => {
