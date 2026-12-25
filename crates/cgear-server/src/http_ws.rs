@@ -1908,6 +1908,14 @@ fn build_inner_router(state: AppState) -> Router {
             get(workspace_api::get_project_pull_request),
         )
         .route(
+            "/api/pull-requests",
+            get(crate::inbox_api::get_global_pull_requests),
+        )
+        .route(
+            "/api/issues",
+            get(crate::inbox_api::get_global_issues),
+        )
+        .route(
             "/api/projects/{project_id}/issues",
             get(workspace_api::get_project_issues),
         )
@@ -1959,7 +1967,8 @@ fn build_inner_router(state: AppState) -> Router {
         )
         .route(
             "/api/threads/{thread_id}/pull-requests",
-            get(workspace_api::get_thread_pull_requests),
+            get(workspace_api::get_thread_pull_requests)
+                .post(crate::inbox_api::post_thread_pull_request_link),
         )
         .route(
             "/api/threads/{thread_id}/pull-request",

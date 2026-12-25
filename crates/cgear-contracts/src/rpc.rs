@@ -3,12 +3,14 @@ use serde_json::Value;
 
 use crate::ids::{EnvironmentId, IsoDateTime, ProjectId, ProviderInstanceId, SessionId, ThreadId, TurnItemId};
 use crate::orchestration::{
-    CommandReceipt, OrchestrationCommand, ShellStreamMessage, ThreadStreamMessage,
+    CommandReceipt, OrchestrationCommand, ShellStreamMessage, ThreadStatus, ThreadStreamMessage,
 };
 use crate::peer::PeerLinkId;
 use crate::permissions::RuntimeMode;
 use crate::provider::ProviderInstanceDescriptor;
-use crate::workspace::TerminalId;
+use crate::workspace::{
+    CiCheckStatus, ForgeKind, IssueState, PullRequestReviewState, PullRequestState, TerminalId,
+};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -663,4 +665,143 @@ pub struct StorageCleanupReport {
     pub skipped_count: u64,
     pub entries: Vec<StorageCleanupEntry>,
     pub summary_after: StorageSummaryResponse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxLinkedThread {
+    pub thread_id: ThreadId,
+    pub title: String,
+    pub status: ThreadStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxProjectError {
+    pub project_id: ProjectId,
+    pub project_title: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GlobalPullRequestListState {
+    #[default]
+    Open,
+    Closed,
+    Merged,
+    All,
+}
+
+impl GlobalPullRequestListState {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "open" => Some(Self::Open),
+            "closed" => Some(Self::Closed),
+            "merged" => Some(Self::Merged),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Closed => "closed",
+            Self::Merged => "merged",
+            Self::All => "all",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalPullRequestEntry {
+    pub project_id: ProjectId,
+    pub project_title: String,
+    pub forge: ForgeKind,
+    pub host: String,
+    pub repository: String,
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    pub state: PullRequestState,
+    pub head_branch: String,
+    pub base_branch: String,
+    pub review_state: PullRequestReviewState,
+    pub ci_status: CiCheckStatus,
+    #[serde(default)]
+    pub checks_passed: u32,
+    #[serde(default)]
+    pub checks_failed: u32,
+    #[serde(default)]
+    pub checks_pending: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additions: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletions: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_files: Option<u32>,
+    #[serde(default)]
+    pub linked_threads: Vec<InboxLinkedThread>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalPullRequestListResponse {
+    pub pull_requests: Vec<GlobalPullRequestEntry>,
+    #[serde(default)]
+    pub errors: Vec<InboxProjectError>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalIssueEntry {
+    pub project_id: ProjectId,
+    pub project_title: String,
+    pub forge: ForgeKind,
+    pub host: String,
+    pub repository: String,
+    pub number: u64,
+    pub url: String,
+    pub display_key: String,
+    pub title: String,
+    pub state: IssueState,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub assignees: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    pub updated_at: IsoDateTime,
+    pub comment_count: u32,
+    #[serde(default)]
+    pub linked_threads: Vec<InboxLinkedThread>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalIssueListResponse {
+    pub issues: Vec<GlobalIssueEntry>,
+    #[serde(default)]
+    pub errors: Vec<InboxProjectError>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkPullRequestRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }

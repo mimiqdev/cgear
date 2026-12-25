@@ -599,6 +599,83 @@ export interface LinkIssueRequest {
   host?: string;
 }
 
+export interface InboxLinkedThread {
+  threadId: ThreadId;
+  title: string;
+  status: ThreadStatus;
+}
+
+export interface InboxProjectError {
+  projectId: ProjectId;
+  projectTitle: string;
+  message: string;
+}
+
+export type GlobalPullRequestListState = "open" | "closed" | "merged" | "all";
+
+export interface GlobalPullRequestEntry {
+  projectId: ProjectId;
+  projectTitle: string;
+  forge: ForgeKind;
+  host: string;
+  repository: string;
+  number: number;
+  title: string;
+  url: string;
+  state: PullRequestState;
+  headBranch: string;
+  baseBranch: string;
+  reviewState: PullRequestReviewState;
+  ciStatus: CiCheckStatus;
+  checksPassed: number;
+  checksFailed: number;
+  checksPending: number;
+  author?: string;
+  updatedAt?: string;
+  additions?: number;
+  deletions?: number;
+  changedFiles?: number;
+  linkedThreads: InboxLinkedThread[];
+}
+
+export interface GlobalPullRequestListResponse {
+  pullRequests: GlobalPullRequestEntry[];
+  errors: InboxProjectError[];
+  truncated: boolean;
+}
+
+export interface GlobalIssueEntry {
+  projectId: ProjectId;
+  projectTitle: string;
+  forge: ForgeKind;
+  host: string;
+  repository: string;
+  number: number;
+  url: string;
+  displayKey: string;
+  title: string;
+  state: IssueState;
+  labels: string[];
+  assignees: string[];
+  author?: string;
+  updatedAt: IsoDateTime;
+  commentCount: number;
+  linkedThreads: InboxLinkedThread[];
+}
+
+export interface GlobalIssueListResponse {
+  issues: GlobalIssueEntry[];
+  errors: InboxProjectError[];
+  truncated: boolean;
+}
+
+export interface LinkPullRequestRequest {
+  url?: string;
+  repository?: string;
+  number?: number;
+  host?: string;
+}
+
 export interface PullRequestCreateRequest {
   title: string;
   body?: string;

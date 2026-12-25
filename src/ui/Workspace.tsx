@@ -59,7 +59,9 @@ import { PairingDialog } from "./PairingDialog";
 import { RightPanel, type RequestedPullRequest } from "./RightPanel";
 import type { RequestedIssueTarget } from "./IssueDetailPanel";
 import { SettingsDialog } from "./SettingsDialog";
-import { Sidebar } from "./Sidebar";
+import { IssuesPage } from "./IssuesPage";
+import { PullRequestsPage } from "./PullRequestsPage";
+import { Sidebar, type SidebarMainPage } from "./Sidebar";
 import {
   formatAssistantCitationsForPrompt,
   type AssistantCitation,
@@ -144,6 +146,7 @@ export function Workspace(props: WorkspaceProps) {
   const activeKeybindings = props.keybindings ?? defaultKeybindingsStore;
   const closedViews = createClosedPanelViews(storage);
   const requestedView = signal<ClosedPanelView | null>(null);
+  const activeMainPage = signal<SidebarMainPage>("chat");
   effect(() => onEnvironmentForgotten(id => closedViews.forgetEnvironment(id)));
   const panelSessionCache = createRightPanelSessionCache(storage);
 
@@ -1342,11 +1345,14 @@ export function Workspace(props: WorkspaceProps) {
                 onOpenCommandPalette={openCommandPaletteDialog}
                 onOpenSettings={openGeneralSettings}
                 onOpenProjectSettings={openProjectSettings}
+                activePage={activeMainPage}
+                onOpenPage={(page) => activeMainPage.set(page)}
                 openAddProjectSignal={openAddProjectCounter}
                 onCollapseSidebar={() => setSidebarOpen(false)}
                 onResetSidebarWidth={resetSidebarWidth}
                 titleBarLeftInset={titleBarInsets().sidebarLeftInset}
                 onOpenSideChat={({ environmentId, parentThreadId, threadId }) => {
+                  activeMainPage.set("chat");
                   const parent = findThreadShell(environmentId, parentThreadId);
                   if (parent !== null) {
                     registry.selectEnvironmentProjectThread(environmentId, parent.projectId, parent.id);
@@ -1385,6 +1391,43 @@ export function Workspace(props: WorkspaceProps) {
               </View>
             </If>
 
+            <If when={activeMainPage() === "pull-requests"}>
+              <PullRequestsPage
+                registry={registry}
+                titleBarLeftInset={
+                  titleBarInsets().headerLeftInset > 0
+                    ? titleBarInsets().headerLeftInset + (!sidebarOpen() ? 36 : 0)
+                    : !sidebarOpen()
+                      ? 44
+                      : 0
+                }
+                titleBarRightInset={titleBarInsets().headerRightInset}
+                onOpenThread={(envId, projId, tid) => {
+                  registry.selectEnvironmentProjectThread(envId, projId, tid);
+                  activeMainPage.set("chat");
+                }}
+              />
+            </If>
+
+            <If when={activeMainPage() === "issues"}>
+              <IssuesPage
+                registry={registry}
+                titleBarLeftInset={
+                  titleBarInsets().headerLeftInset > 0
+                    ? titleBarInsets().headerLeftInset + (!sidebarOpen() ? 36 : 0)
+                    : !sidebarOpen()
+                      ? 44
+                      : 0
+                }
+                titleBarRightInset={titleBarInsets().headerRightInset}
+                onOpenThread={(envId, projId, tid) => {
+                  registry.selectEnvironmentProjectThread(envId, projId, tid);
+                  activeMainPage.set("chat");
+                }}
+              />
+            </If>
+
+            <If when={activeMainPage() === "chat"}>
             <ChatHeader
               onOpenSubagent={openSubagentInInspector}
               onOpenPullRequest={openPullRequestInInspector}
@@ -1571,6 +1614,7 @@ export function Workspace(props: WorkspaceProps) {
                 onOpenPairing={openPairingDialog}
               />
             </If>
+            </If>
           </View>
         </ResizablePanel>
 
@@ -1693,11 +1737,17 @@ export function Workspace(props: WorkspaceProps) {
               onOpenCommandPalette={openCommandPaletteDialog}
               onOpenSettings={openGeneralSettings}
               onOpenProjectSettings={openProjectSettings}
+              activePage={activeMainPage}
+              onOpenPage={(page) => {
+                activeMainPage.set(page);
+                closeMobileSidebar(false);
+              }}
               openAddProjectSignal={openAddProjectCounter}
               onCollapseSidebar={() => closeMobileSidebar(true)}
               onResetSidebarWidth={resetSidebarWidth}
               titleBarLeftInset={expandedSidebarLeftInset()}
               onOpenSideChat={({ environmentId, parentThreadId, threadId }) => {
+                activeMainPage.set("chat");
                 closeMobileSidebar(false);
                 const parent = findThreadShell(environmentId, parentThreadId);
                 if (parent !== null) {

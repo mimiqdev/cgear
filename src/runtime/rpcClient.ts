@@ -56,6 +56,9 @@ import type {
   GitStackedActionRequest,
   GitStackedActionResult,
   GitStatusSnapshot,
+  GlobalIssueListResponse,
+  GlobalPullRequestListResponse,
+  GlobalPullRequestListState,
   HandoffId,
   HandoffWorkspaceSummary,
   HostResourcesResponse,
@@ -63,6 +66,7 @@ import type {
   ImportAgentSessionsRequest,
   ImportAgentSessionsResponse,
   IsoDateTime,
+  LinkPullRequestRequest,
   McpServerConfig,
   McpServerProbeResult,
   McpTransport,
@@ -1462,6 +1466,72 @@ export async function listProjectIssues(
     getInit(token, options?.signal),
   );
   return expectRecord<IssueListResponse>(payload, "project issues");
+}
+
+export async function listGlobalPullRequests(
+  baseUrl: string,
+  token: string,
+  options?: {
+    projectId?: ProjectId;
+    state?: GlobalPullRequestListState;
+    q?: string;
+    limit?: number;
+    signal?: AbortSignal;
+  },
+): Promise<GlobalPullRequestListResponse> {
+  const query = encodeQuery([
+    ["projectId", options?.projectId],
+    ["state", options?.state],
+    ["q", options?.q],
+    ["limit", options?.limit !== undefined ? String(options.limit) : undefined],
+  ]);
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, `/api/pull-requests${query}`),
+    getInit(token, options?.signal),
+  );
+  return expectRecord<GlobalPullRequestListResponse>(payload, "global pull requests");
+}
+
+export async function listGlobalIssues(
+  baseUrl: string,
+  token: string,
+  options?: {
+    projectId?: ProjectId;
+    state?: "open" | "closed" | "all";
+    q?: string;
+    limit?: number;
+    signal?: AbortSignal;
+  },
+): Promise<GlobalIssueListResponse> {
+  const query = encodeQuery([
+    ["projectId", options?.projectId],
+    ["state", options?.state],
+    ["q", options?.q],
+    ["limit", options?.limit !== undefined ? String(options.limit) : undefined],
+  ]);
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, `/api/issues${query}`),
+    getInit(token, options?.signal),
+  );
+  return expectRecord<GlobalIssueListResponse>(payload, "global issues");
+}
+
+export interface LinkThreadPullRequestResponse {
+  pullRequest: ThreadPullRequestLink;
+  alreadyLinked: boolean;
+}
+
+export async function linkThreadPullRequest(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  request: LinkPullRequestRequest,
+): Promise<LinkThreadPullRequestResponse> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/pull-requests"),
+    postJsonInit(token, request),
+  );
+  return expectRecord<LinkThreadPullRequestResponse>(payload, "link pull request");
 }
 
 export async function watchThreadPullRequest(

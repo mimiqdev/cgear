@@ -3,7 +3,8 @@ use cgear_contracts::{
     Actor, AggregateKind, ChatAttachment, CheckpointRecord, CheckpointStatus, CommandId,
     CommandReceipt, CommandReceiptStatus, CreationSource, DelegatedTaskId, DelegatedTaskRecord,
     DelegatedTaskWorkState, DelegatedWakePolicy, EffectLane, EnvironmentId, ForgeKind,
-    InteractionMode, IsoDateTime, IssueLinkSource, IssueState, LimitRecoveryState, LinkOrigin,
+    InboxLinkedThread, InteractionMode, IsoDateTime, IssueLinkSource, IssueState,
+    LimitRecoveryState, LinkOrigin,
     ModelSelection, OrchestrationEvent, OutboxEffect, ProjectId, ProjectShell, ProviderDriverKind,
     ProviderInstanceId, PullRequestInfo, PullRequestLinkSource, PullRequestState, RequestId, RunId,
     RunRecord, RunStatus, RuntimeMode, RuntimeRequest, SessionId, ThreadGroup, ThreadHandoffRecord,
@@ -2703,6 +2704,79 @@ impl ProjectionStore {
             }
         }
         Ok(())
+    }
+
+    /// Lists `(host, repository, number, InboxLinkedThread)` across all unarchived threads
+    /// with linked pull requests (excluding dismissed stack links).
+    pub fn list_all_thread_pull_request_links(
+        conn: &Connection,
+    ) -> Result<Vec<(String, String, u64, InboxLinkedThread)>> {
+        let mut stmt = conn.prepare(
+            "SELECT p.host, p.repository, p.number, t.id, t.title, t.status
+             FROM thread_pull_requests p
+             INNER JOIN threads t ON t.id = p.thread_id
+             WHERE p.source != 'stack-dismissed'
+               AND t.archived_at IS NULL
+             ORDER BY t.updated_at DESC, t.id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                let host: String = row.get(0)?;
+                let repository: String = row.get(1)?;
+                let number: i64 = row.get(2)?;
+                let thread_id = ThreadId::new(row.get::<_, String>(3)?);
+                let title: String = row.get(4)?;
+                let status: ThreadStatus =
+                    enum_from_str(&row.get::<_, String>(5)?).map_err(from_sql_err)?;
+                Ok((
+                    host,
+                    repository,
+                    number.max(0) as u64,
+                    InboxLinkedThread {
+                        thread_id,
+                        title,
+                        status,
+                    },
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Lists `(host, repository, number, InboxLinkedThread)` across all unarchived threads
+    /// with linked issues.
+    pub fn list_all_thread_issue_links(
+        conn: &Connection,
+    ) -> Result<Vec<(String, String, u64, InboxLinkedThread)>> {
+        let mut stmt = conn.prepare(
+            "SELECT i.host, i.repository, i.number, t.id, t.title, t.status
+             FROM thread_issues i
+             INNER JOIN threads t ON t.id = i.thread_id
+             WHERE t.archived_at IS NULL
+             ORDER BY t.updated_at DESC, t.id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                let host: String = row.get(0)?;
+                let repository: String = row.get(1)?;
+                let number: i64 = row.get(2)?;
+                let thread_id = ThreadId::new(row.get::<_, String>(3)?);
+                let title: String = row.get(4)?;
+                let status: ThreadStatus =
+                    enum_from_str(&row.get::<_, String>(5)?).map_err(from_sql_err)?;
+                Ok((
+                    host,
+                    repository,
+                    number.max(0) as u64,
+                    InboxLinkedThread {
+                        thread_id,
+                        title,
+                        status,
+                    },
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// Lists all active watched PRs belonging to unarchived, unsettled threads.

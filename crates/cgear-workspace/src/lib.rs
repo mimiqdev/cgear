@@ -47,8 +47,9 @@ pub use filesystem::{
     search_files_content, search_files_with_options, write_file,
 };
 pub use forge::{
-    DEFAULT_MAX_CI_LOG_BYTES, ForgeRemote, create_pull_request, current_branch,
-    detect_forge_remote, fetch_ci_logs, get_branch_pull_request, parse_forge_remote,
+    DEFAULT_MAX_CI_LOG_BYTES, DEFAULT_PR_LIST_LIMIT, ForgeRemote, MAX_PR_LIST_LIMIT,
+    create_pull_request, current_branch, detect_forge_remote, fetch_ci_logs,
+    get_branch_pull_request, list_pull_requests_with_details, parse_forge_remote,
     parse_github_pr_json, rerun_ci,
 };
 pub use pty::{PTY_RING_BUFFER_BYTES, PtyEvent, PtyManager};
