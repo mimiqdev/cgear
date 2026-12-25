@@ -1831,11 +1831,14 @@ struct IgnorePattern {
 }
 
 #[derive(Debug, Clone, Default)]
-struct IgnoreRules {
+pub(crate) struct IgnoreRules {
     patterns: Vec<IgnorePattern>,
 }
 
 impl IgnoreRules {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.patterns.is_empty()
+    }
     fn parse(contents: &str) -> Self {
         Self {
             patterns: contents.split('\n').filter_map(parse_ignore_line).collect(),
@@ -1864,17 +1867,27 @@ impl IgnoreRules {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IgnoreLayerKind {
+pub(crate) enum IgnoreLayerKind {
     IgnoreFile,
     GitIgnore,
     GitInfoExclude,
 }
 
 #[derive(Debug, Clone)]
-struct IgnoreLayer {
+pub(crate) struct IgnoreLayer {
     directory: String,
     kind: IgnoreLayerKind,
     rules: IgnoreRules,
+}
+
+impl IgnoreLayer {
+    pub(crate) fn new(directory: String, kind: IgnoreLayerKind, rules: IgnoreRules) -> Self {
+        Self {
+            directory,
+            kind,
+            rules,
+        }
+    }
 }
 
 fn named_ignore_class(name: &[u8]) -> Option<&'static [(u8, u8)]> {
@@ -2160,7 +2173,7 @@ fn ignore_glob_matches(tokens: &[IgnoreToken], path: &[u8]) -> bool {
     current[token_count]
 }
 
-fn read_ignore_rules(path: &Path) -> Option<IgnoreRules> {
+pub(crate) fn read_ignore_rules(path: &Path) -> Option<IgnoreRules> {
     let meta = fs::symlink_metadata(path).ok()?;
     if !meta.is_file() {
         return None;
@@ -2271,7 +2284,7 @@ fn relative_to_ignore_directory<'a>(
         .strip_prefix('/')
 }
 
-fn decide_ignored(relative_path: &str, is_dir: bool, layers: &[IgnoreLayer]) -> bool {
+pub(crate) fn decide_ignored(relative_path: &str, is_dir: bool, layers: &[IgnoreLayer]) -> bool {
     if !layers.is_empty() {
         // Like ripgrep and fff, the nearest `.ignore` that matches decides before any `.gitignore`.
         for layer in layers.iter().rev() {

@@ -741,6 +741,7 @@ impl WorkspaceBackend for GitWorktreeBackend {
             &["branch", "--no-track", "--", &branch, &base_commit],
         )
         .map_err(|error| WorkspaceBackendError::CommandFailed(error.to_string()))?;
+        crate::vcs::invalidate_vcs_cache(&repo);
         if !branch_output.status.success() {
             let detail = String::from_utf8_lossy(&branch_output.stderr)
                 .trim()
@@ -755,6 +756,7 @@ impl WorkspaceBackend for GitWorktreeBackend {
                 Ok(output) => output,
                 Err(error) => {
                     let cleanup = cleanup_failed_worktree(&repo, &target, &branch, &base_commit);
+                    crate::vcs::invalidate_vcs_cache(&repo);
                     let message = match cleanup {
                         Some(cleanup) => format!("{error}; cleanup failed: {cleanup}"),
                         None => error.to_string(),
@@ -762,6 +764,7 @@ impl WorkspaceBackend for GitWorktreeBackend {
                     return Err(WorkspaceBackendError::CommandFailed(message));
                 }
             };
+        crate::vcs::invalidate_vcs_cache(&repo);
         if !output.status.success() {
             let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
             let cleanup = cleanup_failed_worktree(&repo, &target, &branch, &base_commit);
@@ -833,6 +836,7 @@ impl WorkspaceBackend for GitWorktreeBackend {
             &["worktree", "remove", "--force", "--", &binding.root_path],
         )
         .map_err(|error| WorkspaceBackendError::CommandFailed(error.to_string()))?;
+        crate::vcs::invalidate_vcs_cache(&worktree.root);
         if output.status.success() {
             return Ok(());
         }

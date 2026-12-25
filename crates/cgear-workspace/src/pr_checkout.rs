@@ -444,5 +444,6 @@ pub(super) fn refresh_from_commit(
         return Err(error);
     }
 
+    crate::vcs::invalidate_vcs_cache(&root);
     Ok(true)
 }
