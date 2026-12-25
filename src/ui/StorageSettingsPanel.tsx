@@ -66,6 +66,9 @@ export interface StorageSettingsPanelProps {
   registry: ClientRegistry;
   environmentId: EnvironmentId | null;
   open: boolean;
+  /** Optional controlled scope synced with the parent SettingsDialog scope switcher. */
+  scope?: StorageScope;
+  onScopeChange?: (scope: StorageScope) => void;
 }
 
 interface SummaryRecord {
@@ -230,6 +233,11 @@ export function StorageSettingsPanel(props: StorageSettingsPanelProps) {
   const panelError = signal<string | null>(null);
   const options = signal<StorageCleanupOptions>({ ...DEFAULT_STORAGE_CLEANUP_OPTIONS });
   const requestedScope = signal<StorageScope>(ALL_MACHINES_SCOPE);
+  const currentRequestedScope = () => props.scope ?? requestedScope();
+  const updateRequestedScope = (next: StorageScope) => {
+    requestedScope.set(next);
+    props.onScopeChange?.(next);
+  };
 
   let loadGeneration = 0;
   let lastFetchedKey = "";
@@ -273,7 +281,7 @@ export function StorageSettingsPanel(props: StorageSettingsPanelProps) {
   );
 
   const effectiveScope = computed<StorageScope>(() =>
-    resolveEffectiveStorageScope(requestedScope(), machines()),
+    resolveEffectiveStorageScope(currentRequestedScope(), machines()),
   );
 
   const isAllScope = computed(
@@ -497,7 +505,9 @@ export function StorageSettingsPanel(props: StorageSettingsPanelProps) {
     if (!wasOpen) {
       wasOpen = true;
       lastFetchedKey = "";
-      requestedScope.set(defaultStorageScope(machines()));
+      if (props.scope === undefined) {
+        requestedScope.set(defaultStorageScope(machines()));
+      }
     }
 
     if (key !== "") {
@@ -611,7 +621,7 @@ export function StorageSettingsPanel(props: StorageSettingsPanelProps) {
               focusable
               testID="storage-scope-all"
               accessibilityState={{ selected: isAllScope() }}
-              onPress={() => requestedScope.set(ALL_MACHINES_SCOPE)}
+              onPress={() => updateRequestedScope(ALL_MACHINES_SCOPE)}
               class="flex-row items-center justify-between gap-3 border-b border-border/60 px-4 py-2.5 cursor-pointer transition hover:bg-muted/40"
               classList={{
                 "bg-accent/55": isAllScope(),
@@ -661,7 +671,7 @@ export function StorageSettingsPanel(props: StorageSettingsPanelProps) {
                 focusable
                 testID={`storage-machine-row-${machine.environmentId}`}
                 accessibilityState={{ selected: isSelected }}
-                onPress={() => requestedScope.set(machine.environmentId)}
+                onPress={() => updateRequestedScope(machine.environmentId)}
                 class="flex-row items-center justify-between gap-3 border-b border-border/60 px-4 py-2 last:border-b-0 cursor-pointer transition hover:bg-muted/40"
                 classList={{
                   "bg-accent/55": isSelected,
