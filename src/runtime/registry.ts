@@ -118,6 +118,7 @@ import type {
   ThreadSearchResult,
   ThreadShell,
   ThreadTurnDiff,
+  TurnItem,
   TurnItemId,
   UsageSummaryQuery,
   UsageSummaryResponse,
@@ -197,6 +198,7 @@ import {
   fetchTaskFolderInspection,
   fetchTerminals as fetchTerminalsHttp,
   fetchThreadItemsPage as fetchThreadItemsPageHttp,
+  fetchThreadTurnItem as fetchThreadTurnItemHttp,
   fetchThreadPreview as fetchThreadPreviewHttp,
   closeThreadPreview as closeThreadPreviewHttp,
   fastForwardReview as fastForwardReviewHttp,
@@ -610,6 +612,7 @@ export class ClientRegistry {
   private readonly runtimeModesByEnv = signal<Record<EnvironmentId, RuntimeMode>>({});
   private readonly prReads = new Map<string, object>();
   private readonly statusReads = new Map<string, object>();
+  private readonly inflightTurnItems = new Map<string, Promise<TurnItem>>();
   private readonly pullRequestsByThread = signal<Record<string, ThreadPullRequestSnapshot>>({});
   private readonly drafts = new Map<string, string>();
   private lastSelection: LastSelection = {
@@ -3998,6 +4001,38 @@ export class ClientRegistry {
       connection.store.prependEarlierItems(threadId, page);
     }
     return page;
+  }
+
+  async loadThreadTurnItem(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    itemId: TurnItemId,
+  ): Promise<TurnItem> {
+    const key = `${environmentId}\0${threadId}\0${itemId}`;
+    const existing = this.inflightTurnItems.get(key);
+    if (existing !== undefined) return existing;
+
+    const connection = this.requireConnection(environmentId);
+    const request = fetchThreadTurnItemHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      itemId,
+    )
+      .then((item) => {
+        if (this.connections.get(environmentId) === connection) {
+          connection.store.replaceTurnItem(threadId, item);
+        }
+        return item;
+      })
+      .finally(() => {
+        if (this.inflightTurnItems.get(key) === request) {
+          this.inflightTurnItems.delete(key);
+        }
+      });
+
+    this.inflightTurnItems.set(key, request);
+    return request;
   }
 
   async mergeForkThread(

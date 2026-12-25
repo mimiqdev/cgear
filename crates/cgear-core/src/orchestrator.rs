@@ -449,6 +449,15 @@ impl Orchestrator {
         ProjectionStore::get_thread_detail(db.connection(), thread_id)
     }
 
+    pub fn get_turn_item(
+        &self,
+        thread_id: &ThreadId,
+        item_id: &TurnItemId,
+    ) -> Result<Option<TurnItem>> {
+        let db = self.db.lock().expect("database mutex poisoned");
+        ProjectionStore::get_turn_item_for_thread(db.connection(), thread_id, item_id)
+    }
+
     pub fn get_thread_items_page(
         &self,
         thread_id: &ThreadId,
@@ -3236,6 +3245,7 @@ impl Orchestrator {
                         output: None,
                         status: ToolCallStatus::InProgress,
                         exit_code: None,
+                        details_truncated: false,
                         started_at: Some(started_at.clone()),
                         completed_at: None,
                         updated_at: started_at.clone(),
@@ -3295,6 +3305,7 @@ impl Orchestrator {
                             output: output.or(prev_out),
                             status,
                             exit_code,
+                            details_truncated: false,
                             started_at,
                             completed_at,
                             updated_at,
@@ -3309,6 +3320,7 @@ impl Orchestrator {
                             output,
                             status,
                             exit_code: None,
+                            details_truncated: false,
                             started_at: Some(updated_at.clone()),
                             completed_at: None,
                             updated_at,
@@ -3360,6 +3372,7 @@ impl Orchestrator {
                             output: output.or(prev_out),
                             status,
                             exit_code,
+                            details_truncated: false,
                             started_at,
                             completed_at: Some(completed_at.clone()),
                             updated_at: completed_at,
@@ -3374,6 +3387,7 @@ impl Orchestrator {
                             output,
                             status,
                             exit_code,
+                            details_truncated: false,
                             started_at: Some(completed_at.clone()),
                             completed_at: Some(completed_at.clone()),
                             updated_at: completed_at,

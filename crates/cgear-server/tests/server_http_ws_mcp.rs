@@ -1734,3 +1734,221 @@ async fn environment_and_pairing_do_not_block_on_inflight_provider_probe() {
     server.abort();
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn thread_item_endpoint_hydrates_truncated_tool_call_with_auth_and_thread_scope() {
+    use cgear_contracts::{
+        Actor, AuthScope, CommandId, CreationSource, InteractionMode, ModelSelection,
+        OrchestrationCommand, ProjectId, ThreadId, TurnItemId,
+    };
+
+    let dir = TempDir::new("lazy-tool-item");
+    let db = Database::open(&dir.path().join("cgear.db")).expect("open db");
+    let orchestrator = Orchestrator::new(
+        db,
+        OrchestratorConfig {
+            host_max_runtime_mode: RuntimeMode::FullAccess,
+            display_name: "Lazy Tool Env".to_owned(),
+            ..Default::default()
+        },
+    );
+    let registry = ProviderRegistry::new();
+
+    let project_id = ProjectId::new("p-lazy");
+    let thread_id = ThreadId::new("t-lazy");
+    let other_thread_id = ThreadId::new("t-lazy-other");
+    orchestrator
+        .dispatch(OrchestrationCommand::ProjectCreate {
+            command_id: CommandId::generate(),
+            project_id: project_id.clone(),
+            title: "Lazy Tool Project".to_owned(),
+            workspace_root: dir.path().to_string_lossy().into_owned(),
+            default_model_selection: None,
+        })
+        .await
+        .expect("create project");
+    for tid in [&thread_id, &other_thread_id] {
+        orchestrator
+            .dispatch(OrchestrationCommand::ThreadCreate {
+                command_id: CommandId::generate(),
+                thread_id: tid.clone(),
+                project_id: project_id.clone(),
+                title: format!("Thread {tid}"),
+                model_selection: ModelSelection {
+                    instance_id: ProviderInstanceId::new("mock"),
+                    model: "m1".to_owned(),
+                    options: Vec::new(),
+                },
+                runtime_mode: RuntimeMode::Auto,
+                interaction_mode: InteractionMode::Default,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+                initial_text: None,
+                worktree_base_ref: None,
+                worktree_branch: None,
+                worktree_pull_request: None,
+                worktree_repositories: Vec::new(),
+                workspace_mode: None,
+                link_origin: None,
+                output_schema: None,
+            })
+            .await
+            .expect("create thread");
+    }
+
+    let large_output = "output-line\n".repeat(400);
+    let item_id = TurnItemId::new("tc-large-1");
+    let now = cgear_contracts::IsoDateTime::new("2026-12-25T10:00:00.000Z");
+    {
+        let mut guard = orchestrator.db().lock().expect("db lock");
+        guard
+            .transaction(|tx| -> anyhow::Result<()> {
+                cgear_core::ProjectionStore::upsert_turn_item(
+                    tx,
+                    &cgear_contracts::TurnItem::ToolCall {
+                        id: item_id.clone(),
+                        thread_id: thread_id.clone(),
+                        run_id: None,
+                        native_item_id: None,
+                        tool_name: "read_file".to_owned(),
+                        input: json!({
+                            "path": "/workspace/src/main.rs",
+                            "toolSummary": "Read main.rs",
+                            "extraPayload": "x".repeat(600),
+                        }),
+                        output: Some(json!({ "text": large_output })),
+                        status: cgear_contracts::ToolCallStatus::Completed,
+                        exit_code: Some(0),
+                        details_truncated: false,
+                        started_at: Some(now.clone()),
+                        completed_at: Some(now.clone()),
+                        updated_at: now.clone(),
+                    },
+                )?;
+                Ok(())
+            })
+            .expect("insert tool call");
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let addr = listener.local_addr().expect("local addr");
+    let state = AppState::new(orchestrator.clone(), registry, addr);
+    let server = tokio::spawn(start_server(listener, state));
+
+    let (read_token, no_read_token) = {
+        let mut guard = orchestrator.db().lock().expect("db lock");
+        let read_invite = create_invite(
+            &mut guard,
+            Some("reader".to_owned()),
+            vec![AuthScope::OrchestrationRead],
+            RuntimeMode::Auto,
+            600,
+        )
+        .expect("read invite");
+        let env = cgear_contracts::EnvironmentDescriptor {
+            environment_id: cgear_contracts::EnvironmentId::new("env-lazy"),
+            name: "Lazy".to_owned(),
+            version: "0.1.0".to_owned(),
+            protocol_version: cgear_contracts::PROTOCOL_VERSION,
+            listen_addr: addr.to_string(),
+            requires_pairing: true,
+            server_public_key: None,
+            providers: Vec::new(),
+        };
+        let read_session = cgear_server::auth::exchange_invite(
+            &mut guard,
+            &cgear_contracts::PairingExchangeRequest {
+                code: read_invite.code,
+                device_label: "reader".to_owned(),
+                device_os: None,
+                device_type: None,
+            },
+            env.clone(),
+        )
+        .expect("exchange read");
+
+        let no_read_invite = create_invite(
+            &mut guard,
+            Some("ops-only".to_owned()),
+            vec![AuthScope::OrchestrationOperate],
+            RuntimeMode::Auto,
+            600,
+        )
+        .expect("no-read invite");
+        let no_read_session = cgear_server::auth::exchange_invite(
+            &mut guard,
+            &cgear_contracts::PairingExchangeRequest {
+                code: no_read_invite.code,
+                device_label: "ops-only".to_owned(),
+                device_os: None,
+                device_type: None,
+            },
+            env,
+        )
+        .expect("exchange no-read");
+        (read_session.access_token, no_read_session.access_token)
+    };
+
+    // Unauthenticated request -> 401
+    let item_path = format!("/api/threads/{thread_id}/items/{item_id}");
+    let (status, _) = http_request(addr, "GET", &item_path, None, None).await;
+    assert_eq!(status, 401);
+
+    // Missing OrchestrationRead scope -> 403
+    let (status, _) = http_request(addr, "GET", &item_path, Some(&no_read_token), None).await;
+    assert_eq!(status, 403);
+
+    // Thread detail snapshot returns compacted tool call with detailsTruncated: true
+    let (status, body) = http_request(
+        addr,
+        "GET",
+        &format!("/api/threads/{thread_id}"),
+        Some(&read_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let detail: Value = serde_json::from_str(&body).expect("detail json");
+    let compacted = &detail["items"][0];
+    assert_eq!(compacted["detailsTruncated"], true);
+    assert!(compacted.get("output").is_none());
+    assert_eq!(compacted["input"]["path"], "/workspace/src/main.rs");
+    assert_eq!(compacted["input"]["toolSummary"], "Read main.rs");
+    assert!(compacted["input"].get("extraPayload").is_none());
+
+    // Single-item endpoint returns full un-truncated input and output
+    let (status, body) = http_request(addr, "GET", &item_path, Some(&read_token), None).await;
+    assert_eq!(status, 200, "{body}");
+    let full: Value = serde_json::from_str(&body).expect("full item json");
+    assert_ne!(full.get("detailsTruncated"), Some(&Value::Bool(true)));
+    assert_eq!(full["output"]["text"], large_output);
+    assert_eq!(full["input"]["path"], "/workspace/src/main.rs");
+    assert!(full["input"]["extraPayload"].as_str().is_some());
+
+    // Cross-thread item fetch -> 404
+    let (status, _) = http_request(
+        addr,
+        "GET",
+        &format!("/api/threads/{other_thread_id}/items/{item_id}"),
+        Some(&read_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    // Missing item fetch -> 404
+    let (status, _) = http_request(
+        addr,
+        "GET",
+        &format!("/api/threads/{thread_id}/items/does-not-exist"),
+        Some(&read_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    server.abort();
+    let _ = server.await;
+}

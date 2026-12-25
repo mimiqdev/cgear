@@ -4189,9 +4189,15 @@ function ToolCallRow(props: {
   onOpenFile: ((path: string, line?: number) => void) | undefined;
 }) {
   const open = signal(false);
+  const loadingDetails = signal(false);
+  const detailsError = signal<string | null>(null);
+  let detailsRequestGen = 0;
   effect(() => {
     props.item().id;
+    detailsRequestGen += 1;
     open.set(false);
+    loadingDetails.set(false);
+    detailsError.set(null);
   });
   const htmlRenderCard = computed(() => parseHtmlRenderCard(props.item()));
   const excerpt = computed(() => open() && props.expanded() ? fileReadExcerpt(props.item()) : null);
@@ -4202,6 +4208,34 @@ function ToolCallRow(props: {
   const command = computed(() => classifyToolCall(props.item()) === "command");
   const itemId = computed(() => props.item().id);
   const threadId = computed(() => props.item().threadId);
+  const detailsTruncated = computed(() => props.item().detailsTruncated === true);
+  const fetchFullDetails = () => {
+    const envId = props.environmentId();
+    if (envId === null) return;
+    const gen = ++detailsRequestGen;
+    loadingDetails.set(true);
+    detailsError.set(null);
+    void props.registry
+      .loadThreadTurnItem(envId, threadId(), itemId())
+      .then(() => {
+        if (gen !== detailsRequestGen) return;
+        loadingDetails.set(false);
+      })
+      .catch((error: unknown) => {
+        if (gen !== detailsRequestGen) return;
+        loadingDetails.set(false);
+        detailsError.set(error instanceof Error ? error.message : String(error));
+      });
+  };
+  effect(() => {
+    const isExpanded = props.expanded() && open();
+    const isTruncated = detailsTruncated();
+    const envId = props.environmentId();
+    itemId();
+    threadId();
+    if (!isExpanded || !isTruncated || envId === null) return;
+    fetchFullDetails();
+  });
   effect(() => {
     followOutput = true;
     stream.set(null);
@@ -4341,7 +4375,26 @@ function ToolCallRow(props: {
                 </Scroll>
               </View>
             </If>
-            <If when={!hasDetails()}>
+            <If when={loadingDetails()}>
+              <Text class="text-xs text-muted-foreground">
+                Loading tool details…
+              </Text>
+            </If>
+            <If when={detailsError() !== null}>
+              <View class="flex-row items-center gap-2">
+                <Text class="flex-1 min-w-0 text-xs text-red-600 dark:text-red-400">
+                  {`Failed to load tool details: ${detailsError() ?? ""}`}
+                </Text>
+                <Button
+                  variant="outline"
+                  size="xs"
+                  label="Retry"
+                  onPress={fetchFullDetails}
+                  class="h-6 rounded-md px-2 text-xs"
+                />
+              </View>
+            </If>
+            <If when={!hasDetails() && !loadingDetails() && detailsError() === null && !detailsTruncated()}>
               <Text class="text-xs text-muted-foreground">
                 No arguments or output recorded.
               </Text>
