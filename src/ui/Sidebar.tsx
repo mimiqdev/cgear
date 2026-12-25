@@ -387,6 +387,7 @@ export function Sidebar(props: SidebarProps) {
   );
   const settledShelfExpanded = signal(loadSettledShelfExpanded(props.organizationStorage));
   const settledVisibleCount = signal(SETTLED_SHELF_PAGE_SIZE);
+  const archivedShelfExpanded = signal(false);
   const scopeMenuOpen = signal(false);
   const projectScopeQuery = signal("");
   const scopedProjectTarget = signal<{ environmentId: EnvironmentId; projectId: ProjectId } | null>(null);
@@ -637,6 +638,9 @@ export function Sidebar(props: SidebarProps) {
   );
   const unifiedSettledExpanded = computed(
     () => settledShelfExpanded() || searchQuery().trim() !== "",
+  );
+  const unifiedArchivedExpanded = computed(
+    () => archivedShelfExpanded() || searchQuery().trim() !== "",
   );
   effect(() => {
     scopedProjectKey();
@@ -910,6 +914,11 @@ export function Sidebar(props: SidebarProps) {
     const next = !settledShelfExpanded();
     settledShelfExpanded.set(next);
     saveSettledShelfExpanded(next, props.organizationStorage);
+  };
+
+  const toggleArchivedShelf = () => {
+    rowMoveGuard.recordUserInput();
+    archivedShelfExpanded.set(!archivedShelfExpanded());
   };
 
   const showMoreSettled = () => {
@@ -1191,6 +1200,7 @@ export function Sidebar(props: SidebarProps) {
         threadFilter: threadFilter(),
         snoozedExpanded: unifiedSnoozedExpanded(),
         settledExpanded: unifiedSettledExpanded(),
+        archivedExpanded: unifiedArchivedExpanded(),
       });
     }
     const base = buildOrderedVisibleThreadEntries({
@@ -2019,6 +2029,7 @@ export function Sidebar(props: SidebarProps) {
       unifiedSections: unifiedSections(),
       unifiedSnoozedExpanded: unifiedSnoozedExpanded(),
       unifiedSettledExpanded: unifiedSettledExpanded(),
+      unifiedArchivedExpanded: unifiedArchivedExpanded(),
       visibleProjectGroups: visibleProjectGroups(),
       visibleGroupKeyRows: visibleGroupKeyRows(),
       threadsByEnv: listedThreadsByEnv(),
@@ -3214,6 +3225,7 @@ export function Sidebar(props: SidebarProps) {
                       size="sm"
                       onPress={() => {
                         if (header().section === "settled") toggleSettledShelf();
+                        else if (header().section === "archived") toggleArchivedShelf();
                         else toggleSnoozedShelf();
                       }}
                       accessibilityLabel={header().accessibilityLabel}
@@ -3222,7 +3234,13 @@ export function Sidebar(props: SidebarProps) {
                       class="h-7 w-full flex-row items-center gap-1.5 rounded-md px-2 font-normal transition hover:bg-sidebar-accent/60 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                     >
                       <UiIcon
-                        name={header().section === "settled" ? "check" : "clock"}
+                        name={
+                          header().section === "settled"
+                            ? "check"
+                            : header().section === "archived"
+                              ? "archive"
+                              : "clock"
+                        }
                         class="size-3 shrink-0 tint-muted-foreground"
                       />
                       <View class="flex-1 min-w-0 flex-row items-center gap-1.5">

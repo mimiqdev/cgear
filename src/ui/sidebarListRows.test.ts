@@ -417,3 +417,61 @@ test("grouped project mode emits member chips for multi-environment groups and b
   ]);
   assertUniqueKeys(rows);
 });
+
+test("unified mode renders collapsed-by-default archived shelf and expands archived threads", () => {
+  const p1 = makeProject("p1", "App");
+  const active = makeThread("t-active", "p1");
+  const archived = makeThread("t-archived", "p1", {
+    archivedAt: "2026-01-03T00:00:00Z",
+  });
+  const env1 = makeEnvInput("env1", "Local", [p1]);
+  const partition = partitionSidebarThreadSections({
+    environments: [
+      {
+        environmentId: env1.environmentId,
+        environmentName: env1.displayName,
+        projects: [p1],
+        threads: [active, archived],
+      },
+    ],
+    snoozedKeys: new Set(),
+    snoozeEntries: {},
+    scopedProjectKey: null,
+    searchQuery: "",
+    threadFilter: "all",
+    activeThreadKey: null,
+    settledVisibleCount: 20,
+  });
+
+  const collapsed = buildSidebarListRows(
+    baseInput({
+      environments: [env1],
+      visibleEnvironments: [env1],
+      allProjectCount: 1,
+      isUnifiedMode: true,
+      unifiedSections: partition,
+      unifiedArchivedExpanded: false,
+    }),
+  );
+  expect(collapsed.map((r) => r.key)).toEqual([
+    'u:["env1","t-active"]',
+    "sec:archived",
+  ]);
+
+  const expanded = buildSidebarListRows(
+    baseInput({
+      environments: [env1],
+      visibleEnvironments: [env1],
+      allProjectCount: 1,
+      isUnifiedMode: true,
+      unifiedSections: partition,
+      unifiedArchivedExpanded: true,
+    }),
+  );
+  expect(expanded.map((r) => r.key)).toEqual([
+    'u:["env1","t-active"]',
+    "sec:archived",
+    'u:["env1","t-archived"]',
+  ]);
+  assertUniqueKeys(expanded);
+});

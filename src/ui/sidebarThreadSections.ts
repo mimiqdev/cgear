@@ -341,11 +341,13 @@ export function getVisibleUnifiedEntries(
     readonly threadFilter: SidebarThreadFilter;
     readonly snoozedExpanded: boolean;
     readonly settledExpanded: boolean;
+    readonly archivedExpanded?: boolean;
   },
 ): UnifiedThreadEntry[] {
   if (options.threadFilter !== "all") return [...partition.filtered];
   const ordered: UnifiedThreadEntry[] = [...partition.pinned, ...partition.active];
   if (options.snoozedExpanded) ordered.push(...partition.snoozed);
   if (options.settledExpanded) ordered.push(...partition.visibleSettled);
+  if (options.archivedExpanded === true) ordered.push(...partition.archived);
   return ordered;
 }
