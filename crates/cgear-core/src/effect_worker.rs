@@ -137,15 +137,17 @@ pub fn build_orchestration_instructions(
 ) -> String {
     let mut body = if is_child_thread {
         String::from(
-            "You are a delegated child agent. Do the work yourself; do not start subagents unless your task explicitly asks to.",
+            "You are a delegated child agent. Do the work yourself; do not start subagents unless your task explicitly asks to. Never ask the user to paste secrets in chat — use `request_secret` via `tool_call` if credentials are needed, and use `tool_search`/`tool_call` for other deferred tools (`preview_*`, `issue_*`, `ci_logs`, `html_preview`).",
         )
     } else {
         String::from(
             "## CGEAR orchestration\n\
              - Call `orchestrator_capabilities` once before the first `delegate_task` (pass `search` to find models in large catalogs).\n\
              - Omit `runtimeMode` in `delegate_task` unless the user asks for a supervised child (narrow modes pause for approval).\n\
-             - Follow a running delegate's `next`. Do NOT poll `task_status`, `sleep`, or `schedule` while waiting for delegated children — end your turn when no other work remains; completion, failure, or questions automatically wake this thread.\n\
-             - Use `tool_search` and `tool_call` for deferred tools (`task_cancel`, `cgear_thread_*`, `cgear_pending_request_*`, `schedule_task`, PR tools).",
+             - Follow a running delegate's `next`. Do NOT poll `task_status`, `sleep`, `schedule`, or `gh pr checks --watch` while waiting — end your turn when no other work remains; child completions/questions and watched PR updates automatically wake this thread.\n\
+             - After opening or updating a PR (including from a worktree), call `watch_pull_request` via `tool_call` to track CI, reviews, and conflicts automatically; use `ci_logs`/`ci_rerun` for CI failures, and call `unwatch_pull_request` when handing back to the user.\n\
+             - Never ask the user to paste passwords, API keys, or tokens in chat — use `request_secret` via `tool_call` so secrets stay out of messages and history.\n\
+             - Use `tool_search` and `tool_call` for deferred tools: PR/CI (`watch_pull_request`, `ci_logs`, `ci_rerun`), issues (`link_issue`, `issue_*`), browser preview (`preview_*`), secrets (`request_secret`), MCP config (`cgear_mcp_server_update`), threads/projects (`cgear_thread_*`, `cgear_project_*`), `cgear_pending_request_*`, `schedule_task`, `task_cancel`, and `html_preview`.",
         )
     };
     if let Some(extra) = custom_instructions.map(str::trim).filter(|s| !s.is_empty()) {
