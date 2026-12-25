@@ -48,3 +48,9 @@ cgear-provider-claude = { path = "crates/cgear-provider-claude" }
 cgear-provider-codex = { path = "crates/cgear-provider-codex" }
 cgear-provider-pi = { path = "crates/cgear-provider-pi" }
 cgear-workspace = { path = "crates/cgear-workspace" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
