@@ -91,6 +91,12 @@ import type {
   ThreadId,
   ThreadItemsPage,
   ThreadPullRequestSnapshot,
+  IssueComment,
+  IssueCommentCreateRequest,
+  IssueDetail,
+  IssueListResponse,
+  LinkIssueRequest,
+  ThreadIssuesResponse,
   ThreadSearchResult,
   ThreadShell,
   ThreadTurnDiff,
@@ -172,6 +178,15 @@ import {
   fastForwardReview as fastForwardReviewHttp,
   fetchThreadPullRequest as fetchThreadPullRequestHttp,
   fetchThreadPullRequests as fetchThreadPullRequestsHttp,
+  listThreadIssues as listThreadIssuesHttp,
+  linkThreadIssue as linkThreadIssueHttp,
+  unlinkThreadIssue as unlinkThreadIssueHttp,
+  readThreadIssue as readThreadIssueHttp,
+  commentThreadIssue as commentThreadIssueHttp,
+  listProjectIssues as listProjectIssuesHttp,
+  type LinkThreadIssueResponse,
+  type UnlinkThreadIssueRequest,
+  type UnlinkThreadIssueResponse,
   watchThreadPullRequest as watchThreadPullRequestHttp,
   unwatchThreadPullRequest as unwatchThreadPullRequestHttp,
   respondThreadPullRequest as respondThreadPullRequestHttp,
@@ -2029,6 +2044,94 @@ export class ClientRegistry {
       connection.saved.token,
       threadId,
       signal,
+    );
+  }
+
+  async listThreadIssues(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    signal?: AbortSignal,
+  ): Promise<ThreadIssuesResponse> {
+    const connection = this.requireConnection(environmentId);
+    return listThreadIssuesHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      signal,
+    );
+  }
+
+  async linkThreadIssue(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    request: LinkIssueRequest,
+  ): Promise<LinkThreadIssueResponse> {
+    const connection = this.requireConnection(environmentId);
+    return linkThreadIssueHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      request,
+    );
+  }
+
+  async unlinkThreadIssue(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    request: UnlinkThreadIssueRequest,
+  ): Promise<UnlinkThreadIssueResponse> {
+    const connection = this.requireConnection(environmentId);
+    return unlinkThreadIssueHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      request,
+    );
+  }
+
+  async readThreadIssue(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    number: number,
+    options?: { host?: string; repository?: string; signal?: AbortSignal },
+  ): Promise<IssueDetail> {
+    const connection = this.requireConnection(environmentId);
+    return readThreadIssueHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      number,
+      options,
+    );
+  }
+
+  async commentThreadIssue(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    number: number,
+    request: IssueCommentCreateRequest,
+  ): Promise<IssueComment> {
+    const connection = this.requireConnection(environmentId);
+    return commentThreadIssueHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      number,
+      request,
+    );
+  }
+
+  async listProjectIssues(
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+    options?: { state?: "open" | "closed" | "all"; query?: string; limit?: number; signal?: AbortSignal },
+  ): Promise<IssueListResponse> {
+    const connection = this.requireConnection(environmentId);
+    return listProjectIssuesHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      projectId,
+      options,
     );
   }
 

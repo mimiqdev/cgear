@@ -102,9 +102,16 @@ import type {
   ThreadHandoffMode,
   ThreadHandoffRecord,
   ThreadId,
+  ThreadIssueLink,
+  ThreadIssuesResponse,
   ThreadItemsPage,
   ThreadPullRequestLink,
   ThreadPullRequestSnapshot,
+  IssueComment,
+  IssueCommentCreateRequest,
+  IssueDetail,
+  IssueListResponse,
+  LinkIssueRequest,
   PullRequestWatchUntil,
   ThreadSearchResult,
   ThreadShell,
@@ -1330,6 +1337,119 @@ export async function fetchThreadPullRequests(
     getInit(token, signal),
   );
   return expectRecord<ThreadPullRequestsResponse>(payload, "linked pull requests");
+}
+
+export async function listThreadIssues(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  signal?: AbortSignal,
+): Promise<ThreadIssuesResponse> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/issues"),
+    getInit(token, signal),
+  );
+  return expectRecord<ThreadIssuesResponse>(payload, "linked issues");
+}
+
+export interface LinkThreadIssueResponse {
+  issue: ThreadIssueLink;
+  alreadyLinked: boolean;
+}
+
+export async function linkThreadIssue(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  request: LinkIssueRequest,
+): Promise<LinkThreadIssueResponse> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/issues"),
+    postJsonInit(token, request),
+  );
+  return expectRecord<LinkThreadIssueResponse>(payload, "link issue");
+}
+
+export interface UnlinkThreadIssueRequest {
+  host?: string;
+  repository?: string;
+  number?: number;
+  url?: string;
+  reference?: string;
+}
+
+export interface UnlinkThreadIssueResponse {
+  host: string;
+  repository: string;
+  number: number;
+  wasLinked: boolean;
+}
+
+export async function unlinkThreadIssue(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  request: UnlinkThreadIssueRequest,
+): Promise<UnlinkThreadIssueResponse> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/issues"),
+    {
+      method: "DELETE",
+      headers: authJsonHeaders(token),
+      body: JSON.stringify(request),
+    },
+  );
+  return expectRecord<UnlinkThreadIssueResponse>(payload, "unlink issue");
+}
+
+export async function readThreadIssue(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  number: number,
+  options?: { host?: string; repository?: string; signal?: AbortSignal },
+): Promise<IssueDetail> {
+  const query = encodeQuery([
+    ["host", options?.host],
+    ["repository", options?.repository],
+  ]);
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, `/issues/${number}${query}`),
+    getInit(token, options?.signal),
+  );
+  return expectRecord<IssueDetail>(payload, "issue detail");
+}
+
+export async function commentThreadIssue(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  number: number,
+  request: IssueCommentCreateRequest,
+): Promise<IssueComment> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, `/issues/${number}/comments`),
+    postJsonInit(token, request),
+  );
+  return expectRecord<IssueComment>(payload, "issue comment");
+}
+
+export async function listProjectIssues(
+  baseUrl: string,
+  token: string,
+  projectId: ProjectId,
+  options?: { state?: "open" | "closed" | "all"; query?: string; limit?: number; signal?: AbortSignal },
+): Promise<IssueListResponse> {
+  const query = encodeQuery([
+    ["state", options?.state],
+    ["query", options?.query],
+    ["limit", options?.limit !== undefined ? String(options.limit) : undefined],
+  ]);
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, `/api/projects/${encodeURIComponent(projectId)}/issues${query}`),
+    getInit(token, options?.signal),
+  );
+  return expectRecord<IssueListResponse>(payload, "project issues");
 }
 
 export async function watchThreadPullRequest(

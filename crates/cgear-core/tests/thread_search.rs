@@ -61,6 +61,7 @@ fn make_thread(id: &str, project_id: &str, title: &str, updated_at: &str) -> Thr
         side_chat: false,
         queue_held: false,
         limit_recovery: None,
+        issues: Vec::new(),
     }
 }
 

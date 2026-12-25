@@ -61,7 +61,8 @@ export type BuiltInRightPanelSurfaceKind =
   | "terminal"
   | "preview"
   | "peers"
-  | "pull-request";
+  | "pull-request"
+  | "issue";
 
 export type PersistedRightPanelSurface = {
   id: BuiltInRightPanelSurfaceKind;
@@ -131,6 +132,7 @@ const BUILT_IN_SURFACE_KINDS: ReadonlySet<string> = new Set<BuiltInRightPanelSur
   "preview",
   "peers",
   "pull-request",
+  "issue",
 ]);
 
 export const DEFAULT_BUILT_IN_SURFACE: PersistedRightPanelSurface = {

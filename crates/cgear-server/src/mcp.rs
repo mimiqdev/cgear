@@ -542,6 +542,46 @@ const TOOL_SPECS: &[ToolSpec] = &[
         hidden_from_subagents: true,
         search_aliases: &["mcp", "mcp_server", "external_mcp", "tools"],
     },
+    ToolSpec {
+        name: "link_issue",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["issue", "issues", "github", "forgejo", "forge", "link"],
+    },
+    ToolSpec {
+        name: "unlink_issue",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["issue", "issues", "github", "forgejo", "forge", "unlink"],
+    },
+    ToolSpec {
+        name: "issue_read",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["issue", "issues", "github", "forgejo", "forge", "read"],
+    },
+    ToolSpec {
+        name: "issue_list",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["issue", "issues", "github", "forgejo", "forge", "list"],
+    },
+    ToolSpec {
+        name: "issue_comment",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["issue", "issues", "github", "forgejo", "forge", "comment"],
+    },
 ];
 
 fn find_tool_spec(name: &str) -> Option<&'static ToolSpec> {
@@ -684,6 +724,11 @@ pub const DEFERRED_TOOL_NAMES: &[&str] = &[
     "request_secret",
     "cgear_mcp_servers_read",
     "cgear_mcp_server_update",
+    "link_issue",
+    "unlink_issue",
+    "issue_read",
+    "issue_list",
+    "issue_comment",
 ];
 
 /// Every callable MCP tool name, eager and deferred.
@@ -745,6 +790,11 @@ pub const TOOL_NAMES: &[&str] = &[
     "request_secret",
     "cgear_mcp_servers_read",
     "cgear_mcp_server_update",
+    "link_issue",
+    "unlink_issue",
+    "issue_read",
+    "issue_list",
+    "issue_comment",
 ];
 
 /// Builds the loopback endpoint injected into provider sessions.
@@ -1191,6 +1241,11 @@ impl OrchestratorMcpService {
             "request_secret" => self.request_secret(args).await,
             "cgear_mcp_servers_read" => self.cgear_mcp_servers_read(),
             "cgear_mcp_server_update" => self.cgear_mcp_server_update(args).await,
+            "link_issue" => self.link_issue(args).await,
+            "unlink_issue" => self.unlink_issue(args).await,
+            "issue_read" => self.issue_read(args).await,
+            "issue_list" => self.issue_list(args).await,
+            "issue_comment" => self.issue_comment(args).await,
             other => Err(McpToolError::new(
                 "unknown_tool",
                 format!("Unknown tool: {other}"),
@@ -4261,6 +4316,7 @@ pub fn all_tool_definitions() -> Vec<Value> {
     defs.splice(org_insert..org_insert, organize_tools::definitions());
     defs.extend(secret_tools::definitions());
     defs.extend(mcp_server_tools::definitions());
+    defs.extend(issue_tools::definitions());
     defs
 }
 
@@ -4723,6 +4779,9 @@ mod launch_tools;
 
 #[path = "mcp/pr_tools.rs"]
 mod pr_tools;
+
+#[path = "mcp/issue_tools.rs"]
+mod issue_tools;
 
 #[path = "mcp/organize_tools.rs"]
 mod organize_tools;

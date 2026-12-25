@@ -508,6 +508,97 @@ export interface ThreadPullRequestLink {
   endedWatch?: ThreadPullRequestWatch;
 }
 
+export type IssueState = "open" | "closed";
+
+export type IssueLinkSource = "manual" | "agent";
+
+export interface IssueComment {
+  id: string;
+  author: string | null;
+  body: string;
+  createdAt: IsoDateTime;
+  updatedAt?: IsoDateTime;
+  url?: string;
+}
+
+export interface IssueSummary {
+  forge: ForgeKind;
+  host: string;
+  repository: string;
+  number: number;
+  url: string;
+  displayKey: string;
+  title: string;
+  state: IssueState;
+  labels: string[];
+  assignees: string[];
+  author: string | null;
+  updatedAt: IsoDateTime;
+  commentCount: number;
+}
+
+export interface IssueDetail {
+  forge: ForgeKind;
+  host: string;
+  repository: string;
+  number: number;
+  url: string;
+  displayKey: string;
+  title: string;
+  state: IssueState;
+  labels: string[];
+  assignees: string[];
+  author: string | null;
+  body: string;
+  createdAt: IsoDateTime;
+  updatedAt: IsoDateTime;
+  closedAt: IsoDateTime | null;
+  commentCount: number;
+  comments: IssueComment[];
+  commentsTruncated: boolean;
+  writable: boolean;
+}
+
+export interface ThreadIssueLink {
+  threadId: ThreadId;
+  forge: ForgeKind;
+  host: string;
+  repository: string;
+  number: number;
+  url: string;
+  displayKey: string;
+  title: string;
+  state: IssueState;
+  source: IssueLinkSource;
+  linkedAt: IsoDateTime;
+}
+
+export interface ThreadIssuesResponse {
+  issues: ThreadIssueLink[];
+}
+
+export interface IssueListResponse {
+  forge: ForgeKind;
+  host: string;
+  repository: string;
+  issues: IssueSummary[];
+  truncated: boolean;
+}
+
+export interface IssueCommentCreateRequest {
+  body: string;
+  host?: string;
+  repository?: string;
+}
+
+export interface LinkIssueRequest {
+  url?: string;
+  reference?: string;
+  repository?: string;
+  number?: number;
+  host?: string;
+}
+
 export interface PullRequestCreateRequest {
   title: string;
   body?: string;
@@ -1077,6 +1168,7 @@ export interface ThreadShell {
   sideChat?: boolean;
   queueHeld?: boolean;
   limitRecovery?: LimitRecoveryState;
+  issues?: ThreadIssueLink[];
 }
 
 export interface RunRecord {

@@ -73,11 +73,11 @@ struct ParsedRemoteUrl {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ConfiguredHost {
-    scheme: Option<String>,
-    mount: String,
-    host: String,
-    hostname: String,
+pub(crate) struct ConfiguredHost {
+    pub(crate) scheme: Option<String>,
+    pub(crate) mount: String,
+    pub(crate) host: String,
+    pub(crate) hostname: String,
 }
 
 /// Splits `[userinfo@]host[:port]` and returns `(host, hostname)` in lower case.
@@ -256,11 +256,11 @@ fn parse_configured_host(raw: &str) -> Option<ConfiguredHost> {
     })
 }
 
-fn configured_github_host() -> Option<ConfiguredHost> {
+pub(crate) fn configured_github_host() -> Option<ConfiguredHost> {
     nonempty_env("CGEAR_GITHUB_HOST").and_then(|value| parse_configured_host(&value))
 }
 
-fn configured_forgejo_hosts() -> Vec<ConfiguredHost> {
+pub(crate) fn configured_forgejo_hosts() -> Vec<ConfiguredHost> {
     ["CGEAR_FORGEJO_API_BASE", "CGEAR_FORGEJO_URL", "FORGEJO_URL"]
         .into_iter()
         .filter_map(nonempty_env)
@@ -277,7 +277,7 @@ fn configured_host_matches(remote: &ParsedRemoteUrl, configured: &ConfiguredHost
 }
 
 /// Matches upstream `isGitHubHost`: `github.com`, `*.ghe.com`, or a `github` host label.
-fn is_github_hostname(hostname: &str) -> bool {
+pub(crate) fn is_github_hostname(hostname: &str) -> bool {
     let hostname = hostname.to_ascii_lowercase();
     hostname == "github.com"
         || hostname.ends_with(".ghe.com")
@@ -285,7 +285,7 @@ fn is_github_hostname(hostname: &str) -> bool {
 }
 
 /// Matches upstream `isForgejoHost`: Codeberg, or a `forgejo`/`gitea` host label.
-fn is_forgejo_hostname(hostname: &str) -> bool {
+pub(crate) fn is_forgejo_hostname(hostname: &str) -> bool {
     let hostname = hostname.to_ascii_lowercase();
     hostname == "codeberg.org"
         || hostname
@@ -414,7 +414,7 @@ fn remote_detection_error(detection: RemoteDetection) -> anyhow::Error {
     }
 }
 
-fn require_forge_remote(root: &Path) -> Result<ForgeRemote> {
+pub(crate) fn require_forge_remote(root: &Path) -> Result<ForgeRemote> {
     match detect_forge_remote_state(root) {
         RemoteDetection::Supported(remote) => Ok(remote),
         other => Err(remote_detection_error(other)),
@@ -436,7 +436,7 @@ fn gh_bin() -> String {
         .unwrap_or_else(|| "gh".to_owned())
 }
 
-fn forgejo_token() -> Option<String> {
+pub(crate) fn forgejo_token() -> Option<String> {
     for key in ["CGEAR_FORGEJO_TOKEN", "FORGEJO_TOKEN", "GITEA_TOKEN"] {
         if let Ok(val) = std::env::var(key) {
             let trimmed = val.trim();
@@ -448,7 +448,7 @@ fn forgejo_token() -> Option<String> {
     None
 }
 
-fn run_gh(root: &Path, args: &[&str]) -> Result<(bool, String, String)> {
+pub(crate) fn run_gh(root: &Path, args: &[&str]) -> Result<(bool, String, String)> {
     let bin = gh_bin();
     let output = Command::new(&bin)
         .args(args)
@@ -462,7 +462,7 @@ fn run_gh(root: &Path, args: &[&str]) -> Result<(bool, String, String)> {
     ))
 }
 
-fn run_gh_with_stdin(root: &Path, args: &[&str], stdin_bytes: &[u8]) -> Result<(bool, String, String)> {
+pub(crate) fn run_gh_with_stdin(root: &Path, args: &[&str], stdin_bytes: &[u8]) -> Result<(bool, String, String)> {
     use std::io::Write;
     use std::process::Stdio;
     let bin = gh_bin();
@@ -489,7 +489,7 @@ fn run_gh_with_stdin(root: &Path, args: &[&str], stdin_bytes: &[u8]) -> Result<(
     ))
 }
 
-fn run_curl_json(method: &str, url: &str, token: Option<&str>, body: Option<&Value>) -> Result<Value> {
+pub(crate) fn run_curl_json(method: &str, url: &str, token: Option<&str>, body: Option<&Value>) -> Result<Value> {
     let mut cmd = Command::new("curl");
     cmd.args(["-sS", "-f", "-X", method, "--max-time", "15"]);
     cmd.args(["-H", "Accept: application/json"]);

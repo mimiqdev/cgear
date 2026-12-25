@@ -1776,6 +1776,24 @@ fn build_inner_router(state: AppState) -> Router {
             get(workspace_api::get_project_pull_request),
         )
         .route(
+            "/api/projects/{project_id}/issues",
+            get(workspace_api::get_project_issues),
+        )
+        .route(
+            "/api/threads/{thread_id}/issues",
+            get(workspace_api::get_thread_issues)
+                .post(workspace_api::post_thread_issue)
+                .delete(workspace_api::delete_thread_issue),
+        )
+        .route(
+            "/api/threads/{thread_id}/issues/{number}",
+            get(workspace_api::get_thread_issue_detail),
+        )
+        .route(
+            "/api/threads/{thread_id}/issues/{number}/comments",
+            post(workspace_api::post_thread_issue_comment),
+        )
+        .route(
             "/api/projects/{project_id}/vcs/branches",
             get(workspace_api::get_project_branches),
         )

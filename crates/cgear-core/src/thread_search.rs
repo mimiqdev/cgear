@@ -1634,6 +1634,7 @@ mod tests {
                         side_chat: false,
                         queue_held: false,
                         limit_recovery: None,
+                        issues: Vec::new(),
                     },
                 )?;
                 crate::ProjectionStore::upsert_turn_item(

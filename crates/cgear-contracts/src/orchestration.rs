@@ -402,6 +402,8 @@ pub struct ThreadShell {
     pub queue_held: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_recovery: Option<LimitRecoveryState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<crate::workspace::ThreadIssueLink>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

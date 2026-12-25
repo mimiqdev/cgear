@@ -1,0 +1,382 @@
+//! Deferred issue linking, reading, listing, and commenting MCP tools
+//! (`link_issue`, `unlink_issue`, `issue_read`, `issue_list`, `issue_comment`).
+
+use super::*;
+use cgear_contracts::{IssueLinkSource, ThreadIssueLink};
+use cgear_workspace::forge_issues::{
+    DEFAULT_ISSUE_LIST_LIMIT, IssueListState, MAX_ISSUE_COMMENT_BYTES, MAX_ISSUE_LIST_LIMIT,
+    ParsedIssueTarget,
+};
+
+pub(super) fn definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "link_issue",
+            "description": "Link a GitHub/Forgejo issue to a thread. Fetches canonical title/state from the forge.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string" },
+                    "reference": { "type": "string", "description": "owner/repo#123, #123, or 123." },
+                    "number": { "type": "integer", "minimum": 1 },
+                    "repository": { "type": "string" },
+                    "host": { "type": "string" },
+                    "threadId": { "type": "string" }
+                },
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Link issue to thread",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true
+            }
+        }),
+        json!({
+            "name": "unlink_issue",
+            "description": "Remove an issue link from a thread. Does not modify the issue itself.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string" },
+                    "reference": { "type": "string", "description": "owner/repo#123, #123, or 123." },
+                    "number": { "type": "integer", "minimum": 1 },
+                    "repository": { "type": "string" },
+                    "host": { "type": "string" },
+                    "threadId": { "type": "string" }
+                },
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Unlink issue from thread",
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        }),
+        json!({
+            "name": "issue_read",
+            "description": "Read a GitHub/Forgejo issue's body, state, labels, assignees, and recent comments.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string" },
+                    "reference": { "type": "string", "description": "owner/repo#123, #123, or 123." },
+                    "number": { "type": "integer", "minimum": 1 },
+                    "repository": { "type": "string" },
+                    "host": { "type": "string" },
+                    "threadId": { "type": "string" }
+                },
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Read issue",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true
+            }
+        }),
+        json!({
+            "name": "issue_list",
+            "description": "List issues in this thread's GitHub/Forgejo repository.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "state": { "type": "string", "enum": ["open", "closed", "all"], "description": "Default: open." },
+                    "query": { "type": "string", "maxLength": 200 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Default: 30." },
+                    "threadId": { "type": "string" }
+                },
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "List issues",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true
+            }
+        }),
+        json!({
+            "name": "issue_comment",
+            "description": "Post a comment on an issue in this project's own repository.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string" },
+                    "reference": { "type": "string", "description": "owner/repo#123, #123, or 123." },
+                    "number": { "type": "integer", "minimum": 1 },
+                    "repository": { "type": "string" },
+                    "host": { "type": "string" },
+                    "body": { "type": "string", "minLength": 1, "maxLength": 65536 },
+                    "threadId": { "type": "string" }
+                },
+                "required": ["body"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Comment on issue",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": true
+            }
+        }),
+    ]
+}
+
+impl OrchestratorMcpService {
+    /// Rejects issue mutations on archived threads, fenced peer links, handoff-released
+    /// threads, cross-project threads, or sessions whose ceiling is below the target thread.
+    fn ensure_issue_write_allowed(&self, thread_id: &ThreadId) -> Result<ThreadShell, McpToolError> {
+        let caller = self.parent_thread()?;
+        if caller.archived_at.is_some() {
+            return Err(McpToolError::forbidden(
+                "Issue write operations are not allowed on archived threads.",
+            ));
+        }
+        if caller.link_origin.as_ref().is_some_and(|link| link.fenced) {
+            return Err(McpToolError::forbidden(
+                "Issue write operations are not allowed on fenced peer links.",
+            ));
+        }
+        if let Some(reason) = cgear_core::orchestrator::check_handoff_mutation_lock(&caller) {
+            return Err(McpToolError::forbidden(reason));
+        }
+        let target = self.ensure_thread_in_project(thread_id)?;
+        if target.archived_at.is_some() {
+            return Err(McpToolError::forbidden(
+                "Issue write operations are not allowed on archived threads.",
+            ));
+        }
+        if target.link_origin.as_ref().is_some_and(|link| link.fenced) {
+            return Err(McpToolError::forbidden(
+                "Issue write operations are not allowed on fenced peer links.",
+            ));
+        }
+        if let Some(reason) = cgear_core::orchestrator::check_handoff_mutation_lock(&target) {
+            return Err(McpToolError::forbidden(reason));
+        }
+        if thread_id != &self.scope.parent_thread_id
+            && target
+                .runtime_mode
+                .is_above(self.scope.effective_runtime_mode)
+        {
+            return Err(McpToolError::forbidden(
+                "Target thread runtime mode is above this session's ceiling.",
+            ));
+        }
+        Ok(target)
+    }
+
+    fn resolve_issue_target_for_mcp(
+        &self,
+        args: &Value,
+        root: &str,
+        thread_id: &ThreadId,
+    ) -> Result<ParsedIssueTarget, McpToolError> {
+        let url = optional_str(args, &["url"])?;
+        let reference = optional_str(args, &["reference", "ref", "key"])?;
+        let repository = optional_str(args, &["repository", "repo"])?;
+        let number = optional_u64(args, &["number"])?;
+        let host = optional_str(args, &["host"])?;
+
+        // When only a bare number is supplied, prefer an existing linked issue on the thread.
+        if url.is_none()
+            && reference.is_none()
+            && repository.is_none()
+            && host.is_none()
+            && let Some(num) = number
+        {
+            let linked = self.orchestrator.db().lock().ok().and_then(|db| {
+                ProjectionStore::list_thread_issues(db.connection(), thread_id)
+                    .ok()?
+                    .into_iter()
+                    .find(|link| link.number == num)
+            });
+            if let Some(link) = linked {
+                return cgear_workspace::forge_issues::resolve_issue_target(
+                    Some(std::path::Path::new(root)),
+                    Some(&link.url),
+                    None,
+                    Some(&link.repository),
+                    Some(link.number),
+                    Some(&link.host),
+                )
+                .map_err(|e| McpToolError::invalid(e.to_string()));
+            }
+        }
+
+        cgear_workspace::forge_issues::resolve_issue_target(
+            Some(std::path::Path::new(root)),
+            url.as_deref(),
+            reference.as_deref(),
+            repository.as_deref(),
+            number,
+            host.as_deref(),
+        )
+        .map_err(|e| McpToolError::invalid(e.to_string()))
+    }
+
+    pub(super) async fn link_issue(&self, args: &Value) -> Result<Value, McpToolError> {
+        let thread_id = optional_str(args, &["threadId", "thread_id"])?
+            .map(ThreadId::new)
+            .unwrap_or_else(|| self.scope.parent_thread_id.clone());
+        self.ensure_issue_write_allowed(&thread_id)?;
+        let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
+        let target = self.resolve_issue_target_for_mcp(args, &root, &thread_id)?;
+
+        let root_for_call = root.clone();
+        let remote = target.to_remote();
+        let number = target.number;
+        let detail = tokio::task::spawn_blocking(move || {
+            cgear_workspace::forge_issues::read_issue(root_for_call, Some(&remote), number)
+        })
+        .await
+        .map_err(|e| McpToolError::internal(e.to_string()))?
+        .map_err(|e| McpToolError::new("forge_error", e.to_string()))?;
+
+        let link = ThreadIssueLink {
+            thread_id: thread_id.clone(),
+            forge: detail.forge,
+            host: detail.host,
+            repository: detail.repository,
+            number: detail.number,
+            url: detail.url,
+            display_key: detail.display_key,
+            title: detail.title,
+            state: detail.state,
+            source: IssueLinkSource::Agent,
+            linked_at: IsoDateTime::now(),
+        };
+        let (saved, already_linked) = self
+            .orchestrator
+            .link_thread_issue(&link)
+            .map_err(|e| McpToolError::internal(e.to_string()))?;
+
+        Ok(json!({
+            "issue": saved,
+            "alreadyLinked": already_linked,
+        }))
+    }
+
+    pub(super) async fn unlink_issue(&self, args: &Value) -> Result<Value, McpToolError> {
+        let thread_id = optional_str(args, &["threadId", "thread_id"])?
+            .map(ThreadId::new)
+            .unwrap_or_else(|| self.scope.parent_thread_id.clone());
+        self.ensure_issue_write_allowed(&thread_id)?;
+        let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
+        let target = self.resolve_issue_target_for_mcp(args, &root, &thread_id)?;
+
+        let was_linked = self
+            .orchestrator
+            .unlink_thread_issue(&thread_id, &target.host, &target.repository, target.number)
+            .map_err(|e| McpToolError::internal(e.to_string()))?;
+
+        Ok(json!({
+            "host": target.host,
+            "repository": target.repository,
+            "number": target.number,
+            "url": target.url,
+            "wasLinked": was_linked,
+        }))
+    }
+
+    pub(super) async fn issue_read(&self, args: &Value) -> Result<Value, McpToolError> {
+        let thread_id = optional_str(args, &["threadId", "thread_id"])?
+            .map(ThreadId::new)
+            .unwrap_or_else(|| self.scope.parent_thread_id.clone());
+        self.ensure_thread_in_project(&thread_id)?;
+        let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
+        let target = self.resolve_issue_target_for_mcp(args, &root, &thread_id)?;
+
+        let remote = target.to_remote();
+        let number = target.number;
+        let detail = tokio::task::spawn_blocking(move || {
+            cgear_workspace::forge_issues::read_issue(root, Some(&remote), number)
+        })
+        .await
+        .map_err(|e| McpToolError::internal(e.to_string()))?
+        .map_err(|e| McpToolError::new("forge_error", e.to_string()))?;
+
+        serde_json::to_value(detail).map_err(|e| McpToolError::internal(e.to_string()))
+    }
+
+    pub(super) async fn issue_list(&self, args: &Value) -> Result<Value, McpToolError> {
+        let thread_id = optional_str(args, &["threadId", "thread_id"])?
+            .map(ThreadId::new)
+            .unwrap_or_else(|| self.scope.parent_thread_id.clone());
+        self.ensure_thread_in_project(&thread_id)?;
+        let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
+
+        let state = match optional_str(args, &["state"])?.as_deref() {
+            Some(raw) => {
+                IssueListState::parse(raw).map_err(|e| McpToolError::invalid(e.to_string()))?
+            }
+            None => IssueListState::Open,
+        };
+        let query = optional_str(args, &["query"])?;
+        if query.as_deref().is_some_and(|q| q.chars().count() > 200) {
+            return Err(McpToolError::invalid(
+                "Argument `query` must be at most 200 characters.",
+            ));
+        }
+        let limit = optional_u64(args, &["limit"])?.unwrap_or(DEFAULT_ISSUE_LIST_LIMIT as u64) as usize;
+        if !(1..=MAX_ISSUE_LIST_LIMIT).contains(&limit) {
+            return Err(McpToolError::invalid(format!(
+                "Argument `limit` must be between 1 and {MAX_ISSUE_LIST_LIMIT}."
+            )));
+        }
+
+        let response = tokio::task::spawn_blocking(move || {
+            cgear_workspace::forge_issues::list_issues(root, state, query.as_deref(), limit)
+        })
+        .await
+        .map_err(|e| McpToolError::internal(e.to_string()))?
+        .map_err(|e| McpToolError::new("forge_error", e.to_string()))?;
+
+        serde_json::to_value(response).map_err(|e| McpToolError::internal(e.to_string()))
+    }
+
+    pub(super) async fn issue_comment(&self, args: &Value) -> Result<Value, McpToolError> {
+        let thread_id = optional_str(args, &["threadId", "thread_id"])?
+            .map(ThreadId::new)
+            .unwrap_or_else(|| self.scope.parent_thread_id.clone());
+        self.ensure_issue_write_allowed(&thread_id)?;
+        let body = required_str(args, &["body"])?;
+        if body.len() > MAX_ISSUE_COMMENT_BYTES {
+            return Err(McpToolError::invalid(format!(
+                "Argument `body` must be at most {MAX_ISSUE_COMMENT_BYTES} bytes."
+            )));
+        }
+        let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
+        let target = self.resolve_issue_target_for_mcp(args, &root, &thread_id)?;
+
+        let remote = target.to_remote();
+        let number = target.number;
+        let comment = tokio::task::spawn_blocking(move || {
+            cgear_workspace::forge_issues::comment_issue(root, Some(&remote), number, &body)
+        })
+        .await
+        .map_err(|e| McpToolError::internal(e.to_string()))?
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("outside the project's repository") {
+                McpToolError::forbidden(msg)
+            } else {
+                McpToolError::new("forge_error", msg)
+            }
+        })?;
+
+        Ok(json!({
+            "host": target.host,
+            "repository": target.repository,
+            "number": target.number,
+            "url": target.url,
+            "comment": comment,
+        }))
+    }
+}

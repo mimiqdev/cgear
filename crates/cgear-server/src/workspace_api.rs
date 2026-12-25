@@ -3110,3 +3110,331 @@ fn inspect_task_folder(state: &AppState, tid: &ThreadId) -> ApiResult<cgear_cont
     }
     Ok(Json(report))
 }
+
+// ---------------------------------------------------------------------------
+// Issue linking & reading endpoints
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct IssueTargetQuery {
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub repository: Option<String>,
+    #[serde(default)]
+    pub number: Option<u64>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub reference: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct IssueListQuery {
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+fn map_issue_err(err: anyhow::Error) -> ApiError {
+    let msg = err.to_string();
+    let lower = msg.to_ascii_lowercase();
+    let status = if lower.contains("outside the project's repository") {
+        StatusCode::FORBIDDEN
+    } else if lower.contains("not an issue")
+        || lower.contains("unsupported issue")
+        || lower.contains("invalid issue")
+        || lower.contains("invalid repository")
+        || lower.contains("cannot be empty")
+        || lower.contains("must be positive")
+        || lower.contains("points to a pull request")
+        || lower.contains("exceeds maximum size")
+        || lower.contains("provide an issue")
+    {
+        StatusCode::BAD_REQUEST
+    } else if lower.contains("not found") || lower.contains("404") {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::BAD_GATEWAY
+    };
+    ApiError::new(status, "issue_error", msg, false)
+}
+
+fn writable_issue_root(state: &AppState, id: &ThreadId) -> Result<(WorkspaceWrite, String), ApiError> {
+    let (write, thread) = writable_thread(state, id)?;
+    if thread.link_origin.as_ref().is_some_and(|link| link.fenced) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Issue write operations are not allowed on fenced peer links.",
+            false,
+        ));
+    }
+    Ok((write, resolve_thread_workspace_root(state, id)?))
+}
+
+pub(crate) async fn get_thread_issues(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+) -> ApiResult<cgear_contracts::ThreadIssuesResponse> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let tid = ThreadId::new(thread_id);
+    ensure_thread_exists(&state, &tid)?;
+    let issues = {
+        let db = state
+            .orchestrator
+            .db()
+            .lock()
+            .map_err(|_| ApiError::internal("database lock poisoned"))?;
+        ProjectionStore::list_thread_issues(db.connection(), &tid)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+    };
+    Ok(Json(cgear_contracts::ThreadIssuesResponse { issues }))
+}
+
+pub(crate) async fn post_thread_issue(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Value> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let req: cgear_contracts::LinkIssueRequest = parse_optional_json(&body)?;
+    let tid = ThreadId::new(thread_id);
+    let (_write, root) = writable_issue_root(&state, &tid)?;
+    let target = cgear_workspace::forge_issues::resolve_issue_target(
+        Some(std::path::Path::new(&root)),
+        req.url.as_deref(),
+        req.reference.as_deref(),
+        req.repository.as_deref(),
+        req.number,
+        req.host.as_deref(),
+    )
+    .map_err(|err| ApiError::bad_request(err.to_string()))?;
+
+    let remote = target.to_remote();
+    let number = target.number;
+    let detail = tokio::task::spawn_blocking(move || {
+        cgear_workspace::forge_issues::read_issue(root, Some(&remote), number)
+    })
+    .await
+    .map_err(|err| ApiError::internal(err.to_string()))?
+    .map_err(map_issue_err)?;
+
+    let link = cgear_contracts::ThreadIssueLink {
+        thread_id: tid,
+        forge: detail.forge,
+        host: detail.host,
+        repository: detail.repository,
+        number: detail.number,
+        url: detail.url,
+        display_key: detail.display_key,
+        title: detail.title,
+        state: detail.state,
+        source: cgear_contracts::IssueLinkSource::Manual,
+        linked_at: cgear_contracts::IsoDateTime::now(),
+    };
+    let (saved, already_linked) = state
+        .orchestrator
+        .link_thread_issue(&link)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    Ok(Json(json!({ "issue": saved, "alreadyLinked": already_linked })))
+}
+
+pub(crate) async fn delete_thread_issue(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    Query(query): Query<IssueTargetQuery>,
+    body: Bytes,
+) -> ApiResult<Value> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let body_parsed: IssueTargetQuery = if body.is_empty() {
+        IssueTargetQuery::default()
+    } else {
+        parse_optional_json(&body)?
+    };
+    let host = query.host.or(body_parsed.host);
+    let repository = query.repository.or(body_parsed.repository);
+    let number = query.number.or(body_parsed.number);
+    let url = query.url.or(body_parsed.url);
+    let reference = query.reference.or(body_parsed.reference);
+
+    let tid = ThreadId::new(thread_id);
+    let (_write, root) = writable_issue_root(&state, &tid)?;
+    let target = if let (Some(h), Some(r), Some(n)) = (
+        host.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        repository.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        number.filter(|n| *n > 0),
+    ) {
+        (h.to_ascii_lowercase(), r.to_owned(), n)
+    } else {
+        let parsed = cgear_workspace::forge_issues::resolve_issue_target(
+            Some(std::path::Path::new(&root)),
+            url.as_deref(),
+            reference.as_deref(),
+            repository.as_deref(),
+            number,
+            host.as_deref(),
+        )
+        .map_err(|err| ApiError::bad_request(err.to_string()))?;
+        (parsed.host, parsed.repository, parsed.number)
+    };
+
+    let was_linked = state
+        .orchestrator
+        .unlink_thread_issue(&tid, &target.0, &target.1, target.2)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    Ok(Json(json!({
+        "host": target.0,
+        "repository": target.1,
+        "number": target.2,
+        "wasLinked": was_linked,
+    })))
+}
+
+pub(crate) async fn get_thread_issue_detail(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((thread_id, number)): Path<(String, u64)>,
+    Query(query): Query<IssueTargetQuery>,
+) -> ApiResult<cgear_contracts::IssueDetail> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    if number == 0 {
+        return Err(ApiError::bad_request("Issue number must be positive."));
+    }
+    let tid = ThreadId::new(thread_id);
+    ensure_thread_exists(&state, &tid)?;
+    let root = resolve_thread_workspace_root(&state, &tid)?;
+
+    let target = if query.host.is_some() || query.repository.is_some() {
+        cgear_workspace::forge_issues::resolve_issue_target(
+            Some(std::path::Path::new(&root)),
+            None,
+            None,
+            query.repository.as_deref(),
+            Some(number),
+            query.host.as_deref(),
+        )
+        .map_err(|err| ApiError::bad_request(err.to_string()))?
+    } else {
+        let linked = state.orchestrator.db().lock().ok().and_then(|db| {
+            ProjectionStore::list_thread_issues(db.connection(), &tid)
+                .ok()?
+                .into_iter()
+                .find(|link| link.number == number)
+        });
+        if let Some(link) = linked {
+            cgear_workspace::forge_issues::resolve_issue_target(
+                Some(std::path::Path::new(&root)),
+                Some(&link.url),
+                None,
+                Some(&link.repository),
+                Some(link.number),
+                Some(&link.host),
+            )
+            .map_err(|err| ApiError::bad_request(err.to_string()))?
+        } else {
+            cgear_workspace::forge_issues::resolve_issue_target(
+                Some(std::path::Path::new(&root)),
+                None,
+                None,
+                None,
+                Some(number),
+                None,
+            )
+            .map_err(|err| ApiError::bad_request(err.to_string()))?
+        }
+    };
+
+    let remote = target.to_remote();
+    let detail = tokio::task::spawn_blocking(move || {
+        cgear_workspace::forge_issues::read_issue(root, Some(&remote), number)
+    })
+    .await
+    .map_err(|err| ApiError::internal(err.to_string()))?
+    .map_err(map_issue_err)?;
+    Ok(Json(detail))
+}
+
+pub(crate) async fn post_thread_issue_comment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((thread_id, number)): Path<(String, u64)>,
+    body: Bytes,
+) -> ApiResult<cgear_contracts::IssueComment> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    if number == 0 {
+        return Err(ApiError::bad_request("Issue number must be positive."));
+    }
+    if body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Err(ApiError::bad_request("Request body cannot be empty."));
+    }
+    let req: cgear_contracts::IssueCommentCreateRequest =
+        serde_json::from_slice(&body).map_err(|err| ApiError::bad_request(err.to_string()))?;
+    let tid = ThreadId::new(thread_id);
+    let (_write, root) = writable_issue_root(&state, &tid)?;
+    let target = cgear_workspace::forge_issues::resolve_issue_target(
+        Some(std::path::Path::new(&root)),
+        None,
+        None,
+        req.repository.as_deref(),
+        Some(number),
+        req.host.as_deref(),
+    )
+    .map_err(|err| ApiError::bad_request(err.to_string()))?;
+
+    let remote = target.to_remote();
+    let comment_body = req.body;
+    let comment = tokio::task::spawn_blocking(move || {
+        cgear_workspace::forge_issues::comment_issue(root, Some(&remote), number, &comment_body)
+    })
+    .await
+    .map_err(|err| ApiError::internal(err.to_string()))?
+    .map_err(map_issue_err)?;
+    Ok(Json(comment))
+}
+
+pub(crate) async fn get_project_issues(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+    Query(query): Query<IssueListQuery>,
+) -> ApiResult<cgear_contracts::IssueListResponse> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let pid = ProjectId::new(project_id);
+    let project = state
+        .orchestrator
+        .get_project_shell(&pid)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .ok_or_else(|| ApiError::not_found(format!("Project {pid} not found.")))?;
+    let list_state = match query.state.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => cgear_workspace::forge_issues::IssueListState::parse(raw)
+            .map_err(|err| ApiError::bad_request(err.to_string()))?,
+        _ => cgear_workspace::forge_issues::IssueListState::Open,
+    };
+    let limit = query
+        .limit
+        .unwrap_or(cgear_workspace::forge_issues::DEFAULT_ISSUE_LIST_LIMIT);
+    if !(1..=cgear_workspace::forge_issues::MAX_ISSUE_LIST_LIMIT).contains(&limit) {
+        return Err(ApiError::bad_request(format!(
+            "Parameter `limit` must be between 1 and {}.",
+            cgear_workspace::forge_issues::MAX_ISSUE_LIST_LIMIT
+        )));
+    }
+    let root = project.workspace_root;
+    let q = query.query.filter(|s| !s.trim().is_empty());
+    let response = tokio::task::spawn_blocking(move || {
+        cgear_workspace::forge_issues::list_issues(root, list_state, q.as_deref(), limit)
+    })
+    .await
+    .map_err(|err| ApiError::internal(err.to_string()))?
+    .map_err(map_issue_err)?;
+    Ok(Json(response))
+}

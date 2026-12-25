@@ -1,5 +1,5 @@
 import { cleanup, computed, effect, type JSX, Scroll, signal, Text, untracked, View } from "nsh";
-import { Button as BaseButton, Progress } from "nsh/base";
+import { Button as BaseButton, Input, Progress } from "nsh/base";
 import {
   Alert,
   AlertDescription,
@@ -28,12 +28,23 @@ import type {
   TaskFolderInspection,
   ThreadDetail,
   ThreadId,
+  ThreadIssueLink,
   TokenUsage,
   VcsBranchSnapshot,
   VcsStatusSnapshot,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { UiIcon } from "./icons";
+import { describeError } from "./logic";
+import { openExternalUrl } from "./PullRequestPanel";
+import {
+  formatIssueChipLabel,
+  issueLinkKey,
+  issueStateBadgeClass,
+  issueStateIconClass,
+  issueStateLabel,
+  parseIssueInput,
+} from "./threadIssues";
 import { UiTooltip } from "./primitives";
 import {
   cacheHitRatePercent,
@@ -71,6 +82,7 @@ export interface ThreadDetailsPanelProps {
   registry: ClientRegistry;
   onOpenSubagent: (id: ThreadId | null) => void;
   onOpenPullRequest?: () => void;
+  onOpenIssue?: (link: ThreadIssueLink) => void;
   onOpenChanges?: () => void;
   onRunProjectScript?: (script: ProjectScript) => void;
   onOpenProjectScripts?: () => void;
@@ -604,6 +616,177 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
     open.set(false);
     props.onOpenSubagent(id);
   };
+
+  const linkedIssues = computed<ThreadIssueLink[]>(() => activeThread()?.issues ?? []);
+  const issueInputOpen = signal(false);
+  const issueInputText = signal("");
+  const issueLinking = signal(false);
+  const issueUnlinkingKey = signal<string | null>(null);
+  const issueLinkError = signal<string | null>(null);
+
+  const handleLinkIssue = async () => {
+    const envId = registry.activeEnvironmentId();
+    const tid = registry.activeThreadId();
+    if (!envId || !tid || issueLinking()) return;
+    const parsed = parseIssueInput(issueInputText());
+    if (!parsed) {
+      issueLinkError.set("Enter #123, owner/repo#123, or a GitHub/Forgejo issue URL.");
+      return;
+    }
+    issueLinking.set(true);
+    issueLinkError.set(null);
+    try {
+      await registry.linkThreadIssue(envId, tid, parsed);
+      issueInputText.set("");
+      issueInputOpen.set(false);
+    } catch (err) {
+      issueLinkError.set(describeError(err));
+    } finally {
+      issueLinking.set(false);
+    }
+  };
+
+  const handleUnlinkIssue = async (link: ThreadIssueLink) => {
+    const envId = registry.activeEnvironmentId();
+    const tid = registry.activeThreadId();
+    if (!envId || !tid || issueUnlinkingKey() !== null) return;
+    const key = issueLinkKey(link);
+    issueUnlinkingKey.set(key);
+    try {
+      await registry.unlinkThreadIssue(envId, tid, {
+        host: link.host,
+        repository: link.repository,
+        number: link.number,
+      });
+    } catch (err) {
+      toast.error(describeError(err));
+    } finally {
+      issueUnlinkingKey.set(null);
+    }
+  };
+
+  const renderLinkedIssues = () => (
+    <View class="gap-1" testID="thread-details-issues">
+      <View class="flex-row items-center justify-between gap-2 px-2">
+        <Text class="text-xs font-medium text-muted-foreground">
+          {linkedIssues().length > 0
+            ? `Linked issues (${linkedIssues().length})`
+            : "Linked issues"}
+        </Text>
+        <Button
+          variant="ghost"
+          size="xs"
+          onPress={() => {
+            issueLinkError.set(null);
+            issueInputOpen.set(!issueInputOpen());
+          }}
+          testID="thread-details-link-issue-toggle"
+          class="h-5 gap-1 rounded-md px-1.5 text-[11px]"
+        >
+          <UiIcon name={issueInputOpen() ? "x" : "plus"} class="size-3 tint-muted-foreground" />
+          <Text class="text-[11px] text-muted-foreground">
+            {issueInputOpen() ? "Cancel" : "Link"}
+          </Text>
+        </Button>
+      </View>
+
+      <If when={issueInputOpen()}>
+        <View class="gap-1 px-2 pb-1">
+          <View class="flex-row items-center gap-1">
+            <Input
+              value={issueInputText()}
+              onChange={({ value }) => {
+                issueInputText.set(value);
+                if (issueLinkError() !== null) issueLinkError.set(null);
+              }}
+              onSubmit={() => void handleLinkIssue()}
+              placeholder="#123, owner/repo#123, or URL"
+              accessibilityLabel="Issue reference"
+              testID="thread-details-link-issue-input"
+              class="h-7 min-w-0 flex-1 rounded-md border border-border/70 bg-background px-2 text-xs text-foreground"
+            />
+            <Button
+              variant="default"
+              size="xs"
+              disabled={issueLinking() || issueInputText().trim() === ""}
+              onPress={() => void handleLinkIssue()}
+              testID="thread-details-link-issue-submit"
+              class="h-7 shrink-0 px-2 text-xs"
+            >
+              <If when={issueLinking()}>
+                <Spinner class="size-3" accessibilityLabel="Linking issue" />
+              </If>
+              <If when={!issueLinking()}>
+                <Text class="text-xs">Add</Text>
+              </If>
+            </Button>
+          </View>
+          <If when={issueLinkError() !== null}>
+            <Text class="text-[11px] text-red-600 dark:text-red-400">
+              {issueLinkError()}
+            </Text>
+          </If>
+        </View>
+      </If>
+
+      <Each of={linkedIssues()} key={(issue) => issueLinkKey(issue)}>
+        {(issue) => {
+          const key = issueLinkKey(issue());
+          return (
+            <View
+              class="flex-row items-center gap-1 rounded-md px-2 py-1 hover:bg-accent/60"
+              testID={`thread-details-issue-${issue().number}`}
+            >
+              <BaseButton
+                class="min-w-0 flex-1 flex-row items-center gap-1.5 text-left"
+                accessibilityLabel={`Open issue ${formatIssueChipLabel(issue())}: ${issue().title}`}
+                onPress={() => {
+                  open.set(false);
+                  props.onOpenIssue?.(issue());
+                }}
+              >
+                <UiIcon
+                  name={issue().state === "closed" ? "checkCircle" : "circleDot"}
+                  class={issueStateIconClass(issue().state)}
+                />
+                <Text class="shrink-0 font-mono text-xs font-medium text-foreground">
+                  {formatIssueChipLabel(issue())}
+                </Text>
+                <Text class="min-w-0 flex-1 truncate text-xs text-foreground">
+                  {issue().title}
+                </Text>
+              </BaseButton>
+              <Badge
+                variant="outline"
+                label={issueStateLabel(issue().state)}
+                class={`shrink-0 px-1 py-0 text-[10px] leading-tight ${issueStateBadgeClass(issue().state)}`}
+              />
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                accessibilityLabel={`Open issue ${formatIssueChipLabel(issue())} in browser`}
+                class="size-5 shrink-0 rounded-md"
+                onPress={() => openExternalUrl(issue().url)}
+              >
+                <UiIcon name="externalLink" class="size-3 tint-muted-foreground" />
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                disabled={issueUnlinkingKey() === key}
+                accessibilityLabel={`Unlink issue ${formatIssueChipLabel(issue())}`}
+                testID={`thread-details-unlink-issue-${issue().number}`}
+                class="size-5 shrink-0 rounded-md"
+                onPress={() => void handleUnlinkIssue(issue())}
+              >
+                <UiIcon name="unlink" class="size-3 tint-muted-foreground" />
+              </Button>
+            </View>
+          );
+        }}
+      </Each>
+    </View>
+  );
 
   const renderEnvironment = () => (
     <If when={envInfo()}>
@@ -1374,6 +1557,13 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                     </View>
                   )}
                 </Each>
+
+                <If when={activeSections().length > 0}>
+                  <Separator class="bg-border/50" />
+                </If>
+                <View class="gap-0.5 px-1.5 py-1.5">
+                  {renderLinkedIssues()}
+                </View>
 
                 <If when={activeSections().length === 0}>
                   <View class="p-1.5">

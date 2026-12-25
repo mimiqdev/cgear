@@ -207,6 +207,7 @@ fn seed_project_and_thread(
                 side_chat: false,
                 queue_held: false,
                 limit_recovery: None,
+                issues: Vec::new(),
             },
         )?;
         Ok(())

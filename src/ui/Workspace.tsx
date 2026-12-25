@@ -19,7 +19,7 @@ import {
   Spinner,
 } from "nsh-shadcn";
 
-import type { EnvironmentId, ProjectId, ThreadId, ThreadShell, TurnItemId } from "../contracts";
+import type { EnvironmentId, ProjectId, ThreadId, ThreadIssueLink, ThreadShell, TurnItemId } from "../contracts";
 import type { ClientRegistry, DesktopUpdater, LocalBackendManager } from "../runtime";
 import { clientRegistry, desktopUpdater as defaultDesktopUpdater } from "../runtime";
 import {
@@ -57,6 +57,7 @@ import {
 } from "./desktopShell";
 import { PairingDialog } from "./PairingDialog";
 import { RightPanel, type RequestedPullRequest } from "./RightPanel";
+import type { RequestedIssueTarget } from "./IssueDetailPanel";
 import { SettingsDialog } from "./SettingsDialog";
 import { Sidebar } from "./Sidebar";
 import {
@@ -433,6 +434,7 @@ export function Workspace(props: WorkspaceProps) {
   let sideChatRequestNonce = 0;
   const sideChatErrorBanner = signal<string | null>(null);
   const requestedPullRequest = signal<RequestedPullRequest | null>(null);
+  const requestedIssue = signal<RequestedIssueTarget | null>(null);
   const requestedChanges = signal<{ nonce: number } | null>(null);
   const createPrRequestNonce = signal(0);
   const requestedItemId = signal<TurnItemId | null>(null);
@@ -803,6 +805,18 @@ export function Workspace(props: WorkspaceProps) {
       nonce: (prev?.nonce ?? 0) + 1,
       ...(target?.reference ? { reference: target.reference } : {}),
       ...(target?.url ? { url: target.url } : {}),
+    }));
+    openInspector();
+  };
+
+  const openIssueInInspector = (link: ThreadIssueLink) => {
+    requestedIssue.update((prev) => ({
+      number: link.number,
+      host: link.host,
+      repository: link.repository,
+      url: link.url,
+      title: link.title,
+      nonce: (prev?.nonce ?? 0) + 1,
     }));
     openInspector();
   };
@@ -1374,6 +1388,7 @@ export function Workspace(props: WorkspaceProps) {
             <ChatHeader
               onOpenSubagent={openSubagentInInspector}
               onOpenPullRequest={openPullRequestInInspector}
+              onOpenIssue={openIssueInInspector}
               onOpenChanges={openChangesInInspector}
               createPrRequestNonce={createPrRequestNonce()}
               registry={registry}
@@ -1628,6 +1643,8 @@ export function Workspace(props: WorkspaceProps) {
                 onAddSideChatToParent={handleAddSideChatToParent}
                 requestedPullRequest={requestedPullRequest()}
                 onClearRequestedPullRequest={() => requestedPullRequest.set(null)}
+                requestedIssue={requestedIssue()}
+                onClearRequestedIssue={() => requestedIssue.set(null)}
                 requestedChanges={requestedChanges()}
                 onClearRequestedChanges={() => requestedChanges.set(null)}
                 onCreatePullRequest={requestCreatePullRequest}
@@ -1758,6 +1775,8 @@ export function Workspace(props: WorkspaceProps) {
               onAddSideChatToParent={handleAddSideChatToParent}
               requestedPullRequest={requestedPullRequest()}
               onClearRequestedPullRequest={() => requestedPullRequest.set(null)}
+              requestedIssue={requestedIssue()}
+              onClearRequestedIssue={() => requestedIssue.set(null)}
               requestedChanges={requestedChanges()}
               onClearRequestedChanges={() => requestedChanges.set(null)}
               onCreatePullRequest={requestCreatePullRequest}
