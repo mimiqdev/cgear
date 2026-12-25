@@ -1,10 +1,9 @@
-import type { Accessor, InputRef, PressEvent } from "nsh";
-import { cleanup, Clipboard, computed, effect, keymap, lifecycle, Scroll, signal, Text, untracked, View } from "nsh";
+import type { Accessor, InputRef, JSX, ListRef, PressEvent } from "nsh";
+import { cleanup, Clipboard, computed, effect, keymap, lifecycle, List, Scroll, signal, Text, untracked, View } from "nsh";
 import {
   Button as BaseButton,
   DiffView,
   type DiffAnnotation,
-  type DiffFile,
   type DiffLayout,
   type DiffLine,
   type DiffLineRange,
@@ -165,6 +164,7 @@ import {
   fileDisplayPath,
   toNshTreeItems,
   type ChangesDiffFileEntry,
+  type RawPatchSectionInput,
 } from "./changesDiffModel";
 import {
   buildPrDiffTree,
@@ -393,6 +393,392 @@ function buildDiffViewIndex(lines: readonly ReviewDiffLine[]): DiffViewIndex {
     }
   }
   return { oldByDiffLine, newByDiffLine, keyToDiffCoord };
+}
+
+interface ScopedDiffLineRange {
+  readonly filePath: string;
+  readonly range: DiffLineRange;
+}
+
+interface ChangesFileDiffBodyProps {
+  filePath: string;
+  patch: string;
+  section: RawPatchSectionInput | null;
+  layout: Accessor<DiffLayout>;
+  ignoreWhitespace: Accessor<boolean>;
+  softWrap: Accessor<boolean>;
+  resolvedAnnotations: Accessor<readonly ResolvedReviewAnnotation[]>;
+  commentTarget: Accessor<ReviewCommentTarget | null>;
+  activeContextKey: Accessor<string | null>;
+  renderAnnotation: (value: DiffAnnotation) => JSX.Element;
+  onRegisterRef: (filePath: string, ref: DiffViewRef) => void;
+  onUnregisterRef: (filePath: string) => void;
+  onOpenComposerFromRange: (index: DiffViewIndex, range: DiffLineRange) => void;
+  onOpenComposerFromDiffLine: (filePath: string, index: DiffViewIndex, diffLine: DiffLine) => void;
+  onLineSelectionChange: (filePath: string, range: DiffLineRange | null) => void;
+}
+
+function ChangesFileDiffBody(props: ChangesFileDiffBodyProps) {
+  const fileIndex = computed(() => {
+    const section = props.section ?? { patch: props.patch, fallbackPath: props.filePath };
+    return buildDiffViewIndex(parseReviewPatchSections([section]));
+  });
+  const annotations = computed<DiffAnnotation[]>(() => {
+    const index = fileIndex();
+    const list: DiffAnnotation[] = [];
+    for (const entry of props.resolvedAnnotations()) {
+      if (entry.status === "unresolved" || entry.annotation.filePath !== props.filePath) continue;
+      const key = entry.line?.annotationKey ?? entry.anchorKey;
+      if (!key) continue;
+      const coord = index.keyToDiffCoord.get(key);
+      if (!coord) continue;
+      list.push({
+        id: entry.annotation.id,
+        side: coord.side,
+        line: coord.line,
+      });
+    }
+    const target = props.commentTarget();
+    const contextKey = props.activeContextKey();
+    if (
+      target !== null &&
+      contextKey !== null &&
+      target.contextKey === contextKey &&
+      target.line.filePath === props.filePath &&
+      target.line.annotationKey !== null
+    ) {
+      const coord = index.keyToDiffCoord.get(target.line.annotationKey);
+      if (coord) {
+        list.push({
+          id: DRAFT_ANNOTATION_ID,
+          side: coord.side,
+          line: coord.line,
+        });
+      }
+    }
+    return list;
+  });
+
+  cleanup(() => props.onUnregisterRef(props.filePath));
+
+  return (
+    <DiffView
+      ref={(ref) => props.onRegisterRef(props.filePath, ref)}
+      patch={props.patch}
+      layout={props.layout()}
+      ignoreWhitespace={props.ignoreWhitespace()}
+      inline="wordAlt"
+      indicators="classic"
+      softWrap={props.softWrap()}
+      selectLineOnPress
+      fontSize={11}
+      lineHeight={20}
+      annotations={annotations()}
+      renderAnnotation={props.renderAnnotation}
+      renderAddAnnotation={(range) => (
+        <BaseButton
+          onPress={() => props.onOpenComposerFromRange(fileIndex(), range)}
+          accessibilityLabel="Add review comment"
+          class="size-4 items-center justify-center rounded bg-primary shadow-xs active:opacity-80"
+        >
+          <Text class="text-[11px] font-semibold leading-none text-primary-foreground">
+            +
+          </Text>
+        </BaseButton>
+      )}
+      onLineNumberPress={({ line }) => props.onOpenComposerFromDiffLine(props.filePath, fileIndex(), line)}
+      onLineSelectionChange={({ range }) => props.onLineSelectionChange(props.filePath, range)}
+      class="w-full max-h-[600px] border-t border-border/40"
+    />
+  );
+}
+
+interface ChangesDiffListRowProps {
+  entry: Accessor<ChangesDiffFileEntry>;
+  reviewSection: Accessor<RawPatchSectionInput | null>;
+  isExpanded: Accessor<boolean>;
+  diffScope: Accessor<GitDiffScope>;
+  matchingRows: Accessor<readonly VcsEntryRow[]>;
+  commentCount: Accessor<number>;
+  confirmDiscardKey: Accessor<string | null>;
+  discardingKey: Accessor<string | null>;
+  stagingKey: Accessor<string | null>;
+  hasOnOpenFile: Accessor<boolean>;
+  diffViewLayout: Accessor<DiffLayout>;
+  ignoreWhitespace: Accessor<boolean>;
+  softWrap: Accessor<boolean>;
+  resolvedAnnotations: Accessor<readonly ResolvedReviewAnnotation[]>;
+  commentTarget: Accessor<ReviewCommentTarget | null>;
+  activeContextKey: Accessor<string | null>;
+  renderAnnotation: (value: DiffAnnotation) => JSX.Element;
+  onToggleFile: (filePath: string) => void;
+  onCommentFile: (filePath: string) => void;
+  onCopyPath: (filePath: string) => void;
+  onOpenFile: (filePath: string) => void;
+  onOpenCommentsDrawer: (filePath: string) => void;
+  onToggleStage: (row: VcsEntryRow) => void;
+  onRequestDiscard: (row: VcsEntryRow) => void;
+  onConfirmDiscard: (row: VcsEntryRow) => void;
+  onCancelDiscard: () => void;
+  onRegisterDiffView: (filePath: string, ref: DiffViewRef) => void;
+  onUnregisterDiffView: (filePath: string) => void;
+  onOpenComposerFromRange: (index: DiffViewIndex, range: DiffLineRange) => void;
+  onOpenComposerFromDiffLine: (filePath: string, index: DiffViewIndex, diffLine: DiffLine) => void;
+  onLineSelectionChange: (filePath: string, range: DiffLineRange | null) => void;
+}
+
+function ChangesDiffListRow(props: ChangesDiffListRowProps) {
+  const hovered = signal(false);
+  effect(() => {
+    props.entry().path;
+    hovered.set(false);
+  });
+
+  const meta = computed(() => props.entry());
+  const statusMeta = computed(() => formatDiffFileStatus(meta().status));
+  const additions = computed(() => meta().additions);
+  const deletions = computed(() => meta().deletions);
+  const displayPath = computed(() => fileDisplayPath(meta().path, meta().previousPath));
+  const isBinary = computed(() => meta().binary === true);
+  const filePatch = computed(() => props.reviewSection()?.patch ?? meta().patch ?? "");
+  const hasTextDiff = computed(() => !isBinary() && filePatch().trim() !== "");
+  const primaryRow = computed(() => {
+    const rows = props.matchingRows();
+    if (rows.length === 0) return null;
+    return props.diffScope() === "staged"
+      ? (rows.find((r) => r.staged) ?? rows[0] ?? null)
+      : (rows.find((r) => !r.staged) ?? rows[0] ?? null);
+  });
+  const hasStaged = computed(() => props.matchingRows().some((r) => r.staged));
+  const rowConfirmingDiscard = computed(() => {
+    const row = primaryRow();
+    return row !== null && props.confirmDiscardKey() === row.key;
+  });
+  const rowOtherActionBusy = computed(() => {
+    const row = primaryRow();
+    if (row === null) return false;
+    return (
+      props.discardingKey() !== null ||
+      (props.stagingKey() !== null && props.stagingKey() !== row.key)
+    );
+  });
+  const showActions = computed(
+    () => hovered() || props.isExpanded() || rowConfirmingDiscard(),
+  );
+
+  return (
+    <View class="w-full flex-col border-b border-border/50">
+      <View
+        class="h-8 w-full flex-row items-center gap-2 bg-muted/35 px-2.5"
+        onMouseEnter={() => hovered.set(true)}
+        onMouseLeave={() => hovered.set(false)}
+        onFocusIn={() => hovered.set(true)}
+        onFocusOut={() => hovered.set(false)}
+      >
+        <BaseButton
+          testID={`vcs-diff-file-toggle-${meta().path}`}
+          accessibilityLabel={`${props.isExpanded() ? "Collapse" : "Expand"} diff for ${meta().path}`}
+          onPress={() => props.onToggleFile(meta().path)}
+          class="min-w-0 flex-1 flex-row items-center gap-2 py-1 transition hover:opacity-80"
+        >
+          <UiIcon
+            name={props.isExpanded() ? "chevronDown" : "chevronRight"}
+            class="size-3.5 shrink-0 tint-muted-foreground"
+          />
+          <UiBadge label={statusMeta().badge} tone={statusMeta().tone} mono />
+          <Text
+            testID={`vcs-diff-file-${meta().path}`}
+            class="min-w-0 flex-1 truncate font-mono text-xs text-foreground select-text"
+          >
+            {displayPath()}
+          </Text>
+        </BaseButton>
+
+        <If when={hasStaged() && props.diffScope() === "working"}>
+          <Badge
+            variant="outline"
+            label="Staged"
+            class="h-4 shrink-0 border-emerald-500/30 bg-emerald-500/10 px-1.5 text-[10px] font-normal text-emerald-700 dark:text-emerald-300"
+          />
+        </If>
+
+        <If when={isBinary()}>
+          <Badge
+            variant="outline"
+            label="Binary"
+            class="h-4 shrink-0 px-1.5 text-[10px] font-normal text-muted-foreground"
+          />
+        </If>
+
+        <If when={props.commentCount() > 0}>
+          <BaseButton
+            testID={`vcs-diff-file-comments-badge-${meta().path}`}
+            accessibilityLabel={`${props.commentCount()} review comments on ${meta().path}`}
+            onPress={() => props.onOpenCommentsDrawer(meta().path)}
+            class="shrink-0 rounded active:opacity-80"
+          >
+            <Badge
+              variant="secondary"
+              label={`${props.commentCount()} ${props.commentCount() === 1 ? "comment" : "comments"}`}
+              class="h-4 border border-primary/30 bg-primary/10 px-1.5 font-mono text-[10px] font-medium text-primary"
+            />
+          </BaseButton>
+        </If>
+
+        <If when={showActions()}>
+          <View class="shrink-0 flex-row items-center gap-0.5">
+            <UiTooltip
+              text="Add review comment"
+              side="bottom"
+              trigger={
+                <UiIconButton
+                  icon="messageSquare"
+                  size="xs"
+                  accessibilityLabel={`Add review comment on ${meta().path}`}
+                  onPress={() => props.onCommentFile(meta().path)}
+                  testID={`vcs-diff-comment-file-${meta().path}`}
+                />
+              }
+            />
+
+            <UiTooltip
+              text="Copy file path"
+              side="bottom"
+              trigger={
+                <UiIconButton
+                  icon="copy"
+                  size="xs"
+                  accessibilityLabel={`Copy path ${meta().path}`}
+                  onPress={() => props.onCopyPath(meta().path)}
+                  testID={`vcs-diff-copy-path-${meta().path}`}
+                />
+              }
+            />
+
+            <If when={props.hasOnOpenFile()}>
+              <UiTooltip
+                text="Open in Files"
+                side="bottom"
+                trigger={
+                  <UiIconButton
+                    icon="fileCode"
+                    size="xs"
+                    accessibilityLabel={`Open ${meta().path} in Files`}
+                    onPress={() => props.onOpenFile(meta().path)}
+                    testID={`vcs-diff-open-file-${meta().path}`}
+                  />
+                }
+              />
+            </If>
+
+            <If when={primaryRow() !== null && !rowConfirmingDiscard()}>
+              <UiTooltip
+                text={primaryRow()!.staged ? "Unstage file" : "Stage file"}
+                side="bottom"
+                trigger={
+                  <UiIconButton
+                    icon={primaryRow()!.staged ? "check" : "plus"}
+                    size="xs"
+                    active={primaryRow()!.staged}
+                    accessibilityLabel={`${primaryRow()!.staged ? "Unstage" : "Stage"} ${primaryRow()!.path}`}
+                    disabled={rowOtherActionBusy()}
+                    onPress={() => props.onToggleStage(primaryRow()!)}
+                    testID={`vcs-${primaryRow()!.staged ? "unstage" : "stage"}-${primaryRow()!.path}`}
+                  />
+                }
+              />
+              <UiTooltip
+                text="Discard changes"
+                side="bottom"
+                trigger={
+                  <UiIconButton
+                    icon="rotateCcw"
+                    size="xs"
+                    tone="danger"
+                    accessibilityLabel={`Discard changes to ${primaryRow()!.path}`}
+                    disabled={rowOtherActionBusy()}
+                    onPress={() => props.onRequestDiscard(primaryRow()!)}
+                    testID={`vcs-discard-${primaryRow()!.path}`}
+                  />
+                }
+              />
+            </If>
+
+            <If when={primaryRow() !== null && rowConfirmingDiscard()}>
+              <Text class="shrink-0 text-[11px] text-red-600 dark:text-red-400">Discard?</Text>
+              <UiIconButton
+                icon="check"
+                size="xs"
+                tone="danger"
+                accessibilityLabel={`Confirm discard changes to ${primaryRow()!.path}`}
+                disabled={props.discardingKey() !== null}
+                onPress={() => props.onConfirmDiscard(primaryRow()!)}
+                testID={`vcs-discard-${primaryRow()!.path}`}
+              />
+              <UiIconButton
+                icon="x"
+                size="xs"
+                accessibilityLabel={`Cancel discard for ${primaryRow()!.path}`}
+                disabled={props.discardingKey() === primaryRow()!.key}
+                onPress={props.onCancelDiscard}
+                testID={`vcs-cancel-discard-${primaryRow()!.path}`}
+              />
+            </If>
+          </View>
+        </If>
+
+        <View class="shrink-0 flex-row items-center gap-1.5 pl-0.5">
+          <If when={additions() > 0 || (deletions() === 0 && !isBinary())}>
+            <Text class="font-mono text-[11px] tabular-nums text-emerald-600 dark:text-emerald-400">
+              {`+${additions()}`}
+            </Text>
+          </If>
+          <If when={deletions() > 0}>
+            <Text class="font-mono text-[11px] tabular-nums text-rose-600 dark:text-rose-400">
+              {`-${deletions()}`}
+            </Text>
+          </If>
+        </View>
+      </View>
+
+      <If when={props.isExpanded()}>
+        <Each of={[meta().path]} key={(path) => path}>
+          {(path) => (
+            <If
+              when={hasTextDiff()}
+              else={
+                <View class="border-t border-border/40 bg-background px-3 py-2.5">
+                  <Text class="text-xs text-muted-foreground">
+                    {isBinary()
+                      ? "Binary file changed — no textual diff available."
+                      : "No textual diff available."}
+                  </Text>
+                </View>
+              }
+            >
+              <ChangesFileDiffBody
+                filePath={path()}
+                patch={filePatch()}
+                section={props.reviewSection()}
+                layout={props.diffViewLayout}
+                ignoreWhitespace={props.ignoreWhitespace}
+                softWrap={props.softWrap}
+                resolvedAnnotations={props.resolvedAnnotations}
+                commentTarget={props.commentTarget}
+                activeContextKey={props.activeContextKey}
+                renderAnnotation={props.renderAnnotation}
+                onRegisterRef={props.onRegisterDiffView}
+                onUnregisterRef={props.onUnregisterDiffView}
+                onOpenComposerFromRange={props.onOpenComposerFromRange}
+                onOpenComposerFromDiffLine={props.onOpenComposerFromDiffLine}
+                onLineSelectionChange={props.onLineSelectionChange}
+              />
+            </If>
+          )}
+        </Each>
+      </If>
+    </View>
+  );
 }
 
 interface ReviewCommentTarget {
@@ -885,6 +1271,7 @@ export function ChangesTab(props: ChangesTabProps) {
   let generation = 0;
   let diffGeneration = 0;
   let activeDiffController: AbortController | null = null;
+  let activeDiffKeyBox: { key: string; readonly originalKey: string; provisionalBranch: boolean } | null = null;
   let commitsGeneration = 0;
   let activeCommitsController: AbortController | null = null;
   let branchBaseRefsGeneration = 0;
@@ -904,7 +1291,7 @@ export function ChangesTab(props: ChangesTabProps) {
   let lastReviewContextKey: string | null = null;
   let lastCommitFileContext: string | null = null;
   let activeDraftAnchor: ReviewAnnotation | null = null;
-  const selectedDiffRange = signal<DiffLineRange | null>(null);
+  const selectedDiffRange = signal<ScopedDiffLineRange | null>(null);
   let lastDraftRestoreState: {
     readonly scopeKey: string;
     readonly diff: GitFilePatch | VcsDiffSnapshot | null;
@@ -914,7 +1301,8 @@ export function ChangesTab(props: ChangesTabProps) {
     readonly current: boolean;
     readonly hasSelection: boolean;
   } | null = null;
-  let diffViewRef: DiffViewRef | null = null;
+  let diffListRef: ListRef | null = null;
+  const diffViewRefsByPath = new Map<string, DiffViewRef>();
 
   let mounted = true;
   let lifecycleState: ChangesLifecycleState = lifecycle();
@@ -1179,6 +1567,7 @@ export function ChangesTab(props: ChangesTabProps) {
       statusRows: statusRowsForList,
       hideTestFiles: hideTestFiles(),
       filterQuery: fileTreeFilterQuery(),
+      includeCombinedPatch: false,
     });
   });
   const reviewPatchSections = computed(() => changesModel().reviewSections);
@@ -1251,13 +1640,16 @@ export function ChangesTab(props: ChangesTabProps) {
       ? snapshot.baseRef
       : null;
   });
-  const diffViewIndex = computed(() => buildDiffViewIndex(reviewDiffLines()));
-  const diffViewPatch = computed(() => changesModel().combinedPatch);
-  const diffViewLanguage = computed<string | null>(() => {
-    if (isFileListScope(diffScope()) && selectedKey() !== allFilesKey) {
-      return selectedPath();
+  const reviewSectionByPath = computed(() => {
+    const map = new Map<string, RawPatchSectionInput>();
+    const entries = changesModel().visibleEntries;
+    const sections = changesModel().reviewSections;
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      const section = sections[i];
+      if (entry && section) map.set(entry.path, section);
     }
-    return null;
+    return map;
   });
   const diffViewLayout = computed<DiffLayout>(() => (splitView() ? "split" : "unified"));
   const branchItems = computed(() => {
@@ -1548,9 +1940,11 @@ export function ChangesTab(props: ChangesTabProps) {
       return true;
     });
   });
-  const resolvedActiveAnnotations = computed(() =>
-    resolveReviewAnnotations(activeReviewAnnotations(), reviewDiffLines()),
-  );
+  const resolvedActiveAnnotations = computed(() => {
+    const active = activeReviewAnnotations();
+    if (active.length === 0) return [];
+    return resolveReviewAnnotations(active, reviewDiffLines());
+  });
   const resolvedAnnotationById = computed(() => {
     const map = new Map<string, ResolvedReviewAnnotation>();
     for (const entry of resolvedActiveAnnotations()) {
@@ -1588,40 +1982,6 @@ export function ChangesTab(props: ChangesTabProps) {
       parsedRange.endLine,
     );
   });
-  const diffAnnotations = computed<DiffAnnotation[]>(() => {
-    const index = diffViewIndex();
-    const list: DiffAnnotation[] = [];
-    for (const entry of resolvedActiveAnnotations()) {
-      if (entry.status === "unresolved") continue;
-      const key = entry.line?.annotationKey ?? entry.anchorKey;
-      if (!key) continue;
-      const coord = index.keyToDiffCoord.get(key);
-      if (!coord) continue;
-      list.push({
-        id: entry.annotation.id,
-        side: coord.side,
-        line: coord.line,
-      });
-    }
-    const target = commentTarget();
-    const context = activeReviewContext();
-    if (
-      target !== null &&
-      context !== null &&
-      target.contextKey === context.key &&
-      target.line.annotationKey !== null
-    ) {
-      const coord = index.keyToDiffCoord.get(target.line.annotationKey);
-      if (coord) {
-        list.push({
-          id: DRAFT_ANNOTATION_ID,
-          side: coord.side,
-          line: coord.line,
-        });
-      }
-    }
-    return list;
-  });
   const canSendReview = computed(() => {
     const hasAnchored = activeReviewAnnotations().length > 0;
     const hasLocal = localComments().length > 0;
@@ -1656,6 +2016,15 @@ export function ChangesTab(props: ChangesTabProps) {
     const lineZero = Math.max(0, target.line.lineNumber - 1);
     const filePath = target.line.filePath;
     const context = reviewListKey();
+    const index = changesModel().visibleEntries.findIndex((entry) => entry.path === filePath);
+    if (index !== -1) {
+      if (!untracked(() => expandedPaths()).has(filePath)) {
+        const next = new Set(untracked(() => expandedPaths()));
+        next.add(filePath);
+        expandedPaths.set(next);
+      }
+      diffListRef?.scrollToIndex({ index, viewPosition: 0, animated: false });
+    }
     queueMicrotask(() => {
       if (
         !mounted ||
@@ -1664,52 +2033,40 @@ export function ChangesTab(props: ChangesTabProps) {
       ) {
         return;
       }
-      diffViewRef?.revealLine(side, lineZero, {
-        path: filePath,
+      diffViewRefsByPath.get(filePath)?.revealLine(side, lineZero, {
         vertical: "center",
         animated: false,
       });
     });
   };
-  const applyCollapsedFiles = (ref: DiffViewRef | null) => {
-    if (!ref) return;
-    const expanded = untracked(() => expandedPaths());
-    for (const entry of untracked(() => changesModel().visibleEntries)) {
-      if (!expanded.has(entry.path)) {
-        ref.collapseFile(entry.path);
-      }
+
+  const registerFileDiffView = (filePath: string, ref: DiffViewRef) => {
+    diffViewRefsByPath.set(filePath, ref);
+    if (commentTarget()?.line.filePath === filePath) {
+      untracked(revealDraft);
     }
   };
 
-  effect(() => {
-    const patch = diffViewPatch();
-    if (!patch) return;
-    queueMicrotask(() => applyCollapsedFiles(diffViewRef));
-  });
+  const unregisterFileDiffView = (filePath: string) => {
+    diffViewRefsByPath.delete(filePath);
+  };
 
-  const attachDiffView = (ref: DiffViewRef | null) => {
-    diffViewRef = ref;
-    if (ref) {
-      applyCollapsedFiles(ref);
-      untracked(revealDraft);
-    }
+  const toggleDiffFileExpanded = (filePath: string) => {
+    selectedTreeId.set(`file:${filePath}`);
+    const next = new Set(expandedPaths());
+    if (next.has(filePath)) next.delete(filePath);
+    else next.add(filePath);
+    expandedPaths.set(next);
   };
 
   const toggleAllDiffFiles = () => {
     const visible = changesModel().visibleEntries;
     if (visible.length === 0) return;
-    const shouldExpand = allDiffFilesCollapsed();
-    const next = new Set(expandedPaths());
-    for (const entry of visible) {
-      if (shouldExpand) {
-        next.add(entry.path);
-        diffViewRef?.expandFile(entry.path);
-      } else {
-        next.delete(entry.path);
-        diffViewRef?.collapseFile(entry.path);
-      }
+    if (allDiffFilesCollapsed()) {
+      expandedPaths.set(new Set(visible.map((entry) => entry.path)));
+    } else {
+      expandedPaths.set(new Set());
     }
-    expandedPaths.set(next);
   };
 
   const toggleAllTreeDirs = () => {
@@ -1737,9 +2094,11 @@ export function ChangesTab(props: ChangesTabProps) {
       const next = new Set(expandedPaths());
       next.add(filePath);
       expandedPaths.set(next);
-      diffViewRef?.expandFile(filePath);
     }
-    diffViewRef?.scrollToFile(filePath);
+    const index = changesModel().visibleEntries.findIndex((entry) => entry.path === filePath);
+    if (index !== -1) {
+      diffListRef?.scrollToIndex({ index, viewPosition: 0 });
+    }
   };
 
   const handleTreeActivate = (id: string) => {
@@ -1779,7 +2138,9 @@ export function ChangesTab(props: ChangesTabProps) {
     commentTarget.set(null);
     commentDraft.set("");
     selectedDiffRange.set(null);
-    diffViewRef?.setSelectedLines(null);
+    for (const ref of diffViewRefsByPath.values()) {
+      ref.setSelectedLines(null);
+    }
     commentOriginKey = null;
     rangeAnchorLine = null;
     rangeAnchorContextKey = null;
@@ -1918,6 +2279,7 @@ export function ChangesTab(props: ChangesTabProps) {
       staged?: boolean;
       targetRef?: string;
       baseRef?: string;
+      provisionalBranch?: boolean;
     },
     page?: { window: ReviewFileWindow; start: number; previous: number[] },
   ) => {
@@ -1941,6 +2303,15 @@ export function ChangesTab(props: ChangesTabProps) {
     const mine = ++diffGeneration;
     const controller = new AbortController();
     activeDiffController = controller;
+    const keyBox =
+      requestKey !== null
+        ? {
+            key: requestKey,
+            originalKey: requestKey,
+            provisionalBranch: options?.provisionalBranch === true,
+          }
+        : null;
+    activeDiffKeyBox = keyBox;
     diff.set(null);
     diffLoadedKey.set(null);
     diffError.set(null);
@@ -1970,29 +2341,29 @@ export function ChangesTab(props: ChangesTabProps) {
         !mounted ||
         environmentId() !== env ||
         threadId() !== tid ||
-        requestKey === null ||
-        expectedDiffKey() !== requestKey
+        keyBox === null ||
+        expectedDiffKey() !== keyBox.key
       ) {
         return;
       }
       if (deferred) {
         const metadata = patch;
-        const priorPath = prior?.key === requestKey ? prior.metadata.files?.[prior.start]?.path : undefined;
+        const priorPath = prior?.key === keyBox.key ? prior.metadata.files?.[prior.start]?.path : undefined;
         const start = page?.start ?? (priorPath ? Math.max(0, metadata.files?.findIndex(f => f.path === priorPath) ?? 0) : 0);
         const result = await readReviewWindow(props.registry, env, tid, metadata, start, controller.signal, patchCache);
         if (mine !== diffGeneration || controller.signal.aborted || !mounted ||
-            environmentId() !== env || threadId() !== tid || expectedDiffKey() !== requestKey) return;
+            environmentId() !== env || threadId() !== tid || expectedDiffKey() !== keyBox.key) return;
         patch = result.snapshot;
-        reviewWindow.set({ key: requestKey, metadata, start, end: result.end, previous: page?.previous ?? [] });
+        reviewWindow.set({ key: keyBox.key, metadata, start, end: result.end, previous: page?.previous ?? [] });
         if (trackedFirst && metadata.incomplete) {
           completingReview.set(true);
           if (result.end > start) {
             diff.set(patch);
-            diffLoadedKey.set(requestKey);
+            diffLoadedKey.set(keyBox.key);
             diffLoading.set(false);
           }
           const current = () => mine === diffGeneration && !controller.signal.aborted && mounted &&
-            environmentId() === env && threadId() === tid && expectedDiffKey() === requestKey;
+            environmentId() === env && threadId() === tid && expectedDiffKey() === keyBox.key;
           const response = await props.registry.fetchVcsDiff(env, tid, "", false, controller.signal, {
             scope, metadataOnly: true, includeFileFingerprints: true,
             completionToken: metadata.completionToken, completionDelta: true,
@@ -2001,14 +2372,14 @@ export function ChangesTab(props: ChangesTabProps) {
           if (!current()) return;
           const full = completeReviewMetadata(metadata, response);
           if (response.completionMode === "unchanged" && result.end > start) {
-            reviewWindow.set({ key: requestKey, metadata: full, start, end: result.end, previous: [] });
+            reviewWindow.set({ key: keyBox.key, metadata: full, start, end: result.end, previous: [] });
             return;
           }
           const fullStart = priorPath ? Math.max(0, full.files?.findIndex(f => f.path === priorPath) ?? 0) : 0;
           const replacement = await readReviewWindow(props.registry, env, tid, full, fullStart, controller.signal, patchCache);
           if (!current()) return;
           patch = replacement.snapshot;
-          reviewWindow.set({ key: requestKey, metadata: full, start: fullStart, end: replacement.end, previous: [] });
+          reviewWindow.set({ key: keyBox.key, metadata: full, start: fullStart, end: replacement.end, previous: [] });
         }
       }
       if (scope === "branch_base") {
@@ -2020,7 +2391,7 @@ export function ChangesTab(props: ChangesTabProps) {
         );
       }
       diff.set(patch);
-      diffLoadedKey.set(requestKey);
+      diffLoadedKey.set(keyBox.key);
     } catch (fetchError) {
       if (
         mine !== diffGeneration ||
@@ -2033,7 +2404,10 @@ export function ChangesTab(props: ChangesTabProps) {
       }
       diffError.set(sanitizeGitMessage(describeError(fetchError)));
     } finally {
-      if (activeDiffController === controller) activeDiffController = null;
+      if (activeDiffController === controller) {
+        activeDiffController = null;
+        activeDiffKeyBox = null;
+      }
       if (mine === diffGeneration) {
         completingReview.set(false);
         diffLoading.set(false);
@@ -2580,6 +2954,28 @@ export function ChangesTab(props: ChangesTabProps) {
       loading.set(true);
       error.set(null);
     }
+    const parallelDiffBox = untracked((): { provisionalBranch: boolean } | null => {
+      if (mode !== "manual" || pushed) return null;
+      const scope = diffScope();
+      const provisionalBranch = currentBranchName() === null;
+      if (isFileListScope(scope)) {
+        if (selectedKey() !== allFilesKey) selectedKey.set(allFilesKey);
+        void loadScopedDiff(scope, { provisionalBranch });
+        return { provisionalBranch };
+      }
+      if (scope === "branch_base") {
+        const base = branchBaseRef();
+        void loadScopedDiff("branch_base", {
+          ...(base !== null ? { baseRef: base } : {}),
+          provisionalBranch,
+        });
+        return { provisionalBranch };
+      }
+      return null;
+    });
+    const startDiffInParallel = parallelDiffBox !== null;
+    const provisionalDiffKey =
+      parallelDiffBox?.provisionalBranch === true ? activeDiffKeyBox?.originalKey ?? null : null;
     let branchFetchError: string | null = null;
     const branchesPromise = pushed ? Promise.resolve(pushed.branches) : Promise.resolve()
       .then(() => props.registry.listVcsBranches(env, tid, controller.signal))
@@ -2611,6 +3007,12 @@ export function ChangesTab(props: ChangesTabProps) {
       if (pushed) props.registry.observeVcsBranch(env, tid, nextStatus);
       lastRefreshCompletedAt = Date.now();
       if (isStatusNotRepo(nextStatus)) {
+        if (startDiffInParallel) {
+          abortActiveDiffRequest();
+          diff.set(null);
+          diffLoadedKey.set(null);
+          diffLoading.set(false);
+        }
         const hadRepo = status() !== null || !notAGitRepo();
         if (hadRepo) status.set(null);
         if (!notAGitRepo()) notAGitRepo.set(true);
@@ -2631,6 +3033,22 @@ export function ChangesTab(props: ChangesTabProps) {
           previousStatus.headCommit !== nextStatus.headCommit);
       if (wasNotAGitRepo || !sameGitStatus(previousStatus, nextStatus)) {
         status.set(nextStatus);
+      }
+      if (provisionalDiffKey !== null && previousStatus === null) {
+        const resolvedKey = expectedDiffKey();
+        if (resolvedKey !== null && resolvedKey !== provisionalDiffKey) {
+          if (activeDiffKeyBox?.key === provisionalDiffKey && activeDiffKeyBox.provisionalBranch) {
+            activeDiffKeyBox.key = resolvedKey;
+            activeDiffKeyBox.provisionalBranch = false;
+          }
+          const currentWindow = reviewWindow();
+          if (currentWindow?.key === provisionalDiffKey) {
+            reviewWindow.set({ ...currentWindow, key: resolvedKey });
+          }
+          if (diffLoadedKey() === provisionalDiffKey) {
+            diffLoadedKey.set(resolvedKey);
+          }
+        }
       }
       const refsMoved = nextBranches?.refsRevision !== undefined &&
         nextBranches.refsRevision !== branches()?.refsRevision;
@@ -2659,7 +3077,7 @@ export function ChangesTab(props: ChangesTabProps) {
       } else if (diffScope() === "branch_base") {
         if (mode === "manual") {
           void loadBranchBaseRefs();
-          reloadActiveDiff();
+          if (!startDiffInParallel) reloadActiveDiff();
         } else if (refsMoved) {
           void loadBranchBaseRefs();
         }
@@ -2684,7 +3102,16 @@ export function ChangesTab(props: ChangesTabProps) {
           reloadActiveDiff();
         }
       } else if (mode === "manual") {
-        reloadActiveDiff();
+        if (!startDiffInParallel) {
+          reloadActiveDiff();
+        } else if (isFileListScope(diffScope()) && visibleRows().length === 0) {
+          abortActiveDiffRequest();
+          reviewWindow.set(null);
+          diff.set(null);
+          diffLoadedKey.set(null);
+          diffError.set(null);
+          diffLoading.set(false);
+        }
       }
 
       if (mode === "background" && isFileListScope(diffScope())) {
@@ -3624,17 +4051,20 @@ export function ChangesTab(props: ChangesTabProps) {
     composerFocusRequest.update((value) => value + 1);
   };
 
-  const resolveReviewLineFromDiff = (side: DiffSide, diffLineIndex: number): ReviewDiffLine | null => {
-    const index = diffViewIndex();
+  const resolveReviewLineFromDiff = (
+    index: DiffViewIndex,
+    side: DiffSide,
+    diffLineIndex: number,
+  ): ReviewDiffLine | null => {
     const map = side === "old" ? index.oldByDiffLine : index.newByDiffLine;
     return map.get(diffLineIndex) ?? null;
   };
 
-  const openComposerFromRange = (range: DiffLineRange) => {
+  const openComposerFromRange = (index: DiffViewIndex, range: DiffLineRange) => {
     const context = activeReviewContext();
     if (context === null) return;
-    const startLine = resolveReviewLineFromDiff(range.side, range.start);
-    const endLine = resolveReviewLineFromDiff(range.side, range.end);
+    const startLine = resolveReviewLineFromDiff(index, range.side, range.start);
+    const endLine = resolveReviewLineFromDiff(index, range.side, range.end);
     if (startLine === null || endLine === null) {
       const fallback = endLine ?? startLine;
       if (fallback !== null) openCommentComposer(fallback);
@@ -3668,8 +4098,13 @@ export function ChangesTab(props: ChangesTabProps) {
     focusComposerInput();
   };
 
-  const openComposerFromDiffLine = (diffLine: DiffLine) => {
-    const range = selectedDiffRange();
+  const openComposerFromDiffLine = (
+    filePath: string,
+    index: DiffViewIndex,
+    diffLine: DiffLine,
+  ) => {
+    const scoped = selectedDiffRange();
+    const range = scoped?.filePath === filePath ? scoped.range : null;
     if (
       range !== null &&
       range.side === diffLine.side &&
@@ -3677,13 +4112,23 @@ export function ChangesTab(props: ChangesTabProps) {
       diffLine.line >= range.start &&
       diffLine.line <= range.end
     ) {
-      openComposerFromRange(range);
+      openComposerFromRange(index, range);
       return;
     }
-    const resolved = resolveReviewLineFromDiff(diffLine.side, diffLine.line);
+    const resolved = resolveReviewLineFromDiff(index, diffLine.side, diffLine.line);
     if (resolved !== null) {
       openCommentComposer(resolved);
     }
+  };
+
+  const handleFileLineSelectionChange = (filePath: string, range: DiffLineRange | null) => {
+    if (range === null) {
+      if (selectedDiffRange()?.filePath === filePath) {
+        selectedDiffRange.set(null);
+      }
+      return;
+    }
+    selectedDiffRange.set({ filePath, range });
   };
 
   const openReviewSourceTarget = async (
@@ -4317,22 +4762,6 @@ export function ChangesTab(props: ChangesTabProps) {
     );
   };
 
-  const diffFileStatusFallback = (fileStatus: DiffFile["status"]) => {
-    switch (fileStatus) {
-      case "added":
-        return "added" as const;
-      case "deleted":
-        return "removed" as const;
-      case "renamed":
-        return "renamed" as const;
-      case "copied":
-        return "copied" as const;
-      case "modified":
-      default:
-        return "modified" as const;
-    }
-  };
-
   const renderTreeItem = (entry: TreeEntry) => {
     const isFile = entry.id.startsWith("file:");
     const filePath = isFile ? entry.id.slice("file:".length) : null;
@@ -4388,205 +4817,6 @@ export function ChangesTab(props: ChangesTabProps) {
             </If>
           </View>
         </If>
-      </View>
-    );
-  };
-
-  const renderFileHeader = (diffFile: DiffFile) => {
-    const meta = diffEntriesByPath().get(diffFile.path);
-    const statusMeta = formatDiffFileStatus(
-      meta?.status ?? diffFileStatusFallback(diffFile.status),
-    );
-    const additions = meta?.additions ?? diffFile.added;
-    const deletions = meta?.deletions ?? diffFile.deleted;
-    const displayPath = fileDisplayPath(
-      diffFile.path,
-      meta?.previousPath ?? diffFile.oldPath,
-    );
-    const isBinary = meta?.binary === true || diffFile.binary === true;
-    const matchingRows = isFileListScope(diffScope())
-      ? (statusRowsByPath().get(diffFile.path) ?? [])
-      : [];
-    const primaryRow =
-      diffScope() === "staged"
-        ? (matchingRows.find((r) => r.staged) ?? matchingRows[0] ?? null)
-        : (matchingRows.find((r) => !r.staged) ?? matchingRows[0] ?? null);
-    const hasStaged = matchingRows.some((r) => r.staged);
-    const rowConfirmingDiscard =
-      primaryRow !== null && confirmDiscardKey() === primaryRow.key;
-    const rowOtherActionBusy =
-      primaryRow !== null &&
-      (discardingKey() !== null ||
-        (stagingKey() !== null && stagingKey() !== primaryRow.key));
-
-    return (
-      <View class="h-8 w-full flex-row items-center gap-2 border-y border-border/60 bg-muted/35 px-2.5">
-        <BaseButton
-          testID={`vcs-diff-file-toggle-${diffFile.path}`}
-          accessibilityLabel={`${diffFile.collapsed ? "Expand" : "Collapse"} diff for ${diffFile.path}`}
-          onPress={() => {
-            selectedTreeId.set(`file:${diffFile.path}`);
-            diffViewRef?.toggleFile(diffFile.path);
-          }}
-          class="min-w-0 flex-1 flex-row items-center gap-2 py-1 transition hover:opacity-80"
-        >
-          <UiIcon
-            name={diffFile.collapsed ? "chevronRight" : "chevronDown"}
-            class="size-3.5 shrink-0 tint-muted-foreground"
-          />
-          <UiBadge label={statusMeta.badge} tone={statusMeta.tone} mono />
-          <Text
-            testID={`vcs-diff-file-${diffFile.path}`}
-            class="min-w-0 flex-1 truncate font-mono text-xs text-foreground select-text"
-          >
-            {displayPath}
-          </Text>
-        </BaseButton>
-
-        <If when={hasStaged && diffScope() === "working"}>
-          <Badge
-            variant="outline"
-            label="Staged"
-            class="h-4 shrink-0 border-emerald-500/30 bg-emerald-500/10 px-1.5 text-[10px] font-normal text-emerald-700 dark:text-emerald-300"
-          />
-        </If>
-
-        <If when={isBinary}>
-          <Badge
-            variant="outline"
-            label="Binary"
-            class="h-4 shrink-0 px-1.5 text-[10px] font-normal text-muted-foreground"
-          />
-        </If>
-
-        <If when={(fileCommentCounts().get(diffFile.path) ?? 0) > 0}>
-          <BaseButton
-            testID={`vcs-diff-file-comments-badge-${diffFile.path}`}
-            accessibilityLabel={`${fileCommentCounts().get(diffFile.path) ?? 0} review comments on ${diffFile.path}`}
-            onPress={() => {
-              jumpToFile(diffFile.path);
-              reviewDrawerOpen.set(true);
-            }}
-            class="shrink-0 rounded active:opacity-80"
-          >
-            <Badge
-              variant="secondary"
-              label={`${fileCommentCounts().get(diffFile.path) ?? 0} ${(fileCommentCounts().get(diffFile.path) ?? 0) === 1 ? "comment" : "comments"}`}
-              class="h-4 border border-primary/30 bg-primary/10 px-1.5 font-mono text-[10px] font-medium text-primary"
-            />
-          </BaseButton>
-        </If>
-
-        <UiTooltip
-          text="Add review comment"
-          side="bottom"
-          trigger={
-            <UiIconButton
-              icon="messageSquare"
-              size="xs"
-              accessibilityLabel={`Add review comment on ${diffFile.path}`}
-              onPress={() => openFileCommentComposer(diffFile.path)}
-              testID={`vcs-diff-comment-file-${diffFile.path}`}
-            />
-          }
-        />
-
-        <UiTooltip
-          text="Copy file path"
-          side="bottom"
-          trigger={
-            <UiIconButton
-              icon="copy"
-              size="xs"
-              accessibilityLabel={`Copy path ${diffFile.path}`}
-              onPress={() => copyFilePath(diffFile.path)}
-              testID={`vcs-diff-copy-path-${diffFile.path}`}
-            />
-          }
-        />
-
-        <If when={props.onOpenFile !== undefined}>
-          <UiTooltip
-            text="Open in Files"
-            side="bottom"
-            trigger={
-              <UiIconButton
-                icon="fileCode"
-                size="xs"
-                accessibilityLabel={`Open ${diffFile.path} in Files`}
-                onPress={() => props.onOpenFile?.(diffFile.path)}
-                testID={`vcs-diff-open-file-${diffFile.path}`}
-              />
-            }
-          />
-        </If>
-
-        <If when={primaryRow !== null && !rowConfirmingDiscard}>
-          <UiTooltip
-            text={primaryRow!.staged ? "Unstage file" : "Stage file"}
-            side="bottom"
-            trigger={
-              <UiIconButton
-                icon={primaryRow!.staged ? "check" : "plus"}
-                size="xs"
-                active={primaryRow!.staged}
-                accessibilityLabel={`${primaryRow!.staged ? "Unstage" : "Stage"} ${primaryRow!.path}`}
-                disabled={rowOtherActionBusy}
-                onPress={() => void toggleStage(primaryRow!)}
-                testID={`vcs-${primaryRow!.staged ? "unstage" : "stage"}-${primaryRow!.path}`}
-              />
-            }
-          />
-          <UiTooltip
-            text="Discard changes"
-            side="bottom"
-            trigger={
-              <UiIconButton
-                icon="rotateCcw"
-                size="xs"
-                tone="danger"
-                accessibilityLabel={`Discard changes to ${primaryRow!.path}`}
-                disabled={rowOtherActionBusy}
-                onPress={() => requestDiscard(primaryRow!)}
-                testID={`vcs-discard-${primaryRow!.path}`}
-              />
-            }
-          />
-        </If>
-
-        <If when={primaryRow !== null && rowConfirmingDiscard}>
-          <Text class="shrink-0 text-[11px] text-red-600 dark:text-red-400">Discard?</Text>
-          <UiIconButton
-            icon="check"
-            size="xs"
-            tone="danger"
-            accessibilityLabel={`Confirm discard changes to ${primaryRow!.path}`}
-            disabled={discardingKey() !== null}
-            onPress={() => void confirmDiscard(primaryRow!)}
-            testID={`vcs-discard-${primaryRow!.path}`}
-          />
-          <UiIconButton
-            icon="x"
-            size="xs"
-            accessibilityLabel={`Cancel discard for ${primaryRow!.path}`}
-            disabled={discardingKey() === primaryRow!.key}
-            onPress={cancelDiscard}
-            testID={`vcs-cancel-discard-${primaryRow!.path}`}
-          />
-        </If>
-
-        <View class="shrink-0 flex-row items-center gap-1.5 pl-0.5">
-          <If when={additions > 0 || (deletions === 0 && !isBinary)}>
-            <Text class="font-mono text-[11px] tabular-nums text-emerald-600 dark:text-emerald-400">
-              {`+${additions}`}
-            </Text>
-          </If>
-          <If when={deletions > 0}>
-            <Text class="font-mono text-[11px] tabular-nums text-rose-600 dark:text-rose-400">
-              {`-${deletions}`}
-            </Text>
-          </If>
-        </View>
       </View>
     );
   };
@@ -5713,7 +5943,7 @@ export function ChangesTab(props: ChangesTabProps) {
           </View>
         </If>
 
-        {/* Main T3 DiffPanel body: single virtualized multi-file DiffView (files start collapsed as a file list) + resizable File Tree */}
+        {/* Main T3 DiffPanel body: virtualized file list + lazy per-file DiffView + resizable File Tree */}
         <View class="flex-1 min-h-0 flex-col" testID="vcs-diff-viewer">
           <If when={(loading() && status() === null) || (diffLoading() && changesModel().allEntries.length === 0)}>
             <View class="flex-1 flex-row items-center justify-center gap-2 py-8">
@@ -5788,47 +6018,60 @@ export function ChangesTab(props: ChangesTabProps) {
                 <If when={changesModel().visibleEntries.length > 0}>
                   <Each of={[reviewListKey()]} key={(key) => key}>
                     {() => (
-                      <DiffView
-                        ref={attachDiffView}
-                        patch={diffViewPatch()}
-                        layout={diffViewLayout()}
-                        ignoreWhitespace={ignoreWhitespace()}
-                        inline="wordAlt"
-                        indicators="classic"
-                        softWrap={effectiveWrapText()}
-                        selectLineOnPress
-                        fontSize={11}
-                        lineHeight={20}
-                        annotations={diffAnnotations()}
-                        renderAnnotation={renderDiffAnnotation}
-                        renderFileHeader={renderFileHeader}
-                        renderAddAnnotation={(range) => (
-                          <BaseButton
-                            onPress={() => openComposerFromRange(range)}
-                            accessibilityLabel="Add review comment"
-                            class="size-4 items-center justify-center rounded bg-primary shadow-xs active:opacity-80"
-                          >
-                            <Text class="text-[11px] font-semibold leading-none text-primary-foreground">
-                              +
-                            </Text>
-                          </BaseButton>
-                        )}
-                        onStatsChange={() => applyCollapsedFiles(diffViewRef)}
-                        onFileToggle={({ file }) => {
-                          const current = expandedPaths();
-                          const currentlyExpanded = current.has(file.path);
-                          const nextExpanded = !file.collapsed;
-                          if (currentlyExpanded === nextExpanded) return;
-                          const next = new Set(current);
-                          if (nextExpanded) next.add(file.path);
-                          else next.delete(file.path);
-                          expandedPaths.set(next);
+                      <List
+                        ref={(node) => {
+                          diffListRef = node;
                         }}
-                        onLineNumberPress={({ line }) => openComposerFromDiffLine(line)}
-                        onLineSelectionChange={({ range }) => selectedDiffRange.set(range)}
+                        each={changesModel().visibleEntries}
+                        keyExtractor={(entry) => entry.path}
+                        estimatedItemSize={32}
+                        contentStyle={{ alignItems: "stretch" }}
                         testID={splitView() ? "vcs-diff-split-rows" : "vcs-diff-unified-rows"}
                         class="flex-1 min-h-0 w-full"
-                      />
+                      >
+                        {(entry) => (
+                          <ChangesDiffListRow
+                            entry={entry}
+                            reviewSection={() => reviewSectionByPath().get(entry().path) ?? null}
+                            isExpanded={() => expandedPaths().has(entry().path)}
+                            diffScope={diffScope}
+                            matchingRows={() =>
+                              isFileListScope(diffScope())
+                                ? (statusRowsByPath().get(entry().path) ?? [])
+                                : []
+                            }
+                            commentCount={() => fileCommentCounts().get(entry().path) ?? 0}
+                            confirmDiscardKey={confirmDiscardKey}
+                            discardingKey={discardingKey}
+                            stagingKey={stagingKey}
+                            hasOnOpenFile={() => props.onOpenFile !== undefined}
+                            diffViewLayout={diffViewLayout}
+                            ignoreWhitespace={ignoreWhitespace}
+                            softWrap={effectiveWrapText}
+                            resolvedAnnotations={resolvedActiveAnnotations}
+                            commentTarget={commentTarget}
+                            activeContextKey={() => activeReviewContext()?.key ?? null}
+                            renderAnnotation={renderDiffAnnotation}
+                            onToggleFile={toggleDiffFileExpanded}
+                            onCommentFile={openFileCommentComposer}
+                            onCopyPath={copyFilePath}
+                            onOpenFile={(filePath) => props.onOpenFile?.(filePath)}
+                            onOpenCommentsDrawer={(filePath) => {
+                              jumpToFile(filePath);
+                              reviewDrawerOpen.set(true);
+                            }}
+                            onToggleStage={(row) => void toggleStage(row)}
+                            onRequestDiscard={requestDiscard}
+                            onConfirmDiscard={(row) => void confirmDiscard(row)}
+                            onCancelDiscard={cancelDiscard}
+                            onRegisterDiffView={registerFileDiffView}
+                            onUnregisterDiffView={unregisterFileDiffView}
+                            onOpenComposerFromRange={openComposerFromRange}
+                            onOpenComposerFromDiffLine={openComposerFromDiffLine}
+                            onLineSelectionChange={handleFileLineSelectionChange}
+                          />
+                        )}
+                      </List>
                     )}
                   </Each>
                 </If>
@@ -5840,53 +6083,57 @@ export function ChangesTab(props: ChangesTabProps) {
                 visible={fileTreeOpen()}
                 class="min-w-0 flex-col border-l border-border/60 bg-background"
               >
-                <View class="h-8 shrink-0 flex-row items-center justify-between gap-2 border-b border-border/60 px-2.5">
-                  <Text class="text-xs font-medium text-muted-foreground">Files</Text>
-                  <If when={builtTree().dirIds.length > 0}>
-                    <UiTooltip
-                      text={allTreeDirsCollapsed() ? "Expand folders" : "Collapse folders"}
-                      side="bottom"
-                      align="end"
-                      trigger={
-                        <UiIconButton
-                          icon={allTreeDirsCollapsed() ? "chevronsUpDown" : "chevronsDownUp"}
-                          size="xs"
-                          accessibilityLabel={
-                            allTreeDirsCollapsed() ? "Expand folders" : "Collapse folders"
+                <If when={fileTreeOpen()}>
+                  <View class="flex-1 min-h-0 flex-col">
+                    <View class="h-8 shrink-0 flex-row items-center justify-between gap-2 border-b border-border/60 px-2.5">
+                      <Text class="text-xs font-medium text-muted-foreground">Files</Text>
+                      <If when={builtTree().dirIds.length > 0}>
+                        <UiTooltip
+                          text={allTreeDirsCollapsed() ? "Expand folders" : "Collapse folders"}
+                          side="bottom"
+                          align="end"
+                          trigger={
+                            <UiIconButton
+                              icon={allTreeDirsCollapsed() ? "chevronsUpDown" : "chevronsDownUp"}
+                              size="xs"
+                              accessibilityLabel={
+                                allTreeDirsCollapsed() ? "Expand folders" : "Collapse folders"
+                              }
+                              onPress={toggleAllTreeDirs}
+                            />
                           }
-                          onPress={toggleAllTreeDirs}
                         />
-                      }
+                      </If>
+                    </View>
+                    <View class="shrink-0 border-b border-border/50 px-2 py-1.5">
+                      <Input
+                        testID="vcs-tree-filter"
+                        value={fileTreeFilterQuery()}
+                        onChange={({ value }) => fileTreeFilterQuery.set(value)}
+                        placeholder="Filter files…"
+                        accessibilityLabel="Filter changed files"
+                        class="h-7 w-full text-xs"
+                      />
+                    </View>
+                    <Tree
+                      items={treeItems()}
+                      expanded={expandedTreeDirList()}
+                      selected={selectedTreeId()}
+                      onExpandedChange={({ expanded }) => handleTreeExpandedChange(expanded)}
+                      onSelectedChange={({ selected }) => selectedTreeId.set(selected)}
+                      onItemPress={({ id, clicks }) => {
+                        if (clicks < 2) handleTreeActivate(id);
+                      }}
+                      onAction={({ id }) => handleTreeActivate(id)}
+                      accessibilityLabel="Changed files tree"
+                      testID="vcs-file-tree"
+                      class="flex-1 min-h-0"
+                      listClass="p-1"
+                      itemClass="rounded-md transition hover:bg-accent/60 selected:bg-accent/80 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+                      renderItem={renderTreeItem}
                     />
-                  </If>
-                </View>
-                <View class="shrink-0 border-b border-border/50 px-2 py-1.5">
-                  <Input
-                    testID="vcs-tree-filter"
-                    value={fileTreeFilterQuery()}
-                    onChange={({ value }) => fileTreeFilterQuery.set(value)}
-                    placeholder="Filter files…"
-                    accessibilityLabel="Filter changed files"
-                    class="h-7 w-full text-xs"
-                  />
-                </View>
-                <Tree
-                  items={treeItems()}
-                  expanded={expandedTreeDirList()}
-                  selected={selectedTreeId()}
-                  onExpandedChange={({ expanded }) => handleTreeExpandedChange(expanded)}
-                  onSelectedChange={({ selected }) => selectedTreeId.set(selected)}
-                  onItemPress={({ id, clicks }) => {
-                    if (clicks < 2) handleTreeActivate(id);
-                  }}
-                  onAction={({ id }) => handleTreeActivate(id)}
-                  accessibilityLabel="Changed files tree"
-                  testID="vcs-file-tree"
-                  class="flex-1 min-h-0"
-                  listClass="p-1"
-                  itemClass="rounded-md transition hover:bg-accent/60 selected:bg-accent/80 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
-                  renderItem={renderTreeItem}
-                />
+                  </View>
+                </If>
               </ResizablePanel>
             </ResizablePanelGroup>
           </If>
