@@ -182,6 +182,8 @@ export class EnvironmentStore {
   readonly peerThreadSeqMap = new Map<string, number>();
 
   private readonly detailsRevision = signal<number>(0);
+  /** True once at least one shell snapshot has been applied for this environment. */
+  readonly shellHydrated: Signal<boolean> = signal<boolean>(false);
   private hasShellSnapshot = false;
   private readonly threadSnapshotIds = new Set<ThreadId>();
   private readonly peerThreadSnapshotKeys = new Set<string>();
@@ -275,6 +277,7 @@ export class EnvironmentStore {
         this.projects.set([...msg.projects]);
         this.threads.set(nextThreads);
         this.shellSeq.set(msg.seq);
+        this.shellHydrated.set(true);
         this.pruneUnreadThreads(present);
       });
       let pruned = false;

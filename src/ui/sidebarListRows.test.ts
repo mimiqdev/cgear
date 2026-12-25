@@ -164,7 +164,44 @@ test("unified mode renders empty_projects when paired server has no projects", (
     }),
   );
   expect(rows.map((r) => r.kind)).toEqual(["empty_projects"]);
+  if (rows[0]?.kind === "empty_projects") {
+    expect(rows[0].loading).toBe(false);
+    expect(rows[0].canAddProject).toBe(true);
+  }
   assertUniqueKeys(rows);
+});
+
+test("connected environment awaiting initial shell snapshot shows loading state instead of No projects yet", () => {
+  const unhydratedEnv = { ...makeEnvInput("env1", "Local", []), shellHydrated: false };
+  const unifiedRows = buildSidebarListRows(
+    baseInput({
+      environments: [unhydratedEnv],
+      visibleEnvironments: [unhydratedEnv],
+      allProjectCount: 0,
+      isUnifiedMode: true,
+    }),
+  );
+  expect(unifiedRows[0]?.kind).toBe("empty_projects");
+  if (unifiedRows[0]?.kind === "empty_projects") {
+    expect(unifiedRows[0].loading).toBe(true);
+    expect(unifiedRows[0].canAddProject).toBe(false);
+  }
+
+  const separateRows = buildSidebarListRows(
+    baseInput({
+      environments: [unhydratedEnv],
+      visibleEnvironments: [unhydratedEnv],
+      allProjectCount: 0,
+      isUnifiedMode: false,
+    }),
+  );
+  const emptyRow = separateRows.find((r) => r.kind === "empty_state");
+  expect(emptyRow?.kind).toBe("empty_state");
+  if (emptyRow?.kind === "empty_state") {
+    expect(emptyRow.title).toBe("Loading workspace…");
+    expect(emptyRow.showSingleEnvAddProject).toBe(false);
+  }
+  assertUniqueKeys(separateRows);
 });
 
 test("unified mode flattens pinned, active, collapsible snoozed, and paginated settled sections", () => {

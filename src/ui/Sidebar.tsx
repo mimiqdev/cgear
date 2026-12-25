@@ -1996,6 +1996,7 @@ export function Sidebar(props: SidebarProps) {
       displayName: entry.saved.displayName,
       hostPort: formatHostPort(entry.saved),
       connectionState: entry.store.connectionState(),
+      shellHydrated: entry.store.shellHydrated(),
       isActiveEnvironment: activeEnvId === entry.environmentId,
       projects: entry.store.projects(),
     });
@@ -3024,22 +3025,28 @@ export function Sidebar(props: SidebarProps) {
                       )}
                     </Each>
                     <View class="gap-0.5 px-1">
-                      <Text class="text-xs font-medium text-sidebar-foreground">No projects yet</Text>
+                      <Text class="text-xs font-medium text-sidebar-foreground">
+                        {emptyRow().loading === true ? "Loading workspace…" : "No projects yet"}
+                      </Text>
                       <Text class="text-xs text-muted-foreground">
-                        Add a workspace directory to start a thread.
+                        {emptyRow().loading === true
+                          ? "Syncing projects and threads from this server…"
+                          : "Add a workspace directory to start a thread."}
                       </Text>
                     </View>
-                    <View class="flex-row items-center gap-1.5 px-1">
-                      <UiButton
-                        size="xs"
-                        variant="secondary"
-                        label="Add project"
-                        accessibilityLabel="Add project"
-                        disabled={!emptyRow().canAddProject}
-                        onPress={() => openAddProjectDialog(undefined, "path", headerAddProjectRef)}
-                        testID="sidebar-empty-add-project"
-                      />
-                    </View>
+                    <If when={emptyRow().loading !== true}>
+                      <View class="flex-row items-center gap-1.5 px-1">
+                        <UiButton
+                          size="xs"
+                          variant="secondary"
+                          label="Add project"
+                          accessibilityLabel="Add project"
+                          disabled={!emptyRow().canAddProject}
+                          onPress={() => openAddProjectDialog(undefined, "path", headerAddProjectRef)}
+                          testID="sidebar-empty-add-project"
+                        />
+                      </View>
+                    </If>
                   </View>
                 );
               }}

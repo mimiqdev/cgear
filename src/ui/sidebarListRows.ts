@@ -29,6 +29,7 @@ export interface SidebarListEnvironmentInput {
   readonly displayName: string;
   readonly hostPort: string;
   readonly connectionState: ConnectionState;
+  readonly shellHydrated?: boolean;
   readonly isActiveEnvironment: boolean;
   readonly projects: readonly ProjectShell[];
 }
@@ -54,6 +55,7 @@ export type SidebarListRow =
         readonly hostPort: string;
       }[];
       readonly canAddProject: boolean;
+      readonly loading?: boolean;
     }
   | {
       readonly kind: "section_header";
@@ -239,6 +241,9 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
 
   if (input.isUnifiedMode) {
     if (input.allProjectCount === 0) {
+      const loading = input.environments.some(
+        (env) => env.shellHydrated === false,
+      );
       rows.push({
         kind: "empty_projects",
         key: "empty:projects",
@@ -248,7 +253,8 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
           connectionState: env.connectionState,
           hostPort: env.hostPort,
         })),
-        canAddProject: input.defaultEnvId !== null,
+        canAddProject: !loading && input.defaultEnvId !== null,
+        loading,
       });
       return rows;
     }
@@ -427,17 +433,25 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
       }
 
       if (env.projects.length === 0) {
+        const loading = env.connectionState === "connected" && env.shellHydrated === false;
         rows.push({
           kind: "empty_state",
           key: `empty:env:${env.environmentId}`,
           variant: "env_no_projects",
-          title: env.connectionState === "connected" ? "No projects yet" : "Waiting for server…",
+          title:
+            loading
+              ? "Loading workspace…"
+              : env.connectionState === "connected"
+                ? "No projects yet"
+                : "Waiting for server…",
           description:
-            env.connectionState === "connected"
-              ? "Add a workspace directory to start a thread."
-              : "Projects load once this environment connects.",
+            loading
+              ? "Syncing projects and threads from this server…"
+              : env.connectionState === "connected"
+                ? "Add a workspace directory to start a thread."
+                : "Projects load once this environment connects.",
           environmentId: env.environmentId,
-          showSingleEnvAddProject: isSingleEnv && env.connectionState === "connected",
+          showSingleEnvAddProject: isSingleEnv && env.connectionState === "connected" && !loading,
         });
         continue;
       }
@@ -575,12 +589,15 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
   } else {
     // Grouped projects mode
     if (input.allProjectCount === 0) {
+      const loading = input.environments.some((env) => env.shellHydrated === false);
       rows.push({
         kind: "empty_state",
         key: "empty:grouped-no-projects",
         variant: "grouped_no_projects",
-        title: "No projects yet",
-        description: "Add a workspace directory to start a thread.",
+        title: loading ? "Loading workspace…" : "No projects yet",
+        description: loading
+          ? "Syncing projects and threads from connected servers…"
+          : "Add a workspace directory to start a thread.",
       });
     } else if (searching && input.visibleProjectGroups.length === 0) {
       rows.push({

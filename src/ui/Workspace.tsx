@@ -1978,6 +1978,8 @@ function WorkspaceEmpty(props: WorkspaceEmptyProps) {
   const environments = computed(() => props.registry.environments());
   const store = computed(() => props.registry.activeStore());
   const connectionState = computed(() => store()?.connectionState() ?? "disconnected");
+  const shellHydrated = computed(() => store()?.shellHydrated() ?? false);
+  const isLoadingWorkspace = computed(() => connectionState() === "connected" && !shellHydrated());
   const connectionStatus = computed(() => connectionMeta(connectionState()));
   const projects = computed(() => store()?.projects() ?? []);
   const activeProjectTitle = computed(() => {
@@ -2012,13 +2014,21 @@ function WorkspaceEmpty(props: WorkspaceEmptyProps) {
           <EmptyHeader>
             <EmptyMedia variant="icon" icon="folder" />
             <EmptyTitle
-              title={connectionState() === "connected" ? "No projects yet" : "Waiting for server…"}
+              title={
+                isLoadingWorkspace()
+                  ? "Loading workspace…"
+                  : connectionState() === "connected"
+                    ? "No projects yet"
+                    : "Waiting for server…"
+              }
             />
             <EmptyDescription
               description={
-                connectionState() === "connected"
-                  ? "Add a project in the sidebar with its title and workspace path, then start a thread."
-                  : "The workspace will load projects and threads once the environment connects."
+                isLoadingWorkspace()
+                  ? "Syncing projects and threads from this server…"
+                  : connectionState() === "connected"
+                    ? "Add a project in the sidebar with its title and workspace path, then start a thread."
+                    : "The workspace will load projects and threads once the environment connects."
               }
             />
           </EmptyHeader>
