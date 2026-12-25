@@ -454,11 +454,6 @@ export function Sidebar(props: SidebarProps) {
   const defaultEnvId = computed<EnvironmentId | null>(
     () => props.registry.activeEnvironmentId() ?? entries()[0]?.environmentId ?? null,
   );
-  const defaultEnvConnectionState = computed<ConnectionState>(() => {
-    const id = defaultEnvId();
-    if (id === null) return "disconnected";
-    return entries().find((entry) => entry.environmentId === id)?.store.connectionState() ?? "disconnected";
-  });
   const threadsByEnv = computed(() => {
     const map = new Map<EnvironmentId, readonly ThreadShell[]>();
     for (const entry of entries()) {
@@ -3500,11 +3495,7 @@ export function Sidebar(props: SidebarProps) {
             }
           />
         </View>
-        <HostPressureIndicator
-          registry={props.registry}
-          environmentId={defaultEnvId()}
-          connectionState={defaultEnvConnectionState()}
-        />
+        <HostPressureIndicator registry={props.registry} />
       </View>
 
       <AddProjectDialog
