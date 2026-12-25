@@ -2351,8 +2351,121 @@ fn content_type_for_path(path: &std::path::Path) -> &'static str {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrecompressedEncoding {
+    Br,
+    Gzip,
+}
+
+impl PrecompressedEncoding {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Br => "br",
+            Self::Gzip => "gz",
+        }
+    }
+
+    fn header_value(self) -> &'static str {
+        match self {
+            Self::Br => "br",
+            Self::Gzip => "gzip",
+        }
+    }
+}
+
+fn parse_accept_encoding_q(headers: &HeaderMap, target: &str) -> f32 {
+    let mut exact: Option<f32> = None;
+    let mut wildcard: Option<f32> = None;
+    for value in headers.get_all(header::ACCEPT_ENCODING) {
+        let Ok(text) = value.to_str() else {
+            continue;
+        };
+        for item in text.split(',') {
+            let mut parts = item.split(';');
+            let Some(name_raw) = parts.next() else {
+                continue;
+            };
+            let name = name_raw.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let mut q = 1.0_f32;
+            let mut valid_q = true;
+            for param in parts {
+                let Some((k, v)) = param.split_once('=') else {
+                    continue;
+                };
+                if k.trim().eq_ignore_ascii_case("q") {
+                    match v.trim().parse::<f32>() {
+                        Ok(parsed) if parsed.is_finite() && (0.0..=1.0).contains(&parsed) => {
+                            q = parsed;
+                        }
+                        _ => {
+                            valid_q = false;
+                        }
+                    }
+                    break;
+                }
+            }
+            if !valid_q {
+                continue;
+            }
+            if name.eq_ignore_ascii_case(target) {
+                exact = Some(exact.map_or(q, |prev| prev.max(q)));
+            } else if name == "*" {
+                wildcard = Some(wildcard.map_or(q, |prev| prev.max(q)));
+            }
+        }
+    }
+    exact.or(wildcard).unwrap_or(0.0)
+}
+
+/// Ordered candidate precompressed encodings preferred for this request,
+/// respecting explicit `q=0` exclusions and preferring `br` over `gzip` on ties.
+fn preferred_precompressed_encodings(headers: &HeaderMap) -> [Option<PrecompressedEncoding>; 2] {
+    let br_q = parse_accept_encoding_q(headers, "br");
+    let gz_q = parse_accept_encoding_q(headers, "gzip");
+    if br_q > 0.0 && gz_q > 0.0 {
+        if gz_q > br_q {
+            [
+                Some(PrecompressedEncoding::Gzip),
+                Some(PrecompressedEncoding::Br),
+            ]
+        } else {
+            [
+                Some(PrecompressedEncoding::Br),
+                Some(PrecompressedEncoding::Gzip),
+            ]
+        }
+    } else if br_q > 0.0 {
+        [Some(PrecompressedEncoding::Br), None]
+    } else if gz_q > 0.0 {
+        [Some(PrecompressedEncoding::Gzip), None]
+    } else {
+        [None, None]
+    }
+}
+
+const STATUS_SPINNER_PLACEHOLDER: &str =
+    r#"<div id="status" role="status" aria-live="polite"><div class="spinner" aria-label="Loading"></div></div>"#;
+const STATUS_SPLASH_MARKUP: &str = r#"<div id="status" role="status" aria-live="polite"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.93 4.93l2.12 2.12M16.95 16.95l2.12 2.12M2 12h3M19 12h3M4.93 19.07l2.12-2.12M16.95 7.05l2.12-2.12"/></svg><span aria-label="Loading c-gear">c-gear</span><div class="spinner" aria-hidden="true"></div></div>"#;
+
+/// Replaces NSH's delayed opacity-0 spinner with an immediate, CSP-safe monochrome
+/// loading mark so Chromium paints meaningful content on the first frame while
+/// preserving `#status` light/dark styling and mount-time hiding.
+fn inject_index_splash(raw: Vec<u8>) -> Vec<u8> {
+    match String::from_utf8(raw) {
+        Ok(html) if html.contains(STATUS_SPINNER_PLACEHOLDER) => html
+            .replacen(STATUS_SPINNER_PLACEHOLDER, STATUS_SPLASH_MARKUP, 1)
+            .into_bytes(),
+        Ok(html) => html.into_bytes(),
+        Err(err) => err.into_bytes(),
+    }
+}
+
 async fn serve_web_asset(
     State(state): State<AppState>,
+    headers: HeaderMap,
     uri: axum::http::Uri,
 ) -> Response {
     let Some(ref web_dir) = state.web_dir else {
@@ -2384,23 +2497,48 @@ async fn serve_web_asset(
         }
     };
     let is_html = resolved.extension().and_then(|e| e.to_str()) == Some("html");
+    let is_already_compressed = matches!(
+        resolved.extension().and_then(|e| e.to_str()),
+        Some("br" | "gz")
+    );
+    let mut served_path = resolved.clone();
+    let mut content_encoding: Option<PrecompressedEncoding> = None;
+    if !is_html && !is_already_compressed {
+        for enc in preferred_precompressed_encodings(&headers)
+            .into_iter()
+            .flatten()
+        {
+            let mut sidecar_os = resolved.as_os_str().to_os_string();
+            sidecar_os.push(".");
+            sidecar_os.push(enc.extension());
+            let sidecar = PathBuf::from(sidecar_os);
+            if let Ok(real) = tokio::fs::canonicalize(&sidecar).await
+                && real.starts_with(web_dir)
+                && real.is_file()
+            {
+                served_path = real;
+                content_encoding = Some(enc);
+                break;
+            }
+        }
+    }
     let bytes: axum::body::Bytes = if !is_html {
         if let Some(cached) = state
             .web_asset_cache
             .read()
             .ok()
-            .and_then(|cache| cache.get(&resolved).cloned())
+            .and_then(|cache| cache.get(&served_path).cloned())
         {
             cached
         } else {
-            let Ok(raw) = tokio::fs::read(&resolved).await else {
+            let Ok(raw) = tokio::fs::read(&served_path).await else {
                 return StatusCode::NOT_FOUND.into_response();
             };
             let shared = axum::body::Bytes::from(raw);
-            if let Ok(mut cache) = state.web_asset_cache.write() {
-                if cache.len() < 256 {
-                    cache.insert(resolved.clone(), shared.clone());
-                }
+            if let Ok(mut cache) = state.web_asset_cache.write()
+                && cache.len() < 256
+            {
+                cache.insert(served_path, shared.clone());
             }
             shared
         }
@@ -2408,7 +2546,7 @@ async fn serve_web_asset(
         let Ok(raw) = tokio::fs::read(&resolved).await else {
             return StatusCode::NOT_FOUND.into_response();
         };
-        axum::body::Bytes::from(raw)
+        axum::body::Bytes::from(inject_index_splash(raw))
     };
     let mime = content_type_for_path(&resolved);
     let cache_control = if is_html {
@@ -2416,14 +2554,26 @@ async fn serve_web_asset(
     } else {
         "public, max-age=31536000, immutable"
     };
-    (
-        [
-            (header::CONTENT_TYPE, mime),
-            (header::CACHE_CONTROL, cache_control),
-        ],
-        bytes,
-    )
-        .into_response()
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static(mime),
+    );
+    resp_headers.insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static(cache_control),
+    );
+    resp_headers.insert(
+        header::VARY,
+        axum::http::HeaderValue::from_static("Accept-Encoding"),
+    );
+    if let Some(enc) = content_encoding {
+        resp_headers.insert(
+            header::CONTENT_ENCODING,
+            axum::http::HeaderValue::from_static(enc.header_value()),
+        );
+    }
+    (resp_headers, bytes).into_response()
 }
 
 /// A lost broadcast is a gap, not a reason to silently advance the cursor.
