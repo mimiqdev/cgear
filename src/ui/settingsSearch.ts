@@ -12,6 +12,7 @@ export type SettingsSection =
   | "projects"
   | "providers"
   | "mcp"
+  | "secrets"
   | "environments"
   | "scheduler"
   | "storage"
@@ -49,6 +50,7 @@ export type SettingsTargetId =
   | "path-agy-gemini"
   | "mcp-configured"
   | "mcp-add"
+  | "saved-secrets"
   | "invite-generate"
   | "invite-label"
   | "invite-ttl"
@@ -71,6 +73,7 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsSection, string>> 
   projects: "Projects",
   providers: "Providers",
   mcp: "MCP Servers",
+  secrets: "Secrets",
   environments: "Environments & Sessions",
   scheduler: "Scheduled Tasks",
   storage: "Storage",
@@ -329,6 +332,18 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     scope: "environment",
     requiresEnvironment: true,
     terms: ["mcp", "add", "create", "new", "stdio", "http", "command", "args", "env", "url", "headers"],
+  },
+
+  // Saved Secrets Vault
+  {
+    id: "saved-secrets",
+    title: "Saved secrets",
+    description: "Encrypted server-local API keys, tokens, and environment secrets",
+    section: "secrets",
+    targetId: "saved-secrets",
+    scope: "environment",
+    requiresEnvironment: true,
+    terms: ["secret", "secrets", "vault", "api key", "token", "password", "env", "encrypted", "credential"],
   },
 
   // Environments & Sessions

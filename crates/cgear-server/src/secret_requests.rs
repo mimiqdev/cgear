@@ -536,11 +536,42 @@ pub(crate) async fn post_secret_request_respond(
         ApiError::bad_request("Invalid secret request response body.")
     })?;
 
-    if let SecretRequestRespondRequest::Submit { ref value } = body
-        && value.trim().is_empty()
-    {
-        return Err(ApiError::bad_request("Secret value must not be empty."));
-    }
+    let resolved_submit_value: Option<zeroize::Zeroizing<String>> = match body {
+        SecretRequestRespondRequest::Cancel => None,
+        SecretRequestRespondRequest::Submit {
+            value,
+            saved_secret_id,
+        } => {
+            match (value, saved_secret_id) {
+                (Some(_), Some(_)) => {
+                    return Err(ApiError::bad_request(
+                        "Provide either value or savedSecretId, not both.",
+                    ));
+                }
+                (None, None) => {
+                    return Err(ApiError::bad_request(
+                        "Provide either value or savedSecretId.",
+                    ));
+                }
+                (Some(raw), None) => {
+                    if raw.trim().is_empty() {
+                        return Err(ApiError::bad_request("Secret value must not be empty."));
+                    }
+                    Some(zeroize::Zeroizing::new(raw))
+                }
+                (None, Some(secret_id)) => {
+                    if secret_id.trim().is_empty() {
+                        return Err(ApiError::bad_request("savedSecretId must not be empty."));
+                    }
+                    // Validate/decrypt before taking the pending entry so a missing secret doesn't consume the prompt.
+                    Some(crate::saved_secrets::decrypt_saved_secret_by_id(
+                        &state,
+                        &secret_id,
+                    )?)
+                }
+            }
+        }
+    };
 
     let Some(meta) = state
         .secret_requests
@@ -586,11 +617,9 @@ pub(crate) async fn post_secret_request_respond(
         ));
     }
 
-    let (status, resolution, written_file) = match body {
-        SecretRequestRespondRequest::Cancel => {
-            (SecretRequestStatus::Declined, SecretResolution::Declined, None)
-        }
-        SecretRequestRespondRequest::Submit { value } => match entry.meta.delivery {
+    let (status, resolution, written_file) = match resolved_submit_value {
+        None => (SecretRequestStatus::Declined, SecretResolution::Declined, None),
+        Some(value) => match entry.meta.delivery {
             SecretDeliveryMode::File => {
                 let (file_path, expires_at) = state
                     .secret_requests
@@ -607,7 +636,9 @@ pub(crate) async fn post_secret_request_respond(
             }
             SecretDeliveryMode::Inline => (
                 SecretRequestStatus::Saved,
-                SecretResolution::SavedInline { value },
+                SecretResolution::SavedInline {
+                    value: value.to_string(),
+                },
                 None,
             ),
         },

@@ -102,6 +102,7 @@ import { LocalServerSettingsCard } from "./LocalServerSettingsCard";
 import { DesktopUpdatesCard } from "./DesktopUpdatesCard";
 import { McpSettingsPanel } from "./McpSettingsPanel";
 import { ProjectProfilePanel } from "./ProjectProfilePanel";
+import { SecretsSettingsPanel } from "./SecretsSettingsPanel";
 import { StorageSettingsPanel } from "./StorageSettingsPanel";
 import { UsagePanel } from "./UsagePanel";
 import { UiIcon } from "./icons";
@@ -143,6 +144,7 @@ const VALID_SECTIONS: readonly SettingsSection[] = [
   "projects",
   "providers",
   "mcp",
+  "secrets",
   "environments",
   "scheduler",
   "storage",
@@ -199,6 +201,12 @@ const SECTION_NAV: readonly SectionNavItem[] = [
     icon: "server",
   },
   {
+    id: "secrets",
+    label: SETTINGS_SECTION_LABELS.secrets,
+    description: "Encrypted vault",
+    icon: "keyRound",
+  },
+  {
     id: "environments",
     label: SETTINGS_SECTION_LABELS.environments,
     description: "Invites & sessions",
@@ -240,7 +248,7 @@ const NAV_GROUPS: readonly SectionNavGroup[] = [
   {
     id: "agents",
     heading: "Agents",
-    items: ["providers", "mcp", "scheduler"],
+    items: ["providers", "mcp", "secrets", "scheduler"],
   },
   {
     id: "code",
@@ -427,6 +435,8 @@ function shadcnNavIcon(id: SettingsSection): ShadcnIconName {
       return "sparkles";
     case "mcp":
       return "terminal";
+    case "secrets":
+      return "lock";
     case "environments":
       return "lock";
     case "scheduler":
@@ -1425,6 +1435,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
       case "scheduler":
         return scheduledTasks().length > 0 ? String(scheduledTasks().length) : null;
       case "general":
+      case "secrets":
       case "storage":
       case "usage":
       case "diagnostics":
@@ -3253,6 +3264,21 @@ export function SettingsDialog(props: SettingsDialogProps) {
                   </TargetAnchor>
                 )}
               />
+            </If>
+
+            {/* Saved Secrets Vault */}
+            <If when={section() === "secrets"}>
+              <TargetAnchor
+                id="saved-secrets"
+                highlighted={highlightedTargetId() === "saved-secrets"}
+                onTargetRef={registerTargetRef}
+              >
+                <SecretsSettingsPanel
+                  registry={props.registry}
+                  environmentId={activeEnvironmentId()}
+                  open={props.open && section() === "secrets"}
+                />
+              </TargetAnchor>
             </If>
 
             {/* 4. Environments & Sessions */}

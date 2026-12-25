@@ -1,0 +1,251 @@
+import { signal, Text, View } from "nsh";
+import {
+  Alert,
+  AlertDescription,
+  Badge,
+  Button,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  FieldLabel,
+  Input,
+  Spinner,
+  toast,
+} from "nsh-shadcn";
+
+import type { EnvironmentId } from "../contracts";
+import type { ClientRegistry } from "../runtime";
+import { UiIcon } from "./icons";
+import { describeError } from "./logic";
+import {
+  deriveEnvVarFromName,
+  isValidEnvVarName,
+  redactedPlaceholderForKind,
+  savedSecretPlaceholderForName,
+  type DetectedPastedSecret,
+} from "./pastedSecretDetection";
+
+// Upstream reference: /tmp/t3code@739704f1
+// - apps/web/src/components/chat/PastedSecretChips.tsx
+// - apps/web/src/components/chat/AddSecretDialog.tsx
+
+export interface PastedSecretChipsProps {
+  registry: ClientRegistry;
+  environmentId: EnvironmentId | null;
+  secrets: readonly DetectedPastedSecret[];
+  onRedact: (targets: readonly DetectedPastedSecret[], replacementFor: (secret: DetectedPastedSecret) => string) => void;
+}
+
+export function PastedSecretChips(props: PastedSecretChipsProps) {
+  const activeSecret = signal<DetectedPastedSecret | null>(null);
+  const nameInput = signal("");
+  const envVarInput = signal("");
+  const envVarEdited = signal(false);
+  const saving = signal(false);
+  const saveError = signal<string | null>(null);
+
+  const openSaveDialog = (secret: DetectedPastedSecret) => {
+    activeSecret.set(secret);
+    nameInput.set(secret.suggestedName);
+    envVarInput.set(secret.suggestedEnvVar);
+    envVarEdited.set(false);
+    saveError.set(null);
+  };
+
+  const closeSaveDialog = () => {
+    if (saving()) return;
+    activeSecret.set(null);
+    saveError.set(null);
+  };
+
+  const handleSaveAndRedact = async () => {
+    const target = activeSecret();
+    const envId = props.environmentId;
+    if (target === null || envId === null || saving()) return;
+
+    const name = nameInput().trim();
+    const envVar = envVarInput().trim();
+    if (name === "") {
+      saveError.set("Secret name is required.");
+      return;
+    }
+    if (!isValidEnvVarName(envVar)) {
+      saveError.set(
+        "Environment variable must start with a letter or underscore and contain only letters, digits, and underscores.",
+      );
+      return;
+    }
+
+    saving.set(true);
+    saveError.set(null);
+    try {
+      const saved = await props.registry.saveSecret(envId, {
+        name,
+        envVar,
+        value: target.value,
+      });
+      props.onRedact([target], () => savedSecretPlaceholderForName(saved.name));
+      activeSecret.set(null);
+      toast.success(`Saved "${saved.name}" to vault and redacted draft`);
+    } catch (err) {
+      saveError.set(describeError(err));
+    } finally {
+      saving.set(false);
+    }
+  };
+
+  return (
+    <View
+      testID="pasted-secret-chips"
+      class="mb-2 gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-2"
+    >
+      <View class="flex-row flex-wrap items-center justify-between gap-2">
+        <View class="flex-row items-center gap-1.5 min-w-0">
+          <UiIcon name="keyRound" class="size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+          <Text class="text-xs font-medium text-amber-800 dark:text-amber-300">
+            {props.secrets.length === 1
+              ? "Possible secret detected in draft"
+              : `${props.secrets.length} possible secrets detected in draft`}
+          </Text>
+        </View>
+        <If when={props.secrets.length > 1}>
+          <Button
+            size="xs"
+            variant="outline"
+            label="Redact all"
+            onPress={() =>
+              props.onRedact(props.secrets, (s) => redactedPlaceholderForKind(s.kind))
+            }
+            testID="pasted-secret-redact-all"
+          />
+        </If>
+      </View>
+
+      <View class="flex-row flex-wrap items-center gap-1.5">
+        <Each of={props.secrets} key={(item) => item.id}>
+          {(item) => (
+            <View
+              testID={`pasted-secret-chip-${item().kind}`}
+              class="flex-row flex-wrap items-center gap-1.5 rounded-md border border-amber-500/35 bg-background/80 px-2 py-1"
+            >
+              <Badge
+                label={item().label}
+                variant="outline"
+                class="h-4 border-amber-500/40 px-1.5 text-[10px] font-medium text-amber-800 dark:text-amber-300"
+              />
+              <Text class="font-mono text-[11px] text-muted-foreground">
+                {item().preview}
+              </Text>
+              <Button
+                size="xs"
+                variant="ghost"
+                label="Redact"
+                onPress={() =>
+                  props.onRedact([item()], (s) => redactedPlaceholderForKind(s.kind))
+                }
+                class="h-5 px-1.5 text-[11px]"
+                testID={`pasted-secret-redact-${item().kind}`}
+              />
+              <If when={props.environmentId !== null}>
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  label="Save to Secrets & Redact"
+                  onPress={() => openSaveDialog(item())}
+                  class="h-5 px-1.5 text-[11px]"
+                  testID={`pasted-secret-save-${item().kind}`}
+                />
+              </If>
+            </View>
+          )}
+        </Each>
+      </View>
+
+      <Dialog
+        open={activeSecret() !== null}
+        onOpenChange={({ open }) => {
+          if (!open) closeSaveDialog();
+        }}
+      >
+        <DialogContent class="sm:max-w-md p-6 gap-4 bg-popover">
+          <DialogHeader>
+            <DialogTitle text="Save to Secrets & Redact" />
+            <DialogDescription text="Encrypt this value in the server vault and replace it in your draft with a safe [secret:NAME] placeholder." />
+          </DialogHeader>
+
+          <If when={activeSecret() !== null}>
+            <View class="gap-3">
+              <View class="flex-row items-center gap-2 rounded-md border border-border bg-muted/40 px-3 py-2">
+                <UiIcon name="lock" class="size-3.5 shrink-0 text-muted-foreground" />
+                <Text class="font-mono text-xs text-muted-foreground">
+                  {activeSecret()!.preview}
+                </Text>
+              </View>
+
+              <View class="gap-1.5">
+                <FieldLabel label="Name" />
+                <Input
+                  value={nameInput()}
+                  disabled={saving()}
+                  placeholder="OpenAI API Key"
+                  onChange={({ value }) => {
+                    nameInput.set(value);
+                    if (!envVarEdited()) {
+                      envVarInput.set(
+                        value.trim() === "" ? "" : deriveEnvVarFromName(value, ""),
+                      );
+                    }
+                    if (saveError() !== null) saveError.set(null);
+                  }}
+                  testID="pasted-secret-dialog-name"
+                />
+              </View>
+
+              <View class="gap-1.5">
+                <FieldLabel label="Environment variable" />
+                <Input
+                  value={envVarInput()}
+                  disabled={saving()}
+                  placeholder="OPENAI_API_KEY"
+                  class="font-mono"
+                  onChange={({ value }) => {
+                    envVarEdited.set(true);
+                    envVarInput.set(value);
+                    if (saveError() !== null) saveError.set(null);
+                  }}
+                  testID="pasted-secret-dialog-env-var"
+                />
+              </View>
+
+              <If when={saveError() !== null}>
+                <Alert variant="destructive" icon="circle-alert">
+                  <AlertDescription description={saveError() ?? ""} />
+                </Alert>
+              </If>
+            </View>
+          </If>
+
+          <DialogFooter class="flex-row justify-end gap-2">
+            <Button
+              variant="outline"
+              label="Cancel"
+              disabled={saving()}
+              onPress={closeSaveDialog}
+              testID="pasted-secret-dialog-cancel"
+            />
+            <Button
+              label={saving() ? "Saving…" : "Save & Redact"}
+              leading={saving() ? <Spinner class="size-3.5" /> : undefined}
+              disabled={saving()}
+              onPress={() => void handleSaveAndRedact()}
+              testID="pasted-secret-dialog-confirm"
+            />
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </View>
+  );
+}

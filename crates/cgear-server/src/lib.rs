@@ -19,6 +19,7 @@ pub mod pr_watcher;
 pub mod preview_browser;
 pub mod provider_config;
 pub mod resource_telemetry;
+pub mod saved_secrets;
 pub mod scheduler;
 pub mod secret_requests;
 mod settle_scripts;

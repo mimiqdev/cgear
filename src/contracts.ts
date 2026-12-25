@@ -1088,12 +1088,40 @@ export type SecretRequestStatus =
   | "cancelled";
 
 export type SecretRequestRespondRequest =
-  | { action: "submit"; value: string }
+  | { action: "submit"; value: string; savedSecretId?: never }
+  | { action: "submit"; savedSecretId: string; value?: never }
   | { action: "cancel" };
 
 export interface SecretRequestRespondResponse {
   ok: boolean;
   status: SecretRequestStatus;
+}
+
+export interface SavedSecretSummary {
+  id: string;
+  name: string;
+  envVar: string;
+  description?: string;
+  preview: string;
+  createdAt: IsoDateTime;
+  updatedAt: IsoDateTime;
+}
+
+export interface SavedSecretsListResponse {
+  secrets: SavedSecretSummary[];
+}
+
+export interface SaveSecretRequest {
+  id?: string;
+  name: string;
+  envVar: string;
+  description?: string;
+  value?: string;
+}
+
+export interface DeleteSavedSecretResponse {
+  ok: boolean;
+  id: string;
 }
 
 export type ApprovalDecision =

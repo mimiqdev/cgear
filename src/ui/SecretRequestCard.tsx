@@ -1,5 +1,5 @@
 import type { Accessor } from "nsh";
-import { computed, signal, Text, View } from "nsh";
+import { computed, effect, signal, Text, View } from "nsh";
 import { Input as BaseInput } from "nsh/base";
 import {
   Alert,
@@ -8,10 +8,15 @@ import {
   Button,
   Card,
   CardContent,
+  Select,
   Spinner,
 } from "nsh-shadcn";
 
-import type { EnvironmentId, SecretRequestRespondResponse } from "../contracts";
+import type {
+  EnvironmentId,
+  SavedSecretSummary,
+  SecretRequestRespondResponse,
+} from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { UiIcon } from "./icons";
 import {
@@ -107,7 +112,38 @@ function PendingSecretRequestCard(props: SecretRequestCardProps) {
   const revealed = signal(false);
   const submitting = signal(false);
   const error = signal<string | null>(null);
+  const savedSecrets = signal<SavedSecretSummary[]>([]);
+  const selectedSecretId = signal("");
   let inFlight = false;
+
+  effect(() => {
+    const envId = props.environmentId();
+    if (envId === null) {
+      savedSecrets.set([]);
+      selectedSecretId.set("");
+      return;
+    }
+    let cancelled = false;
+    void props.registry
+      .listSavedSecrets(envId)
+      .then((res) => {
+        if (cancelled) return;
+        savedSecrets.set(res.secrets);
+      })
+      .catch(() => {
+        if (!cancelled) savedSecrets.set([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  const savedSecretItems = computed(() =>
+    savedSecrets().map((s) => ({
+      value: s.id,
+      title: `${s.name} (${s.envVar} · ${s.preview})`,
+    })),
+  );
 
   const requestId = computed(() => props.item().requestId);
   const kindLabel = computed(() => secretRequestKindLabel(props.item().kind));
@@ -117,9 +153,12 @@ function PendingSecretRequestCard(props: SecretRequestCardProps) {
   );
   const ttlLabel = computed(() => formatSecretTtl(props.item().ttlSeconds));
   const safeUrl = computed(() => sanitizeSecretRequestUrl(props.item().url));
-  const canSubmit = computed(() => !submitting() && value().trim() !== "");
+  const canSubmitManual = computed(() => !submitting() && value().trim() !== "");
+  const canSubmitSaved = computed(() => !submitting() && selectedSecretId() !== "");
 
-  const sendResponse = async (action: "submit" | "cancel"): Promise<SecretRequestRespondResponse | null> => {
+  const sendResponse = async (
+    action: "submit" | "cancel" | "saved",
+  ): Promise<SecretRequestRespondResponse | null> => {
     const envId = props.environmentId();
     if (envId === null) {
       error.set("No active server connection.");
@@ -129,8 +168,13 @@ function PendingSecretRequestCard(props: SecretRequestCardProps) {
 
     const currentItem = props.item();
     const typed = value();
+    const chosenId = selectedSecretId();
     if (action === "submit" && typed.trim() === "") {
       error.set("Secret value must not be empty.");
+      return null;
+    }
+    if (action === "saved" && chosenId === "") {
+      error.set("Select a saved secret first.");
       return null;
     }
 
@@ -145,9 +189,11 @@ function PendingSecretRequestCard(props: SecretRequestCardProps) {
 
     try {
       const payload =
-        action === "submit"
-          ? { action: "submit" as const, value: typed }
-          : { action: "cancel" as const };
+        action === "saved"
+          ? { action: "submit" as const, savedSecretId: chosenId }
+          : action === "submit"
+            ? { action: "submit" as const, value: typed }
+            : { action: "cancel" as const };
       return await props.registry.respondSecretRequest(
         envId,
         currentItem.threadId,
@@ -222,6 +268,35 @@ function PendingSecretRequestCard(props: SecretRequestCardProps) {
           </Text>
         </View>
 
+        <If when={savedSecrets().length > 0}>
+          <View class="flex-row min-w-0 flex-wrap items-center gap-1.5 rounded-md border border-border/70 bg-muted/30 px-2 py-1.5">
+            <UiIcon name="lock" class="size-3.5 shrink-0 text-muted-foreground" />
+            <View class="flex-1 min-w-40">
+              <Select
+                items={savedSecretItems()}
+                value={selectedSecretId()}
+                disabled={submitting()}
+                placeholder="Use a saved secret…"
+                accessibilityLabel="Select a saved secret from vault"
+                onValueChange={({ value: next }) => {
+                  selectedSecretId.set(next ?? "");
+                  if (error() !== null) error.set(null);
+                }}
+                testID={`secret-request-vault-select-${requestId()}${suffix}`}
+              />
+            </View>
+            <Button
+              variant="secondary"
+              size="sm"
+              label={submitting() ? "Sending…" : "Use saved"}
+              disabled={!canSubmitSaved()}
+              testID={`secret-request-use-saved-${requestId()}${suffix}`}
+              onPress={() => void sendResponse("saved")}
+              class="h-8 px-2.5 text-xs"
+            />
+          </View>
+        </If>
+
         <View
           class="flex-row min-w-0 flex-wrap items-center gap-1.5"
           onKeyDown={(event) => {
@@ -247,7 +322,7 @@ function PendingSecretRequestCard(props: SecretRequestCardProps) {
                 if (error() !== null) error.set(null);
               }}
               onSubmit={() => {
-                if (canSubmit()) void sendResponse("submit");
+                if (canSubmitManual()) void sendResponse("submit");
               }}
               class="shrink h-8 flex-1 min-w-0 rounded-md border border-input bg-transparent px-2.5 py-1 text-sm text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[2px] focus-visible:ring-ring/40 disabled:opacity-50 dark:bg-input/30"
             />
@@ -268,7 +343,7 @@ function PendingSecretRequestCard(props: SecretRequestCardProps) {
               size="sm"
               label={submitting() ? "Saving…" : "Save securely"}
               leading={submitting() ? <Spinner class="size-3.5" /> : undefined}
-              disabled={!canSubmit()}
+              disabled={!canSubmitManual()}
               testID={`secret-request-submit-${requestId()}${suffix}`}
               onPress={() => void sendResponse("submit")}
               class="h-8 px-3 text-xs"

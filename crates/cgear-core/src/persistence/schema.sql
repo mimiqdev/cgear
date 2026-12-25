@@ -550,3 +550,17 @@ CREATE TABLE IF NOT EXISTS thread_issues (
 
 CREATE INDEX IF NOT EXISTS idx_thread_issues_thread_id
     ON thread_issues(thread_id, linked_at DESC);
+
+CREATE TABLE IF NOT EXISTS saved_secrets (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    env_var TEXT NOT NULL,
+    description TEXT,
+    ciphertext_b64 TEXT NOT NULL,
+    nonce_b64 TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_saved_secrets_name
+    ON saved_secrets(name ASC);
