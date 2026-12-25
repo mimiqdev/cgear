@@ -18,7 +18,6 @@ use cgear_contracts::{
 use cgear_core::{Database, PeerStore};
 use rusqlite::OptionalExtension;
 use serde_json::Value;
-use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
@@ -949,11 +948,8 @@ pub(crate) async fn delete_peer_link(
 
 // --- WebSocket PeerThreadRelay ---
 
-fn send_ws_frame(out_tx: &mpsc::UnboundedSender<axum::extract::ws::Message>, frame: &WsServerFrame) -> bool {
-    match serde_json::to_string(frame) {
-        Ok(text) => out_tx.send(axum::extract::ws::Message::Text(text.into())).is_ok(),
-        Err(_) => true,
-    }
+fn send_ws_frame(out_tx: &crate::http_ws::WsOutTx, frame: &WsServerFrame) -> bool {
+    crate::http_ws::queue_frame(out_tx, frame)
 }
 
 /// Spawns an outbound WebSocket relay subscribing to `remote_thread_id` on a linked peer
@@ -964,7 +960,7 @@ pub fn spawn_peer_thread_relay(
     link_id: PeerLinkId,
     remote_thread_id: ThreadId,
     after_seq: Option<u64>,
-    out_tx: mpsc::UnboundedSender<axum::extract::ws::Message>,
+    out_tx: crate::http_ws::WsOutTx,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         // Remote errors must never use the local connection's authentication codes.

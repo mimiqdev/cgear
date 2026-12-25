@@ -23,14 +23,21 @@ import {
 } from "./e2eCryptoFallback";
 
 export const E2E_VERSION = 1;
+export const E2E_SESSION_VERSION = 2;
 
 export const E2E_PAIRING_REQ_INFO = "cgear-e2e-v1:pairing:req";
 export const E2E_PAIRING_RESP_INFO = "cgear-e2e-v1:pairing:resp";
 export const E2E_HTTP_REQ_INFO = "cgear-e2e-v1:http:req";
 export const E2E_HTTP_RESP_INFO = "cgear-e2e-v1:http:resp";
+export const E2E_HTTP_SESS_ID_INFO = "cgear-e2e-v2:http-sess:id";
+export const E2E_HTTP_SESS_REQ_INFO = "cgear-e2e-v2:http-sess:req";
+export const E2E_HTTP_SESS_RESP_INFO = "cgear-e2e-v2:http-sess:resp";
 export const E2E_WS_HELLO_INFO = "cgear-e2e-v1:ws:hello";
 export const E2E_WS_C2S_INFO = "cgear-e2e-v1:ws:c2s";
 export const E2E_WS_S2C_INFO = "cgear-e2e-v1:ws:s2c";
+
+export const HTTP_E2E_SESSION_TTL_MS = 9 * 60_000;
+export const HTTP_E2E_SESSION_MAX_USES = 1024;
 
 const X25519_KEY_BYTES = 32;
 const AES_GCM_NONCE_BYTES = 12;
@@ -60,6 +67,7 @@ export interface E2eEnvelope {
   clientPubKey: string;
   nonce: string;
   ciphertext: string;
+  establishSession?: boolean;
 }
 
 export interface E2eResponseEnvelope {
@@ -67,6 +75,21 @@ export interface E2eResponseEnvelope {
   nonce: string;
   ciphertext: string;
   clientPubKey?: string;
+  sessionId?: string;
+}
+
+export interface E2eSessionRequestEnvelope {
+  e2e: 2;
+  sessionId: string;
+  seq: number;
+  ciphertext: string;
+}
+
+export interface E2eSessionResponseEnvelope {
+  e2e: 2;
+  sessionId: string;
+  seq: number;
+  ciphertext: string;
 }
 
 export interface E2eHttpRequest {
@@ -770,6 +793,126 @@ export async function encryptPairingExchange<TResp = unknown>(
   );
 }
 
+async function deriveRawHkdfBytes(
+  ikm: Uint8Array,
+  salt: Uint8Array,
+  info: string,
+  length: number,
+): Promise<Uint8Array> {
+  const hkdfSubtle = canUseSubtleHkdf();
+  if (hkdfSubtle !== null) {
+    try {
+      const baseKey = await hkdfSubtle.importKey(
+        "raw",
+        toArrayBuffer(ikm),
+        "HKDF",
+        false,
+        ["deriveBits"],
+      );
+      const bits = await hkdfSubtle.deriveBits(
+        {
+          name: "HKDF",
+          hash: "SHA-256",
+          salt: toArrayBuffer(salt),
+          info: toArrayBuffer(textEncoder.encode(info)),
+        },
+        baseKey,
+        length * 8,
+      );
+      return new Uint8Array(bits);
+    } catch (error) {
+      if (!isHkdfUnsupportedError(error)) {
+        throw error;
+      }
+      unsupportedHkdfSubtle.add(hkdfSubtle);
+    }
+  }
+  return hkdfSha256(ikm, salt, info, length);
+}
+
+/**
+ * Reusable symmetric HTTP E2E tunnel session (`e2e: 2`) derived from an initial
+ * X25519 `e2e: 1` handshake, avoiding per-request X25519 keygen/ECDH/HKDF.
+ */
+export class HttpE2eClientSession {
+  readonly sessionId: string;
+  private readonly reqKey: E2eCryptoKey;
+  private readonly respKey: E2eCryptoKey;
+  private readonly expiresAt: number;
+  private readonly maxUses: number;
+  private nextSeq = 0;
+
+  constructor(
+    sessionId: string,
+    reqKey: E2eCryptoKey,
+    respKey: E2eCryptoKey,
+    expiresAt: number = Date.now() + HTTP_E2E_SESSION_TTL_MS,
+    maxUses: number = HTTP_E2E_SESSION_MAX_USES,
+  ) {
+    this.sessionId = sessionId;
+    this.reqKey = reqKey;
+    this.respKey = respKey;
+    this.expiresAt = expiresAt;
+    this.maxUses = maxUses;
+  }
+
+  isUsable(now: number = Date.now()): boolean {
+    return now < this.expiresAt && this.nextSeq < this.maxUses;
+  }
+
+  async encryptRequest(
+    innerReq: E2eHttpRequest,
+  ): Promise<{
+    envelope: E2eSessionRequestEnvelope;
+    decryptResponse(respEnvelope: unknown): Promise<E2eHttpResponse>;
+  } | null> {
+    if (!this.isUsable()) {
+      return null;
+    }
+    const seq = this.nextSeq;
+    this.nextSeq = seq + 1;
+    const method = innerReq.method.trim().toUpperCase();
+    const path = innerReq.path;
+    const sessionId = this.sessionId;
+    const nonce = buildWsSeqNonce(seq);
+    const reqAad = `cgear-e2e-v2:http:req:${sessionId}:${seq}`;
+    const respAad = `cgear-e2e-v2:http:resp:${sessionId}:${seq}:${method}:${path}`;
+    const plaintext = textEncoder.encode(JSON.stringify(innerReq));
+    const ciphertext = await aesGcmEncrypt(this.reqKey, nonce, plaintext, reqAad);
+    const respKey = this.respKey;
+    return {
+      envelope: {
+        e2e: E2E_SESSION_VERSION,
+        sessionId,
+        seq,
+        ciphertext: base64UrlEncode(ciphertext),
+      },
+      async decryptResponse(respEnvelope: unknown): Promise<E2eHttpResponse> {
+        if (typeof respEnvelope !== "object" || respEnvelope === null || Array.isArray(respEnvelope)) {
+          throw new Error("Invalid E2E v2 response envelope.");
+        }
+        const record = respEnvelope as Record<string, unknown>;
+        if (
+          record.e2e !== E2E_SESSION_VERSION ||
+          record.sessionId !== sessionId ||
+          record.seq !== seq ||
+          typeof record.ciphertext !== "string" ||
+          record.ciphertext.length === 0
+        ) {
+          throw new Error("Invalid E2E v2 response envelope.");
+        }
+        const decrypted = await aesGcmDecrypt(
+          respKey,
+          nonce,
+          base64UrlDecode(record.ciphertext),
+          respAad,
+        );
+        return JSON.parse(textDecoder.decode(decrypted)) as E2eHttpResponse;
+      },
+    };
+  }
+}
+
 /** Encrypts a tunneled HTTP request for `POST /api/e2e` and returns a response decryptor. */
 export async function encryptHttpTunnel(
   serverPubKeyB64: string,
@@ -781,6 +924,95 @@ export async function encryptHttpTunnel(
     E2E_HTTP_REQ_INFO,
     E2E_HTTP_RESP_INFO,
   );
+}
+
+/**
+ * Encrypts an `e2e: 1` HTTP tunnel request asking the server to establish a reusable
+ * `e2e: 2` symmetric session derived from the same X25519 shared secret.
+ */
+export async function encryptHttpTunnelWithNewSession(
+  serverPubKeyB64: string,
+  innerReq: E2eHttpRequest,
+): Promise<{
+  envelope: E2eEnvelope;
+  decryptResponse(respEnvelope: unknown): Promise<{
+    response: E2eHttpResponse;
+    session: HttpE2eClientSession | null;
+  }>;
+}> {
+  const serverPubRaw = decodeX25519PublicKey(serverPubKeyB64, "server public key");
+  let kp = await generateX25519KeyPair();
+  let shared: Uint8Array;
+  try {
+    shared = await deriveSharedSecret(kp.privateKey, serverPubRaw);
+  } catch (error) {
+    if (kp.subtleUsed !== null && isX25519UnsupportedError(error)) {
+      unsupportedX25519Subtle.add(kp.subtleUsed);
+      kp = await generateX25519KeyPair(true);
+      shared = await deriveSharedSecret(kp.privateKey, serverPubRaw);
+    } else {
+      throw error;
+    }
+  } finally {
+    if (!isNativeCryptoKey(kp.privateKey)) {
+      kp.privateKey.fill(0);
+    }
+  }
+
+  let reqKey: E2eCryptoKey;
+  let respKey: E2eCryptoKey;
+  let expectedSessionId: string;
+  let sessReqKey: E2eCryptoKey;
+  let sessRespKey: E2eCryptoKey;
+  try {
+    const salt = concatBytes(kp.publicKeyRaw, serverPubRaw);
+    const [rk, rsk, sidRaw, srk, srsk] = await Promise.all([
+      deriveAesGcmKey(shared, salt, E2E_HTTP_REQ_INFO),
+      deriveAesGcmKey(shared, salt, E2E_HTTP_RESP_INFO),
+      deriveRawHkdfBytes(shared, salt, E2E_HTTP_SESS_ID_INFO, 16),
+      deriveAesGcmKey(shared, salt, E2E_HTTP_SESS_REQ_INFO),
+      deriveAesGcmKey(shared, salt, E2E_HTTP_SESS_RESP_INFO),
+    ]);
+    reqKey = rk;
+    respKey = rsk;
+    expectedSessionId = base64UrlEncode(sidRaw);
+    sessReqKey = srk;
+    sessRespKey = srsk;
+  } finally {
+    shared.fill(0);
+  }
+
+  const nonce = randomNonce12();
+  const plaintext = textEncoder.encode(JSON.stringify(innerReq));
+  const ciphertext = await aesGcmEncrypt(reqKey, nonce, plaintext, E2E_HTTP_REQ_INFO);
+  const envelope: E2eEnvelope = {
+    e2e: E2E_VERSION,
+    clientPubKey: base64UrlEncode(kp.publicKeyRaw),
+    nonce: base64UrlEncode(nonce),
+    ciphertext: base64UrlEncode(ciphertext),
+    establishSession: true,
+  };
+  return {
+    envelope,
+    async decryptResponse(respEnvelope: unknown): Promise<{
+      response: E2eHttpResponse;
+      session: HttpE2eClientSession | null;
+    }> {
+      const parsed = assertResponseEnvelope(respEnvelope);
+      const respNonce = base64UrlDecode(parsed.nonce);
+      const respCiphertext = base64UrlDecode(parsed.ciphertext);
+      const decrypted = await aesGcmDecrypt(respKey, respNonce, respCiphertext, E2E_HTTP_RESP_INFO);
+      const response = JSON.parse(textDecoder.decode(decrypted)) as E2eHttpResponse;
+      let session: HttpE2eClientSession | null = null;
+      if (parsed.sessionId !== undefined) {
+        if (parsed.sessionId !== expectedSessionId) {
+          throw new Error("Server returned unexpected E2E sessionId.");
+        }
+        session = new HttpE2eClientSession(expectedSessionId, sessReqKey, sessRespKey);
+      }
+      return { response, session };
+    },
+  };
 }
 
 /**

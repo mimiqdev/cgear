@@ -932,3 +932,216 @@ async fn encrypted_http_tunnel_supports_ws_ticket_and_head_attachment() -> Resul
 
     Ok(())
 }
+
+fn derive_session_material(
+    c_priv: &StaticSecret,
+    c_pub: &PublicKey,
+    server_pub: &[u8; 32],
+) -> (String, [u8; 32], [u8; 32], [u8; 32]) {
+    let shared = c_priv.diffie_hellman(&PublicKey::from(*server_pub));
+    assert!(shared.was_contributory());
+    let mut salt = [0u8; 64];
+    salt[..32].copy_from_slice(c_pub.as_bytes());
+    salt[32..].copy_from_slice(server_pub);
+    let hk = Hkdf::<Sha256>::new(Some(&salt), shared.as_bytes());
+    let mut sid_raw = [0u8; 16];
+    hk.expand(b"cgear-e2e-v2:http-sess:id", &mut sid_raw).expect("sid");
+    let sess_req_key = hkdf32(shared.as_bytes(), &salt, b"cgear-e2e-v2:http-sess:req");
+    let sess_resp_key = hkdf32(shared.as_bytes(), &salt, b"cgear-e2e-v2:http-sess:resp");
+    let v1_resp_key = hkdf32(shared.as_bytes(), &salt, INFO_HTTP_RESP);
+    (B64_URL.encode(sid_raw), sess_req_key, sess_resp_key, v1_resp_key)
+}
+
+async fn e2e_session_http_call(
+    addr: SocketAddr,
+    session_id: &str,
+    req_key: &[u8; 32],
+    resp_key: &[u8; 32],
+    seq: u64,
+    inner: &Value,
+) -> Result<(u16, Value)> {
+    let method = inner["method"].as_str().unwrap().trim().to_ascii_uppercase();
+    let path = inner["path"].as_str().unwrap();
+    let pt = serde_json::to_vec(inner)?;
+    let req_aad = format!("cgear-e2e-v2:http:req:{session_id}:{seq}");
+    let ct = aead_seal(req_key, &seq_nonce(seq), req_aad.as_bytes(), &pt);
+    let env = json!({
+        "e2e": 2,
+        "sessionId": session_id,
+        "seq": seq,
+        "ciphertext": B64_URL.encode(ct),
+    });
+    let (status, body) = raw_http(addr, "POST", "/api/e2e", Some(&env.to_string())).await?;
+    if status != 200 {
+        return Ok((status, serde_json::from_str(&body)?));
+    }
+    let resp_env: Value = serde_json::from_str(&body)?;
+    assert_eq!(resp_env["e2e"], 2);
+    assert_eq!(resp_env["sessionId"], session_id);
+    assert_eq!(resp_env["seq"], seq);
+    let resp_aad = format!("cgear-e2e-v2:http:resp:{session_id}:{seq}:{method}:{path}");
+    let resp_pt = aead_open(
+        resp_key,
+        &seq_nonce(seq),
+        resp_aad.as_bytes(),
+        &B64_URL.decode(resp_env["ciphertext"].as_str().unwrap())?,
+    )?;
+    Ok((status, serde_json::from_slice(&resp_pt)?))
+}
+
+#[tokio::test]
+async fn e2e_session_fast_path_round_trips_concurrent_enforces_replay_and_falls_back_on_unknown() -> Result<()> {
+    let tmp = TempDir::new("cgear-e2e-session-fast");
+    let server = spawn_server(&tmp.path().join("cgear.db"), &tmp.path().join("wt")).await?;
+    let server_pub = *server.state.identity.public_key_bytes();
+
+    let invite = {
+        let mut db = server.state.orchestrator.db().lock().expect("db");
+        create_invite(&mut db, Some("sess-fast".to_owned()), default_scopes(), RuntimeMode::FullAccess, 300)?
+    };
+    let req_bytes = serde_json::to_vec(&json!({ "code": invite.code, "deviceLabel": "sess-client" }))?;
+    let (p_env, p_resp_key) =
+        seal_client_envelope(&server_pub, INFO_PAIRING_REQ, INFO_PAIRING_RESP, &req_bytes);
+    let (status, body) = raw_http(server.addr, "POST", "/api/pairing/exchange", Some(&p_env.to_string())).await?;
+    assert_eq!(status, 200);
+    let pairing: Value = serde_json::from_slice(&open_server_envelope(
+        &p_resp_key,
+        INFO_PAIRING_RESP,
+        &serde_json::from_str(&body)?,
+    )?)?;
+    let auth_header = format!("Bearer {}", pairing["accessToken"].as_str().unwrap());
+
+    // 1. Handshake with establishSession: true returns confirmed HKDF-derived sessionId.
+    let c_priv = StaticSecret::from(random_bytes::<32>());
+    let c_pub = PublicKey::from(&c_priv);
+    let (expected_sid, sess_req_key, sess_resp_key, v1_resp_key) =
+        derive_session_material(&c_priv, &c_pub, &server_pub);
+    let mut salt = [0u8; 64];
+    salt[..32].copy_from_slice(c_pub.as_bytes());
+    salt[32..].copy_from_slice(&server_pub);
+    let v1_req_key = hkdf32(
+        c_priv.diffie_hellman(&PublicKey::from(server_pub)).as_bytes(),
+        &salt,
+        INFO_HTTP_REQ,
+    );
+    let inner_get = json!({
+        "method": "GET",
+        "path": "/api/projects",
+        "headers": { "authorization": auth_header },
+    });
+    let nonce = random_bytes::<12>();
+    let ct = aead_seal(&v1_req_key, &nonce, INFO_HTTP_REQ, &serde_json::to_vec(&inner_get)?);
+    let handshake_env = json!({
+        "e2e": 1,
+        "clientPubKey": B64_URL.encode(c_pub.as_bytes()),
+        "nonce": B64_URL.encode(nonce),
+        "ciphertext": B64_URL.encode(ct),
+        "establishSession": true,
+    });
+    let (status, body) = raw_http(server.addr, "POST", "/api/e2e", Some(&handshake_env.to_string())).await?;
+    assert_eq!(status, 200);
+    let hs_resp: Value = serde_json::from_str(&body)?;
+    assert_eq!(hs_resp["sessionId"].as_str(), Some(expected_sid.as_str()));
+    let hs_inner: Value = serde_json::from_slice(&open_server_envelope(&v1_resp_key, INFO_HTTP_RESP, &hs_resp)?)?;
+    assert_eq!(hs_inner["status"], 200);
+
+    // 2. Out-of-order concurrent fast-path e2e: 2 calls succeed (seq 2, 0, 1).
+    for seq in [2u64, 0, 1] {
+        let (status, inner_resp) = e2e_session_http_call(
+            server.addr,
+            &expected_sid,
+            &sess_req_key,
+            &sess_resp_key,
+            seq,
+            &inner_get,
+        )
+        .await?;
+        assert_eq!(status, 200);
+        assert_eq!(inner_resp["status"], 200);
+        assert!(serde_json::from_str::<Value>(inner_resp["body"].as_str().unwrap())?.is_array());
+    }
+
+    // 3. Replaying seq 1 on e2e: 2 is rejected with 400 e2e_replay_detected.
+    let (status, err_body) = e2e_session_http_call(
+        server.addr,
+        &expected_sid,
+        &sess_req_key,
+        &sess_resp_key,
+        1,
+        &inner_get,
+    )
+    .await?;
+    assert_eq!(status, 400);
+    assert_eq!(err_body["code"], "e2e_replay_detected");
+
+    // 4. Mutation replay executes exactly once.
+    let before_count: i64 = {
+        let db = server.state.orchestrator.db().lock().expect("db");
+        db.connection().query_row("SELECT COUNT(*) FROM pairing_links", [], |r| r.get(0))?
+    };
+    let create_invite_inner = json!({
+        "method": "POST",
+        "path": "/api/invites",
+        "headers": {
+            "authorization": auth_header,
+            "content-type": "application/json",
+        },
+        "body": json!({ "label": "e2e-v2-once" }).to_string(),
+        "bodyEncoding": "utf8",
+    });
+    let (status, resp) = e2e_session_http_call(
+        server.addr,
+        &expected_sid,
+        &sess_req_key,
+        &sess_resp_key,
+        3,
+        &create_invite_inner,
+    )
+    .await?;
+    assert_eq!(status, 200);
+    assert_eq!(resp["status"], 200);
+    let (status, err) = e2e_session_http_call(
+        server.addr,
+        &expected_sid,
+        &sess_req_key,
+        &sess_resp_key,
+        3,
+        &create_invite_inner,
+    )
+    .await?;
+    assert_eq!(status, 400);
+    assert_eq!(err["code"], "e2e_replay_detected");
+    let after_count: i64 = {
+        let db = server.state.orchestrator.db().lock().expect("db");
+        db.connection().query_row("SELECT COUNT(*) FROM pairing_links", [], |r| r.get(0))?
+    };
+    assert_eq!(after_count, before_count + 1);
+
+    // 5. Unknown session (e.g. after server restart) returns 409 e2e_session_unknown.
+    let (status, err) = e2e_session_http_call(
+        server.addr,
+        "AAAAAAAAAAAAAAAAAAAAAA",
+        &sess_req_key,
+        &sess_resp_key,
+        0,
+        &inner_get,
+    )
+    .await?;
+    assert_eq!(status, 409);
+    assert_eq!(err["code"], "e2e_session_unknown");
+
+    // 6. Standard e2e: 1 request WITHOUT establishSession omits sessionId (backwards-compat).
+    let (plain_env, plain_resp_key) = seal_client_envelope(
+        &server_pub,
+        INFO_HTTP_REQ,
+        INFO_HTTP_RESP,
+        &serde_json::to_vec(&inner_get)?,
+    );
+    let (status, body) = raw_http(server.addr, "POST", "/api/e2e", Some(&plain_env.to_string())).await?;
+    assert_eq!(status, 200);
+    let plain_resp_env: Value = serde_json::from_str(&body)?;
+    assert!(plain_resp_env.get("sessionId").is_none());
+    let _ = open_server_envelope(&plain_resp_key, INFO_HTTP_RESP, &plain_resp_env)?;
+
+    Ok(())
+}

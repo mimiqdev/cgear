@@ -1646,7 +1646,7 @@ impl PrWatcher {
         root: String,
         thread_id: ThreadId,
         subscription_id: String,
-        out: tokio::sync::mpsc::UnboundedSender<axum::extract::ws::Message>,
+        out: crate::http_ws::WsOutTx,
     ) -> JoinHandle<()> {
         let state = state.clone();
         let feed = self.feed(root.clone());

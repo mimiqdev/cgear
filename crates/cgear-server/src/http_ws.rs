@@ -35,10 +35,14 @@ use crate::auth::{
 };
 use crate::command_output;
 use crate::e2e::{
-    self, E2eReplayCache, E2eRequestEnvelope, E2eResponseEnvelope, INFO_HTTP_REQ, INFO_HTTP_RESP,
-    INFO_PAIRING_REQ, INFO_PAIRING_RESP, InnerHttpRequest, MAX_E2E_BODY_BYTES, ServerIdentity,
-    WS_CLOSE_E2E_ERROR, WS_CLOSE_INVALID_TICKET, WS_CLOSE_TICKET_EXPIRED, WsE2eSession,
+    self, E2E_SESSION_VERSION, E2E_VERSION, E2eAnyRequestEnvelope, E2eReplayCache,
+    E2eRequestEnvelope, E2eResponseEnvelope, HttpE2eSessionError, HttpE2eSessionStore,
+    INFO_HTTP_REQ, INFO_HTTP_RESP, INFO_PAIRING_REQ, INFO_PAIRING_RESP, InnerHttpRequest,
+    MAX_E2E_BODY_BYTES, ServerIdentity, WS_CLOSE_E2E_ERROR, WS_CLOSE_INVALID_TICKET,
+    WS_CLOSE_TICKET_EXPIRED, WsE2eSession,
 };
+pub use crate::ws_coalesce::{WsFrameCoalescer, WsOutItem, WsOutTx};
+pub(crate) use crate::ws_coalesce::{queue_error, queue_frame};
 use crate::handoff;
 use crate::mcp::{self, McpSessionRegistry};
 use crate::settings_api;
@@ -81,6 +85,7 @@ pub struct AppState {
     pub version: String,
     pub identity: Arc<ServerIdentity>,
     pub e2e_replay_cache: Arc<E2eReplayCache>,
+    pub http_e2e_sessions: Arc<HttpE2eSessionStore>,
 }
 
 impl AppState {
@@ -215,6 +220,7 @@ impl AppState {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             identity,
             e2e_replay_cache: Arc::new(E2eReplayCache::default()),
+            http_e2e_sessions: Arc::new(HttpE2eSessionStore::default()),
         }
     }
 
@@ -670,8 +676,8 @@ async fn post_pairing_exchange(
 async fn post_e2e(
     State(state): State<AppState>,
     axum::Extension(inner_router): axum::Extension<Router>,
-    payload: Result<Json<E2eRequestEnvelope>, JsonRejection>,
-) -> ApiResult<E2eResponseEnvelope> {
+    payload: Result<Json<E2eAnyRequestEnvelope>, JsonRejection>,
+) -> Result<Response, ApiError> {
     let Json(envelope) = payload.map_err(|err| {
         ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -680,9 +686,98 @@ async fn post_e2e(
             false,
         )
     })?;
+
+    if envelope.e2e == E2E_SESSION_VERSION {
+        let session_id = envelope.session_id.as_deref().ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "e2e_decrypt_failed",
+                "Missing sessionId in E2E v2 envelope.",
+                false,
+            )
+        })?;
+        let seq = envelope.seq.ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "e2e_decrypt_failed",
+                "Missing seq in E2E v2 envelope.",
+                false,
+            )
+        })?;
+        let opened = e2e::open_session_request_envelope(
+            &state.http_e2e_sessions,
+            session_id,
+            seq,
+            &envelope.ciphertext,
+        )
+        .map_err(|err| match err {
+            HttpE2eSessionError::UnknownSession => {
+                ApiError::new(StatusCode::CONFLICT, "e2e_session_unknown", err.to_string(), true)
+            }
+            HttpE2eSessionError::ExpiredSession => {
+                ApiError::new(StatusCode::CONFLICT, "e2e_session_expired", err.to_string(), true)
+            }
+            HttpE2eSessionError::ReplayDetected => {
+                ApiError::new(StatusCode::BAD_REQUEST, "e2e_replay_detected", err.to_string(), false)
+            }
+            HttpE2eSessionError::DecryptFailed(msg) => {
+                ApiError::new(StatusCode::BAD_REQUEST, "e2e_decrypt_failed", msg, false)
+            }
+        })?;
+        let inner_req: InnerHttpRequest = serde_json::from_slice(&opened.plaintext)
+            .map_err(|err| ApiError::bad_request(format!("Invalid decrypted HTTP request: {err}")))?;
+        let inner_method = inner_req.method.trim().to_ascii_uppercase();
+        let inner_path = inner_req.path.clone();
+        let inner_resp = e2e::dispatch_inner_http(inner_router, inner_req)
+            .await
+            .map_err(ApiError::bad_request)?;
+        let response_bytes =
+            serde_json::to_vec(&inner_resp).map_err(|err| ApiError::internal(err.to_string()))?;
+        let sealed = e2e::seal_session_response_envelope(
+            &opened.resp_key,
+            &opened.session_id,
+            opened.seq,
+            &inner_method,
+            &inner_path,
+            &response_bytes,
+        )
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+        return Ok(Json(sealed).into_response());
+    }
+
+    if envelope.e2e != E2E_VERSION {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "e2e_decrypt_failed",
+            "unsupported e2e version",
+            false,
+        ));
+    }
+
+    let req_v1 = E2eRequestEnvelope {
+        e2e: envelope.e2e,
+        client_pub_key: envelope.client_pub_key.ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "e2e_decrypt_failed",
+                "Missing clientPubKey in E2E v1 envelope.",
+                false,
+            )
+        })?,
+        nonce: envelope.nonce.ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "e2e_decrypt_failed",
+                "Missing nonce in E2E v1 envelope.",
+                false,
+            )
+        })?,
+        ciphertext: envelope.ciphertext,
+        establish_session: envelope.establish_session,
+    };
     let opened = e2e::open_request_envelope(
         &state.identity,
-        &envelope,
+        &req_v1,
         INFO_HTTP_REQ,
         INFO_HTTP_RESP,
     )
@@ -702,6 +797,11 @@ async fn post_e2e(
             false,
         ));
     }
+    let session_id = opened.new_session.map(|sess| {
+        let id = sess.session_id.clone();
+        state.http_e2e_sessions.insert(sess.session_id, sess.req_key, sess.resp_key);
+        id
+    });
     let inner_req: InnerHttpRequest = serde_json::from_slice(&opened.plaintext).map_err(|err| {
         ApiError::bad_request(format!("Invalid decrypted HTTP request: {err}"))
     })?;
@@ -710,9 +810,14 @@ async fn post_e2e(
         .map_err(ApiError::bad_request)?;
     let response_bytes =
         serde_json::to_vec(&inner_resp).map_err(|err| ApiError::internal(err.to_string()))?;
-    let sealed = e2e::seal_response_envelope(&opened.resp_key, INFO_HTTP_RESP, &response_bytes)
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    Ok(Json(sealed))
+    let sealed = e2e::seal_response_envelope_with_session(
+        &opened.resp_key,
+        INFO_HTTP_RESP,
+        &response_bytes,
+        session_id,
+    )
+    .map_err(|err| ApiError::internal(err.to_string()))?;
+    Ok(Json(sealed).into_response())
 }
 
 async fn post_rpc_dispatch(
@@ -1229,32 +1334,34 @@ fn encode_frame(frame: &WsServerFrame) -> Option<Message> {
         .map(|text| Message::Text(text.into()))
 }
 
-pub(crate) fn queue_frame(out_tx: &mpsc::UnboundedSender<Message>, frame: &WsServerFrame) -> bool {
-    match encode_frame(frame) {
-        Some(message) => out_tx.send(message).is_ok(),
-        None => true,
+async fn flush_ws_items(
+    socket: &mut WebSocket,
+    state: &AppState,
+    session_id: &SessionId,
+    e2e: &mut Option<WsE2eSession>,
+    items: &mut Vec<WsOutItem>,
+) -> bool {
+    if items.is_empty() {
+        return true;
     }
-}
-
-pub(crate) fn queue_error(
-    out_tx: &mpsc::UnboundedSender<Message>,
-    request_id: Option<String>,
-    code: impl Into<String>,
-    message: impl Into<String>,
-    retryable: bool,
-) {
-    let _ = queue_frame(
-        out_tx,
-        &WsServerFrame::Error {
-            request_id,
-            error: RpcError {
-                code: code.into(),
-                message: message.into(),
-                retryable,
-                details: None,
+    if let Err(err) = session_status(state, session_id) {
+        items.clear();
+        close_inactive(socket, e2e, None, &err).await;
+        return false;
+    }
+    for item in items.drain(..) {
+        let message = match item {
+            WsOutItem::Raw(msg) => msg,
+            WsOutItem::Frame(frame) => match encode_frame(&frame) {
+                Some(msg) => msg,
+                None => continue,
             },
-        },
-    );
+        };
+        if send_ws_message(socket, e2e, message).await.is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 fn inactive_error_frame(request_id: Option<String>, err: &AuthError) -> WsServerFrame {
@@ -1299,7 +1406,11 @@ async fn ws_loop(
         return;
     }
 
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<WsOutItem>();
+    let mut coalescer = WsFrameCoalescer::default();
+    let mut flush_batch: Vec<WsOutItem> = Vec::new();
+    let coalesce_sleep = tokio::time::sleep(MAX_EXPIRY_TIMER);
+    tokio::pin!(coalesce_sleep);
     let mut shell_task: Option<JoinHandle<()>> = None;
     let mut thread_tasks: HashMap<ThreadId, JoinHandle<()>> = HashMap::new();
     let mut progress = state.git_progress.subscribe();
@@ -1365,7 +1476,7 @@ async fn ws_loop(
                             close_inactive(&mut socket, &mut e2e, None, &err).await;
                             break 'connection;
                         }
-                        let _ = out_tx.send(Message::Pong(payload));
+                        let _ = out_tx.send(WsOutItem::Raw(Message::Pong(payload)));
                     }
                     Some(Ok(Message::Pong(_))) => {}
                     Some(Ok(Message::Binary(_))) => {
@@ -1736,15 +1847,33 @@ async fn ws_loop(
                     queue_frame(&out_tx, &frame);
                 }
             }
+            _ = &mut coalesce_sleep, if coalescer.next_deadline().is_some() => {
+                let now = tokio::time::Instant::now();
+                coalescer.flush_due(now, &mut flush_batch);
+                if !flush_ws_items(&mut socket, &state, &session.session_id, &mut e2e, &mut flush_batch).await {
+                    break 'connection;
+                }
+                if let Some(deadline) = coalescer.next_deadline() {
+                    coalesce_sleep.as_mut().reset(deadline);
+                }
+            }
             maybe_out = out_rx.recv() => {
                 match maybe_out {
-                    Some(message) => {
-                        if let Err(err) = session_status(&state, &session.session_id) {
-                            close_inactive(&mut socket, &mut e2e, None, &err).await;
+                    Some(first) => {
+                        let now = tokio::time::Instant::now();
+                        coalescer.push(first, now, &mut flush_batch);
+                        // Drain already-queued bursts (bounded so incoming frames & revocation stay responsive).
+                        for _ in 0..512 {
+                            match out_rx.try_recv() {
+                                Ok(next) => coalescer.push(next, now, &mut flush_batch),
+                                Err(_) => break,
+                            }
+                        }
+                        if !flush_ws_items(&mut socket, &state, &session.session_id, &mut e2e, &mut flush_batch).await {
                             break 'connection;
                         }
-                        if send_ws_message(&mut socket, &mut e2e, message).await.is_err() {
-                            break 'connection;
+                        if let Some(deadline) = coalescer.next_deadline() {
+                            coalesce_sleep.as_mut().reset(deadline);
                         }
                     }
                     None => break 'connection,
@@ -2431,7 +2560,7 @@ async fn serve_web_asset(
 async fn forward_terminal(
     manager: Arc<PtyManager>,
     terminal_id: TerminalId,
-    tx: mpsc::UnboundedSender<Message>,
+    tx: WsOutTx,
     mut cursor: Option<(String, u64)>,
     limit: usize,
 ) {
