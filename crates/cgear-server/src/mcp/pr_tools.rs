@@ -153,6 +153,59 @@ pub(super) fn definitions() -> Vec<Value> {
                 "openWorldHint": true
             }
         }),
+        json!({
+            "name": "read_pull_request_guide",
+            "description": "Read repo-local PR review guide files (e.g. `.cgear/pr-review-guide.md`, `.github/pull_request_template.md`, `CONTRIBUTING.md`) from the project workspace.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Optional workspace-relative guide file path." },
+                    "includeAll": { "type": "boolean", "description": "When true and `path` is omitted, return all discovered guide files instead of only the highest-priority one (default false)." },
+                    "threadId": { "type": "string", "description": "Optional thread ID (defaults to this thread)." }
+                },
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Read pull request guide",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        }),
+        json!({
+            "name": "write_pull_request_guides",
+            "description": "Write or update up to 20 repo-local PR review guide file(s) inside the jailed project workspace.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "guides": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 20,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string", "description": "Workspace-relative file path (defaults to `.cgear/pr-review-guide.md`)." },
+                                "content": { "type": "string", "description": "Markdown guide content to write." }
+                            },
+                            "required": ["content"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "threadId": { "type": "string", "description": "Optional thread ID (defaults to this thread)." }
+                },
+                "required": ["guides"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Write pull request guides",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        }),
     ]
 }
 
@@ -534,6 +587,183 @@ impl OrchestratorMcpService {
         }
         Ok(out)
     }
+
+    pub(super) async fn read_pull_request_guide(&self, args: &Value) -> Result<Value, McpToolError> {
+        let thread_id = optional_str(args, &["threadId", "thread_id"])?
+            .map(ThreadId::new)
+            .unwrap_or_else(|| self.scope.parent_thread_id.clone());
+        self.ensure_thread_in_project(&thread_id)?;
+        let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
+        let explicit_path = optional_str(args, &["path"])?;
+        let include_all = optional_bool(args, &["includeAll", "include_all"])?.unwrap_or(false);
+
+        const DEFAULT_GUIDE_CANDIDATES: &[&str] = &[
+            ".cgear/pr-review-guide.md",
+            ".github/pull_request_template.md",
+            ".github/PULL_REQUEST_TEMPLATE.md",
+            ".gitea/pull_request_template.md",
+            "CONTRIBUTING.md",
+        ];
+
+        let root_for_io = root.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<Value, McpToolError> {
+            if let Some(rel) = explicit_path {
+                reject_git_internal_path(&rel)?;
+                let content = cgear_workspace::filesystem::read_file_with_options(
+                    &root_for_io,
+                    &rel,
+                    true,
+                )
+                .map_err(|e| McpToolError::invalid(e.to_string()))?;
+                if !content.exists {
+                    return Ok(json!({
+                        "workspaceRoot": root_for_io,
+                        "guide": Value::Null,
+                        "guides": [],
+                        "checkedPaths": [rel],
+                    }));
+                }
+                let guide = json!({
+                    "path": content.path,
+                    "content": content.content,
+                    "sha256": content.sha256,
+                    "sizeBytes": content.size_bytes,
+                    "truncated": content.truncated,
+                });
+                return Ok(json!({
+                    "workspaceRoot": root_for_io,
+                    "guide": guide.clone(),
+                    "guides": [guide],
+                    "checkedPaths": [content.path],
+                }));
+            }
+
+            let mut found = Vec::new();
+            for candidate in DEFAULT_GUIDE_CANDIDATES {
+                let Ok(content) = cgear_workspace::filesystem::read_file_with_options(
+                    &root_for_io,
+                    candidate,
+                    true,
+                ) else {
+                    continue;
+                };
+                if content.exists && !content.binary {
+                    found.push(json!({
+                        "path": content.path,
+                        "content": content.content,
+                        "sha256": content.sha256,
+                        "sizeBytes": content.size_bytes,
+                        "truncated": content.truncated,
+                    }));
+                    if !include_all {
+                        break;
+                    }
+                }
+            }
+            let primary = found.first().cloned().unwrap_or(Value::Null);
+            Ok(json!({
+                "workspaceRoot": root_for_io,
+                "guide": primary,
+                "guides": found,
+                "checkedPaths": DEFAULT_GUIDE_CANDIDATES,
+            }))
+        })
+        .await
+        .map_err(|e| McpToolError::internal(e.to_string()))??;
+
+        Ok(result)
+    }
+
+    pub(super) async fn write_pull_request_guides(
+        &self,
+        args: &Value,
+    ) -> Result<Value, McpToolError> {
+        let thread_id = optional_str(args, &["threadId", "thread_id"])?
+            .map(ThreadId::new)
+            .unwrap_or_else(|| self.scope.parent_thread_id.clone());
+        self.ensure_pr_write_allowed(&thread_id)?;
+
+        let arr = arg_value(args, &["guides"])
+            .and_then(Value::as_array)
+            .ok_or_else(|| McpToolError::invalid("Argument `guides` must be an array."))?;
+        if arr.is_empty() || arr.len() > 20 {
+            return Err(McpToolError::invalid(
+                "Argument `guides` must contain between 1 and 20 entries.",
+            ));
+        }
+        let mut entries: Vec<(String, String)> = Vec::with_capacity(arr.len());
+        for (idx, item) in arr.iter().enumerate() {
+            let obj = item.as_object().ok_or_else(|| {
+                McpToolError::invalid(format!("guides[{idx}] must be an object."))
+            })?;
+            let raw_path = obj
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(".cgear/pr-review-guide.md")
+                .to_owned();
+            reject_git_internal_path(&raw_path)?;
+            let content = obj
+                .get("content")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    McpToolError::invalid(format!("guides[{idx}].content must be a string."))
+                })?
+                .to_owned();
+            entries.push((raw_path, content));
+        }
+
+        let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
+        let root_for_io = root.clone();
+        let written = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, McpToolError> {
+            let mut results = Vec::with_capacity(entries.len());
+            for (rel_path, content) in entries {
+                let bytes = content.len();
+                let res = cgear_workspace::filesystem::write_file(
+                    &root_for_io,
+                    cgear_contracts::FileWriteRequest {
+                        path: rel_path,
+                        content,
+                        if_revisions: None,
+                        create_only: false,
+                    },
+                )
+                .map_err(|e| McpToolError::invalid(e.to_string()))?;
+                if res.conflict {
+                    return Err(McpToolError::new(
+                        "write_conflict",
+                        format!("Conflict while writing guide `{}`.", res.path),
+                    ));
+                }
+                results.push(json!({
+                    "path": res.path,
+                    "sha256": res.sha256,
+                    "bytes": bytes,
+                }));
+            }
+            Ok(results)
+        })
+        .await
+        .map_err(|e| McpToolError::internal(e.to_string()))??;
+
+        Ok(json!({
+            "workspaceRoot": root,
+            "written": written,
+        }))
+    }
+}
+
+fn reject_git_internal_path(rel_path: &str) -> Result<(), McpToolError> {
+    if std::path::Path::new(rel_path)
+        .components()
+        .any(|c| matches!(c, std::path::Component::Normal(s) if s == ".git"))
+    {
+        return Err(McpToolError::invalid(format!(
+            "Refusing to access `.git` internal path: {rel_path}"
+        )));
+    }
+    Ok(())
 }
 
 fn parse_inline_review_comments(args: &Value) -> Result<Vec<InlineReviewComment>, McpToolError> {

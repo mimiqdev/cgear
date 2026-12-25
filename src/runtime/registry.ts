@@ -12,6 +12,8 @@ import type {
   CheckpointRecord,
   CiLogsResponse,
   CiRerunResponse,
+  CloneProjectRequest,
+  CloneProjectResponse,
   CommandId,
   CommandReceipt,
   CreateInviteResponse,
@@ -132,6 +134,7 @@ import {
   checkProtocolVersion,
   checkoutVcsBranch as checkoutVcsBranchHttp,
   clearRegisteredServerPublicKey,
+  cloneProject as cloneProjectHttp,
   commitVcsChanges as commitVcsChangesHttp,
   createMcpServer as createMcpServerHttp,
   createPairingInvite as createPairingInviteHttp,
@@ -2677,6 +2680,18 @@ export class ClientRegistry {
   ): Promise<EnsureScratchProjectResponse> {
     const connection = this.requireConnection(environmentId);
     return ensureScratchProjectHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      request,
+    );
+  }
+
+  async cloneProject(
+    environmentId: EnvironmentId,
+    request: CloneProjectRequest,
+  ): Promise<CloneProjectResponse> {
+    const connection = this.requireConnection(environmentId);
+    return cloneProjectHttp(
       buildHttpBaseUrl(targetOf(connection.saved)),
       connection.saved.token,
       request,

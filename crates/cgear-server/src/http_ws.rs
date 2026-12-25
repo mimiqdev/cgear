@@ -244,6 +244,19 @@ impl AppState {
             .join("scratch")
     }
 
+    pub fn projects_root(&self) -> PathBuf {
+        if let Ok(env_root) = std::env::var("CGEAR_PROJECTS_ROOT") {
+            let trimmed = env_root.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        self.worktrees_root
+            .parent()
+            .unwrap_or(&self.worktrees_root)
+            .join("projects")
+    }
+
     pub(crate) fn db(&self) -> std::sync::MutexGuard<'_, cgear_core::Database> {
         self.orchestrator
             .db()
@@ -294,6 +307,10 @@ impl ApiError {
             message: message.into(),
             retryable,
         }
+    }
+
+    pub(crate) fn message(&self) -> &str {
+        &self.message
     }
 
     pub(crate) fn unauthorized(message: impl Into<String>) -> Self {
@@ -1806,6 +1823,10 @@ fn build_inner_router(state: AppState) -> Router {
         .route(
             "/api/projects/scratch",
             post(workspace_api::post_scratch_project),
+        )
+        .route(
+            "/api/projects/clone",
+            post(workspace_api::post_clone_project),
         )
         .route("/api/fs/browse", get(workspace_api::get_fs_browse))
         .route("/api/threads/search", get(workspace_api::get_thread_search))

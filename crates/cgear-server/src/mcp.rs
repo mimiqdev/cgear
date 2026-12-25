@@ -351,6 +351,38 @@ const TOOL_SPECS: &[ToolSpec] = &[
         search_aliases: &["project", "projects"],
     },
     ToolSpec {
+        name: "cgear_project_clone",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["project", "clone", "git", "repo", "repository"],
+    },
+    ToolSpec {
+        name: "cgear_project_create",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["project", "create", "register", "add"],
+    },
+    ToolSpec {
+        name: "cgear_project_update",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["project", "update", "rename", "edit"],
+    },
+    ToolSpec {
+        name: "cgear_project_delete",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["project", "delete", "remove"],
+    },
+    ToolSpec {
         name: "cgear_worktree_list",
         exposure: ToolExposure::Deferred,
         requires_mcp_instance: true,
@@ -365,6 +397,14 @@ const TOOL_SPECS: &[ToolSpec] = &[
         is_meta: false,
         hidden_from_subagents: false,
         search_aliases: &["worktree", "status", "git"],
+    },
+    ToolSpec {
+        name: "cgear_worktree_handoff",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["worktree", "handoff", "transfer", "move"],
     },
     ToolSpec {
         name: "create_threads",
@@ -445,6 +485,22 @@ const TOOL_SPECS: &[ToolSpec] = &[
         is_meta: false,
         hidden_from_subagents: false,
         search_aliases: &["pr", "github", "forgejo", "forge", "merge", "squash", "rebase", "auto"],
+    },
+    ToolSpec {
+        name: "read_pull_request_guide",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["pr", "guide", "review", "template", "contributing"],
+    },
+    ToolSpec {
+        name: "write_pull_request_guides",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["pr", "guide", "review", "template", "write"],
     },
     ToolSpec {
         name: "link_pull_request",
@@ -764,8 +820,13 @@ pub const DEFERRED_TOOL_NAMES: &[&str] = &[
     "cgear_background_wait",
     "cgear_project_list",
     "cgear_project_read",
+    "cgear_project_clone",
+    "cgear_project_create",
+    "cgear_project_update",
+    "cgear_project_delete",
     "cgear_worktree_list",
     "cgear_worktree_status",
+    "cgear_worktree_handoff",
     "create_threads",
     "cgear_thread_launch",
     "cgear_submit_output",
@@ -776,6 +837,8 @@ pub const DEFERRED_TOOL_NAMES: &[&str] = &[
     "pull_request_respond",
     "pull_request_review",
     "pull_request_merge",
+    "read_pull_request_guide",
+    "write_pull_request_guides",
     "link_pull_request",
     "link_pull_requests",
     "unlink_pull_request",
@@ -838,8 +901,13 @@ pub const TOOL_NAMES: &[&str] = &[
     "cgear_background_wait",
     "cgear_project_list",
     "cgear_project_read",
+    "cgear_project_clone",
+    "cgear_project_create",
+    "cgear_project_update",
+    "cgear_project_delete",
     "cgear_worktree_list",
     "cgear_worktree_status",
+    "cgear_worktree_handoff",
     "create_threads",
     "cgear_thread_launch",
     "cgear_submit_output",
@@ -850,6 +918,8 @@ pub const TOOL_NAMES: &[&str] = &[
     "pull_request_respond",
     "pull_request_review",
     "pull_request_merge",
+    "read_pull_request_guide",
+    "write_pull_request_guides",
     "link_pull_request",
     "link_pull_requests",
     "unlink_pull_request",
@@ -1105,6 +1175,7 @@ pub struct OrchestratorMcpService {
     secret_requests: Option<crate::secret_requests::SecretRequestManager>,
     preview_browser: Option<crate::preview_browser::PreviewBrowserManager>,
     attachment_store: Option<std::sync::Arc<cgear_core::AttachmentStore>>,
+    projects_root: Option<std::path::PathBuf>,
 }
 
 impl OrchestratorMcpService {
@@ -1120,7 +1191,13 @@ impl OrchestratorMcpService {
             secret_requests: None,
             preview_browser: None,
             attachment_store: None,
+            projects_root: None,
         }
+    }
+
+    pub fn with_projects_root(mut self, projects_root: std::path::PathBuf) -> Self {
+        self.projects_root = Some(projects_root);
+        self
     }
 
     pub fn with_preview_browser(
@@ -1311,8 +1388,13 @@ impl OrchestratorMcpService {
             "cgear_background_wait" => self.cgear_background_wait(args).await,
             "cgear_project_list" => self.cgear_project_list(args),
             "cgear_project_read" => self.cgear_project_read(args),
+            "cgear_project_clone" => self.cgear_project_clone(args).await,
+            "cgear_project_create" => self.cgear_project_create(args).await,
+            "cgear_project_update" => self.cgear_project_update(args).await,
+            "cgear_project_delete" => self.cgear_project_delete(args).await,
             "cgear_worktree_list" => self.cgear_worktree_list(args).await,
             "cgear_worktree_status" => self.cgear_worktree_status(args).await,
+            "cgear_worktree_handoff" => self.cgear_worktree_handoff(args).await,
             "create_threads" => self.create_threads(args).await,
             "cgear_thread_launch" => self.cgear_thread_launch(args).await,
             "cgear_submit_output" => self.cgear_submit_output(args).await,
@@ -1323,6 +1405,8 @@ impl OrchestratorMcpService {
             "pull_request_respond" => self.pull_request_respond(args).await,
             "pull_request_review" => self.pull_request_review(args).await,
             "pull_request_merge" => self.pull_request_merge(args).await,
+            "read_pull_request_guide" => self.read_pull_request_guide(args).await,
+            "write_pull_request_guides" => self.write_pull_request_guides(args).await,
             "link_pull_request" => self.link_pull_request(args),
             "link_pull_requests" => self.link_pull_requests(args),
             "unlink_pull_request" => self.unlink_pull_request(args),
@@ -4724,7 +4808,8 @@ pub async fn handle_mcp(state: &AppState, headers: &HeaderMap, body: &str) -> Re
             .with_preview_browser(
                 state.preview_browser.clone(),
                 state.attachment_store.clone(),
-            );
+            )
+            .with_projects_root(state.projects_root());
             rpc_result(id, json!({ "tools": service.list_tools_for_mode(exposure) }))
         }
         "tools/call" => {
@@ -4751,7 +4836,8 @@ pub async fn handle_mcp(state: &AppState, headers: &HeaderMap, body: &str) -> Re
             .with_preview_browser(
                 state.preview_browser.clone(),
                 state.attachment_store.clone(),
-            );
+            )
+            .with_projects_root(state.projects_root());
             let result = service.call_tool(name, &args).await;
             match result {
                 Ok(value) => rpc_result(
