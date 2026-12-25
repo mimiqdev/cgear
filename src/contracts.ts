@@ -1890,6 +1890,24 @@ export interface McpServerConfig {
   updatedAt: IsoDateTime;
 }
 
+export type McpServerProbeStatus = "connected" | "disabled" | "error";
+
+export interface McpProbeToolSummary {
+  name: string;
+  description?: string | null;
+}
+
+export interface McpServerProbeResult {
+  serverId: string;
+  name: string;
+  ok: boolean;
+  status: McpServerProbeStatus;
+  toolCount: number;
+  tools: McpProbeToolSummary[];
+  latencyMs: number;
+  error: string | null;
+}
+
 export type ScheduledThreadStrategy = "reuse" | "new_thread";
 
 export interface ScheduledTaskRecord {

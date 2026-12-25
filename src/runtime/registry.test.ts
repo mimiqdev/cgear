@@ -881,6 +881,18 @@ test("registry exposes settings, MCP, scheduler, session, invite, and provider r
     if (url.endsWith("/api/mcp-servers") && method === "POST") return json(mcpServer);
     if (url.endsWith("/api/mcp-servers/mcp-1") && method === "PUT") return json(mcpServer);
     if (url.endsWith("/api/mcp-servers/mcp-1") && method === "DELETE") return json({ ok: true });
+    if (url.endsWith("/api/mcp-servers/mcp-1/probe") && method === "POST") {
+      return json({
+        serverId: "mcp-1",
+        name: "Files",
+        ok: true,
+        status: "connected",
+        toolCount: 2,
+        tools: [{ name: "read" }, { name: "write" }],
+        latencyMs: 18,
+        error: null,
+      });
+    }
     if (url.endsWith("/api/scheduled-tasks") && method === "GET") return json([task]);
     if (url.endsWith("/api/scheduled-tasks") && method === "POST") return json(task);
     if (url.endsWith("/api/scheduled-tasks/sched-1/run")) {
@@ -948,6 +960,16 @@ test("registry exposes settings, MCP, scheduler, session, invite, and provider r
     });
     expect((await registry.deleteMcpServer("env-1", "mcp-1")).ok).toBe(true);
     expect(last().method).toBe("DELETE");
+
+    const probed = await registry.probeMcpServer("env-1", "mcp-1");
+    expect(probed.status).toBe("connected");
+    expect(probed.toolCount).toBe(2);
+    expect(last()).toEqual({
+      url: "http://127.0.0.1:8080/api/mcp-servers/mcp-1/probe",
+      method: "POST",
+      auth: "Bearer tok-1",
+      body: {},
+    });
 
     expect((await registry.listScheduledTasks("env-1")).length).toBe(1);
     const createTaskBody = { name: "Nightly", prompt: "Summarize", projectId: "p1" };

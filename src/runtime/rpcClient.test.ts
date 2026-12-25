@@ -25,6 +25,7 @@ import {
   createProjectFromThread,
   createScheduledTask,
   deleteMcpServer,
+  probeMcpServer,
   deleteScheduledTask,
   discardVcsFile,
   ensureScratchProject,
@@ -343,6 +344,18 @@ test("settings, MCP, scheduler, session, invite, and provider HTTP helpers targe
     if (url.endsWith("/api/mcp-servers") && method === "POST") return json(mcpServer);
     if (url.endsWith("/api/mcp-servers/mcp%201") && method === "PUT") return json(updatedMcp);
     if (url.endsWith("/api/mcp-servers/mcp%201") && method === "DELETE") return json({ ok: true });
+    if (url.endsWith("/api/mcp-servers/mcp%201/probe") && method === "POST") {
+      return json({
+        serverId: "mcp 1",
+        name: "Files",
+        ok: true,
+        status: "connected",
+        toolCount: 1,
+        tools: [{ name: "read_file", description: "Read file" }],
+        latencyMs: 12,
+        error: null,
+      });
+    }
     if (url.endsWith("/api/scheduled-tasks") && method === "GET") return json([task]);
     if (url.endsWith("/api/scheduled-tasks") && method === "POST") return json(task);
     if (url.endsWith("/api/scheduled-tasks/sched%201/run")) {
@@ -424,6 +437,16 @@ test("settings, MCP, scheduler, session, invite, and provider HTTP helpers targe
       method: "DELETE",
       auth: "Bearer tok-1",
       body: null,
+    });
+
+    const probed = await probeMcpServer(base, token, "mcp 1");
+    expect(probed.status).toBe("connected");
+    expect(probed.toolCount).toBe(1);
+    expect(last()).toEqual({
+      url: "http://127.0.0.1:8080/api/mcp-servers/mcp%201/probe",
+      method: "POST",
+      auth: "Bearer tok-1",
+      body: {},
     });
 
     const tasks = await fetchScheduledTasks(base, token);

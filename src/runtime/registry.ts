@@ -48,6 +48,7 @@ import type {
   IgnoredFilesResult,
   IsoDateTime,
   McpServerConfig,
+  McpServerProbeResult,
   ModelSelection,
   OrchestrationCommand,
   PairingExchangeRequest,
@@ -133,6 +134,7 @@ import {
   createTerminal as createTerminalHttp,
   createThreadPullRequest as createThreadPullRequestHttp,
   deleteMcpServer as deleteMcpServerHttp,
+  probeMcpServer as probeMcpServerHttp,
   deleteScheduledTask as deleteScheduledTaskHttp,
   clearTerminalHistory as clearTerminalHistoryHttp,
   restartTerminal as restartTerminalHttp,
@@ -3299,6 +3301,18 @@ export class ClientRegistry {
   async deleteMcpServer(environmentId: EnvironmentId, id: string): Promise<{ ok: boolean }> {
     const connection = this.requireConnection(environmentId);
     return deleteMcpServerHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      id,
+    );
+  }
+
+  async probeMcpServer(
+    environmentId: EnvironmentId,
+    id: string,
+  ): Promise<McpServerProbeResult> {
+    const connection = this.requireConnection(environmentId);
+    return probeMcpServerHttp(
       buildHttpBaseUrl(targetOf(connection.saved)),
       connection.saved.token,
       id,

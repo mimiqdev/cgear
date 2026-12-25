@@ -1,4 +1,4 @@
-import type { McpServerConfig, McpTransport } from "../contracts";
+import type { McpServerConfig, McpServerProbeResult, McpTransport } from "../contracts";
 import type { McpServerCreateRequest, McpServerUpdateRequest } from "../runtime/rpcClient";
 import { describeError } from "./logic";
 
@@ -494,14 +494,16 @@ export function isPermissionDeniedError(error: unknown): boolean {
 export function formatMcpErrorMessage(
   error: unknown,
   sensitiveValues: readonly string[],
-  action: "load" | "create" | "update" | "toggle" | "delete",
+  action: "load" | "create" | "update" | "toggle" | "delete" | "probe",
 ): { message: string; permissionDenied: boolean } {
   if (isPermissionDeniedError(error)) {
     const raw = redactSensitiveText(describeError(error), sensitiveValues);
     const scopeHint =
       action === "load"
         ? "This connection lacks permission (access:read) to view MCP servers on this environment."
-        : "This connection lacks permission (access:write) to change MCP servers on this environment.";
+        : action === "probe"
+          ? "This connection lacks permission (access:write) to test MCP servers on this environment."
+          : "This connection lacks permission (access:write) to change MCP servers on this environment.";
     return {
       message: raw.trim().length > 0 && raw !== "Forbidden" ? `${scopeHint} (${raw})` : scopeHint,
       permissionDenied: true,
@@ -511,6 +513,46 @@ export function formatMcpErrorMessage(
     message: redactSensitiveText(describeError(error), sensitiveValues),
     permissionDenied: false,
   };
+}
+
+export type McpProbeUiState =
+  | { readonly status: "checking" }
+  | { readonly status: "done"; readonly result: McpServerProbeResult }
+  | { readonly status: "failed"; readonly error: string };
+
+export function formatMcpProbeBadgeLabel(state: McpProbeUiState | undefined): string | null {
+  if (!state) return null;
+  if (state.status === "checking") return "Checking…";
+  if (state.status === "failed") return "Error";
+  const { result } = state;
+  if (result.status === "disabled") return "Disabled";
+  if (result.status === "error" || !result.ok) return "Error";
+  return `Connected · ${result.toolCount} ${result.toolCount === 1 ? "tool" : "tools"}`;
+}
+
+export function formatMcpProbeLatency(state: McpProbeUiState | undefined): string | null {
+  if (!state || state.status !== "done") return null;
+  if (state.result.status === "disabled") return null;
+  return `${state.result.latencyMs}ms`;
+}
+
+export function getMcpProbeError(state: McpProbeUiState | undefined): string | null {
+  if (!state) return null;
+  if (state.status === "failed") return state.error;
+  if (state.status === "done" && (state.result.status === "error" || !state.result.ok)) {
+    return state.result.error ?? "Connection probe failed.";
+  }
+  return null;
+}
+
+export function clearMcpProbeStateForServer(
+  map: Readonly<Record<string, McpProbeUiState>>,
+  serverId: string,
+): Record<string, McpProbeUiState> {
+  if (!Object.hasOwn(map, serverId)) return { ...map };
+  const next = { ...map };
+  delete next[serverId];
+  return next;
 }
 
 export function isMcpDraftDirty(draft: McpServerDraft, mode: McpServerFormMode): boolean {

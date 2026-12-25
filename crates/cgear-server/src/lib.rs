@@ -10,6 +10,7 @@ pub mod http_ws;
 pub mod keep_awake;
 pub mod lock;
 pub mod mcp;
+pub mod mcp_probe;
 pub mod peer;
 pub mod peer_http;
 pub mod pr_watcher;

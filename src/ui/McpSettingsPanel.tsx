@@ -32,13 +32,17 @@ import {
   activeVariablesOf,
   buildMcpCreateRequest,
   buildMcpUpdateRequest,
+  clearMcpProbeStateForServer,
   collectSensitiveValuesFromDraft,
   collectSensitiveValuesFromServer,
   createEmptyMcpDraft,
   createMcpDraftFromServer,
   formatMcpErrorMessage,
+  formatMcpProbeBadgeLabel,
+  formatMcpProbeLatency,
   formatMcpTransportMeta,
   formatMcpTransportSummary,
+  getMcpProbeError,
   isMcpDraftDirty,
   keepsSavedSecretValue,
   mcpProblemForField,
@@ -49,6 +53,7 @@ import {
   takenMcpServerNames,
   validateMcpDraft,
   withActiveVariables,
+  type McpProbeUiState,
   type McpServerDraft,
   type McpServerDraftProblem,
   type McpServerFormMode,
@@ -562,6 +567,8 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
 
   const busyId = signal<string | null>(null);
   const confirmDeleteId = signal<string | null>(null);
+  const probeStates = signal<Record<string, McpProbeUiState>>({});
+  const expandedProbeIds = signal<Record<string, boolean>>({});
 
   const editingId = signal<string | null>(null);
   const editingBaseline = signal<McpServerConfig | null>(null);
@@ -617,12 +624,23 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
     addError.set(null);
   };
 
+  const clearProbeState = (serverId: string) => {
+    probeStates.set(clearMcpProbeStateForServer(probeStates(), serverId));
+    if (Object.hasOwn(expandedProbeIds(), serverId)) {
+      const next = { ...expandedProbeIds() };
+      delete next[serverId];
+      expandedProbeIds.set(next);
+    }
+  };
+
   const resetAllLocalState = () => {
     errorMessage.set(null);
     successMessage.set(null);
     permissionDenied.set(false);
     busyId.set(null);
     confirmDeleteId.set(null);
+    probeStates.set({});
+    expandedProbeIds.set({});
     clearEditState();
     clearAddState();
   };
@@ -794,6 +812,7 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
       if (!shouldApplyMcpAsyncResult(envId, props.environmentId, gen, envGeneration)) return;
       const next = serverList().map((item) => (item.id === updated.id ? updated : item));
       setServersForEnv(envId, next);
+      clearProbeState(updated.id);
       const focusId = updated.id;
       clearEditState();
       permissionDenied.set(false);
@@ -827,6 +846,7 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
         envId,
         serverList().map((item) => (item.id === updated.id ? updated : item)),
       );
+      clearProbeState(updated.id);
       permissionDenied.set(false);
       const msg = `${updated.name} ${updated.enabled ? "enabled" : "disabled"}.`;
       successMessage.set(msg);
@@ -869,6 +889,7 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
         envId,
         serverList().filter((item) => item.id !== server.id),
       );
+      clearProbeState(server.id);
       if (editingId() === server.id) clearEditState();
       confirmDeleteId.set(null);
       permissionDenied.set(false);
@@ -917,6 +938,40 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
     }
   };
 
+  const probeServer = async (server: McpServerConfig) => {
+    const envId = props.environmentId;
+    if (envId === null || !writeAllowed()) return;
+    if (probeStates()[server.id]?.status === "checking") return;
+    const gen = envGeneration;
+    const sensitiveValues = collectSensitiveValuesFromServer(server);
+    probeStates.set({ ...probeStates(), [server.id]: { status: "checking" } });
+    try {
+      const result = await props.registry.probeMcpServer(envId, server.id);
+      if (!shouldApplyMcpAsyncResult(envId, props.environmentId, gen, envGeneration)) return;
+      probeStates.set({
+        ...probeStates(),
+        [server.id]: { status: "done", result },
+      });
+      if (result.status === "connected" && result.toolCount > 0) {
+        expandedProbeIds.set({ ...expandedProbeIds(), [server.id]: true });
+      }
+      permissionDenied.set(false);
+    } catch (error) {
+      if (!shouldApplyMcpAsyncResult(envId, props.environmentId, gen, envGeneration)) return;
+      const formatted = formatMcpErrorMessage(error, sensitiveValues, "probe");
+      probeStates.set({
+        ...probeStates(),
+        [server.id]: { status: "failed", error: formatted.message },
+      });
+      if (formatted.permissionDenied) permissionDenied.set(true);
+    }
+  };
+
+  const toggleProbeDetails = (serverId: string) => {
+    const current = expandedProbeIds()[serverId] === true;
+    expandedProbeIds.set({ ...expandedProbeIds(), [serverId]: !current });
+  };
+
   const displayedBannerError = () => errorMessage() ?? props.loadError ?? null;
   const addDirty = computed(() => isMcpDraftDirty(addDraft(), { kind: "add" }));
 
@@ -963,9 +1018,40 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
                             : "font-mono"
                         }
                       />
+                      <If when={formatMcpProbeBadgeLabel(probeStates()[server().id])}>
+                        {(label) => {
+                          const state = () => probeStates()[server().id];
+                          const badgeClass = () => {
+                            const s = state();
+                            if (!s || s.status === "checking") {
+                              return "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:border-sky-400/30 dark:text-sky-300";
+                            }
+                            if (s.status === "failed" || !s.result.ok || s.result.status === "error") {
+                              return "border-destructive/40 bg-destructive/10 text-destructive";
+                            }
+                            if (s.result.status === "disabled") {
+                              return "text-muted-foreground";
+                            }
+                            return "border-emerald-500/35 bg-emerald-500/10 text-emerald-800 dark:border-emerald-400/30 dark:text-emerald-300";
+                          };
+                          return (
+                            <Badge
+                              label={label()}
+                              variant="outline"
+                              class={badgeClass()}
+                              testID={`mcp-server-probe-status-${server().id}`}
+                            />
+                          );
+                        }}
+                      </If>
                       <If when={formatMcpTransportMeta(server().transport)}>
                         {(meta) => (
                           <Text class="text-xs text-muted-foreground">{meta()}</Text>
+                        )}
+                      </If>
+                      <If when={formatMcpProbeLatency(probeStates()[server().id])}>
+                        {(latency) => (
+                          <Text class="font-mono text-xs text-muted-foreground">{latency()}</Text>
                         )}
                       </If>
                     </View>
@@ -975,6 +1061,24 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
                   </View>
 
                   <View class="flex-row items-center gap-2 shrink-0">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      label={probeStates()[server().id]?.status === "checking" ? "Testing…" : "Test"}
+                      disabled={
+                        !writeAllowed() ||
+                        busyId() !== null ||
+                        probeStates()[server().id]?.status === "checking"
+                      }
+                      leading={
+                        probeStates()[server().id]?.status === "checking"
+                          ? <Spinner class="size-3.5" />
+                          : undefined
+                      }
+                      accessibilityLabel={`Test ${server().name}`}
+                      onPress={() => void probeServer(server())}
+                      testID={`mcp-server-probe-${server().id}`}
+                    />
                     <View
                       ref={(el) => {
                         editButtonRefs.set(server().id, el as FocusableEl);
@@ -1017,6 +1121,60 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
                     </View>
                   </View>
                 </View>
+
+                <If when={getMcpProbeError(probeStates()[server().id])}>
+                  {(probeErr) => (
+                    <View role="alert" testID={`mcp-server-probe-error-${server().id}`}>
+                      <Alert variant="destructive" icon="octagon-x">
+                        <AlertDescription description={probeErr()} />
+                      </Alert>
+                    </View>
+                  )}
+                </If>
+
+                <If
+                  when={(() => {
+                    const s = probeStates()[server().id];
+                    return s?.status === "done" && s.result.status === "connected" && s.result.tools.length > 0
+                      ? s.result
+                      : null;
+                  })()}
+                >
+                  {(result) => (
+                    <View class="rounded-md border border-border bg-muted/25 px-3 py-2 gap-2" testID={`mcp-server-probe-tools-${server().id}`}>
+                      <View class="flex-row items-center justify-between gap-2">
+                        <Text class="text-xs font-medium text-foreground">
+                          {`Discovered ${result().toolCount} ${result().toolCount === 1 ? "tool" : "tools"} (${result().latencyMs}ms)`}
+                        </Text>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          label={expandedProbeIds()[server().id] ? "Hide tools" : "Show tools"}
+                          onPress={() => toggleProbeDetails(server().id)}
+                          testID={`mcp-server-probe-toggle-${server().id}`}
+                        />
+                      </View>
+                      <If when={expandedProbeIds()[server().id] === true}>
+                        <View class="gap-1.5">
+                          <Each of={result().tools} key={(tool) => tool.name}>
+                            {(tool) => (
+                              <View class="flex-row flex-wrap items-baseline gap-2">
+                                <Text class="font-mono text-xs text-foreground">{tool().name}</Text>
+                                <If when={tool().description}>
+                                  {(desc) => (
+                                    <Text class="text-xs text-muted-foreground flex-1 min-w-0 truncate">
+                                      {desc()}
+                                    </Text>
+                                  )}
+                                </If>
+                              </View>
+                            )}
+                          </Each>
+                        </View>
+                      </If>
+                    </View>
+                  )}
+                </If>
 
                 <If when={confirmDeleteId() === server().id}>
                   <View role="alert" testID={`mcp-delete-confirm-row-${server().id}`}>
@@ -1157,7 +1315,7 @@ export function McpSettingsPanel(props: McpSettingsPanelProps) {
         <View class="flex-1 min-w-0 gap-1">
           <Text class="text-lg font-semibold tracking-tight text-foreground">MCP Servers</Text>
           <Text class="text-sm text-muted-foreground">
-            Manage Model Context Protocol tool servers exposed to agent sessions.
+            Changes apply immediately to new sessions without restarting cgear.
           </Text>
         </View>
         <Button

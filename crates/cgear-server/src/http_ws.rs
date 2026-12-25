@@ -1973,6 +1973,10 @@ fn build_inner_router(state: AppState) -> Router {
             put(settings_api::put_mcp_server).delete(settings_api::delete_mcp_server),
         )
         .route(
+            "/api/mcp-servers/{id}/probe",
+            post(settings_api::post_probe_mcp_server),
+        )
+        .route(
             "/api/scheduled-tasks",
             get(settings_api::get_scheduled_tasks).post(settings_api::post_scheduled_task),
         )

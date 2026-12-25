@@ -423,6 +423,15 @@ fn resolve_resume_native_thread_id(
     )
 }
 
+fn extra_mcp_fingerprint(servers: &[cgear_contracts::McpServerConfig]) -> String {
+    let mut entries: Vec<_> = servers
+        .iter()
+        .map(|s| (&s.id, &s.name, s.enabled, &s.transport))
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
+    serde_json::to_string(&entries).unwrap_or_default()
+}
+
 fn active_session_matches_request(
     active: &ActiveSession,
     target_driver: ProviderDriverKind,
@@ -430,12 +439,14 @@ fn active_session_matches_request(
     model_selection: &ModelSelection,
     runtime_mode: RuntimeMode,
     cwd: Option<&str>,
+    mcp_fingerprint: &str,
 ) -> bool {
     active.driver == target_driver
         && active.provider_instance_id == *target_instance_id
         && model_selections_equal(&active.model_selection, model_selection)
         && active.runtime_mode == runtime_mode
         && active.cwd.as_deref() == cwd
+        && active.extra_mcp_fingerprint == mcp_fingerprint
 }
 
 fn find_pending_compaction_note(
@@ -1009,6 +1020,7 @@ struct ActiveSession {
     model_selection: ModelSelection,
     runtime_mode: RuntimeMode,
     cwd: Option<String>,
+    extra_mcp_fingerprint: String,
     adapter: Arc<dyn ProviderAdapter>,
     ingestor: JoinHandle<()>,
 }
@@ -1242,6 +1254,7 @@ impl ProviderSessionManager {
         let requested_runtime_mode = input.runtime_policy.runtime_mode;
         let requested_cwd = input.runtime_policy.cwd.clone();
         let requested_model_selection = input.model_selection.clone();
+        let requested_mcp_fingerprint = extra_mcp_fingerprint(&input.extra_mcp_servers);
         let target_available = target_registered.as_ref().is_some_and(|r| r.enabled);
         let target_driver_hint = target_registered.as_ref().map(|r| r.adapter.driver());
 
@@ -1406,11 +1419,15 @@ impl ProviderSessionManager {
                     )
                 };
 
+            let mcp_changed = map
+                .get(thread_id)
+                .is_some_and(|existing| existing.extra_mcp_fingerprint != requested_mcp_fingerprint);
+
             match &transition {
                 ProviderSessionTransition::Reject { reason } => {
                     anyhow::bail!("{reason}");
                 }
-                ProviderSessionTransition::Reuse if live_exists && !force_fresh => {
+                ProviderSessionTransition::Reuse if live_exists && !force_fresh && !mcp_changed => {
                     let existing = map.get(thread_id).expect("live session checked above");
                     return Ok(Some(SessionAcquisition {
                         session_id: existing.session_id.clone(),
@@ -1423,7 +1440,7 @@ impl ProviderSessionManager {
                     }));
                 }
                 ProviderSessionTransition::SwitchModelInSession
-                    if live_exists && !force_fresh =>
+                    if live_exists && !force_fresh && !mcp_changed =>
                 {
                     let (session_id, adapter) = {
                         let existing = map.get(thread_id).expect("live session checked above");
@@ -1523,6 +1540,7 @@ impl ProviderSessionManager {
                     &requested_model_selection,
                     runtime_mode,
                     requested_cwd.as_deref(),
+                    &requested_mcp_fingerprint,
                 );
             if can_adopt {
                 let adopted = SessionAcquisition {
@@ -1638,6 +1656,7 @@ impl ProviderSessionManager {
                 model_selection: requested_model_selection,
                 runtime_mode,
                 cwd: requested_cwd,
+                extra_mcp_fingerprint: requested_mcp_fingerprint,
                 adapter: Arc::clone(&adapter),
                 ingestor,
             },
