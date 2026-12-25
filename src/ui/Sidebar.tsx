@@ -1,6 +1,6 @@
 import { onEnvironmentForgotten } from "../runtime/storage";
 import type { Accessor, ViewRef, PressEvent } from "nsh";
-import { cleanup, computed, effect, keymap, List, Scroll, setColorScheme, signal, Text, View } from "nsh";
+import { cleanup, computed, effect, keymap, List, Scroll, setColorScheme, signal, Text, View, type ListRef } from "nsh";
 import { ContextMenu, Input, Popover } from "nsh/base";
 import {
   Badge,
@@ -177,6 +177,15 @@ import {
 
 export type SidebarMainPage = "chat" | "pull-requests" | "issues";
 
+export interface SidebarVimController {
+  moveCursor: (delta: number) => string | null;
+  jumpTop: () => string | null;
+  jumpBottom: () => string | null;
+  openCursor: () => boolean;
+  createNewThread: () => boolean;
+  getCursorKey: () => string | null;
+}
+
 export interface SidebarProps {
   registry: ClientRegistry;
   onOpenPairing: () => void;
@@ -200,6 +209,10 @@ export interface SidebarProps {
   notificationStorage?: AsyncStorageLike;
   notificationCapabilities?: NotificationCapabilities;
   nowProvider?: () => number;
+  vimActive?: Accessor<boolean>;
+  vimCursorKey?: Accessor<string | null>;
+  onVimCursorKeyChange?: (key: string | null) => void;
+  onVimController?: (controller: SidebarVimController | null) => void;
 }
 
 const THEME_CYCLE: readonly ThemePreference[] = ["system", "dark", "light"];
@@ -1934,12 +1947,88 @@ export function Sidebar(props: SidebarProps) {
     selectionState,
     bulkBusy: computed(() => bulkProgress() !== null),
     bulkMenuEntries,
+    vimActive: computed(() => props.vimActive?.() ?? false),
+    vimCursorKey: computed(() => props.vimCursorKey?.() ?? null),
     onRecordUserInput: () => rowMoveGuard.recordUserInput(),
     onThreadPress: handleThreadPress,
     onToggleSelect: handleThreadToggleSelect,
     onLongPressSelect: handleThreadLongPressSelect,
     onEnterSelectionMode: enterSelectionMode,
   };
+
+  let sidebarListRef: ListRef | undefined;
+  const scrollSidebarToThreadKey = (threadKey: string) => {
+    const rows = sidebarListRows();
+    const index = rows.findIndex((row) => {
+      if (row.kind === "unified_thread" || row.kind === "snoozed_shelf_thread") {
+        return row.entry.key === threadKey;
+      }
+      if (row.kind === "tree_thread") {
+        return threadIdentityKey(row.environmentId, row.row.thread.id) === threadKey;
+      }
+      return false;
+    });
+    if (index >= 0) {
+      sidebarListRef?.scrollToIndex({ index, viewPosition: 0.5, animated: false });
+    }
+  };
+
+  if (props.onVimController !== undefined) {
+    const moveCursor = (delta: number): string | null => {
+      const keys = orderedVisibleKeys();
+      if (keys.length === 0) return null;
+      const current = props.vimCursorKey?.() ?? visibleOpenThreadKey();
+      const baseIndex = current !== null ? keys.indexOf(current) : -1;
+      const startIndex = baseIndex >= 0 ? baseIndex : 0;
+      const nextIndex = Math.max(0, Math.min(keys.length - 1, startIndex + delta));
+      const nextKey = keys[nextIndex] ?? null;
+      if (nextKey !== null) {
+        props.onVimCursorKeyChange?.(nextKey);
+        scrollSidebarToThreadKey(nextKey);
+      }
+      return nextKey;
+    };
+    const jumpTop = (): string | null => {
+      const keys = orderedVisibleKeys();
+      const first = keys[0] ?? null;
+      if (first !== null) {
+        props.onVimCursorKeyChange?.(first);
+        scrollSidebarToThreadKey(first);
+      }
+      return first;
+    };
+    const jumpBottom = (): string | null => {
+      const keys = orderedVisibleKeys();
+      const last = keys[keys.length - 1] ?? null;
+      if (last !== null) {
+        props.onVimCursorKeyChange?.(last);
+        scrollSidebarToThreadKey(last);
+      }
+      return last;
+    };
+    const openCursor = (): boolean => {
+      const key = props.vimCursorKey?.() ?? visibleOpenThreadKey();
+      if (key === null) return false;
+      const entry = visibleThreadByKey().get(key);
+      if (entry === undefined) return false;
+      handleThreadPress(entry);
+      return true;
+    };
+    const createNewThread = (): boolean => {
+      if (newThreadTarget() === null) return false;
+      createGlobalThread();
+      return true;
+    };
+    props.onVimController({
+      moveCursor,
+      jumpTop,
+      jumpBottom,
+      openCursor,
+      createNewThread,
+      getCursorKey: () => props.vimCursorKey?.() ?? null,
+    });
+    cleanup(() => props.onVimController?.(null));
+  }
 
   const snoozeContext: SidebarSnoozeContext = {
     nowMs: snoozeNowMs,
@@ -2985,6 +3074,9 @@ export function Sidebar(props: SidebarProps) {
       </If>
 
       <List
+        ref={(node) => {
+          sidebarListRef = node;
+        }}
         class="flex-1 min-h-0"
         contentStyle={{ paddingHorizontal: 8, paddingVertical: 4, alignItems: "stretch" }}
         each={sidebarListRows()}
@@ -3511,6 +3603,8 @@ export function Sidebar(props: SidebarProps) {
                     row={sRow}
                     selectionState={selectionState}
                     selectionMode={selectionMode}
+                    vimActive={selectionContext.vimActive}
+                    vimCursorKey={selectionContext.vimCursorKey}
                     resolveSnoozeRecord={resolveSnoozeRecordForKey}
                     snoozeNowMs={snoozeNowMs}
                     onToggleSelect={handleThreadToggleSelect}
@@ -3790,6 +3884,8 @@ interface SidebarSelectionContext {
   readonly rangeMode: Accessor<boolean>;
   readonly selectionState: Accessor<ThreadSelectionState>;
   readonly bulkBusy: Accessor<boolean>;
+  readonly vimActive?: Accessor<boolean>;
+  readonly vimCursorKey?: Accessor<string | null>;
   readonly onThreadPress: (
     entry: SidebarVisibleThreadEntry,
     event?: PressEvent | { modifiers?: PressModifiersLike },
@@ -4207,6 +4303,8 @@ interface SidebarSnoozedShelfRowProps {
   row: Accessor<Extract<SidebarListRow, { kind: "snoozed_shelf_thread" }>>;
   selectionState: Accessor<ThreadSelectionState>;
   selectionMode: Accessor<boolean>;
+  vimActive?: Accessor<boolean>;
+  vimCursorKey?: Accessor<string | null>;
   resolveSnoozeRecord: (key: string) => ThreadSnoozeRecord | undefined;
   snoozeNowMs: Accessor<number>;
   onToggleSelect: (entry: SidebarVisibleThreadEntry) => void;
@@ -4225,6 +4323,9 @@ function SidebarSnoozedShelfRow(props: SidebarSnoozedShelfRowProps) {
       : "";
   });
   const selected = computed(() => props.selectionState().selectedKeys.has(item().key));
+  const vimFocused = computed(
+    () => (props.vimActive?.() ?? false) && props.vimCursorKey?.() === item().key,
+  );
   const inSelection = computed(() => props.selectionMode());
   return (
     <View
@@ -4232,6 +4333,7 @@ function SidebarSnoozedShelfRow(props: SidebarSnoozedShelfRowProps) {
       class="h-9 flex-row items-center gap-1.5 rounded-lg pl-2 pr-1.5 transition hover:bg-sidebar-accent/60"
       classList={{
         "bg-primary/12 ring-1 ring-inset ring-primary/50": selected(),
+        "bg-primary/8 ring-1 ring-inset ring-primary/60": !selected() && vimFocused(),
       }}
     >
       <If when={inSelection()}>
@@ -4357,6 +4459,9 @@ function ThreadRow(props: ThreadRowProps) {
   }));
   const inSelectionMode = computed(() => props.selection.selectionMode());
   const selected = computed(() => props.selection.selectionState().selectedKeys.has(threadKey()));
+  const vimFocused = computed(
+    () => (props.selection.vimActive?.() ?? false) && props.selection.vimCursorKey?.() === threadKey(),
+  );
   const isAnchor = computed(() => props.selection.selectionState().anchorKey === threadKey());
   const rowBusy = computed(() => busy() || props.selection.bulkBusy());
   const isSnoozed = computed(() => props.snooze.isKeySnoozed(threadKey()));
@@ -4612,8 +4717,10 @@ function ThreadRow(props: ThreadRowProps) {
             selected(),
           "ring-2 ring-primary":
             selected() && isAnchor() && props.selection.rangeMode(),
+          "ring-1 ring-inset ring-primary/60 bg-primary/8":
+            !selected() && vimFocused(),
           "bg-sidebar-accent text-sidebar-accent-foreground": !selected() && active(),
-          "hover:bg-sidebar-accent/60": !selected() && !active(),
+          "hover:bg-sidebar-accent/60": !selected() && !active() && !vimFocused(),
         }}
         onMouseEnter={() => hovered.set(true)}
         onMouseLeave={() => hovered.set(false)}

@@ -94,6 +94,7 @@ import {
 } from "./appearanceSettingsLogic";
 import { KeybindingsSettings } from "./KeybindingsSettings";
 import type { KeybindingsStore } from "./keybindings";
+import type { VimModeStore } from "./vimMode";
 import { copyTextToClipboard } from "./commandPaletteLogic";
 import { ConnectionDiagnostics } from "./ConnectionDiagnostics";
 import { HostResourcesCard } from "./HostResourcesCard";
@@ -140,6 +141,7 @@ import {
 
 export interface SettingsDialogProps {
   keybindings?: KeybindingsStore;
+  vimMode?: VimModeStore;
   registry: ClientRegistry;
   localBackendManager?: LocalBackendManager;
   updater?: DesktopUpdater;
@@ -4589,6 +4591,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                   >
                     <KeybindingsSettings
                       store={props.keybindings}
+                      vimMode={props.vimMode}
                       registerEscapeCancel={(cancel) => { cancelKeyRecording = cancel; }}
                     />
                   </SettingsGroup>

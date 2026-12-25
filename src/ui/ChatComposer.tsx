@@ -259,6 +259,13 @@ interface InlineCitationEditorState {
   deleteNode: () => void;
 }
 
+export interface ComposerVimHandle {
+  focus: () => void;
+  blur: () => void;
+  hasActiveMenu: () => boolean;
+  isComposing: () => boolean;
+}
+
 export interface ChatComposerProps {
   onOpenFile?: (path: string) => void;
   registry: ClientRegistry;
@@ -279,7 +286,8 @@ export interface ChatComposerProps {
   sideChatAvailable?: boolean;
   sideChatDisabledReason?: string | null;
   sendRequestNonce?: number;
-  onEditorFocus?: (editor: { focus: () => void } | null) => void;
+  onEditorFocus?: (editor: { focus: () => void; blur?: () => void } | null) => void;
+  onVimHandle?: (handle: ComposerVimHandle | null) => void;
 }
 
 function formatQuotedPrefix(text: string): string {
@@ -5716,6 +5724,20 @@ export function ChatComposer(props: ChatComposerProps) {
               };
 
               composerInput = rowHandle;
+              props.onVimHandle?.({
+                focus: () => rowHandle.focus(),
+                blur: () => rowHandle.blur(),
+                hasActiveMenu: () =>
+                  untracked(
+                    () =>
+                      mentionMenuOpen() ||
+                      stashMenuOpen() ||
+                      inlineCitationEditor() !== null ||
+                      editingQueuedRunId() !== null ||
+                      activeImagePreview() !== null,
+                  ),
+                isComposing: () => untracked(() => imeComposing()),
+              });
               activeRowKey = rowKey;
               activeRowSyncSelection = applyRowSelection;
               activeRowSetDraft = setRowDraftContent;
@@ -5741,6 +5763,7 @@ export function ChatComposer(props: ChatComposerProps) {
                 rowEditor.dispose();
                 if (composerInput === rowHandle) {
                   props.onEditorFocus?.(null);
+                  props.onVimHandle?.(null);
                   composerInput = undefined;
                 }
                 if (activeRowKey === rowKey) {

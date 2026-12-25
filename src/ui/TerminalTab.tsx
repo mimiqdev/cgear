@@ -36,6 +36,7 @@ export interface TerminalTabProps {
   requestedTerminalId?: TerminalId | null | undefined;
   onTerminalOpened?: ((terminalId: TerminalId) => void) | undefined;
   onAttachTerminalContext?: ((chip: TerminalContextChip) => void) | undefined;
+  onTerminalFocusChange?: ((focused: boolean) => void) | undefined;
 }
 
 const RESIZE_DEBOUNCE_MS = 50;
@@ -73,7 +74,16 @@ export function TerminalTab(props: TerminalTabProps) {
     }
   };
 
-  cleanup(clearResizeTimer);
+  cleanup(() => {
+    clearResizeTimer();
+    props.onTerminalFocusChange?.(false);
+  });
+
+  effect(() => {
+    if (activeSession() === null) {
+      props.onTerminalFocusChange?.(false);
+    }
+  });
 
   const activeBuffer = computed(() => {
     const id = activeId();
@@ -426,7 +436,11 @@ export function TerminalTab(props: TerminalTabProps) {
             ) : null}
           </Empty>
         ) : (
-          <View class="flex-1 min-h-0 flex-col bg-background">
+          <View
+            class="flex-1 min-h-0 flex-col bg-background"
+            onFocusIn={() => props.onTerminalFocusChange?.(true)}
+            onFocusOut={() => props.onTerminalFocusChange?.(false)}
+          >
             <Terminal
               ref={(el) => {
                 terminalRef.set(el);
