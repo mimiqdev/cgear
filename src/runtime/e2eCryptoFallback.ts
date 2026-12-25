@@ -501,222 +501,358 @@ for (let i = 0; i < 256; i += 1) {
   AES_SBOX[i] = inv ^ rotl8(inv, 1) ^ rotl8(inv, 2) ^ rotl8(inv, 3) ^ rotl8(inv, 4) ^ 0x63;
 }
 
-function expandAes256Key(key: Uint8Array): Uint8Array {
+// Precomputed AES forward MixColumns + SubBytes T-tables (4 x 256 uint32).
+const TE0 = new Uint32Array(256);
+const TE1 = new Uint32Array(256);
+const TE2 = new Uint32Array(256);
+const TE3 = new Uint32Array(256);
+for (let i = 0; i < 256; i += 1) {
+  const s = AES_SBOX[i]!;
+  const s2 = xtime(s);
+  const s3 = s2 ^ s;
+  const t0 = ((s2 << 24) | (s << 16) | (s << 8) | s3) >>> 0;
+  TE0[i] = t0;
+  TE1[i] = ((t0 >>> 8) | (t0 << 24)) >>> 0;
+  TE2[i] = ((t0 >>> 16) | (t0 << 16)) >>> 0;
+  TE3[i] = ((t0 >>> 24) | (t0 << 8)) >>> 0;
+}
+
+// 4-bit GHASH reduction table for GF(2^128) mod x^128 + x^7 + x^2 + x + 1.
+const GHASH_R4 = new Uint16Array(16);
+for (let i = 0; i < 16; i += 1) {
+  let r = 0;
+  let val = i;
+  for (let b = 0; b < 4; b += 1) {
+    r >>>= 1;
+    if ((val & 1) !== 0) {
+      r ^= 0xe100;
+    }
+    val >>>= 1;
+  }
+  GHASH_R4[i] = r;
+}
+
+function readBe32(bytes: Uint8Array, offset: number): number {
+  return (
+    (bytes[offset]! << 24) |
+    (bytes[offset + 1]! << 16) |
+    (bytes[offset + 2]! << 8) |
+    bytes[offset + 3]!
+  ) >>> 0;
+}
+
+function writeBe32(bytes: Uint8Array, offset: number, word: number): void {
+  bytes[offset] = word >>> 24;
+  bytes[offset + 1] = (word >>> 16) & 0xff;
+  bytes[offset + 2] = (word >>> 8) & 0xff;
+  bytes[offset + 3] = word & 0xff;
+}
+
+function expandAes256Key(key: Uint8Array): Uint32Array {
   if (key.byteLength !== AES_256_KEY_BYTES) {
     throw new Error(`Invalid AES-256 key length: expected ${AES_256_KEY_BYTES}, got ${key.byteLength}.`);
   }
-  const roundKeys = new Uint8Array((AES_256_ROUNDS + 1) * AES_BLOCK_BYTES);
-  roundKeys.set(key);
+  const rk = new Uint32Array((AES_256_ROUNDS + 1) * 4);
+  for (let i = 0; i < 8; i += 1) {
+    rk[i] = readBe32(key, i << 2);
+  }
   let rcon = 1;
-  let bytesGenerated = AES_256_KEY_BYTES;
-  const temp = new Uint8Array(4);
-  while (bytesGenerated < roundKeys.byteLength) {
-    temp[0] = roundKeys[bytesGenerated - 4]!;
-    temp[1] = roundKeys[bytesGenerated - 3]!;
-    temp[2] = roundKeys[bytesGenerated - 2]!;
-    temp[3] = roundKeys[bytesGenerated - 1]!;
-
-    const wordIndex = bytesGenerated >>> 2;
-    if (wordIndex % 8 === 0) {
-      const t0 = temp[0]!;
-      temp[0] = AES_SBOX[temp[1]!]! ^ rcon;
-      temp[1] = AES_SBOX[temp[2]!]!;
-      temp[2] = AES_SBOX[temp[3]!]!;
-      temp[3] = AES_SBOX[t0]!;
+  for (let i = 8; i < rk.length; i += 1) {
+    let t = rk[i - 1]!;
+    if ((i & 7) === 0) {
+      t =
+        ((AES_SBOX[(t >>> 16) & 0xff]! << 24) |
+          (AES_SBOX[(t >>> 8) & 0xff]! << 16) |
+          (AES_SBOX[t & 0xff]! << 8) |
+          AES_SBOX[t >>> 24]!) ^
+        (rcon << 24);
       rcon = xtime(rcon);
-    } else if (wordIndex % 8 === 4) {
-      temp[0] = AES_SBOX[temp[0]!]!;
-      temp[1] = AES_SBOX[temp[1]!]!;
-      temp[2] = AES_SBOX[temp[2]!]!;
-      temp[3] = AES_SBOX[temp[3]!]!;
+    } else if ((i & 7) === 4) {
+      t =
+        (AES_SBOX[t >>> 24]! << 24) |
+        (AES_SBOX[(t >>> 16) & 0xff]! << 16) |
+        (AES_SBOX[(t >>> 8) & 0xff]! << 8) |
+        AES_SBOX[t & 0xff]!;
     }
-
-    for (let i = 0; i < 4; i += 1) {
-      roundKeys[bytesGenerated] = roundKeys[bytesGenerated - AES_256_KEY_BYTES]! ^ temp[i]!;
-      bytesGenerated += 1;
-    }
+    rk[i] = (rk[i - 8]! ^ t) >>> 0;
   }
-  temp.fill(0);
-  return roundKeys;
+  return rk;
 }
 
-function aes256EncryptBlock(
-  roundKeys: Uint8Array,
-  input: Uint8Array,
-  output: Uint8Array,
+function aes256EncryptWords(
+  rk: Uint32Array,
+  in0: number,
+  in1: number,
+  in2: number,
+  in3: number,
+  out: Uint32Array,
 ): void {
-  const s = new Uint8Array(AES_BLOCK_BYTES);
-  for (let i = 0; i < AES_BLOCK_BYTES; i += 1) {
-    s[i] = input[i]! ^ roundKeys[i]!;
+  let s0 = in0 ^ rk[0]!;
+  let s1 = in1 ^ rk[1]!;
+  let s2 = in2 ^ rk[2]!;
+  let s3 = in3 ^ rk[3]!;
+
+  for (let r = 4; r < 56; r += 4) {
+    const n0 =
+      TE0[s0 >>> 24]! ^
+      TE1[(s1 >>> 16) & 0xff]! ^
+      TE2[(s2 >>> 8) & 0xff]! ^
+      TE3[s3 & 0xff]! ^
+      rk[r]!;
+    const n1 =
+      TE0[s1 >>> 24]! ^
+      TE1[(s2 >>> 16) & 0xff]! ^
+      TE2[(s3 >>> 8) & 0xff]! ^
+      TE3[s0 & 0xff]! ^
+      rk[r + 1]!;
+    const n2 =
+      TE0[s2 >>> 24]! ^
+      TE1[(s3 >>> 16) & 0xff]! ^
+      TE2[(s0 >>> 8) & 0xff]! ^
+      TE3[s1 & 0xff]! ^
+      rk[r + 2]!;
+    const n3 =
+      TE0[s3 >>> 24]! ^
+      TE1[(s0 >>> 16) & 0xff]! ^
+      TE2[(s1 >>> 8) & 0xff]! ^
+      TE3[s2 & 0xff]! ^
+      rk[r + 3]!;
+    s0 = n0;
+    s1 = n1;
+    s2 = n2;
+    s3 = n3;
   }
 
-  for (let round = 1; round <= AES_256_ROUNDS; round += 1) {
-    // SubBytes
-    for (let i = 0; i < AES_BLOCK_BYTES; i += 1) {
-      s[i] = AES_SBOX[s[i]!]!;
-    }
-
-    // ShiftRows (column-major state)
-    let tmp = s[1]!;
-    s[1] = s[5]!;
-    s[5] = s[9]!;
-    s[9] = s[13]!;
-    s[13] = tmp;
-
-    tmp = s[2]!;
-    s[2] = s[10]!;
-    s[10] = tmp;
-    tmp = s[6]!;
-    s[6] = s[14]!;
-    s[14] = tmp;
-
-    tmp = s[3]!;
-    s[3] = s[15]!;
-    s[15] = s[11]!;
-    s[11] = s[7]!;
-    s[7] = tmp;
-
-    // MixColumns (omitted on final round)
-    if (round < AES_256_ROUNDS) {
-      for (let col = 0; col < 16; col += 4) {
-        const c0 = s[col]!;
-        const c1 = s[col + 1]!;
-        const c2 = s[col + 2]!;
-        const c3 = s[col + 3]!;
-        const t = c0 ^ c1 ^ c2 ^ c3;
-        s[col] = c0 ^ t ^ xtime(c0 ^ c1);
-        s[col + 1] = c1 ^ t ^ xtime(c1 ^ c2);
-        s[col + 2] = c2 ^ t ^ xtime(c2 ^ c3);
-        s[col + 3] = c3 ^ t ^ xtime(c3 ^ c0);
-      }
-    }
-
-    // AddRoundKey
-    const rkOffset = round * AES_BLOCK_BYTES;
-    for (let i = 0; i < AES_BLOCK_BYTES; i += 1) {
-      s[i] = s[i]! ^ roundKeys[rkOffset + i]!;
-    }
-  }
-
-  output.set(s);
-  s.fill(0);
+  out[0] =
+    (((AES_SBOX[s0 >>> 24]! << 24) |
+      (AES_SBOX[(s1 >>> 16) & 0xff]! << 16) |
+      (AES_SBOX[(s2 >>> 8) & 0xff]! << 8) |
+      AES_SBOX[s3 & 0xff]!) ^
+      rk[56]!) >>>
+    0;
+  out[1] =
+    (((AES_SBOX[s1 >>> 24]! << 24) |
+      (AES_SBOX[(s2 >>> 16) & 0xff]! << 16) |
+      (AES_SBOX[(s3 >>> 8) & 0xff]! << 8) |
+      AES_SBOX[s0 & 0xff]!) ^
+      rk[57]!) >>>
+    0;
+  out[2] =
+    (((AES_SBOX[s2 >>> 24]! << 24) |
+      (AES_SBOX[(s3 >>> 16) & 0xff]! << 16) |
+      (AES_SBOX[(s0 >>> 8) & 0xff]! << 8) |
+      AES_SBOX[s1 & 0xff]!) ^
+      rk[58]!) >>>
+    0;
+  out[3] =
+    (((AES_SBOX[s3 >>> 24]! << 24) |
+      (AES_SBOX[(s0 >>> 16) & 0xff]! << 16) |
+      (AES_SBOX[(s1 >>> 8) & 0xff]! << 8) |
+      AES_SBOX[s2 & 0xff]!) ^
+      rk[59]!) >>>
+    0;
 }
 
-/** Multiplies two 128-bit elements in GF(2^128) modulo x^128 + x^7 + x^2 + x + 1 (in-place on `x`). */
-function ghashMul(x: Uint8Array, hView: DataView): void {
-  let z0 = 0;
-  let z1 = 0;
-  let z2 = 0;
-  let z3 = 0;
-  let v0 = hView.getUint32(0, false);
-  let v1 = hView.getUint32(4, false);
-  let v2 = hView.getUint32(8, false);
-  let v3 = hView.getUint32(12, false);
+/** Builds a 4-bit Shoup multiplication table (16 entries x 4 u32 words) for GF(2^128). */
+function buildGhashTable(h0: number, h1: number, h2: number, h3: number): Uint32Array {
+  const table = new Uint32Array(64);
+  table[32] = h0 >>> 0;
+  table[33] = h1 >>> 0;
+  table[34] = h2 >>> 0;
+  table[35] = h3 >>> 0;
 
-  for (let byteIdx = 0; byteIdx < AES_BLOCK_BYTES; byteIdx += 1) {
-    const xb = x[byteIdx]!;
-    for (let bit = 7; bit >= 0; bit -= 1) {
-      const mask = -((xb >>> bit) & 1);
-      z0 ^= v0 & mask;
-      z1 ^= v1 & mask;
-      z2 ^= v2 & mask;
-      z3 ^= v3 & mask;
+  for (let i = 4; i >= 1; i >>>= 1) {
+    const src = i << 3;
+    const dst = i << 2;
+    const v0 = table[src]!;
+    const v1 = table[src + 1]!;
+    const v2 = table[src + 2]!;
+    const v3 = table[src + 3]!;
+    const lsbMask = -(v3 & 1);
+    table[dst] = ((v0 >>> 1) ^ (0xe1000000 & lsbMask)) >>> 0;
+    table[dst + 1] = ((v1 >>> 1) | ((v0 & 1) << 31)) >>> 0;
+    table[dst + 2] = ((v2 >>> 1) | ((v1 & 1) << 31)) >>> 0;
+    table[dst + 3] = ((v3 >>> 1) | ((v2 & 1) << 31)) >>> 0;
+  }
 
-      const lsbMask = -(v3 & 1);
-      v3 = ((v3 >>> 1) | ((v2 & 1) << 31)) >>> 0;
-      v2 = ((v2 >>> 1) | ((v1 & 1) << 31)) >>> 0;
-      v1 = ((v1 >>> 1) | ((v0 & 1) << 31)) >>> 0;
-      v0 = ((v0 >>> 1) ^ (0xe1000000 & lsbMask)) >>> 0;
+  for (let i = 2; i < 16; i <<= 1) {
+    const base = i << 2;
+    const t0 = table[base]!;
+    const t1 = table[base + 1]!;
+    const t2 = table[base + 2]!;
+    const t3 = table[base + 3]!;
+    for (let j = 1; j < i; j += 1) {
+      const jo = j << 2;
+      const io = (i | j) << 2;
+      table[io] = table[jo]! ^ t0;
+      table[io + 1] = table[jo + 1]! ^ t1;
+      table[io + 2] = table[jo + 2]! ^ t2;
+      table[io + 3] = table[jo + 3]! ^ t3;
+    }
+  }
+  return table;
+}
+
+/** Multiplies (y0, y1, y2, y3) in-place in GF(2^128) using the 4-bit Shoup table. */
+function ghashMulState(y: Uint32Array, table: Uint32Array): void {
+  const y0 = y[0]!;
+  const y1 = y[1]!;
+  const y2 = y[2]!;
+  const y3 = y[3]!;
+
+  let t = (y3 & 0xf) << 2;
+  let z0 = table[t]!;
+  let z1 = table[t + 1]!;
+  let z2 = table[t + 2]!;
+  let z3 = table[t + 3]!;
+
+  for (let k = 4; k < 32; k += 4) {
+    const rem = z3 & 0xf;
+    z3 = (z3 >>> 4) | (z2 << 28);
+    z2 = (z2 >>> 4) | (z1 << 28);
+    z1 = (z1 >>> 4) | (z0 << 28);
+    z0 = (z0 >>> 4) ^ (GHASH_R4[rem]! << 16);
+    t = ((y3 >>> k) & 0xf) << 2;
+    z0 ^= table[t]!;
+    z1 ^= table[t + 1]!;
+    z2 ^= table[t + 2]!;
+    z3 ^= table[t + 3]!;
+  }
+
+  for (let wIdx = 0; wIdx < 3; wIdx += 1) {
+    const w = wIdx === 0 ? y2 : wIdx === 1 ? y1 : y0;
+    for (let k = 0; k < 32; k += 4) {
+      const rem = z3 & 0xf;
+      z3 = (z3 >>> 4) | (z2 << 28);
+      z2 = (z2 >>> 4) | (z1 << 28);
+      z1 = (z1 >>> 4) | (z0 << 28);
+      z0 = (z0 >>> 4) ^ (GHASH_R4[rem]! << 16);
+      t = ((w >>> k) & 0xf) << 2;
+      z0 ^= table[t]!;
+      z1 ^= table[t + 1]!;
+      z2 ^= table[t + 2]!;
+      z3 ^= table[t + 3]!;
     }
   }
 
-  const outView = new DataView(x.buffer, x.byteOffset, AES_BLOCK_BYTES);
-  outView.setUint32(0, z0 >>> 0, false);
-  outView.setUint32(4, z1 >>> 0, false);
-  outView.setUint32(8, z2 >>> 0, false);
-  outView.setUint32(12, z3 >>> 0, false);
+  y[0] = z0 >>> 0;
+  y[1] = z1 >>> 0;
+  y[2] = z2 >>> 0;
+  y[3] = z3 >>> 0;
 }
 
-function ghashUpdate(y: Uint8Array, hView: DataView, data: Uint8Array): void {
+function ghashUpdate(y: Uint32Array, table: Uint32Array, data: Uint8Array): void {
   const len = data.byteLength;
   let offset = 0;
   while (offset + AES_BLOCK_BYTES <= len) {
-    for (let i = 0; i < AES_BLOCK_BYTES; i += 1) {
-      y[i] = y[i]! ^ data[offset + i]!;
-    }
-    ghashMul(y, hView);
+    y[0] = (y[0]! ^ readBe32(data, offset)) >>> 0;
+    y[1] = (y[1]! ^ readBe32(data, offset + 4)) >>> 0;
+    y[2] = (y[2]! ^ readBe32(data, offset + 8)) >>> 0;
+    y[3] = (y[3]! ^ readBe32(data, offset + 12)) >>> 0;
+    ghashMulState(y, table);
     offset += AES_BLOCK_BYTES;
   }
   const rem = len - offset;
   if (rem > 0) {
+    let y0 = y[0]!;
+    let y1 = y[1]!;
+    let y2 = y[2]!;
+    let y3 = y[3]!;
     for (let i = 0; i < rem; i += 1) {
-      y[i] = y[i]! ^ data[offset + i]!;
+      const val = data[offset + i]! << (24 - ((i & 3) << 3));
+      if (i < 4) y0 ^= val;
+      else if (i < 8) y1 ^= val;
+      else if (i < 12) y2 ^= val;
+      else y3 ^= val;
     }
-    ghashMul(y, hView);
+    y[0] = y0 >>> 0;
+    y[1] = y1 >>> 0;
+    y[2] = y2 >>> 0;
+    y[3] = y3 >>> 0;
+    ghashMulState(y, table);
   }
 }
 
-function ghash(h: Uint8Array, aad: Uint8Array, ciphertext: Uint8Array): Uint8Array {
-  const y = new Uint8Array(AES_BLOCK_BYTES);
-  const hView = new DataView(h.buffer, h.byteOffset, AES_BLOCK_BYTES);
-  ghashUpdate(y, hView, aad);
-  ghashUpdate(y, hView, ciphertext);
-
-  const lenBlock = new Uint8Array(AES_BLOCK_BYTES);
-  const lenView = new DataView(lenBlock.buffer);
-  const aadBits = aad.byteLength * 8;
-  const ctBits = ciphertext.byteLength * 8;
-  lenView.setUint32(0, Math.floor(aadBits / 0x1_0000_0000), false);
-  lenView.setUint32(4, aadBits >>> 0, false);
-  lenView.setUint32(8, Math.floor(ctBits / 0x1_0000_0000), false);
-  lenView.setUint32(12, ctBits >>> 0, false);
-  ghashUpdate(y, hView, lenBlock);
-  return y;
-}
-
-function inc32(block: Uint8Array): void {
-  const view = new DataView(block.buffer, block.byteOffset, AES_BLOCK_BYTES);
-  view.setUint32(12, (view.getUint32(12, false) + 1) >>> 0, false);
-}
-
-function gctr(roundKeys: Uint8Array, icb: Uint8Array, input: Uint8Array): Uint8Array {
-  const out = new Uint8Array(input.byteLength);
-  const cb = new Uint8Array(AES_BLOCK_BYTES);
-  const keystream = new Uint8Array(AES_BLOCK_BYTES);
-  cb.set(icb);
+function ghash(
+  h: Uint32Array,
+  aad: Uint8Array,
+  ciphertext: Uint8Array,
+  out: Uint32Array,
+): void {
+  const table = buildGhashTable(h[0]!, h[1]!, h[2]!, h[3]!);
+  out[0] = 0;
+  out[1] = 0;
+  out[2] = 0;
+  out[3] = 0;
   try {
-    let offset = 0;
-    while (offset < input.byteLength) {
-      aes256EncryptBlock(roundKeys, cb, keystream);
-      const chunk = Math.min(AES_BLOCK_BYTES, input.byteLength - offset);
-      for (let i = 0; i < chunk; i += 1) {
-        out[offset + i] = input[offset + i]! ^ keystream[i]!;
-      }
-      inc32(cb);
-      offset += chunk;
+    if (aad.byteLength > 0) {
+      ghashUpdate(out, table, aad);
     }
-    return out;
+    if (ciphertext.byteLength > 0) {
+      ghashUpdate(out, table, ciphertext);
+    }
+    const aadBits = aad.byteLength * 8;
+    const ctBits = ciphertext.byteLength * 8;
+    out[0] = (out[0]! ^ Math.floor(aadBits / 0x1_0000_0000)) >>> 0;
+    out[1] = (out[1]! ^ (aadBits >>> 0)) >>> 0;
+    out[2] = (out[2]! ^ Math.floor(ctBits / 0x1_0000_0000)) >>> 0;
+    out[3] = (out[3]! ^ (ctBits >>> 0)) >>> 0;
+    ghashMulState(out, table);
   } finally {
-    cb.fill(0);
-    keystream.fill(0);
+    table.fill(0);
   }
 }
 
-function initGcmState(
-  roundKeys: Uint8Array,
-  iv: Uint8Array,
-): { h: Uint8Array; j0: Uint8Array; s0: Uint8Array; cb1: Uint8Array } {
-  const h = new Uint8Array(AES_BLOCK_BYTES);
-  aes256EncryptBlock(roundKeys, new Uint8Array(AES_BLOCK_BYTES), h);
-  const j0 = new Uint8Array(AES_BLOCK_BYTES);
-  j0.set(iv, 0);
-  j0[15] = 1;
-  const s0 = new Uint8Array(AES_BLOCK_BYTES);
-  aes256EncryptBlock(roundKeys, j0, s0);
-  const cb1 = new Uint8Array(AES_BLOCK_BYTES);
-  cb1.set(j0);
-  inc32(cb1);
-  return { h, j0, s0, cb1 };
+function gctr(
+  rk: Uint32Array,
+  cb0: number,
+  cb1: number,
+  cb2: number,
+  ctrStart: number,
+  input: Uint8Array,
+  out: Uint8Array,
+): void {
+  const len = input.byteLength;
+  const ks = new Uint32Array(4);
+  let ctr = ctrStart >>> 0;
+  let offset = 0;
+  try {
+    while (offset + AES_BLOCK_BYTES <= len) {
+      aes256EncryptWords(rk, cb0, cb1, cb2, ctr, ks);
+      const k0 = ks[0]!;
+      const k1 = ks[1]!;
+      const k2 = ks[2]!;
+      const k3 = ks[3]!;
+      out[offset] = input[offset]! ^ (k0 >>> 24);
+      out[offset + 1] = input[offset + 1]! ^ ((k0 >>> 16) & 0xff);
+      out[offset + 2] = input[offset + 2]! ^ ((k0 >>> 8) & 0xff);
+      out[offset + 3] = input[offset + 3]! ^ (k0 & 0xff);
+      out[offset + 4] = input[offset + 4]! ^ (k1 >>> 24);
+      out[offset + 5] = input[offset + 5]! ^ ((k1 >>> 16) & 0xff);
+      out[offset + 6] = input[offset + 6]! ^ ((k1 >>> 8) & 0xff);
+      out[offset + 7] = input[offset + 7]! ^ (k1 & 0xff);
+      out[offset + 8] = input[offset + 8]! ^ (k2 >>> 24);
+      out[offset + 9] = input[offset + 9]! ^ ((k2 >>> 16) & 0xff);
+      out[offset + 10] = input[offset + 10]! ^ ((k2 >>> 8) & 0xff);
+      out[offset + 11] = input[offset + 11]! ^ (k2 & 0xff);
+      out[offset + 12] = input[offset + 12]! ^ (k3 >>> 24);
+      out[offset + 13] = input[offset + 13]! ^ ((k3 >>> 16) & 0xff);
+      out[offset + 14] = input[offset + 14]! ^ ((k3 >>> 8) & 0xff);
+      out[offset + 15] = input[offset + 15]! ^ (k3 & 0xff);
+      ctr = (ctr + 1) >>> 0;
+      offset += AES_BLOCK_BYTES;
+    }
+    const rem = len - offset;
+    if (rem > 0) {
+      aes256EncryptWords(rk, cb0, cb1, cb2, ctr, ks);
+      for (let i = 0; i < rem; i += 1) {
+        const word = ks[i >>> 2]!;
+        out[offset + i] = input[offset + i]! ^ ((word >>> (24 - ((i & 3) << 3))) & 0xff);
+      }
+    }
+  } finally {
+    ks.fill(0);
+  }
 }
 
 /**
@@ -737,24 +873,31 @@ export function aes256GcmEncrypt(
       `AES-GCM plaintext exceeds NIST SP 800-38D maximum length (${AES_GCM_MAX_MESSAGE_BYTES} bytes).`,
     );
   }
-  const roundKeys = expandAes256Key(key);
-  const { h, j0, s0, cb1 } = initGcmState(roundKeys, iv);
+  const rk = expandAes256Key(key);
+  const h = new Uint32Array(4);
+  const s0 = new Uint32Array(4);
+  const g = new Uint32Array(4);
+  const cb0 = readBe32(iv, 0);
+  const cb1 = readBe32(iv, 4);
+  const cb2 = readBe32(iv, 8);
   try {
-    const ciphertext = gctr(roundKeys, cb1, plaintext);
-    const s = ghash(h, aad, ciphertext);
-    const out = new Uint8Array(ciphertext.byteLength + AES_GCM_TAG_BYTES);
-    out.set(ciphertext, 0);
-    for (let i = 0; i < AES_GCM_TAG_BYTES; i += 1) {
-      out[ciphertext.byteLength + i] = s[i]! ^ s0[i]!;
-    }
-    s.fill(0);
+    aes256EncryptWords(rk, 0, 0, 0, 0, h);
+    aes256EncryptWords(rk, cb0, cb1, cb2, 1, s0);
+    const out = new Uint8Array(plaintext.byteLength + AES_GCM_TAG_BYTES);
+    const ciphertext = out.subarray(0, plaintext.byteLength);
+    gctr(rk, cb0, cb1, cb2, 2, plaintext, ciphertext);
+    ghash(h, aad, ciphertext, g);
+    const tagOff = plaintext.byteLength;
+    writeBe32(out, tagOff, (g[0]! ^ s0[0]!) >>> 0);
+    writeBe32(out, tagOff + 4, (g[1]! ^ s0[1]!) >>> 0);
+    writeBe32(out, tagOff + 8, (g[2]! ^ s0[2]!) >>> 0);
+    writeBe32(out, tagOff + 12, (g[3]! ^ s0[3]!) >>> 0);
     return out;
   } finally {
-    roundKeys.fill(0);
+    rk.fill(0);
     h.fill(0);
-    j0.fill(0);
     s0.fill(0);
-    cb1.fill(0);
+    g.fill(0);
   }
 }
 
@@ -784,25 +927,33 @@ export function aes256GcmDecrypt(
   const ciphertext = ciphertextWithTag.subarray(0, ctLen);
   const tag = ciphertextWithTag.subarray(ctLen);
 
-  const roundKeys = expandAes256Key(key);
-  const { h, j0, s0, cb1 } = initGcmState(roundKeys, iv);
+  const rk = expandAes256Key(key);
+  const h = new Uint32Array(4);
+  const s0 = new Uint32Array(4);
+  const g = new Uint32Array(4);
   const expectedTag = new Uint8Array(AES_GCM_TAG_BYTES);
+  const cb0 = readBe32(iv, 0);
+  const cb1 = readBe32(iv, 4);
+  const cb2 = readBe32(iv, 8);
   try {
-    const s = ghash(h, aad, ciphertext);
-    for (let i = 0; i < AES_GCM_TAG_BYTES; i += 1) {
-      expectedTag[i] = s[i]! ^ s0[i]!;
-    }
-    s.fill(0);
+    aes256EncryptWords(rk, 0, 0, 0, 0, h);
+    aes256EncryptWords(rk, cb0, cb1, cb2, 1, s0);
+    ghash(h, aad, ciphertext, g);
+    writeBe32(expectedTag, 0, (g[0]! ^ s0[0]!) >>> 0);
+    writeBe32(expectedTag, 4, (g[1]! ^ s0[1]!) >>> 0);
+    writeBe32(expectedTag, 8, (g[2]! ^ s0[2]!) >>> 0);
+    writeBe32(expectedTag, 12, (g[3]! ^ s0[3]!) >>> 0);
     if (!constantTimeEqual(tag, expectedTag)) {
       throw new Error("AES-GCM authentication failed.");
     }
-    return gctr(roundKeys, cb1, ciphertext);
+    const plaintext = new Uint8Array(ctLen);
+    gctr(rk, cb0, cb1, cb2, 2, ciphertext, plaintext);
+    return plaintext;
   } finally {
     expectedTag.fill(0);
-    roundKeys.fill(0);
+    rk.fill(0);
     h.fill(0);
-    j0.fill(0);
     s0.fill(0);
-    cb1.fill(0);
+    g.fill(0);
   }
 }

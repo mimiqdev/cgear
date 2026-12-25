@@ -1525,7 +1525,7 @@ async fn list_turn_items_with_policy_enforces_user_turn_and_byte_budgets() {
     );
     assert_eq!(
         detail.earliest_loaded_item_id.as_ref().map(TurnItemId::as_str),
-        Some("u_06")
+        Some("u_12")
     );
 
     let older_page = orch
@@ -1536,8 +1536,8 @@ async fn list_turn_items_with_policy_enforces_user_turn_and_byte_budgets() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(older_page.user_turn_count, 5);
-    assert_eq!(older_page.items.len(), 10);
+    assert_eq!(older_page.user_turn_count, 11);
+    assert_eq!(older_page.items.len(), 22);
     assert!(!older_page.has_earlier_items);
     assert!(older_page.encoded_bytes > 0);
 
@@ -2239,7 +2239,7 @@ async fn cold_open_long_turn_retains_opening_user_message_and_jump_loads_deep_it
     let (_project_id, thread_id) = setup_project_and_thread(&orch, "mock", "m1").await;
     let now = IsoDateTime::now();
 
-    // Insert 1 opening UserMessage followed by 100 SystemNote items (> max_items=75, < max_turn_items=500).
+    // Insert 1 opening UserMessage followed by 100 SystemNote items (> max_items=40, < max_turn_items=120).
     {
         let mut db = orch.db().lock().unwrap();
         db.transaction(|tx| -> anyhow::Result<()> {
@@ -2276,7 +2276,7 @@ async fn cold_open_long_turn_retains_opening_user_message_and_jump_loads_deep_it
         .unwrap();
     }
 
-    // Cold open MUST retain the opening UserMessage (101 items total) instead of chopping at 75.
+    // Cold open MUST retain the opening UserMessage (101 items total) instead of chopping at 40.
     let detail = orch.get_thread_detail(&thread_id).unwrap().unwrap();
     assert_eq!(detail.items.len(), 101);
     assert!(!detail.has_earlier_items);
