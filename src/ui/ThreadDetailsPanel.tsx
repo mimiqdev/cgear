@@ -251,6 +251,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
   const customizing = signal(false);
   const previousExpanded = signal(false);
   const tasksExpanded = signal(false);
+  const compacting = signal(false);
 
   const storedVisibility = signal<ThreadDetailsStoredVisibility>(readThreadDetailsVisibility());
   const visibility = computed(() => resolveThreadDetailsVisibility(storedVisibility()));
@@ -283,6 +284,38 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
   effect(() => {
     if (!open()) customizing.set(false);
   });
+
+  const canCompactContext = computed(() => {
+    const t = activeThread();
+    if (!t) return false;
+    return (
+      !t.archivedAt &&
+      t.status !== "running" &&
+      t.status !== "waiting_approval" &&
+      t.pendingRequestCount === 0 &&
+      t.activeRunId === null
+    );
+  });
+
+  const handleCompactContext = async () => {
+    const envId = registry.activeEnvironmentId();
+    const tid = registry.activeThreadId();
+    if (!envId || !tid || compacting() || !canCompactContext()) return;
+    compacting.set(true);
+    try {
+      const receipt = await registry.compactThread(envId, tid);
+      if (receipt.status === "accepted") {
+        toast.success("Context compacted.");
+        open.set(false);
+      } else {
+        toast.error(receipt.error ?? "Could not compact context.");
+      }
+    } catch (error) {
+      toast.error(describeError(error));
+    } finally {
+      compacting.set(false);
+    }
+  };
 
   // --- Base active entities ---
   const store = computed(() => registry.activeStore());
@@ -1563,6 +1596,25 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                 <View class="gap-0.5 px-1.5 py-1.5">
                   {renderLinkedIssues()}
                 </View>
+
+                <If when={activeThread() !== null}>
+                  <Separator class="bg-border/50" />
+                  <View class="p-1.5">
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      testID="thread-details-compact-context"
+                      disabled={compacting() || !canCompactContext()}
+                      class="h-7 w-full justify-start gap-2 rounded-md px-2 text-xs"
+                      onPress={() => void handleCompactContext()}
+                    >
+                      <UiIcon name="minimize2" class="size-3.5 shrink-0 tint-muted-foreground" />
+                      <Text class="text-xs font-medium text-foreground">
+                        {compacting() ? "Compacting…" : "Compact context"}
+                      </Text>
+                    </Button>
+                  </View>
+                </If>
 
                 <If when={activeSections().length === 0}>
                   <View class="p-1.5">

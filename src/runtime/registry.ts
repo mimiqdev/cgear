@@ -233,6 +233,9 @@ import {
   pairPeerLink as pairPeerLinkHttp,
   probePeerLink as probePeerLinkHttp,
   fetchThreadShell as fetchThreadShellHttp,
+  cancelUsageLimitRecovery as cancelUsageLimitRecoveryHttp,
+  retryUsageLimitRecoveryNow as retryUsageLimitRecoveryNowHttp,
+  type CancelUsageLimitRecoveryResponse,
   previewThreadHandoff as previewThreadHandoffHttp,
   readRemoteFile as readRemoteFileHttp,
   refreshProviderDescriptor as refreshProviderDescriptorHttp,
@@ -3811,6 +3814,30 @@ export class ClientRegistry {
     const command: OrchestrationCommandInput = { type: "threadCompact", threadId };
     if (summary !== undefined) command.summary = summary;
     return this.dispatchCommand(environmentId, command);
+  }
+
+  async cancelUsageLimitRecovery(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+  ): Promise<CancelUsageLimitRecoveryResponse> {
+    const connection = this.requireConnection(environmentId);
+    return cancelUsageLimitRecoveryHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+    );
+  }
+
+  async retryUsageLimitRecoveryNow(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+  ): Promise<CommandReceipt> {
+    const connection = this.requireConnection(environmentId);
+    return retryUsageLimitRecoveryNowHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+    );
   }
 
   async renameThread(

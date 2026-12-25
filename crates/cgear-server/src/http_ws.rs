@@ -794,6 +794,45 @@ async fn get_projects(
     Ok(Json(projects))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct CompactThreadRequest {
+    summary: Option<String>,
+}
+
+async fn post_compact_thread(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    body: axum::body::Bytes,
+) -> ApiResult<cgear_contracts::CommandReceipt> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let request: CompactThreadRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        CompactThreadRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|err| ApiError::bad_request(format!("Invalid compact request body: {err}")))?
+    };
+    let tid = ThreadId::new(thread_id);
+    let receipt = state
+        .orchestrator
+        .compact_thread(tid, request.summary)
+        .await
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    if receipt.status == cgear_contracts::CommandReceiptStatus::Rejected {
+        let message = receipt
+            .error
+            .clone()
+            .unwrap_or_else(|| "Compaction rejected.".to_owned());
+        let status = if message.contains("not found") {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::CONFLICT
+        };
+        return Err(ApiError::new(status, "compact_rejected", message, false));
+    }
+    Ok(Json(receipt))
+}
+
 async fn post_thread_fork(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1901,6 +1940,15 @@ fn build_inner_router(state: AppState) -> Router {
         .route("/api/fs/browse", get(workspace_api::get_fs_browse))
         .route("/api/threads/search", get(workspace_api::get_thread_search))
         .route("/api/threads/{thread_id}", get(get_thread_detail))
+        .route("/api/threads/{thread_id}/compact", post(post_compact_thread))
+        .route(
+            "/api/threads/{thread_id}/usage-limit-recovery/cancel",
+            post(crate::usage_limit_recovery::post_cancel_usage_limit_recovery),
+        )
+        .route(
+            "/api/threads/{thread_id}/usage-limit-recovery/retry-now",
+            post(crate::usage_limit_recovery::post_retry_usage_limit_recovery_now),
+        )
         .route("/api/threads/{thread_id}/fork", post(post_thread_fork))
         .route(
             "/api/threads/{thread_id}/create-project",

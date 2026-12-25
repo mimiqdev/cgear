@@ -87,12 +87,12 @@ import {
   describeError,
   formatBytes,
   formatClock,
-  formatLimitRecoveryNotice,
   formatPayload,
   requestKindLabel,
   requestStatusMeta,
   type NonUserTimelineMessageMeta,
 } from "./logic";
+import { UsageLimitRecoveryBanner } from "./UsageLimitRecoveryBanner";
 import { UiBadge, UiErrorBanner, UiTooltip } from "./primitives";
 import { formatCompactTurnUsage, formatUsageTooltipLines } from "./tokenUsageFormat";
 import {
@@ -801,25 +801,19 @@ export function Timeline(props: TimelineProps) {
     if (id === null) return null;
     return store()?.threads().find((entry) => entry.id === id) ?? null;
   });
-  const limitRecoveryNowMs = signal(Date.now());
-  const limitRecoveryNotice = computed(() => {
-    const recovery = thread()?.limitRecovery;
-    if (recovery === undefined) return null;
-    return formatLimitRecoveryNotice(recovery, limitRecoveryNowMs());
-  });
-  effect(() => {
-    const recovery = thread()?.limitRecovery;
-    if (recovery === undefined) return;
-    limitRecoveryNowMs.set(Date.now());
-    const resumeMs = Date.parse(recovery.resumeAt);
-    if (!Number.isFinite(resumeMs) || resumeMs <= Date.now()) return;
-    const timer = setInterval(() => {
-      const now = Date.now();
-      limitRecoveryNowMs.set(now);
-      if (now >= resumeMs) clearInterval(timer);
-    }, 1000);
-    cleanup(() => clearInterval(timer));
-  });
+  const limitRecovery = computed(() => thread()?.limitRecovery ?? null);
+  const retryLimitRecoveryNow = async () => {
+    const envId = props.registry.activeEnvironmentId();
+    const tid = targetThreadId();
+    if (envId === null || tid === null) return;
+    await props.registry.retryUsageLimitRecoveryNow(envId, tid);
+  };
+  const cancelLimitRecovery = async () => {
+    const envId = props.registry.activeEnvironmentId();
+    const tid = targetThreadId();
+    if (envId === null || tid === null) return;
+    await props.registry.cancelUsageLimitRecovery(envId, tid);
+  };
   const workspaceRoot = computed<string | null>(() => {
     const activeThread = thread();
     if (activeThread === null) return null;
@@ -2521,49 +2515,13 @@ export function Timeline(props: TimelineProps) {
               )}
             </If>
 
-            <If when={limitRecoveryNotice()}>
-              {(notice) => (
-                <Alert
-                  role="status"
-                  testID="timeline-limit-recovery-banner"
-                  icon="clock"
-                  class="mb-4 border-amber-500/35 bg-amber-500/10 py-2.5 text-amber-900 dark:text-amber-200"
-                >
-                  <View class="col-start-2 flex-row flex-wrap items-center gap-1.5">
-                    <AlertTitle
-                      title={notice().title}
-                      class="text-xs font-semibold text-amber-900 dark:text-amber-200"
-                    />
-                    <If when={notice().retryBadge !== null}>
-                      <Badge
-                        variant="secondary"
-                        label={notice().retryBadge!}
-                        class="rounded-full bg-amber-500/20 px-1.5 py-0 text-[10px] font-medium tabular-nums text-amber-900 dark:text-amber-200"
-                      />
-                    </If>
-                  </View>
-                  <AlertDescription class="gap-1 text-xs text-amber-900/85 dark:text-amber-200/85">
-                    <Text class="text-xs text-amber-900/85 dark:text-amber-200/85 select-text">
-                      {notice().reason}
-                    </Text>
-                    <View class="flex-row flex-wrap items-center gap-1.5 pt-0.5">
-                      <Text
-                        testID="timeline-limit-recovery-resume"
-                        class="text-xs font-medium text-amber-950 dark:text-amber-100"
-                      >
-                        {notice().resumeLabel}
-                      </Text>
-                      <If when={notice().countdownLabel !== "" && !notice().readyToResume}>
-                        <Badge
-                          variant="secondary"
-                          testID="timeline-limit-recovery-countdown"
-                          label={notice().countdownLabel}
-                          class="rounded bg-amber-500/20 px-1.5 py-0 text-[11px] font-mono tabular-nums text-amber-950 dark:text-amber-100"
-                        />
-                      </If>
-                    </View>
-                  </AlertDescription>
-                </Alert>
+            <If when={limitRecovery()}>
+              {(recovery) => (
+                <UsageLimitRecoveryBanner
+                  recovery={recovery()}
+                  onRetryNow={retryLimitRecoveryNow}
+                  onCancel={cancelLimitRecovery}
+                />
               )}
             </If>
 

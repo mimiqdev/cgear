@@ -2152,6 +2152,49 @@ export async function createProjectFromThread(
   return expectRecord<CreateProjectFromThreadResponse>(payload, "create project from thread");
 }
 
+export interface CancelUsageLimitRecoveryResponse {
+  cancelled: boolean;
+}
+
+export async function compactThread(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  summary?: string,
+): Promise<CommandReceipt> {
+  const body =
+    summary !== undefined && summary.trim() !== "" ? { summary: summary.trim() } : {};
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/compact"),
+    postJsonInit(token, body),
+  );
+  return expectRecord<CommandReceipt>(payload, "compact thread");
+}
+
+export async function cancelUsageLimitRecovery(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+): Promise<CancelUsageLimitRecoveryResponse> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/usage-limit-recovery/cancel"),
+    postJsonInit(token, {}),
+  );
+  return expectRecord<CancelUsageLimitRecoveryResponse>(payload, "cancel usage-limit recovery");
+}
+
+export async function retryUsageLimitRecoveryNow(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+): Promise<CommandReceipt> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, "/usage-limit-recovery/retry-now"),
+    postJsonInit(token, {}),
+  );
+  return expectRecord<CommandReceipt>(payload, "retry usage-limit recovery now");
+}
+
 export async function forkThread(
   baseUrl: string,
   token: string,
