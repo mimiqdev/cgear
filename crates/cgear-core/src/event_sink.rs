@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -6,11 +7,11 @@ use cgear_contracts::{
     AggregateKind, CommandId, CommandReceipt, CommandReceiptStatus, EffectLane, IsoDateTime,
     OrchestrationEvent, OutboxEffect, ShellStreamMessage, ThreadId, ThreadStreamMessage,
 };
-use rusqlite::Transaction;
+use rusqlite::{Connection, Transaction};
 use tokio::sync::{Notify, broadcast};
 use uuid::Uuid;
 
-use crate::persistence::Database;
+use crate::persistence::{Database, ReadPool};
 use crate::projection::{
     DEFAULT_EVENT_RETENTION, NotificationMailboxEntry, ProjectionStore, StoredEvent,
     shell_message_from_event, thread_message_from_event,
@@ -168,14 +169,24 @@ impl Default for StreamHub {
 #[derive(Clone)]
 pub struct EventSink {
     db: Arc<Mutex<Database>>,
+    read_pool: ReadPool,
+    latest_seq: Arc<AtomicU64>,
     hub: Arc<StreamHub>,
     event_retention: i64,
 }
 
 impl EventSink {
     pub fn new(db: Arc<Mutex<Database>>, hub: Arc<StreamHub>) -> Self {
+        let (read_pool, initial_seq) = {
+            let guard = db.lock().expect("database mutex poisoned");
+            let pool = guard.read_pool();
+            let seq = ProjectionStore::latest_seq(guard.connection()).unwrap_or(0);
+            (pool, seq)
+        };
         Self {
             db,
+            read_pool,
+            latest_seq: Arc::new(AtomicU64::new(initial_seq)),
             hub,
             event_retention: DEFAULT_EVENT_RETENTION,
         }
@@ -188,6 +199,17 @@ impl EventSink {
 
     pub fn db(&self) -> &Arc<Mutex<Database>> {
         &self.db
+    }
+
+    pub fn read_pool(&self) -> &ReadPool {
+        &self.read_pool
+    }
+
+    pub fn with_read_connection<T, F>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&Connection) -> Result<T>,
+    {
+        self.read_pool.with_connection(&self.db, f)
     }
 
     pub fn hub(&self) -> &Arc<StreamHub> {
@@ -225,7 +247,7 @@ impl EventSink {
 
         let (outcome, lanes_to_wake) = {
             let mut db = self.db.lock().expect("database mutex poisoned");
-            db.transaction(|tx| -> Result<(CommitOutcome, Vec<EffectLane>)> {
+            let res = db.transaction(|tx| -> Result<(CommitOutcome, Vec<EffectLane>)> {
                 if let Some(existing) = ProjectionStore::get_command_receipt(tx, command_id)? {
                     verify_existing(tx, &existing)?;
                     return Ok((
@@ -260,7 +282,7 @@ impl EventSink {
                                 lanes.push(lane);
                             }
                         }
-                        if !stored_events.is_empty() {
+                        if !stored_events.is_empty() && last_seq as i64 > retention {
                             ProjectionStore::prune_old_events(tx, retention, &now)?;
                         }
                         let receipt = CommandReceipt {
@@ -319,7 +341,11 @@ impl EventSink {
                         Vec::new(),
                     )),
                 }
-            })?
+            })?;
+            if let Some(last) = res.0.stored_events.last() {
+                self.latest_seq.fetch_max(last.seq, Ordering::Release);
+            }
+            res
         };
 
         // Publish and wake strictly after commit and mutex release.
@@ -357,7 +383,7 @@ impl EventSink {
 
         let (stored_events, lanes_to_wake) = {
             let mut db = self.db.lock().expect("database mutex poisoned");
-            db.transaction(|tx| -> Result<(Vec<StoredEvent>, Vec<EffectLane>)> {
+            let res = db.transaction(|tx| -> Result<(Vec<StoredEvent>, Vec<EffectLane>)> {
                 let write = build(tx)?;
                 if write.events.is_empty()
                     && write.effects.is_empty()
@@ -397,11 +423,15 @@ impl EventSink {
                         lanes.push(lane);
                     }
                 }
-                if !stored.is_empty() {
+                if !stored.is_empty() && last_seq as i64 > retention {
                     ProjectionStore::prune_old_events(tx, retention, &now)?;
                 }
                 Ok((stored, lanes))
-            })?
+            })?;
+            if let Some(last) = res.0.last() {
+                self.latest_seq.fetch_max(last.seq, Ordering::Release);
+            }
+            res
         };
 
         if !stored_events.is_empty() {
@@ -414,7 +444,7 @@ impl EventSink {
     }
 
     /// Broadcasts an ephemeral streaming chunk (e.g. token delta) without persisting
-    /// to the `events` table.
+    /// to the `events` table or acquiring the SQLite writer lock.
     pub fn emit_ephemeral_delta(
         &self,
         thread_id: &ThreadId,
@@ -423,10 +453,7 @@ impl EventSink {
         delta: String,
         is_reasoning: bool,
     ) {
-        let seq = {
-            let db = self.db.lock().expect("database mutex poisoned");
-            ProjectionStore::latest_seq(db.connection()).unwrap_or(0)
-        };
+        let seq = self.latest_seq.load(Ordering::Acquire);
         self.hub.publish_thread(
             thread_id,
             ThreadStreamMessage::TextDelta {
@@ -469,7 +496,11 @@ fn append_and_apply(
     now: &IsoDateTime,
 ) -> Result<(Vec<StoredEvent>, u64)> {
     let mut stored = Vec::with_capacity(events.len());
-    let mut last_seq = ProjectionStore::latest_seq(tx)?;
+    let mut last_seq = if events.is_empty() {
+        ProjectionStore::latest_seq(tx)?
+    } else {
+        0
+    };
     for pending in events {
         let event_id = format!("evt_{}", Uuid::new_v4());
         let saved = ProjectionStore::append_event(
