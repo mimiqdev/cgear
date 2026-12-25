@@ -789,6 +789,19 @@ impl ProviderRegistry {
         let _ = self.probe_missing_concurrently(misses).await;
     }
 
+    /// Returns a non-blocking snapshot of registered provider descriptors.
+    /// Enabled providers whose initial probe has not completed yet are reported
+    /// with `ProviderStatus::Starting` and an empty model list.
+    pub fn snapshot_descriptors(&self) -> Vec<ProviderInstanceDescriptor> {
+        let map = self.providers.read().expect("providers lock poisoned");
+        map.values()
+            .map(|entry| {
+                cached_or_disabled_descriptor(entry)
+                    .unwrap_or_else(|| starting_descriptor(&entry.provider))
+            })
+            .collect()
+    }
+
     pub async fn list_descriptors(&self) -> Vec<ProviderInstanceDescriptor> {
         let mut out = Vec::new();
         let mut misses = Vec::new();
@@ -973,6 +986,18 @@ fn disabled_descriptor(entry: &RegisteredProvider) -> ProviderInstanceDescriptor
         status: ProviderStatus::Unavailable {
             reason: "disabled".to_owned(),
         },
+        capabilities: entry.adapter.capabilities(),
+        models: Vec::new(),
+    }
+}
+
+fn starting_descriptor(entry: &RegisteredProvider) -> ProviderInstanceDescriptor {
+    ProviderInstanceDescriptor {
+        instance_id: entry.adapter.instance_id().clone(),
+        driver: entry.adapter.driver(),
+        display_name: entry.display_name.clone(),
+        enabled: entry.enabled,
+        status: ProviderStatus::Starting,
         capabilities: entry.adapter.capabilities(),
         models: Vec::new(),
     }

@@ -1495,3 +1495,242 @@ async fn direct_ip_http_ws_mcp_and_revocation_end_to_end() {
     let _ = server.await;
     worker.shutdown().await;
 }
+
+struct GatedProviderAdapter {
+    instance_id: ProviderInstanceId,
+    started: std::sync::Arc<tokio::sync::Notify>,
+    release: std::sync::Arc<tokio::sync::Notify>,
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl cgear_contracts::ProviderAdapter for GatedProviderAdapter {
+    fn driver(&self) -> cgear_contracts::ProviderDriverKind {
+        cgear_contracts::ProviderDriverKind::Pi
+    }
+
+    fn instance_id(&self) -> &ProviderInstanceId {
+        &self.instance_id
+    }
+
+    fn capabilities(&self) -> cgear_contracts::ProviderCapabilities {
+        cgear_contracts::ProviderCapabilities {
+            sessions: cgear_contracts::ProviderSessionCapabilities {
+                supports_model_switch_in_session: true,
+                supports_runtime_mode_switch_in_session: true,
+                can_resume_after_restart: true,
+            },
+            turns: cgear_contracts::ProviderTurnCapabilities {
+                supports_interrupt: true,
+                supports_active_steering: true,
+                supports_queued_messages: true,
+                emits_turn_started: true,
+                emits_turn_completed: true,
+            },
+            streaming: cgear_contracts::ProviderStreamingCapabilities {
+                streams_assistant_text: true,
+                streams_reasoning: true,
+                streams_tool_output: true,
+            },
+            tools: cgear_contracts::ProviderToolCapabilities {
+                emits_tool_started: true,
+                emits_tool_completed: true,
+                supports_mcp_tools: true,
+            },
+            approvals: cgear_contracts::ProviderApprovalCapabilities {
+                supports_command_approval: false,
+                supports_file_change_approval: false,
+                supports_structured_questions: false,
+            },
+            runtime_policy_enforcement: cgear_contracts::RuntimePolicyEnforcement::Native,
+        }
+    }
+
+    async fn list_models(
+        &self,
+    ) -> Result<Vec<cgear_contracts::ProviderModelInfo>, cgear_contracts::ProviderAdapterError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.started.notify_waiters();
+        self.release.notified().await;
+        Ok(vec![cgear_contracts::ProviderModelInfo {
+            id: "m1".to_owned(),
+            label: Some("Model 1".to_owned()),
+            description: None,
+            options: Vec::new(),
+            context_window: None,
+            is_default: Some(true),
+        }])
+    }
+
+    async fn open_session(
+        &self,
+        _input: cgear_contracts::ProviderOpenSessionInput,
+        _events: tokio::sync::mpsc::UnboundedSender<cgear_contracts::ProviderEvent>,
+    ) -> Result<String, cgear_contracts::ProviderAdapterError> {
+        unimplemented!()
+    }
+
+    async fn start_turn(
+        &self,
+        _input: cgear_contracts::ProviderStartTurnInput,
+    ) -> Result<(), cgear_contracts::ProviderAdapterError> {
+        unimplemented!()
+    }
+
+    async fn steer_turn(
+        &self,
+        _input: cgear_contracts::ProviderSteerTurnInput,
+    ) -> Result<(), cgear_contracts::ProviderAdapterError> {
+        unimplemented!()
+    }
+
+    async fn interrupt_turn(
+        &self,
+        _input: cgear_contracts::ProviderInterruptTurnInput,
+    ) -> Result<(), cgear_contracts::ProviderAdapterError> {
+        unimplemented!()
+    }
+
+    async fn respond_to_request(
+        &self,
+        _input: cgear_contracts::ProviderRespondRequestInput,
+    ) -> Result<(), cgear_contracts::ProviderAdapterError> {
+        unimplemented!()
+    }
+
+    async fn close_session(
+        &self,
+        _session_id: &SessionId,
+    ) -> Result<(), cgear_contracts::ProviderAdapterError> {
+        unimplemented!()
+    }
+}
+
+#[tokio::test]
+async fn environment_and_pairing_do_not_block_on_inflight_provider_probe() {
+    let dir = TempDir::new("env-nonblocking");
+    let db = Database::open(&dir.path().join("cgear.db")).expect("open db");
+    let orchestrator = Orchestrator::new(
+        db,
+        OrchestratorConfig {
+            host_max_runtime_mode: RuntimeMode::FullAccess,
+            display_name: "Fast Start Env".to_owned(),
+            ..Default::default()
+        },
+    );
+    let _meta = orchestrator.get_or_init_environment_meta().expect("init meta");
+
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let adapter = std::sync::Arc::new(GatedProviderAdapter {
+        instance_id: ProviderInstanceId::new("gated"),
+        started: started.clone(),
+        release: release.clone(),
+        calls: calls.clone(),
+    });
+    let registry = ProviderRegistry::new();
+    registry.register(adapter, "Gated", true);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let addr = listener.local_addr().expect("local addr");
+    let state = AppState::new(orchestrator.clone(), registry.clone(), addr);
+    let server = tokio::spawn(start_server(listener, state));
+
+    let warm_registry = registry.clone();
+    let warm = tokio::spawn(async move { warm_registry.warm_descriptors().await });
+    started.notified().await;
+
+    // GET /api/environment must return immediately with Starting status while probe is blocked.
+    let (status, body) = tokio::time::timeout(
+        Duration::from_millis(500),
+        http_request(addr, "GET", "/api/environment", None, None),
+    )
+    .await
+    .expect("GET /api/environment must not block on provider probe");
+    assert_eq!(status, 200, "GET /api/environment failed: {body}");
+    let env: Value = serde_json::from_str(&body).expect("env json");
+    let gated = env["providers"]
+        .as_array()
+        .expect("providers array")
+        .iter()
+        .find(|p| p["instanceId"] == "gated")
+        .expect("gated provider present");
+    assert_eq!(gated["status"]["type"], "starting");
+    assert_eq!(gated["models"].as_array().expect("models").len(), 0);
+
+    // POST /api/pairing/exchange must also return immediately without waiting for probe.
+    let invite = {
+        let mut guard = orchestrator.db().lock().expect("db lock");
+        create_invite(
+            &mut guard,
+            Some("fast-device".to_owned()),
+            default_scopes(),
+            RuntimeMode::Auto,
+            600,
+        )
+        .expect("create invite")
+    };
+    let (status, body) = tokio::time::timeout(
+        Duration::from_millis(500),
+        http_request(
+            addr,
+            "POST",
+            "/api/pairing/exchange",
+            None,
+            Some(&json!({
+                "code": invite.code,
+                "deviceLabel": "fast-device",
+                "deviceOs": "linux",
+                "deviceType": "desktop"
+            })),
+        ),
+    )
+    .await
+    .expect("POST /api/pairing/exchange must not block on provider probe");
+    assert_eq!(status, 200, "pairing failed: {body}");
+    let token = serde_json::from_str::<Value>(&body).expect("pairing json")["accessToken"]
+        .as_str()
+        .expect("token")
+        .to_owned();
+
+    // GET /api/providers awaits the in-flight probe (deduplicated) and returns Ready + models.
+    let providers_req = {
+        let token = token.clone();
+        tokio::spawn(async move { http_request(addr, "GET", "/api/providers", Some(&token), None).await })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    release.notify_waiters();
+
+    let (status, body) = providers_req.await.expect("providers task");
+    assert_eq!(status, 200, "GET /api/providers failed: {body}");
+    let providers: Value = serde_json::from_str(&body).expect("providers json");
+    let gated = providers
+        .as_array()
+        .expect("providers array")
+        .iter()
+        .find(|p| p["instanceId"] == "gated")
+        .expect("gated provider");
+    assert_eq!(gated["status"]["type"], "ready");
+    assert_eq!(gated["models"][0]["id"], "m1");
+    warm.await.expect("warm task");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Subsequent GET /api/environment now reflects the cached Ready descriptor and model catalog.
+    let (status, body) = http_request(addr, "GET", "/api/environment", None, None).await;
+    assert_eq!(status, 200, "{body}");
+    let env: Value = serde_json::from_str(&body).expect("env json");
+    let gated = env["providers"]
+        .as_array()
+        .expect("providers array")
+        .iter()
+        .find(|p| p["instanceId"] == "gated")
+        .expect("gated provider");
+    assert_eq!(gated["status"]["type"], "ready");
+    assert_eq!(gated["models"][0]["id"], "m1");
+
+    server.abort();
+    let _ = server.await;
+}
