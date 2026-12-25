@@ -2912,44 +2912,50 @@ export function Timeline(props: TimelineProps) {
         </View>
       </If>
 
-      <AttachmentPreviewDialog
-        open={previewMedia() !== null}
-        items={previewMedia() !== null ? [previewMedia()!] : []}
-        initialIndex={0}
-        registry={props.registry}
-        onReadFile={readWorkspaceFile}
-        onOpenFile={props.onOpenFile}
-        onClose={() => previewMedia.set(null)}
-      />
+      <If when={previewMedia() !== null}>
+        <AttachmentPreviewDialog
+          open={previewMedia() !== null}
+          items={previewMedia() !== null ? [previewMedia()!] : []}
+          initialIndex={0}
+          registry={props.registry}
+          onReadFile={readWorkspaceFile}
+          onOpenFile={props.onOpenFile}
+          onClose={() => previewMedia.set(null)}
+        />
+      </If>
 
-      <FileQuickPreviewDialog
-        target={quickPreviewFile()}
-        workspaceRoot={workspaceRoot()}
-        projectTitle={projectTitle()}
-        readFile={readWorkspaceFile}
-        onClose={() => quickPreviewFile.set(null)}
-        onOpenInPanel={(path, line) => props.onOpenFile?.(path, line)}
-        onQuoteFile={
-          props.onQuoteText !== undefined
-            ? (quote) => {
-                const rangeLabel =
-                  quote.endLine > quote.startLine
-                    ? `${quote.path}:${quote.startLine}-${quote.endLine}`
-                    : `${quote.path}:${quote.startLine}`;
-                props.onQuoteText?.({
-                  author: rangeLabel,
-                  text: quote.text,
-                });
-              }
-            : undefined
-        }
-      />
+      <If when={quickPreviewFile() !== null}>
+        <FileQuickPreviewDialog
+          target={quickPreviewFile()}
+          workspaceRoot={workspaceRoot()}
+          projectTitle={projectTitle()}
+          readFile={readWorkspaceFile}
+          onClose={() => quickPreviewFile.set(null)}
+          onOpenInPanel={(path, line) => props.onOpenFile?.(path, line)}
+          onQuoteFile={
+            props.onQuoteText !== undefined
+              ? (quote) => {
+                  const rangeLabel =
+                    quote.endLine > quote.startLine
+                      ? `${quote.path}:${quote.startLine}-${quote.endLine}`
+                      : `${quote.path}:${quote.startLine}`;
+                  props.onQuoteText?.({
+                    author: rangeLabel,
+                    text: quote.text,
+                  });
+                }
+              : undefined
+          }
+        />
+      </If>
 
-      <HtmlPreviewDialog
-        request={htmlPreview()}
-        onClose={() => htmlPreview.set(null)}
-        onCopyText={writeTextToBrowserClipboard}
-      />
+      <If when={htmlPreview() !== null}>
+        <HtmlPreviewDialog
+          request={htmlPreview()}
+          onClose={() => htmlPreview.set(null)}
+          onCopyText={writeTextToBrowserClipboard}
+        />
+      </If>
     </View>
   );
 }
@@ -3643,6 +3649,8 @@ function UserMessageRow(props: {
       testID={`timeline-user-message-${props.item().id}`}
       onMouseEnter={() => hovered.set(true)}
       onMouseLeave={() => hovered.set(false)}
+      onFocusIn={() => hovered.set(true)}
+      onFocusOut={() => hovered.set(false)}
     >
       <Message align="end">
         <MessageContent class="gap-1">
@@ -3724,13 +3732,8 @@ function UserMessageRow(props: {
               onPreviewAttachment={props.onPreviewAttachment}
             />
           </If>
-          <MessageFooter
-            class={
-              hovered()
-                ? "gap-1 px-0.5 opacity-100 transition-opacity"
-                : "gap-1 px-0.5 opacity-0 transition-opacity"
-            }
-          >
+          <MessageFooter class="min-h-6 gap-1 px-0.5">
+            <If when={hovered()}>
             <If when={timestampText() !== ""}>
               <Text class="pr-0.5 text-[11px] font-normal text-muted-foreground">
                 {timestampText()}
@@ -3801,6 +3804,7 @@ function UserMessageRow(props: {
             >
               <TooltipContent text="Copy message" />
             </Tooltip>
+            </If>
           </MessageFooter>
         </MessageContent>
       </Message>
@@ -3975,6 +3979,8 @@ function AssistantMessageRow(props: {
       class="min-w-0 px-1 py-0.5"
       onMouseEnter={() => hovered.set(true)}
       onMouseLeave={() => hovered.set(false)}
+      onFocusIn={() => hovered.set(true)}
+      onFocusOut={() => hovered.set(false)}
     >
       <Message align="start">
         <MessageContent class="gap-1">
@@ -4087,13 +4093,8 @@ function AssistantMessageRow(props: {
             </BubbleContent>
           </Bubble>
           <If when={!streaming()}>
-            <MessageFooter
-              class={
-                props.isLatest() || hovered()
-                  ? "gap-1 pt-0.5 opacity-100 transition-opacity"
-                  : "gap-1 pt-0.5 opacity-0 transition-opacity"
-              }
-            >
+            <MessageFooter class="min-h-6 gap-1 pt-0.5">
+              <If when={props.isLatest() || hovered()}>
               <Tooltip
                 side="top"
                 delayDuration={400}
@@ -4177,6 +4178,7 @@ function AssistantMessageRow(props: {
                     }
                   />
                 )}
+              </If>
               </If>
             </MessageFooter>
           </If>

@@ -2190,71 +2190,79 @@ export function Workspace(props: WorkspaceProps) {
         </View>
       </If>
 
-      <PairingDialog
-        registry={registry}
-        open={pairingOpen()}
-        onOpenChange={(open) => pairingOpen.set(open)}
-      />
-      <HandoffDialog
-        registry={registry}
-        open={handoffOpen()}
-        onOpenChange={(open) => handoffOpen.set(open)}
-      />
-      <CommandPalette
-        keybindings={activeKeybindings}
-        onOpenSettingsTarget={(target) => {
-          if (target.environmentId !== registry.activeEnvironmentId()) return;
-          closeOverlaysForDialog();
-          settingsInitialSection.set(target.section);
-          settingsInitialProjectId.set(target.projectId ?? null);
-          settingsInitialTarget.set(target.targetId);
-          settingsOpen.set(true);
-        }}
-        registry={registry}
-        open={commandPaletteOpen()}
-        onOpenChange={(open) => commandPaletteOpen.set(open)}
-        onOpenPairing={openPairingDialog}
-        onToggleInspector={toggleInspector}
-        onOpenSettings={openGeneralSettings}
-        onOpenPage={(page) => activeMainPage.set(page)}
-        onOpenAddProject={openAddProject}
-        onCreateScratchProject={createScratchProject}
-        onSelectSearchHit={(envId, projectId, threadId, itemId) => {
-          activeMainPage.set("chat");
-          const targetShell = findThreadShell(envId, threadId);
-          if (targetShell !== null && targetShell.sideChat === true && targetShell.lineage.parentThreadId) {
-            openThreadWithSideChatRoute(envId, threadId, itemId);
-            return;
-          }
-          registry.selectEnvironmentProjectThread(envId, projectId, threadId);
-          requestedItemId.set(itemId);
-        }}
-      />
-      <SettingsDialog
-        notifications={notifications}
-        initialTarget={settingsInitialTarget()}
-        keybindings={activeKeybindings}
-        vimMode={activeVimMode}
-        registry={registry}
-        localBackendManager={props.localBackendManager}
-        updater={updater}
-        open={settingsOpen()}
-        initialSection={settingsInitialSection()}
-        initialProjectId={settingsInitialProjectId()}
-        onOpenAddProject={openAddProject}
-        onOpenChange={(open) => {
-          settingsOpen.set(open);
-          if (!open) {
-            settingsInitialTarget.set(undefined);
-            settingsInitialSection.set(undefined);
-            settingsInitialProjectId.set(null);
-          }
-        }}
-        onOpenPairing={() => {
-          settingsOpen.set(false);
-          openPairingDialog();
-        }}
-      />
+      <If when={pairingOpen()}>
+        <PairingDialog
+          registry={registry}
+          open={pairingOpen()}
+          onOpenChange={(open) => pairingOpen.set(open)}
+        />
+      </If>
+      <If when={handoffOpen()}>
+        <HandoffDialog
+          registry={registry}
+          open={handoffOpen()}
+          onOpenChange={(open) => handoffOpen.set(open)}
+        />
+      </If>
+      <If when={commandPaletteOpen()}>
+        <CommandPalette
+          keybindings={activeKeybindings}
+          onOpenSettingsTarget={(target) => {
+            if (target.environmentId !== registry.activeEnvironmentId()) return;
+            closeOverlaysForDialog();
+            settingsInitialSection.set(target.section);
+            settingsInitialProjectId.set(target.projectId ?? null);
+            settingsInitialTarget.set(target.targetId);
+            settingsOpen.set(true);
+          }}
+          registry={registry}
+          open={commandPaletteOpen()}
+          onOpenChange={(open) => commandPaletteOpen.set(open)}
+          onOpenPairing={openPairingDialog}
+          onToggleInspector={toggleInspector}
+          onOpenSettings={openGeneralSettings}
+          onOpenPage={(page) => activeMainPage.set(page)}
+          onOpenAddProject={openAddProject}
+          onCreateScratchProject={createScratchProject}
+          onSelectSearchHit={(envId, projectId, threadId, itemId) => {
+            activeMainPage.set("chat");
+            const targetShell = findThreadShell(envId, threadId);
+            if (targetShell !== null && targetShell.sideChat === true && targetShell.lineage.parentThreadId) {
+              openThreadWithSideChatRoute(envId, threadId, itemId);
+              return;
+            }
+            registry.selectEnvironmentProjectThread(envId, projectId, threadId);
+            requestedItemId.set(itemId);
+          }}
+        />
+      </If>
+      <If when={settingsOpen()}>
+        <SettingsDialog
+          notifications={notifications}
+          initialTarget={settingsInitialTarget()}
+          keybindings={activeKeybindings}
+          vimMode={activeVimMode}
+          registry={registry}
+          localBackendManager={props.localBackendManager}
+          updater={updater}
+          open={settingsOpen()}
+          initialSection={settingsInitialSection()}
+          initialProjectId={settingsInitialProjectId()}
+          onOpenAddProject={openAddProject}
+          onOpenChange={(open) => {
+            settingsOpen.set(open);
+            if (!open) {
+              settingsInitialTarget.set(undefined);
+              settingsInitialSection.set(undefined);
+              settingsInitialProjectId.set(null);
+            }
+          }}
+          onOpenPairing={() => {
+            settingsOpen.set(false);
+            openPairingDialog();
+          }}
+        />
+      </If>
       <VimModeOverlay vimMode={activeVimMode} />
     </View>
   );

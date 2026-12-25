@@ -3794,85 +3794,95 @@ export function Sidebar(props: SidebarProps) {
         <HostPressureIndicator registry={props.registry} />
       </View>
 
-      <AddProjectDialog
-        registry={props.registry}
-        environmentId={addProjectEnvId()}
-        initialMode={addProjectInitialMode()}
-        onClose={() => addProjectEnvId.set(null)}
-        onProjectSelected={clearIncompatibleScope}
-        onRestoreFocus={() => lastAddProjectTrigger?.focus()}
-      />
-      <DeleteProjectDialog
-        registry={props.registry}
-        target={deleteProjectTarget()}
-        onClose={() => deleteProjectTarget.set(null)}
-        onDeleted={(envId, projectId) => {
-          if (
-            scopedProjectTarget()?.environmentId === envId &&
-            scopedProjectTarget()?.projectId === projectId
-          ) {
-            scopedProjectTarget.set(null);
+      <If when={addProjectEnvId() !== null}>
+        <AddProjectDialog
+          registry={props.registry}
+          environmentId={addProjectEnvId()}
+          initialMode={addProjectInitialMode()}
+          onClose={() => addProjectEnvId.set(null)}
+          onProjectSelected={clearIncompatibleScope}
+          onRestoreFocus={() => lastAddProjectTrigger?.focus()}
+        />
+      </If>
+      <If when={deleteProjectTarget() !== null}>
+        <DeleteProjectDialog
+          registry={props.registry}
+          target={deleteProjectTarget()}
+          onClose={() => deleteProjectTarget.set(null)}
+          onDeleted={(envId, projectId) => {
+            if (
+              scopedProjectTarget()?.environmentId === envId &&
+              scopedProjectTarget()?.projectId === projectId
+            ) {
+              scopedProjectTarget.set(null);
+            }
+            if (
+              props.registry.activeEnvironmentId() === envId &&
+              props.registry.activeProjectId() === projectId
+            ) {
+              props.registry.selectEnvironmentProjectThread(envId, null, null);
+            }
+          }}
+        />
+      </If>
+      <If when={deleteThreadsTarget() !== null}>
+        <DeleteThreadsDialog
+          targets={deleteThreadsTarget()}
+          busy={bulkProgress() !== null}
+          onClose={() => deleteThreadsTarget.set(null)}
+          onConfirm={(snapshot) => {
+            deleteThreadsTarget.set(null);
+            void executeBulkAction(
+              "delete",
+              snapshot.map((item) => item.key),
+            );
+          }}
+        />
+      </If>
+      <If when={snoozeDialogTarget() !== null}>
+        <CustomSnoozeDialog
+          open={snoozeDialogTarget() !== null}
+          initialView={snoozeDialogTarget()?.initialView ?? "presets"}
+          targetCount={snoozeDialogTarget()?.entries.length ?? 0}
+          targetLabel={
+            snoozeDialogTarget() === null
+              ? ""
+              : snoozeDialogTarget()!.entries.length === 1
+                ? `${snoozeDialogTarget()!.entries[0]!.thread.title} · ${snoozeDialogTarget()!.entries[0]!.environmentName}`
+                : `${snoozeDialogTarget()!.entries.length} selected threads`
           }
-          if (
-            props.registry.activeEnvironmentId() === envId &&
-            props.registry.activeProjectId() === projectId
-          ) {
-            props.registry.selectEnvironmentProjectThread(envId, null, null);
-          }
-        }}
-      />
-      <DeleteThreadsDialog
-        targets={deleteThreadsTarget()}
-        busy={bulkProgress() !== null}
-        onClose={() => deleteThreadsTarget.set(null)}
-        onConfirm={(snapshot) => {
-          deleteThreadsTarget.set(null);
-          void executeBulkAction(
-            "delete",
-            snapshot.map((item) => item.key),
-          );
-        }}
-      />
-      <CustomSnoozeDialog
-        open={snoozeDialogTarget() !== null}
-        initialView={snoozeDialogTarget()?.initialView ?? "presets"}
-        targetCount={snoozeDialogTarget()?.entries.length ?? 0}
-        targetLabel={
-          snoozeDialogTarget() === null
-            ? ""
-            : snoozeDialogTarget()!.entries.length === 1
-              ? `${snoozeDialogTarget()!.entries[0]!.thread.title} · ${snoozeDialogTarget()!.entries[0]!.environmentName}`
-              : `${snoozeDialogTarget()!.entries.length} selected threads`
-        }
-        currentSnoozedUntil={snoozeDialogTarget()?.currentSnoozedUntil ?? null}
-        nowMs={snoozeNowMs()}
-        onClose={() => snoozeDialogTarget.set(null)}
-        onSelectSnooze={(snoozedUntil) => {
-          const target = snoozeDialogTarget();
-          if (target !== null) {
-            void applyServerSnooze(target.entries, snoozedUntil);
-          }
-        }}
-        onUnsnooze={
-          snoozeDialogTarget()?.currentSnoozedUntil !== null &&
-          snoozeDialogTarget()?.entries.length === 1
-            ? () => {
-                const target = snoozeDialogTarget();
-                if (target !== null && target.entries.length === 1) {
-                  unsnoozeLocalKeys([target.entries[0]!.key]);
+          currentSnoozedUntil={snoozeDialogTarget()?.currentSnoozedUntil ?? null}
+          nowMs={snoozeNowMs()}
+          onClose={() => snoozeDialogTarget.set(null)}
+          onSelectSnooze={(snoozedUntil) => {
+            const target = snoozeDialogTarget();
+            if (target !== null) {
+              void applyServerSnooze(target.entries, snoozedUntil);
+            }
+          }}
+          onUnsnooze={
+            snoozeDialogTarget()?.currentSnoozedUntil !== null &&
+            snoozeDialogTarget()?.entries.length === 1
+              ? () => {
+                  const target = snoozeDialogTarget();
+                  if (target !== null && target.entries.length === 1) {
+                    unsnoozeLocalKeys([target.entries[0]!.key]);
+                  }
                 }
-              }
-            : undefined
-        }
-        onRestoreFocus={restoreFocusAfterSnoozeDialog}
-      />
-      <ThreadGroupDialog
-        registry={props.registry}
-        request={threadGroupDialogTarget()}
-        existingGroups={existingThreadGroups()}
-        allMembersForGroup={allMembersForThreadGroup}
-        onClose={() => threadGroupDialogTarget.set(null)}
-      />
+              : undefined
+          }
+          onRestoreFocus={restoreFocusAfterSnoozeDialog}
+        />
+      </If>
+      <If when={threadGroupDialogTarget() !== null}>
+        <ThreadGroupDialog
+          registry={props.registry}
+          request={threadGroupDialogTarget()}
+          existingGroups={existingThreadGroups()}
+          allMembersForGroup={allMembersForThreadGroup}
+          onClose={() => threadGroupDialogTarget.set(null)}
+        />
+      </If>
     </View>
   );
 }
@@ -5010,16 +5020,13 @@ function ThreadRow(props: ThreadRowProps) {
             </If>
           </View>
 
-          <If when={!inSelectionMode()}>
+          <If when={!inSelectionMode() && showQuickActions()}>
             <View
-              class="absolute inset-y-0 right-0 flex-row items-center gap-0.5 rounded-md pl-1 transition-opacity"
+              class="absolute inset-y-0 right-0 flex-row items-center gap-0.5 rounded-md pl-1"
               classList={{
-                "opacity-100": showQuickActions(),
-                "opacity-0": !showQuickActions(),
                 "bg-sidebar-accent": active(),
-                "bg-sidebar-accent/95": !active() && showQuickActions(),
+                "bg-sidebar-accent/95": !active(),
               }}
-              style={{ pointerEvents: showQuickActions() ? "auto" : "none" }}
             >
               <If when={isSnoozed()}>
                 <UiTooltip
