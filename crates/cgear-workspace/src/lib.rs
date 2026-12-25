@@ -19,6 +19,7 @@ pub use cgear_contracts::{
 };
 
 pub mod checkpoint;
+pub mod clone;
 mod commit_selection;
 mod feature_branch;
 pub mod filesystem;

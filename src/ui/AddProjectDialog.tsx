@@ -44,13 +44,27 @@ import {
   type ConnectionState,
   type SavedEnvironment,
 } from "../runtime";
+import {
+  inferCloneRepoName,
+  validateCloneBranchName,
+  validateCloneDestinationPath,
+  validateGitCloneUrl,
+} from "./addProjectClone";
 import { UiIcon } from "./icons";
 import { connectionMeta, describeError, formatHostPort } from "./logic";
+
+export {
+  inferCloneRepoName,
+  validateCloneBranchName,
+  validateCloneDestinationName,
+  validateCloneDestinationPath,
+  validateGitCloneUrl,
+} from "./addProjectClone";
 
 const SHADCN_INPUT_CLASS =
   "shrink h-9 w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs transition outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30";
 
-export type AddProjectEntryMode = "path" | "existing" | "scratch";
+export type AddProjectEntryMode = "path" | "existing" | "clone" | "scratch";
 
 export interface AddProjectDialogProps {
   registry: ClientRegistry;
@@ -328,6 +342,12 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
   const title = signal("");
   const workspaceRoot = signal("");
   const scratchName = signal("");
+  const cloneUrl = signal("");
+  const cloneName = signal("");
+  const cloneBranch = signal("");
+  const cloneDestination = signal("");
+  const cloneBusy = signal(false);
+  const cloneError = signal<string | null>(null);
   const existingQuery = signal("");
   const existingHighlight = signal(0);
   const busy = signal(false);
@@ -344,6 +364,7 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
   let lastPropEnvId: EnvironmentId | null = null;
   let pendingAttempt: PendingCreateAttempt | null = null;
   let pathInputRef: InputRef | null = null;
+  let cloneUrlRef: InputRef | null = null;
   let existingSearchRef: InputRef | null = null;
   let scratchNameRef: InputRef | null = null;
   let focusTimer: ReturnType<typeof setTimeout> | null = null;
@@ -437,8 +458,12 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
     }
   });
 
+  const inferredCloneName = computed(() => inferCloneRepoName(cloneUrl()));
+  const anyBusy = computed(() => busy() || scratchBusy() || cloneBusy());
+
   const focusActiveTabInput = (nextMode: AddProjectEntryMode = mode()) => {
     if (nextMode === "existing") scheduleFocus(() => existingSearchRef);
+    else if (nextMode === "clone") scheduleFocus(() => cloneUrlRef);
     else if (nextMode === "scratch") scheduleFocus(() => scratchNameRef);
     else scheduleFocus(() => pathInputRef);
   };
@@ -457,6 +482,7 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
     pendingAttempt = null;
     selectedEnvId.set(nextEnvId);
     error.set(null);
+    cloneError.set(null);
     scratchError.set(null);
     resetBrowseState();
   };
@@ -470,8 +496,10 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
     pendingAttempt = null;
     resetBrowseState();
     error.set(null);
+    cloneError.set(null);
     scratchError.set(null);
     busy.set(false);
+    cloneBusy.set(false);
     scratchBusy.set(false);
 
     if (incoming === null) {
@@ -484,6 +512,10 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
       mode.set(nextMode);
       title.set("");
       workspaceRoot.set("");
+      cloneUrl.set("");
+      cloneName.set("");
+      cloneBranch.set("");
+      cloneDestination.set("");
       scratchName.set("");
       existingQuery.set("");
       existingHighlight.set(0);
@@ -501,17 +533,61 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
   });
 
   const selectMode = (nextMode: AddProjectEntryMode) => {
-    if (busy() || scratchBusy()) return;
+    if (anyBusy()) return;
     mode.set(nextMode);
     focusActiveTabInput(nextMode);
   };
 
   const requestClose = () => {
-    if (busy() || scratchBusy()) return;
+    if (anyBusy()) return;
     props.onClose();
     const restore = props.onRestoreFocus;
     if (restore !== undefined) {
       queueMicrotask(() => restore());
+    }
+  };
+
+  const submitClone = async () => {
+    const envId = effectiveEnvId();
+    if (anyBusy() || envId === null) return;
+    const urlCheck = validateGitCloneUrl(cloneUrl());
+    if (!urlCheck.ok) {
+      cloneError.set(urlCheck.error);
+      scheduleFocus(() => cloneUrlRef);
+      return;
+    }
+    const branchErr = validateCloneBranchName(cloneBranch());
+    if (branchErr !== null) {
+      cloneError.set(branchErr);
+      return;
+    }
+    const destErr = validateCloneDestinationPath(cloneDestination());
+    if (destErr !== null) {
+      cloneError.set(destErr);
+      return;
+    }
+
+    const mySession = sessionGeneration;
+    cloneBusy.set(true);
+    cloneError.set(null);
+    try {
+      const nameValue = cloneName().trim();
+      const branchValue = cloneBranch().trim();
+      const destValue = cloneDestination().trim();
+      const result = await props.registry.cloneProject(envId, {
+        url: urlCheck.url,
+        ...(nameValue !== "" ? { name: nameValue } : {}),
+        ...(branchValue !== "" ? { branch: branchValue } : {}),
+        ...(destValue !== "" ? { destinationDir: destValue } : {}),
+      });
+      if (mySession !== sessionGeneration || !isOpen()) return;
+      toast.success(`Cloned project “${result.project.title}”.`);
+      openProject(envId, result.project.id);
+    } catch (err) {
+      if (mySession !== sessionGeneration || !isOpen()) return;
+      cloneError.set(describeError(err));
+    } finally {
+      if (mySession === sessionGeneration) cloneBusy.set(false);
     }
   };
 
@@ -689,13 +765,13 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
           <View class="shrink-0">
             <DialogHeader class="pr-8">
               <DialogTitle text="Add or open project" />
-              <DialogDescription text="Open an existing project, connect a folder path, or start a scratch workspace." />
+              <DialogDescription text="Open an existing project, connect a folder path, clone a Git URL, or start a scratch workspace." />
             </DialogHeader>
             <Button
               variant="ghost"
               size="icon-sm"
               icon="x"
-              disabled={busy() || scratchBusy()}
+              disabled={anyBusy()}
               accessibilityLabel="Close add project dialog"
               onPress={requestClose}
               testID="add-project-close"
@@ -761,7 +837,12 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
             orientation="horizontal"
             value={mode()}
             onValueChange={({ value }) => {
-              if (value === "path" || value === "existing" || value === "scratch") {
+              if (
+                value === "path" ||
+                value === "existing" ||
+                value === "clone" ||
+                value === "scratch"
+              ) {
                 selectMode(value);
               }
             }}
@@ -780,6 +861,13 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
                 icon="search"
                 label={`Existing (${existingItems().length})`}
                 testID="add-project-tab-existing"
+                class="flex-1"
+              />
+              <TabsTrigger
+                value="clone"
+                icon="git-branch"
+                label="Clone URL"
+                testID="add-project-tab-clone"
                 class="flex-1"
               />
               <TabsTrigger
@@ -1175,6 +1263,113 @@ export function AddProjectDialog(props: AddProjectDialogProps) {
                   label="Cancel"
                   onPress={requestClose}
                   testID="add-project-cancel"
+                />
+              </DialogFooter>
+            </View>
+          </If>
+
+          <If when={mode() === "clone"}>
+            <View class="flex-1 min-h-0 flex-col gap-3">
+              <FieldGroup class="gap-3 shrink-0">
+                <Field>
+                  <FieldLabel label="Git repository URL" />
+                  <RefInput
+                    ref={(el) => {
+                      cloneUrlRef = el;
+                    }}
+                    autoFocus={isOpen() && mode() === "clone"}
+                    testID="add-project-clone-url"
+                    accessibilityLabel="Git repository URL"
+                    value={cloneUrl()}
+                    onChange={({ value }) => {
+                      cloneUrl.set(value);
+                      cloneError.set(null);
+                    }}
+                    onSubmit={() => void submitClone()}
+                    placeholder="https://github.com/org/repo.git or git@github.com:org/repo.git"
+                    submitBehavior="submit"
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    class={`${SHADCN_INPUT_CLASS} font-mono`}
+                  />
+                </Field>
+                <View class="flex-row gap-3">
+                  <Field class="flex-1 min-w-0">
+                    <FieldLabel label="Project name (optional)" />
+                    <Input
+                      testID="add-project-clone-name"
+                      accessibilityLabel="Cloned project name"
+                      value={cloneName()}
+                      onChange={({ value }) => {
+                        cloneName.set(value);
+                        cloneError.set(null);
+                      }}
+                      onSubmit={() => void submitClone()}
+                      placeholder={inferredCloneName() || "Auto-inferred from URL"}
+                    />
+                  </Field>
+                  <Field class="flex-1 min-w-0">
+                    <FieldLabel label="Branch (optional)" />
+                    <Input
+                      testID="add-project-clone-branch"
+                      accessibilityLabel="Git branch to clone"
+                      value={cloneBranch()}
+                      onChange={({ value }) => {
+                        cloneBranch.set(value);
+                        cloneError.set(null);
+                      }}
+                      onSubmit={() => void submitClone()}
+                      placeholder="Default branch"
+                    />
+                  </Field>
+                </View>
+                <Field>
+                  <FieldLabel label="Destination directory (optional)" />
+                  <Input
+                    testID="add-project-clone-destination"
+                    accessibilityLabel="Clone destination directory"
+                    value={cloneDestination()}
+                    onChange={({ value }) => {
+                      cloneDestination.set(value);
+                      cloneError.set(null);
+                    }}
+                    onSubmit={() => void submitClone()}
+                    placeholder="Defaults to server projects directory"
+                    class="font-mono"
+                  />
+                  <FieldDescription label="Supports https://, http://, ssh://, file://, and git@host:owner/repo.git." />
+                </Field>
+              </FieldGroup>
+
+              <If when={cloneError() !== null}>
+                <View testID="add-project-clone-error" class="shrink-0">
+                  <Alert variant="destructive" icon="circle-alert" class="py-2.5">
+                    <AlertDescription description={cloneError()} class="text-xs" />
+                  </Alert>
+                </View>
+              </If>
+
+              <View class="flex-1" />
+
+              <DialogFooter class="shrink-0">
+                <Button
+                  variant="outline"
+                  label="Cancel"
+                  disabled={cloneBusy()}
+                  onPress={requestClose}
+                  testID="add-project-cancel"
+                />
+                <Button
+                  variant="default"
+                  label={cloneBusy() ? "Cloning…" : "Clone & add project"}
+                  disabled={
+                    cloneBusy() ||
+                    effectiveEnvId() === null ||
+                    cloneUrl().trim() === ""
+                  }
+                  leading={cloneBusy() ? <Spinner class="size-4" /> : undefined}
+                  onPress={() => void submitClone()}
+                  testID="add-project-clone-submit"
                 />
               </DialogFooter>
             </View>

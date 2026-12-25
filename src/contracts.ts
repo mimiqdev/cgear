@@ -1094,6 +1094,20 @@ export interface EnsureScratchProjectResponse {
   project: ProjectShell;
 }
 
+export interface CloneProjectRequest {
+  url: string;
+  destinationDir?: string;
+  name?: string;
+  branch?: string;
+}
+
+export interface CloneProjectResponse {
+  project: ProjectShell;
+  path: string;
+  remoteUrl: string;
+  branch?: string;
+}
+
 export interface CreateProjectFromThreadRequest {
   title?: string;
 }

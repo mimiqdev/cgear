@@ -12,8 +12,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use cgear_contracts::{
     AuthScope, CheckpointRecord, CheckpointRollbackSafety, CheckpointStatus, CiLogsResponse,
-    CiRerunResponse, CommandId, CommandReceiptStatus, CreateProjectFromThreadRequest,
-    CreateProjectFromThreadResponse, EnsureScratchProjectRequest, EnsureScratchProjectResponse,
+    CiRerunResponse, CloneProjectRequest, CloneProjectResponse, CommandId, CommandReceiptStatus,
+    CreateProjectFromThreadRequest, CreateProjectFromThreadResponse, EnsureScratchProjectRequest,
+    EnsureScratchProjectResponse,
     FileContent, FileContentSearchResult, FileEntry, FileEntrySearchResult, FileWriteRequest,
     FileWriteResult, FsBrowseResult, GitBranchesSnapshot, GitCommitRequest,
     GitCommitResult, GitCommitsSnapshot, GitDiffScope, GitOperationResult, GitRefKind,
@@ -1884,6 +1885,158 @@ pub(crate) async fn post_scratch_project(
         .map_err(|err| ApiError::internal(err.to_string()))?
         .ok_or_else(|| ApiError::internal("Created scratch project not found.".to_owned()))?;
     Ok(Json(EnsureScratchProjectResponse { project }))
+}
+
+pub(crate) fn resolve_clone_destination(
+    projects_root: &std::path::Path,
+    url: &str,
+    destination_dir: Option<&str>,
+    name: Option<&str>,
+) -> Result<(PathBuf, String), ApiError> {
+    let valid_url = cgear_workspace::clone::validate_clone_url(url)
+        .map_err(|err| ApiError::bad_request(err.to_string()))?;
+    let inferred = cgear_workspace::clone::infer_repo_name(&valid_url);
+    let trimmed_name = name.map(str::trim).filter(|s| !s.is_empty());
+
+    let dest = if let Some(raw_dest) = destination_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let candidate = PathBuf::from(raw_dest);
+        cgear_workspace::clone::validate_destination_path(&candidate)
+            .map_err(|err| ApiError::bad_request(err.to_string()))?;
+        if candidate.is_absolute() {
+            candidate
+        } else {
+            projects_root.join(candidate)
+        }
+    } else {
+        let folder = trimmed_name
+            .or(inferred.as_deref())
+            .ok_or_else(|| {
+                ApiError::bad_request(
+                    "Could not infer repository folder name from URL; provide `name` or `destinationDir`.",
+                )
+            })?;
+        let valid_folder = cgear_workspace::clone::validate_destination_name(folder)
+            .map_err(|err| ApiError::bad_request(err.to_string()))?;
+        projects_root.join(valid_folder)
+    };
+
+    let title = trimmed_name
+        .map(str::to_owned)
+        .or(inferred)
+        .or_else(|| dest.file_name().and_then(|s| s.to_str()).map(str::to_owned))
+        .unwrap_or_else(|| "Project".to_owned());
+
+    Ok((dest, title))
+}
+
+pub(crate) async fn post_clone_project(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<CloneProjectResponse> {
+    let session = authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let parsed: CloneProjectRequest = serde_json::from_slice(&body)
+        .map_err(|err| ApiError::bad_request(format!("Invalid clone request JSON: {err}")))?;
+
+    let valid_url = cgear_workspace::clone::validate_clone_url(&parsed.url)
+        .map_err(|err| ApiError::bad_request(err.to_string()))?;
+    let branch = parsed
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(cgear_workspace::clone::validate_branch_name)
+        .transpose()
+        .map_err(|err| ApiError::bad_request(err.to_string()))?;
+
+    let (dest, title) = resolve_clone_destination(
+        &state.projects_root(),
+        &valid_url,
+        parsed.destination_dir.as_deref(),
+        parsed.name.as_deref(),
+    )?;
+
+    if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+        if !meta.is_dir() {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "destination_exists",
+                format!("Destination path already exists and is not a directory: {}", dest.display()),
+                false,
+            ));
+        }
+        let non_empty = std::fs::read_dir(&dest)
+            .map_err(|err| ApiError::internal(format!("Failed to inspect destination: {err}")))?
+            .next()
+            .is_some();
+        if non_empty {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "destination_not_empty",
+                format!("Destination directory already exists and is not empty: {}", dest.display()),
+                false,
+            ));
+        }
+    }
+
+    let req = cgear_workspace::clone::CloneRepositoryRequest {
+        url: valid_url,
+        destination_dir: dest,
+        branch,
+        timeout: None,
+    };
+    let cloned = tokio::task::spawn_blocking(move || cgear_workspace::clone::clone_repository(req))
+        .await
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .map_err(|err| {
+            let msg = err.to_string();
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("timed out") {
+                ApiError::new(StatusCode::GATEWAY_TIMEOUT, "clone_timeout", msg, true)
+            } else if lower.contains("already exists") {
+                ApiError::new(StatusCode::CONFLICT, "destination_exists", msg, false)
+            } else {
+                ApiError::new(StatusCode::BAD_GATEWAY, "clone_failed", msg, false)
+            }
+        })?;
+
+    let workspace_root = cloned.path.to_string_lossy().into_owned();
+    let project_id = ProjectId::generate();
+    let receipt = state
+        .orchestrator
+        .dispatch_with_ceiling(
+            OrchestrationCommand::ProjectCreate {
+                command_id: CommandId::generate(),
+                project_id: project_id.clone(),
+                title,
+                workspace_root: workspace_root.clone(),
+                default_model_selection: None,
+            },
+            session.max_runtime_mode,
+        )
+        .await
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+
+    if receipt.status != CommandReceiptStatus::Accepted {
+        return Err(ApiError::bad_request(
+            receipt
+                .error
+                .unwrap_or_else(|| "Failed to register cloned project.".to_owned()),
+        ));
+    }
+
+    let project = state
+        .orchestrator
+        .get_project_shell(&project_id)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .ok_or_else(|| ApiError::internal("Registered cloned project not found.".to_owned()))?;
+
+    Ok(Json(CloneProjectResponse {
+        project,
+        path: workspace_root,
+        remote_url: cloned.remote_url,
+        branch: cloned.branch,
+    }))
 }
 
 pub(crate) async fn post_create_project_from_thread(

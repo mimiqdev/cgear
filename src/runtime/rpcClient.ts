@@ -20,6 +20,8 @@ import type {
   CheckpointRecord,
   CiLogsResponse,
   CiRerunResponse,
+  CloneProjectRequest,
+  CloneProjectResponse,
   CommandReceipt,
   CreateInviteResponse,
   CreateProjectFromThreadRequest,
@@ -2040,6 +2042,18 @@ export async function ensureScratchProject(
     postJsonInit(token, request ?? {}),
   );
   return expectRecord<EnsureScratchProjectResponse>(payload, "scratch project");
+}
+
+export async function cloneProject(
+  baseUrl: string,
+  token: string,
+  request: CloneProjectRequest,
+): Promise<CloneProjectResponse> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, "/api/projects/clone"),
+    postJsonInit(token, request),
+  );
+  return expectRecord<CloneProjectResponse>(payload, "clone project");
 }
 
 export async function createProjectFromThread(

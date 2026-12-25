@@ -353,6 +353,93 @@ impl Orchestrator {
         Ok(was_linked)
     }
 
+    /// Atomically transfers an active worktree `WorkspaceBinding` from `source_thread_id`
+    /// to `target_thread_id` in the same project, detaching `source_thread_id`.
+    /// Rejects archived threads, fenced peer links, handoff locks, active runs (unless
+    /// matching `allowed_source_run_id`), cross-project targets, or a target already
+    /// bound to a worktree.
+    pub fn handoff_worktree(
+        &self,
+        source_thread_id: &ThreadId,
+        target_thread_id: &ThreadId,
+        allowed_source_run_id: Option<&RunId>,
+    ) -> Result<WorkspaceBinding> {
+        if source_thread_id == target_thread_id {
+            anyhow::bail!("source and target threads must be different");
+        }
+        let mut transferred: Option<WorkspaceBinding> = None;
+        self.sink.write_internal_with(|tx| {
+            let mut source = ProjectionStore::get_thread_shell(tx, source_thread_id)?
+                .with_context(|| format!("source thread {source_thread_id} not found"))?;
+            let mut target = ProjectionStore::get_thread_shell(tx, target_thread_id)?
+                .with_context(|| format!("target thread {target_thread_id} not found"))?;
+            if source.archived_at.is_some() {
+                anyhow::bail!("source thread {source_thread_id} is archived");
+            }
+            if target.archived_at.is_some() {
+                anyhow::bail!("target thread {target_thread_id} is archived");
+            }
+            if source.project_id != target.project_id {
+                anyhow::bail!(
+                    "cannot hand off worktree across projects ({} -> {})",
+                    source.project_id,
+                    target.project_id
+                );
+            }
+            if source.link_origin.as_ref().is_some_and(|l| l.fenced) {
+                anyhow::bail!("source thread {source_thread_id} is fenced by a peer link");
+            }
+            if target.link_origin.as_ref().is_some_and(|l| l.fenced) {
+                anyhow::bail!("target thread {target_thread_id} is fenced by a peer link");
+            }
+            if let Some(reason) = check_handoff_mutation_lock(&source) {
+                anyhow::bail!("source thread {source_thread_id}: {reason}");
+            }
+            if let Some(reason) = check_handoff_mutation_lock(&target) {
+                anyhow::bail!("target thread {target_thread_id}: {reason}");
+            }
+            if let Some(ref active) = source.active_run_id
+                && allowed_source_run_id != Some(active)
+            {
+                anyhow::bail!("cannot hand off worktree while source thread has an active run ({active})");
+            }
+            if let Some(ref active) = target.active_run_id {
+                anyhow::bail!("cannot hand off worktree while target thread has an active run ({active})");
+            }
+            let binding = match source.workspace.clone() {
+                Some(ws) if ws.mode == WorkspaceMode::Worktree => ws,
+                _ => anyhow::bail!("source thread {source_thread_id} does not own an active worktree"),
+            };
+            if target
+                .workspace
+                .as_ref()
+                .is_some_and(|ws| ws.mode == WorkspaceMode::Worktree)
+            {
+                anyhow::bail!("target thread {target_thread_id} is already attached to a worktree");
+            }
+
+            let now = IsoDateTime::now();
+            source.workspace = None;
+            source.updated_at = now.clone();
+            target.workspace = Some(binding.clone());
+            target.updated_at = now;
+
+            ProjectionStore::upsert_thread(tx, &source)?;
+            ProjectionStore::upsert_thread(tx, &target)?;
+            transferred = Some(binding);
+            Ok(InternalWrite {
+                command_id: None,
+                events: vec![
+                    thread_event(source_thread_id, OrchestrationEvent::ThreadUpdated { thread: source }),
+                    thread_event(target_thread_id, OrchestrationEvent::ThreadUpdated { thread: target }),
+                ],
+                effects: Vec::new(),
+                notifications: Vec::new(),
+            })
+        })?;
+        transferred.context("handoff_worktree outcome missing")
+    }
+
     pub fn get_thread_detail(&self, thread_id: &ThreadId) -> Result<Option<ThreadDetail>> {
         let db = self.db.lock().expect("database mutex poisoned");
         ProjectionStore::get_thread_detail(db.connection(), thread_id)
