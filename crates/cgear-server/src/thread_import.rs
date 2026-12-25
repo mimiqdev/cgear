@@ -1,14 +1,17 @@
 use super::*;
+use cgear_contracts::{ExternalAgentProvider, ImportAgentSessionTarget};
 use cgear_core::orchestrator::thread_import::Transcript;
 
 pub(super) fn definition() -> Value {
     json!({
         "name": "cgear_thread_import",
-        "description": "Import user and assistant history into a new shared thread in your local project. The source triple identifies an immutable import. A continuation may start once, before any local run.",
+        "description": "Import user and assistant history into a new shared thread in your local project. Accepts either an explicit transcript (`source`, `projectId`, `title`, `modelSelection`, `messages`) or an external CLI session reference (`provider`, `sessionId`, or `sourcePath`). The source triple or external session ID deduplicates repeat imports.",
         "inputSchema": {
             "type":"object","additionalProperties":false,
-            "required":["source","projectId","title","modelSelection","messages"],
             "properties":{
+                "provider":{"enum":["codex","claude","antigravity"]},
+                "sessionId":{"type":"string","maxLength":256},
+                "sourcePath":{"type":"string","maxLength":4096},
                 "source":{"type":"object","additionalProperties":false,"required":["environmentId","threadId","handoffId"],
                     "properties":{"environmentId":{"type":"string","maxLength":256},"threadId":{"type":"string","maxLength":256},"handoffId":{"type":"string","maxLength":128}}},
                 "projectId":{"type":"string"},"title":{"type":"string","maxLength":512},
@@ -27,6 +30,43 @@ pub(super) fn definition() -> Value {
 
 impl OrchestratorMcpService {
     pub(super) async fn thread_import(&self, args: &Value) -> Result<Value, McpToolError> {
+        let is_external_ref = args.get("source").is_none()
+            && (args.get("provider").is_some()
+                || args.get("sessionId").is_some()
+                || args.get("sourcePath").is_some());
+        if is_external_ref {
+            let provider = match args.get("provider") {
+                Some(v) => Some(serde_json::from_value::<ExternalAgentProvider>(v.clone()).map_err(
+                    |_| McpToolError::invalid("Invalid `provider`; expected codex, claude, or antigravity"),
+                )?),
+                None => None,
+            };
+            let session_id = optional_str(args, &["sessionId"])?;
+            let source_path = optional_str(args, &["sourcePath"])?;
+            if session_id.is_none() && source_path.is_none() {
+                return Err(McpToolError::invalid(
+                    "External session import requires `sessionId` or `sourcePath`.",
+                ));
+            }
+            let project_id = optional_str(args, &["projectId"])?.map(ProjectId::new);
+            let title = optional_str(args, &["title"])?;
+            return crate::agent_sessions::import_single_external_for_mcp(
+                &self.orchestrator,
+                &self.registry,
+                &self.scope.parent_thread_id,
+                ImportAgentSessionTarget {
+                    provider,
+                    session_id,
+                    source_path,
+                    project_id,
+                },
+                title,
+                self.scope.effective_runtime_mode,
+            )
+            .await
+            .map_err(|err| McpToolError::new("import_failed", err));
+        }
+
         let input: Transcript = serde_json::from_value(args.clone())
             .map_err(|_| McpToolError::invalid("Invalid thread import fields or message roles"))?;
         let source = &input.source;

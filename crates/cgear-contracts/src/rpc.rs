@@ -418,3 +418,91 @@ pub struct UsageSummaryResponse {
     pub by_model: Vec<UsageModelBucket>,
     pub by_project: Vec<UsageProjectBucket>,
 }
+
+/// Supported external CLI coding agents for read-only session discovery & import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExternalAgentProvider {
+    Codex,
+    Claude,
+    Antigravity,
+}
+
+impl ExternalAgentProvider {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+            Self::Antigravity => "antigravity",
+        }
+    }
+
+    pub const fn source_environment(self) -> &'static str {
+        match self {
+            Self::Codex => "external:codex",
+            Self::Claude => "external:claude",
+            Self::Antigravity => "external:antigravity",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalAgentSessionSummary {
+    pub session_id: String,
+    pub provider: ExternalAgentProvider,
+    pub title: String,
+    pub cwd: String,
+    pub updated_at: IsoDateTime,
+    pub message_count: u64,
+    pub source_path: String,
+    pub already_imported: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanAgentSessionsResponse {
+    pub sessions: Vec<ExternalAgentSessionSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportAgentSessionTarget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ExternalAgentProvider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportAgentSessionsRequest {
+    pub sessions: Vec<ImportAgentSessionTarget>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportedAgentSessionEntry {
+    pub session_id: String,
+    pub thread_id: ThreadId,
+    pub project_id: ProjectId,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedAgentSessionEntry {
+    pub session_id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportAgentSessionsResponse {
+    pub imported: Vec<ImportedAgentSessionEntry>,
+    pub skipped: Vec<SkippedAgentSessionEntry>,
+}

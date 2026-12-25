@@ -96,6 +96,7 @@ import { KeybindingsSettings } from "./KeybindingsSettings";
 import type { KeybindingsStore } from "./keybindings";
 import { copyTextToClipboard } from "./commandPaletteLogic";
 import { ConnectionDiagnostics } from "./ConnectionDiagnostics";
+import { ImportSessionsDialog } from "./ImportSessionsDialog";
 import { LocalServerSettingsCard } from "./LocalServerSettingsCard";
 import { DesktopUpdatesCard } from "./DesktopUpdatesCard";
 import { McpSettingsPanel } from "./McpSettingsPanel";
@@ -766,6 +767,7 @@ function NoServerNotice(props: { onOpenPairing?: () => void }) {
 
 export function SettingsDialog(props: SettingsDialogProps) {
   const section = signal<SettingsSection>("general");
+  const importSessionsOpen = signal(false);
   const searchQuery = signal("");
   const activeResultIndex = signal(0);
   const highlightedTargetId = signal<SettingsTargetId | null>(null);
@@ -1940,6 +1942,10 @@ export function SettingsDialog(props: SettingsDialogProps) {
       }}
       closeOnEscape={false}
       onCancel={() => {
+        if (importSessionsOpen()) {
+          importSessionsOpen.set(false);
+          return;
+        }
         if (cancelKeyRecording?.()) return;
         if (section() === "projects" && projectEscapeGuard() && projectEscapeRevert?.()) {
           return;
@@ -2927,6 +2933,29 @@ export function SettingsDialog(props: SettingsDialogProps) {
                               testID="settings-save-instructions"
                             />
                           </View>
+                        </View>
+                      </SettingsRow>
+                    </SettingsGroup>
+
+                    <SettingsGroup label="Session Import">
+                      <SettingsRow
+                        targetId="import-cli-sessions"
+                        scope="environment"
+                        showScopeBadge={scopedProject() !== null}
+                        highlighted={highlightedTargetId() === "import-cli-sessions"}
+                        onTargetRef={registerTargetRef}
+                        title="Import CLI agent sessions"
+                        description="Read-only scan of local Codex, Claude Code, and Antigravity transcripts."
+                      >
+                        <View class="flex-row items-center justify-end">
+                          <Button
+                            variant="outline"
+                            size="default"
+                            label="Import CLI sessions…"
+                            disabled={activeEnvironmentId() === null}
+                            onPress={() => importSessionsOpen.set(true)}
+                            testID="settings-open-import-sessions"
+                          />
                         </View>
                       </SettingsRow>
                     </SettingsGroup>
@@ -4189,6 +4218,13 @@ export function SettingsDialog(props: SettingsDialogProps) {
           </Scroll>
         </View>
       </View>
+      <ImportSessionsDialog
+        registry={props.registry}
+        environmentId={activeEnvironmentId()}
+        open={importSessionsOpen()}
+        onOpenChange={(open) => importSessionsOpen.set(open)}
+        onImported={() => props.onOpenChange(false)}
+      />
     </Dialog>
   );
 }

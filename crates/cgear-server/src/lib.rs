@@ -1,5 +1,6 @@
 //! Headless direct-IP server for c-gear.
 
+pub mod agent_sessions;
 pub mod auth;
 mod command_output;
 pub mod e2e;

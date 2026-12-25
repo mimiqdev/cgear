@@ -23,6 +23,7 @@ import type {
   EnsureScratchProjectRequest,
   EnsureScratchProjectResponse,
   EnvironmentId,
+  ExternalAgentProvider,
   GitHookProgress,
   FileContent,
   FileContentSearchResult,
@@ -48,6 +49,8 @@ import type {
   GitStatusSnapshot,
   HandoffId,
   IgnoredFilesResult,
+  ImportAgentSessionsRequest,
+  ImportAgentSessionsResponse,
   IsoDateTime,
   McpServerConfig,
   McpServerProbeResult,
@@ -78,6 +81,7 @@ import type {
   RequestId,
   RunId,
   RuntimeMode,
+  ScanAgentSessionsResponse,
   ScheduledTaskRecord,
   SecretRequestRespondRequest,
   SecretRequestRespondResponse,
@@ -228,6 +232,8 @@ import {
   searchThreads as searchThreadsHttp,
   stageVcsFile as stageVcsFileHttp,
   startThreadHandoff as startThreadHandoffHttp,
+  scanAgentSessions as scanAgentSessionsHttp,
+  importAgentSessions as importAgentSessionsHttp,
   unstageVcsFile as unstageVcsFileHttp,
   updateMcpServer as updateMcpServerHttp,
   updateScheduledTask as updateScheduledTaskHttp,
@@ -252,6 +258,7 @@ import {
   type OkResponse,
   type PairPeerLinkRequest,
   type RunScheduledTaskResponse,
+  type ScanAgentSessionsOptions,
   type ScheduledTaskCreateRequest,
   type ScheduledTaskUpdateRequest,
   type StartHandoffRequest,
@@ -2692,6 +2699,30 @@ export class ClientRegistry {
   ): Promise<CloneProjectResponse> {
     const connection = this.requireConnection(environmentId);
     return cloneProjectHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      request,
+    );
+  }
+
+  async scanAgentSessions(
+    environmentId: EnvironmentId,
+    options?: ScanAgentSessionsOptions,
+  ): Promise<ScanAgentSessionsResponse> {
+    const connection = this.requireConnection(environmentId);
+    return scanAgentSessionsHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      options,
+    );
+  }
+
+  async importAgentSessions(
+    environmentId: EnvironmentId,
+    request: ImportAgentSessionsRequest,
+  ): Promise<ImportAgentSessionsResponse> {
+    const connection = this.requireConnection(environmentId);
+    return importAgentSessionsHttp(
       buildHttpBaseUrl(targetOf(connection.saved)),
       connection.saved.token,
       request,
