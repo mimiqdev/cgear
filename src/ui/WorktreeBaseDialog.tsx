@@ -42,6 +42,8 @@ function qualified(branch: GitBranchInfo): string {
 export function WorktreeBaseDialog(props: {
   registry: ClientRegistry;
   target: WorktreeTarget;
+  submitLabel?: string;
+  description?: string;
   onClose: () => void;
   onCreate: (command: WorktreeCommand) => Promise<void>;
 }) {
@@ -252,7 +254,7 @@ export function WorktreeBaseDialog(props: {
             <DialogHeader>
               <DialogTitle text="New worktree thread" />
               <DialogDescription
-                text={project()?.workspaceRoot ?? "Project no longer available"}
+                text={props.description ?? project()?.workspaceRoot ?? "Project no longer available"}
               />
             </DialogHeader>
             <Button
@@ -603,10 +605,12 @@ export function WorktreeBaseDialog(props: {
                     variant="default"
                     label={
                       busy()
-                        ? "Creating…"
+                        ? props.submitLabel
+                          ? "Applying…"
+                          : "Creating…"
                         : existing()
                           ? "Create new branch"
-                          : "Create worktree"
+                          : (props.submitLabel ?? "Create worktree")
                     }
                     testID="worktree-base-create"
                     disabled={unavailable()}

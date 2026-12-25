@@ -69,6 +69,7 @@ import {
   type MediaPreviewItem,
 } from "./AttachmentPreviewDialog";
 import { BranchToolbar } from "./BranchToolbar";
+import { canSwitchThreadWorkspaceMode } from "./branchToolbarLogic";
 import { selectionForModelSwitch } from "./modelPickerOptions";
 import { ModelPicker } from "./ModelPicker";
 import { UiIcon, UiIconButton } from "./icons";
@@ -86,10 +87,16 @@ import {
   formatBytes,
   modelLabelForSelection,
   modelSelectItems,
+  resolvePiModelSelection,
   resolveQueuedRunModelDisplay,
   runtimeModeAllowed,
   withModelOption,
 } from "./logic";
+import {
+  buildDeferredWorktreeThreadCreateCommand,
+  clearPendingWorktree,
+  getPendingWorktree,
+} from "./pendingWorktree";
 import {
   MAX_ATTACHMENT_BYTES,
   PICKER_UNAVAILABLE_FILES_MESSAGE,
@@ -415,6 +422,7 @@ export function ChatComposer(props: ChatComposerProps) {
   const draft = signal("");
   const draftKey = signal<string | null>(null);
   const busyByContext = signal<Record<string, string | null>>({});
+  const preparingWorktreeByContext = signal<Record<string, boolean>>({});
   const error = signal<string | null>(null);
   const stashedDrafts = signal<ComposerStashEntry[]>([]);
   const stashNotice = signal<StashNotice | null>(null);
@@ -527,6 +535,19 @@ export function ChatComposer(props: ChatComposerProps) {
       const next = { ...current };
       if (action === null) delete next[contextKey];
       else next[contextKey] = action;
+      return next;
+    });
+  };
+  const preparingWorktree = computed(() => {
+    const key = activeContextKey();
+    return key !== null && preparingWorktreeByContext()[key] === true;
+  });
+  const setPreparingWorktree = (contextKey: string, active: boolean) => {
+    preparingWorktreeByContext.update((current) => {
+      if ((current[contextKey] === true) === active) return current;
+      const next = { ...current };
+      if (active) next[contextKey] = true;
+      else delete next[contextKey];
       return next;
     });
   };
@@ -2932,9 +2953,122 @@ export function ChatComposer(props: ChatComposerProps) {
         ? formatQuotedPrefix(pendingQuote.text)
         : "";
     const outgoingText = `${quotePrefix}${text}`;
+    const pendingWorktree =
+      kind !== "steer" &&
+      canSwitchThreadWorkspaceMode({
+        thread,
+        detail: detail(),
+        activeThreadId: thread.id,
+      }) &&
+      thread.workspace?.mode !== "worktree"
+        ? getPendingWorktree(environmentId, thread.id)
+        : null;
     error.set(null);
     setContextBusy(originKey, kind);
     try {
+      if (pendingWorktree !== null) {
+        setPreparingWorktree(originKey, true);
+        const nextThreadId = crypto.randomUUID();
+        const modelSelection =
+          thread.modelSelection ??
+          props.registry.getPreferredModelForProject(environmentId, thread.projectId) ??
+          resolvePiModelSelection(store());
+        await dispatchChecked(
+          props.registry,
+          environmentId,
+          buildDeferredWorktreeThreadCreateCommand({
+            thread,
+            threadId: nextThreadId,
+            modelSelection,
+            pending: pendingWorktree,
+          }),
+        );
+        clearPendingWorktree(environmentId, thread.id);
+        const targetThreadId = nextThreadId;
+        const targetContextKey = composerContextKey(environmentId, targetThreadId);
+        try {
+          await dispatchChecked(props.registry, environmentId, {
+            type: "runSendMessage",
+            threadId: targetThreadId,
+            runId: crypto.randomUUID(),
+            text: outgoingText,
+            createdBy: "user",
+            creationSource: "client",
+            queueIfRunning: kind === "queue",
+            ...(currentAttachments.length > 0 ? { attachments: currentAttachments } : {}),
+          });
+        } catch (sendError) {
+          const currentDraft =
+            currentComposerKey() === originKey
+              ? draft()
+              : props.registry.getDraft(environmentId, thread.id);
+          const fallbackDraft = currentDraft !== "" ? currentDraft : originDraftRaw;
+          if (fallbackDraft !== "") {
+            void props.registry
+              .setDraft(environmentId, targetThreadId, fallbackDraft)
+              .catch(() => undefined);
+          }
+          const targetSnapshot = getComposerSnapshot(props.registry, targetContextKey);
+          if (currentAttachments.length > 0) {
+            targetSnapshot.attachments = currentAttachments.slice();
+            targetSnapshot.attachmentStatuses = { ...attachmentStatuses() };
+          }
+          const sendErrorMessage = describeError(sendError);
+          targetSnapshot.lastSendBlockError = sendErrorMessage;
+          const stayedOnOrigin = currentComposerKey() === originKey;
+          clearComposer(true, {
+            environmentId,
+            threadId: thread.id,
+            contextKey: originKey,
+            clearDraftText: true,
+            consumedQuote: null,
+          });
+          if (stayedOnOrigin) {
+            props.registry.selectEnvironmentProjectThread(
+              environmentId,
+              thread.projectId,
+              targetThreadId,
+            );
+          }
+          void props.registry
+            .deleteThread(environmentId, thread.id, { onlyIfUnused: true })
+            .catch(() => undefined);
+          if (stayedOnOrigin || currentComposerKey() === targetContextKey) {
+            error.set(sendErrorMessage);
+          }
+          return;
+        }
+        recordSentHistoryForContext(targetContextKey, text);
+        const latestDraft =
+          currentComposerKey() === originKey
+            ? draft()
+            : props.registry.getDraft(environmentId, thread.id);
+        const draftUnchanged = latestDraft === originDraftRaw;
+        if (!draftUnchanged && latestDraft !== "") {
+          void props.registry
+            .setDraft(environmentId, targetThreadId, latestDraft)
+            .catch(() => undefined);
+        }
+        const stayedOnOrigin = currentComposerKey() === originKey;
+        clearComposer(true, {
+          environmentId,
+          threadId: thread.id,
+          contextKey: originKey,
+          clearDraftText: true,
+          consumedQuote: pendingQuote,
+        });
+        if (stayedOnOrigin) {
+          props.registry.selectEnvironmentProjectThread(
+            environmentId,
+            thread.projectId,
+            targetThreadId,
+          );
+        }
+        void props.registry
+          .deleteThread(environmentId, thread.id, { onlyIfUnused: true })
+          .catch(() => undefined);
+        return;
+      }
       if (kind === "send") {
         await dispatchChecked(props.registry, environmentId, {
           type: "runSendMessage",
@@ -3015,6 +3149,7 @@ export function ChatComposer(props: ChatComposerProps) {
         error.set(describeError(actionError));
       }
     } finally {
+      setPreparingWorktree(originKey, false);
       setContextBusy(originKey, null);
     }
   };
@@ -3516,6 +3651,7 @@ export function ChatComposer(props: ChatComposerProps) {
         error.set(describeError(stopError));
       }
     } finally {
+      setPreparingWorktree(originKey, false);
       setContextBusy(originKey, null);
     }
   };
@@ -5583,6 +5719,17 @@ export function ChatComposer(props: ChatComposerProps) {
                 </Text>
               </View>
             </If>
+          </If>
+
+          <If when={preparingWorktree()}>
+            <View
+              role="status"
+              testID="composer-preparing-worktree"
+              class="mt-1 flex-row items-center gap-1.5"
+            >
+              <Spinner class="size-3 shrink-0 text-muted-foreground" />
+              <Text class="text-xs text-muted-foreground">Preparing worktree…</Text>
+            </View>
           </If>
 
           <If
