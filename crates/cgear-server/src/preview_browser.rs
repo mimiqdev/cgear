@@ -9,6 +9,7 @@ pub mod url_guard;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -39,7 +40,23 @@ const SNAPSHOT_TEXT_MAX_BYTES: usize = 20_000;
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(12);
 const CDP_TIMEOUT: Duration = Duration::from_secs(15);
 const PAGE_LOAD_TIMEOUT: Duration = Duration::from_secs(12);
-const NO_SANDBOX_SIGNATURE: &str = "No usable sandbox";
+const SANDBOX_ERROR_SIGNATURES: &[&str] = &[
+    "No usable sandbox",
+    "ZygoteHostImpl::Init",
+    "zygote_host_impl_linux",
+    "Running as root without --no-sandbox",
+];
+
+fn line_indicates_sandbox_failure(line: &str) -> bool {
+    SANDBOX_ERROR_SIGNATURES
+        .iter()
+        .any(|sig| line.contains(sig))
+}
+
+struct LaunchFailure {
+    message: String,
+    sandbox_failure: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct PreviewBrowserConfig {
@@ -591,18 +608,16 @@ impl PreviewBrowserManager {
 
         let spawned = match launch_chromium(&browser, disable_sandbox).await {
             Ok(proc) => proc,
-            Err(err)
-                if !disable_sandbox && err.contains(NO_SANDBOX_SIGNATURE) =>
-            {
+            Err(err) if !disable_sandbox && err.sandbox_failure => {
                 tracing::warn!(
                     browser = %browser.path.display(),
                     "Chromium sandbox unavailable; retrying once with --no-sandbox"
                 );
                 launch_chromium(&browser, true)
                     .await
-                    .map_err(PreviewError::unavailable)?
+                    .map_err(|retry| PreviewError::unavailable(retry.message))?
             }
-            Err(err) => return Err(PreviewError::unavailable(err)),
+            Err(err) => return Err(PreviewError::unavailable(err.message)),
         };
 
         self.set_live_guard(spawned.pid, spawned.user_data_dir.clone());
@@ -1437,10 +1452,12 @@ async fn eval_json(
 async fn launch_chromium(
     browser: &DiscoveredBrowser,
     disable_sandbox: bool,
-) -> Result<BrowserProcess, String> {
+) -> Result<BrowserProcess, LaunchFailure> {
     let user_data_dir = std::env::temp_dir().join(format!("cgear-preview-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&user_data_dir)
-        .map_err(|err| format!("Failed to create preview profile directory: {err}"))?;
+    std::fs::create_dir_all(&user_data_dir).map_err(|err| LaunchFailure {
+        message: format!("Failed to create preview profile directory: {err}"),
+        sandbox_failure: false,
+    })?;
 
     let mut cmd = Command::new(&browser.path);
     if browser.is_headless_shell {
@@ -1473,25 +1490,36 @@ async fn launch_chromium(
 
     let mut child = cmd.spawn().map_err(|err| {
         let _ = std::fs::remove_dir_all(&user_data_dir);
-        format!(
-            "Failed to launch Chromium `{}`: {err}",
-            browser.path.display()
-        )
+        LaunchFailure {
+            message: format!(
+                "Failed to launch Chromium `{}`: {err}",
+                browser.path.display()
+            ),
+            sandbox_failure: false,
+        }
     })?;
     let pid = child.id();
 
     let stderr = child.stderr.take().ok_or_else(|| {
         let _ = std::fs::remove_dir_all(&user_data_dir);
-        "Chromium stderr pipe unavailable.".to_owned()
+        LaunchFailure {
+            message: "Chromium stderr pipe unavailable.".to_owned(),
+            sandbox_failure: false,
+        }
     })?;
 
     let (ws_tx, ws_rx) = oneshot::channel::<String>();
     let stderr_tail = Arc::new(StdMutex::new(Vec::<String>::new()));
     let stderr_tail_bg = Arc::clone(&stderr_tail);
+    let saw_sandbox_error = Arc::new(AtomicBool::new(false));
+    let saw_sandbox_error_bg = Arc::clone(&saw_sandbox_error);
     let stderr_task = tokio::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
         let mut ws_tx = Some(ws_tx);
         while let Ok(Some(line)) = lines.next_line().await {
+            if line_indicates_sandbox_failure(&line) {
+                saw_sandbox_error_bg.store(true, Ordering::Relaxed);
+            }
             if let Some(ws_url) = parse_devtools_ws_url(&line) {
                 if let Some(tx) = ws_tx.take() {
                     let _ = tx.send(ws_url);
@@ -1516,16 +1544,21 @@ async fn launch_chromium(
                 .lock()
                 .map(|b| b.join("\n"))
                 .unwrap_or_default();
-            return Err(format!(
-                "Chromium `{}` failed to expose DevTools WebSocket within {}s.{}",
-                browser.path.display(),
-                LAUNCH_TIMEOUT.as_secs(),
-                if tail.is_empty() {
-                    String::new()
-                } else {
-                    format!(" stderr:\n{tail}")
-                }
-            ));
+            let sandbox_failure =
+                saw_sandbox_error.load(Ordering::Relaxed) || line_indicates_sandbox_failure(&tail);
+            return Err(LaunchFailure {
+                message: format!(
+                    "Chromium `{}` failed to expose DevTools WebSocket within {}s.{}",
+                    browser.path.display(),
+                    LAUNCH_TIMEOUT.as_secs(),
+                    if tail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" stderr:\n{tail}")
+                    }
+                ),
+                sandbox_failure,
+            });
         }
     };
 
@@ -1535,7 +1568,10 @@ async fn launch_chromium(
             stderr_task.abort();
             terminate_child_and_group(&mut child, pid).await;
             let _ = std::fs::remove_dir_all(&user_data_dir);
-            return Err(err);
+            return Err(LaunchFailure {
+                message: err,
+                sandbox_failure: false,
+            });
         }
     };
 
