@@ -7,6 +7,7 @@ import {
   branchRefKey,
   buildBranchComboboxItems,
   filterBranchesForView,
+  resolveSelectedBaseBranchKeys,
   resolveSelectedBranchKeys,
   shouldKeepBranchComboboxOpenOnSelect,
   shouldRestoreBranchTriggerFocus,
@@ -65,6 +66,19 @@ test("resolveSelectedBranchKeys matches only the active local branch", () => {
   expect(resolveSelectedBranchKeys([branches[0]!, branches[2]!], "origin/main")).toEqual([]);
   expect(resolveSelectedBranchKeys(branches, null)).toEqual(["local:feat/combobox"]);
   expect(resolveSelectedBranchKeys([branches[0]!, branches[2]!], "missing")).toEqual([]);
+});
+
+test("resolveSelectedBaseBranchKeys highlights both local and remote base refs", () => {
+  expect(resolveSelectedBaseBranchKeys(branches, "refs/heads/main")).toEqual(["local:main"]);
+  expect(resolveSelectedBaseBranchKeys(branches, "refs/remotes/origin/main")).toEqual([
+    "remote:origin/main",
+  ]);
+  expect(resolveSelectedBaseBranchKeys(branches, "origin/main")).toEqual(["remote:origin/main"]);
+  expect(resolveSelectedBaseBranchKeys(branches, "feat/combobox")).toEqual([
+    "local:feat/combobox",
+  ]);
+  expect(resolveSelectedBaseBranchKeys(branches, null)).toEqual([]);
+  expect(resolveSelectedBaseBranchKeys(branches, "refs/heads/origin/main")).toEqual([]);
 });
 
 test("shouldKeepBranchComboboxOpenOnSelect keeps popup open for non-current targets", () => {

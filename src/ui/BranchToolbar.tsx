@@ -45,6 +45,7 @@ import {
   isCurrentLocalBranch,
   mergeBranchSnapshot,
   resolveCurrentBranchName,
+  resolveSelectedBaseBranchKeys,
   resolveSelectedBranchKeys,
   shouldKeepBranchComboboxOpenOnSelect,
   shouldRestoreBranchTriggerFocus,
@@ -52,6 +53,15 @@ import {
 } from "./branchToolbarLogic";
 import { UiIcon, UiIconButton } from "./icons";
 import { describeError, environmentById, resolvePiModelSelection } from "./logic";
+import {
+  clearPendingWorktree,
+  displayBaseRefName,
+  formatPendingPullRequestLabel,
+  getPendingWorktree,
+  qualifiedBranchRef,
+  setPendingWorktree,
+  updatePendingWorktreeBaseRef,
+} from "./pendingWorktree";
 import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
 import { WorktreeBaseDialog, type WorktreeTarget } from "./WorktreeBaseDialog";
 
@@ -177,7 +187,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
   });
 
   const isWorktree = computed(() => activeThread()?.workspace?.mode === "worktree");
-  const workspaceModeLabel = computed(() => (isWorktree() ? "Worktree" : "Local"));
+  const pendingWorktree = computed(() => getPendingWorktree(environmentId(), threadId()));
   const canSwitchWorkspaceMode = computed(() =>
     canSwitchThreadWorkspaceMode({
       thread: activeThread(),
@@ -185,6 +195,37 @@ export function BranchToolbar(props: BranchToolbarProps) {
       activeThreadId: threadId(),
     }),
   );
+  effect(() => {
+    const env = environmentId();
+    const tid = threadId();
+    const pending = pendingWorktree();
+    if (
+      env !== null &&
+      tid !== null &&
+      pending !== null &&
+      (!canSwitchWorkspaceMode() || isWorktree())
+    ) {
+      clearPendingWorktree(env, tid);
+    }
+  });
+  const effectiveIsWorktree = computed(() => isWorktree() || pendingWorktree() !== null);
+  const workspaceModeLabel = computed(() =>
+    isWorktree() ? "Worktree" : pendingWorktree() !== null ? "New worktree" : "Local",
+  );
+  const isSelectingWorktreeBase = computed(
+    () => canSwitchWorkspaceMode() && !isWorktree() && pendingWorktree() !== null,
+  );
+  const pendingBaseLabel = computed(() => {
+    const pending = pendingWorktree();
+    if (pending === null) return null;
+    if (pending.pullRequest !== undefined) {
+      return formatPendingPullRequestLabel(pending.pullRequest);
+    }
+    if (pending.branch?.kind === "existing") {
+      return pending.branch.name;
+    }
+    return displayBaseRefName(pending.baseRef);
+  });
   const worktreeContext = () =>
     JSON.stringify([
       props.registry.activeEnvironmentId(),
@@ -304,9 +345,19 @@ export function BranchToolbar(props: BranchToolbarProps) {
     buildBranchComboboxItems(branchList(), BRANCH_COMBOBOX_GROUP),
   );
 
-  const selectedBranchKeys = computed(() =>
-    resolveSelectedBranchKeys(branchList(), currentBranch()),
-  );
+  const selectedBranchKeys = computed(() => {
+    if (isSelectingWorktreeBase()) {
+      const pending = pendingWorktree();
+      if (pending?.pullRequest !== undefined || pending?.branch?.kind === "existing") {
+        return [];
+      }
+      const targetRef =
+        pending?.baseRef ??
+        (currentBranch() !== null ? `refs/heads/${currentBranch()}` : null);
+      return resolveSelectedBaseBranchKeys(branchList(), targetRef);
+    }
+    return resolveSelectedBranchKeys(branchList(), currentBranch());
+  });
 
   const hasMoreBranches = computed(
     () =>
@@ -335,6 +386,10 @@ export function BranchToolbar(props: BranchToolbarProps) {
   );
 
   const comboboxPlaceholder = computed(() => {
+    if (isSelectingWorktreeBase()) {
+      if (open()) return "Filter base branches…";
+      return pendingBaseLabel() ?? currentBranch() ?? "Select base branch";
+    }
     if (open()) return "Filter branches…";
     return currentBranch() ?? (loadError() !== null ? "Retry branches" : "Select branch");
   });
@@ -751,6 +806,15 @@ export function BranchToolbar(props: BranchToolbarProps) {
     if (pickedKey === undefined) return;
     const branch = comboboxData().byKey.get(pickedKey);
     if (!branch) return;
+    if (isSelectingWorktreeBase()) {
+      const env = environmentId();
+      const tid = threadId();
+      if (env !== null && tid !== null) {
+        updatePendingWorktreeBaseRef(env, tid, qualifiedBranchRef(branch));
+      }
+      handleOpenChange(false, "select");
+      return;
+    }
     keepOpenForPendingSelect = shouldKeepBranchComboboxOpenOnSelect(branch, currentBranch());
     void switchBranch(branch);
   };
@@ -863,7 +927,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
                   class="shrink-0 flex-row items-center gap-1"
                 >
                   <UiIcon
-                    name={isWorktree() ? "gitBranch" : "folder"}
+                    name={effectiveIsWorktree() ? "gitBranch" : "folder"}
                     class="size-3 shrink-0 tint-muted-foreground"
                   />
                   <Text class="text-xs text-muted-foreground">{workspaceModeLabel()}</Text>
@@ -892,7 +956,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
                       when={switchingWorkspace()}
                       else={
                         <UiIcon
-                          name={isWorktree() ? "gitBranch" : "folder"}
+                          name={effectiveIsWorktree() ? "gitBranch" : "folder"}
                           class="size-3 shrink-0 tint-muted-foreground"
                         />
                       }
@@ -912,11 +976,25 @@ export function BranchToolbar(props: BranchToolbarProps) {
                     testID="workspace-mode-local"
                     disabled={switchingWorkspace()}
                     class={WORKSPACE_MENU_ITEM_CLASS}
-                    onSelect={() => void switchWorkspaceMode("shared")}
+                    onSelect={() => {
+                      workspaceMenuOpen.set(false);
+                      const env = environmentId();
+                      const tid = threadId();
+                      if (
+                        env !== null &&
+                        tid !== null &&
+                        !isWorktree() &&
+                        pendingWorktree() !== null
+                      ) {
+                        clearPendingWorktree(env, tid);
+                        return;
+                      }
+                      void switchWorkspaceMode("shared");
+                    }}
                   >
                     <UiIcon name="folder" class="size-3.5 shrink-0 tint-muted-foreground" />
                     <Text class="min-w-0 flex-1 truncate text-xs text-foreground">Local</Text>
-                    <If when={!isWorktree()}>
+                    <If when={!effectiveIsWorktree()}>
                       <UiIcon name="check" class="size-3.5 shrink-0 tint-primary" />
                     </If>
                   </MenuItem>
@@ -924,13 +1002,30 @@ export function BranchToolbar(props: BranchToolbarProps) {
                     testID="workspace-mode-worktree"
                     disabled={switchingWorkspace()}
                     class={WORKSPACE_MENU_ITEM_CLASS}
-                    onSelect={() => void switchWorkspaceMode("worktree")}
+                    onSelect={() => {
+                      workspaceMenuOpen.set(false);
+                      const env = environmentId();
+                      const tid = threadId();
+                      if (
+                        env === null ||
+                        tid === null ||
+                        !canSwitchWorkspaceMode() ||
+                        switchingWorkspace()
+                      ) {
+                        return;
+                      }
+                      if (isWorktree() || pendingWorktree() !== null) return;
+                      const cur = currentBranch();
+                      setPendingWorktree(env, tid, {
+                        baseRef: cur !== null ? `refs/heads/${cur}` : null,
+                      });
+                    }}
                   >
                     <UiIcon name="gitBranch" class="size-3.5 shrink-0 tint-muted-foreground" />
                     <Text class="min-w-0 flex-1 truncate text-xs text-foreground">
                       New worktree
                     </Text>
-                    <If when={isWorktree()}>
+                    <If when={effectiveIsWorktree()}>
                       <UiIcon name="check" class="size-3.5 shrink-0 tint-primary" />
                     </If>
                   </MenuItem>
@@ -972,9 +1067,15 @@ export function BranchToolbar(props: BranchToolbarProps) {
             testID="branch-toolbar-trigger"
             inputTestID="branch-search"
             accessibilityLabel={
-              currentBranch() !== null
-                ? `Current branch ${currentBranch()}, switch branch`
-                : "Select branch"
+              isSelectingWorktreeBase()
+                ? pendingBaseLabel() !== null
+                  ? `Worktree base ${pendingBaseLabel()}, change base branch`
+                  : currentBranch() !== null
+                    ? `Worktree base ${currentBranch()}, change base branch`
+                    : "Select base branch"
+                : currentBranch() !== null
+                  ? `Current branch ${currentBranch()}, switch branch`
+                  : "Select branch"
             }
             onChange={({ value }) => handleComboboxChange(value)}
             onQueryChange={({ query }) => handleSearchChange(query)}
@@ -1137,60 +1238,72 @@ export function BranchToolbar(props: BranchToolbarProps) {
 
                 <Separator class="bg-border/60" />
 
-                <If when={!newBranchOpen()}>
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    label="New branch"
-                    disabled={busy()}
-                    onPress={() => {
-                      clearTarget();
-                      actionError.set(null);
-                      newBranchOpen.set(true);
-                    }}
-                    leading={
-                      <UiIcon name="plus" class="size-3 shrink-0 tint-muted-foreground" />
-                    }
-                    testID="branch-toolbar-new-toggle"
-                    class="h-7 w-full justify-start gap-1.5 rounded-md px-2 text-xs font-medium text-muted-foreground hover:text-foreground"
-                  />
-                </If>
-
-                <If when={newBranchOpen()}>
-                  <View class="flex-row items-center gap-1 px-0.5 py-0.5">
-                    <Input
-                      value={newBranchName()}
-                      disabled={busy()}
-                      onChange={({ value }) => newBranchName.set(value)}
-                      onSubmit={() => void createBranch()}
-                      placeholder="feature/my-branch"
-                      autoFocus
-                      autoCapitalize="none"
-                      autoCorrect={false}
-                      submitBehavior="submit"
-                      testID="branch-toolbar-new-input"
-                      class="h-7 flex-1 min-w-0 rounded-md border border-input bg-background px-2 text-xs font-mono text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-1 focus:ring-ring"
-                    />
-                    <UiButton
+                <If
+                  when={!isSelectingWorktreeBase()}
+                  else={
+                    <Text
+                      testID="branch-toolbar-worktree-base-hint"
+                      class="px-1 py-0.5 text-[11px] leading-snug text-muted-foreground"
+                    >
+                      Worktree will branch from here when you send your first message.
+                    </Text>
+                  }
+                >
+                  <If when={!newBranchOpen()}>
+                    <Button
+                      variant="ghost"
                       size="xs"
-                      variant="primary"
-                      label={busy() ? "…" : "Create"}
+                      label="New branch"
                       disabled={busy()}
-                      onPress={() => void createBranch()}
-                      testID="branch-toolbar-new-submit"
-                    />
-                    <UiIconButton
-                      icon="x"
-                      size="xs"
-                      accessibilityLabel="Cancel new branch"
                       onPress={() => {
-                        newBranchOpen.set(false);
-                        newBranchName.set("");
                         clearTarget();
                         actionError.set(null);
+                        newBranchOpen.set(true);
                       }}
+                      leading={
+                        <UiIcon name="plus" class="size-3 shrink-0 tint-muted-foreground" />
+                      }
+                      testID="branch-toolbar-new-toggle"
+                      class="h-7 w-full justify-start gap-1.5 rounded-md px-2 text-xs font-medium text-muted-foreground hover:text-foreground"
                     />
-                  </View>
+                  </If>
+
+                  <If when={newBranchOpen()}>
+                    <View class="flex-row items-center gap-1 px-0.5 py-0.5">
+                      <Input
+                        value={newBranchName()}
+                        disabled={busy()}
+                        onChange={({ value }) => newBranchName.set(value)}
+                        onSubmit={() => void createBranch()}
+                        placeholder="feature/my-branch"
+                        autoFocus
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                        submitBehavior="submit"
+                        testID="branch-toolbar-new-input"
+                        class="h-7 flex-1 min-w-0 rounded-md border border-input bg-background px-2 text-xs font-mono text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-1 focus:ring-ring"
+                      />
+                      <UiButton
+                        size="xs"
+                        variant="primary"
+                        label={busy() ? "…" : "Create"}
+                        disabled={busy()}
+                        onPress={() => void createBranch()}
+                        testID="branch-toolbar-new-submit"
+                      />
+                      <UiIconButton
+                        icon="x"
+                        size="xs"
+                        accessibilityLabel="Cancel new branch"
+                        onPress={() => {
+                          newBranchOpen.set(false);
+                          newBranchName.set("");
+                          clearTarget();
+                          actionError.set(null);
+                        }}
+                      />
+                    </View>
+                  </If>
                 </If>
               </View>
             }
@@ -1207,12 +1320,35 @@ export function BranchToolbar(props: BranchToolbarProps) {
           <WorktreeBaseDialog
             registry={props.registry}
             target={target()}
+            submitLabel={!isWorktree() ? "Apply" : undefined}
+            description={
+              !isWorktree()
+                ? "Choose the branch or pull request for this new worktree. It will be created when you send your first message."
+                : undefined
+            }
             onClose={() => worktreeTargets.set([])}
             onCreate={async (command) => {
               const owner = target();
               const current = () =>
                 worktreeTargets()[0] === owner && owner.context === worktreeContext();
               if (!current()) return;
+              if (!isWorktree()) {
+                setPendingWorktree(owner.environmentId, owner.sourceThreadId, {
+                  baseRef: command.worktreeBaseRef ?? null,
+                  ...(command.worktreeBranch !== undefined
+                    ? { branch: command.worktreeBranch }
+                    : {}),
+                  ...(command.worktreePullRequest !== undefined
+                    ? { pullRequest: command.worktreePullRequest }
+                    : {}),
+                  ...(command.worktreeRepositories !== undefined &&
+                  command.worktreeRepositories.length > 0
+                    ? { repositories: command.worktreeRepositories }
+                    : {}),
+                });
+                worktreeTargets.set([]);
+                return;
+              }
               const receipt = await props.registry.dispatchCommand(owner.environmentId, command);
               if (!current()) return;
               if (receipt.status !== "accepted") {

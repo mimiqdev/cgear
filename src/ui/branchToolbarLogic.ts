@@ -349,6 +349,32 @@ export function resolveSelectedBranchKeys(
   return match !== undefined ? [branchRefKey(match)] : [];
 }
 
+export function resolveSelectedBaseBranchKeys(
+  branches: readonly GitBranchInfo[],
+  baseRef: string | null,
+): string[] {
+  const normalized = normalizeBranchName(baseRef);
+  if (normalized === null) return [];
+  if (normalized.startsWith("refs/remotes/")) {
+    const shortName = normalized.slice("refs/remotes/".length);
+    const match = branches.find(
+      (branch) => branch.isRemote === true && branch.name === shortName,
+    );
+    return match !== undefined ? [branchRefKey(match)] : [];
+  }
+  if (normalized.startsWith("refs/heads/")) {
+    const shortName = normalized.slice("refs/heads/".length);
+    const match = branches.find(
+      (branch) => branch.isRemote !== true && branch.name === shortName,
+    );
+    return match !== undefined ? [branchRefKey(match)] : [];
+  }
+  const match =
+    branches.find((branch) => branch.isRemote !== true && branch.name === normalized) ??
+    branches.find((branch) => branch.name === normalized);
+  return match !== undefined ? [branchRefKey(match)] : [];
+}
+
 export function shouldKeepBranchComboboxOpenOnSelect(
   branch: Pick<GitBranchInfo, "name" | "isRemote" | "current">,
   currentBranch: string | null,
