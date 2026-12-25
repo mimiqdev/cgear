@@ -475,6 +475,7 @@ export function ChatComposer(props: ChatComposerProps) {
   const historyIndex = signal<number>(-1);
   const historyDraft = signal("");
   const composerFocusWithin = signal(false);
+  const editorFocused = signal(false);
   const imeComposing = signal(false);
   const queuedEditIme = createImeCompositionTracker();
 
@@ -779,6 +780,7 @@ export function ChatComposer(props: ChatComposerProps) {
       queuedEditIme.reset();
       imeComposing.set(false);
       composerFocusWithin.set(false);
+      editorFocused.set(false);
       editingQueuedRunId.set(null);
       editingQueuedOriginalText.set("");
       editingQueuedText.set("");
@@ -1963,6 +1965,32 @@ export function ChatComposer(props: ChatComposerProps) {
         closeStashPanel(true);
       },
     }, { when: "always", overFocused: true, repeat: false }));
+  });
+
+  // Intercept plain Enter while the RichEditor itself is focused so Enter sends
+  // instead of splitting a paragraph; Shift+Enter / Alt+Enter still insert newlines.
+  // NSH 0.11.0's RichEditorPlugin.captureKeys does not intercept Enter before splitBlock.
+  effect(() => {
+    if (
+      !editorFocused() ||
+      imeComposing() ||
+      stashMenuOpen() ||
+      mentionMenuOpen() ||
+      inlineCitationEditor() !== null ||
+      editingQueuedRunId() !== null ||
+      activeImagePreview() !== null
+    ) {
+      return;
+    }
+    cleanup(
+      keymap.bind(
+        "enter",
+        () => {
+          submitFromKeyboard();
+        },
+        { when: "always", overFocused: true, repeat: false },
+      ),
+    );
   });
 
   const historyUpArmed = computed(() => {
@@ -5722,6 +5750,7 @@ export function ChatComposer(props: ChatComposerProps) {
                   cursorAfterContextChip.set(false);
                   imeComposing.set(false);
                   composerFocusWithin.set(false);
+                  editorFocused.set(false);
                 }
               });
 
@@ -5740,14 +5769,20 @@ export function ChatComposer(props: ChatComposerProps) {
                     if (disposed) return;
                     props.onEditorFocus?.(rowHandle);
                     if (rowSnapshot !== null) rowSnapshot.focused = true;
-                    if (currentComposerKey() === rowKey) composerFocusWithin.set(true);
+                    if (currentComposerKey() === rowKey) {
+                      composerFocusWithin.set(true);
+                      editorFocused.set(true);
+                    }
                   }}
                   onBlur={() => {
                     if (!disposed && composerInput === rowHandle) props.onEditorFocus?.(null);
                     if (!disposed && rowSnapshot !== null && currentComposerKey() === rowKey) {
                       rowSnapshot.focused = false;
                     }
-                    if (currentComposerKey() === rowKey) composerFocusWithin.set(false);
+                    if (currentComposerKey() === rowKey) {
+                      composerFocusWithin.set(false);
+                      editorFocused.set(false);
+                    }
                   }}
                   onChange={() => {
                     syncFromEditor();
