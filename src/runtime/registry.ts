@@ -86,6 +86,10 @@ import type {
   RequestId,
   RunId,
   RuntimeMode,
+  DeleteSavedSecretResponse,
+  SaveSecretRequest,
+  SavedSecretSummary,
+  SavedSecretsListResponse,
   ScanAgentSessionsResponse,
   ScheduledTaskRecord,
   SecretRequestRespondRequest,
@@ -214,6 +218,9 @@ import {
   watchThreadPullRequest as watchThreadPullRequestHttp,
   unwatchThreadPullRequest as unwatchThreadPullRequestHttp,
   respondThreadPullRequest as respondThreadPullRequestHttp,
+  listSavedSecrets as listSavedSecretsHttp,
+  saveSecret as saveSecretHttp,
+  deleteSavedSecret as deleteSavedSecretHttp,
   respondSecretRequest as respondSecretRequestHttp,
   reviewThreadPullRequest as reviewThreadPullRequestHttp,
   mergeThreadPullRequest as mergeThreadPullRequestHttp,
@@ -2270,6 +2277,42 @@ export class ClientRegistry {
       threadId,
       requestId,
       request,
+    );
+  }
+
+  async listSavedSecrets(
+    environmentId: EnvironmentId,
+    signal?: AbortSignal,
+  ): Promise<SavedSecretsListResponse> {
+    const connection = this.requireConnection(environmentId);
+    return listSavedSecretsHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      signal,
+    );
+  }
+
+  async saveSecret(
+    environmentId: EnvironmentId,
+    request: SaveSecretRequest,
+  ): Promise<SavedSecretSummary> {
+    const connection = this.requireConnection(environmentId);
+    return saveSecretHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      request,
+    );
+  }
+
+  async deleteSavedSecret(
+    environmentId: EnvironmentId,
+    id: string,
+  ): Promise<DeleteSavedSecretResponse> {
+    const connection = this.requireConnection(environmentId);
+    return deleteSavedSecretHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      id,
     );
   }
 

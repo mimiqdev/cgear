@@ -211,6 +211,12 @@ import {
   textOffsetToSelectionPos,
   type ContextChipSpec,
 } from "./composerRichEditor";
+import { PastedSecretChips } from "./PastedSecretChips";
+import {
+  detectPastedSecrets,
+  redactSecretOccurrences,
+  type DetectedPastedSecret,
+} from "./pastedSecretDetection";
 import {
   COMPACT_TABS_LIST_CLASS,
   COMPACT_TABS_TRIGGER_CLASS,
@@ -533,6 +539,24 @@ export function ChatComposer(props: ChatComposerProps) {
   let filePickerInput: WebFileInputLike | null = null;
 
   const store = computed(() => props.registry.activeStore());
+  const detectedSecrets = computed(() => detectPastedSecrets(draft()));
+  const handleRedactSecrets = (
+    targets: readonly DetectedPastedSecret[],
+    replacementFor: (secret: DetectedPastedSecret) => string,
+  ) => {
+    const current = draft();
+    const next = redactSecretOccurrences(current, targets, replacementFor);
+    if (next === current) return;
+    draft.set(next);
+    activeRowSetDraft?.(next);
+    const envId = props.registry.activeEnvironmentId();
+    const threadId = targetThreadId();
+    if (envId !== null && threadId !== null) {
+      void props.registry.setDraft(envId, threadId, next).catch((persistError) => {
+        error.set(describeError(persistError));
+      });
+    }
+  };
   const targetThreadId = computed<ThreadId | null>(() =>
     props.threadId !== undefined ? props.threadId : props.registry.activeThreadId(),
   );
@@ -5167,6 +5191,15 @@ export function ChatComposer(props: ChatComposerProps) {
                 </If>
               </View>
             </If>
+
+          <If when={detectedSecrets().length > 0}>
+            <PastedSecretChips
+              registry={props.registry}
+              environmentId={props.registry.activeEnvironmentId()}
+              secrets={detectedSecrets()}
+              onRedact={handleRedactSecrets}
+            />
+          </If>
 
           <Each of={activeContextRows()} key={(row) => row.key}>
             {(row) => {

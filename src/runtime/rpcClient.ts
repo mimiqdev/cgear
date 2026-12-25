@@ -101,6 +101,10 @@ import type {
   RpcError,
   RunId,
   RuntimeMode,
+  DeleteSavedSecretResponse,
+  SaveSecretRequest,
+  SavedSecretSummary,
+  SavedSecretsListResponse,
   ScanAgentSessionsResponse,
   ScheduledTaskRecord,
   ScheduledThreadStrategy,
@@ -1591,6 +1595,42 @@ export async function respondSecretRequest(
     postJsonInit(token, request),
   );
   return expectRecord<SecretRequestRespondResponse>(payload, "secret request respond");
+}
+
+export async function listSavedSecrets(
+  baseUrl: string,
+  token: string,
+  signal?: AbortSignal,
+): Promise<SavedSecretsListResponse> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, "/api/secrets"),
+    getInit(token, signal),
+  );
+  return expectRecord<SavedSecretsListResponse>(payload, "saved secrets list");
+}
+
+export async function saveSecret(
+  baseUrl: string,
+  token: string,
+  request: SaveSecretRequest,
+): Promise<SavedSecretSummary> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, "/api/secrets"),
+    postJsonInit(token, request),
+  );
+  return expectRecord<SavedSecretSummary>(payload, "save secret");
+}
+
+export async function deleteSavedSecret(
+  baseUrl: string,
+  token: string,
+  id: string,
+): Promise<DeleteSavedSecretResponse> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, `/api/secrets/${encodeURIComponent(id)}`),
+    { method: "DELETE", headers: authGetHeaders(token) },
+  );
+  return expectRecord<DeleteSavedSecretResponse>(payload, "delete saved secret");
 }
 
 export async function fetchThreadPreview(

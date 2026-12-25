@@ -181,16 +181,28 @@ impl SecretRequestStatus {
 /// Request body for `POST /api/threads/{thread_id}/secret-requests/{request_id}/respond`.
 /// Intentionally implements `Debug` without exposing secret values.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
+#[serde(tag = "action", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum SecretRequestRespondRequest {
-    Submit { value: String },
+    Submit {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        saved_secret_id: Option<String>,
+    },
     Cancel,
 }
 
 impl std::fmt::Debug for SecretRequestRespondRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Submit { .. } => f.debug_struct("Submit").field("value", &"[REDACTED]").finish(),
+            Self::Submit {
+                value,
+                saved_secret_id,
+            } => f
+                .debug_struct("Submit")
+                .field("value", &value.as_ref().map(|_| "[REDACTED]"))
+                .field("saved_secret_id", saved_secret_id)
+                .finish(),
             Self::Cancel => f.write_str("Cancel"),
         }
     }
@@ -201,6 +213,60 @@ impl std::fmt::Debug for SecretRequestRespondRequest {
 pub struct SecretRequestRespondResponse {
     pub ok: bool,
     pub status: SecretRequestStatus,
+}
+
+/// Non-secret metadata + masked preview for a vaulted secret returned by `GET /api/secrets`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedSecretSummary {
+    pub id: String,
+    pub name: String,
+    pub env_var: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub preview: String,
+    pub created_at: IsoDateTime,
+    pub updated_at: IsoDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedSecretsListResponse {
+    pub secrets: Vec<SavedSecretSummary>,
+}
+
+/// Request body for `POST /api/secrets` (create or update a vaulted secret).
+/// Intentionally implements `Debug` without exposing secret values.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveSecretRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub name: String,
+    pub env_var: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+impl std::fmt::Debug for SaveSecretRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SaveSecretRequest")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("env_var", &self.env_var)
+            .field("description", &self.description)
+            .field("value", &self.value.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteSavedSecretResponse {
+    pub ok: bool,
+    pub id: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

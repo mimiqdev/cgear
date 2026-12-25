@@ -65,6 +65,7 @@ pub struct AppState {
     pub(crate) receive_locks: Arc<[tokio::sync::Mutex<()>; 64]>,
     pub attachment_store: Arc<AttachmentStore>,
     pub preview_browser: crate::preview_browser::PreviewBrowserManager,
+    pub saved_secrets_key: crate::saved_secrets::SavedSecretsKey,
     pub secret_requests: crate::secret_requests::SecretRequestManager,
     pub pr_watcher: PrWatcher,
     pub resource_telemetry: Arc<std::sync::RwLock<crate::resource_telemetry::ResourceTelemetryStore>>,
@@ -196,6 +197,7 @@ impl AppState {
             receive_locks: Arc::new(std::array::from_fn(|_| tokio::sync::Mutex::new(()))),
             attachment_store,
             preview_browser,
+            saved_secrets_key: crate::saved_secrets::SavedSecretsKey::new(),
             secret_requests,
             pr_watcher: PrWatcher::new(),
             resource_telemetry: Arc::new(std::sync::RwLock::new(
@@ -218,6 +220,7 @@ impl AppState {
 
     pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
         self.secret_requests.set_files_dir(data_dir.join("secret-files"));
+        self.saved_secrets_key.clear_cache();
         self.state_dir = Some(data_dir);
         self
     }
@@ -1955,6 +1958,15 @@ fn build_inner_router(state: AppState) -> Router {
             post(workspace_api::post_create_project_from_thread),
         )
         .route("/api/threads/{thread_id}/items", get(get_thread_items))
+        .route(
+            "/api/secrets",
+            get(crate::saved_secrets::get_saved_secrets)
+                .post(crate::saved_secrets::post_save_secret),
+        )
+        .route(
+            "/api/secrets/{id}",
+            delete(crate::saved_secrets::delete_saved_secret),
+        )
         .route(
             "/api/threads/{thread_id}/secret-requests/{request_id}/respond",
             post(crate::secret_requests::post_secret_request_respond),
