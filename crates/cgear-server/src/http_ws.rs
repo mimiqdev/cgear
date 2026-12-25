@@ -581,7 +581,7 @@ async fn environment_descriptor(state: &AppState) -> Result<EnvironmentDescripto
         .orchestrator
         .get_or_init_environment_meta()
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    let providers = state.registry.list_descriptors().await;
+    let providers = state.registry.snapshot_descriptors();
     Ok(EnvironmentDescriptor {
         environment_id: meta.environment_id,
         name: meta.display_name,

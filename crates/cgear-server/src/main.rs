@@ -313,11 +313,6 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
         registry.set_instance_rebuilder(Arc::new(rebuilder));
     }
 
-    let warm_registry = registry.clone();
-    tokio::spawn(async move {
-        warm_registry.warm_descriptors().await;
-    });
-
     for project in &args.projects {
         let workspace_root = std::fs::canonicalize(project).unwrap_or_else(|_| project.clone());
         let workspace_root_str = workspace_root.to_string_lossy().into_owned();
@@ -384,6 +379,10 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
     .with_web_dir(args.web_dir.clone())
     .with_preview_browser_config(preview_config);
     let worker = EffectWorker::start(orchestrator.clone(), registry.clone());
+    let warm_registry = registry.clone();
+    tokio::spawn(async move {
+        warm_registry.warm_descriptors().await;
+    });
     let shutdown_handle = worker.shutdown_handle();
     let shutdown_orch = orchestrator.clone();
     let reconciled_on_signal = Arc::new(std::sync::atomic::AtomicBool::new(false));

@@ -432,3 +432,64 @@ async fn refresh_instance_with_settings_updates_cache_only_on_success() {
     assert_eq!(after_success[0].models[0].id, "v2");
     assert_eq!(v2.calls(), 0);
 }
+
+#[tokio::test]
+async fn snapshot_descriptors_returns_starting_without_blocking_on_probe() {
+    let registry = ProviderRegistry::new();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let pi = StubAdapter::new("pi", ProviderDriverKind::Pi, &["p1"])
+        .with_gate(started.clone(), release.clone());
+    let codex = StubAdapter::new("codex", ProviderDriverKind::Codex, &["c1"]);
+    registry.register(pi.clone(), "Pi", true);
+    registry.register(codex.clone(), "Codex", false);
+
+    // Before warming, enabled provider reports Starting without calling list_models;
+    // disabled provider reports Unavailable.
+    let initial = registry.snapshot_descriptors();
+    assert_eq!(initial.len(), 2);
+    let pi_initial = initial
+        .iter()
+        .find(|d| d.instance_id.as_str() == "pi")
+        .expect("pi descriptor");
+    assert_eq!(pi_initial.status, ProviderStatus::Starting);
+    assert!(pi_initial.models.is_empty());
+    let codex_initial = initial
+        .iter()
+        .find(|d| d.instance_id.as_str() == "codex")
+        .expect("codex descriptor");
+    assert_eq!(
+        codex_initial.status,
+        ProviderStatus::Unavailable {
+            reason: "disabled".to_owned()
+        }
+    );
+    assert_eq!(pi.calls(), 0);
+    assert_eq!(codex.calls(), 0);
+
+    // While warm_descriptors is blocked inside list_models, snapshot_descriptors still returns immediately.
+    let warm_registry = registry.clone();
+    let warm = tokio::spawn(async move { warm_registry.warm_descriptors().await });
+    started.notified().await;
+
+    let during_probe = registry.snapshot_descriptors();
+    let pi_during = during_probe
+        .iter()
+        .find(|d| d.instance_id.as_str() == "pi")
+        .expect("pi descriptor during probe");
+    assert_eq!(pi_during.status, ProviderStatus::Starting);
+    assert!(pi_during.models.is_empty());
+
+    release.notify_waiters();
+    warm.await.expect("warm finishes");
+
+    let after_probe = registry.snapshot_descriptors();
+    let pi_after = after_probe
+        .iter()
+        .find(|d| d.instance_id.as_str() == "pi")
+        .expect("pi descriptor after probe");
+    assert_eq!(pi_after.status, ProviderStatus::Ready);
+    assert_eq!(pi_after.models.len(), 1);
+    assert_eq!(pi_after.models[0].id, "p1");
+    assert_eq!(pi.calls(), 1);
+}
