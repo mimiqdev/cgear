@@ -1,12 +1,13 @@
 //! Workspace-scoped filesystem access with a strict path jail.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read};
-use std::sync::Mutex;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use cgear_contracts::{
@@ -14,6 +15,7 @@ use cgear_contracts::{
     FileSearchMatch, FileSearchMatchRange, FileWriteRequest, FileWriteResult, FsBrowseEntry,
     FsBrowseResult, IgnoredFileEntry, IgnoredFilesResult, ProjectScript, ProjectScriptOptions, ProjectScriptsSnapshot,
 };
+use memchr::memmem;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -34,6 +36,13 @@ const CONTENT_SEARCH_MAX_MATCHES_PER_FILE: usize = 100;
 const MAX_ENTRY_SCAN: usize = 25_000;
 const DEFAULT_ENTRY_SEARCH_LIMIT: usize = 80;
 const ENTRY_SEARCH_SKIP_NAMES: &[&str] = &[".git", "node_modules", "target", ".nsh"];
+const MAX_CACHED_ENTRY_ROOTS: usize = 8;
+const ENTRY_INDEX_MAX_AGE: Duration = Duration::from_secs(30);
+const PARALLEL_SEARCH_MIN_FILES: usize = 128;
+const PARALLEL_SEARCH_CHUNK_FILES: usize = 64;
+const PARALLEL_SEARCH_MAX_WORKERS: usize = 6;
+#[cfg(target_os = "linux")]
+const MAX_INOTIFY_WATCHES_PER_ROOT: usize = 2_048;
 
 /// Lexically normalize a workspace-relative path, rejecting absolute paths, NUL bytes, and any
 /// `..` component. An empty path is allowed and normalizes to an empty path (the root itself).
@@ -522,6 +531,7 @@ pub fn write_file(root_path: impl AsRef<Path>, req: FileWriteRequest) -> Result<
         return Err(error).with_context(|| format!("failed to write {}", req.path));
     }
 
+    invalidate_entry_index(&canonical_root);
     Ok(FileWriteResult {
         missing: false,
         path: normalized_path,
@@ -593,18 +603,16 @@ pub fn search_files_content(
     if !root.is_dir() {
         bail!("workspace root is not a directory: {}", root.display());
     }
-    let literal = || SearchMatcher::Literal(if case_sensitive {
-        query.to_owned()
-    } else {
-        query.to_lowercase()
-    });
     let (matcher, regex_fallback_error) = if use_regex {
         match Regex::compile(query, case_sensitive) {
             Ok(regex) => (SearchMatcher::Regex(regex), None),
-            Err(err) => (literal(), Some(err.to_string())),
+            Err(err) => (
+                SearchMatcher::compile_literal(query, case_sensitive),
+                Some(err.to_string()),
+            ),
         }
     } else {
-        (literal(), None)
+        (SearchMatcher::compile_literal(query, case_sensitive), None)
     };
     let mut state = ContentSearchState {
         matches: Vec::new(),
@@ -612,18 +620,61 @@ pub fn search_files_content(
         scan_limit: max_results.saturating_add(1),
         file_capped: false,
     };
-    let mut rel_prefix = PathBuf::new();
-    let mut ignore_layers = Vec::new();
-    walk_search(
-        &root,
-        &mut rel_prefix,
-        0,
-        &matcher,
-        case_sensitive,
-        whole_word,
-        &mut state,
-        &mut ignore_layers,
-    )?;
+    // Reuse the fresh entry index file list when it covers the full tree (not capped at MAX_ENTRY_SCAN).
+    // This skips re-walking directories and re-evaluating ignore rules on every query.
+    let index = get_or_build_entry_index(&root)?;
+    if !index.scan_truncated {
+        if index.file_indices.len() >= PARALLEL_SEARCH_MIN_FILES {
+            search_indexed_files_parallel(
+                &root,
+                &index,
+                &matcher,
+                case_sensitive,
+                whole_word,
+                &mut state,
+            );
+        } else {
+            let mut buf = Vec::new();
+            let mut path_buf = PathBuf::new();
+            let mut regex_scratch = RegexScratch::default();
+            for &entry_idx in &index.file_indices {
+                if state.is_full() {
+                    break;
+                }
+                let entry = &index.entries[entry_idx];
+                path_buf.clear();
+                path_buf.push(&root);
+                path_buf.push(&entry.path);
+                search_single_file(
+                    &path_buf,
+                    &entry.path,
+                    &matcher,
+                    case_sensitive,
+                    whole_word,
+                    &mut buf,
+                    &mut regex_scratch,
+                    &mut state,
+                );
+            }
+        }
+    } else {
+        let mut buf = Vec::new();
+        let mut regex_scratch = RegexScratch::default();
+        let mut rel_buf = String::new();
+        let mut ignore_layers = Vec::new();
+        walk_search(
+            &root,
+            &mut rel_buf,
+            0,
+            &matcher,
+            case_sensitive,
+            whole_word,
+            &mut buf,
+            &mut regex_scratch,
+            &mut state,
+            &mut ignore_layers,
+        )?;
+    }
     let truncated = state.file_capped || state.matches.len() > max_results;
     state.matches.truncate(max_results);
     Ok(FileContentSearchResult {
@@ -714,22 +765,289 @@ fn is_word_char(ch: char) -> bool {
 }
 
 enum SearchMatcher {
-    Literal(String),
+    LiteralCs {
+        finder: memmem::Finder<'static>,
+        needle: Vec<u8>,
+        is_ascii: bool,
+    },
+    AsciiLiteralCi {
+        needle_lower: Vec<u8>,
+        anchor_idx: usize,
+        anchor_lo: u8,
+        anchor_hi: u8,
+    },
+    UnicodeLiteralCi(String),
     Regex(Regex),
 }
 
+fn ascii_ci_anchor_rank(byte: u8) -> u8 {
+    // Prefer rare punctuation/symbols/digits over frequent English letters so memchr skips further.
+    match byte {
+        b'e' | b't' | b'a' | b'o' | b'i' | b'n' | b's' | b'r' | b'h' | b'l' => 250,
+        b' ' => 255,
+        b'd' | b'c' | b'u' | b'm' | b'w' | b'f' | b'g' | b'y' | b'p' | b'b' => 180,
+        b'v' | b'k' => 120,
+        b'a'..=b'z' => 80, // j, q, x, z
+        b'0'..=b'9' => 50,
+        b'_' | b'-' | b'.' | b'/' => 40,
+        _ => 10,
+    }
+}
+
 impl SearchMatcher {
-    fn find_ranges(
-        &self,
-        line: &str,
-        case_sensitive: bool,
-        whole_word: bool,
-    ) -> Vec<(usize, usize)> {
-        match self {
-            Self::Literal(needle) => literal_find_ranges(line, needle, case_sensitive, whole_word),
-            Self::Regex(regex) => regex.find_ranges(line, whole_word),
+    fn compile_literal(query: &str, case_sensitive: bool) -> Self {
+        if case_sensitive {
+            let needle = query.as_bytes().to_vec();
+            let is_ascii = needle.is_ascii();
+            let finder = memmem::Finder::new(&needle).into_owned();
+            Self::LiteralCs {
+                finder,
+                needle,
+                is_ascii,
+            }
+        } else if query.is_ascii() {
+            let needle_lower = query.to_ascii_lowercase().into_bytes();
+            let (anchor_idx, &anchor_lo) = needle_lower
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, &b)| ascii_ci_anchor_rank(b))
+                .expect("non-empty query");
+            let anchor_hi = anchor_lo.to_ascii_uppercase();
+            Self::AsciiLiteralCi {
+                needle_lower,
+                anchor_idx,
+                anchor_lo,
+                anchor_hi,
+            }
+        } else {
+            Self::UnicodeLiteralCi(query.to_lowercase())
         }
     }
+
+    fn find_ranges_in_line(
+        &self,
+        line: &str,
+        whole_word: bool,
+        regex_scratch: &mut RegexScratch,
+    ) -> Vec<(usize, usize)> {
+        match self {
+            Self::LiteralCs { needle, .. } => {
+                literal_find_ranges(line, std::str::from_utf8(needle).unwrap_or(""), true, whole_word)
+            }
+            Self::AsciiLiteralCi { needle_lower, .. } => {
+                literal_find_ranges(
+                    line,
+                    std::str::from_utf8(needle_lower).unwrap_or(""),
+                    false,
+                    whole_word,
+                )
+            }
+            Self::UnicodeLiteralCi(needle) => literal_find_ranges(line, needle, false, whole_word),
+            Self::Regex(regex) => regex.find_ranges(line, whole_word, regex_scratch),
+        }
+    }
+}
+
+#[inline]
+fn is_ascii_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+#[inline]
+fn byte_match_word_ok(text: &str, start: usize, end: usize) -> bool {
+    let bytes = text.as_bytes();
+    let before_ok = if start == 0 {
+        true
+    } else {
+        let prev = bytes[start - 1];
+        if prev < 0x80 {
+            !is_ascii_word_byte(prev)
+        } else {
+            text[..start].chars().next_back().is_none_or(|c| !is_word_char(c))
+        }
+    };
+    if !before_ok {
+        return false;
+    }
+    if end == bytes.len() {
+        true
+    } else {
+        let next = bytes[end];
+        if next < 0x80 {
+            !is_ascii_word_byte(next)
+        } else {
+            text[end..].chars().next().is_none_or(|c| !is_word_char(c))
+        }
+    }
+}
+
+/// Find non-overlapping byte ranges inside `line` for a case-sensitive literal or ASCII CI literal.
+fn find_line_byte_ranges_cs(
+    line: &str,
+    finder: &memmem::Finder<'_>,
+    needle_len: usize,
+    whole_word: bool,
+    out: &mut Vec<(usize, usize)>,
+) {
+    out.clear();
+    let bytes = line.as_bytes();
+    if needle_len == 0 || needle_len > bytes.len() {
+        return;
+    }
+    let mut pos = 0usize;
+    while pos + needle_len <= bytes.len() && out.len() < MAX_SEARCH_PREVIEW_CHARS {
+        let Some(rel) = finder.find(&bytes[pos..]) else {
+            break;
+        };
+        let start = pos + rel;
+        let end = start + needle_len;
+        if !whole_word || byte_match_word_ok(line, start, end) {
+            out.push((start, end));
+            pos = end;
+        } else {
+            // Advance by one UTF-8 char to stay aligned on char boundaries.
+            pos = start + line[start..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+}
+
+#[inline]
+fn find_next_ascii_ci_byte(
+    haystack: &[u8],
+    needle_lower: &[u8],
+    anchor_idx: usize,
+    anchor_lo: u8,
+    anchor_hi: u8,
+    start_from: usize,
+) -> Option<usize> {
+    let needle_len = needle_lower.len();
+    if start_from + needle_len > haystack.len() {
+        return None;
+    }
+    let mut search_from = start_from + anchor_idx;
+    let search_end = haystack.len() - (needle_len - anchor_idx - 1);
+    while search_from < search_end {
+        let slice = &haystack[search_from..search_end];
+        let rel = if anchor_lo == anchor_hi {
+            memchr::memchr(anchor_lo, slice)?
+        } else {
+            memchr::memchr2(anchor_lo, anchor_hi, slice)?
+        };
+        let anchor_pos = search_from + rel;
+        let candidate_start = anchor_pos - anchor_idx;
+        if haystack[candidate_start..candidate_start + needle_len]
+            .eq_ignore_ascii_case(needle_lower)
+        {
+            return Some(candidate_start);
+        }
+        search_from = anchor_pos + 1;
+    }
+    None
+}
+
+fn find_line_byte_ranges_ascii_ci(
+    line: &str,
+    needle_lower: &[u8],
+    anchor_idx: usize,
+    anchor_lo: u8,
+    anchor_hi: u8,
+    whole_word: bool,
+    out: &mut Vec<(usize, usize)>,
+) {
+    out.clear();
+    let bytes = line.as_bytes();
+    let needle_len = needle_lower.len();
+    if needle_len == 0 || needle_len > bytes.len() {
+        return;
+    }
+    let mut pos = 0usize;
+    while out.len() < MAX_SEARCH_PREVIEW_CHARS {
+        let Some(start) = find_next_ascii_ci_byte(
+            bytes,
+            needle_lower,
+            anchor_idx,
+            anchor_lo,
+            anchor_hi,
+            pos,
+        ) else {
+            break;
+        };
+        let end = start + needle_len;
+        if !whole_word || byte_match_word_ok(line, start, end) {
+            out.push((start, end));
+            pos = end;
+        } else {
+            pos = start + 1;
+        }
+    }
+}
+
+fn byte_ranges_to_char_ranges(line: &str, is_ascii: bool, byte_ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    if is_ascii {
+        return byte_ranges.to_vec();
+    }
+    let mut out = Vec::with_capacity(byte_ranges.len());
+    let mut byte_cursor = 0usize;
+    let mut char_cursor = 0usize;
+    for &(bs, be) in byte_ranges {
+        char_cursor += line[byte_cursor..bs].chars().count();
+        let cs = char_cursor;
+        char_cursor += line[bs..be].chars().count();
+        let ce = char_cursor;
+        byte_cursor = be;
+        out.push((cs, ce));
+    }
+    out
+}
+
+fn line_bounds_containing(bytes: &[u8], pos: usize) -> (usize, usize) {
+    let start = memchr::memrchr(b'\n', &bytes[..pos]).map_or(0, |i| i + 1);
+    let end = memchr::memchr(b'\n', &bytes[pos..]).map_or(bytes.len(), |i| pos + i);
+    (start, end)
+}
+
+fn push_byte_matched_line(
+    rel: &str,
+    text: &str,
+    line_start: usize,
+    line_end: usize,
+    is_ascii: bool,
+    line_num: u32,
+    byte_ranges: &[(usize, usize)],
+    file_matches: &mut usize,
+    state: &mut ContentSearchState,
+) -> bool {
+    if *file_matches >= CONTENT_SEARCH_MAX_MATCHES_PER_FILE {
+        state.file_capped = true;
+        return false;
+    }
+    let raw_line = &text[line_start..line_end];
+    let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    let trimmed_len = line.len();
+    let clamped: Vec<(usize, usize)> = if line.len() == raw_line.len() {
+        byte_ranges.to_vec()
+    } else {
+        byte_ranges
+            .iter()
+            .filter_map(|&(s, e)| {
+                if s >= trimmed_len {
+                    None
+                } else {
+                    Some((s, e.min(trimmed_len)))
+                }
+            })
+            .collect()
+    };
+    let char_ranges = byte_ranges_to_char_ranges(line, is_ascii, &clamped);
+    let (preview, match_ranges) = build_match_centered_preview(line, &char_ranges);
+    state.matches.push(FileSearchMatch {
+        path: rel.to_owned(),
+        line: line_num,
+        preview,
+        match_ranges,
+    });
+    *file_matches += 1;
+    !state.is_full()
 }
 
 fn literal_find_ranges(
@@ -1268,6 +1586,15 @@ impl RegexParser {
     }
 }
 
+#[derive(Default)]
+struct RegexScratch {
+    visited: Vec<u32>,
+    current: Vec<usize>,
+    next: Vec<usize>,
+    seeds: Vec<usize>,
+    stack: Vec<usize>,
+}
+
 /// Zero-dependency Thompson NFA regex matcher (linear time per starting position, no backtracking).
 struct Regex {
     states: Vec<NfaState>,
@@ -1326,14 +1653,14 @@ impl Regex {
         }
     }
 
-    fn find_ranges(&self, line: &str, whole_word: bool) -> Vec<(usize, usize)> {
+    fn find_ranges(&self, line: &str, whole_word: bool, scratch: &mut RegexScratch) -> Vec<(usize, usize)> {
         let chars: Vec<char> = line.chars().collect();
-        let mut visited = vec![0u32; self.states.len()];
+        if scratch.visited.len() != self.states.len() {
+            scratch.visited.resize(self.states.len(), 0);
+        } else {
+            scratch.visited.fill(0);
+        }
         let mut stamp = 0u32;
-        let mut current = Vec::new();
-        let mut next = Vec::new();
-        let mut seeds = Vec::new();
-        let mut stack = Vec::new();
         let mut ranges = Vec::new();
 
         let mut start_pos = 0usize;
@@ -1342,27 +1669,31 @@ impl Regex {
                 start_pos += 1;
                 continue;
             }
-            seeds.clear();
-            seeds.push(self.start);
+            scratch.seeds.clear();
+            scratch.seeds.push(self.start);
             stamp = stamp.wrapping_add(1);
             if stamp == 0 {
-                visited.fill(0);
+                scratch.visited.fill(0);
                 stamp = 1;
             }
             self.epsilon_closure(
-                &seeds,
+                &scratch.seeds,
                 &chars,
                 start_pos,
-                &mut current,
-                &mut visited,
+                &mut scratch.current,
+                &mut scratch.visited,
                 stamp,
-                &mut stack,
+                &mut scratch.stack,
             );
 
             let mut best_end: Option<usize> = None;
             for pos in start_pos..=chars.len() {
                 let end_word_ok = !whole_word || pos == chars.len() || !is_word_char(chars[pos]);
-                if end_word_ok && current.iter().any(|&s| matches!(self.states[s], NfaState::Match))
+                if end_word_ok
+                    && scratch
+                        .current
+                        .iter()
+                        .any(|&s| matches!(self.states[s], NfaState::Match))
                 {
                     best_end = Some(pos);
                 }
@@ -1370,32 +1701,32 @@ impl Regex {
                     break;
                 }
                 let ch = chars[pos];
-                seeds.clear();
-                for &state_id in &current {
+                scratch.seeds.clear();
+                for &state_id in &scratch.current {
                     if let NfaState::Char(ref matcher, next_state) = self.states[state_id]
                         && matcher.matches(ch, self.case_sensitive)
                     {
-                        seeds.push(next_state);
+                        scratch.seeds.push(next_state);
                     }
                 }
-                if seeds.is_empty() {
+                if scratch.seeds.is_empty() {
                     break;
                 }
                 stamp = stamp.wrapping_add(1);
                 if stamp == 0 {
-                    visited.fill(0);
+                    scratch.visited.fill(0);
                     stamp = 1;
                 }
                 self.epsilon_closure(
-                    &seeds,
+                    &scratch.seeds,
                     &chars,
                     pos + 1,
-                    &mut next,
-                    &mut visited,
+                    &mut scratch.next,
+                    &mut scratch.visited,
                     stamp,
-                    &mut stack,
+                    &mut scratch.stack,
                 );
-                std::mem::swap(&mut current, &mut next);
+                std::mem::swap(&mut scratch.current, &mut scratch.next);
             }
 
             if let Some(end_pos) = best_end {
@@ -1542,7 +1873,6 @@ enum IgnoreLayerKind {
 #[derive(Debug, Clone)]
 struct IgnoreLayer {
     directory: String,
-    priority: usize,
     kind: IgnoreLayerKind,
     rules: IgnoreRules,
 }
@@ -1869,40 +2199,64 @@ fn push_directory_ignore_layers(
     dir: &Path,
     directory: &str,
     depth: usize,
+    has_ignore: bool,
+    has_gitignore: bool,
+    has_dot_git: bool,
     layers: &mut Vec<IgnoreLayer>,
-) {
-    if let Some(rules) = read_ignore_rules(&dir.join(".ignore")) {
+) -> Option<(PathBuf, Option<PathBuf>)> {
+    if has_ignore
+        && let Some(rules) = read_ignore_rules(&dir.join(".ignore"))
+        && !rules.patterns.is_empty()
+    {
         layers.push(IgnoreLayer {
             directory: directory.to_owned(),
-            priority: 0,
             kind: IgnoreLayerKind::IgnoreFile,
             rules,
         });
     }
-    let base_priority = depth * 2;
-    if let Some(rules) = read_ignore_rules(&dir.join(".gitignore")) {
+    // Push `.git/info/exclude` before `.gitignore` at the same depth so `layers.iter().rev()`
+    // visits in exact descending priority order (deepest `.gitignore` > deepest `exclude` > parent ...).
+    let mut git_watch_dirs = None;
+    if has_dot_git
+        && let Some(exclude_path) = git_info_exclude_path(dir)
+        && let Some(root) = dir.ancestors().nth(depth)
+    {
+        let dot_git = dir.join(".git");
+        let dot_git_is_dir = fs::symlink_metadata(&dot_git).is_ok_and(|m| m.is_dir());
+        let info_dir = exclude_path.parent().map(Path::to_path_buf);
+        if let Ok(resolved) = fs::canonicalize(&exclude_path) {
+            if resolved.starts_with(root) {
+                if let Some(rules) = read_ignore_rules(&exclude_path)
+                    && !rules.patterns.is_empty()
+                {
+                    layers.push(IgnoreLayer {
+                        directory: directory.to_owned(),
+                        kind: IgnoreLayerKind::GitInfoExclude,
+                        rules,
+                    });
+                }
+                if dot_git_is_dir {
+                    git_watch_dirs = Some((dot_git, info_dir));
+                }
+            }
+        } else if dot_git_is_dir
+            && let Ok(resolved_git) = fs::canonicalize(&dot_git)
+            && resolved_git.starts_with(root)
+        {
+            git_watch_dirs = Some((dot_git, None));
+        }
+    }
+    if has_gitignore
+        && let Some(rules) = read_ignore_rules(&dir.join(".gitignore"))
+        && !rules.patterns.is_empty()
+    {
         layers.push(IgnoreLayer {
             directory: directory.to_owned(),
-            priority: base_priority + 2,
             kind: IgnoreLayerKind::GitIgnore,
             rules,
         });
     }
-    // Both walkers start at a canonical workspace root and skip symlink directories.
-    // A gitdir pointer or an intermediate link must not import external rules.
-    if let Some(exclude_path) = git_info_exclude_path(dir)
-        && let Some(root) = dir.ancestors().nth(depth)
-        && let Ok(resolved) = fs::canonicalize(&exclude_path)
-        && resolved.starts_with(root)
-        && let Some(rules) = read_ignore_rules(&exclude_path)
-    {
-        layers.push(IgnoreLayer {
-            directory: directory.to_owned(),
-            priority: base_priority + 1,
-            kind: IgnoreLayerKind::GitInfoExclude,
-            rules,
-        });
-    }
+    git_watch_dirs
 }
 
 fn relative_to_ignore_directory<'a>(
@@ -1918,29 +2272,32 @@ fn relative_to_ignore_directory<'a>(
 }
 
 fn decide_ignored(relative_path: &str, is_dir: bool, layers: &[IgnoreLayer]) -> bool {
-    // Like ripgrep and fff, the nearest `.ignore` that matches decides before any `.gitignore`.
-    for layer in layers.iter().rev() {
-        if layer.kind != IgnoreLayerKind::IgnoreFile {
-            continue;
+    if !layers.is_empty() {
+        // Like ripgrep and fff, the nearest `.ignore` that matches decides before any `.gitignore`.
+        for layer in layers.iter().rev() {
+            if layer.kind != IgnoreLayerKind::IgnoreFile {
+                continue;
+            }
+            let Some(relative) = relative_to_ignore_directory(relative_path, &layer.directory)
+            else {
+                continue;
+            };
+            if let Some(ignored) = layer.rules.decide(relative, is_dir) {
+                return ignored;
+            }
         }
-        let Some(relative) = relative_to_ignore_directory(relative_path, &layer.directory) else {
-            continue;
-        };
-        if let Some(ignored) = layer.rules.decide(relative, is_dir) {
-            return ignored;
-        }
-    }
-    let mut git_layers: Vec<&IgnoreLayer> = layers
-        .iter()
-        .filter(|layer| layer.kind != IgnoreLayerKind::IgnoreFile)
-        .collect();
-    git_layers.sort_by(|left, right| right.priority.cmp(&left.priority));
-    for layer in git_layers {
-        let Some(relative) = relative_to_ignore_directory(relative_path, &layer.directory) else {
-            continue;
-        };
-        if let Some(ignored) = layer.rules.decide(relative, is_dir) {
-            return ignored;
+        // Layers are pushed in ascending priority order, so rev() yields exact Git precedence.
+        for layer in layers.iter().rev() {
+            if layer.kind == IgnoreLayerKind::IgnoreFile {
+                continue;
+            }
+            let Some(relative) = relative_to_ignore_directory(relative_path, &layer.directory)
+            else {
+                continue;
+            };
+            if let Some(ignored) = layer.rules.decide(relative, is_dir) {
+                return ignored;
+            }
         }
     }
     let basename = relative_path.rsplit('/').next().unwrap_or(relative_path);
@@ -1961,13 +2318,406 @@ impl ContentSearchState {
     }
 }
 
+fn open_regular_file_nofollow(path: &Path) -> io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
+fn read_file_for_search(file: &mut fs::File, expected_len: u64, buf: &mut Vec<u8>) -> bool {
+    if expected_len > MAX_SEARCH_FILE_BYTES {
+        return false;
+    }
+    let len = expected_len as usize;
+    if len == 0 {
+        buf.clear();
+        return true;
+    }
+    // Request len + 1 bytes so a single read() proves EOF for unchanged files.
+    let want = len.saturating_add(1).min(MAX_SEARCH_FILE_BYTES as usize + 1);
+    buf.clear();
+    let reserve = want.saturating_sub(buf.capacity());
+    if reserve > 0 {
+        buf.reserve(reserve);
+    }
+    buf.resize(want, 0);
+    let mut filled = 0usize;
+    while filled < want {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => {
+                buf.truncate(filled);
+                return buf.len() as u64 <= MAX_SEARCH_FILE_BYTES;
+            }
+            Ok(n) => {
+                filled += n;
+                if filled == len && filled < want {
+                    buf.truncate(filled);
+                    return true;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    // File grew past expected_len while reading; finish into buf within the cap.
+    if buf.len() as u64 > MAX_SEARCH_FILE_BYTES {
+        return false;
+    }
+    let mut tail = Vec::new();
+    if file.read_to_end(&mut tail).is_err() {
+        return false;
+    }
+    buf.extend_from_slice(&tail);
+    buf.len() as u64 <= MAX_SEARCH_FILE_BYTES
+}
+
+struct ChunkSearchResult {
+    matches: Vec<FileSearchMatch>,
+    file_capped: bool,
+}
+
+fn search_indexed_files_parallel(
+    root: &Path,
+    index: &CachedEntryIndex,
+    matcher: &SearchMatcher,
+    case_sensitive: bool,
+    whole_word: bool,
+    state: &mut ContentSearchState,
+) {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let chunks: Vec<&[usize]> = index
+        .file_indices
+        .chunks(PARALLEL_SEARCH_CHUNK_FILES)
+        .collect();
+    let chunk_count = chunks.len();
+    let workers = std::thread::available_parallelism()
+        .map_or(2, std::num::NonZeroUsize::get)
+        .clamp(2, PARALLEL_SEARCH_MAX_WORKERS)
+        .min(chunk_count);
+
+    let next_chunk = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let results: Mutex<Vec<Option<ChunkSearchResult>>> =
+        Mutex::new((0..chunk_count).map(|_| None).collect());
+    let max_results = state.max_results;
+    let scan_limit = state.scan_limit;
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let mut buf = Vec::new();
+                let mut path_buf = PathBuf::new();
+                let mut regex_scratch = RegexScratch::default();
+                loop {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let chunk_idx = next_chunk.fetch_add(1, Ordering::Relaxed);
+                    if chunk_idx >= chunk_count {
+                        break;
+                    }
+                    let mut chunk_state = ContentSearchState {
+                        matches: Vec::new(),
+                        max_results,
+                        scan_limit,
+                        file_capped: false,
+                    };
+                    for &entry_idx in chunks[chunk_idx] {
+                        if chunk_state.is_full() || stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let entry = &index.entries[entry_idx];
+                        path_buf.clear();
+                        path_buf.push(root);
+                        path_buf.push(&entry.path);
+                        search_single_file(
+                            &path_buf,
+                            &entry.path,
+                            matcher,
+                            case_sensitive,
+                            whole_word,
+                            &mut buf,
+                            &mut regex_scratch,
+                            &mut chunk_state,
+                        );
+                    }
+                    if let Ok(mut guard) = results.lock() {
+                        guard[chunk_idx] = Some(ChunkSearchResult {
+                            matches: chunk_state.matches,
+                            file_capped: chunk_state.file_capped,
+                        });
+                        // Stop dispatching once the contiguous completed prefix fills scan_limit.
+                        let mut total = 0usize;
+                        let mut capped = false;
+                        for slot in guard.iter() {
+                            let Some(res) = slot.as_ref() else {
+                                break;
+                            };
+                            total += res.matches.len();
+                            capped |= res.file_capped;
+                            if total >= scan_limit || (capped && total >= max_results) {
+                                stop.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    if let Ok(mut guard) = results.lock() {
+        for slot in guard.iter_mut() {
+            if state.is_full() {
+                break;
+            }
+            let Some(res) = slot.take() else {
+                continue;
+            };
+            let remaining = state.scan_limit.saturating_sub(state.matches.len());
+            if res.matches.len() > remaining {
+                state.matches.extend(res.matches.into_iter().take(remaining));
+                break;
+            }
+            state.matches.extend(res.matches);
+            state.file_capped |= res.file_capped;
+        }
+    }
+}
+
+fn search_single_file(
+    path: &Path,
+    rel: &str,
+    matcher: &SearchMatcher,
+    case_sensitive: bool,
+    whole_word: bool,
+    buf: &mut Vec<u8>,
+    regex_scratch: &mut RegexScratch,
+    state: &mut ContentSearchState,
+) {
+    let Ok(mut file) = open_regular_file_nofollow(path) else {
+        return;
+    };
+    let Ok(meta) = file.metadata() else {
+        return;
+    };
+    if !meta.is_file() || !read_file_for_search(&mut file, meta.len(), buf) {
+        return;
+    }
+    if memchr::memchr(0, &buf[..buf.len().min(MAX_BINARY_PROBE_BYTES)]).is_some() {
+        return;
+    }
+
+    match matcher {
+        SearchMatcher::LiteralCs {
+            finder,
+            needle,
+            is_ascii,
+        } => {
+            // Fast whole-file SIMD scan: skip UTF-8 validation and line splitting on misses.
+            let Some(first_hit) = finder.find(buf) else {
+                return;
+            };
+            let Ok(text) = std::str::from_utf8(buf) else {
+                return;
+            };
+            let file_is_ascii = *is_ascii && text.is_ascii();
+            let mut file_matches = 0usize;
+            let mut byte_ranges = Vec::new();
+            let mut cursor = first_hit;
+            let mut counted_to = 0usize;
+            let mut line_num = 1u32;
+            let bytes = text.as_bytes();
+            while cursor + needle.len() <= bytes.len() && !state.is_full() {
+                let Some(rel_pos) = finder.find(&bytes[cursor..]) else {
+                    break;
+                };
+                let hit = cursor + rel_pos;
+                let (line_start, line_end) = line_bounds_containing(bytes, hit);
+                if line_start > counted_to {
+                    let nl = memchr::memchr_iter(b'\n', &bytes[counted_to..line_start]).count();
+                    line_num = line_num.saturating_add(u32::try_from(nl).unwrap_or(u32::MAX));
+                    counted_to = line_start;
+                }
+                let raw_line = &text[line_start..line_end];
+                let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+                find_line_byte_ranges_cs(line, finder, needle.len(), whole_word, &mut byte_ranges);
+                if !byte_ranges.is_empty()
+                    && !push_byte_matched_line(
+                        rel,
+                        text,
+                        line_start,
+                        line_end,
+                        file_is_ascii,
+                        line_num,
+                        &byte_ranges,
+                        &mut file_matches,
+                        state,
+                    )
+                {
+                    break;
+                }
+                cursor = if line_end < bytes.len() {
+                    line_end + 1
+                } else {
+                    bytes.len()
+                };
+            }
+            return;
+        }
+        SearchMatcher::AsciiLiteralCi {
+            needle_lower,
+            anchor_idx,
+            anchor_lo,
+            anchor_hi,
+        } => {
+            if buf.is_ascii() {
+                // Pure ASCII file: eq_ignore_ascii_case is mathematically identical to Unicode to_lowercase().
+                let Some(first_hit) = find_next_ascii_ci_byte(
+                    buf,
+                    needle_lower,
+                    *anchor_idx,
+                    *anchor_lo,
+                    *anchor_hi,
+                    0,
+                ) else {
+                    return;
+                };
+                // Valid ASCII is guaranteed valid UTF-8.
+                let text = std::str::from_utf8(buf).expect("ascii is valid utf-8");
+                let bytes = text.as_bytes();
+                let mut file_matches = 0usize;
+                let mut byte_ranges = Vec::new();
+                let mut cursor = first_hit;
+                let mut counted_to = 0usize;
+                let mut line_num = 1u32;
+                while cursor + needle_lower.len() <= bytes.len() && !state.is_full() {
+                    let Some(hit) = find_next_ascii_ci_byte(
+                        bytes,
+                        needle_lower,
+                        *anchor_idx,
+                        *anchor_lo,
+                        *anchor_hi,
+                        cursor,
+                    ) else {
+                        break;
+                    };
+                    let (line_start, line_end) = line_bounds_containing(bytes, hit);
+                    if line_start > counted_to {
+                        let nl = memchr::memchr_iter(b'\n', &bytes[counted_to..line_start]).count();
+                        line_num = line_num.saturating_add(u32::try_from(nl).unwrap_or(u32::MAX));
+                        counted_to = line_start;
+                    }
+                    let raw_line = &text[line_start..line_end];
+                    let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+                    find_line_byte_ranges_ascii_ci(
+                        line,
+                        needle_lower,
+                        *anchor_idx,
+                        *anchor_lo,
+                        *anchor_hi,
+                        whole_word,
+                        &mut byte_ranges,
+                    );
+                    if !byte_ranges.is_empty()
+                        && !push_byte_matched_line(
+                            rel,
+                            text,
+                            line_start,
+                            line_end,
+                            true,
+                            line_num,
+                            &byte_ranges,
+                            &mut file_matches,
+                            state,
+                        )
+                    {
+                        break;
+                    }
+                    cursor = if line_end < bytes.len() {
+                        line_end + 1
+                    } else {
+                        bytes.len()
+                    };
+                }
+                return;
+            }
+            // Non-ASCII file: fall through to exact Unicode char matcher to preserve
+            // mappings like U+212A (Kelvin sign) -> 'k' and U+017F (long s) -> 's'.
+        }
+        SearchMatcher::UnicodeLiteralCi(_) | SearchMatcher::Regex(_) => {}
+    }
+
+    let _ = case_sensitive;
+    let Ok(text) = std::str::from_utf8(buf) else {
+        return;
+    };
+    let mut file_matches = 0usize;
+    for (index, raw_line) in text.split('\n').enumerate() {
+        if state.is_full() {
+            break;
+        }
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let raw_ranges = matcher.find_ranges_in_line(line, whole_word, regex_scratch);
+        if raw_ranges.is_empty() {
+            continue;
+        }
+        if file_matches >= CONTENT_SEARCH_MAX_MATCHES_PER_FILE {
+            state.file_capped = true;
+            break;
+        }
+        let (preview, match_ranges) = build_match_centered_preview(line, &raw_ranges);
+        state.matches.push(FileSearchMatch {
+            path: rel.to_owned(),
+            line: u32::try_from(index + 1).unwrap_or(u32::MAX),
+            preview,
+            match_ranges,
+        });
+        file_matches += 1;
+    }
+}
+
+fn read_dir_sorted(dir: &Path) -> Result<(Vec<(std::ffi::OsString, fs::FileType)>, bool, bool, bool)> {
+    let mut entries = Vec::new();
+    let mut has_ignore = false;
+    let mut has_gitignore = false;
+    let mut has_dot_git = false;
+    for entry in fs::read_dir(dir).with_context(|| format!("failed to read {}", dir.display()))? {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let fname = entry.file_name();
+        if fname == ".ignore" {
+            has_ignore = true;
+        } else if fname == ".gitignore" {
+            has_gitignore = true;
+        } else if fname == ".git" {
+            has_dot_git = true;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        entries.push((fname, file_type));
+    }
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok((entries, has_ignore, has_gitignore, has_dot_git))
+}
+
 fn walk_search(
     dir: &Path,
-    rel_prefix: &mut PathBuf,
+    rel_buf: &mut String,
     depth: usize,
     matcher: &SearchMatcher,
     case_sensitive: bool,
     whole_word: bool,
+    buf: &mut Vec<u8>,
+    regex_scratch: &mut RegexScratch,
     state: &mut ContentSearchState,
     ignore_layers: &mut Vec<IgnoreLayer>,
 ) -> Result<()> {
@@ -1975,93 +2725,65 @@ fn walk_search(
         return Ok(());
     }
     let layer_count = ignore_layers.len();
-    let directory = path_to_slash_string(rel_prefix);
-    push_directory_ignore_layers(dir, &directory, depth, ignore_layers);
-    let mut entries: Vec<_> = fs::read_dir(dir)
-        .with_context(|| format!("failed to read {}", dir.display()))?
-        .filter_map(Result::ok)
-        .collect();
-    entries.sort_by_key(|entry| entry.file_name());
+    let (entries, has_ignore, has_gitignore, has_dot_git) = read_dir_sorted(dir)?;
+    push_directory_ignore_layers(
+        dir,
+        rel_buf,
+        depth,
+        has_ignore,
+        has_gitignore,
+        has_dot_git,
+        ignore_layers,
+    );
+    let prefix_len = rel_buf.len();
 
-    for entry in entries {
+    for (fname, file_type) in entries {
         if state.is_full() {
             break;
         }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name == ".git" {
+        if fname == ".git" || file_type.is_symlink() {
             continue;
         }
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
+        let is_dir = file_type.is_dir();
+        if !is_dir && !file_type.is_file() {
             continue;
         }
-        let is_dir = meta.is_dir();
-        if !is_dir && !meta.is_file() {
+        let name = fname.to_string_lossy();
+        if prefix_len > 0 {
+            rel_buf.push('/');
+        }
+        rel_buf.push_str(&name);
+        if decide_ignored(rel_buf, is_dir, ignore_layers) {
+            rel_buf.truncate(prefix_len);
             continue;
         }
-        rel_prefix.push(&name);
-        let rel = path_to_slash_string(rel_prefix);
-        if decide_ignored(&rel, is_dir, ignore_layers) {
-            rel_prefix.pop();
-            continue;
-        }
+        let path = dir.join(&fname);
         if is_dir {
             walk_search(
                 &path,
-                rel_prefix,
+                rel_buf,
                 depth + 1,
                 matcher,
                 case_sensitive,
                 whole_word,
+                buf,
+                regex_scratch,
                 state,
                 ignore_layers,
             )?;
-            rel_prefix.pop();
-            continue;
+        } else {
+            search_single_file(
+                &path,
+                rel_buf,
+                matcher,
+                case_sensitive,
+                whole_word,
+                buf,
+                regex_scratch,
+                state,
+            );
         }
-        if meta.len() > MAX_SEARCH_FILE_BYTES {
-            rel_prefix.pop();
-            continue;
-        }
-        let Ok(bytes) = fs::read(&path) else {
-            rel_prefix.pop();
-            continue;
-        };
-        if bytes[..bytes.len().min(MAX_BINARY_PROBE_BYTES)].contains(&0) {
-            rel_prefix.pop();
-            continue;
-        }
-        let Ok(text) = String::from_utf8(bytes) else {
-            rel_prefix.pop();
-            continue;
-        };
-        let mut file_matches = 0usize;
-        for (index, raw_line) in text.split('\n').enumerate() {
-            if state.is_full() {
-                break;
-            }
-            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-            let raw_ranges = matcher.find_ranges(line, case_sensitive, whole_word);
-            if raw_ranges.is_empty() {
-                continue;
-            }
-            if file_matches >= CONTENT_SEARCH_MAX_MATCHES_PER_FILE {
-                state.file_capped = true;
-                break;
-            }
-            let (preview, match_ranges) = build_match_centered_preview(line, &raw_ranges);
-            state.matches.push(FileSearchMatch {
-                path: rel.clone(),
-                line: u32::try_from(index + 1).unwrap_or(u32::MAX),
-                preview,
-                match_ranges,
-            });
-            file_matches += 1;
-        }
-        rel_prefix.pop();
+        rel_buf.truncate(prefix_len);
     }
     ignore_layers.truncate(layer_count);
     Ok(())
@@ -2142,11 +2864,384 @@ pub fn browse_directory(path: Option<&str>) -> Result<FsBrowseResult> {
     })
 }
 
+struct CachedEntry {
+    path: String,
+    name: String,
+    path_lower: String,
+    name_lower: String,
+    is_dir: bool,
+    is_image: bool,
+}
+
+struct CachedEntryIndex {
+    entries: Vec<CachedEntry>,
+    /// Indices of regular non-ignored files in `entries` (sorted DFS order for content search).
+    file_indices: Vec<usize>,
+    scan_truncated: bool,
+    built_at: Instant,
+    #[cfg(target_os = "linux")]
+    watcher: Option<EntryDirWatcher>,
+}
+
+#[cfg(target_os = "linux")]
+struct EntryDirWatcher {
+    fd: std::os::fd::OwnedFd,
+    watch_count: usize,
+    git_dirs: HashSet<i32>,
+    git_info_dirs: HashSet<i32>,
+}
+
+#[cfg(target_os = "linux")]
+impl EntryDirWatcher {
+    fn new() -> Option<Self> {
+        use rustix::fs::inotify::{self, CreateFlags};
+        let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).ok()?;
+        Some(Self {
+            fd,
+            watch_count: 0,
+            git_dirs: HashSet::new(),
+            git_info_dirs: HashSet::new(),
+        })
+    }
+
+    fn watch_dir(&mut self, dir: &Path) -> bool {
+        use rustix::fs::inotify::{self, WatchFlags as Watch};
+        if self.watch_count >= MAX_INOTIFY_WATCHES_PER_ROOT {
+            return false;
+        }
+        let mask = Watch::ONLYDIR
+            | Watch::CREATE
+            | Watch::DELETE
+            | Watch::MOVE
+            | Watch::DELETE_SELF
+            | Watch::MOVE_SELF
+            | Watch::CLOSE_WRITE;
+        if inotify::add_watch(&self.fd, dir, mask).is_ok() {
+            self.watch_count += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn watch_git_dir(&mut self, dir: &Path, is_info_dir: bool) -> bool {
+        use rustix::fs::inotify::{self, WatchFlags as Watch};
+        if self.watch_count >= MAX_INOTIFY_WATCHES_PER_ROOT {
+            return false;
+        }
+        let mask = Watch::ONLYDIR
+            | Watch::CREATE
+            | Watch::DELETE
+            | Watch::MOVE
+            | Watch::DELETE_SELF
+            | Watch::MOVE_SELF
+            | if is_info_dir {
+                Watch::CLOSE_WRITE
+            } else {
+                Watch::empty()
+            };
+        match inotify::add_watch(&self.fd, dir, mask) {
+            Ok(wd) => {
+                self.watch_count += 1;
+                if is_info_dir {
+                    self.git_info_dirs.insert(wd);
+                } else {
+                    self.git_dirs.insert(wd);
+                }
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Non-blockingly drains queued kernel events. Returns `true` if any structural change,
+    /// ignore-file edit, self-move/delete, or queue overflow occurred.
+    fn take_dirty(&self) -> bool {
+        use rustix::fs::inotify::{self, ReadFlags as Event};
+        let mut buffer = [std::mem::MaybeUninit::uninit(); 8192];
+        loop {
+            let mut reader = inotify::Reader::new(&self.fd, &mut buffer);
+            loop {
+                match reader.next() {
+                    Ok(event) => {
+                        let mask = event.events();
+                        if mask.intersects(
+                            Event::IGNORED
+                                | Event::MOVE_SELF
+                                | Event::DELETE_SELF
+                                | Event::QUEUE_OVERFLOW,
+                        ) {
+                            return true;
+                        }
+                        let name = event.file_name().map(|n| n.to_bytes()).unwrap_or_default();
+                        let wd = event.wd();
+                        if self.git_info_dirs.contains(&wd) {
+                            if name == b"exclude" {
+                                return true;
+                            }
+                        } else if self.git_dirs.contains(&wd) {
+                            if name == b"info" {
+                                return true;
+                            }
+                        } else if mask.intersects(
+                            Event::CREATE | Event::DELETE | Event::MOVED_FROM | Event::MOVED_TO,
+                        ) || (mask.contains(Event::CLOSE_WRITE)
+                            && matches!(name, b".gitignore" | b".ignore"))
+                        {
+                            return true;
+                        }
+                        if reader.is_buffer_empty() {
+                            break;
+                        }
+                    }
+                    Err(rustix::io::Errno::AGAIN) => return false,
+                    Err(_) => return true,
+                }
+            }
+        }
+    }
+}
+
+struct EntryIndexCache {
+    entries: HashMap<PathBuf, Arc<CachedEntryIndex>>,
+    last_used: HashMap<PathBuf, Instant>,
+    generation: u64,
+}
+
+impl EntryIndexCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            last_used: HashMap::new(),
+            generation: 0,
+        }
+    }
+}
+
+fn entry_index_cache() -> &'static Mutex<EntryIndexCache> {
+    static CACHE: OnceLock<Mutex<EntryIndexCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(EntryIndexCache::new()))
+}
+
+fn invalidate_entry_index(canonical_root: &Path) {
+    if let Ok(mut cache) = entry_index_cache().lock() {
+        cache.entries.remove(canonical_root);
+        cache.last_used.remove(canonical_root);
+        cache.generation = cache.generation.wrapping_add(1);
+    }
+}
+
+fn get_or_build_entry_index(root: &Path) -> Result<Arc<CachedEntryIndex>> {
+    let gen_before = {
+        let mut cache = entry_index_cache()
+            .lock()
+            .map_err(|_| anyhow::anyhow!("entry index cache lock poisoned"))?;
+        if let Some(existing) = cache.entries.get(root) {
+            let expired = existing.built_at.elapsed() >= ENTRY_INDEX_MAX_AGE;
+            #[cfg(target_os = "linux")]
+            let dirty = existing.watcher.as_ref().is_none_or(EntryDirWatcher::take_dirty);
+            #[cfg(not(target_os = "linux"))]
+            let dirty = true;
+            if !expired && !dirty {
+                let cloned = Arc::clone(existing);
+                cache.last_used.insert(root.to_path_buf(), Instant::now());
+                return Ok(cloned);
+            }
+            // Drop stale/dirty entry immediately so concurrent readers also rebuild.
+            cache.entries.remove(root);
+            cache.last_used.remove(root);
+        }
+        cache.generation
+    };
+
+    let built = Arc::new(build_entry_index(root)?);
+    #[cfg(target_os = "linux")]
+    let cacheable = built.watcher.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let cacheable = false;
+
+    if cacheable
+        && let Ok(mut cache) = entry_index_cache().lock()
+        && cache.generation == gen_before
+    {
+        if !cache.entries.contains_key(root) && cache.entries.len() >= MAX_CACHED_ENTRY_ROOTS {
+            if let Some(lru_key) = cache
+                .last_used
+                .iter()
+                .min_by_key(|(_, ts)| **ts)
+                .map(|(k, _)| k.clone())
+            {
+                cache.entries.remove(&lru_key);
+                cache.last_used.remove(&lru_key);
+            }
+        }
+        let now = Instant::now();
+        cache.entries.insert(root.to_path_buf(), Arc::clone(&built));
+        cache.last_used.insert(root.to_path_buf(), now);
+    }
+
+    Ok(built)
+}
+
+fn build_entry_index(root: &Path) -> Result<CachedEntryIndex> {
+    let mut entries = Vec::new();
+    let mut file_indices = Vec::new();
+    let mut scan_truncated = false;
+    let mut rel_buf = String::new();
+    let mut ignore_layers = Vec::new();
+    #[cfg(target_os = "linux")]
+    let mut watcher = EntryDirWatcher::new();
+
+    walk_build_entry_index(
+        root,
+        &mut rel_buf,
+        0,
+        &mut scan_truncated,
+        &mut entries,
+        &mut file_indices,
+        &mut ignore_layers,
+        #[cfg(target_os = "linux")]
+        &mut watcher,
+    )?;
+
+    Ok(CachedEntryIndex {
+        entries,
+        file_indices,
+        scan_truncated,
+        built_at: Instant::now(),
+        #[cfg(target_os = "linux")]
+        watcher,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_build_entry_index(
+    dir: &Path,
+    rel_buf: &mut String,
+    depth: usize,
+    scan_truncated: &mut bool,
+    entries: &mut Vec<CachedEntry>,
+    file_indices: &mut Vec<usize>,
+    ignore_layers: &mut Vec<IgnoreLayer>,
+    #[cfg(target_os = "linux")] watcher: &mut Option<EntryDirWatcher>,
+) -> Result<()> {
+    if entries.len() >= MAX_ENTRY_SCAN {
+        *scan_truncated = true;
+        return Ok(());
+    }
+    // Always register the inotify watch BEFORE reading the directory so any concurrent
+    // mutation during the scan emits an event after the watch is active.
+    #[cfg(target_os = "linux")]
+    if let Some(w) = watcher.as_mut()
+        && !w.watch_dir(dir)
+    {
+        *watcher = None;
+    }
+    let layer_count = ignore_layers.len();
+    let (dir_entries, has_ignore, has_gitignore, has_dot_git) = read_dir_sorted(dir)?;
+    let git_watch_dirs = push_directory_ignore_layers(
+        dir,
+        rel_buf,
+        depth,
+        has_ignore,
+        has_gitignore,
+        has_dot_git,
+        ignore_layers,
+    );
+    #[cfg(target_os = "linux")]
+    if let Some((dot_git, info_dir)) = git_watch_dirs
+        && let Some(w) = watcher.as_mut()
+    {
+        if !w.watch_git_dir(&dot_git, false) {
+            *watcher = None;
+        } else if let Some(info) = info_dir
+            && info.is_dir()
+            && !w.watch_git_dir(&info, true)
+        {
+            *watcher = None;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = git_watch_dirs;
+
+    let prefix_len = rel_buf.len();
+    for (fname, file_type) in dir_entries {
+        if entries.len() >= MAX_ENTRY_SCAN {
+            *scan_truncated = true;
+            break;
+        }
+        if fname == ".git" || file_type.is_symlink() {
+            continue;
+        }
+        let is_dir = file_type.is_dir();
+        if !is_dir && !file_type.is_file() {
+            continue;
+        }
+        let name = fname.to_string_lossy().into_owned();
+        if prefix_len > 0 {
+            rel_buf.push('/');
+        }
+        rel_buf.push_str(&name);
+        if decide_ignored(rel_buf, is_dir, ignore_layers) {
+            rel_buf.truncate(prefix_len);
+            continue;
+        }
+        let path = rel_buf.clone();
+        let path_lower = if path.is_ascii() {
+            path.to_ascii_lowercase()
+        } else {
+            path.to_lowercase()
+        };
+        let name_lower = if name.is_ascii() {
+            name.to_ascii_lowercase()
+        } else {
+            name.to_lowercase()
+        };
+        let is_image = !is_dir && is_image_name(&name);
+        let idx = entries.len();
+        entries.push(CachedEntry {
+            path,
+            name,
+            path_lower,
+            name_lower,
+            is_dir,
+            is_image,
+        });
+        if !is_dir {
+            file_indices.push(idx);
+        }
+        if is_dir {
+            let child_dir = dir.join(&fname);
+            walk_build_entry_index(
+                &child_dir,
+                rel_buf,
+                depth + 1,
+                scan_truncated,
+                entries,
+                file_indices,
+                ignore_layers,
+                #[cfg(target_os = "linux")]
+                watcher,
+            )?;
+        }
+        rel_buf.truncate(prefix_len);
+    }
+    ignore_layers.truncate(layer_count);
+    Ok(())
+}
+
 fn entry_match_score(rel_lower: &str, name_lower: &str, needle_lower: &str) -> Option<u8> {
     if name_lower.contains(needle_lower) {
         Some(0)
     } else if rel_lower.contains(needle_lower) {
         Some(1)
+    } else if needle_lower.is_ascii() && rel_lower.is_ascii() {
+        let mut hay = rel_lower.as_bytes();
+        for &b in needle_lower.as_bytes() {
+            let pos = memchr::memchr(b, hay)?;
+            hay = &hay[pos + 1..];
+        }
+        Some(2)
     } else {
         let mut chars = needle_lower.chars().peekable();
         for ch in rel_lower.chars() {
@@ -2179,45 +3274,68 @@ pub fn search_file_entries(
     } else {
         limit.min(500)
     };
-    let needle = query.trim().to_lowercase();
-    let mut visited = 0usize;
-    let mut truncated = false;
-    let mut scored: Vec<(u8, usize, FileEntryMatch)> = Vec::new();
-    let mut rel_prefix = PathBuf::new();
-    let mut ignore_layers = Vec::new();
-
-    walk_entries(
-        &root,
-        &mut rel_prefix,
-        0,
-        &needle,
-        cap,
-        filter,
-        &mut visited,
-        &mut truncated,
-        &mut scored,
-        &mut ignore_layers,
-    )?;
-
-    if needle.is_empty() {
-        if scored.len() > cap {
-            truncated = true;
-            scored.truncate(cap);
-        }
+    let needle_trimmed = query.trim();
+    let needle = if needle_trimmed.is_ascii() {
+        needle_trimmed.to_ascii_lowercase()
     } else {
+        needle_trimmed.to_lowercase()
+    };
+    let index = get_or_build_entry_index(&root)?;
+
+    let mut truncated = false;
+    let matches = if needle.is_empty() {
+        let mut out = Vec::with_capacity(cap.min(index.entries.len()));
+        for entry in &index.entries {
+            if !include_cached_entry(filter, entry) {
+                continue;
+            }
+            if out.len() >= cap {
+                truncated = true;
+                break;
+            }
+            out.push(FileEntryMatch {
+                path: entry.path.clone(),
+                name: entry.name.clone(),
+                is_dir: entry.is_dir,
+            });
+        }
+        if !truncated && index.scan_truncated {
+            truncated = true;
+        }
+        out
+    } else {
+        let mut scored: Vec<(u8, usize, usize)> = Vec::new();
+        for (idx, entry) in index.entries.iter().enumerate() {
+            if !include_cached_entry(filter, entry) {
+                continue;
+            }
+            if let Some(score) = entry_match_score(&entry.path_lower, &entry.name_lower, &needle) {
+                scored.push((score, entry.path.len(), idx));
+            }
+        }
         scored.sort_by(|left, right| {
             left.0
                 .cmp(&right.0)
                 .then_with(|| left.1.cmp(&right.1))
-                .then_with(|| left.2.path.cmp(&right.2.path))
+                .then_with(|| index.entries[left.2].path.cmp(&index.entries[right.2].path))
         });
         if scored.len() > cap {
             truncated = true;
             scored.truncate(cap);
         }
-    }
+        scored
+            .into_iter()
+            .map(|(_, _, idx)| {
+                let entry = &index.entries[idx];
+                FileEntryMatch {
+                    path: entry.path.clone(),
+                    name: entry.name.clone(),
+                    is_dir: entry.is_dir,
+                }
+            })
+            .collect()
+    };
 
-    let matches = scored.into_iter().map(|(_, _, entry)| entry).collect();
     Ok(FileEntrySearchResult {
         query: query.to_owned(),
         matches,
@@ -2225,104 +3343,36 @@ pub fn search_file_entries(
     })
 }
 
-fn include_entry(filter: FileEntryFilter, name: &str, is_dir: bool) -> bool {
+fn is_image_name(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, ext)| {
+        ext.eq_ignore_ascii_case("apng")
+            || ext.eq_ignore_ascii_case("avif")
+            || ext.eq_ignore_ascii_case("bmp")
+            || ext.eq_ignore_ascii_case("gif")
+            || ext.eq_ignore_ascii_case("ico")
+            || ext.eq_ignore_ascii_case("heic")
+            || ext.eq_ignore_ascii_case("heif")
+            || ext.eq_ignore_ascii_case("jfif")
+            || ext.eq_ignore_ascii_case("jpeg")
+            || ext.eq_ignore_ascii_case("jpg")
+            || ext.eq_ignore_ascii_case("png")
+            || ext.eq_ignore_ascii_case("svg")
+            || ext.eq_ignore_ascii_case("tif")
+            || ext.eq_ignore_ascii_case("tiff")
+            || ext.eq_ignore_ascii_case("webp")
+            || ext.eq_ignore_ascii_case("icns")
+    })
+}
+
+fn include_cached_entry(filter: FileEntryFilter, entry: &CachedEntry) -> bool {
     if filter.image_only {
-        return !is_dir && name.rsplit_once('.').is_some_and(|(_, ext)| {
-            matches!(ext.to_ascii_lowercase().as_str(),
-                "apng" | "avif" | "bmp" | "gif" | "ico" | "heic" | "heif" | "jfif" |
-                "jpeg" | "jpg" | "png" | "svg" | "tif" | "tiff" | "webp" | "icns")
-        });
+        return entry.is_image;
     }
     match filter.kind {
         None => true,
-        Some(FileEntryKind::File) => !is_dir,
-        Some(FileEntryKind::Directory) => is_dir,
+        Some(FileEntryKind::File) => !entry.is_dir,
+        Some(FileEntryKind::Directory) => entry.is_dir,
     }
-}
-
-fn walk_entries(
-    dir: &Path,
-    rel_prefix: &mut PathBuf,
-    depth: usize,
-    needle: &str,
-    cap: usize,
-    filter: FileEntryFilter,
-    visited: &mut usize,
-    truncated: &mut bool,
-    out: &mut Vec<(u8, usize, FileEntryMatch)>,
-    ignore_layers: &mut Vec<IgnoreLayer>,
-) -> Result<()> {
-    if *visited >= MAX_ENTRY_SCAN || (needle.is_empty() && out.len() > cap) {
-        *truncated = true;
-        return Ok(());
-    }
-    let layer_count = ignore_layers.len();
-    let directory = path_to_slash_string(rel_prefix);
-    push_directory_ignore_layers(dir, &directory, depth, ignore_layers);
-    let mut entries: Vec<_> = fs::read_dir(dir)
-        .with_context(|| format!("failed to read {}", dir.display()))?
-        .filter_map(Result::ok)
-        .collect();
-    entries.sort_by_key(|entry| entry.file_name());
-
-    for entry in entries {
-        if *visited >= MAX_ENTRY_SCAN || (needle.is_empty() && out.len() > cap) {
-            *truncated = true;
-            break;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name == ".git" {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        let is_dir = meta.is_dir();
-        if !is_dir && !meta.is_file() {
-            continue;
-        }
-        rel_prefix.push(&name);
-        let rel = path_to_slash_string(rel_prefix);
-        if decide_ignored(&rel, is_dir, ignore_layers) {
-            rel_prefix.pop();
-            continue;
-        }
-        *visited += 1;
-
-        // Always traverse visible directories, including in file-only searches.
-        if include_entry(filter, &name, is_dir) {
-            let score = if needle.is_empty() {
-                Some(0)
-            } else {
-                entry_match_score(&rel.to_lowercase(), &name.to_lowercase(), needle)
-            };
-            if let Some(score) = score {
-                out.push((score, rel.len(), FileEntryMatch { path: rel, name, is_dir }));
-            }
-        }
-
-        if is_dir {
-            walk_entries(
-                &path,
-                rel_prefix,
-                depth + 1,
-                needle,
-                cap,
-                filter,
-                visited,
-                truncated,
-                out,
-                ignore_layers,
-            )?;
-        }
-        rel_prefix.pop();
-    }
-    ignore_layers.truncate(layer_count);
-    Ok(())
 }
 
 fn script_slug(name: &str) -> String {
