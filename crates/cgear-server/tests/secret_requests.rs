@@ -1,0 +1,667 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use cgear_contracts::{
+    Actor, AuthScope, CommandId, CreationSource, EnvironmentDescriptor, EnvironmentId,
+    InteractionMode, ModelSelection, OrchestrationCommand, PairingExchangeRequest, ProjectId,
+    ProviderInstanceId, RunId, RuntimeMode, SecretRequestStatus, ThreadId, TurnItem,
+    WorkspaceMode,
+};
+use cgear_core::{
+    Database, McpSessionFactory, Orchestrator, OrchestratorConfig, ProjectionStore,
+    ProviderRegistry,
+};
+use cgear_provider_pi::{CGEAR_MCP_BEARER_TOKEN_ENV, PiAdapterConfig, PiProviderAdapter};
+use cgear_server::auth::{create_invite, exchange_invite};
+use cgear_server::mcp::EAGER_TOOL_NAMES;
+use cgear_server::{AppState, start_server};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let seq = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+struct TestHarness {
+    _dir: TempDir,
+    addr: std::net::SocketAddr,
+    state: AppState,
+    thread_id: ThreadId,
+    run_id: RunId,
+    mcp_token: String,
+    operate_token: String,
+    readonly_token: String,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for TestHarness {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+async fn setup_harness() -> TestHarness {
+    let dir = TempDir::new("cgear-secret-requests-test");
+    let db_path = dir.path().join("cgear.db");
+    let db = Database::open(&db_path).expect("open sqlite db");
+    let orchestrator = Orchestrator::new(
+        db,
+        OrchestratorConfig {
+            host_max_runtime_mode: RuntimeMode::FullAccess,
+            display_name: "secret-requests-test".to_owned(),
+            ..Default::default()
+        },
+    );
+
+    let registry = ProviderRegistry::new();
+    let pi = PiAdapterConfig::new(ProviderInstanceId::new("pi"))
+        .with_binary_path("/bin/false".to_owned());
+    registry.register(Arc::new(PiProviderAdapter::new(pi)), "Pi", true);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let state = AppState::new_with_worktrees_root(
+        orchestrator.clone(),
+        registry,
+        addr,
+        dir.path().join("worktrees"),
+    )
+    .with_data_dir(dir.path().to_path_buf());
+
+    let project_id = ProjectId::generate();
+    orchestrator
+        .dispatch(OrchestrationCommand::ProjectCreate {
+            command_id: CommandId::generate(),
+            project_id: project_id.clone(),
+            title: "Secret Test Project".to_owned(),
+            workspace_root: dir.path().to_string_lossy().to_string(),
+            default_model_selection: None,
+        })
+        .await
+        .expect("create project");
+
+    let thread_id = ThreadId::generate();
+    orchestrator
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            project_id,
+            title: "Secret Test Thread".to_owned(),
+            model_selection: ModelSelection {
+                instance_id: ProviderInstanceId::new("pi"),
+                model: "default".to_owned(),
+                options: Vec::new(),
+            },
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: None,
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: Some(WorkspaceMode::Shared),
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .expect("create thread");
+
+    let run_id = RunId::generate();
+    orchestrator
+        .dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            run_id: run_id.clone(),
+            text: "Please request a secret".to_owned(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: None,
+            queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
+            attachments: Vec::new(),
+            output_schema: None,
+        })
+        .await
+        .expect("create active run");
+
+    let mcp_env = state
+        .mcp_registry
+        .prepare_run(&thread_id, &run_id)
+        .await
+        .expect("prepare MCP run token");
+    let mcp_token = mcp_env
+        .env
+        .iter()
+        .find(|(k, _)| k.as_str() == CGEAR_MCP_BEARER_TOKEN_ENV)
+        .map(|(_, v)| v.clone())
+        .expect("MCP bearer token env");
+
+    let env_descriptor = EnvironmentDescriptor {
+        environment_id: EnvironmentId::new("env-secret-test"),
+        name: "secret-requests-test".to_owned(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        protocol_version: cgear_contracts::PROTOCOL_VERSION.to_owned(),
+        listen_addr: addr.to_string(),
+        requires_pairing: true,
+        server_public_key: None,
+        providers: vec![],
+    };
+
+    let (operate_token, readonly_token) = {
+        let mut db = state.orchestrator.db().lock().expect("db lock");
+        let op_invite = create_invite(
+            &mut db,
+            Some("operate".to_owned()),
+            vec![AuthScope::OrchestrationRead, AuthScope::OrchestrationOperate],
+            RuntimeMode::FullAccess,
+            300,
+        )
+        .expect("op invite");
+        let op_session = exchange_invite(
+            &mut db,
+            &PairingExchangeRequest {
+                code: op_invite.code,
+                device_label: "operator-device".to_owned(),
+                device_os: None,
+                device_type: None,
+            },
+            env_descriptor.clone(),
+        )
+        .expect("op session");
+
+        let ro_invite = create_invite(
+            &mut db,
+            Some("readonly".to_owned()),
+            vec![AuthScope::OrchestrationRead],
+            RuntimeMode::FullAccess,
+            300,
+        )
+        .expect("ro invite");
+        let ro_session = exchange_invite(
+            &mut db,
+            &PairingExchangeRequest {
+                code: ro_invite.code,
+                device_label: "readonly-device".to_owned(),
+                device_os: None,
+                device_type: None,
+            },
+            env_descriptor,
+        )
+        .expect("ro session");
+
+        (op_session.access_token, ro_session.access_token)
+    };
+
+    let server_state = state.clone();
+    let server = tokio::spawn(async move {
+        let _ = start_server(listener, server_state).await;
+    });
+
+    TestHarness {
+        _dir: dir,
+        addr,
+        state,
+        thread_id,
+        run_id,
+        mcp_token,
+        operate_token,
+        readonly_token,
+        server,
+    }
+}
+
+async fn http_post_json(
+    addr: std::net::SocketAddr,
+    path: &str,
+    bearer: &str,
+    body: &Value,
+) -> (u16, String) {
+    let payload = serde_json::to_vec(body).expect("serialize body");
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {bearer}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    stream.write_all(req.as_bytes()).await.expect("write head");
+    stream.write_all(&payload).await.expect("write body");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.expect("read resp");
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let (head, body_text) = text.split_once("\r\n\r\n").expect("http separator");
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .expect("http status code");
+    (status, body_text.to_owned())
+}
+
+async fn mcp_tool_call(
+    addr: std::net::SocketAddr,
+    mcp_token: &str,
+    name: &str,
+    arguments: Value,
+) -> Value {
+    let rpc = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": name,
+            "arguments": arguments
+        }
+    });
+    let (status, body) = http_post_json(addr, "/mcp", mcp_token, &rpc).await;
+    assert_eq!(status, 200, "MCP HTTP status must be 200, got {status}: {body}");
+    let parsed: Value = serde_json::from_str(&body).expect("parse MCP response");
+    parsed["result"].clone()
+}
+
+fn find_secret_item(state: &AppState, thread_id: &ThreadId) -> Option<(String, SecretRequestStatus)> {
+    let db = state.orchestrator.db().lock().expect("db lock");
+    let items = ProjectionStore::list_turn_items(db.connection(), thread_id).expect("list items");
+    for item in items {
+        if let TurnItem::SecretRequest {
+            request_id, status, ..
+        } = item
+        {
+            return Some((request_id, status));
+        }
+    }
+    None
+}
+
+async fn wait_for_secret_item(
+    state: &AppState,
+    thread_id: &ThreadId,
+) -> (String, SecretRequestStatus) {
+    for _ in 0..100 {
+        if let Some(found) = find_secret_item(state, thread_id) {
+            return found;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for TurnItem::SecretRequest to be persisted");
+}
+
+fn count_secret_occurrences_in_sqlite(state: &AppState, needle: &str) -> usize {
+    let db = state.orchestrator.db().lock().expect("db lock");
+    let conn = db.connection();
+    let mut total = 0usize;
+    let queries = [
+        "SELECT payload_json FROM events",
+        "SELECT payload_json FROM turn_items",
+        "SELECT COALESCE(error, '') || COALESCE(attachments_json, '') || COALESCE(usage_json, '') || COALESCE(output_schema_json, '') || COALESCE(structured_output_json, '') FROM runs",
+        "SELECT COALESCE(command_type, '') || COALESCE(error, '') FROM command_receipts",
+    ];
+    for sql in queries {
+        let mut stmt = conn.prepare(sql).expect("prepare audit query");
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("query audit rows");
+        for row in rows {
+            let text = row.expect("read audit cell");
+            total += text.matches(needle).count();
+        }
+    }
+    total
+}
+
+#[tokio::test]
+async fn request_secret_is_deferred_and_discoverable_via_tool_search() {
+    assert!(
+        !EAGER_TOOL_NAMES.contains(&"request_secret"),
+        "request_secret must be deferred"
+    );
+    let h = setup_harness().await;
+    for query in ["secret", "password", "token", "api_key", "credential"] {
+        let result = mcp_tool_call(
+            h.addr,
+            &h.mcp_token,
+            "tool_search",
+            json!({ "query": query }),
+        )
+        .await;
+        let matches = result["structuredContent"]["tools"]
+            .as_array()
+            .expect("tool_search results array");
+        assert!(
+            matches
+                .iter()
+                .any(|entry| entry["name"].as_str() == Some("request_secret")),
+            "query `{query}` should discover request_secret, got: {matches:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn file_delivery_writes_0600_file_hides_plaintext_and_expires() {
+    let h = setup_harness().await;
+    let secret = "cgear-top-secret-file-value-987654";
+
+    let addr = h.addr;
+    let mcp_token = h.mcp_token.clone();
+    let mcp_task = tokio::spawn(async move {
+        mcp_tool_call(
+            addr,
+            &mcp_token,
+            "tool_call",
+            json!({
+                "name": "request_secret",
+                "arguments": {
+                    "label": "DEPLOY_TOKEN",
+                    "reason": "Authenticate deploy step",
+                    "delivery": "file",
+                    "ttlSeconds": 1,
+                    "kind": "token",
+                    "url": "https://example.com/tokens"
+                }
+            }),
+        )
+        .await
+    });
+
+    let (request_id, status) = wait_for_secret_item(&h.state, &h.thread_id).await;
+    assert_eq!(status, SecretRequestStatus::Pending);
+
+    // Read-only session gets 403 Forbidden.
+    let (ro_status, ro_body) = http_post_json(
+        h.addr,
+        &format!("/api/threads/{}/secret-requests/{request_id}/respond", h.thread_id),
+        &h.readonly_token,
+        &json!({ "action": "submit", "value": secret }),
+    )
+    .await;
+    assert_eq!(ro_status, 403, "read-only must get 403: {ro_body}");
+
+    // Blank secret value gets 400 Bad Request.
+    let (blank_status, blank_body) = http_post_json(
+        h.addr,
+        &format!("/api/threads/{}/secret-requests/{request_id}/respond", h.thread_id),
+        &h.operate_token,
+        &json!({ "action": "submit", "value": "   " }),
+    )
+    .await;
+    assert_eq!(blank_status, 400, "blank value must get 400: {blank_body}");
+
+    // Submit valid secret.
+    let (ok_status, ok_body) = http_post_json(
+        h.addr,
+        &format!("/api/threads/{}/secret-requests/{request_id}/respond", h.thread_id),
+        &h.operate_token,
+        &json!({ "action": "submit", "value": secret }),
+    )
+    .await;
+    assert_eq!(ok_status, 200, "expected 200 OK: {ok_body}");
+    assert!(!ok_body.contains(secret), "HTTP response must not echo secret");
+    let ok_json: Value = serde_json::from_str(&ok_body).expect("parse respond json");
+    assert_eq!(ok_json["ok"], true);
+    assert_eq!(ok_json["status"], "saved");
+
+    let mcp_result = mcp_task.await.expect("mcp task join");
+    let mcp_text = serde_json::to_string(&mcp_result).expect("serialize mcp result");
+    assert_eq!(mcp_result["isError"], false, "unexpected MCP error: {mcp_text}");
+    assert!(
+        !mcp_text.contains(secret),
+        "file delivery MCP response must never contain plaintext"
+    );
+
+    let structured = &mcp_result["structuredContent"];
+    assert_eq!(structured["status"], "saved");
+    assert_eq!(structured["delivery"], "file");
+    assert_eq!(structured["ttlSeconds"], 1);
+    let file_path = PathBuf::from(
+        structured["filePath"]
+            .as_str()
+            .expect("filePath string"),
+    );
+    assert!(file_path.exists(), "secret file should exist immediately");
+    assert_eq!(
+        std::fs::read_to_string(&file_path).expect("read secret file"),
+        secret
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file_mode = std::fs::metadata(&file_path)
+            .expect("file metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600, "secret file mode must be 0600");
+        let dir_mode = std::fs::metadata(file_path.parent().expect("parent"))
+            .expect("dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "secret dir mode must be 0700");
+    }
+
+    assert_eq!(
+        find_secret_item(&h.state, &h.thread_id),
+        Some((request_id.clone(), SecretRequestStatus::Saved))
+    );
+    assert_eq!(
+        count_secret_occurrences_in_sqlite(&h.state, secret),
+        0,
+        "plaintext secret must never appear in SQLite"
+    );
+
+    // Wait for TTL cleanup (1s + buffer).
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    assert!(!file_path.exists(), "secret file must be deleted after TTL");
+
+    // Duplicate answer returns 409 Conflict.
+    let (dup_status, _) = http_post_json(
+        h.addr,
+        &format!("/api/threads/{}/secret-requests/{request_id}/respond", h.thread_id),
+        &h.operate_token,
+        &json!({ "action": "cancel" }),
+    )
+    .await;
+    assert_eq!(dup_status, 409);
+}
+
+#[tokio::test]
+async fn inline_delivery_returns_value_without_persisting_to_sqlite() {
+    let h = setup_harness().await;
+    let secret = "cgear-inline-secret-value-445566";
+
+    let addr = h.addr;
+    let mcp_token = h.mcp_token.clone();
+    let mcp_task = tokio::spawn(async move {
+        mcp_tool_call(
+            addr,
+            &mcp_token,
+            "tool_call",
+            json!({
+                "name": "request_secret",
+                "arguments": {
+                    "label": "API_KEY",
+                    "reason": "Need inline key",
+                    "delivery": "inline",
+                    "ttlSeconds": 30
+                }
+            }),
+        )
+        .await
+    });
+
+    let (request_id, status) = wait_for_secret_item(&h.state, &h.thread_id).await;
+    assert_eq!(status, SecretRequestStatus::Pending);
+
+    let (ok_status, ok_body) = http_post_json(
+        h.addr,
+        &format!("/api/threads/{}/secret-requests/{request_id}/respond", h.thread_id),
+        &h.operate_token,
+        &json!({ "action": "submit", "value": secret }),
+    )
+    .await;
+    assert_eq!(ok_status, 200);
+    assert!(!ok_body.contains(secret), "HTTP response must not echo secret");
+
+    let mcp_result = mcp_task.await.expect("join mcp task");
+    assert_eq!(mcp_result["isError"], false);
+    assert_eq!(mcp_result["structuredContent"]["status"], "saved");
+    assert_eq!(mcp_result["structuredContent"]["delivery"], "inline");
+    assert_eq!(mcp_result["structuredContent"]["value"], secret);
+
+    assert_eq!(
+        count_secret_occurrences_in_sqlite(&h.state, secret),
+        0,
+        "inline plaintext secret must never appear in SQLite"
+    );
+}
+
+#[tokio::test]
+async fn cancel_resolves_declined_and_updates_turn_item() {
+    let h = setup_harness().await;
+
+    let addr = h.addr;
+    let mcp_token = h.mcp_token.clone();
+    let mcp_task = tokio::spawn(async move {
+        mcp_tool_call(
+            addr,
+            &mcp_token,
+            "tool_call",
+            json!({
+                "name": "request_secret",
+                "arguments": {
+                    "label": "PASSPHRASE",
+                    "reason": "Unlock signing key"
+                }
+            }),
+        )
+        .await
+    });
+
+    let (request_id, status) = wait_for_secret_item(&h.state, &h.thread_id).await;
+    assert_eq!(status, SecretRequestStatus::Pending);
+
+    let (ok_status, ok_body) = http_post_json(
+        h.addr,
+        &format!("/api/threads/{}/secret-requests/{request_id}/respond", h.thread_id),
+        &h.operate_token,
+        &json!({ "action": "cancel" }),
+    )
+    .await;
+    assert_eq!(ok_status, 200, "{ok_body}");
+    let ok_json: Value = serde_json::from_str(&ok_body).expect("parse cancel json");
+    assert_eq!(ok_json["status"], "declined");
+
+    let mcp_result = mcp_task.await.expect("join mcp task");
+    assert_eq!(mcp_result["isError"], false);
+    assert_eq!(mcp_result["structuredContent"]["status"], "declined");
+    assert_eq!(
+        find_secret_item(&h.state, &h.thread_id),
+        Some((request_id, SecretRequestStatus::Declined))
+    );
+}
+
+#[tokio::test]
+async fn timeout_marks_expired_and_rejects_late_response() {
+    let h = setup_harness().await;
+
+    let mcp_result = mcp_tool_call(
+        h.addr,
+        &h.mcp_token,
+        "tool_call",
+        json!({
+            "name": "request_secret",
+            "arguments": {
+                "label": "TEMP_PASSWORD",
+                "reason": "Short timeout test",
+                "ttlSeconds": 1
+            }
+        }),
+    )
+    .await;
+
+    assert_eq!(mcp_result["isError"], false);
+    assert_eq!(mcp_result["structuredContent"]["status"], "expired");
+
+    let (request_id, status) =
+        find_secret_item(&h.state, &h.thread_id).expect("secret item recorded");
+    assert_eq!(status, SecretRequestStatus::Expired);
+
+    let (late_status, _) = http_post_json(
+        h.addr,
+        &format!("/api/threads/{}/secret-requests/{request_id}/respond", h.thread_id),
+        &h.operate_token,
+        &json!({ "action": "submit", "value": "too-late" }),
+    )
+    .await;
+    assert_eq!(late_status, 409);
+}
+
+#[tokio::test]
+async fn rejects_unsafe_url_and_external_secret_record_rpc() {
+    let h = setup_harness().await;
+    let bad_url_result = mcp_tool_call(
+        h.addr,
+        &h.mcp_token,
+        "tool_call",
+        json!({
+            "name": "request_secret",
+            "arguments": {
+                "label": "BAD_URL",
+                "reason": "Should be rejected",
+                "url": "javascript:alert(1)"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(bad_url_result["isError"], true);
+
+    let (rpc_status, _) = http_post_json(
+        h.addr,
+        "/api/rpc/dispatch",
+        &h.operate_token,
+        &json!({
+            "type": "secretRequestRecord",
+            "commandId": "cmd-forged",
+            "threadId": h.thread_id,
+            "runId": h.run_id,
+            "turnItemId": "turn-item:secret:forged",
+            "requestId": "sec_forged",
+            "label": "Forged",
+            "reason": "Should fail",
+            "delivery": "file",
+            "ttlSeconds": 60,
+            "status": "pending"
+        }),
+    )
+    .await;
+    assert_eq!(rpc_status, 403);
+}

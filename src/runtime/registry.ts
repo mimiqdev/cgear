@@ -76,6 +76,8 @@ import type {
   RunId,
   RuntimeMode,
   ScheduledTaskRecord,
+  SecretRequestRespondRequest,
+  SecretRequestRespondResponse,
   ServerSettings,
   SessionId,
   TerminalCreateRequest,
@@ -171,6 +173,7 @@ import {
   watchThreadPullRequest as watchThreadPullRequestHttp,
   unwatchThreadPullRequest as unwatchThreadPullRequestHttp,
   respondThreadPullRequest as respondThreadPullRequestHttp,
+  respondSecretRequest as respondSecretRequestHttp,
   reviewThreadPullRequest as reviewThreadPullRequestHttp,
   mergeThreadPullRequest as mergeThreadPullRequestHttp,
   fetchProjectBranches,
@@ -2065,6 +2068,22 @@ export class ClientRegistry {
       buildHttpBaseUrl(targetOf(connection.saved)),
       connection.saved.token,
       threadId,
+      request,
+    );
+  }
+
+  async respondSecretRequest(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    requestId: string,
+    request: SecretRequestRespondRequest,
+  ): Promise<SecretRequestRespondResponse> {
+    const connection = this.requireConnection(environmentId);
+    return respondSecretRequestHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      requestId,
       request,
     );
   }

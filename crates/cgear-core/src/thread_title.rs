@@ -186,7 +186,8 @@ pub fn has_prior_substantive_message(items: &[TurnItem], is_fork: bool) -> bool 
         | TurnItem::ToolCall { .. }
         | TurnItem::RuntimeRequest { .. }
         | TurnItem::Error { .. }
-        | TurnItem::SystemNote { .. } => false,
+        | TurnItem::SystemNote { .. }
+        | TurnItem::SecretRequest { .. } => false,
     })
 }
 

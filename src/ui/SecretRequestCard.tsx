@@ -1,0 +1,297 @@
+import type { Accessor } from "nsh";
+import { computed, signal, Text, View } from "nsh";
+import {
+  Alert,
+  AlertDescription,
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  Input,
+  Spinner,
+} from "nsh-shadcn";
+
+import type { EnvironmentId, SecretRequestRespondResponse } from "../contracts";
+import type { ClientRegistry } from "../runtime";
+import { UiIcon } from "./icons";
+import {
+  extractUrlHost,
+  formatSecretTtl,
+  sanitizeSecretRequestUrl,
+  secretRequestFailureMessage,
+  secretRequestKindLabel,
+  secretRequestPrivacyLabel,
+  secretRequestPrivacyNote,
+  secretRequestStatusMeta,
+  type SecretRequestItem,
+} from "./secretRequest";
+
+export interface SecretRequestCardProps {
+  registry: ClientRegistry;
+  environmentId: Accessor<EnvironmentId | null>;
+  item: Accessor<SecretRequestItem>;
+  /** Optional custom link handler; falls back to `globalThis.open` for safe http(s) URLs. */
+  onLinkPress?: (url: string) => void;
+  /** Optional suffix for testIDs when rendered in a secondary surface (e.g. ApprovalBar). */
+  testIDSuffix?: string;
+}
+
+function openSafeExternalUrl(url: string, onLinkPress?: (url: string) => void): void {
+  const safe = sanitizeSecretRequestUrl(url);
+  if (safe === null) return;
+  if (onLinkPress !== undefined) {
+    onLinkPress(safe);
+    return;
+  }
+  const win = (
+    globalThis as { open?: (u: string, target?: string, features?: string) => unknown }
+  ).open;
+  if (typeof win === "function") {
+    win(safe, "_blank", "noopener,noreferrer");
+  }
+}
+
+export function SecretRequestCard(props: SecretRequestCardProps) {
+  const statusMeta = computed(() => secretRequestStatusMeta(props.item().status));
+
+  return (
+    <If
+      when={props.item().status === "pending"}
+      else={
+        <ResolvedSecretRequestRow
+          item={props.item}
+          statusLabel={() => statusMeta().label}
+          testIDSuffix={props.testIDSuffix}
+        />
+      }
+    >
+      <PendingSecretRequestCard
+        registry={props.registry}
+        environmentId={props.environmentId}
+        item={props.item}
+        onLinkPress={props.onLinkPress}
+        testIDSuffix={props.testIDSuffix}
+      />
+    </If>
+  );
+}
+
+function ResolvedSecretRequestRow(props: {
+  item: Accessor<SecretRequestItem>;
+  statusLabel: Accessor<string>;
+  testIDSuffix?: string;
+}) {
+  const saved = computed(() => props.item().status === "saved");
+  const testID = computed(() =>
+    `secret-request-resolved-${props.item().requestId}${props.testIDSuffix ?? ""}`,
+  );
+
+  return (
+    <View
+      testID={testID()}
+      class="flex-row items-center gap-2 rounded-lg border border-border/50 bg-muted/30 px-2.5 py-1.5"
+    >
+      <UiIcon
+        name={saved() ? "check" : "minus"}
+        class={saved() ? "size-3.5 text-emerald-500 shrink-0" : "size-3.5 text-muted-foreground shrink-0"}
+      />
+      <Text class="text-xs text-muted-foreground truncate flex-1">
+        {props.item().label} · {props.statusLabel()}
+      </Text>
+    </View>
+  );
+}
+
+function PendingSecretRequestCard(props: SecretRequestCardProps) {
+  const value = signal("");
+  const revealed = signal(false);
+  const submitting = signal(false);
+  const error = signal<string | null>(null);
+  let inFlight = false;
+
+  const requestId = computed(() => props.item().requestId);
+  const kindLabel = computed(() => secretRequestKindLabel(props.item().kind));
+  const privacyLabel = computed(() => secretRequestPrivacyLabel(props.item().delivery));
+  const privacyNote = computed(() =>
+    secretRequestPrivacyNote(props.item().delivery, props.item().ttlSeconds),
+  );
+  const ttlLabel = computed(() => formatSecretTtl(props.item().ttlSeconds));
+  const safeUrl = computed(() => sanitizeSecretRequestUrl(props.item().url));
+  const canSubmit = computed(() => !submitting() && value().trim() !== "");
+
+  const sendResponse = async (action: "submit" | "cancel"): Promise<SecretRequestRespondResponse | null> => {
+    const envId = props.environmentId();
+    if (envId === null) {
+      error.set("No active server connection.");
+      return null;
+    }
+    if (inFlight) return null;
+
+    const currentItem = props.item();
+    const typed = value();
+    if (action === "submit" && typed.trim() === "") {
+      error.set("Secret value must not be empty.");
+      return null;
+    }
+
+    inFlight = true;
+    submitting.set(true);
+    error.set(null);
+    // Clear input state immediately on submit so plaintext does not linger in memory/DOM.
+    if (action === "submit") {
+      value.set("");
+      revealed.set(false);
+    }
+
+    try {
+      const payload =
+        action === "submit"
+          ? { action: "submit" as const, value: typed }
+          : { action: "cancel" as const };
+      return await props.registry.respondSecretRequest(
+        envId,
+        currentItem.threadId,
+        currentItem.requestId,
+        payload,
+      );
+    } catch (err) {
+      if (action === "submit") {
+        value.set(typed);
+      }
+      error.set(secretRequestFailureMessage(err));
+      return null;
+    } finally {
+      inFlight = false;
+      submitting.set(false);
+    }
+  };
+
+  const suffix = props.testIDSuffix ?? "";
+
+  return (
+    <Card
+      testID={`secret-request-card-${requestId()}${suffix}`}
+      class="gap-0 overflow-hidden rounded-xl border border-amber-500/35 bg-card p-1 shadow-none"
+    >
+      <View class="flex-row min-h-9 min-w-0 flex-wrap items-center gap-2 px-2.5 py-1.5">
+        <UiIcon name="keyRound" class="size-4 shrink-0 text-amber-500" />
+        <Text class="flex-1 min-w-0 truncate text-sm font-medium text-foreground">
+          {props.item().label}
+        </Text>
+        <If when={kindLabel() !== null}>
+          <Badge
+            label={kindLabel() ?? ""}
+            variant="secondary"
+            class="h-5 rounded-full border border-border/60 px-1.5 text-xs font-medium"
+          />
+        </If>
+        <View class="flex-row items-center gap-1 rounded-full border border-border/60 bg-muted/50 px-2 py-0.5">
+          <UiIcon name="shieldCheck" class="size-3 shrink-0 text-muted-foreground" />
+          <Text class="text-xs text-muted-foreground">
+            {privacyLabel()}
+          </Text>
+        </View>
+      </View>
+
+      <CardContent class="gap-2.5 rounded-lg border border-border bg-background px-2.5 py-2.5">
+        <View class="gap-1">
+          <Text class="text-sm text-muted-foreground select-text">
+            {props.item().reason}
+          </Text>
+          <If when={safeUrl() !== null}>
+            {() => {
+              const href = safeUrl()!;
+              return (
+                <View
+                  role="link"
+                  focusable
+                  accessibilityLabel={`Open ${href}`}
+                  onPress={() => openSafeExternalUrl(href, props.onLinkPress)}
+                  class="self-start flex-row items-center gap-1"
+                >
+                  <Text class="text-xs font-medium text-foreground underline">
+                    {extractUrlHost(href)}
+                  </Text>
+                  <UiIcon name="externalLink" class="size-3 text-muted-foreground" />
+                </View>
+              );
+            }}
+          </If>
+          <Text class="text-xs text-muted-foreground/80">
+            {privacyNote()} Expires in {ttlLabel()}.
+          </Text>
+        </View>
+
+        <View
+          class="flex-row min-w-0 flex-wrap items-center gap-1.5"
+          onKeyDown={(event) => {
+            if (event.key === "Escape" && !submitting()) {
+              void sendResponse("cancel");
+            }
+          }}
+        >
+          <View class="flex-1 min-w-44 flex-row items-center gap-1">
+            <Input
+              testID={`secret-request-input-${requestId()}${suffix}`}
+              type={revealed() ? "text" : "password"}
+              value={value()}
+              disabled={submitting()}
+              placeholder={props.item().placeholder ?? "Enter secret value…"}
+              accessibilityLabel={props.item().label}
+              onChange={({ value: next }) => {
+                value.set(next);
+                if (error() !== null) error.set(null);
+              }}
+              onSubmit={() => {
+                if (canSubmit()) void sendResponse("submit");
+              }}
+              class="h-8 flex-1 min-w-0 text-sm"
+            />
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              disabled={submitting()}
+              testID={`secret-request-toggle-${requestId()}${suffix}`}
+              accessibilityLabel={revealed() ? "Hide secret value" : "Show secret value"}
+              onPress={() => revealed.set(!revealed())}
+            >
+              <UiIcon name={revealed() ? "eyeOff" : "eye"} class="size-3.5 text-muted-foreground" />
+            </Button>
+          </View>
+
+          <View class="flex-row items-center gap-1.5">
+            <Button
+              variant="default"
+              size="sm"
+              disabled={!canSubmit()}
+              testID={`secret-request-submit-${requestId()}${suffix}`}
+              onPress={() => void sendResponse("submit")}
+              class="h-8 gap-1.5 px-3"
+            >
+              <If when={submitting()}>
+                <Spinner class="size-3.5" />
+              </If>
+              <Text class="text-xs font-medium">Save securely</Text>
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={submitting()}
+              testID={`secret-request-cancel-${requestId()}${suffix}`}
+              onPress={() => void sendResponse("cancel")}
+              class="h-8 px-2.5"
+            >
+              <Text class="text-xs text-muted-foreground">Cancel</Text>
+            </Button>
+          </View>
+        </View>
+
+        <If when={error() !== null}>
+          <Alert variant="destructive" icon="circle-alert" class="rounded-lg px-2.5 py-2">
+            <AlertDescription description={error() ?? ""} class="text-xs" />
+          </Alert>
+        </If>
+      </CardContent>
+    </Card>
+  );
+}

@@ -9,7 +9,7 @@ use cgear_contracts::{
     HandoffWorkspaceSummary, InteractionMode, IsoDateTime, LinkOrigin, ModelSelection,
     OrchestrationCommand, OrchestrationEvent, OutboxEffect, PeerLinkId, ProjectId, ProjectShell,
     ProviderEvent, RequestStatus, RunId, RunRecord, RunStatus, RuntimeMode, RuntimeRequest,
-    RuntimeRequestKind, SessionId, SettlementOverride, SystemNoteLevel, ThreadDetail, ThreadGoal, ThreadGoalAction,
+    RuntimeRequestKind, SecretRequestStatus, SessionId, SettlementOverride, SystemNoteLevel, ThreadDetail, ThreadGoal, ThreadGoalAction,
     ThreadGoalStatus, ThreadHandoffMode, ThreadHandoffRecord, ThreadHandoffStatus, ThreadId,
     ThreadItemsPage, ThreadLineage, ThreadRelationship, ThreadSearchResult, ThreadShell,
     ThreadStatus, ToolCallStatus, TurnItem, TurnItemId, WorkspaceBackend, WorkspaceBackendKind,
@@ -5019,7 +5019,8 @@ impl CommandReceiptExpectation {
             | OrchestrationCommand::RunReorderQueued { thread_id, .. }
             | OrchestrationCommand::CheckpointRollback { thread_id, .. }
             | OrchestrationCommand::ThreadGoalUpdate { thread_id, .. }
-            | OrchestrationCommand::ThreadCompact { thread_id, .. } => (
+            | OrchestrationCommand::ThreadCompact { thread_id, .. }
+            | OrchestrationCommand::SecretRequestRecord { thread_id, .. } => (
                 ExpectedAggregate::Exact {
                     kind: AggregateKind::Thread,
                     id: thread_id.to_string(),
@@ -9179,6 +9180,147 @@ fn build_command(
                 notifications: Vec::new(),
             }))
         }
+        OrchestrationCommand::SecretRequestRecord {
+            command_id,
+            thread_id,
+            run_id,
+            turn_item_id,
+            request_id,
+            label,
+            reason,
+            kind,
+            delivery,
+            placeholder,
+            url,
+            ttl_seconds,
+            status,
+            resolved_at,
+        } => {
+            let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)? else {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!("thread {thread_id} not found"),
+                });
+            };
+            if let Some(err) = check_link_origin_for_thread(fencing_origin, &thread) {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: err,
+                });
+            }
+
+            let existing = ProjectionStore::get_turn_item(tx, &turn_item_id)?;
+            let (created_at, is_new) = match existing {
+                Some(TurnItem::SecretRequest {
+                    thread_id: ref existing_tid,
+                    request_id: ref existing_req_id,
+                    status: existing_status,
+                    created_at: existing_created_at,
+                    ..
+                }) => {
+                    if existing_tid != &thread_id || existing_req_id != &request_id {
+                        return Ok(CommandDecision::Reject {
+                            aggregate_kind: AggregateKind::Thread,
+                            aggregate_id: thread_id.to_string(),
+                            command_type,
+                            error: format!(
+                                "secret request item {turn_item_id} does not match thread {thread_id} / request {request_id}"
+                            ),
+                        });
+                    }
+                    if existing_status.is_terminal() {
+                        return Ok(CommandDecision::Reject {
+                            aggregate_kind: AggregateKind::Thread,
+                            aggregate_id: thread_id.to_string(),
+                            command_type,
+                            error: format!(
+                                "secret request {request_id} is already resolved ({})",
+                                existing_status.as_str()
+                            ),
+                        });
+                    }
+                    (existing_created_at, false)
+                }
+                Some(_) => {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: thread_id.to_string(),
+                        command_type,
+                        error: format!("turn item {turn_item_id} is not a secret_request"),
+                    });
+                }
+                None => {
+                    if status != SecretRequestStatus::Pending {
+                        return Ok(CommandDecision::Reject {
+                            aggregate_kind: AggregateKind::Thread,
+                            aggregate_id: thread_id.to_string(),
+                            command_type,
+                            error: format!("secret request {request_id} not found"),
+                        });
+                    }
+                    if let Some(err) = check_thread_not_archived(&thread)
+                        .or_else(|| check_handoff_mutation_lock(&thread))
+                    {
+                        return Ok(CommandDecision::Reject {
+                            aggregate_kind: AggregateKind::Thread,
+                            aggregate_id: thread_id.to_string(),
+                            command_type,
+                            error: err,
+                        });
+                    }
+                    (now.clone(), true)
+                }
+            };
+
+            let effective_resolved_at = if status.is_terminal() {
+                Some(resolved_at.unwrap_or_else(|| now.clone()))
+            } else {
+                None
+            };
+
+            let item = TurnItem::SecretRequest {
+                id: turn_item_id,
+                thread_id: thread_id.clone(),
+                run_id,
+                request_id,
+                label,
+                reason,
+                kind,
+                delivery,
+                placeholder,
+                url,
+                ttl_seconds,
+                status,
+                created_at,
+                resolved_at: effective_resolved_at,
+            };
+            ProjectionStore::upsert_turn_item(tx, &item)?;
+            let mut events = vec![thread_event(
+                &thread_id,
+                OrchestrationEvent::TurnItemUpserted { item },
+            )];
+            if is_new {
+                thread.item_count = ProjectionStore::count_turn_items(tx, &thread_id)?;
+                thread.updated_at = now;
+                events.push(thread_event(
+                    &thread_id,
+                    OrchestrationEvent::ThreadUpdated { thread },
+                ));
+            }
+            Ok(CommandDecision::Commit(CommandCommit {
+                command_id,
+                aggregate_kind: AggregateKind::Thread,
+                aggregate_id: thread_id.to_string(),
+                command_type,
+                events,
+                effects: Vec::new(),
+                notifications: Vec::new(),
+            }))
+        }
         OrchestrationCommand::DelegatedTaskCreate {
             command_id,
             task_id,
@@ -10931,7 +11073,8 @@ fn turn_item_id(item: &TurnItem) -> &TurnItemId {
         | TurnItem::ToolCall { id, .. }
         | TurnItem::RuntimeRequest { id, .. }
         | TurnItem::Error { id, .. }
-        | TurnItem::SystemNote { id, .. } => id,
+        | TurnItem::SystemNote { id, .. }
+        | TurnItem::SecretRequest { id, .. } => id,
     }
 }
 
@@ -10943,7 +11086,8 @@ fn turn_item_run_id(item: &TurnItem) -> Option<&RunId> {
         | TurnItem::ToolCall { run_id, .. }
         | TurnItem::RuntimeRequest { run_id, .. }
         | TurnItem::Error { run_id, .. }
-        | TurnItem::SystemNote { run_id, .. } => run_id.as_ref(),
+        | TurnItem::SystemNote { run_id, .. }
+        | TurnItem::SecretRequest { run_id, .. } => run_id.as_ref(),
     }
 }
 
@@ -10991,6 +11135,12 @@ fn fork_turn_item(item: &TurnItem, new_thread_id: &ThreadId) -> TurnItem {
             thread_id,
             run_id,
             ..
+        }
+        | TurnItem::SecretRequest {
+            id,
+            thread_id,
+            run_id,
+            ..
         } => {
             *id = TurnItemId::generate();
             *thread_id = new_thread_id.clone();
@@ -11021,6 +11171,9 @@ fn set_turn_item_thread(item: &mut TurnItem, new_thread_id: ThreadId) {
             thread_id, run_id, ..
         }
         | TurnItem::SystemNote {
+            thread_id, run_id, ..
+        }
+        | TurnItem::SecretRequest {
             thread_id, run_id, ..
         } => {
             *thread_id = new_thread_id;

@@ -3616,6 +3616,21 @@ fn turn_item_meta(
             created_at,
             ..
         } => (id, thread_id, run_id, "system_note", created_at, created_at),
+        TurnItem::SecretRequest {
+            id,
+            thread_id,
+            run_id,
+            created_at,
+            resolved_at,
+            ..
+        } => (
+            id,
+            thread_id,
+            run_id,
+            "secret_request",
+            created_at,
+            resolved_at.as_ref().unwrap_or(created_at),
+        ),
     }
 }
 

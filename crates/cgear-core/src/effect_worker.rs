@@ -366,7 +366,8 @@ fn turn_item_run_id(item: &TurnItem) -> Option<&RunId> {
         | TurnItem::ToolCall { run_id, .. }
         | TurnItem::RuntimeRequest { run_id, .. }
         | TurnItem::Error { run_id, .. }
-        | TurnItem::SystemNote { run_id, .. } => run_id.as_ref(),
+        | TurnItem::SystemNote { run_id, .. }
+        | TurnItem::SecretRequest { run_id, .. } => run_id.as_ref(),
     }
 }
 

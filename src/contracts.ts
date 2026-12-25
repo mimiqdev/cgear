@@ -910,6 +910,24 @@ export type RequestStatus =
   | "answered"
   | "cancelled";
 
+export type SecretDeliveryMode = "file" | "inline";
+
+export type SecretRequestStatus =
+  | "pending"
+  | "saved"
+  | "declined"
+  | "expired"
+  | "cancelled";
+
+export type SecretRequestRespondRequest =
+  | { action: "submit"; value: string }
+  | { action: "cancel" };
+
+export interface SecretRequestRespondResponse {
+  ok: boolean;
+  status: SecretRequestStatus;
+}
+
 export type ApprovalDecision =
   | "accept"
   | "acceptForSession"
@@ -1174,6 +1192,23 @@ export type TurnItem =
       message: string;
       level: SystemNoteLevel;
       createdAt: IsoDateTime;
+    }
+  | {
+      type: "secret_request";
+      id: TurnItemId;
+      threadId: ThreadId;
+      runId: RunId | null;
+      requestId: string;
+      label: string;
+      reason: string;
+      kind?: string;
+      delivery: SecretDeliveryMode;
+      placeholder?: string;
+      url?: string;
+      ttlSeconds: number;
+      status: SecretRequestStatus;
+      createdAt: IsoDateTime;
+      resolvedAt: IsoDateTime | null;
     };
 
 export interface RuntimeRequest {
@@ -1561,6 +1596,23 @@ export type OrchestrationCommand =
       commandId: CommandId;
       threadId: ThreadId;
       summary?: string | null;
+    }
+  | {
+      type: "secretRequestRecord";
+      commandId: CommandId;
+      threadId: ThreadId;
+      runId: RunId | null;
+      turnItemId: TurnItemId;
+      requestId: string;
+      label: string;
+      reason: string;
+      kind?: string;
+      delivery: SecretDeliveryMode;
+      placeholder?: string;
+      url?: string;
+      ttlSeconds: number;
+      status: SecretRequestStatus;
+      resolvedAt?: IsoDateTime | null;
     };
 
 export type OrchestrationEvent =

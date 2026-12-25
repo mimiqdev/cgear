@@ -96,9 +96,10 @@ pub fn summarize_delta_item(item: &TurnItem) -> Option<String> {
                 None
             }
         }
-        TurnItem::Reasoning { .. } | TurnItem::RuntimeRequest { .. } | TurnItem::Error { .. } => {
-            None
-        }
+        TurnItem::Reasoning { .. }
+        | TurnItem::RuntimeRequest { .. }
+        | TurnItem::Error { .. }
+        | TurnItem::SecretRequest { .. } => None,
     }
 }
 

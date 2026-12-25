@@ -89,6 +89,8 @@ import type {
   RuntimeMode,
   ScheduledTaskRecord,
   ScheduledThreadStrategy,
+  SecretRequestRespondRequest,
+  SecretRequestRespondResponse,
   ServerSettings,
   SessionId,
   ShellStreamMessage,
@@ -1370,6 +1372,20 @@ export async function respondThreadPullRequest(
     postJsonInit(token, request),
   );
   return expectRecord<ThreadPullRequestRespondResponse>(payload, "pull request respond");
+}
+
+export async function respondSecretRequest(
+  baseUrl: string,
+  token: string,
+  threadId: ThreadId,
+  requestId: string,
+  request: SecretRequestRespondRequest,
+): Promise<SecretRequestRespondResponse> {
+  const payload = await requestJson<unknown>(
+    threadApiUrl(baseUrl, threadId, `/secret-requests/${encodeURIComponent(requestId)}/respond`),
+    postJsonInit(token, request),
+  );
+  return expectRecord<SecretRequestRespondResponse>(payload, "secret request respond");
 }
 
 export async function reviewThreadPullRequest(
