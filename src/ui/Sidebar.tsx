@@ -175,6 +175,8 @@ import {
   type ThreadSnoozeRecord,
 } from "./sidebarSnooze";
 
+export type SidebarMainPage = "chat" | "pull-requests" | "issues";
+
 export interface SidebarProps {
   registry: ClientRegistry;
   onOpenPairing: () => void;
@@ -186,6 +188,8 @@ export interface SidebarProps {
     parentThreadId: ThreadId;
     threadId: ThreadId;
   }) => void;
+  activePage?: Accessor<SidebarMainPage>;
+  onOpenPage?: (page: SidebarMainPage) => void;
   openAddProjectSignal?: Accessor<number>;
   onCollapseSidebar?: () => void;
   onResetSidebarWidth?: () => void;
@@ -438,6 +442,7 @@ export function Sidebar(props: SidebarProps) {
     capabilities: notificationCapabilities,
     onOpenThread: (environmentId, projectId, threadId) => {
       props.registry.selectEnvironmentProjectThread(environmentId, projectId, threadId);
+      props.onOpenPage?.("chat");
     },
   });
   cleanup(() => notificationCoordinator.dispose());
@@ -1038,6 +1043,7 @@ export function Sidebar(props: SidebarProps) {
       });
       clearIncompatibleScope(environmentId, projectId);
       props.registry.selectEnvironmentProjectThread(environmentId, projectId, threadId);
+      props.onOpenPage?.("chat");
     } catch (error) {
       sidebarError.set(describeError(error));
     }
@@ -1359,6 +1365,7 @@ export function Sidebar(props: SidebarProps) {
       entry.projectId,
       entry.thread.id,
     );
+    props.onOpenPage?.("chat");
   };
 
   const handleThreadToggleSelect = (entry: SidebarVisibleThreadEntry) => {
@@ -2601,6 +2608,66 @@ export function Sidebar(props: SidebarProps) {
           }
         />
       </View>
+
+      <If when={props.onOpenPage !== undefined}>
+        <View
+          testID="sidebar-inbox-nav"
+          class="shrink-0 px-2 pb-1.5 flex-col gap-0.5"
+        >
+          <Button
+            variant={props.activePage?.() === "pull-requests" ? "secondary" : "ghost"}
+            size="sm"
+            label="Pull Requests"
+            accessibilityLabel="Open Pull Requests inbox"
+            accessibilityState={{ selected: props.activePage?.() === "pull-requests" }}
+            leading={
+              <UiIcon
+                name="gitPullRequest"
+                class={
+                  props.activePage?.() === "pull-requests"
+                    ? "size-3.5 shrink-0 tint-sidebar-accent-foreground"
+                    : "size-3.5 shrink-0 tint-muted-foreground"
+                }
+              />
+            }
+            onPress={() => props.onOpenPage?.("pull-requests")}
+            testID="sidebar-nav-pull-requests"
+            class="h-7 w-full justify-start gap-2 rounded-md px-2 text-xs font-medium"
+            classList={{
+              "bg-sidebar-accent text-sidebar-accent-foreground":
+                props.activePage?.() === "pull-requests",
+              "text-sidebar-foreground/80 hover:bg-sidebar-accent/60":
+                props.activePage?.() !== "pull-requests",
+            }}
+          />
+          <Button
+            variant={props.activePage?.() === "issues" ? "secondary" : "ghost"}
+            size="sm"
+            label="Issues"
+            accessibilityLabel="Open Issues inbox"
+            accessibilityState={{ selected: props.activePage?.() === "issues" }}
+            leading={
+              <UiIcon
+                name="circleDot"
+                class={
+                  props.activePage?.() === "issues"
+                    ? "size-3.5 shrink-0 tint-sidebar-accent-foreground"
+                    : "size-3.5 shrink-0 tint-muted-foreground"
+                }
+              />
+            }
+            onPress={() => props.onOpenPage?.("issues")}
+            testID="sidebar-nav-issues"
+            class="h-7 w-full justify-start gap-2 rounded-md px-2 text-xs font-medium"
+            classList={{
+              "bg-sidebar-accent text-sidebar-accent-foreground":
+                props.activePage?.() === "issues",
+              "text-sidebar-foreground/80 hover:bg-sidebar-accent/60":
+                props.activePage?.() !== "issues",
+            }}
+          />
+        </View>
+      </If>
 
       <If when={hasActiveScopeOrFilter()}>
         <View class="shrink-0 px-2.5 pb-1.5 flex-row flex-wrap items-center gap-1">

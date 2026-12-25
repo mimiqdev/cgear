@@ -47,12 +47,16 @@ import type {
   GitStackedActionRequest,
   GitStackedActionResult,
   GitStatusSnapshot,
+  GlobalIssueListResponse,
+  GlobalPullRequestListResponse,
+  GlobalPullRequestListState,
   HandoffId,
   HostResourcesResponse,
   IgnoredFilesResult,
   ImportAgentSessionsRequest,
   ImportAgentSessionsResponse,
   IsoDateTime,
+  LinkPullRequestRequest,
   McpServerConfig,
   McpServerProbeResult,
   ModelSelection,
@@ -200,7 +204,11 @@ import {
   readThreadIssue as readThreadIssueHttp,
   commentThreadIssue as commentThreadIssueHttp,
   listProjectIssues as listProjectIssuesHttp,
+  listGlobalPullRequests as listGlobalPullRequestsHttp,
+  listGlobalIssues as listGlobalIssuesHttp,
+  linkThreadPullRequest as linkThreadPullRequestHttp,
   type LinkThreadIssueResponse,
+  type LinkThreadPullRequestResponse,
   type UnlinkThreadIssueRequest,
   type UnlinkThreadIssueResponse,
   watchThreadPullRequest as watchThreadPullRequestHttp,
@@ -2151,6 +2159,56 @@ export class ClientRegistry {
       connection.saved.token,
       projectId,
       options,
+    );
+  }
+
+  async listGlobalPullRequests(
+    environmentId: EnvironmentId,
+    options?: {
+      projectId?: ProjectId;
+      state?: GlobalPullRequestListState;
+      q?: string;
+      limit?: number;
+      signal?: AbortSignal;
+    },
+  ): Promise<GlobalPullRequestListResponse> {
+    const connection = this.requireConnection(environmentId);
+    return listGlobalPullRequestsHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      options,
+    );
+  }
+
+  async listGlobalIssues(
+    environmentId: EnvironmentId,
+    options?: {
+      projectId?: ProjectId;
+      state?: "open" | "closed" | "all";
+      q?: string;
+      limit?: number;
+      signal?: AbortSignal;
+    },
+  ): Promise<GlobalIssueListResponse> {
+    const connection = this.requireConnection(environmentId);
+    return listGlobalIssuesHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      options,
+    );
+  }
+
+  async linkThreadPullRequest(
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    request: LinkPullRequestRequest,
+  ): Promise<LinkThreadPullRequestResponse> {
+    const connection = this.requireConnection(environmentId);
+    return linkThreadPullRequestHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      threadId,
+      request,
     );
   }
 

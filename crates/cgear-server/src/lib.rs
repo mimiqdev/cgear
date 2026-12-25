@@ -8,6 +8,7 @@ pub mod exposure;
 mod vcs_stream;
 pub mod handoff;
 pub mod http_ws;
+pub mod inbox_api;
 pub mod keep_awake;
 pub mod lock;
 pub mod mcp;

@@ -15,14 +15,16 @@ use std::process::Command;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use cgear_contracts::{
-    CiCheckStatus, CiLogsResult, CiRerunResult, ForgeKind, IsoDateTime, PullRequestCheck,
-    PullRequestCreateRequest, PullRequestDiffFile, PullRequestDiffFileStatus,
-    PullRequestDiffResponse, PullRequestInfo, PullRequestReviewState, PullRequestState,
-    ThreadPullRequestSnapshot,
+    CiCheckStatus, CiLogsResult, CiRerunResult, ForgeKind, GlobalPullRequestListState,
+    IsoDateTime, PullRequestCheck, PullRequestCreateRequest, PullRequestDiffFile,
+    PullRequestDiffFileStatus, PullRequestDiffResponse, PullRequestInfo, PullRequestReviewState,
+    PullRequestState, ThreadPullRequestSnapshot,
 };
 use serde_json::{Value, json};
 
 pub const DEFAULT_MAX_CI_LOG_BYTES: usize = 64 * 1024;
+pub const DEFAULT_PR_LIST_LIMIT: usize = 30;
+pub const MAX_PR_LIST_LIMIT: usize = 100;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForgeRemote {
@@ -799,6 +801,128 @@ pub fn parse_github_pr_json(repo: &str, value: &Value) -> Result<PullRequestInfo
 }
 
 const GITHUB_PR_VIEW_JSON_FIELDS: &str = "number,title,url,state,isDraft,headRefName,headRefOid,isCrossRepository,headRepository,headRepositoryOwner,baseRefName,reviewDecision,statusCheckRollup,updatedAt,body,author,additions,deletions,changedFiles,mergeable";
+const GITHUB_PR_LIST_JSON_FIELDS: &str = "number,title,url,state,isDraft,headRefName,headRefOid,isCrossRepository,headRepository,headRepositoryOwner,baseRefName,reviewDecision,statusCheckRollup,updatedAt,author,additions,deletions,changedFiles";
+
+fn pr_matches_query(pr: &PullRequestInfo, query: &str) -> bool {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    let haystack = format!(
+        "#{} {} {} {} {} {}",
+        pr.number,
+        pr.title,
+        pr.repo,
+        pr.head_branch,
+        pr.base_branch,
+        pr.author.as_deref().unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    q.split_whitespace().all(|term| haystack.contains(term))
+}
+
+/// Lists pull requests with review/CI/diff metadata in the workspace's GitHub or Forgejo repository.
+/// Returns `(pull_requests, truncated)`.
+pub fn list_pull_requests_with_details(
+    cwd: impl AsRef<Path>,
+    state: GlobalPullRequestListState,
+    query: Option<&str>,
+    limit: usize,
+) -> Result<(Vec<PullRequestInfo>, bool)> {
+    let root = cwd.as_ref();
+    let remote = require_forge_remote(root)?;
+    let limit = limit.clamp(1, MAX_PR_LIST_LIMIT);
+    let query = query.map(str::trim).filter(|s| !s.is_empty());
+
+    match remote.forge {
+        ForgeKind::Github => {
+            let limit_str = limit.to_string();
+            let mut args = vec![
+                "pr".to_owned(),
+                "list".to_owned(),
+                "--state".to_owned(),
+                state.as_str().to_owned(),
+                "--limit".to_owned(),
+                limit_str,
+                "--json".to_owned(),
+                GITHUB_PR_LIST_JSON_FIELDS.to_owned(),
+            ];
+            if let Some(q) = query {
+                args.push("--search".to_owned());
+                args.push(q.to_owned());
+            }
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let (ok, stdout, stderr) = run_gh(root, &arg_refs)?;
+            if !ok {
+                bail!("gh pr list failed: {}", stderr.trim());
+            }
+            let rows: Vec<Value> =
+                serde_json::from_str(&stdout).context("invalid JSON from gh pr list")?;
+            let slug = remote.slug();
+            let mut prs = Vec::with_capacity(rows.len());
+            for row in rows {
+                if let Ok(pr) = parse_github_pr_json(&slug, &row) {
+                    prs.push(pr);
+                }
+            }
+            let truncated = prs.len() >= limit;
+            Ok((prs, truncated))
+        }
+        ForgeKind::Forgejo => {
+            let base = remote.api_base();
+            let token = forgejo_token();
+            let api_state = match state {
+                GlobalPullRequestListState::Open => "open",
+                GlobalPullRequestListState::Closed | GlobalPullRequestListState::Merged => "closed",
+                GlobalPullRequestListState::All => "all",
+            };
+            // Fetch extra rows when filtering client-side by merged/closed or query.
+            let fetch_limit = match state {
+                GlobalPullRequestListState::Merged | GlobalPullRequestListState::Closed => {
+                    (limit.saturating_mul(2)).min(MAX_PR_LIST_LIMIT)
+                }
+                _ if query.is_some() => (limit.saturating_mul(2)).min(MAX_PR_LIST_LIMIT),
+                _ => limit,
+            };
+            let url = format!(
+                "{base}/repos/{}/{}/pulls?state={api_state}&limit={fetch_limit}",
+                remote.owner, remote.repo
+            );
+            let val = run_curl_json("GET", &url, token.as_deref(), None)?;
+            let rows = val
+                .as_array()
+                .context("expected JSON array from Forgejo pulls list")?;
+            let mut prs = Vec::new();
+            for row in rows {
+                let Ok(pr) = parse_forgejo_pr_detail(&remote, row) else {
+                    continue;
+                };
+                let state_ok = match state {
+                    GlobalPullRequestListState::Open => {
+                        matches!(pr.state, PullRequestState::Open | PullRequestState::Draft)
+                    }
+                    GlobalPullRequestListState::Merged => pr.state == PullRequestState::Merged,
+                    GlobalPullRequestListState::Closed => pr.state == PullRequestState::Closed,
+                    GlobalPullRequestListState::All => true,
+                };
+                if !state_ok {
+                    continue;
+                }
+                if let Some(q) = query
+                    && !pr_matches_query(&pr, q)
+                {
+                    continue;
+                }
+                prs.push(pr);
+                if prs.len() >= limit {
+                    break;
+                }
+            }
+            let truncated = rows.len() >= fetch_limit;
+            Ok((prs, truncated))
+        }
+    }
+}
 
 /// Raw mergeability returned by `gh pr view --json mergeable`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
