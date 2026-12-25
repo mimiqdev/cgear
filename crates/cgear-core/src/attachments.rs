@@ -95,6 +95,16 @@ impl AttachmentStore {
             .remove(id)
     }
 
+    /// Snapshot of attachment IDs currently reserved for in-flight uploads.
+    pub fn pending_upload_ids(&self) -> std::collections::HashSet<String> {
+        self.pending
+            .lock()
+            .expect("pending uploads lock poisoned")
+            .keys()
+            .cloned()
+            .collect()
+    }
+
     /// Saves raw bytes atomically to disk and returns a lightweight `ChatAttachment`
     /// without `data_base64`.
     pub fn save_bytes(&self, name: &str, mime_type: &str, bytes: &[u8]) -> Result<ChatAttachment> {
