@@ -1670,3 +1670,182 @@ fn individual_git_actions_treat_pathspecs_as_literal_and_restore_staged_deletion
     assert!(git_discard_file(&repo, "a1.txt").is_err());
     assert_eq!(fs::read_to_string(repo.join("a1.txt")).unwrap(), "preserve");
 }
+
+#[test]
+fn entry_index_reflects_immediate_nested_mutations_and_ignore_rule_updates() {
+    let temp = TestDir::new("entry-index-freshness");
+    let root = temp.path();
+    init_repo(root);
+    fs::create_dir_all(root.join("src/nested")).unwrap();
+    fs::write(root.join("src/nested/alpha.rs"), "pub fn alpha() {}\n").unwrap();
+
+    // Prime the entry index cache.
+    let initial = search_file_entries(root, "alpha", 20, Default::default()).unwrap();
+    assert_eq!(initial.matches.len(), 1);
+    assert_eq!(initial.matches[0].path, "src/nested/alpha.rs");
+
+    // Immediate create inside a nested directory is visible immediately.
+    fs::write(root.join("src/nested/beta.rs"), "pub fn beta() {}\n").unwrap();
+    let after_create = search_file_entries(root, "beta", 20, Default::default()).unwrap();
+    assert_eq!(after_create.matches.len(), 1);
+    assert_eq!(after_create.matches[0].path, "src/nested/beta.rs");
+    let content_after_create =
+        search_files_content(root, "fn beta", 20, false, false, false).unwrap();
+    assert_eq!(content_after_create.matches.len(), 1);
+    assert_eq!(content_after_create.matches[0].path, "src/nested/beta.rs");
+
+    // Immediate rename inside a nested directory replaces old entry with new entry.
+    fs::rename(
+        root.join("src/nested/beta.rs"),
+        root.join("src/nested/gamma.rs"),
+    )
+    .unwrap();
+    assert!(
+        search_file_entries(root, "beta", 20, Default::default())
+            .unwrap()
+            .matches
+            .is_empty()
+    );
+    let after_rename = search_file_entries(root, "gamma", 20, Default::default()).unwrap();
+    assert_eq!(after_rename.matches.len(), 1);
+    assert_eq!(after_rename.matches[0].path, "src/nested/gamma.rs");
+
+    // Immediate delete removes the entry.
+    fs::remove_file(root.join("src/nested/gamma.rs")).unwrap();
+    assert!(
+        search_file_entries(root, "gamma", 20, Default::default())
+            .unwrap()
+            .matches
+            .is_empty()
+    );
+
+    // Creating and editing `.gitignore` and `.ignore` takes effect immediately.
+    fs::write(root.join("src/nested/secret.log"), "secret_token\n").unwrap();
+    assert_eq!(
+        search_file_entries(root, "secret.log", 20, Default::default())
+            .unwrap()
+            .matches
+            .len(),
+        1
+    );
+    fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+    assert!(
+        search_file_entries(root, "secret.log", 20, Default::default())
+            .unwrap()
+            .matches
+            .is_empty()
+    );
+    assert!(
+        search_files_content(root, "secret_token", 20, false, false, false)
+            .unwrap()
+            .matches
+            .is_empty()
+    );
+    fs::write(root.join(".ignore"), "!secret.log\n").unwrap();
+    assert_eq!(
+        search_file_entries(root, "secret.log", 20, Default::default())
+            .unwrap()
+            .matches
+            .len(),
+        1
+    );
+    assert_eq!(
+        search_files_content(root, "secret_token", 20, false, false, false)
+            .unwrap()
+            .matches
+            .len(),
+        1
+    );
+
+    // Editing `.git/info/exclude` takes effect immediately.
+    fs::write(root.join("src/nested/local.tmp"), "local_tmp_token\n").unwrap();
+    assert_eq!(
+        search_file_entries(root, "local.tmp", 20, Default::default())
+            .unwrap()
+            .matches
+            .len(),
+        1
+    );
+    fs::create_dir_all(root.join(".git/info")).unwrap();
+    fs::write(root.join(".git/info/exclude"), "*.tmp\n").unwrap();
+    assert!(
+        search_file_entries(root, "local.tmp", 20, Default::default())
+            .unwrap()
+            .matches
+            .is_empty()
+    );
+}
+
+#[test]
+fn content_search_preserves_crlf_unicode_whole_word_and_file_cap_semantics() {
+    let temp = TestDir::new("search-byte-semantics");
+    let root = temp.path();
+
+    // CRLF lines, whole-word adjacency to ASCII and Unicode word chars, case-insensitive ASCII.
+    fs::write(
+        root.join("crlf.txt"),
+        "alpha\r\nBETA beta\r\nébeta\r\nbetaé\r\nfoo_beta\r\n",
+    )
+    .unwrap();
+    let ci_ww = search_files_content(root, "beta", 20, false, true, false).unwrap();
+    assert!(!ci_ww.truncated);
+    assert_eq!(ci_ww.matches.len(), 1);
+    assert_eq!(ci_ww.matches[0].line, 2);
+    assert_eq!(ci_ww.matches[0].preview, "BETA beta");
+    assert_eq!(ci_ww.matches[0].match_ranges.len(), 2);
+
+    let cs_hit = search_files_content(root, "BETA", 20, true, true, false).unwrap();
+    assert_eq!(cs_hit.matches.len(), 1);
+    assert_eq!(cs_hit.matches[0].line, 2);
+    assert_eq!(cs_hit.matches[0].match_ranges.len(), 1);
+
+    // Non-ASCII file with Kelvin sign U+212A still matches ASCII 'k' case-insensitively.
+    fs::write(root.join("kelvin.txt"), "temp = \u{212A}\n").unwrap();
+    let kelvin = search_files_content(root, "k", 20, false, false, false).unwrap();
+    assert_eq!(kelvin.matches.len(), 1);
+    assert_eq!(kelvin.matches[0].path, "kelvin.txt");
+
+    // Non-ASCII case-sensitive search reports accurate UTF-16 preview offsets.
+    fs::write(root.join("emoji.txt"), "🔍 needle here\n").unwrap();
+    let emoji = search_files_content(root, "needle", 20, true, false, false).unwrap();
+    assert_eq!(emoji.matches.len(), 1);
+    assert_eq!(emoji.matches[0].match_ranges[0].start, 3); // '🔍' is 2 UTF-16 code units + ' '
+    assert_eq!(emoji.matches[0].match_ranges[0].end, 9);
+
+    // Binary file with NUL inside probe window is skipped; invalid UTF-8 is skipped.
+    fs::write(root.join("bin.dat"), b"needle\0bytes").unwrap();
+    fs::write(root.join("invalid.bin"), b"needle\xff\xfe").unwrap();
+    let skip_bad = search_files_content(root, "needle", 20, true, false, false).unwrap();
+    assert_eq!(skip_bad.matches.len(), 1);
+    assert_eq!(skip_bad.matches[0].path, "emoji.txt");
+
+    // Per-file cap of 100 matching lines sets `truncated = true` even when max_results > 100.
+    fs::write(root.join("many.txt"), "cap_hit\n".repeat(105)).unwrap();
+    let capped = search_files_content(root, "cap_hit", 500, true, false, false).unwrap();
+    assert_eq!(capped.matches.len(), 100);
+    assert!(capped.truncated);
+}
+
+#[test]
+fn content_search_parallel_path_preserves_order_and_truncation() {
+    let temp = TestDir::new("search-parallel-order");
+    let root = temp.path();
+    for idx in 0..200 {
+        fs::write(
+            root.join(format!("file_{idx:03}.txt")),
+            format!("header\nparallel_needle_{idx:03}\nfooter\n"),
+        )
+        .unwrap();
+    }
+    let res = search_files_content(root, "parallel_needle_", 50, false, false, false).unwrap();
+    assert!(res.truncated);
+    assert_eq!(res.matches.len(), 50);
+    let paths: Vec<&str> = res.matches.iter().map(|m| m.path.as_str()).collect();
+    let expected: Vec<String> = (0..50).map(|idx| format!("file_{idx:03}.txt")).collect();
+    assert_eq!(paths, expected.iter().map(String::as_str).collect::<Vec<_>>());
+    assert!(res.matches.iter().all(|m| m.line == 2));
+
+    let all = search_files_content(root, "parallel_needle_", 200, false, false, false).unwrap();
+    assert!(!all.truncated);
+    assert_eq!(all.matches.len(), 200);
+}
