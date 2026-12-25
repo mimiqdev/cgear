@@ -1,5 +1,6 @@
 import type { Accessor } from "nsh";
 import { computed, signal, Text, View } from "nsh";
+import { Input as BaseInput } from "nsh/base";
 import {
   Alert,
   AlertDescription,
@@ -7,7 +8,6 @@ import {
   Button,
   Card,
   CardContent,
-  Input,
   Spinner,
 } from "nsh-shadcn";
 
@@ -231,13 +231,17 @@ function PendingSecretRequestCard(props: SecretRequestCardProps) {
           }}
         >
           <View class="flex-1 min-w-44 flex-row items-center gap-1">
-            <Input
+            <BaseInput
               testID={`secret-request-input-${requestId()}${suffix}`}
-              type={revealed() ? "text" : "password"}
+              masked={!revealed()}
               value={value()}
               disabled={submitting()}
               placeholder={props.item().placeholder ?? "Enter secret value…"}
               accessibilityLabel={props.item().label}
+              autoCapitalize="none"
+              autoCorrect={false}
+              autoComplete="off"
+              submitBehavior="submit"
               onChange={({ value: next }) => {
                 value.set(next);
                 if (error() !== null) error.set(null);
@@ -245,44 +249,39 @@ function PendingSecretRequestCard(props: SecretRequestCardProps) {
               onSubmit={() => {
                 if (canSubmit()) void sendResponse("submit");
               }}
-              class="h-8 flex-1 min-w-0 text-sm"
+              class="shrink h-8 flex-1 min-w-0 rounded-md border border-input bg-transparent px-2.5 py-1 text-sm text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[2px] focus-visible:ring-ring/40 disabled:opacity-50 dark:bg-input/30"
             />
             <Button
               variant="ghost"
               size="icon-xs"
+              icon={revealed() ? "eye-off" : "eye"}
               disabled={submitting()}
               testID={`secret-request-toggle-${requestId()}${suffix}`}
               accessibilityLabel={revealed() ? "Hide secret value" : "Show secret value"}
               onPress={() => revealed.set(!revealed())}
-            >
-              <UiIcon name={revealed() ? "eyeOff" : "eye"} class="size-3.5 text-muted-foreground" />
-            </Button>
+            />
           </View>
 
           <View class="flex-row items-center gap-1.5">
             <Button
               variant="default"
               size="sm"
+              label={submitting() ? "Saving…" : "Save securely"}
+              leading={submitting() ? <Spinner class="size-3.5" /> : undefined}
               disabled={!canSubmit()}
               testID={`secret-request-submit-${requestId()}${suffix}`}
               onPress={() => void sendResponse("submit")}
-              class="h-8 gap-1.5 px-3"
-            >
-              <If when={submitting()}>
-                <Spinner class="size-3.5" />
-              </If>
-              <Text class="text-xs font-medium">Save securely</Text>
-            </Button>
+              class="h-8 px-3 text-xs"
+            />
             <Button
               variant="ghost"
               size="sm"
+              label="Cancel"
               disabled={submitting()}
               testID={`secret-request-cancel-${requestId()}${suffix}`}
               onPress={() => void sendResponse("cancel")}
-              class="h-8 px-2.5"
-            >
-              <Text class="text-xs text-muted-foreground">Cancel</Text>
-            </Button>
+              class="h-8 px-2.5 text-xs text-muted-foreground"
+            />
           </View>
         </View>
 

@@ -568,6 +568,15 @@ pub(crate) async fn post_secret_request_respond(
         };
     };
 
+    if entry.sender.is_closed() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "secret_request_expired",
+            "The caller stopped waiting for this secret request.",
+            false,
+        ));
+    }
+
     let (status, resolution, written_file) = match body {
         SecretRequestRespondRequest::Cancel => {
             (SecretRequestStatus::Declined, SecretResolution::Declined, None)
