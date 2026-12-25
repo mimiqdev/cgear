@@ -435,6 +435,7 @@ impl ProjectionStore {
             out.push(row?);
         }
         Self::hydrate_thread_issues(conn, &mut out)?;
+        Self::hydrate_thread_pull_requests(conn, &mut out)?;
         Ok(out)
     }
 
@@ -476,6 +477,7 @@ impl ProjectionStore {
             return Ok(None);
         };
         shell.issues = Self::list_thread_issues(conn, &shell.id)?;
+        shell.pull_requests = Self::list_thread_pull_requests(conn, &shell.id, None)?;
         Ok(Some(shell))
     }
 
@@ -501,6 +503,7 @@ impl ProjectionStore {
             out.push(row?);
         }
         Self::hydrate_thread_issues(conn, &mut out)?;
+        Self::hydrate_thread_pull_requests(conn, &mut out)?;
         Ok(out)
     }
 
@@ -2763,6 +2766,39 @@ impl ProjectionStore {
         Ok(())
     }
 
+    fn hydrate_thread_pull_requests(conn: &Connection, threads: &mut [ThreadShell]) -> Result<()> {
+        if threads.is_empty() {
+            return Ok(());
+        }
+        let mut stmt = conn.prepare(
+            "SELECT thread_id, host, repository, number, url, source, linked_at,
+                    snapshot_json, watch_json, ended_watch_json
+             FROM thread_pull_requests
+             WHERE source != 'stack-dismissed'
+             ORDER BY linked_at ASC, host ASC, repository ASC, number ASC",
+        )?;
+        let rows = stmt
+            .query_map([], map_thread_pull_request_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut by_thread: std::collections::HashMap<ThreadId, Vec<ThreadPullRequestLink>> =
+            std::collections::HashMap::new();
+        for link in rows {
+            by_thread
+                .entry(link.thread_id.clone())
+                .or_default()
+                .push(link);
+        }
+        for thread in threads {
+            if let Some(links) = by_thread.remove(&thread.id) {
+                thread.pull_requests = links;
+            }
+        }
+        Ok(())
+    }
+
     /// Lists `(host, repository, number, InboxLinkedThread)` across all unarchived threads
     /// with linked pull requests (excluding dismissed stack links).
     pub fn list_all_thread_pull_request_links(
@@ -3424,6 +3460,7 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadShell> {
         queue_held,
         limit_recovery,
         issues: Vec::new(),
+        pull_requests: Vec::new(),
     })
 }
 
@@ -4525,6 +4562,7 @@ mod tests {
                     queue_held: false,
                     limit_recovery: None,
                     issues: Vec::new(),
+                    pull_requests: Vec::new(),
                 },
             )?;
             for i in 1..=3 {

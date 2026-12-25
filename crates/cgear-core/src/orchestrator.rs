@@ -375,6 +375,27 @@ impl Orchestrator {
         Ok(was_linked)
     }
 
+    /// Re-reads a thread shell and broadcasts `ThreadUpdated` to shell and thread streams.
+    /// Used after out-of-band link mutations (such as `thread_pull_requests`).
+    pub fn broadcast_thread_updated(&self, thread_id: &ThreadId) -> Result<()> {
+        self.sink.write_internal_with(|tx| {
+            let mut events = Vec::new();
+            if let Some(shell) = ProjectionStore::get_thread_shell(tx, thread_id)? {
+                events.push(thread_event(
+                    thread_id,
+                    OrchestrationEvent::ThreadUpdated { thread: shell },
+                ));
+            }
+            Ok(InternalWrite {
+                command_id: None,
+                events,
+                effects: Vec::new(),
+                notifications: Vec::new(),
+            })
+        })?;
+        Ok(())
+    }
+
     /// Atomically transfers an active worktree `WorkspaceBinding` from `source_thread_id`
     /// to `target_thread_id` in the same project, detaching `source_thread_id`.
     /// Rejects archived threads, fenced peer links, handoff locks, active runs (unless
@@ -2229,6 +2250,7 @@ impl Orchestrator {
                     queue_held: false,
                     limit_recovery: None,
                     issues: Vec::new(),
+                    pull_requests: Vec::new(),
                 };
 
                 // Insert thread row before handoff and turn items for FK constraints.
@@ -5990,6 +6012,7 @@ fn build_command(
                 queue_held: false,
                 limit_recovery: None,
                 issues: Vec::new(),
+                pull_requests: Vec::new(),
             };
 
             let mut events = vec![thread_event(
@@ -9620,6 +9643,7 @@ fn build_command(
                 queue_held: false,
                 limit_recovery: None,
                 issues: Vec::new(),
+                pull_requests: Vec::new(),
             };
             let child_run = RunRecord {
                 id: child_run_id.clone(),

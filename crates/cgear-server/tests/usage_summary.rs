@@ -210,6 +210,7 @@ fn seed_project_and_thread(
                 queue_held: false,
                 limit_recovery: None,
                 issues: Vec::new(),
+                pull_requests: Vec::new(),
             },
         )?;
         Ok(())
