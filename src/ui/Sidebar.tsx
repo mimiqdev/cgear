@@ -2640,66 +2640,6 @@ export function Sidebar(props: SidebarProps) {
         />
       </View>
 
-      <If when={props.onOpenPage !== undefined}>
-        <View
-          testID="sidebar-inbox-nav"
-          class="shrink-0 px-2 pb-1.5 flex-col gap-0.5"
-        >
-          <Button
-            variant={props.activePage?.() === "pull-requests" ? "secondary" : "ghost"}
-            size="sm"
-            label="Pull Requests"
-            accessibilityLabel="Open Pull Requests inbox"
-            accessibilityState={{ selected: props.activePage?.() === "pull-requests" }}
-            leading={
-              <UiIcon
-                name="gitPullRequest"
-                class={
-                  props.activePage?.() === "pull-requests"
-                    ? "size-3.5 shrink-0 tint-sidebar-accent-foreground"
-                    : "size-3.5 shrink-0 tint-muted-foreground"
-                }
-              />
-            }
-            onPress={() => props.onOpenPage?.("pull-requests")}
-            testID="sidebar-nav-pull-requests"
-            class="h-7 w-full justify-start gap-2 rounded-md px-2 text-xs font-medium"
-            classList={{
-              "bg-sidebar-accent text-sidebar-accent-foreground":
-                props.activePage?.() === "pull-requests",
-              "text-sidebar-foreground/80 hover:bg-sidebar-accent/60":
-                props.activePage?.() !== "pull-requests",
-            }}
-          />
-          <Button
-            variant={props.activePage?.() === "issues" ? "secondary" : "ghost"}
-            size="sm"
-            label="Issues"
-            accessibilityLabel="Open Issues inbox"
-            accessibilityState={{ selected: props.activePage?.() === "issues" }}
-            leading={
-              <UiIcon
-                name="circleDot"
-                class={
-                  props.activePage?.() === "issues"
-                    ? "size-3.5 shrink-0 tint-sidebar-accent-foreground"
-                    : "size-3.5 shrink-0 tint-muted-foreground"
-                }
-              />
-            }
-            onPress={() => props.onOpenPage?.("issues")}
-            testID="sidebar-nav-issues"
-            class="h-7 w-full justify-start gap-2 rounded-md px-2 text-xs font-medium"
-            classList={{
-              "bg-sidebar-accent text-sidebar-accent-foreground":
-                props.activePage?.() === "issues",
-              "text-sidebar-foreground/80 hover:bg-sidebar-accent/60":
-                props.activePage?.() !== "issues",
-            }}
-          />
-        </View>
-      </If>
-
       <If when={hasActiveScopeOrFilter()}>
         <View class="shrink-0 px-2.5 pb-1.5 flex-row flex-wrap items-center gap-1">
           <If when={effectiveScopedProject()}>
@@ -3642,6 +3582,60 @@ export function Sidebar(props: SidebarProps) {
               />
             }
           />
+          <If when={props.onOpenPage !== undefined}>
+            <UiTooltip
+              text={
+                props.activePage?.() === "pull-requests"
+                  ? "Pull Requests (click to return to chat)"
+                  : "Pull Requests"
+              }
+              side="top"
+              trigger={
+                <UiIconButton
+                  icon="gitPullRequest"
+                  size="sm"
+                  active={props.activePage?.() === "pull-requests"}
+                  accessibilityLabel={
+                    props.activePage?.() === "pull-requests"
+                      ? "Return to chat from Pull Requests"
+                      : "Open Pull Requests inbox"
+                  }
+                  onPress={() =>
+                    props.onOpenPage?.(
+                      props.activePage?.() === "pull-requests" ? "chat" : "pull-requests",
+                    )
+                  }
+                  testID="sidebar-nav-pull-requests"
+                />
+              }
+            />
+            <UiTooltip
+              text={
+                props.activePage?.() === "issues"
+                  ? "Issues (click to return to chat)"
+                  : "Issues"
+              }
+              side="top"
+              trigger={
+                <UiIconButton
+                  icon="circleDot"
+                  size="sm"
+                  active={props.activePage?.() === "issues"}
+                  accessibilityLabel={
+                    props.activePage?.() === "issues"
+                      ? "Return to chat from Issues"
+                      : "Open Issues inbox"
+                  }
+                  onPress={() =>
+                    props.onOpenPage?.(
+                      props.activePage?.() === "issues" ? "chat" : "issues",
+                    )
+                  }
+                  testID="sidebar-nav-issues"
+                />
+              }
+            />
+          </If>
           <UiTooltip
             text="Pair server"
             side="top"

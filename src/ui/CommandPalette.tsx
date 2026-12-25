@@ -85,6 +85,8 @@ import {
   type Tone,
 } from "./logic";
 
+import type { SidebarMainPage } from "./Sidebar";
+
 export type { CommandPaletteSettingsTarget } from "./commandPaletteLogic";
 
 export interface CommandPaletteProps {
@@ -94,6 +96,7 @@ export interface CommandPaletteProps {
   onOpenPairing?: () => void;
   onToggleInspector?: () => void;
   onOpenSettings?: () => void;
+  onOpenPage?: (page: SidebarMainPage) => void;
   onOpenAddProject?: () => void;
   onCreateScratchProject?: () => void;
   onSelectSearchHit?: (
@@ -566,10 +569,12 @@ export function CommandPalette(props: CommandPaletteProps) {
       item.projectId,
       item.threadId,
     );
+    props.onOpenPage?.("chat");
     close();
   };
 
   const selectMessage = (item: AttributedSearchHit) => {
+    props.onOpenPage?.("chat");
     if (props.onSelectSearchHit !== undefined) {
       props.onSelectSearchHit(
         item.environmentId,
@@ -593,6 +598,7 @@ export function CommandPalette(props: CommandPaletteProps) {
       item.projectId,
       null,
     );
+    props.onOpenPage?.("chat");
     close();
   };
 
@@ -655,6 +661,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         projectId,
         threadId,
       );
+      props.onOpenPage?.("chat");
       close();
     } catch (error) {
       actionError.set(describeError(error));
@@ -1142,6 +1149,34 @@ export function CommandPalette(props: CommandPaletteProps) {
         score: { quality: 0, score: 0, wholeName: false },
         run: () => {
           props.onToggleInspector?.();
+          close();
+        },
+      },
+      {
+        key: "open-pull-requests",
+        title: "Pull Requests",
+        detail: "Browse open and recent pull requests across projects",
+        keywords: "pull requests pr inbox reviews github forgejo",
+        icon: "gitPullRequest",
+        disabled: props.onOpenPage === undefined,
+        disabledReason: "Unavailable in this view",
+        score: { quality: 0, score: 0, wholeName: false },
+        run: () => {
+          props.onOpenPage?.("pull-requests");
+          close();
+        },
+      },
+      {
+        key: "open-issues",
+        title: "Issues",
+        detail: "Browse open and recent issues across projects",
+        keywords: "issues bugs tickets inbox github forgejo",
+        icon: "circleDot",
+        disabled: props.onOpenPage === undefined,
+        disabledReason: "Unavailable in this view",
+        score: { quality: 0, score: 0, wholeName: false },
+        run: () => {
+          props.onOpenPage?.("issues");
           close();
         },
       },

@@ -1929,9 +1929,11 @@ export function Workspace(props: WorkspaceProps) {
         onOpenPairing={openPairingDialog}
         onToggleInspector={toggleInspector}
         onOpenSettings={openGeneralSettings}
+        onOpenPage={(page) => activeMainPage.set(page)}
         onOpenAddProject={openAddProject}
         onCreateScratchProject={createScratchProject}
         onSelectSearchHit={(envId, projectId, threadId, itemId) => {
+          activeMainPage.set("chat");
           const targetShell = findThreadShell(envId, threadId);
           if (targetShell !== null && targetShell.sideChat === true && targetShell.lineage.parentThreadId) {
             openThreadWithSideChatRoute(envId, threadId, itemId);
