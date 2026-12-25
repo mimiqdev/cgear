@@ -29,7 +29,12 @@ import type {
 import type { ClientRegistry } from "../runtime";
 import { UiIcon, UiIconButton } from "./icons";
 import { describeError, dispatchChecked, resolvePiModelSelection } from "./logic";
-import { UiBadge } from "./primitives";
+import {
+  COMPACT_SEGMENT_ACTIVE_CLASS,
+  COMPACT_SEGMENT_TRACK_CLASS,
+  CompactSelect,
+  UiBadge,
+} from "./primitives";
 import { openExternalUrl } from "./PullRequestPanel";
 import { issueStateBadgeClass, issueStateIconClass, issueStateLabel } from "./threadIssues";
 import {
@@ -291,7 +296,7 @@ export function IssuesPage(props: IssuesPageProps) {
           axis="horizontal"
           accessibilityLabel="Filter issues by state"
           testID="issues-state-filter"
-          class="flex-row items-center gap-0.5 rounded-lg border border-border bg-muted/40 p-0.5"
+          class={COMPACT_SEGMENT_TRACK_CLASS}
         >
           <Each of={ISSUE_STATE_OPTIONS} key={(option) => option.value}>
             {(option) => {
@@ -302,9 +307,9 @@ export function IssuesPage(props: IssuesPageProps) {
                   testID={`issues-state-${option().value}`}
                   accessibilityLabel={`Show ${option().label} issues`}
                   onChange={() => stateFilter.set(option().value)}
-                  class="h-6 cursor-pointer items-center justify-center rounded-md px-2.5 text-xs font-medium transition-colors"
+                  class="h-6 cursor-pointer items-center justify-center rounded-[5px] px-2.5 text-xs font-medium transition-colors"
                   classList={{
-                    "bg-background text-foreground shadow-xs": active(),
+                    [COMPACT_SEGMENT_ACTIVE_CLASS]: active(),
                     "text-muted-foreground hover:text-foreground": !active(),
                   }}
                 >
@@ -315,7 +320,7 @@ export function IssuesPage(props: IssuesPageProps) {
           </Each>
         </ToggleGroup>
 
-        <Select
+        <CompactSelect
           items={projectSelectItems()}
           value={projectFilterSelectValue(projectFilter())}
           size="sm"

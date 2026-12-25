@@ -171,9 +171,13 @@ import {
   formatDiffFileStatus,
 } from "./pullRequestDiff";
 import {
+  COMPACT_INPUT_CLASS,
+  COMPACT_SEGMENT_TRACK_CLASS,
   COMPACT_TABS_LIST_CLASS,
   COMPACT_TABS_TRIGGER_CLASS,
   CompactSelect,
+  GHOST_TOOLBAR_BUTTON_CLASS,
+  PRIMARY_ACTION_BUTTON_CLASS,
   UiBadge,
   UiErrorBanner,
   UiTooltip,
@@ -5012,7 +5016,7 @@ export function ChangesTab(props: ChangesTabProps) {
             </If>
 
             {/* T3 Stacked | Split segmented toggle */}
-            <View class="flex-row items-center gap-0.5 rounded-md bg-muted/60 p-0.5">
+            <View class={COMPACT_SEGMENT_TRACK_CLASS}>
               <UiTooltip
                 text="Stacked diff view"
                 side="bottom"
@@ -5020,6 +5024,7 @@ export function ChangesTab(props: ChangesTabProps) {
                   <UiIconButton
                     icon="rows3"
                     size="xs"
+                    segment
                     active={!splitView()}
                     accessibilityLabel="Stacked diff view"
                     onPress={() => splitView.set(false)}
@@ -5034,6 +5039,7 @@ export function ChangesTab(props: ChangesTabProps) {
                   <UiIconButton
                     icon="columns"
                     size="xs"
+                    segment
                     active={splitView()}
                     accessibilityLabel="Split diff view"
                     onPress={() => splitView.set(true)}
@@ -5357,10 +5363,10 @@ export function ChangesTab(props: ChangesTabProps) {
                 disabled={gitOpBusy() !== null || status() === null}
                 onPress={() => void handleGitPull()}
                 testID="vcs-pull"
-                class="h-6 px-1.5 text-xs"
+                class={`h-6 px-2 text-xs font-medium ${GHOST_TOOLBAR_BUTTON_CLASS}`}
               >
                 <If when={gitOpBusy() === "pull"}>
-                  <UiIcon name="refresh" motion="spin" class="size-3 shrink-0 tint-foreground" />
+                  <UiIcon name="refresh" motion="spin" class="size-3 shrink-0 tint-muted-foreground" />
                 </If>
               </Button>
               <Button
@@ -5372,10 +5378,10 @@ export function ChangesTab(props: ChangesTabProps) {
                 disabled={gitOpBusy() !== null || status() === null}
                 onPress={() => void handleGitPush(false)}
                 testID="vcs-push"
-                class="h-6 px-1.5 text-xs"
+                class={`h-6 px-2 text-xs font-medium ${GHOST_TOOLBAR_BUTTON_CLASS}`}
               >
                 <If when={gitOpBusy() === "push"}>
-                  <UiIcon name="refresh" motion="spin" class="size-3 shrink-0 tint-foreground" />
+                  <UiIcon name="refresh" motion="spin" class="size-3 shrink-0 tint-muted-foreground" />
                 </If>
               </Button>
               <UiTooltip
@@ -5409,7 +5415,7 @@ export function ChangesTab(props: ChangesTabProps) {
                   placeholder="New branch name"
                   accessibilityLabel="New branch name"
                   testID="vcs-new-branch-input"
-                  class="h-7 flex-1 min-w-0 font-mono text-xs"
+                  class={`flex-1 min-w-0 font-mono ${COMPACT_INPUT_CLASS}`}
                 />
                 <Button
                   size="xs"
@@ -5418,7 +5424,7 @@ export function ChangesTab(props: ChangesTabProps) {
                   disabled={branchBusy() || newBranchName().trim() === ""}
                   onPress={() => void createBranch()}
                   testID="vcs-new-branch-submit"
-                  class="h-7 px-2.5 text-xs"
+                  class={`h-7 px-2.5 text-xs font-medium ${PRIMARY_ACTION_BUTTON_CLASS}`}
                 />
               </View>
             </If>
@@ -5473,7 +5479,7 @@ export function ChangesTab(props: ChangesTabProps) {
                       </View>
                     </View>
                     <View
-                      class="gap-1 rounded-md border border-border/60 bg-muted/20 p-1.5"
+                      class="gap-1 rounded-md bg-muted/65 p-1.5"
                       testID="vcs-commit-files"
                     >
                       <Collapsible
@@ -5603,7 +5609,7 @@ export function ChangesTab(props: ChangesTabProps) {
                       placeholder="Commit message"
                       accessibilityLabel="Commit message"
                       testID="vcs-commit-input"
-                      class="h-7 w-full min-w-0 text-xs"
+                      class={`w-full min-w-0 ${COMPACT_INPUT_CLASS}`}
                     />
                     <If when={stackedAction() === "commit_push_pr"}>
                       <View class="flex-row items-center gap-1.5">
@@ -5613,7 +5619,7 @@ export function ChangesTab(props: ChangesTabProps) {
                           placeholder="PR title (optional)"
                           accessibilityLabel="Pull request title"
                           testID="vcs-commit-pr-title"
-                          class="h-7 flex-1 min-w-0 text-xs"
+                          class={`flex-1 min-w-0 ${COMPACT_INPUT_CLASS}`}
                         />
                         <Input
                           value={prBase()}
@@ -5621,7 +5627,7 @@ export function ChangesTab(props: ChangesTabProps) {
                           placeholder="Base branch"
                           accessibilityLabel="Pull request base branch"
                           testID="vcs-commit-pr-base"
-                          class="h-7 w-28 shrink-0 font-mono text-xs"
+                          class={`w-28 shrink-0 font-mono ${COMPACT_INPUT_CLASS}`}
                         />
                       </View>
                     </If>
@@ -5650,7 +5656,7 @@ export function ChangesTab(props: ChangesTabProps) {
                         }
                         onPress={() => void runStackedAction()}
                         testID="vcs-commit-submit"
-                        class="h-6 px-2.5 text-xs"
+                        class={`h-6 px-3 text-xs font-medium ${PRIMARY_ACTION_BUTTON_CLASS}`}
                       >
                         <If when={commitBusy()}>
                           <UiIcon name="refresh" motion="spin" class="size-3 shrink-0 tint-primary-foreground" />
@@ -5800,10 +5806,22 @@ export function ChangesTab(props: ChangesTabProps) {
                               "bg-red-500": checkpoint().status === "failed",
                             }}
                           />
-                          <Text class="flex-1 min-w-0 truncate text-xs font-mono text-foreground">
-                            {checkpoint().gitRef}
-                          </Text>
-                          <Text class="shrink-0 text-[11px] text-muted-foreground/60">
+                          <UiTooltip
+                            text={checkpoint().gitRef}
+                            side="top"
+                            trigger={
+                              <Text class="flex-1 min-w-0 truncate text-xs font-medium text-foreground">
+                                {(() => {
+                                  const parts = checkpoint().gitRef.split("/").filter(Boolean);
+                                  const tail = parts[parts.length - 1] ?? checkpoint().gitRef;
+                                  const prev = parts.length >= 2 ? parts[parts.length - 2] : "";
+                                  if (/^\d+$/.test(tail)) return `Turn ${tail}`;
+                                  return prev ? `${shortCommit(prev)} · ${shortCommit(tail)}` : shortCommit(tail);
+                                })()}
+                              </Text>
+                            }
+                          />
+                          <Text class="shrink-0 text-[11px] tabular-nums text-muted-foreground/70">
                             {formatClock(checkpoint().createdAt)}
                           </Text>
                           <UiIconButton
@@ -5820,7 +5838,7 @@ export function ChangesTab(props: ChangesTabProps) {
                           />
                         </View>
                         <Text class="pl-3.5 text-[11px] text-muted-foreground/70">
-                          {`${meta().label} · Run ${checkpoint().runId}`}
+                          {`${meta().label} · Run ${shortCommit(checkpoint().runId)}`}
                         </Text>
                         <If when={checkpoint().error !== undefined}>
                           <Text class="pl-3.5 text-xs text-red-700 dark:text-red-300 select-text">

@@ -31,7 +31,12 @@ import type {
 import type { ClientRegistry } from "../runtime";
 import { UiIcon, UiIconButton, type IconName } from "./icons";
 import { describeError, dispatchChecked, resolvePiModelSelection } from "./logic";
-import { UiBadge } from "./primitives";
+import {
+  COMPACT_SEGMENT_ACTIVE_CLASS,
+  COMPACT_SEGMENT_TRACK_CLASS,
+  CompactSelect,
+  UiBadge,
+} from "./primitives";
 import { openExternalUrl, prCiBadge, prReviewBadge, prStateBadge } from "./PullRequestPanel";
 import {
   ALL_PROJECTS_SENTINEL,
@@ -305,7 +310,7 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
           axis="horizontal"
           accessibilityLabel="Filter pull requests by state"
           testID="pull-requests-state-filter"
-          class="flex-row items-center gap-0.5 rounded-lg border border-border bg-muted/40 p-0.5"
+          class={COMPACT_SEGMENT_TRACK_CLASS}
         >
           <Each of={PR_STATE_OPTIONS} key={(option) => option.value}>
             {(option) => {
@@ -316,9 +321,9 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
                   testID={`pull-requests-state-${option().value}`}
                   accessibilityLabel={`Show ${option().label} pull requests`}
                   onChange={() => stateFilter.set(option().value)}
-                  class="h-6 cursor-pointer items-center justify-center rounded-md px-2.5 text-xs font-medium transition-colors"
+                  class="h-6 cursor-pointer items-center justify-center rounded-[5px] px-2.5 text-xs font-medium transition-colors"
                   classList={{
-                    "bg-background text-foreground shadow-xs": active(),
+                    [COMPACT_SEGMENT_ACTIVE_CLASS]: active(),
                     "text-muted-foreground hover:text-foreground": !active(),
                   }}
                 >
@@ -329,7 +334,7 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
           </Each>
         </ToggleGroup>
 
-        <Select
+        <CompactSelect
           items={projectSelectItems()}
           value={projectFilterSelectValue(projectFilter())}
           size="sm"

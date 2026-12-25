@@ -60,12 +60,12 @@ export interface WireframePalette {
  */
 export const WIREFRAME_PALETTES: Readonly<Record<ResolvedAppearance, WireframePalette>> = {
   light: {
-    canvas: "#fcfcfd",
+    canvas: "#ffffff",
     sidebar: "#fafafa",
     surface: "#ffffff",
-    accentSurface: "#f4f4f5",
-    messageSurface: "#eaecef",
-    messageAction: "#2563eb",
+    accentSurface: "#ececef",
+    messageSurface: "#f1f2f4",
+    messageAction: "#18181b",
     border: "#e4e4e7",
     line: "rgba(24, 24, 27, 0.22)",
     lineSoft: "rgba(24, 24, 27, 0.12)",
@@ -76,9 +76,9 @@ export const WIREFRAME_PALETTES: Readonly<Record<ResolvedAppearance, WireframePa
     canvas: "#000000",
     sidebar: "#070709",
     surface: "#0e0e10",
-    accentSurface: "#18181b",
+    accentSurface: "#1e1e22",
     messageSurface: "#1c1c20",
-    messageAction: "#4f7cff",
+    messageAction: "#fafafa",
     border: "rgba(255, 255, 255, 0.12)",
     line: "rgba(245, 245, 245, 0.22)",
     lineSoft: "rgba(245, 245, 245, 0.12)",

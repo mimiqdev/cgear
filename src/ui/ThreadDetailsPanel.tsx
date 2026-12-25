@@ -788,11 +788,15 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                   {issue().title}
                 </Text>
               </BaseButton>
-              <Badge
-                variant="outline"
-                label={issueStateLabel(issue().state)}
-                class={`shrink-0 px-1 py-0 text-[10px] leading-tight ${issueStateBadgeClass(issue().state)}`}
-              />
+              <Text
+                class={`shrink-0 text-[11px] font-medium ${
+                  issue().state === "open"
+                    ? "text-emerald-600 dark:text-emerald-400"
+                    : "text-muted-foreground"
+                }`}
+              >
+                {issueStateLabel(issue().state)}
+              </Text>
               <Button
                 variant="ghost"
                 size="icon-xs"
@@ -861,11 +865,9 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
             </If>
             <If when={info().modeLabel}>
               {(mode) => (
-                <Badge
-                  variant="secondary"
-                  label={mode()}
-                  class="shrink-0 rounded-full px-1.5 py-0 text-[10px] leading-tight font-medium text-muted-foreground"
-                />
+                <Text class="shrink-0 text-[11px] font-medium text-muted-foreground">
+                  {mode()}
+                </Text>
               )}
             </If>
           </View>
@@ -964,11 +966,9 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                   </Text>
                   <View class="flex-row items-center gap-1.5">
                     <Text class="shrink-0 font-mono text-xs text-muted-foreground">{`#${pr().number}`}</Text>
-                    <Badge
-                      variant="secondary"
-                      label={prStateLabel(pr().state)}
-                      class="px-1.5 py-0 text-[10px] leading-tight font-medium"
-                    />
+                    <Text class="shrink-0 text-[11px] font-medium text-muted-foreground">
+                      {prStateLabel(pr().state)}
+                    </Text>
                     <If when={prCiSummary(pr())}>
                       {(ci) => (
                         <Text class="shrink-0 text-xs font-medium" classList={prCiToneClass(pr().ciStatus)}>
@@ -1149,11 +1149,9 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
           >
             <UiIcon name="gitFork" class="size-3.5 shrink-0 tint-muted-foreground" />
             <Text class="min-w-0 flex-1 truncate text-xs text-foreground">{thread().title}</Text>
-            <Badge
-              variant="outline"
-              label={thread().lineage.parentThreadId === registry.activeThreadId() ? "Fork" : "Parent"}
-              class="shrink-0 px-1.5 py-0 text-[10px] leading-tight text-muted-foreground"
-            />
+            <Text class="shrink-0 text-[11px] text-muted-foreground/80">
+              {thread().lineage.parentThreadId === registry.activeThreadId() ? "Fork" : "Parent"}
+            </Text>
           </BaseButton>
         )}
       </Each>
@@ -1276,11 +1274,9 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                 <View class="flex-row items-start gap-2 px-2 py-0.5">
                   <UiIcon name="target" class="mt-0.5 size-3.5 shrink-0 tint-muted-foreground" />
                   <Text class="min-w-0 flex-1 text-xs text-foreground">{g().objective}</Text>
-                  <Badge
-                    variant="outline"
-                    label={g().status}
-                    class="shrink-0 px-1.5 py-0 font-mono text-[10px] leading-tight text-muted-foreground"
-                  />
+                  <Text class="shrink-0 font-mono text-[11px] text-muted-foreground">
+                    {g().status}
+                  </Text>
                 </View>
               )}
             </If>
@@ -1334,11 +1330,9 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
             <Text class="text-xs text-muted-foreground">{info().runtimeMode}</Text>
             <If when={info().interactionMode}>
               {(mode) => (
-                <Badge
-                  variant="outline"
-                  label={mode()}
-                  class="border-primary/25 bg-primary/10 px-1.5 py-0 text-[10px] leading-tight font-medium text-primary"
-                />
+                <Text class="text-[11px] font-medium text-foreground/80">
+                  {mode()}
+                </Text>
               )}
             </If>
           </View>

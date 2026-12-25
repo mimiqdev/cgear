@@ -575,13 +575,15 @@ function SubagentsListView(props: {
                           {entry().title}
                         </Text>
                         <If when={entry().childCount > 0}>
-                          <Badge
-                            variant="secondary"
-                            label={String(entry().childCount)}
-                            icon="git-branch"
+                          <View
                             testID={`subagent-row-children-${entry().id}`}
-                            class="h-4 shrink-0 gap-0.5 px-1 py-0 font-mono text-[10px]"
-                          />
+                            class="shrink-0 flex-row items-center gap-0.5 text-muted-foreground"
+                          >
+                            <UiIcon name="gitBranch" class="size-2.5 shrink-0 tint-muted-foreground" />
+                            <Text class="font-mono text-[10px] tabular-nums text-muted-foreground">
+                              {String(entry().childCount)}
+                            </Text>
+                          </View>
                         </If>
                         <UiBadge
                           label={pill().label}

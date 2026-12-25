@@ -4,8 +4,6 @@ import { Select as BaseSelect, type SelectEntry, type SelectItem } from "nsh/bas
 import {
   Alert,
   AlertDescription,
-  Badge,
-  type BadgeVariant,
   Button,
   type ButtonVariant as ShadcnButtonVariant,
   Field,
@@ -20,12 +18,40 @@ import {
 import { UiIcon } from "./icons";
 import type { Tone } from "./logic";
 
-/** Shared compact segmented Tabs classes — removes nsh-shadcn's stark dark-mode active border box. */
+/** Shared compact segmented-control track (Tier B: mutually-exclusive mode switch). */
+export const COMPACT_SEGMENT_TRACK_CLASS =
+  "inline-flex flex-row items-center gap-0.5 rounded-md bg-muted p-0.5 dark:bg-secondary";
+
+/** Shared compact segmented-control inactive button base. */
+export const COMPACT_SEGMENT_ITEM_CLASS =
+  "h-5 rounded-[5px] border-0 px-2 text-[11px] font-medium text-muted-foreground transition hover:bg-transparent hover:text-foreground";
+
+/** Shared compact segmented-control active thumb classes. */
+export const COMPACT_SEGMENT_ACTIVE_CLASS =
+  "bg-background text-foreground shadow-xs dark:bg-accent dark:text-foreground";
+
+/** Shared compact segmented Tabs classes — matches COMPACT_SEGMENT_* across all views. */
 export const COMPACT_TABS_LIST_CLASS =
-  "h-6 rounded-md border-0 bg-muted/80 p-0.5 dark:bg-secondary/80";
+  "h-6 rounded-md border-0 bg-muted p-0.5 dark:bg-secondary";
 
 export const COMPACT_TABS_TRIGGER_CLASS =
   "h-5 rounded-[5px] border-0 px-2 text-[11px] font-medium text-muted-foreground hover:text-foreground selected:bg-background selected:text-foreground selected:shadow-xs dark:selected:border-transparent dark:selected:bg-accent dark:selected:text-foreground";
+
+/**
+ * Shared compact workbench input classes.
+ * Overrides nsh-shadcn Input's `h-9 text-base md:text-sm border-input shadow-xs`
+ * so dense IDE fields stay crisp 12px (`text-xs md:text-xs`) with hairline borders.
+ */
+export const COMPACT_INPUT_CLASS =
+  "h-7 rounded-md border border-border bg-background px-2.5 py-1 text-xs md:text-xs text-foreground shadow-none placeholder:text-muted-foreground/80 focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring/35 dark:bg-secondary/50";
+
+/** Shared primary action button polish: crisp monochrome ink enabled, clean neutral muted disabled. */
+export const PRIMARY_ACTION_BUTTON_CLASS =
+  "border border-transparent bg-primary text-primary-foreground shadow-xs hover:bg-primary/90 active:opacity-85 disabled:bg-muted disabled:text-muted-foreground disabled:shadow-none disabled:opacity-100";
+
+/** Shared calm toolbar ghost button classes (secondary chrome stays muted until hover). */
+export const GHOST_TOOLBAR_BUTTON_CLASS =
+  "border-transparent bg-transparent text-muted-foreground hover:bg-accent/70 hover:text-foreground active:opacity-80";
 
 export type ButtonVariant = "primary" | "secondary" | "ghost" | "danger";
 export type ButtonSize = "xs" | "sm" | "md" | "lg";
@@ -76,21 +102,23 @@ export function UiButton(props: UiButtonProps) {
       onPress={props.onPress}
       style={props.style}
       testID={props.testID}
-      class="flex-row items-center justify-center rounded-md border font-medium transition active:opacity-80 disabled:opacity-40"
+      class="flex-row items-center justify-center rounded-md border font-medium transition active:opacity-85 disabled:opacity-45"
       classList={{
         "h-6 gap-1 px-2 text-xs": props.size === "xs",
         "h-7 gap-1.5 px-2.5 text-xs": props.size === "sm",
         "h-8 gap-1.5 px-3 text-sm": props.size === "md" || props.size === undefined,
         "h-9 gap-2 px-4 text-sm": props.size === "lg",
         "font-mono": props.mono === true,
-        "border-transparent":
-          props.variant === "primary" ||
-          props.variant === "ghost" ||
+        "border-transparent shadow-xs disabled:bg-muted disabled:text-muted-foreground disabled:shadow-none disabled:opacity-100":
+          props.variant === "primary",
+        "border-transparent text-muted-foreground hover:bg-accent/70 hover:text-foreground":
+          props.variant === "ghost" && props.selected !== true,
+        "border-transparent shadow-xs":
           props.variant === "danger",
-        "border-border/70":
+        "border-border/80 bg-background text-foreground shadow-none hover:bg-accent/70 dark:bg-secondary/70 dark:hover:bg-accent":
           (props.variant === "secondary" || props.variant === undefined) &&
           props.selected !== true,
-        "border-transparent bg-accent text-accent-foreground":
+        "border-transparent bg-accent text-foreground":
           props.selected === true &&
           props.variant !== "primary" &&
           props.variant !== "danger",
@@ -105,22 +133,6 @@ export function UiButton(props: UiButtonProps) {
   );
 }
 
-function mapBadgeVariant(tone: Tone | undefined): BadgeVariant {
-  switch (tone) {
-    case "accent":
-      return "default";
-    case "danger":
-      return "destructive";
-    case "info":
-    case "success":
-    case "warning":
-      return "outline";
-    case "neutral":
-    case undefined:
-      return "secondary";
-  }
-}
-
 export interface UiBadgeProps {
   label: string;
   tone?: Tone;
@@ -129,27 +141,46 @@ export interface UiBadgeProps {
 }
 
 export function UiBadge(props: UiBadgeProps) {
+  const isShortMonoGlyph = () => props.mono === true && props.label.trim().length <= 2;
+  const showDot = () =>
+    !isShortMonoGlyph() &&
+    props.tone !== undefined &&
+    props.tone !== "neutral";
+
   return (
-    <Badge
-      label={props.label}
-      variant={mapBadgeVariant(props.tone)}
+    <View
       testID={props.testID}
-      class="flex-row items-center rounded-full border px-1.5 py-0.5 text-xs font-medium leading-none"
-      classList={{
-        "font-mono": props.mono === true,
-        "border-border/80 bg-muted/70 text-muted-foreground":
-          props.tone === undefined || props.tone === "neutral",
-        "border-sky-500/25 bg-sky-500/12 text-sky-700 dark:border-sky-400/30 dark:text-sky-300":
-          props.tone === "info",
-        "border-emerald-500/25 bg-emerald-500/12 text-emerald-700 dark:border-emerald-400/30 dark:text-emerald-300":
-          props.tone === "success",
-        "border-amber-500/30 bg-amber-500/12 text-amber-800 dark:border-amber-400/30 dark:text-amber-300":
-          props.tone === "warning",
-        "border-red-500/30 bg-red-500/12 text-red-700 dark:border-red-400/30 dark:text-red-300":
-          props.tone === "danger",
-        "border-primary/25 bg-primary/10 text-primary": props.tone === "accent",
-      }}
-    />
+      class="shrink-0 flex-row items-center gap-1"
+    >
+      <If when={showDot()}>
+        <View
+          class="size-1.5 shrink-0 rounded-full"
+          classList={{
+            "bg-sky-500": props.tone === "info",
+            "bg-emerald-500": props.tone === "success",
+            "bg-amber-500": props.tone === "warning",
+            "bg-red-500": props.tone === "danger",
+            "bg-foreground/70": props.tone === "accent",
+          }}
+        />
+      </If>
+      <Text
+        class="text-[11px] font-medium leading-none"
+        classList={{
+          "font-mono": props.mono === true,
+          "font-semibold": isShortMonoGlyph(),
+          "text-muted-foreground":
+            props.tone === undefined || props.tone === "neutral",
+          "text-sky-600 dark:text-sky-400": props.tone === "info",
+          "text-emerald-600 dark:text-emerald-400": props.tone === "success",
+          "text-amber-700 dark:text-amber-400": props.tone === "warning",
+          "text-red-600 dark:text-red-400": props.tone === "danger",
+          "text-foreground": props.tone === "accent",
+        }}
+      >
+        {props.label}
+      </Text>
+    </View>
   );
 }
 
@@ -329,8 +360,8 @@ export function CompactSelect(props: CompactSelectProps) {
   const triggerClass = () =>
     [
       "flex-row items-center justify-between rounded-md font-medium transition outline-none",
-      "bg-secondary/90 text-foreground hover:bg-accent active:opacity-85",
-      "dark:bg-accent/70 dark:hover:bg-accent",
+      "bg-muted/85 text-foreground/90 hover:bg-accent active:opacity-85",
+      "dark:bg-secondary dark:hover:bg-accent",
       "focus-visible:ring-2 focus-visible:ring-ring/50",
       "disabled:opacity-45",
       sizeClass(),

@@ -1452,12 +1452,12 @@ export function ChatHeader(props: ChatHeaderProps) {
 
           <If when={latestUsage()}>
             {(usage) => (
-              <Badge
-                variant="secondary"
-                label={`${formatTokenCount(usage().totalTokens)} tok`}
+              <Text
                 testID="header-token-usage"
-                class="mr-0.5 h-5 shrink-0 px-1.5 py-0 font-mono text-[11px] font-normal text-muted-foreground"
-              />
+                class="mr-1 shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground/80"
+              >
+                {`${formatTokenCount(usage().totalTokens)} tok`}
+              </Text>
             )}
           </If>
 
@@ -1514,11 +1514,9 @@ export function ChatHeader(props: ChatHeaderProps) {
                           <Text class="text-[11px] truncate text-muted-foreground">{`Preview · ${script().previewUrl}`}</Text>
                         </If>
                       </View>
-                      <Badge
-                        variant="outline"
-                        label={script().source}
-                        class="h-4 shrink-0 px-1 py-0 text-[10px] font-normal text-muted-foreground"
-                      />
+                      <Text class="shrink-0 text-[10px] text-muted-foreground/75">
+                        {script().source}
+                      </Text>
                     </View>
                   </DropdownMenuItem>
                 )}
@@ -1684,12 +1682,12 @@ export function ChatHeader(props: ChatHeaderProps) {
             <Text class="flex-1 min-w-0 truncate text-xs text-foreground">
               {currentGoal().objective}
             </Text>
-            <Badge
-              variant="outline"
-              label={formatGoalMeta(currentGoal())}
+            <Text
               testID="header-goal-status"
-              class="h-5 shrink-0 px-1.5 py-0 font-mono text-[11px] font-normal text-muted-foreground"
-            />
+              class="shrink-0 font-mono text-[11px] text-muted-foreground"
+            >
+              {formatGoalMeta(currentGoal())}
+            </Text>
             <If when={currentGoal().status === "active"}>
               <UiIconButton
                 icon="pause"
@@ -1727,11 +1725,12 @@ export function ChatHeader(props: ChatHeaderProps) {
           testID="header-readonly-banner"
           class="flex-row items-center gap-2 border-t border-amber-500/25 bg-amber-500/10 px-3 py-1"
         >
-          <Badge
-            variant="outline"
-            label="Read-only"
-            class="h-5 shrink-0 border-amber-500/30 bg-amber-500/15 px-1.5 py-0 text-[11px] font-medium text-amber-800 dark:text-amber-200"
-          />
+          <View class="shrink-0 flex-row items-center gap-1">
+            <View class="size-1.5 shrink-0 rounded-full bg-amber-500" />
+            <Text class="text-[11px] font-medium text-amber-800 dark:text-amber-200">
+              Read-only
+            </Text>
+          </View>
           <Text class="flex-1 min-w-0 truncate text-xs text-amber-800/90 dark:text-amber-200/90">
             {`Released to ${handoff()?.targetEnvironmentId ?? "another host"}.`}
           </Text>

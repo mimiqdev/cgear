@@ -365,6 +365,8 @@ export interface UiIconButtonProps {
   onPress?: () => void;
   disabled?: boolean;
   active?: boolean;
+  /** True when rendered inside a segmented track (`COMPACT_SEGMENT_TRACK_CLASS`) so active uses a raised thumb. */
+  segment?: boolean;
   size?: "xs" | "sm" | "md";
   tone?: "default" | "primary" | "danger";
   style?: StyleProp<ViewStyle>;
@@ -395,12 +397,20 @@ export function UiIconButton(props: UiIconButtonProps) {
       testID={props.testID}
       class="items-center justify-center rounded-md transition active:opacity-80 disabled:opacity-35"
       classList={{
-        "size-6": props.size === "xs",
-        "size-7": props.size === "sm" || props.size === undefined,
+        "size-6": props.size === "xs" && props.segment !== true,
+        "h-5 w-6 rounded-[5px]": props.size === "xs" && props.segment === true,
+        "size-7": (props.size === "sm" || props.size === undefined) && props.segment !== true,
+        "h-6 w-7 rounded-[5px]": (props.size === "sm" || props.size === undefined) && props.segment === true,
         "size-8": props.size === "md",
         "hover:bg-red-500/10": props.tone === "danger",
-        "bg-accent text-foreground": props.tone !== "primary" && props.active === true,
-        "bg-transparent hover:bg-accent/80": props.tone !== "primary" && props.active !== true,
+        "bg-background text-foreground shadow-xs hover:bg-background dark:bg-accent dark:hover:bg-accent":
+          props.tone !== "primary" && props.active === true && props.segment === true,
+        "bg-accent text-foreground hover:bg-accent":
+          props.tone !== "primary" && props.active === true && props.segment !== true,
+        "bg-transparent hover:bg-accent/70":
+          props.tone !== "primary" && props.active !== true && props.segment !== true,
+        "bg-transparent hover:bg-transparent hover:text-foreground":
+          props.tone !== "primary" && props.active !== true && props.segment === true,
       }}
     >
       {hasIconMotion ? (

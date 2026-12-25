@@ -78,7 +78,14 @@ import {
   type ThreadGroupDialogRequest,
   type ThreadGroupTarget,
 } from "./ThreadGroupDialog";
-import { UiButton, UiErrorBanner, UiField, UiTooltip } from "./primitives";
+import {
+  COMPACT_SEGMENT_ACTIVE_CLASS,
+  COMPACT_SEGMENT_TRACK_CLASS,
+  UiButton,
+  UiErrorBanner,
+  UiField,
+  UiTooltip,
+} from "./primitives";
 import {
   buildCrossGroupSameTitleHints,
   buildGroupedThreadRows,
@@ -2369,7 +2376,7 @@ export function Sidebar(props: SidebarProps) {
 
             <View class="gap-0.5">
               <Button
-                variant={effectiveScopedProject() === null ? "secondary" : "ghost"}
+                variant="ghost"
                 size="xs"
                 label="All projects"
                 accessibilityLabel="Show all projects"
@@ -2380,7 +2387,13 @@ export function Sidebar(props: SidebarProps) {
                   projectScopeQuery.set("");
                 }}
                 testID="sidebar-scope-all"
-                class="h-7 w-full justify-start gap-2 rounded-md px-2 text-xs font-medium"
+                class="h-7 w-full justify-start gap-2 rounded-md px-2 text-xs"
+                classList={{
+                  "bg-accent font-medium text-foreground hover:bg-accent":
+                    effectiveScopedProject() === null,
+                  "font-normal text-foreground/85 hover:bg-accent/60 hover:text-foreground":
+                    effectiveScopedProject() !== null,
+                }}
               >
                 <View class="flex-1" />
                 <If when={effectiveScopedProject() === null}>
@@ -2402,9 +2415,9 @@ export function Sidebar(props: SidebarProps) {
                   );
                   return (
                     <View
-                      class="h-7 w-full flex-row items-center gap-0.5 rounded-md pr-0.5 transition hover:bg-accent/70"
+                      class="h-7 w-full flex-row items-center gap-0.5 rounded-md pr-0.5 transition hover:bg-accent/60"
                       classList={{
-                        "bg-accent text-accent-foreground": isSelected(),
+                        "bg-accent text-foreground hover:bg-accent": isSelected(),
                       }}
                     >
                       <Button
@@ -2433,7 +2446,13 @@ export function Sidebar(props: SidebarProps) {
                       >
                         <UiIcon name="folder" class="size-3.5 shrink-0 tint-muted-foreground" />
                         <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
-                          <Text class="min-w-0 shrink truncate text-xs text-foreground">
+                          <Text
+                            class="min-w-0 shrink truncate text-xs"
+                            classList={{
+                              "font-medium text-foreground": isSelected(),
+                              "text-foreground/85": !isSelected(),
+                            }}
+                          >
                             {item().project.title}
                           </Text>
                           <If when={item().pathHint !== null}>
@@ -2509,7 +2528,7 @@ export function Sidebar(props: SidebarProps) {
               <Text class="px-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
                 View
               </Text>
-              <View class="flex-row self-start items-center gap-0.5 rounded-md bg-muted/80 p-0.5 dark:bg-secondary/80">
+              <View class={`self-start ${COMPACT_SEGMENT_TRACK_CLASS}`}>
                 <Each of={THREAD_LIST_MODE_OPTIONS} key={(option) => option.id}>
                   {(option) => {
                     const active = () => orgPrefs().threadListMode === option().id;
@@ -2524,7 +2543,7 @@ export function Sidebar(props: SidebarProps) {
                         testID={`sidebar-view-${option().id}`}
                         class="h-6 rounded-[5px] border-0 px-2.5 text-xs font-medium"
                         classList={{
-                          "bg-background text-foreground shadow-xs dark:bg-accent": active(),
+                          [COMPACT_SEGMENT_ACTIVE_CLASS]: active(),
                           "text-muted-foreground hover:bg-transparent hover:text-foreground": !active(),
                         }}
                       />
@@ -2583,7 +2602,7 @@ export function Sidebar(props: SidebarProps) {
                   <Text class="px-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
                     Project grouping
                   </Text>
-                  <View class="flex-row self-start items-center gap-0.5 rounded-md bg-muted/80 p-0.5 dark:bg-secondary/80">
+                  <View class={`self-start ${COMPACT_SEGMENT_TRACK_CLASS}`}>
                     <Each of={GROUPING_MODE_OPTIONS} key={(option) => option.id}>
                       {(option) => {
                         const active = () => orgPrefs().projectGroupingMode === option().id;
@@ -2598,7 +2617,7 @@ export function Sidebar(props: SidebarProps) {
                             testID={`sidebar-grouping-${option().id}`}
                             class="h-6 rounded-[5px] border-0 px-2.5 text-xs font-medium"
                             classList={{
-                              "bg-background text-foreground shadow-xs dark:bg-accent": active(),
+                              [COMPACT_SEGMENT_ACTIVE_CLASS]: active(),
                               "text-muted-foreground hover:bg-transparent hover:text-foreground": !active(),
                             }}
                           />
@@ -2661,9 +2680,9 @@ export function Sidebar(props: SidebarProps) {
 
             <View class="gap-0.5">
               <Button
-                variant={selectionMode() ? "secondary" : "ghost"}
+                variant="ghost"
                 size="xs"
-                icon="check"
+                leading={<UiIcon name="check" class="size-3.5 shrink-0 tint-muted-foreground" />}
                 label={selectionMode() ? "Done selecting" : "Select threads"}
                 accessibilityLabel={
                   selectionMode() ? "Exit thread selection mode" : "Select multiple threads"
@@ -2679,23 +2698,27 @@ export function Sidebar(props: SidebarProps) {
                   }
                 }}
                 testID="sidebar-scope-select-mode"
-                class="h-7 w-full justify-start gap-2 rounded-md px-2 text-xs font-medium"
+                class="h-7 w-full justify-start gap-2 rounded-md px-2 text-xs"
+                classList={{
+                  "bg-accent font-medium text-foreground hover:bg-accent": selectionMode(),
+                  "font-normal text-foreground/85 hover:bg-accent/60 hover:text-foreground": !selectionMode(),
+                }}
               />
               <Button
                 variant="ghost"
                 size="xs"
-                icon="plus"
+                leading={<UiIcon name="plus" class="size-3.5 shrink-0 tint-muted-foreground" />}
                 label="Add project…"
                 accessibilityLabel="Add project"
                 disabled={defaultEnvId() === null}
                 onPress={() => openAddProjectDialog(undefined, "path", scopeTriggerRef)}
                 testID="sidebar-scope-add-project"
-                class="h-7 w-full justify-start gap-2 rounded-md px-2 text-xs font-medium"
+                class="h-7 w-full justify-start gap-2 rounded-md px-2 text-xs font-normal text-foreground/85 hover:bg-accent/60 hover:text-foreground"
               />
               <Button
                 variant="ghost"
                 size="xs"
-                icon="sparkles"
+                leading={<UiIcon name="sparkles" class="size-3.5 shrink-0 tint-muted-foreground" />}
                 label="New scratch project"
                 accessibilityLabel="New scratch project"
                 disabled={defaultEnvId() === null}
@@ -2705,7 +2728,7 @@ export function Sidebar(props: SidebarProps) {
                   if (targetEnvId !== null) void createScratchProject(targetEnvId);
                 }}
                 testID="sidebar-scope-scratch"
-                class="h-7 w-full justify-start gap-2 rounded-md px-2 text-xs font-medium"
+                class="h-7 w-full justify-start gap-2 rounded-md px-2 text-xs font-normal text-foreground/85 hover:bg-accent/60 hover:text-foreground"
               />
             </View>
           </View>
@@ -3279,12 +3302,12 @@ export function Sidebar(props: SidebarProps) {
                         <Text class="truncate text-xs font-medium text-muted-foreground">
                           {header().label}
                         </Text>
-                        <Badge
-                          variant="secondary"
-                          label={String(header().count)}
+                        <Text
                           testID={header().countTestID}
-                          class="h-4 shrink-0 px-1 py-0 text-[10px] font-medium tabular-nums text-muted-foreground"
-                        />
+                          class="shrink-0 text-[11px] font-medium tabular-nums text-muted-foreground/70"
+                        >
+                          {String(header().count)}
+                        </Text>
                       </View>
                       <UiIcon
                         name="chevronRight"
@@ -3585,12 +3608,12 @@ export function Sidebar(props: SidebarProps) {
                 <Text class="truncate text-xs font-medium text-muted-foreground">
                   Archived
                 </Text>
-                <Badge
-                  variant="secondary"
-                  label={String(archivedDockEntries().length)}
+                <Text
                   testID="sidebar-archived-count"
-                  class="h-4 shrink-0 px-1 py-0 text-[10px] font-medium tabular-nums text-muted-foreground"
-                />
+                  class="shrink-0 text-[11px] font-medium tabular-nums text-muted-foreground/70"
+                >
+                  {String(archivedDockEntries().length)}
+                </Text>
               </View>
               <UiIcon
                 name="chevronDown"
@@ -4162,12 +4185,12 @@ function SidebarGroupHeaderRow(props: SidebarGroupHeaderRowProps) {
                 </Text>
               </If>
               <If when={group().members.length > 1}>
-                <Badge
-                  variant="secondary"
-                  label={String(group().members.length)}
+                <Text
                   testID={`project-group-count-${group().domId}`}
-                  class="h-4 shrink-0 px-1 py-0 text-[10px] font-medium tabular-nums text-muted-foreground"
-                />
+                  class="shrink-0 text-[11px] font-medium tabular-nums text-muted-foreground/70"
+                >
+                  {String(group().members.length)}
+                </Text>
               </If>
               <If when={singleEnvBadge() !== null && !hovered()}>
                 <Text
@@ -4815,19 +4838,19 @@ function ThreadRow(props: ThreadRowProps) {
                     </View>
                   </If>
                   <If when={thread().sideChat === true}>
-                    <Badge
-                      variant="outline"
-                      label="Side"
+                    <Text
                       testID={`thread-side-chat-${thread().id}`}
                       accessibilityLabel="Side chat"
-                      class="h-4 shrink-0 rounded-sm border-sky-500/25 bg-sky-500/10 px-1 py-0 text-[10px] font-medium text-sky-700 dark:text-sky-300"
-                    />
+                      class="shrink-0 text-[10px] font-medium text-sky-600 dark:text-sky-400"
+                    >
+                      Side
+                    </Text>
                   </If>
                   <If when={thread().group !== undefined && groupPreset() !== null}>
                     <View
                       testID={`thread-group-${thread().id}`}
                       accessibilityLabel={`Group: ${thread().group!.name}`}
-                      class={`shrink-0 flex-row items-center gap-1 rounded-sm border px-1 py-0.5 ${groupPreset()!.pillClass}`}
+                      class="shrink-0 flex-row items-center gap-1"
                       style={{ maxWidth: 88 }}
                     >
                       <If when={groupIcon() !== null}>
@@ -4845,31 +4868,34 @@ function ThreadRow(props: ThreadRowProps) {
                     </View>
                   </If>
                   <If when={snoozeLabel() !== null}>
-                    <Badge
-                      variant="secondary"
-                      label={snoozeLabel()!}
-                      icon="clock"
+                    <View
                       testID={`thread-snoozed-${thread().id}`}
                       accessibilityLabel="Snoozed"
-                      class="h-4 shrink-0 gap-0.5 rounded-sm bg-muted/80 px-1 py-0 text-[10px] font-medium tabular-nums text-muted-foreground"
-                    />
+                      class="shrink-0 flex-row items-center gap-0.5"
+                    >
+                      <UiIcon name="clock" class="size-2.5 shrink-0 tint-muted-foreground" />
+                      <Text class="text-[10px] font-medium tabular-nums text-muted-foreground">
+                        {snoozeLabel()!}
+                      </Text>
+                    </View>
                   </If>
                   <If when={snoozeLabel() === null && wokeAt() !== null}>
-                    <Badge
-                      variant="outline"
-                      label="Woke"
+                    <View
                       testID={`thread-woke-${thread().id}`}
                       accessibilityLabel="Woke from local snooze"
-                      class="h-4 shrink-0 rounded-sm border-amber-500/30 bg-amber-500/15 px-1 py-0 text-[10px] font-medium text-amber-800 dark:text-amber-300"
-                    />
+                      class="shrink-0 flex-row items-center gap-1"
+                    >
+                      <View class="size-1.5 shrink-0 rounded-full bg-amber-500" />
+                      <Text class="text-[10px] font-medium text-amber-700 dark:text-amber-400">
+                        Woke
+                      </Text>
+                    </View>
                   </If>
                   <If when={pullRequest()}>
                     {(pr) => (
-                      <Badge
-                        variant="secondary"
-                        label={`#${pr().number}`}
+                      <View
                         testID={`thread-pr-${thread().id}`}
-                        class="h-4 shrink-0 gap-1 rounded-sm bg-muted/70 px-1 py-0 font-mono text-[10px] text-muted-foreground"
+                        class="shrink-0 flex-row items-center gap-1"
                       >
                         <View
                           class="size-1.5 shrink-0 rounded-full"
@@ -4881,7 +4907,10 @@ function ThreadRow(props: ThreadRowProps) {
                               pr().ciStatus === "neutral" || pr().ciStatus === "none",
                           }}
                         />
-                      </Badge>
+                        <Text class="font-mono text-[10px] text-muted-foreground">
+                          {`#${pr().number}`}
+                        </Text>
+                      </View>
                     )}
                   </If>
                 </View>

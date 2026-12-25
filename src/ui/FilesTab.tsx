@@ -3314,11 +3314,12 @@ export function FilesTab(props: FilesTabProps) {
               <If when={openedFile()?.binary !== true && !isPureBinaryPreview()}>
                 <Button
                   size="xs"
-                  variant={canSave() ? "default" : "outline"}
+                  variant="default"
                   label={saving() ? "Saving…" : "Save"}
                   disabled={!canSave()}
                   onPress={() => void save()}
                   testID="files-save"
+                  class="h-6 px-2.5 text-xs font-medium border border-transparent bg-primary text-primary-foreground shadow-xs hover:bg-primary/90 disabled:bg-muted disabled:text-muted-foreground disabled:shadow-none disabled:opacity-100"
                 />
               </If>
             </View>
