@@ -47,7 +47,13 @@ import type { ClientRegistry } from "../runtime";
 import { UiIcon, UiIconButton } from "./icons";
 import { describeError } from "./logic";
 import { TimelineMarkdown } from "./MarkdownExtensions";
-import { UiBadge, UiErrorBanner, UiTooltip } from "./primitives";
+import {
+  COMPACT_INPUT_CLASS,
+  COMPACT_SEGMENT_TRACK_CLASS,
+  UiBadge,
+  UiErrorBanner,
+  UiTooltip,
+} from "./primitives";
 import {
   buildCombinedPatchLineMap,
   buildCombinedPullRequestPatch,
@@ -587,7 +593,13 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
     );
 
     return (
-      <View class="h-8 w-full flex-row items-center gap-2 border-y border-border/60 bg-muted/35 px-2.5">
+      <View
+        class="group h-8 w-full flex-row items-center gap-2 border-b border-border/60 px-2.5 font-sans transition"
+        classList={{
+          "bg-background hover:bg-muted/40": diffFile.collapsed,
+          "bg-muted/35": !diffFile.collapsed,
+        }}
+      >
         <BaseButton
           testID={`pr-code-file-toggle-${diffFile.path}`}
           accessibilityLabel={`${diffFile.collapsed ? "Expand" : "Collapse"} diff for ${diffFile.path}`}
@@ -605,34 +617,38 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
           <Text
             testID={`pr-code-file-${diffFile.path}`}
             class="min-w-0 flex-1 truncate text-xs font-mono text-foreground select-text"
+            classList={{ "text-muted-foreground": isViewed }}
           >
             {displayPath}
           </Text>
         </BaseButton>
 
-        <UiTooltip
-          text="Copy file path"
-          side="bottom"
-          trigger={
-            <UiIconButton
-              icon="copy"
-              size="xs"
-              accessibilityLabel={`Copy path ${diffFile.path}`}
-              onPress={() => copyFilePath(diffFile.path)}
-              testID={`pr-code-copy-path-${diffFile.path}`}
-            />
-          }
-        />
+        <View class="shrink-0 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+          <UiTooltip
+            text="Copy file path"
+            side="bottom"
+            trigger={
+              <UiIconButton
+                icon="copy"
+                size="xs"
+                accessibilityLabel={`Copy path ${diffFile.path}`}
+                onPress={() => copyFilePath(diffFile.path)}
+                testID={`pr-code-copy-path-${diffFile.path}`}
+              />
+            }
+          />
+        </View>
 
         <If when={omittedLabel !== null}>
-          <Badge
-            variant="outline"
-            label={omittedLabel!}
-            class="h-4 shrink-0 px-1.5 text-[10px] font-normal text-muted-foreground"
-          />
+          <Text class="shrink-0 font-sans text-[11px] text-muted-foreground/80">
+            {omittedLabel!}
+          </Text>
         </If>
 
-        <View class="shrink-0 flex-row items-center gap-1.5">
+        <View
+          class="shrink-0 flex-row items-center justify-end gap-1.5"
+          style={{ minWidth: 54 }}
+        >
           <If when={additions > 0 || deletions === 0}>
             <Text class="text-[11px] font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
               {`+${additions}`}
@@ -646,20 +662,23 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
         </View>
 
         {/* T3 FileViewedToggle */}
-        <View class="shrink-0 flex-row items-center gap-1.5 pl-1">
+        <View
+          class="shrink-0 flex-row items-center justify-end gap-1.5 pl-1"
+          style={{ width: 68 }}
+        >
           <Checkbox
             testID={`pr-code-file-viewed-${diffFile.path}`}
             checked={isViewed}
             onCheckedChange={({ checked }) => setFileViewed(diffFile.path, checked === true)}
             accessibilityLabel={`Mark ${diffFile.path} as viewed`}
-            class="size-3.5"
+            class="size-3.5 rounded-[4px] border-border shadow-none"
           />
           <BaseButton
             accessibilityLabel={`Toggle ${diffFile.path} viewed`}
             onPress={() => setFileViewed(diffFile.path, !isViewed)}
             class="py-0.5 transition hover:opacity-80"
           >
-            <Text class="text-[11px] text-muted-foreground">Viewed</Text>
+            <Text class="font-sans text-[11px] text-muted-foreground">Viewed</Text>
           </BaseButton>
         </View>
       </View>
@@ -704,11 +723,9 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
             />
           </If>
           <If when={filterQuery().trim() !== ""}>
-            <Badge
-              variant="secondary"
-              label={`${filteredFiles().length} shown`}
-              class="h-4 shrink-0 px-1.5 text-[10px] tabular-nums"
-            />
+            <Text class="shrink-0 text-xs tabular-nums text-muted-foreground">
+              {`· ${filteredFiles().length} shown`}
+            </Text>
           </If>
         </View>
 
@@ -731,7 +748,7 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
           />
 
           {/* T3 Stacked | Split segmented toggle */}
-          <View class="flex-row items-center gap-0.5 rounded-md bg-muted/60 p-0.5">
+          <View class={COMPACT_SEGMENT_TRACK_CLASS}>
             <UiTooltip
               text="Stacked diff view"
               side="bottom"
@@ -739,6 +756,7 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
                 <UiIconButton
                   icon="rows3"
                   size="xs"
+                  segment
                   active={!splitView()}
                   accessibilityLabel="Stacked diff view"
                   onPress={() => splitView.set(false)}
@@ -753,6 +771,7 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
                 <UiIconButton
                   icon="columns"
                   size="xs"
+                  segment
                   active={splitView()}
                   accessibilityLabel="Split diff view"
                   onPress={() => splitView.set(true)}
@@ -861,11 +880,7 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
                           {thread().path}
                         </Text>
                         <If when={thread().isOutdated}>
-                          <Badge
-                            variant="outline"
-                            label="Outdated"
-                            class="h-4 border-amber-500/30 bg-amber-500/10 px-1.5 text-[10px] text-amber-700 dark:text-amber-300"
-                          />
+                          <UiBadge label="Outdated" tone="warning" />
                         </If>
                       </View>
                       <CardContent class="px-2.5 py-2">
@@ -1040,7 +1055,7 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
                 onChange={({ value }) => filterQuery.set(value)}
                 placeholder="Filter files…"
                 accessibilityLabel="Filter changed files"
-                class="h-7 w-full text-xs"
+                class={`w-full ${COMPACT_INPUT_CLASS}`}
               />
             </View>
             <Tree
