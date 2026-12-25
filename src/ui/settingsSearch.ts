@@ -38,6 +38,7 @@ export type SettingsTargetId =
   | "auto-compact-threshold"
   | "auto-compact-idle"
   | "custom-instructions"
+  | "import-cli-sessions"
   | "project-default-model"
   | "projects-list"
   | "providers-registered"
@@ -213,6 +214,16 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     serverField: "customInstructions",
     requiresEnvironment: true,
     terms: ["instructions", "system prompt", "prepend", "global", "agent"],
+  },
+  {
+    id: "import-cli-sessions",
+    title: "Import CLI sessions",
+    description: "Scan and import local Codex, Claude Code, and Antigravity transcripts",
+    section: "general",
+    targetId: "import-cli-sessions",
+    scope: "environment",
+    requiresEnvironment: true,
+    terms: ["import", "cli", "sessions", "codex", "claude", "antigravity", "transcript", "history"],
   },
   {
     id: "project-default-model",

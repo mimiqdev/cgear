@@ -30,6 +30,8 @@ import type {
   EnsureScratchProjectResponse,
   EnvironmentDescriptor,
   EnvironmentId,
+  ExternalAgentProvider,
+  ExternalAgentSessionSummary,
   FileContent,
   FileContentSearchResult,
   FileEntry,
@@ -57,6 +59,8 @@ import type {
   HandoffId,
   HandoffWorkspaceSummary,
   IgnoredFilesResult,
+  ImportAgentSessionsRequest,
+  ImportAgentSessionsResponse,
   IsoDateTime,
   McpServerConfig,
   McpServerProbeResult,
@@ -90,6 +94,7 @@ import type {
   RpcError,
   RunId,
   RuntimeMode,
+  ScanAgentSessionsResponse,
   ScheduledTaskRecord,
   ScheduledThreadStrategy,
   SecretRequestRespondRequest,
@@ -2527,6 +2532,61 @@ export async function fetchUsageSummary(
     getInit(token),
   );
   return expectRecord<UsageSummaryResponse>(payload, "usage summary");
+}
+
+export interface ScanAgentSessionsOptions {
+  provider?: ExternalAgentProvider;
+  query?: string;
+  limit?: number;
+  signal?: AbortSignal;
+}
+
+export async function scanAgentSessions(
+  baseUrl: string,
+  token: string,
+  options?: ScanAgentSessionsOptions,
+): Promise<ScanAgentSessionsResponse> {
+  const params = new URLSearchParams();
+  if (options?.provider !== undefined) {
+    params.set("provider", options.provider);
+  }
+  if (options?.query !== undefined && options.query.trim() !== "") {
+    params.set("query", options.query.trim());
+  }
+  if (options?.limit !== undefined && options.limit > 0) {
+    params.set("limit", String(options.limit));
+  }
+  const qs = params.toString();
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, qs ? `/api/agent-sessions/scan?${qs}` : "/api/agent-sessions/scan"),
+    getInit(token, options?.signal),
+  );
+  const record = expectRecord<{ sessions?: unknown }>(payload, "agent sessions scan");
+  return {
+    sessions: expectArray<ExternalAgentSessionSummary>(
+      record.sessions,
+      "agent sessions scan list",
+    ),
+  };
+}
+
+export async function importAgentSessions(
+  baseUrl: string,
+  token: string,
+  request: ImportAgentSessionsRequest,
+): Promise<ImportAgentSessionsResponse> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, "/api/agent-sessions/import"),
+    postJsonInit(token, request),
+  );
+  const record = expectRecord<ImportAgentSessionsResponse>(
+    payload,
+    "agent sessions import",
+  );
+  return {
+    imported: Array.isArray(record.imported) ? record.imported : [],
+    skipped: Array.isArray(record.skipped) ? record.skipped : [],
+  };
 }
 
 export async function updateServerSettings(

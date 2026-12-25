@@ -2383,3 +2383,50 @@ export interface UsageSummaryQuery {
   projectId?: ProjectId;
   providerInstanceId?: ProviderInstanceId;
 }
+
+// --- external CLI agent session scan & import ---
+
+export type ExternalAgentProvider = "codex" | "claude" | "antigravity";
+
+export interface ExternalAgentSessionSummary {
+  sessionId: string;
+  provider: ExternalAgentProvider;
+  title: string;
+  cwd: string;
+  updatedAt: IsoDateTime;
+  messageCount: number;
+  sourcePath: string;
+  alreadyImported: boolean;
+}
+
+export interface ScanAgentSessionsResponse {
+  sessions: ExternalAgentSessionSummary[];
+}
+
+export interface ImportAgentSessionTarget {
+  provider?: ExternalAgentProvider;
+  sessionId?: string;
+  sourcePath?: string;
+  projectId?: ProjectId;
+}
+
+export interface ImportAgentSessionsRequest {
+  sessions: ImportAgentSessionTarget[];
+}
+
+export interface ImportedAgentSessionEntry {
+  sessionId: string;
+  threadId: ThreadId;
+  projectId: ProjectId;
+  title: string;
+}
+
+export interface SkippedAgentSessionEntry {
+  sessionId: string;
+  reason: string;
+}
+
+export interface ImportAgentSessionsResponse {
+  imported: ImportedAgentSessionEntry[];
+  skipped: SkippedAgentSessionEntry[];
+}

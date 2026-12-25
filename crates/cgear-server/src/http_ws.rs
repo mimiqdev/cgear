@@ -2136,6 +2136,14 @@ fn build_inner_router(state: AppState) -> Router {
             post(settings_api::post_provider_refresh),
         )
         .route("/api/usage/summary", get(settings_api::get_usage_summary))
+        .route(
+            "/api/agent-sessions/scan",
+            get(crate::agent_sessions::get_scan_agent_sessions),
+        )
+        .route(
+            "/api/agent-sessions/import",
+            post(crate::agent_sessions::post_import_agent_sessions),
+        )
         .route("/api/ws", get(ws_upgrade))
         .route("/mcp", post(post_mcp))
         .fallback(get(serve_web_asset))
