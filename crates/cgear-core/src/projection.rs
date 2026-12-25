@@ -292,7 +292,7 @@ impl ProjectionStore {
     pub fn get_shell_snapshot(conn: &Connection) -> Result<ShellSnapshotData> {
         let seq = Self::latest_seq(conn)?;
         let projects = Self::list_projects(conn, false)?;
-        let threads = Self::list_threads(conn, false)?;
+        let threads = Self::list_threads(conn, true)?;
         Ok(ShellSnapshotData {
             seq,
             projects,

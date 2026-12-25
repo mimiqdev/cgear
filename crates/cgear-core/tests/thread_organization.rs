@@ -580,3 +580,43 @@ async fn organization_fields_persist_across_reopen_and_upgrade_columns() {
         assert!(cols.iter().any(|c| c == col), "missing upgraded column {col}: {cols:?}");
     }
 }
+
+#[tokio::test]
+async fn shell_snapshot_retains_archived_threads_for_restore() {
+    let orch = make_orchestrator(Database::open_in_memory().expect("open memory db"));
+    let (_project_id, thread_id) = setup_thread(&orch, "Archive test").await;
+
+    let archive_receipt = orch
+        .dispatch(OrchestrationCommand::ThreadArchive {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+        })
+        .await
+        .expect("archive dispatch");
+    assert_eq!(archive_receipt.status, CommandReceiptStatus::Accepted);
+
+    let snap = orch.get_shell_snapshot().expect("shell snapshot after archive");
+    let archived = snap
+        .threads
+        .iter()
+        .find(|t| t.id == thread_id)
+        .expect("archived thread must remain in shell snapshot for UI restore");
+    assert!(archived.archived_at.is_some());
+
+    let unarchive_receipt = orch
+        .dispatch(OrchestrationCommand::ThreadUnarchive {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+        })
+        .await
+        .expect("unarchive dispatch");
+    assert_eq!(unarchive_receipt.status, CommandReceiptStatus::Accepted);
+
+    let restored_snap = orch.get_shell_snapshot().expect("shell snapshot after unarchive");
+    let restored = restored_snap
+        .threads
+        .iter()
+        .find(|t| t.id == thread_id)
+        .expect("restored thread present");
+    assert!(restored.archived_at.is_none());
+}
