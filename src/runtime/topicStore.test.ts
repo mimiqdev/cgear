@@ -168,4 +168,50 @@ describe("topicStore and HTTP parsing", () => {
     expect(store.topics()).toEqual([]);
     expect(store.getTopicDetail("topic_1")).toBeNull();
   });
+
+  test("EnvironmentStore updates pendingAttention on snapshot, attentionUpdated, and clears on reset", () => {
+    const store = new EnvironmentStore("env_1");
+    const item1 = {
+      threadId: "th_w1",
+      topicId: "topic_1",
+      requestKind: "command" as const,
+      requestId: "req_1",
+      title: "Approve command",
+      createdAt: "2026-12-26T10:00:00Z",
+    };
+    const item2 = {
+      threadId: "th_lead_1",
+      topicId: "topic_1",
+      requestKind: "automation_paused" as const,
+      requestId: "topic_1",
+      title: "Automation paused",
+      createdAt: "2026-12-26T10:01:00Z",
+    };
+
+    store.applyShellMessage({
+      type: "snapshot",
+      seq: 1,
+      projects: [],
+      threads: [],
+      topics: [makeTopic()],
+      pendingAttention: [item1],
+    });
+    expect(store.pendingAttention()).toEqual([item1]);
+
+    store.applyShellMessage({
+      type: "topicUpserted",
+      seq: 2,
+      topic: makeTopic({ revision: 2, automationPaused: true }),
+    });
+    // Same-seq attentionUpdated emitted after a triggering shell event must not be dropped.
+    store.applyShellMessage({
+      type: "attentionUpdated",
+      seq: 2,
+      items: [item1, item2],
+    });
+    expect(store.pendingAttention()).toEqual([item1, item2]);
+
+    store.reset();
+    expect(store.pendingAttention()).toEqual([]);
+  });
 });

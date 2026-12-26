@@ -2413,6 +2413,23 @@ async fn continue_interrupted_threads_on_startup(orchestrator: &Orchestrator) ->
             if thread.archived_at.is_some() {
                 continue;
             }
+            if ProjectionStore::get_topic_by_lead_thread_id(conn, &thread.id)?
+                .is_some_and(|t| t.automation_paused)
+            {
+                continue;
+            }
+            if let Some(ref parent_id) = thread.lineage.parent_thread_id
+                && ProjectionStore::get_topic_by_lead_thread_id(conn, parent_id)?
+                    .is_some_and(|t| t.automation_paused)
+            {
+                continue;
+            }
+            if let Some(ref topic_id) = thread.attached_topic_id
+                && ProjectionStore::get_topic_shell(conn, topic_id)?
+                    .is_some_and(|t| t.automation_paused)
+            {
+                continue;
+            }
             if let Some(handoff) = thread.handoff.as_ref()
                 && matches!(
                     handoff.status,
@@ -3313,18 +3330,44 @@ async fn execute_effect(
                     sections.join("\n\n")
                 };
 
-                // Re-check thread, run, and Topic enforcement state after async session startup
-                // so a delete, archive, interrupt, or strict_enforcement toggle arriving during
-                // open_session cannot be bypassed.
-                let (thread_open, run_active, strict_violation) = {
+                // Re-check thread, run, Topic pause, and Topic enforcement state after async
+                // session startup so a delete, archive, interrupt, pause, or strict_enforcement
+                // toggle arriving before start_turn cannot be bypassed.
+                let (thread_open, run_active, paused_auto_run, strict_violation) = {
                     let db = orchestrator.db().lock().expect("database mutex poisoned");
                     let conn = db.connection();
                     let thread = ProjectionStore::get_thread_shell(conn, thread_id)?;
                     let thread_open = thread.as_ref().is_some_and(|t| t.archived_at.is_none());
-                    let run_active = thread.and_then(|t| t.active_run_id).as_ref() == Some(run_id)
+                    let run_active = thread.as_ref().and_then(|t| t.active_run_id.as_ref())
+                        == Some(run_id)
                         && ProjectionStore::get_run(conn, run_id)?
                             .is_some_and(|r| &r.thread_id == thread_id && r.status.is_active());
-                    let strict_violation = if thread_open && run_active {
+                    let paused_auto_run = if thread_open
+                        && run_active
+                        && run.created_by == cgear_contracts::Actor::Agent
+                    {
+                        let lead_paused =
+                            ProjectionStore::get_topic_by_lead_thread_id(conn, thread_id)?
+                                .is_some_and(|t| t.automation_paused);
+                        let parent_paused = thread
+                            .as_ref()
+                            .and_then(|t| t.lineage.parent_thread_id.as_ref())
+                            .map(|pid| ProjectionStore::get_topic_by_lead_thread_id(conn, pid))
+                            .transpose()?
+                            .flatten()
+                            .is_some_and(|t| t.automation_paused);
+                        let attached_paused = thread
+                            .as_ref()
+                            .and_then(|t| t.attached_topic_id.as_ref())
+                            .map(|tid| ProjectionStore::get_topic_shell(conn, tid))
+                            .transpose()?
+                            .flatten()
+                            .is_some_and(|t| t.automation_paused);
+                        lead_paused || parent_paused || attached_paused
+                    } else {
+                        false
+                    };
+                    let strict_violation = if thread_open && run_active && !paused_auto_run {
                         if let Some(latest_topic) =
                             ProjectionStore::get_topic_by_lead_thread_id(conn, thread_id)?
                         {
@@ -3350,14 +3393,14 @@ async fn execute_effect(
                     } else {
                         None
                     };
-                    if thread_open && run_active && strict_violation.is_none() {
+                    if thread_open && run_active && !paused_auto_run && strict_violation.is_none() {
                         conn.execute(
                             "INSERT INTO provider_turn_bindings(run_id, session_id) VALUES (?1, ?2)
                              ON CONFLICT(run_id) DO NOTHING",
                             params![run_id.as_str(), acquisition.session_id.as_str()],
                         )?;
                     }
-                    (thread_open, run_active, strict_violation)
+                    (thread_open, run_active, paused_auto_run, strict_violation)
                 };
                 if let Some(reason) = strict_violation {
                     let _ = session_manager
@@ -3370,6 +3413,37 @@ async fn execute_effect(
                         .close_session(thread_id, &acquisition.session_id)
                         .await;
                     return Ok::<_, anyhow::Error>(EffectOutcome::StartSkipped);
+                }
+                if paused_auto_run {
+                    if orchestrator
+                        .requeue_paused_auto_run(thread_id, run_id)
+                        .await?
+                    {
+                        return Ok::<_, anyhow::Error>(EffectOutcome::StartSkipped);
+                    }
+                    // Topic was resumed before requeue acquired command_lock: re-verify run
+                    // eligibility and record provider_turn_bindings before starting the turn.
+                    let still_eligible = {
+                        let db = orchestrator.db().lock().expect("database mutex poisoned");
+                        let conn = db.connection();
+                        let thread = ProjectionStore::get_thread_shell(conn, thread_id)?;
+                        let open = thread.as_ref().is_some_and(|t| t.archived_at.is_none());
+                        let active = thread.as_ref().and_then(|t| t.active_run_id.as_ref())
+                            == Some(run_id)
+                            && ProjectionStore::get_run(conn, run_id)?
+                                .is_some_and(|r| &r.thread_id == thread_id && r.status.is_active());
+                        if open && active {
+                            conn.execute(
+                                "INSERT INTO provider_turn_bindings(run_id, session_id) VALUES (?1, ?2)
+                                 ON CONFLICT(run_id) DO NOTHING",
+                                params![run_id.as_str(), acquisition.session_id.as_str()],
+                            )?;
+                        }
+                        open && active
+                    };
+                    if !still_eligible {
+                        return Ok::<_, anyhow::Error>(EffectOutcome::StartSkipped);
+                    }
                 }
                 if !run_active {
                     return Ok::<_, anyhow::Error>(EffectOutcome::StartSkipped);

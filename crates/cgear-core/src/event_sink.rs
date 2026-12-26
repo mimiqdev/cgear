@@ -32,6 +32,7 @@ pub struct PendingEffect {
     pub effect_id: String,
     pub thread_id: ThreadId,
     pub effect: OutboxEffect,
+    pub available_at: Option<IsoDateTime>,
 }
 
 impl PendingEffect {
@@ -40,6 +41,20 @@ impl PendingEffect {
             effect_id: format!("eff_{}", Uuid::new_v4()),
             thread_id,
             effect,
+            available_at: None,
+        }
+    }
+
+    pub fn with_available_at(
+        thread_id: ThreadId,
+        effect: OutboxEffect,
+        available_at: IsoDateTime,
+    ) -> Self {
+        Self {
+            effect_id: format!("eff_{}", Uuid::new_v4()),
+            thread_id,
+            effect,
+            available_at: Some(available_at),
         }
     }
 }
@@ -245,103 +260,120 @@ impl EventSink {
         let now = IsoDateTime::now();
         let retention = self.event_retention;
 
-        let (outcome, lanes_to_wake) = {
+        let (outcome, lanes_to_wake, attention_update) = {
             let mut db = self.db.lock().expect("database mutex poisoned");
-            let res = db.transaction(|tx| -> Result<(CommitOutcome, Vec<EffectLane>)> {
-                if let Some(existing) = ProjectionStore::get_command_receipt(tx, command_id)? {
-                    verify_existing(tx, &existing)?;
-                    return Ok((
-                        CommitOutcome {
-                            receipt: existing,
-                            stored_events: Vec::new(),
-                            already_applied: true,
-                        },
-                        Vec::new(),
-                    ));
-                }
-
-                match build(tx)? {
-                    CommandDecision::Commit(commit) => {
-                        let (stored_events, last_seq) =
-                            append_and_apply(tx, Some(&commit.command_id), &commit.events, &now)?;
-                        for entry in &commit.notifications {
-                            ProjectionStore::insert_notification_mailbox(tx, entry)?;
-                        }
-                        let mut lanes = Vec::new();
-                        for eff in &commit.effects {
-                            ProjectionStore::enqueue_outbox_effect(
-                                tx,
-                                &eff.effect_id,
-                                &commit.command_id,
-                                &eff.thread_id,
-                                &eff.effect,
-                                &now,
-                            )?;
-                            let lane = eff.effect.lane();
-                            if !lanes.contains(&lane) {
-                                lanes.push(lane);
-                            }
-                        }
-                        if !stored_events.is_empty() && last_seq as i64 > retention {
-                            ProjectionStore::prune_old_events(tx, retention, &now)?;
-                        }
-                        let receipt = CommandReceipt {
-                            command_id: commit.command_id,
-                            aggregate_kind: commit.aggregate_kind,
-                            aggregate_id: commit.aggregate_id,
-                            command_type: commit.command_type,
-                            accepted_at: now.clone(),
-                            result_sequence: last_seq,
-                            status: CommandReceiptStatus::Accepted,
-                            error: None,
-                        };
-                        ProjectionStore::insert_command_receipt(tx, &receipt)?;
-                        Ok((
+            let res = db.transaction(
+                |tx| -> Result<(
+                    CommitOutcome,
+                    Vec<EffectLane>,
+                    Option<(u64, Vec<cgear_contracts::PendingAttentionItem>)>,
+                )> {
+                    if let Some(existing) = ProjectionStore::get_command_receipt(tx, command_id)? {
+                        verify_existing(tx, &existing)?;
+                        return Ok((
                             CommitOutcome {
-                                receipt,
-                                stored_events,
-                                already_applied: false,
+                                receipt: existing,
+                                stored_events: Vec::new(),
+                                already_applied: true,
                             },
-                            lanes,
-                        ))
+                            Vec::new(),
+                            None,
+                        ));
                     }
-                    CommandDecision::Reject {
-                        aggregate_kind,
-                        aggregate_id,
-                        command_type,
-                        error,
-                    } => {
-                        let seq = ProjectionStore::latest_seq(tx)?;
-                        let receipt = CommandReceipt {
-                            command_id: command_id.clone(),
+
+                    match build(tx)? {
+                        CommandDecision::Commit(commit) => {
+                            let (stored_events, last_seq) =
+                                append_and_apply(tx, Some(&commit.command_id), &commit.events, &now)?;
+                            for entry in &commit.notifications {
+                                ProjectionStore::insert_notification_mailbox(tx, entry)?;
+                            }
+                            let mut lanes = Vec::new();
+                            for eff in &commit.effects {
+                                let avail = eff.available_at.as_ref().unwrap_or(&now);
+                                ProjectionStore::enqueue_outbox_effect_at(
+                                    tx,
+                                    &eff.effect_id,
+                                    &commit.command_id,
+                                    &eff.thread_id,
+                                    &eff.effect,
+                                    avail,
+                                    &now,
+                                )?;
+                                let lane = eff.effect.lane();
+                                if !lanes.contains(&lane) {
+                                    lanes.push(lane);
+                                }
+                            }
+                            if !stored_events.is_empty() && last_seq as i64 > retention {
+                                ProjectionStore::prune_old_events(tx, retention, &now)?;
+                            }
+                            let attention = if events_may_change_attention(&stored_events) {
+                                Some((last_seq, ProjectionStore::list_pending_attention(tx)?))
+                            } else {
+                                None
+                            };
+                            let receipt = CommandReceipt {
+                                command_id: commit.command_id,
+                                aggregate_kind: commit.aggregate_kind,
+                                aggregate_id: commit.aggregate_id,
+                                command_type: commit.command_type,
+                                accepted_at: now.clone(),
+                                result_sequence: last_seq,
+                                status: CommandReceiptStatus::Accepted,
+                                error: None,
+                            };
+                            ProjectionStore::insert_command_receipt(tx, &receipt)?;
+                            Ok((
+                                CommitOutcome {
+                                    receipt,
+                                    stored_events,
+                                    already_applied: false,
+                                },
+                                lanes,
+                                attention,
+                            ))
+                        }
+                        CommandDecision::Reject {
                             aggregate_kind,
                             aggregate_id,
                             command_type,
-                            accepted_at: now.clone(),
-                            result_sequence: seq,
-                            status: CommandReceiptStatus::Rejected,
-                            error: Some(error),
-                        };
-                        ProjectionStore::insert_command_receipt(tx, &receipt)?;
-                        Ok((
+                            error,
+                        } => {
+                            let seq = ProjectionStore::latest_seq(tx)?;
+                            let receipt = CommandReceipt {
+                                command_id: command_id.clone(),
+                                aggregate_kind,
+                                aggregate_id,
+                                command_type,
+                                accepted_at: now.clone(),
+                                result_sequence: seq,
+                                status: CommandReceiptStatus::Rejected,
+                                error: Some(error),
+                            };
+                            ProjectionStore::insert_command_receipt(tx, &receipt)?;
+                            Ok((
+                                CommitOutcome {
+                                    receipt,
+                                    stored_events: Vec::new(),
+                                    already_applied: false,
+                                },
+                                Vec::new(),
+                                None,
+                            ))
+                        }
+                        CommandDecision::ReturnExisting { receipt } => Ok((
                             CommitOutcome {
                                 receipt,
                                 stored_events: Vec::new(),
-                                already_applied: false,
+                                already_applied: true,
                             },
                             Vec::new(),
-                        ))
+                            None,
+                        )),
                     }
-                    CommandDecision::ReturnExisting { receipt } => Ok((
-                        CommitOutcome {
-                            receipt,
-                            stored_events: Vec::new(),
-                            already_applied: true,
-                        },
-                        Vec::new(),
-                    )),
-                }
-            })?;
+                },
+            )?;
             if let Some(last) = res.0.stored_events.last() {
                 self.latest_seq.fetch_max(last.seq, Ordering::Release);
             }
@@ -351,6 +383,10 @@ impl EventSink {
         // Publish and wake strictly after commit and mutex release.
         if !outcome.stored_events.is_empty() {
             self.hub.publish_events(&outcome.stored_events);
+        }
+        if let Some((seq, items)) = attention_update {
+            self.hub
+                .publish_shell(ShellStreamMessage::AttentionUpdated { seq, items });
         }
         for lane in lanes_to_wake {
             self.hub.notify_lane(lane);
@@ -381,53 +417,72 @@ impl EventSink {
         let retention = self.event_retention;
         let synthetic_cmd = CommandId::generate();
 
-        let (stored_events, lanes_to_wake) = {
+        let (stored_events, lanes_to_wake, attention_update) = {
             let mut db = self.db.lock().expect("database mutex poisoned");
-            let res = db.transaction(|tx| -> Result<(Vec<StoredEvent>, Vec<EffectLane>)> {
-                let write = build(tx)?;
-                if write.events.is_empty()
-                    && write.effects.is_empty()
-                    && write.notifications.is_empty()
-                {
-                    return Ok((Vec::new(), Vec::new()));
-                }
-                let (stored, last_seq) = append_and_apply(tx, write.command_id.as_ref(), &write.events, &now)?;
-                if let (Some((kind, id, command_type)), Some(command_id)) = (receipt, &write.command_id) {
-                    ProjectionStore::insert_command_receipt(tx, &CommandReceipt {
-                        command_id: command_id.clone(),
-                        aggregate_kind: kind,
-                        aggregate_id: id.to_owned(),
-                        command_type: command_type.to_owned(),
-                        accepted_at: now.clone(),
-                        result_sequence: last_seq,
-                        status: CommandReceiptStatus::Accepted,
-                        error: None,
-                    })?;
-                }
-                for entry in &write.notifications {
-                    ProjectionStore::insert_notification_mailbox(tx, entry)?;
-                }
-                let cmd_id = write.command_id.as_ref().unwrap_or(&synthetic_cmd);
-                let mut lanes = Vec::new();
-                for eff in &write.effects {
-                    ProjectionStore::enqueue_outbox_effect(
-                        tx,
-                        &eff.effect_id,
-                        cmd_id,
-                        &eff.thread_id,
-                        &eff.effect,
-                        &now,
-                    )?;
-                    let lane = eff.effect.lane();
-                    if !lanes.contains(&lane) {
-                        lanes.push(lane);
+            let res = db.transaction(
+                |tx| -> Result<(
+                    Vec<StoredEvent>,
+                    Vec<EffectLane>,
+                    Option<(u64, Vec<cgear_contracts::PendingAttentionItem>)>,
+                )> {
+                    let write = build(tx)?;
+                    if write.events.is_empty()
+                        && write.effects.is_empty()
+                        && write.notifications.is_empty()
+                    {
+                        return Ok((Vec::new(), Vec::new(), None));
                     }
-                }
-                if !stored.is_empty() && last_seq as i64 > retention {
-                    ProjectionStore::prune_old_events(tx, retention, &now)?;
-                }
-                Ok((stored, lanes))
-            })?;
+                    let (stored, last_seq) =
+                        append_and_apply(tx, write.command_id.as_ref(), &write.events, &now)?;
+                    if let (Some((kind, id, command_type)), Some(command_id)) =
+                        (receipt, &write.command_id)
+                    {
+                        ProjectionStore::insert_command_receipt(
+                            tx,
+                            &CommandReceipt {
+                                command_id: command_id.clone(),
+                                aggregate_kind: kind,
+                                aggregate_id: id.to_owned(),
+                                command_type: command_type.to_owned(),
+                                accepted_at: now.clone(),
+                                result_sequence: last_seq,
+                                status: CommandReceiptStatus::Accepted,
+                                error: None,
+                            },
+                        )?;
+                    }
+                    for entry in &write.notifications {
+                        ProjectionStore::insert_notification_mailbox(tx, entry)?;
+                    }
+                    let cmd_id = write.command_id.as_ref().unwrap_or(&synthetic_cmd);
+                    let mut lanes = Vec::new();
+                    for eff in &write.effects {
+                        let avail = eff.available_at.as_ref().unwrap_or(&now);
+                        ProjectionStore::enqueue_outbox_effect_at(
+                            tx,
+                            &eff.effect_id,
+                            cmd_id,
+                            &eff.thread_id,
+                            &eff.effect,
+                            avail,
+                            &now,
+                        )?;
+                        let lane = eff.effect.lane();
+                        if !lanes.contains(&lane) {
+                            lanes.push(lane);
+                        }
+                    }
+                    if !stored.is_empty() && last_seq as i64 > retention {
+                        ProjectionStore::prune_old_events(tx, retention, &now)?;
+                    }
+                    let attention = if events_may_change_attention(&stored) {
+                        Some((last_seq, ProjectionStore::list_pending_attention(tx)?))
+                    } else {
+                        None
+                    };
+                    Ok((stored, lanes, attention))
+                },
+            )?;
             if let Some(last) = res.0.last() {
                 self.latest_seq.fetch_max(last.seq, Ordering::Release);
             }
@@ -436,6 +491,10 @@ impl EventSink {
 
         if !stored_events.is_empty() {
             self.hub.publish_events(&stored_events);
+        }
+        if let Some((seq, items)) = attention_update {
+            self.hub
+                .publish_shell(ShellStreamMessage::AttentionUpdated { seq, items });
         }
         for lane in lanes_to_wake {
             self.hub.notify_lane(lane);
@@ -517,4 +576,31 @@ fn append_and_apply(
         stored.push(saved);
     }
     Ok((stored, last_seq))
+}
+
+fn events_may_change_attention(events: &[StoredEvent]) -> bool {
+    events.iter().any(|ev| {
+        matches!(
+            &ev.event,
+            OrchestrationEvent::RuntimeRequestUpdated { .. }
+                | OrchestrationEvent::TopicCreated { .. }
+                | OrchestrationEvent::TopicUpdated { .. }
+                | OrchestrationEvent::DelegatedTaskUpdated { .. }
+                | OrchestrationEvent::ProjectDeleted { .. }
+                | OrchestrationEvent::ThreadDeleted { .. }
+                | OrchestrationEvent::ThreadUpdated { .. }
+                | OrchestrationEvent::TurnItemUpserted {
+                    item: cgear_contracts::TurnItem::SecretRequest { .. }
+                }
+                | OrchestrationEvent::RunUpdated {
+                    run: cgear_contracts::RunRecord {
+                        status: cgear_contracts::RunStatus::Completed
+                            | cgear_contracts::RunStatus::Failed
+                            | cgear_contracts::RunStatus::Interrupted
+                            | cgear_contracts::RunStatus::Cancelled,
+                        ..
+                    }
+                }
+        )
+    })
 }

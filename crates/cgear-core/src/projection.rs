@@ -173,6 +173,7 @@ pub struct ShellSnapshotData {
     pub projects: Vec<ProjectShell>,
     pub threads: Vec<ThreadShell>,
     pub topics: Vec<TopicShell>,
+    pub pending_attention: Vec<cgear_contracts::PendingAttentionItem>,
 }
 
 /// Stateless SQLite projection reader and writer.
@@ -325,12 +326,281 @@ impl ProjectionStore {
         let projects = Self::list_projects(conn, false)?;
         let threads = Self::list_threads(conn, true)?;
         let topics = Self::list_topics(conn, true)?;
+        let pending_attention = Self::list_pending_attention(conn)?;
         Ok(ShellSnapshotData {
             seq,
             projects,
             threads,
             topics,
+            pending_attention,
         })
+    }
+
+    /// Aggregates all actionable human-attention items across the environment:
+    /// pending runtime requests, pending secret requests (metadata only, zero secret values),
+    /// paused active Topics, and interrupted Lead summaries.
+    pub fn list_pending_attention(
+        conn: &Connection,
+    ) -> Result<Vec<cgear_contracts::PendingAttentionItem>> {
+        use cgear_contracts::{AttentionRequestKind, PendingAttentionItem};
+
+        // Build fast lookup maps for topic ownership and thread titles.
+        let mut topic_by_lead: std::collections::HashMap<String, TopicId> =
+            std::collections::HashMap::new();
+        let mut archived_topic_ids: std::collections::HashSet<TopicId> =
+            std::collections::HashSet::new();
+        let mut paused_topics: Vec<(TopicId, ThreadId, String, String)> = Vec::new();
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, lead_thread_id, title, status, automation_paused, updated_at
+                 FROM topics",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)? != 0,
+                    row.get::<_, String>(5)?,
+                ))
+            })?;
+            for row in rows {
+                let (tid_str, lead_str, title, status, paused, updated_at) = row?;
+                let tid = TopicId::new(tid_str);
+                topic_by_lead.insert(lead_str.clone(), tid.clone());
+                if status == "archived" {
+                    archived_topic_ids.insert(tid);
+                } else if status == "active" && paused {
+                    paused_topics.push((tid, ThreadId::new(lead_str), title, updated_at));
+                }
+            }
+        }
+
+        let mut thread_meta: std::collections::HashMap<String, (String, Option<String>, Option<String>)> =
+            std::collections::HashMap::new();
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, title, parent_thread_id, attached_topic_id FROM threads WHERE archived_at IS NULL",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, title, parent, attached_topic_id) = row?;
+                thread_meta.insert(id, (title, parent, attached_topic_id));
+            }
+        }
+
+        let resolve_topic_id = |thread_id: &str| -> Option<TopicId> {
+            if let Some(tid) = topic_by_lead.get(thread_id) {
+                return Some(tid.clone());
+            }
+            if let Some((_, parent, attached)) = thread_meta.get(thread_id) {
+                if let Some(tid) = attached {
+                    return Some(TopicId::new(tid.clone()));
+                }
+                if let Some(parent) = parent {
+                    return topic_by_lead.get(parent).cloned();
+                }
+            }
+            None
+        };
+
+        let mut items: Vec<PendingAttentionItem> = Vec::new();
+
+        // 1. Pending runtime requests.
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT r.id,
+                        r.thread_id,
+                        r.kind,
+                        json_extract(r.payload_json, '$.prompt'),
+                        json_extract(r.payload_json, '$.reason'),
+                        json_extract(r.payload_json, '$.toolName'),
+                        r.created_at
+                 FROM runtime_requests r
+                 JOIN threads t ON t.id = r.thread_id
+                 WHERE r.status = 'pending' AND t.archived_at IS NULL
+                 ORDER BY r.created_at ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, String>(6)?,
+                ))
+            })?;
+            for row in rows {
+                let (req_id, thread_id, kind_raw, prompt, reason, tool_name, created_at) = row?;
+                let request_kind = match kind_raw.as_str() {
+                    "command" => AttentionRequestKind::Command,
+                    "file-change" | "file_change" => AttentionRequestKind::FileChange,
+                    "file-read" | "file_read" => AttentionRequestKind::FileRead,
+                    "permission" => AttentionRequestKind::Permission,
+                    "mcp-elicitation" | "mcp_elicitation" => AttentionRequestKind::McpElicitation,
+                    _ => AttentionRequestKind::UserInput,
+                };
+                let title = tool_name
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| thread_meta.get(&thread_id).map(|(t, _, _)| t.clone()))
+                    .unwrap_or_else(|| "Pending approval".to_owned());
+                let summary = prompt
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| reason.filter(|s| !s.trim().is_empty()));
+                let topic_id = resolve_topic_id(&thread_id);
+                if topic_id
+                    .as_ref()
+                    .is_some_and(|tid| archived_topic_ids.contains(tid))
+                {
+                    continue;
+                }
+                items.push(PendingAttentionItem {
+                    topic_id,
+                    thread_id: ThreadId::new(thread_id),
+                    request_kind,
+                    request_id: req_id,
+                    title,
+                    summary,
+                    created_at: IsoDateTime::new(created_at),
+                });
+            }
+        }
+
+        // 2. Pending secret requests (metadata only — never contains plaintext secret values).
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT i.thread_id,
+                        json_extract(i.payload_json, '$.requestId'),
+                        json_extract(i.payload_json, '$.label'),
+                        json_extract(i.payload_json, '$.reason'),
+                        i.created_at
+                 FROM turn_items i
+                 JOIN threads t ON t.id = i.thread_id
+                 WHERE i.item_type = 'secret_request'
+                   AND json_extract(i.payload_json, '$.status') = 'pending'
+                   AND t.archived_at IS NULL
+                 ORDER BY i.created_at ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })?;
+            for row in rows {
+                let (thread_id, req_id, label, reason, created_at) = row?;
+                let Some(request_id) = req_id.filter(|s| !s.trim().is_empty()) else {
+                    continue;
+                };
+                let topic_id = resolve_topic_id(&thread_id);
+                if topic_id
+                    .as_ref()
+                    .is_some_and(|tid| archived_topic_ids.contains(tid))
+                {
+                    continue;
+                }
+                items.push(PendingAttentionItem {
+                    topic_id,
+                    thread_id: ThreadId::new(thread_id),
+                    request_kind: AttentionRequestKind::SecretRequest,
+                    request_id,
+                    title: label
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "Secret requested".to_owned()),
+                    summary: reason.filter(|s| !s.trim().is_empty()),
+                    created_at: IsoDateTime::new(created_at),
+                });
+            }
+        }
+
+        // 3. Paused active Topics.
+        for (topic_id, lead_thread_id, title, updated_at) in paused_topics {
+            items.push(PendingAttentionItem {
+                thread_id: lead_thread_id,
+                topic_id: Some(topic_id.clone()),
+                request_kind: AttentionRequestKind::AutomationPaused,
+                request_id: format!("topic-paused:{topic_id}"),
+                title: format!("Topic paused: {title}"),
+                summary: Some(
+                    "Automatic wakeups are paused; resume automation when ready.".to_owned(),
+                ),
+                created_at: IsoDateTime::new(updated_at),
+            });
+        }
+
+        // 4. Interrupted Lead summaries (terminal child task whose observing Lead run ended
+        //    abnormally — including after Lead already read/acknowledged the result — and has not
+        //    yet been superseded by a subsequent completed Lead run).
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT dt.task_id, dt.parent_thread_id, dt.title, dt.updated_at
+                 FROM delegated_tasks dt
+                 JOIN runs r ON r.id = dt.observed_by_parent_run_id
+                 JOIN threads t ON t.id = dt.parent_thread_id
+                 WHERE dt.status IN ('completed', 'failed')
+                   AND dt.notification_disposed_at IS NULL
+                   AND t.archived_at IS NULL
+                   AND r.status IN ('failed', 'interrupted', 'cancelled')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM runs r2
+                       WHERE r2.thread_id = dt.parent_thread_id
+                         AND r2.ordinal > r.ordinal
+                         AND r2.status = 'completed'
+                   )
+                 ORDER BY dt.updated_at ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (task_id, parent_thread_id, title, updated_at) = row?;
+                let topic_id = resolve_topic_id(&parent_thread_id);
+                if topic_id
+                    .as_ref()
+                    .is_some_and(|tid| archived_topic_ids.contains(tid))
+                {
+                    continue;
+                }
+                items.push(PendingAttentionItem {
+                    topic_id,
+                    thread_id: ThreadId::new(parent_thread_id),
+                    request_kind: AttentionRequestKind::SummaryInterrupted,
+                    request_id: task_id,
+                    title: format!("Summary interrupted: {title}"),
+                    summary: Some(
+                        "Worker finished, but the Lead summary run ended abnormally.".to_owned(),
+                    ),
+                    created_at: IsoDateTime::new(updated_at),
+                });
+            }
+        }
+
+        items.sort_by(|a, b| {
+            a.created_at
+                .as_str()
+                .cmp(b.created_at.as_str())
+                .then_with(|| a.thread_id.as_str().cmp(b.thread_id.as_str()))
+                .then_with(|| a.request_id.cmp(&b.request_id))
+        });
+        Ok(items)
     }
 
     pub fn list_projects(conn: &Connection, include_archived: bool) -> Result<Vec<ProjectShell>> {
@@ -3064,6 +3334,18 @@ impl ProjectionStore {
         effect: &OutboxEffect,
         now: &IsoDateTime,
     ) -> Result<()> {
+        Self::enqueue_outbox_effect_at(tx, effect_id, command_id, thread_id, effect, now, now)
+    }
+
+    pub fn enqueue_outbox_effect_at(
+        tx: &Transaction<'_>,
+        effect_id: &str,
+        command_id: &CommandId,
+        thread_id: &ThreadId,
+        effect: &OutboxEffect,
+        available_at: &IsoDateTime,
+        now: &IsoDateTime,
+    ) -> Result<()> {
         let lane = enum_to_str(&effect.lane())?;
         let effect_type = outbox_effect_type(effect);
         let payload_json = serde_json::to_string(effect)?;
@@ -3072,7 +3354,7 @@ impl ProjectionStore {
             "INSERT INTO effect_outbox (
                 effect_id, command_id, thread_id, lane, effect_type, payload_json,
                 status, attempt_count, available_at, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', 0, ?7, ?7, ?7)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', 0, ?7, ?8, ?8)",
             params![
                 effect_id,
                 command_id.as_str(),
@@ -3080,6 +3362,7 @@ impl ProjectionStore {
                 lane,
                 effect_type,
                 payload_json,
+                available_at.as_str(),
                 now.as_str(),
             ],
         )?;
