@@ -114,6 +114,7 @@ async fn seed_source_thread(orch: &Orchestrator) -> (ProjectId, ThreadId, RunId,
                         fresh_context: false,
                         output_schema: None,
                         structured_output: None,
+                        delegation_grant: None,
                     }
                 };
                 ProjectionStore::upsert_run(tx, &make_run(&run1, 1, RunStatus::Completed, &t1))?;

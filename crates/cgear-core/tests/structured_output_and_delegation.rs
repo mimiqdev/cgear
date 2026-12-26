@@ -120,6 +120,7 @@ async fn seed_active_provider_session(orch: &Orchestrator, thread_id: &ThreadId)
             &cgear_core::ProviderSessionRecord {
                 session_id: session_id.clone(),
                 thread_id: thread_id.clone(),
+                session_epoch: 1,
                 provider_instance_id: ProviderInstanceId::new("mock"),
                 driver: ProviderDriverKind::Pi,
                 native_thread_id: Some("native-test".to_owned()),

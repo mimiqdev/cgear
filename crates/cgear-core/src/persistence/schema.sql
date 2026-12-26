@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS projects (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
     workspace_root TEXT NOT NULL,
+    project_kind TEXT NOT NULL DEFAULT 'user' CHECK (project_kind IN ('user', 'topic_scratch')),
     default_model_selection_json TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -59,8 +60,15 @@ CREATE TABLE IF NOT EXISTS threads (
     tags_json TEXT NOT NULL DEFAULT '[]',
     group_json TEXT,
     side_chat INTEGER NOT NULL DEFAULT 0,
-    side_chat_context_thread_id TEXT
+    side_chat_context_thread_id TEXT,
+    session_epoch INTEGER NOT NULL DEFAULT 1,
+    attached_topic_id TEXT REFERENCES topics(id) ON DELETE SET NULL,
+    context_policy TEXT NOT NULL DEFAULT 'normal' CHECK (context_policy IN ('normal', 'blind')),
+    lead_status_cascade_json TEXT
 );
+
+CREATE INDEX IF NOT EXISTS idx_threads_attached_topic
+    ON threads(attached_topic_id) WHERE attached_topic_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS thread_settlements (
     thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
@@ -132,6 +140,7 @@ CREATE TABLE IF NOT EXISTS runs (
     output_schema_json TEXT,
     structured_output_json TEXT,
     fresh_context INTEGER NOT NULL DEFAULT 0,
+    delegation_grant_json TEXT,
     UNIQUE (thread_id, ordinal)
 );
 
@@ -171,6 +180,16 @@ CREATE INDEX IF NOT EXISTS idx_turn_items_type_thread_ordinal
 
 CREATE INDEX IF NOT EXISTS idx_turn_items_thread_type_ordinal
     ON turn_items(thread_id, item_type, ordinal DESC);
+
+CREATE INDEX IF NOT EXISTS idx_turn_items_compaction_note
+    ON turn_items(thread_id, item_type, substr(json_extract(payload_json, '$.message'), 1, 17), ordinal DESC)
+    WHERE item_type = 'system_note'
+      AND substr(json_extract(payload_json, '$.message'), 1, 17) = 'Context compacted';
+
+CREATE INDEX IF NOT EXISTS idx_turn_items_merge_fork_note
+    ON turn_items(thread_id, item_type, substr(json_extract(payload_json, '$.message'), 1, 12), ordinal DESC)
+    WHERE item_type = 'system_note'
+      AND substr(json_extract(payload_json, '$.message'), 1, 12) = 'Merged fork ';
 
 CREATE TABLE IF NOT EXISTS runtime_requests (
     id TEXT PRIMARY KEY,
@@ -231,6 +250,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_delegated_tasks_client_request
 CREATE INDEX IF NOT EXISTS idx_delegated_tasks_parent
     ON delegated_tasks(parent_thread_id, created_at ASC);
 
+CREATE INDEX IF NOT EXISTS idx_delegated_tasks_parent_active
+    ON delegated_tasks(parent_thread_id)
+    WHERE status IN ('queued', 'running')
+       OR work_state IN ('working', 'waiting_for_children', 'result_available');
+
 CREATE INDEX IF NOT EXISTS idx_delegated_tasks_child
     ON delegated_tasks(child_thread_id);
 
@@ -251,7 +275,7 @@ CREATE INDEX IF NOT EXISTS idx_notification_mailbox_pending
 CREATE TABLE IF NOT EXISTS events (
     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
     event_id TEXT NOT NULL UNIQUE,
-    aggregate_kind TEXT NOT NULL CHECK (aggregate_kind IN ('project', 'thread')),
+    aggregate_kind TEXT NOT NULL CHECK (aggregate_kind IN ('project', 'thread', 'topic')),
     stream_id TEXT NOT NULL,
     stream_version INTEGER NOT NULL,
     event_type TEXT NOT NULL,
@@ -270,7 +294,7 @@ CREATE INDEX IF NOT EXISTS idx_events_command_id
 
 CREATE TABLE IF NOT EXISTS command_receipts (
     command_id TEXT PRIMARY KEY,
-    aggregate_kind TEXT NOT NULL CHECK (aggregate_kind IN ('project', 'thread')),
+    aggregate_kind TEXT NOT NULL CHECK (aggregate_kind IN ('project', 'thread', 'topic')),
     aggregate_id TEXT NOT NULL,
     command_type TEXT NOT NULL,
     accepted_at TEXT NOT NULL,
@@ -306,9 +330,14 @@ CREATE INDEX IF NOT EXISTS idx_effect_outbox_claim
 CREATE INDEX IF NOT EXISTS idx_effect_outbox_command
     ON effect_outbox(command_id, effect_id);
 
+CREATE INDEX IF NOT EXISTS idx_effect_outbox_start_turn_run
+    ON effect_outbox(thread_id, json_extract(payload_json, '$.runId'))
+    WHERE effect_type = 'startTurn' AND status = 'succeeded';
+
 CREATE TABLE IF NOT EXISTS provider_sessions (
     session_id TEXT PRIMARY KEY,
     thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    session_epoch INTEGER NOT NULL DEFAULT 1,
     provider_instance_id TEXT NOT NULL,
     driver TEXT NOT NULL,
     native_thread_id TEXT,
@@ -324,6 +353,150 @@ CREATE TABLE IF NOT EXISTS provider_sessions (
 
 CREATE INDEX IF NOT EXISTS idx_provider_sessions_thread
     ON provider_sessions(thread_id, status);
+
+CREATE INDEX IF NOT EXISTS idx_provider_sessions_thread_epoch
+    ON provider_sessions(thread_id, session_epoch, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS topics (
+    id TEXT PRIMARY KEY NOT NULL,
+    slug TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    brief_md TEXT NOT NULL DEFAULT '',
+    brief_revision INTEGER NOT NULL DEFAULT 1,
+    lead_thread_id TEXT NOT NULL UNIQUE REFERENCES threads(id) ON DELETE RESTRICT,
+    scratch_project_id TEXT NOT NULL UNIQUE REFERENCES projects(id) ON DELETE RESTRICT,
+    strict_enforcement INTEGER NOT NULL DEFAULT 0 CHECK (strict_enforcement IN (0, 1)),
+    worker_runtime_ceiling TEXT NOT NULL DEFAULT 'full-access'
+        CHECK (worker_runtime_ceiling IN ('approval-required', 'auto-accept-edits', 'auto', 'full-access')),
+    automation_paused INTEGER NOT NULL DEFAULT 0 CHECK (automation_paused IN (0, 1)),
+    max_auto_turns_per_human_turn INTEGER NOT NULL DEFAULT 15 CHECK (max_auto_turns_per_human_turn >= 0),
+    default_model_selection_json TEXT,
+    status TEXT NOT NULL DEFAULT 'active'
+        CHECK (status IN ('active', 'done', 'archived')),
+    revision INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    archived_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS topic_projects (
+    topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+    is_primary INTEGER NOT NULL DEFAULT 0 CHECK (is_primary IN (0, 1)),
+    note TEXT NOT NULL DEFAULT '',
+    added_at TEXT NOT NULL,
+    PRIMARY KEY (topic_id, project_id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_topic_projects_single_primary
+    ON topic_projects(topic_id) WHERE is_primary = 1;
+
+CREATE INDEX IF NOT EXISTS idx_topic_projects_project
+    ON topic_projects(project_id);
+
+CREATE TABLE IF NOT EXISTS topic_memory_entries (
+    id TEXT PRIMARY KEY NOT NULL,
+    topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    slug TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('decision', 'constraint', 'fact', 'open_question')),
+    content TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'superseded')),
+    locked INTEGER NOT NULL DEFAULT 0 CHECK (locked IN (0, 1)),
+    author TEXT NOT NULL CHECK (author IN ('user', 'lead')),
+    revision INTEGER NOT NULL DEFAULT 1,
+    source_anchors_json TEXT NOT NULL DEFAULT '[]',
+    event_date TEXT,
+    review_after TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (topic_id, slug)
+);
+
+CREATE INDEX IF NOT EXISTS idx_topic_memory_topic_status
+    ON topic_memory_entries(topic_id, status, kind);
+
+CREATE TABLE IF NOT EXISTS topic_memory_history (
+    id TEXT PRIMARY KEY NOT NULL,
+    entry_id TEXT NOT NULL REFERENCES topic_memory_entries(id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL,
+    topic_revision INTEGER NOT NULL,
+    action TEXT NOT NULL CHECK (action IN ('create', 'update', 'supersede', 'restore')),
+    snapshot_json TEXT NOT NULL,
+    author TEXT NOT NULL CHECK (author IN ('user', 'lead')),
+    created_at TEXT NOT NULL,
+    UNIQUE (entry_id, revision)
+);
+
+CREATE INDEX IF NOT EXISTS idx_topic_memory_history_topic_rev
+    ON topic_memory_history(topic_revision);
+
+CREATE TRIGGER IF NOT EXISTS trg_topics_scratch_kind_insert
+BEFORE INSERT ON topics
+WHEN NEW.scratch_project_id IS NOT NULL
+ AND (SELECT project_kind FROM projects WHERE id = NEW.scratch_project_id) != 'topic_scratch'
+BEGIN
+    SELECT RAISE(ABORT, 'scratch_project_id must reference a topic_scratch project');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_topics_scratch_kind_update
+BEFORE UPDATE OF scratch_project_id ON topics
+WHEN NEW.scratch_project_id IS NOT NULL
+ AND (SELECT project_kind FROM projects WHERE id = NEW.scratch_project_id) != 'topic_scratch'
+BEGIN
+    SELECT RAISE(ABORT, 'scratch_project_id must reference a topic_scratch project');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_topic_projects_user_only_insert
+BEFORE INSERT ON topic_projects
+WHEN (SELECT project_kind FROM projects WHERE id = NEW.project_id) != 'user'
+BEGIN
+    SELECT RAISE(ABORT, 'topic_projects cannot bind a topic_scratch project');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_topic_projects_user_only_update
+BEFORE UPDATE OF project_id ON topic_projects
+WHEN (SELECT project_kind FROM projects WHERE id = NEW.project_id) != 'user'
+BEGIN
+    SELECT RAISE(ABORT, 'topic_projects cannot bind a topic_scratch project');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_threads_no_attach_lead_update
+BEFORE UPDATE OF attached_topic_id ON threads
+WHEN NEW.attached_topic_id IS NOT NULL
+ AND EXISTS (SELECT 1 FROM topics WHERE lead_thread_id = NEW.id)
+BEGIN
+    SELECT RAISE(ABORT, 'lead thread cannot be attached to another topic');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_topics_lead_not_attached_insert
+BEFORE INSERT ON topics
+WHEN (SELECT attached_topic_id FROM threads WHERE id = NEW.lead_thread_id) IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'attached thread cannot become a topic lead');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_topics_lead_not_attached_update
+BEFORE UPDATE OF lead_thread_id ON topics
+WHEN (SELECT attached_topic_id FROM threads WHERE id = NEW.lead_thread_id) IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'attached thread cannot become a topic lead');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_projects_scratch_kind_immutable_update
+BEFORE UPDATE OF project_kind ON projects
+WHEN OLD.project_kind = 'topic_scratch'
+ AND NEW.project_kind != 'topic_scratch'
+ AND EXISTS (SELECT 1 FROM topics WHERE scratch_project_id = OLD.id)
+BEGIN
+    SELECT RAISE(ABORT, 'cannot change project_kind of an active topic scratch project');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_topics_forbid_delete_active
+BEFORE DELETE ON topics
+WHEN OLD.status != 'archived'
+BEGIN
+    SELECT RAISE(ABORT, 'archive topic before deletion');
+END;
 
 CREATE TABLE IF NOT EXISTS pairing_links (
     id TEXT PRIMARY KEY,

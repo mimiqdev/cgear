@@ -1,0 +1,610 @@
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use cgear_contracts::{
+    Actor, AuthScope, CommandId, CommandReceiptStatus, CreationSource, EnvironmentDescriptor,
+    InteractionMode, ModelSelection, OrchestrationCommand, PairingExchangeRequest, ProjectId,
+    ProviderInstanceId, RunId, RuntimeMode, ThreadId, TopicDetail, TopicId, TopicMemoryAuthor,
+    TopicMemoryHistoryRecord, TopicMemoryKind, TopicProjectLinkInput, TopicShell,
+};
+use cgear_core::{Database, McpSessionFactory, Orchestrator, OrchestratorConfig, ProviderRegistry};
+use cgear_server::{AppState, build_router, create_invite, exchange_invite};
+use serde_json::json;
+use tower::ServiceExt;
+
+struct TestTempDir(std::path::PathBuf);
+
+impl TestTempDir {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "cgear-topic-http-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn test_model() -> ModelSelection {
+    ModelSelection {
+        instance_id: ProviderInstanceId::new("pi"),
+        model: "test-model".to_owned(),
+        options: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn topic_http_endpoints_and_scratch_direct_access_guards() {
+    let tmp = TestTempDir::new();
+    let db = Database::open_in_memory().expect("db");
+    let orchestrator = Orchestrator::new(db, OrchestratorConfig::default());
+    orchestrator.set_topic_scratch_root(tmp.path().join("topic-scratch"));
+    let registry = ProviderRegistry::new();
+    let pi = cgear_provider_pi::PiAdapterConfig::new(ProviderInstanceId::new("pi"))
+        .with_binary_path("/bin/false".to_owned());
+    registry.register(
+        std::sync::Arc::new(cgear_provider_pi::PiProviderAdapter::new(pi)),
+        "Pi",
+        true,
+    );
+    let state = AppState::new(
+        orchestrator.clone(),
+        registry,
+        "127.0.0.1:0".parse().unwrap(),
+    );
+    let app = build_router(state.clone());
+
+    let meta = orchestrator.get_or_init_environment_meta().unwrap();
+    let env_desc = EnvironmentDescriptor {
+        environment_id: meta.environment_id,
+        name: meta.display_name,
+        version: state.version.clone(),
+        protocol_version: cgear_contracts::PROTOCOL_VERSION,
+        listen_addr: state.listen_addr.clone(),
+        requires_pairing: true,
+        server_public_key: None,
+        providers: vec![],
+    };
+    let token = {
+        let mut db = state.orchestrator.db().lock().expect("db lock");
+        let invite = create_invite(
+            &mut db,
+            Some("test-client".to_owned()),
+            vec![
+                AuthScope::OrchestrationRead,
+                AuthScope::OrchestrationOperate,
+            ],
+            RuntimeMode::FullAccess,
+            300,
+        )
+        .expect("invite");
+        exchange_invite(
+            &mut db,
+            &PairingExchangeRequest {
+                code: invite.code,
+                device_label: "test-device".to_owned(),
+                device_os: None,
+                device_type: None,
+            },
+            env_desc,
+        )
+        .expect("exchange")
+        .access_token
+    };
+
+    // Create a normal user project and a Topic bound to it.
+    let user_proj = ProjectId::new("proj_http_user");
+    let user_repo_dir = tmp.path().join("user-repo");
+    std::fs::create_dir_all(&user_repo_dir).unwrap();
+    let p_receipt = orchestrator
+        .dispatch(OrchestrationCommand::ProjectCreate {
+            command_id: CommandId::generate(),
+            project_id: user_proj.clone(),
+            title: "HTTP User Repo".to_owned(),
+            workspace_root: user_repo_dir.to_string_lossy().into_owned(),
+            default_model_selection: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(p_receipt.status, CommandReceiptStatus::Accepted);
+
+    let topic_id = TopicId::new("topic_http_1");
+    let lead_thread_id = ThreadId::new("thread_lead_http_1");
+    let scratch_project_id = ProjectId::new("proj_scratch_http_1");
+    let t_receipt = orchestrator
+        .dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            slug: "http-topic".to_owned(),
+            title: "HTTP Topic".to_owned(),
+            brief_md: "Brief body".to_owned(),
+            lead_thread_id: lead_thread_id.clone(),
+            scratch_project_id: scratch_project_id.clone(),
+            provider_instance_id: ProviderInstanceId::new("pi"),
+            model_selection: test_model(),
+            strict_enforcement: false,
+            worker_runtime_ceiling: None,
+            max_auto_turns_per_human_turn: None,
+            projects: vec![TopicProjectLinkInput {
+                project_id: user_proj.clone(),
+                is_primary: true,
+                note: String::new(),
+            }],
+        })
+        .await
+        .unwrap();
+    assert_eq!(t_receipt.status, CommandReceiptStatus::Accepted);
+
+    let m_receipt = orchestrator
+        .dispatch(OrchestrationCommand::TopicMemoryUpsert {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            slug: "api-style".to_owned(),
+            kind: TopicMemoryKind::Decision,
+            content: "Use REST for reads".to_owned(),
+            author: TopicMemoryAuthor::User,
+            locked: Some(false),
+            expected_revision: None,
+            source_anchors: Vec::new(),
+            event_date: None,
+            review_after: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(m_receipt.status, CommandReceiptStatus::Accepted);
+
+    // 1. GET /api/projects hides topic_scratch.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/projects")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let projects: Vec<cgear_contracts::ProjectShell> = serde_json::from_slice(&body).unwrap();
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].id, user_proj);
+
+    // 2. GET /api/projects/{scratch_id}/folders is forbidden.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/projects/{scratch_project_id}/folders/scan"))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 3. GET /api/topics returns the created topic.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/topics")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let topics: Vec<TopicShell> = serde_json::from_slice(&body).unwrap();
+    assert_eq!(topics.len(), 1);
+    assert_eq!(topics[0].id, topic_id);
+
+    // 4. GET /api/topics/{id} returns TopicDetail with memory entries.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/topics/{topic_id}"))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let detail: TopicDetail = serde_json::from_slice(&body).unwrap();
+    assert_eq!(detail.memory_entries.len(), 1);
+    let entry_id = detail.memory_entries[0].id.clone();
+
+    // 5. GET /api/topics/{id}/memory/{entry_id}/history returns full snapshots.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/topics/{topic_id}/memory/{entry_id}/history"))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let history: Vec<TopicMemoryHistoryRecord> = serde_json::from_slice(&body).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].snapshot.slug, "api-style");
+
+    // 6. MCP cgear_project_read on scratch_project_id:
+    //    - Allowed for owning Topic's Lead thread
+    //    - Forbidden for an unrelated thread
+    let unrelated_thread_id = ThreadId::new("thread_unrelated_1");
+    let ut_receipt = orchestrator
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: unrelated_thread_id.clone(),
+            project_id: user_proj.clone(),
+            title: "Unrelated".to_owned(),
+            model_selection: test_model(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: None,
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: None,
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(ut_receipt.status, CommandReceiptStatus::Accepted);
+
+    // Start an active run on both threads so MCP session tokens validate.
+    let lead_run_id = RunId::generate();
+    let r_lead = orchestrator
+        .dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: lead_thread_id.clone(),
+            run_id: lead_run_id.clone(),
+            text: "hi lead".to_owned(),
+            attachments: Vec::new(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            model_selection: None,
+            sender_thread_id: None,
+            queue_if_running: false,
+            restart_active: false,
+            fresh_context: false,
+            output_schema: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(r_lead.status, CommandReceiptStatus::Accepted, "r_lead={r_lead:?}");
+
+    let other_run_id = RunId::generate();
+    let r_other = orchestrator
+        .dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: unrelated_thread_id.clone(),
+            run_id: other_run_id.clone(),
+            text: "hi other".to_owned(),
+            attachments: Vec::new(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            model_selection: None,
+            sender_thread_id: None,
+            queue_if_running: false,
+            restart_active: false,
+            fresh_context: false,
+            output_schema: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(r_other.status, CommandReceiptStatus::Accepted);
+
+    let lead_inj = state
+        .mcp_registry
+        .prepare_run(&lead_thread_id, &lead_run_id)
+        .await
+        .unwrap();
+    let other_inj = state
+        .mcp_registry
+        .prepare_run(&unrelated_thread_id, &other_run_id)
+        .await
+        .unwrap();
+    let lead_token = lead_inj
+        .env
+        .get(cgear_provider_pi::mcp_extension::CGEAR_MCP_BEARER_TOKEN_ENV)
+        .expect("lead mcp token")
+        .clone();
+    let other_token = other_inj
+        .env
+        .get(cgear_provider_pi::mcp_extension::CGEAR_MCP_BEARER_TOKEN_ENV)
+        .expect("other mcp token")
+        .clone();
+
+    let mcp_call = |bearer: &str, project_id: &ProjectId| {
+        let req_body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "cgear_project_read",
+                "arguments": { "projectId": project_id.as_str() }
+            }
+        });
+        Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("authorization", format!("Bearer {bearer}"))
+            .header("content-type", "application/json")
+            .body(Body::from(req_body.to_string()))
+            .unwrap()
+    };
+
+    let lead_resp = app
+        .clone()
+        .oneshot(mcp_call(&lead_token, &scratch_project_id))
+        .await
+        .unwrap();
+    assert_eq!(lead_resp.status(), StatusCode::OK);
+    let lead_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(lead_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        lead_json["result"]["isError"].is_null()
+            || lead_json["result"]["isError"] == json!(false),
+        "expected lead to read own scratch project, got {lead_json}"
+    );
+
+    let other_resp = app
+        .clone()
+        .oneshot(mcp_call(&other_token, &scratch_project_id))
+        .await
+        .unwrap();
+    assert_eq!(other_resp.status(), StatusCode::OK);
+    let other_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(other_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        other_json["result"]["isError"],
+        json!(true),
+        "expected unrelated thread to be forbidden from reading scratch project, got {other_json}"
+    );
+
+    // 7. POST /api/threads/{lead_thread_id}/create-project MUST be forbidden (cannot re-register scratch as user project).
+    let create_proj_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/threads/{lead_thread_id}/create-project"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from("{\"cols\":80,\"rows\":24}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_proj_resp.status(), StatusCode::FORBIDDEN);
+
+    // 8. MCP create_threads targeting scratch_project_id MUST be forbidden.
+    let launch_body = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "create_threads",
+            "arguments": {
+                "projectId": scratch_project_id.as_str(),
+                "threads": [{ "title": "Sneaky", "prompt": "hi" }]
+            }
+        }
+    });
+    let launch_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("authorization", format!("Bearer {other_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(launch_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(launch_resp.status(), StatusCode::OK);
+    let launch_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(launch_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        launch_json["result"]["isError"],
+        json!(true),
+        "expected MCP create_threads on scratch project to fail, got {launch_json}"
+    );
+
+    // 9. Global inbox endpoints MUST reject topic_scratch projectId with 403 Forbidden.
+    for uri in [
+        format!("/api/issues?projectId={scratch_project_id}"),
+        format!("/api/pull-requests?projectId={scratch_project_id}"),
+    ] {
+        let inbox_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&uri)
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(inbox_resp.status(), StatusCode::FORBIDDEN, "uri={uri}");
+    }
+
+    // 10. Thread file endpoints on Lead Thread AND absolute-path reads into topic-scratch MUST be 403 Forbidden.
+    let lead_files_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/threads/{lead_thread_id}/files"))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lead_files_resp.status(), StatusCode::FORBIDDEN);
+
+    let scratch_root = orchestrator
+        .get_project_shell(&scratch_project_id)
+        .unwrap()
+        .unwrap()
+        .workspace_root;
+    let secret_scratch_file = std::path::Path::new(&scratch_root).join("private.txt");
+    std::fs::write(&secret_scratch_file, "private scratch content").unwrap();
+    let abs_read_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/threads/{unrelated_thread_id}/files/read?path={}",
+                    secret_scratch_file.to_string_lossy()
+                ))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(abs_read_resp.status(), StatusCode::FORBIDDEN);
+
+    // 11. GET /api/fs/browse on topic-scratch root and POST /api/threads/{lead}/terminals MUST be 403 Forbidden.
+    let browse_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/fs/browse?path={}",
+                    tmp.path().join("topic-scratch").to_string_lossy()
+                ))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(browse_resp.status(), StatusCode::FORBIDDEN);
+
+    let term_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/threads/{lead_thread_id}/terminals"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from("{\"cols\":80,\"rows\":24}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(term_resp.status(), StatusCode::FORBIDDEN);
+
+    // 12. MCP cgear_project_create with createWorkspaceRootIfMissing=true inside scratch MUST fail WITHOUT creating the directory.
+    let sneaky_dir = std::path::Path::new(&scratch_root).join("sneaky-subdir");
+    let create_body = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "cgear_project_create",
+            "arguments": {
+                "title": "Sneaky",
+                "workspaceRoot": sneaky_dir.to_string_lossy(),
+                "createWorkspaceRootIfMissing": true
+            }
+        }
+    });
+    let mcp_create_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("authorization", format!("Bearer {other_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(create_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mcp_create_resp.status(), StatusCode::OK);
+    let mcp_create_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(mcp_create_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(mcp_create_json["result"]["isError"], json!(true));
+    assert!(!sneaky_dir.exists(), "rejected cgear_project_create must not leave directory on disk");
+
+    // 13. HTTP POST /api/projects/clone into scratch MUST return 403 Forbidden without cloning.
+    let clone_target = std::path::Path::new(&scratch_root).join("cloned-repo");
+    let clone_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/projects/clone")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "url": "https://github.com/example/repo.git",
+                        "destinationDir": clone_target.to_string_lossy()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(clone_resp.status(), StatusCode::FORBIDDEN);
+    assert!(!clone_target.exists(), "rejected clone must not write into scratch");
+}

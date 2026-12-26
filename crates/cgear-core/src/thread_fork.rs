@@ -124,6 +124,7 @@ fn clone_run_for_fork(source: &RunRecord, new_thread_id: &ThreadId) -> RunRecord
         fresh_context: source.fresh_context,
         output_schema: source.output_schema.clone(),
         structured_output: source.structured_output.clone(),
+        delegation_grant: None,
     }
 }
 
@@ -376,6 +377,9 @@ pub fn plan_thread_fork(input: ThreadForkPlanInput<'_>) -> Result<ThreadForkPlan
         limit_recovery: None,
         issues: Vec::new(),
         pull_requests: Vec::new(),
+        session_epoch: 1,
+        attached_topic_id: None,
+        context_policy: cgear_contracts::ThreadContextPolicy::Normal,
     };
 
     Ok(ThreadForkPlan {

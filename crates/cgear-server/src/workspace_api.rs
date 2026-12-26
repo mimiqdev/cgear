@@ -249,14 +249,6 @@ pub(crate) fn resolve_thread_workspace_root(
     let thread = ProjectionStore::get_thread_shell(conn, thread_id)
         .map_err(|err| ApiError::internal(err.to_string()))?
         .ok_or_else(|| ApiError::not_found(format!("Thread {thread_id} not found.")))?;
-    if let Some(root) = thread
-        .workspace
-        .as_ref()
-        .map(|ws| ws.root_path.trim())
-        .filter(|root| !root.is_empty())
-    {
-        return Ok(root.to_owned());
-    }
     let project = ProjectionStore::get_project_shell(conn, &thread.project_id)
         .map_err(|err| ApiError::internal(err.to_string()))?
         .ok_or_else(|| {
@@ -265,6 +257,22 @@ pub(crate) fn resolve_thread_workspace_root(
                 thread.project_id
             ))
         })?;
+    if project.project_kind == cgear_contracts::ProjectKind::TopicScratch {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Topic scratch workspace is private and not exposed via thread file endpoints.",
+            false,
+        ));
+    }
+    if let Some(root) = thread
+        .workspace
+        .as_ref()
+        .map(|ws| ws.root_path.trim())
+        .filter(|root| !root.is_empty())
+    {
+        return Ok(root.to_owned());
+    }
     let root = project.workspace_root.trim();
     if root.is_empty() {
         return Err(ApiError::bad_request(format!(
@@ -800,15 +808,33 @@ pub(crate) async fn get_vcs_branches(
     list_branches_for_root(root, query).await
 }
 
+fn require_user_project(
+    state: &AppState,
+    project_id: &ProjectId,
+) -> Result<cgear_contracts::ProjectShell, ApiError> {
+    let project = state
+        .orchestrator
+        .get_project_shell(project_id)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .ok_or_else(|| ApiError::not_found("Project not found.".to_owned()))?;
+    if project.project_kind == cgear_contracts::ProjectKind::TopicScratch {
+        return Err(ApiError::new(
+            axum::http::StatusCode::FORBIDDEN,
+            "forbidden",
+            "Topic scratch projects cannot be accessed directly via project endpoints.",
+            false,
+        ));
+    }
+    Ok(project)
+}
+
 pub(crate) async fn get_project_folders(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(project_id): Path<String>,
 ) -> ApiResult<cgear_contracts::WorkspaceScanFoldersResult> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let project = state.orchestrator.get_project_shell(&ProjectId::new(project_id))
-        .map_err(|err| ApiError::internal(err.to_string()))?
-        .ok_or_else(|| ApiError::not_found("Project not found.".to_owned()))?;
+    let project = require_user_project(&state, &ProjectId::new(project_id))?;
     let result = tokio::task::spawn_blocking(move || {
         cgear_workspace::folders::scan_project_folders(&project.workspace_root)
     })
@@ -830,9 +856,7 @@ pub(crate) async fn get_project_pull_request(
     Query(query): Query<ProjectPullRequestQuery>,
 ) -> ApiResult<PullRequestInfo> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let project = state.orchestrator.get_project_shell(&ProjectId::new(project_id))
-        .map_err(|err| ApiError::internal(err.to_string()))?
-        .ok_or_else(|| ApiError::not_found("Project not found.".to_owned()))?;
+    let project = require_user_project(&state, &ProjectId::new(project_id))?;
     let pr = tokio::task::spawn_blocking(move || {
         forge::resolve_pull_request(std::path::Path::new(&project.workspace_root), &query.reference)
     })
@@ -849,9 +873,7 @@ pub(crate) async fn get_project_branches(
     Query(query): Query<BranchesQuery>,
 ) -> ApiResult<GitBranchesSnapshot> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let project = state.orchestrator.get_project_shell(&ProjectId::new(project_id))
-        .map_err(|err| ApiError::internal(err.to_string()))?
-        .ok_or_else(|| ApiError::not_found("Project not found.".to_owned()))?;
+    let project = require_user_project(&state, &ProjectId::new(project_id))?;
     list_branches_for_root(project.workspace_root, query).await
 }
 
@@ -1351,6 +1373,7 @@ struct ServerInternalPaths {
     db_path: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     attachments_dir: PathBuf,
+    topic_scratch_root: Option<PathBuf>,
 }
 
 impl ServerInternalPaths {
@@ -1359,6 +1382,7 @@ impl ServerInternalPaths {
             db_path: state.db_path.clone(),
             state_dir: state.state_dir.clone(),
             attachments_dir: state.attachment_store.root_dir().to_path_buf(),
+            topic_scratch_root: Some(state.orchestrator.effective_topic_scratch_root()),
         }
     }
 
@@ -1371,6 +1395,13 @@ impl ServerInternalPaths {
         let attachments_dir = canonical_or_lexical(&self.attachments_dir);
         if is_path_within(path, &attachments_dir) {
             return true;
+        }
+
+        if let Some(ref scratch_root) = self.topic_scratch_root {
+            let canonical_scratch = canonical_or_lexical(scratch_root);
+            if is_path_within(path, &canonical_scratch) {
+                return true;
+            }
         }
 
         if let Some(ref db_path) = self.db_path {
@@ -1780,11 +1811,27 @@ pub(crate) async fn get_fs_browse(
 ) -> ApiResult<FsBrowseResult> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
     let path = query.path;
-    let result =
+    let internal_ctx = ServerInternalPaths::from_state(&state);
+    if let Some(ref raw) = path
+        && !raw.trim().is_empty()
+    {
+        let normalized = canonical_or_lexical(std::path::Path::new(raw.trim()));
+        if internal_ctx.is_internal(&normalized) {
+            return Err(server_internal_error());
+        }
+    }
+    let mut result =
         tokio::task::spawn_blocking(move || filesystem::browse_directory(path.as_deref()))
             .await
             .map_err(|err| ApiError::internal(err.to_string()))?
             .map_err(|err| map_workspace_err("fs_error", err))?;
+    let current = canonical_or_lexical(std::path::Path::new(&result.path));
+    if internal_ctx.is_internal(&current) {
+        return Err(server_internal_error());
+    }
+    result
+        .entries
+        .retain(|entry| !internal_ctx.is_internal(&canonical_or_lexical(std::path::Path::new(&entry.path))));
     Ok(Json(result))
 }
 
@@ -1955,6 +2002,22 @@ pub(crate) async fn post_clone_project(
         parsed.destination_dir.as_deref(),
         parsed.name.as_deref(),
     )?;
+    let overlaps_scratch = {
+        let db = state.db();
+        ProjectionStore::has_topic_scratch_project_overlapping_path(
+            db.connection(),
+            &dest.to_string_lossy(),
+        )
+        .map_err(|err| ApiError::internal(err.to_string()))?
+    };
+    if overlaps_scratch {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Cannot clone a repository into a private topic scratch workspace.",
+            false,
+        ));
+    }
 
     if let Ok(meta) = std::fs::symlink_metadata(&dest) {
         if !meta.is_dir() {
@@ -2048,6 +2111,23 @@ pub(crate) async fn post_create_project_from_thread(
     let session = authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let parsed: CreateProjectFromThreadRequest = parse_optional_json(&body)?;
     let tid = ThreadId::new(thread_id);
+    if let Some(thread) = state
+        .orchestrator
+        .get_thread_shell(&tid)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        && let Some(proj) = state
+            .orchestrator
+            .get_project_shell(&thread.project_id)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+        && proj.project_kind == cgear_contracts::ProjectKind::TopicScratch
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Cannot create a user project from a private topic scratch workspace.",
+            false,
+        ));
+    }
     let raw_root = resolve_thread_workspace_root(&state, &tid)?;
     let canonical_dir = std::fs::canonicalize(&raw_root).unwrap_or_else(|_| PathBuf::from(&raw_root));
     let workspace_root = canonical_dir.to_string_lossy().into_owned();
@@ -2274,6 +2354,14 @@ fn terminal_location(
     let project = state.orchestrator.get_project_shell(&thread.project_id)
         .map_err(|err| ApiError::internal(err.to_string()))?
         .ok_or_else(|| ApiError::not_found("Project not found"))?;
+    if project.project_kind == cgear_contracts::ProjectKind::TopicScratch {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Topic scratch workspace is private and cannot be opened in a terminal.",
+            false,
+        ));
+    }
     let project_root = project.workspace_root.trim();
     if project_root.is_empty() {
         return Err(ApiError::bad_request("Project root is unavailable."));
@@ -3603,11 +3691,7 @@ pub(crate) async fn get_project_issues(
 ) -> ApiResult<cgear_contracts::IssueListResponse> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
     let pid = ProjectId::new(project_id);
-    let project = state
-        .orchestrator
-        .get_project_shell(&pid)
-        .map_err(|err| ApiError::internal(err.to_string()))?
-        .ok_or_else(|| ApiError::not_found(format!("Project {pid} not found.")))?;
+    let project = require_user_project(&state, &pid)?;
     let list_state = match query.state.as_deref() {
         Some(raw) if !raw.trim().is_empty() => cgear_workspace::forge_issues::IssueListState::parse(raw)
             .map_err(|err| ApiError::bad_request(err.to_string()))?,

@@ -60,6 +60,9 @@ entity_id!(CommandId, "cmd");
 entity_id!(ProviderInstanceId, "prov");
 entity_id!(DelegatedTaskId, "task");
 entity_id!(SessionId, "sess");
+entity_id!(TopicId, "topic");
+entity_id!(TopicMemoryEntryId, "tmem");
+entity_id!(TopicMemoryHistoryId, "tmemh");
 
 /// RFC 3339 UTC timestamp string (millisecond precision).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

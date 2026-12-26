@@ -462,6 +462,8 @@ fn map_handoff_receive_error(err: anyhow::Error) -> ApiError {
         ApiError::new(StatusCode::FORBIDDEN, "handoff_origin_fenced", msg, false)
     } else if msg.contains("targets environment") {
         ApiError::new(StatusCode::FORBIDDEN, "handoff_target_mismatch", msg, false)
+    } else if msg.contains("private topic scratch") {
+        ApiError::new(StatusCode::FORBIDDEN, "handoff_scratch_forbidden", msg, false)
     } else {
         ApiError::internal(msg)
     }
@@ -541,22 +543,50 @@ async fn receive_transfer(
             .map_err(|err| ApiError::internal(err.to_string()))?
     };
 
+    let target_project_id = transfer
+        .target_project_id
+        .clone()
+        .or_else(|| existing_thread.as_ref().map(|thread| thread.project_id.clone()))
+        .unwrap_or_else(|| transfer.thread.project_id.clone());
+    let target_project = state
+        .orchestrator
+        .get_project_shell(&target_project_id)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .ok_or_else(|| {
+            ApiError::not_found(format!("Target project {target_project_id} not found."))
+        })?;
+    if target_project.project_kind == cgear_contracts::ProjectKind::TopicScratch {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "handoff_scratch_forbidden",
+            format!(
+                "Cannot receive handoff into private topic scratch project {target_project_id}."
+            ),
+            false,
+        ));
+    }
+    if let Some(ref existing) = existing_thread
+        && state
+            .orchestrator
+            .get_project_shell(&existing.project_id)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+            .is_some_and(|p| p.project_kind == cgear_contracts::ProjectKind::TopicScratch)
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "handoff_scratch_forbidden",
+            format!(
+                "Cannot receive handoff into private topic scratch thread {}.",
+                existing.id
+            ),
+            false,
+        ));
+    }
+
     // Always apply an incoming workspace bundle when present (including on handback
     // so commits/dirty edits made on the remote peer are never silently dropped).
     // Only reuse an existing workspace binding as-is for conversation-only handbacks.
     let adopted_workspace = if let Some(bundle) = transfer.workspace_bundle.clone() {
-        let target_project_id = transfer
-            .target_project_id
-            .clone()
-            .or_else(|| existing_thread.as_ref().map(|thread| thread.project_id.clone()))
-            .unwrap_or_else(|| transfer.thread.project_id.clone());
-        let target_project = state
-            .orchestrator
-            .get_project_shell(&target_project_id)
-            .map_err(|err| ApiError::internal(err.to_string()))?
-            .ok_or_else(|| {
-                ApiError::not_found(format!("Target project {target_project_id} not found."))
-            })?;
         let repo_root = PathBuf::from(target_project.workspace_root);
         let worktrees_root = state.worktrees_root.clone();
         let thread_id = transfer.thread.id.clone();

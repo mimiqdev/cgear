@@ -169,6 +169,11 @@ impl OrchestratorMcpService {
                 .map_err(|e| McpToolError::internal(e.to_string()))?
         }
         .ok_or_else(|| McpToolError::not_found(format!("Project `{project_id}` not found.")))?;
+        if project.project_kind == cgear_contracts::ProjectKind::TopicScratch {
+            return Err(McpToolError::forbidden(format!(
+                "Project `{project_id}` is a private topic scratch workspace and cannot be used to launch threads."
+            )));
+        }
         Ok((parent, project))
     }
 

@@ -333,6 +333,7 @@ async fn get_host_resources_enforces_auth_and_returns_camel_case_payload() {
                     id: proj_id.clone(),
                     title: "Telemetry".to_owned(),
                     workspace_root,
+                    project_kind: cgear_contracts::ProjectKind::User,
                     default_model_selection: None,
                     created_at: now.clone(),
                     updated_at: now.clone(),
@@ -388,6 +389,9 @@ async fn get_host_resources_enforces_auth_and_returns_camel_case_payload() {
                     limit_recovery: None,
                     issues: Vec::new(),
                     pull_requests: Vec::new(),
+                    session_epoch: 1,
+                    attached_topic_id: None,
+                    context_policy: cgear_contracts::ThreadContextPolicy::Normal,
                 },
             )?;
             ProjectionStore::upsert_run(
@@ -416,6 +420,7 @@ async fn get_host_resources_enforces_auth_and_returns_camel_case_payload() {
                     output_schema: None,
                     structured_output: None,
                     fresh_context: false,
+                    delegation_grant: None,
                 },
             )?;
             Ok(())

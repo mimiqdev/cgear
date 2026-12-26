@@ -283,6 +283,7 @@ fn seed_turn(
             fresh_context: false,
             output_schema: None,
             structured_output: None,
+            delegation_grant: None,
         },
     )?;
     if let Some(checkpoint) = checkpoint {

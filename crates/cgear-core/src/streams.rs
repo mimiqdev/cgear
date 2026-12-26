@@ -76,6 +76,7 @@ impl ShellSubscription {
             seq: snap.seq,
             projects: snap.projects,
             threads: snap.threads,
+            topics: snap.topics,
         })
     }
 
@@ -301,6 +302,7 @@ impl ShellStream {
                                 seq: snap.seq,
                                 projects: snap.projects,
                                 threads: snap.threads,
+                                topics: snap.topics,
                             });
                             queue.push_back(ShellStreamMessage::Synchronized { seq: snap.seq });
                             snap.seq
@@ -319,6 +321,7 @@ impl ShellStream {
                             seq: snap.seq,
                             projects: snap.projects,
                             threads: snap.threads,
+                            topics: snap.topics,
                         });
                         queue.push_back(ShellStreamMessage::Synchronized { seq: snap.seq });
                         snap.seq
@@ -330,6 +333,7 @@ impl ShellStream {
                         seq: snap.seq,
                         projects: snap.projects,
                         threads: snap.threads,
+                        topics: snap.topics,
                     });
                     queue.push_back(ShellStreamMessage::Synchronized { seq: snap.seq });
                     snap.seq
@@ -475,6 +479,7 @@ fn shell_msg_seq(msg: &ShellStreamMessage) -> u64 {
         | ShellStreamMessage::ProjectRemoved { seq, .. }
         | ShellStreamMessage::ThreadUpserted { seq, .. }
         | ShellStreamMessage::ThreadRemoved { seq, .. }
+        | ShellStreamMessage::TopicUpserted { seq, .. }
         | ShellStreamMessage::Synchronized { seq } => *seq,
     }
 }

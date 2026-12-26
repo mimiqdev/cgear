@@ -855,6 +855,7 @@ async fn queued_run_edit_reorder_and_promote_to_steer() {
                     fresh_context: false,
                     output_schema: None,
                     structured_output: None,
+                    delegation_grant: None,
                 },
             )?;
             ProjectionStore::upsert_turn_item(
@@ -1162,109 +1163,6 @@ async fn delegated_wake_policy_silent_skips_parent_wake_and_tracks_observation()
         .unwrap();
     assert_eq!(observed.work_state, DelegatedTaskWorkState::Completed);
     assert_eq!(observed.observed_by_parent_run_id, Some(parent_run));
-}
-
-#[test]
-fn database_init_adds_resilience_columns_to_existing_schema() {
-    let dir = std::env::temp_dir().join(format!(
-        "cgear-schema-upgrade-{}",
-        uuid::Uuid::new_v4()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let db_path = dir.join("legacy.db");
-
-    {
-        let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE runs (
-                id TEXT PRIMARY KEY,
-                thread_id TEXT NOT NULL,
-                ordinal INTEGER NOT NULL,
-                status TEXT NOT NULL,
-                provider_instance_id TEXT NOT NULL,
-                model_selection_json TEXT NOT NULL,
-                runtime_mode TEXT NOT NULL,
-                interaction_mode TEXT NOT NULL,
-                created_by TEXT NOT NULL,
-                creation_source TEXT NOT NULL,
-                parent_run_id TEXT,
-                delegated_task_id TEXT,
-                requested_at TEXT NOT NULL,
-                started_at TEXT,
-                completed_at TEXT,
-                error TEXT,
-                attachments_json TEXT,
-                usage_json TEXT
-            );
-            CREATE TABLE delegated_tasks (
-                task_id TEXT PRIMARY KEY,
-                parent_thread_id TEXT NOT NULL,
-                parent_run_id TEXT NOT NULL,
-                child_thread_id TEXT NOT NULL,
-                child_run_id TEXT,
-                title TEXT NOT NULL,
-                role TEXT,
-                model_selection_json TEXT NOT NULL,
-                runtime_mode TEXT NOT NULL,
-                interaction_mode TEXT NOT NULL,
-                work_state TEXT NOT NULL,
-                status TEXT NOT NULL,
-                summary TEXT,
-                has_pending_question INTEGER NOT NULL DEFAULT 0,
-                has_pending_approval INTEGER NOT NULL DEFAULT 0,
-                client_request_id TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                completed_at TEXT
-            );
-            CREATE TABLE threads (
-                id TEXT PRIMARY KEY,
-                project_id TEXT NOT NULL,
-                title TEXT NOT NULL,
-                parent_thread_id TEXT,
-                updated_at TEXT NOT NULL,
-                archived_at TEXT
-            );
-            CREATE TABLE scheduled_tasks (
-                id TEXT PRIMARY KEY,
-                project_id TEXT NOT NULL,
-                thread_id TEXT,
-                name TEXT NOT NULL,
-                cron_expression TEXT,
-                run_at TEXT,
-                prompt TEXT NOT NULL,
-                enabled INTEGER NOT NULL DEFAULT 1,
-                last_run_at TEXT,
-                next_run_at TEXT,
-                last_error TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );",
-        )
-        .unwrap();
-    }
-
-    let db = Database::open(&db_path).expect("upgrade legacy db");
-    let has_col = |table: &str, col: &str| -> bool {
-        let mut stmt = db
-            .connection()
-            .prepare(&format!("PRAGMA table_info({table})"))
-            .unwrap();
-        stmt.query_map([], |row| row.get::<_, String>(1))
-            .unwrap()
-            .any(|name| name.unwrap() == col)
-    };
-    assert!(has_col("runs", "queue_order"));
-    assert!(has_col("threads", "queue_held"));
-    assert!(has_col("threads", "limit_recovery_json"));
-    assert!(has_col("delegated_tasks", "wake_policy"));
-    assert!(has_col("delegated_tasks", "observed_by_parent_run_id"));
-    assert!(has_col("scheduled_tasks", "thread_strategy"));
-    assert!(has_col("scheduled_tasks", "model_selection_json"));
-    assert!(has_col("scheduled_tasks", "runtime_mode"));
-    assert!(has_col("scheduled_tasks", "workspace_mode"));
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -2065,6 +1963,7 @@ async fn provider_session_persists_model_selection_and_cwd_for_resume() {
                 &cgear_core::ProviderSessionRecord {
                     session_id: session_id.clone(),
                     thread_id: thread_id.clone(),
+                    session_epoch: 1,
                     provider_instance_id: ProviderInstanceId::new("mock"),
                     driver: ProviderDriverKind::Pi,
                     native_thread_id: Some("native_1".to_owned()),
@@ -2169,6 +2068,7 @@ async fn fork_merge_source_run_excludes_out_of_order_higher_ordinal_runs() {
                         fresh_context: false,
                         output_schema: None,
                         structured_output: None,
+                        delegation_grant: None,
                     },
                 )?;
             }

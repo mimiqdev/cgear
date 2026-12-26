@@ -212,6 +212,7 @@ fn seed_thread_and_run(
                     id: pid.clone(),
                     title: "Storage Test".to_owned(),
                     workspace_root: project_root.to_string_lossy().into_owned(),
+                    project_kind: cgear_contracts::ProjectKind::User,
                     default_model_selection: None,
                     created_at: ts.clone(),
                     updated_at: ts.clone(),
@@ -284,6 +285,9 @@ fn seed_thread_and_run(
                 side_chat: false,
                 issues: vec![],
                 pull_requests: vec![],
+                session_epoch: 1,
+                attached_topic_id: None,
+                context_policy: cgear_contracts::ThreadContextPolicy::Normal,
             },
         )?;
         if let (Some(rid), Some(status)) = (run_id, run_status) {
@@ -313,6 +317,7 @@ fn seed_thread_and_run(
                     output_schema: None,
                     structured_output: None,
                     fresh_context: false,
+                    delegation_grant: None,
                 },
             )?;
         }
