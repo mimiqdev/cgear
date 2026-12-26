@@ -365,6 +365,32 @@ impl ProjectionStore {
         .context("failed to query project shell")
     }
 
+    pub fn has_topic_scratch_project_overlapping_path(
+        conn: &Connection,
+        workspace_root: &str,
+    ) -> Result<bool> {
+        let candidate = std::path::PathBuf::from(workspace_root);
+        let canonical_candidate =
+            std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+        let mut stmt = conn.prepare_cached(
+            "SELECT workspace_root FROM projects WHERE project_kind = 'topic_scratch'",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            let root = row?;
+            let scratch_path = std::path::PathBuf::from(&root);
+            let canonical_scratch =
+                std::fs::canonicalize(&scratch_path).unwrap_or_else(|_| scratch_path.clone());
+            if canonical_candidate == canonical_scratch
+                || canonical_candidate.starts_with(&canonical_scratch)
+                || canonical_scratch.starts_with(&canonical_candidate)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn upsert_project(tx: &Transaction<'_>, project: &ProjectShell) -> Result<()> {
         let model_json = project
             .default_model_selection
@@ -830,8 +856,10 @@ impl ProjectionStore {
             INITIAL_THREAD_HISTORY_POLICY,
         )?;
         let pending_requests = Self::list_pending_requests(conn, thread_id)?;
-        let delegated_tasks = Self::list_delegated_tasks(conn, thread_id)?;
-        let checkpoints = Self::list_checkpoints(conn, thread_id)?;
+        let delegated_tasks =
+            Self::list_recent_delegated_tasks(conn, thread_id, INITIAL_THREAD_RUN_LIMIT)?;
+        let checkpoints =
+            Self::list_recent_checkpoints(conn, thread_id, INITIAL_THREAD_RUN_LIMIT)?;
         let seq = Self::latest_seq(conn)?;
         let import_source = query_row_cached(
             conn,
@@ -872,6 +900,24 @@ impl ProjectionStore {
         for row in rows {
             out.push(row?);
         }
+        Ok(out)
+    }
+
+    pub fn list_recent_checkpoints(
+        conn: &Connection,
+        thread_id: &ThreadId,
+        limit: usize,
+    ) -> Result<Vec<CheckpointRecord>> {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, thread_id, run_id, git_ref, tree_sha, status, error, created_at
+             FROM checkpoints WHERE thread_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![thread_id.as_str(), limit as i64], map_checkpoint_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out.reverse();
         Ok(out)
     }
 
@@ -951,14 +997,21 @@ impl ProjectionStore {
                     parent_run_id, delegated_task_id, requested_at, started_at, completed_at, error,
                     attachments_json, usage_json, queue_order, follows_thread_selection,
                     output_schema_json, structured_output_json, fresh_context, delegation_grant_json
-             FROM runs WHERE thread_id = ?1 ORDER BY ordinal DESC LIMIT ?2",
+             FROM runs
+             WHERE id IN (
+                 SELECT id FROM runs WHERE thread_id = ?1 AND status IN ('queued', 'running')
+                 UNION
+                 SELECT id FROM (
+                     SELECT id FROM runs WHERE thread_id = ?1 ORDER BY ordinal DESC LIMIT ?2
+                 )
+             )
+             ORDER BY ordinal ASC",
         )?;
         let rows = stmt.query_map(params![thread_id.as_str(), limit as i64], map_run_row)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
         }
-        out.reverse();
         Ok(out)
     }
 
@@ -969,17 +1022,15 @@ impl ProjectionStore {
     ) -> Result<bool> {
         let found: Option<i64> = query_row_cached(
             conn,
-            "SELECT 1 FROM runs r
-             WHERE r.thread_id = ?1
+            "SELECT 1
+             FROM effect_outbox e
+             JOIN runs r ON r.id = json_extract(e.payload_json, '$.runId')
+             WHERE e.thread_id = ?1
+               AND e.effect_type = 'startTurn'
+               AND e.status = 'succeeded'
+               AND r.thread_id = ?1
                AND r.id != ?2
                AND r.status = 'completed'
-               AND EXISTS (
-                   SELECT 1 FROM effect_outbox e
-                   WHERE e.thread_id = ?1
-                     AND e.effect_type = 'startTurn'
-                     AND e.status = 'succeeded'
-                     AND json_extract(e.payload_json, '$.runId') = r.id
-               )
              LIMIT 1",
             params![thread_id.as_str(), exclude_run_id.as_str()],
             |row| row.get(0),
@@ -1804,6 +1855,43 @@ impl ProjectionStore {
              FROM delegated_tasks WHERE parent_thread_id = ?1 ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([parent_thread_id.as_str()], map_delegated_task_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_recent_delegated_tasks(
+        conn: &Connection,
+        parent_thread_id: &ThreadId,
+        limit: usize,
+    ) -> Result<Vec<DelegatedTaskRecord>> {
+        let mut stmt = conn.prepare_cached(
+            "SELECT task_id, parent_thread_id, parent_run_id, child_thread_id, child_run_id,
+                    title, role, model_selection_json, runtime_mode, interaction_mode,
+                    work_state, status, summary, has_pending_question, has_pending_approval,
+                    client_request_id, wake_policy, observed_by_parent_run_id,
+                    created_at, updated_at, completed_at, notification_disposed_at,
+                    (SELECT delivery_json FROM delegated_completion_delivery d
+                     WHERE d.task_id = delegated_tasks.task_id)
+             FROM delegated_tasks
+             WHERE task_id IN (
+                 SELECT task_id FROM delegated_tasks
+                 WHERE parent_thread_id = ?1
+                   AND (status IN ('queued', 'running')
+                        OR work_state IN ('working', 'waiting_for_children', 'result_available'))
+                 UNION
+                 SELECT task_id FROM (
+                     SELECT task_id FROM delegated_tasks
+                     WHERE parent_thread_id = ?1
+                     ORDER BY created_at DESC, rowid DESC LIMIT ?2
+                 )
+             )
+             ORDER BY created_at ASC",
+        )?;
+        let rows =
+            stmt.query_map(params![parent_thread_id.as_str(), limit as i64], map_delegated_task_row)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
@@ -3676,6 +3764,7 @@ impl ProjectionStore {
             "SELECT r.thread_id,
                     t.project_id,
                     p.title,
+                    p.project_kind,
                     r.provider_instance_id,
                     r.model_selection_json,
                     r.usage_json,
@@ -3706,6 +3795,7 @@ impl ProjectionStore {
                 row.get::<_, String>(4)?,
                 row.get::<_, String>(5)?,
                 row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
             ))
         })?;
 
@@ -3715,7 +3805,7 @@ impl ProjectionStore {
         let mut project_map: HashMap<String, (String, BucketAcc)> = HashMap::new();
 
         for row in rows {
-            let (thread_id, proj_id, proj_name, inst_id, model_json, usage_json, event_at) = row?;
+            let (thread_id, proj_id, proj_name, proj_kind, inst_id, model_json, usage_json, event_at) = row?;
             let Ok(usage) = serde_json::from_str::<TokenUsage>(&usage_json) else {
                 continue;
             };
@@ -3745,11 +3835,13 @@ impl ProjectionStore {
                 .entry((inst_id, model_id))
                 .or_insert_with(BucketAcc::new)
                 .record(&thread_id, &usage, effective_total);
-            project_map
-                .entry(proj_id)
-                .or_insert_with(|| (proj_name, BucketAcc::new()))
-                .1
-                .record(&thread_id, &usage, effective_total);
+            if proj_kind == ProjectKind::User.as_str() {
+                project_map
+                    .entry(proj_id)
+                    .or_insert_with(|| (proj_name, BucketAcc::new()))
+                    .1
+                    .record(&thread_id, &usage, effective_total);
+            }
         }
 
         let daily = daily_map
@@ -4785,8 +4877,7 @@ pub fn shell_message_from_event(stored: &StoredEvent) -> Option<cgear_contracts:
             })
         }
         OrchestrationEvent::ThreadCreated { thread }
-        | OrchestrationEvent::ThreadUpdated { thread }
-        | OrchestrationEvent::TopicThreadAttachmentChanged { thread, .. } => {
+        | OrchestrationEvent::ThreadUpdated { thread } => {
             Some(cgear_contracts::ShellStreamMessage::ThreadUpserted {
                 seq,
                 thread: thread.clone(),
@@ -5044,14 +5135,8 @@ pub fn thread_message_from_event(
         | OrchestrationEvent::TopicUpdated { .. }
         | OrchestrationEvent::TopicProjectLinked { .. }
         | OrchestrationEvent::TopicProjectUnlinked { .. }
-        | OrchestrationEvent::TopicMemoryChanged { .. } => None,
-        OrchestrationEvent::TopicThreadAttachmentChanged { thread, .. } => Some((
-            thread.id.clone(),
-            cgear_contracts::ThreadStreamMessage::ThreadUpdated {
-                seq,
-                thread: thread.clone(),
-            },
-        )),
+        | OrchestrationEvent::TopicMemoryChanged { .. }
+        | OrchestrationEvent::TopicThreadAttachmentChanged { .. } => None,
     }
 }
 

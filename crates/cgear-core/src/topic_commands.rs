@@ -67,6 +67,18 @@ pub(crate) fn build_topic_command(
             }
             let slug = slug.trim().to_owned();
             let title = title.trim().to_owned();
+            if topic_id.as_str().trim().is_empty()
+                || topic_id.as_str().contains('/')
+                || topic_id.as_str().contains('\\')
+                || topic_id.as_str().contains("..")
+                || topic_id.as_str().contains('\0')
+            {
+                return Ok(reject(
+                    &topic_id,
+                    command_type,
+                    "topic id must be a non-empty single path-safe identifier",
+                ));
+            }
             if slug.is_empty() {
                 return Ok(reject(&topic_id, command_type, "topic slug cannot be empty"));
             }
@@ -149,13 +161,33 @@ pub(crate) fn build_topic_command(
             let scratch_base = topic_scratch_root
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| std::env::temp_dir().join("cgear-topic-scratch"));
-            let scratch_dir = scratch_base.join(topic_id.as_str());
-            std::fs::create_dir_all(&scratch_dir)?;
+            std::fs::create_dir_all(&scratch_base)?;
+            let canonical_base =
+                std::fs::canonicalize(&scratch_base).unwrap_or_else(|_| scratch_base.clone());
+            // Server-owned UUID directory name guarantees physical exclusivity regardless of caller-supplied TopicId.
+            let scratch_dir = canonical_base.join(format!("scratch-{}", uuid::Uuid::new_v4()));
+            if scratch_dir.exists() {
+                return Ok(reject(
+                    &topic_id,
+                    command_type,
+                    "allocated scratch directory already exists",
+                ));
+            }
+            std::fs::create_dir(&scratch_dir)?;
+            let canonical_scratch =
+                std::fs::canonicalize(&scratch_dir).unwrap_or_else(|_| scratch_dir.clone());
+            if !canonical_scratch.starts_with(&canonical_base) {
+                return Ok(reject(
+                    &topic_id,
+                    command_type,
+                    "allocated scratch directory escaped scratch root",
+                ));
+            }
 
             let scratch_project = ProjectShell {
                 id: scratch_project_id.clone(),
                 title: format!("Topic Scratch: {title}"),
-                workspace_root: scratch_dir.to_string_lossy().into_owned(),
+                workspace_root: canonical_scratch.to_string_lossy().into_owned(),
                 project_kind: ProjectKind::TopicScratch,
                 default_model_selection: Some(model_selection.clone()),
                 created_at: now.clone(),
@@ -581,7 +613,7 @@ pub(crate) fn build_topic_command(
                     ),
                 ));
             }
-            let Some(topic) = ProjectionStore::get_topic_shell(tx, &topic_id)? else {
+            let Some(mut topic) = ProjectionStore::get_topic_shell(tx, &topic_id)? else {
                 return Ok(reject(
                     &topic_id,
                     command_type,
@@ -698,23 +730,28 @@ pub(crate) fn build_topic_command(
                 action,
                 snapshot: entry.clone(),
                 author,
-                created_at: now,
+                created_at: now.clone(),
             };
+            topic.revision = new_topic_revision;
+            topic.updated_at = now;
 
             Ok(CommandDecision::Commit(CommandCommit {
                 command_id,
                 aggregate_kind: AggregateKind::Topic,
                 aggregate_id: topic_id.to_string(),
                 command_type,
-                events: vec![topic_event(
-                    &topic_id,
-                    OrchestrationEvent::TopicMemoryChanged {
-                        topic_id: topic_id.clone(),
-                        topic_revision: new_topic_revision,
-                        entry,
-                        history,
-                    },
-                )],
+                events: vec![
+                    topic_event(
+                        &topic_id,
+                        OrchestrationEvent::TopicMemoryChanged {
+                            topic_id: topic_id.clone(),
+                            topic_revision: new_topic_revision,
+                            entry,
+                            history,
+                        },
+                    ),
+                    topic_event(&topic_id, OrchestrationEvent::TopicUpdated { topic }),
+                ],
                 effects: Vec::new(),
                 notifications: Vec::new(),
             }))
@@ -736,7 +773,7 @@ pub(crate) fn build_topic_command(
                     ),
                 ));
             }
-            let Some(topic) = ProjectionStore::get_topic_shell(tx, &topic_id)? else {
+            let Some(mut topic) = ProjectionStore::get_topic_shell(tx, &topic_id)? else {
                 return Ok(reject(
                     &topic_id,
                     command_type,
@@ -790,22 +827,27 @@ pub(crate) fn build_topic_command(
                 action: TopicMemoryHistoryAction::Supersede,
                 snapshot: entry.clone(),
                 author,
-                created_at: now,
+                created_at: now.clone(),
             };
+            topic.revision = new_topic_revision;
+            topic.updated_at = now;
             Ok(CommandDecision::Commit(CommandCommit {
                 command_id,
                 aggregate_kind: AggregateKind::Topic,
                 aggregate_id: topic_id.to_string(),
                 command_type,
-                events: vec![topic_event(
-                    &topic_id,
-                    OrchestrationEvent::TopicMemoryChanged {
-                        topic_id: topic_id.clone(),
-                        topic_revision: new_topic_revision,
-                        entry,
-                        history,
-                    },
-                )],
+                events: vec![
+                    topic_event(
+                        &topic_id,
+                        OrchestrationEvent::TopicMemoryChanged {
+                            topic_id: topic_id.clone(),
+                            topic_revision: new_topic_revision,
+                            entry,
+                            history,
+                        },
+                    ),
+                    topic_event(&topic_id, OrchestrationEvent::TopicUpdated { topic }),
+                ],
                 effects: Vec::new(),
                 notifications: Vec::new(),
             }))
@@ -827,7 +869,7 @@ pub(crate) fn build_topic_command(
                     ),
                 ));
             }
-            let Some(topic) = ProjectionStore::get_topic_shell(tx, &topic_id)? else {
+            let Some(mut topic) = ProjectionStore::get_topic_shell(tx, &topic_id)? else {
                 return Ok(reject(
                     &topic_id,
                     command_type,
@@ -881,22 +923,27 @@ pub(crate) fn build_topic_command(
                 action: TopicMemoryHistoryAction::Restore,
                 snapshot: entry.clone(),
                 author,
-                created_at: now,
+                created_at: now.clone(),
             };
+            topic.revision = new_topic_revision;
+            topic.updated_at = now;
             Ok(CommandDecision::Commit(CommandCommit {
                 command_id,
                 aggregate_kind: AggregateKind::Topic,
                 aggregate_id: topic_id.to_string(),
                 command_type,
-                events: vec![topic_event(
-                    &topic_id,
-                    OrchestrationEvent::TopicMemoryChanged {
-                        topic_id: topic_id.clone(),
-                        topic_revision: new_topic_revision,
-                        entry,
-                        history,
-                    },
-                )],
+                events: vec![
+                    topic_event(
+                        &topic_id,
+                        OrchestrationEvent::TopicMemoryChanged {
+                            topic_id: topic_id.clone(),
+                            topic_revision: new_topic_revision,
+                            entry,
+                            history,
+                        },
+                    ),
+                    topic_event(&topic_id, OrchestrationEvent::TopicUpdated { topic }),
+                ],
                 effects: Vec::new(),
                 notifications: Vec::new(),
             }))
@@ -939,18 +986,28 @@ pub(crate) fn build_topic_command(
             }
             thread.attached_topic_id = Some(topic_id.clone());
             thread.updated_at = now;
+            let tid_str = thread.id.to_string();
             Ok(CommandDecision::Commit(CommandCommit {
                 command_id,
                 aggregate_kind: AggregateKind::Topic,
                 aggregate_id: topic_id.to_string(),
                 command_type,
-                events: vec![topic_event(
-                    &topic_id,
-                    OrchestrationEvent::TopicThreadAttachmentChanged {
-                        topic_id: topic_id.clone(),
-                        thread,
+                events: vec![
+                    PendingEvent {
+                        aggregate_kind: AggregateKind::Thread,
+                        stream_id: tid_str,
+                        event: OrchestrationEvent::ThreadUpdated {
+                            thread: thread.clone(),
+                        },
                     },
-                )],
+                    topic_event(
+                        &topic_id,
+                        OrchestrationEvent::TopicThreadAttachmentChanged {
+                            topic_id: topic_id.clone(),
+                            thread,
+                        },
+                    ),
+                ],
                 effects: Vec::new(),
                 notifications: Vec::new(),
             }))
@@ -993,18 +1050,28 @@ pub(crate) fn build_topic_command(
             }
             thread.attached_topic_id = None;
             thread.updated_at = now;
+            let tid_str = thread.id.to_string();
             Ok(CommandDecision::Commit(CommandCommit {
                 command_id,
                 aggregate_kind: AggregateKind::Topic,
                 aggregate_id: topic_id.to_string(),
                 command_type,
-                events: vec![topic_event(
-                    &topic_id,
-                    OrchestrationEvent::TopicThreadAttachmentChanged {
-                        topic_id: topic_id.clone(),
-                        thread,
+                events: vec![
+                    PendingEvent {
+                        aggregate_kind: AggregateKind::Thread,
+                        stream_id: tid_str,
+                        event: OrchestrationEvent::ThreadUpdated {
+                            thread: thread.clone(),
+                        },
                     },
-                )],
+                    topic_event(
+                        &topic_id,
+                        OrchestrationEvent::TopicThreadAttachmentChanged {
+                            topic_id: topic_id.clone(),
+                            thread,
+                        },
+                    ),
+                ],
                 effects: Vec::new(),
                 notifications: Vec::new(),
             }))

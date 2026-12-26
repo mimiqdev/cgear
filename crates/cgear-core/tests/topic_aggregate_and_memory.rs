@@ -804,3 +804,360 @@ async fn topic_unlink_blocks_active_worker_and_ten_thousand_turn_hot_path_is_bou
         elapsed
     );
 }
+
+#[tokio::test]
+async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
+    let (orch, tmp) = setup_orchestrator();
+    let user_proj = create_user_project(
+        &orch,
+        "proj_sec_user",
+        "Sec Repo",
+        &tmp.path().join("repo-sec").to_string_lossy(),
+    )
+    .await;
+
+    // 1. Path traversal / illegal TopicId rejected.
+    for bad_id in ["../escape", "a/b", "a\\b", "   "] {
+        let res = orch
+            .dispatch(OrchestrationCommand::TopicCreate {
+                command_id: CommandId::generate(),
+                topic_id: TopicId::new(bad_id),
+                slug: "bad-id-slug".to_owned(),
+                title: "Bad ID".to_owned(),
+                brief_md: String::new(),
+                lead_thread_id: ThreadId::generate(),
+                scratch_project_id: ProjectId::generate(),
+                provider_instance_id: ProviderInstanceId::new("pi"),
+                model_selection: test_model(),
+                strict_enforcement: false,
+                worker_runtime_ceiling: None,
+                max_auto_turns_per_human_turn: None,
+                projects: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(res.status, CommandReceiptStatus::Rejected, "bad_id={bad_id}");
+    }
+
+    // 2. Two Topics get distinct physical scratch directories.
+    let t1_id = TopicId::new("topic_iso_1");
+    let t1_scratch = ProjectId::new("proj_scratch_iso_1");
+    let t1_lead = ThreadId::new("thread_lead_iso_1");
+    let r1 = orch
+        .dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id: t1_id.clone(),
+            slug: "iso-1".to_owned(),
+            title: "Iso 1".to_owned(),
+            brief_md: String::new(),
+            lead_thread_id: t1_lead.clone(),
+            scratch_project_id: t1_scratch.clone(),
+            provider_instance_id: ProviderInstanceId::new("pi"),
+            model_selection: test_model(),
+            strict_enforcement: false,
+            worker_runtime_ceiling: None,
+            max_auto_turns_per_human_turn: None,
+            projects: vec![TopicProjectLinkInput {
+                project_id: user_proj.clone(),
+                is_primary: true,
+                note: String::new(),
+            }],
+        })
+        .await
+        .unwrap();
+    assert_eq!(r1.status, CommandReceiptStatus::Accepted);
+
+    let t2_id = TopicId::new("topic_iso_2");
+    let t2_scratch = ProjectId::new("proj_scratch_iso_2");
+    let r2 = orch
+        .dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id: t2_id.clone(),
+            slug: "iso-2".to_owned(),
+            title: "Iso 2".to_owned(),
+            brief_md: String::new(),
+            lead_thread_id: ThreadId::new("thread_lead_iso_2"),
+            scratch_project_id: t2_scratch.clone(),
+            provider_instance_id: ProviderInstanceId::new("pi"),
+            model_selection: test_model(),
+            strict_enforcement: false,
+            worker_runtime_ceiling: None,
+            max_auto_turns_per_human_turn: None,
+            projects: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(r2.status, CommandReceiptStatus::Accepted);
+
+    let s1_root = orch.get_project_shell(&t1_scratch).unwrap().unwrap().workspace_root;
+    let s2_root = orch.get_project_shell(&t2_scratch).unwrap().unwrap().workspace_root;
+    assert_ne!(s1_root, s2_root);
+
+    // 3. Ordinary ThreadCreate, ProjectUpdate, and overlapping ProjectCreate on scratch are rejected.
+    let bad_thread = orch
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: ThreadId::generate(),
+            project_id: t1_scratch.clone(),
+            title: "Sneaky Thread".to_owned(),
+            model_selection: test_model(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: None,
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: None,
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(bad_thread.status, CommandReceiptStatus::Rejected);
+
+    let bad_update = orch
+        .dispatch(OrchestrationCommand::ProjectUpdate {
+            command_id: CommandId::generate(),
+            project_id: t1_scratch.clone(),
+            title: Some("Hijacked".to_owned()),
+            default_model_selection: None,
+            clear_default_model: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(bad_update.status, CommandReceiptStatus::Rejected);
+
+    let dup_scratch_proj = orch
+        .dispatch(OrchestrationCommand::ProjectCreate {
+            command_id: CommandId::generate(),
+            project_id: ProjectId::generate(),
+            title: "Re-registered Scratch".to_owned(),
+            workspace_root: s1_root.clone(),
+            default_model_selection: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(dup_scratch_proj.status, CommandReceiptStatus::Rejected);
+
+    // 4. Memory change updates ShellStream live push, incremental replay, and cold snapshot consistently.
+    let mut live_sub = orch.subscribe_shell(None).unwrap();
+    let snap_before = live_sub.recv().await.unwrap();
+    let seq_before = match snap_before {
+        ShellStreamMessage::Snapshot { seq, .. } => seq,
+        other => panic!("expected snapshot, got {other:?}"),
+    };
+    let _ = live_sub.recv().await.unwrap(); // Synchronized
+
+    let mem_res = orch
+        .dispatch(OrchestrationCommand::TopicMemoryUpsert {
+            command_id: CommandId::generate(),
+            topic_id: t1_id.clone(),
+            slug: "sync-check".to_owned(),
+            kind: TopicMemoryKind::Fact,
+            content: "ShellStream must receive updated revision".to_owned(),
+            author: TopicMemoryAuthor::User,
+            locked: Some(false),
+            expected_revision: None,
+            source_anchors: Vec::new(),
+            event_date: None,
+            review_after: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(mem_res.status, CommandReceiptStatus::Accepted);
+
+    let live_msg = live_sub.recv().await.unwrap();
+    let live_rev = match live_msg {
+        ShellStreamMessage::TopicUpserted { topic, .. } => {
+            assert_eq!(topic.id, t1_id);
+            topic.revision
+        }
+        other => panic!("expected TopicUpserted on live shell stream, got {other:?}"),
+    };
+    assert_eq!(live_rev, 2);
+
+    // Incremental replay from seq_before also delivers TopicUpserted with revision 2.
+    let mut replay_sub = orch.subscribe_shell(Some(seq_before as i64)).unwrap();
+    let replay_msg = replay_sub.recv().await.unwrap();
+    match replay_msg {
+        ShellStreamMessage::TopicUpserted { topic, .. } => {
+            assert_eq!(topic.id, t1_id);
+            assert_eq!(topic.revision, 2);
+        }
+        other => panic!("expected TopicUpserted on replay, got {other:?}"),
+    }
+
+    // Cold snapshot matches revision 2.
+    let cold_snap = orch.get_shell_snapshot().unwrap();
+    let cold_topic = cold_snap.topics.iter().find(|t| t.id == t1_id).unwrap();
+    assert_eq!(cold_topic.revision, 2);
+}
+
+#[tokio::test]
+async fn outbox_indexed_fork_check_and_bounded_detail_retain_active_runs() {
+    let (orch, tmp) = setup_orchestrator();
+    let user_proj = create_user_project(
+        &orch,
+        "proj_bench2",
+        "Bench2 Repo",
+        &tmp.path().join("repo-bench2").to_string_lossy(),
+    )
+    .await;
+
+    let src_thread = ThreadId::new("thread_bench_src");
+    let fork_thread = ThreadId::new("thread_bench_fork");
+    let now = IsoDateTime::now();
+    let model_json = serde_json::to_string(&test_model()).unwrap();
+    {
+        let mut db = orch.db().lock().unwrap();
+        db.transaction(|tx| -> anyhow::Result<()> {
+            for tid in [&src_thread, &fork_thread] {
+                ProjectionStore::upsert_thread(
+                    tx,
+                    &ThreadShell {
+                        id: tid.clone(),
+                        project_id: user_proj.clone(),
+                        title: tid.to_string(),
+                        created_by: Actor::User,
+                        creation_source: CreationSource::Client,
+                        provider_instance_id: ProviderInstanceId::new("pi"),
+                        model_selection: test_model(),
+                        runtime_mode: RuntimeMode::FullAccess,
+                        interaction_mode: InteractionMode::Default,
+                        lineage: ThreadLineage::root(tid.clone()),
+                        forked_from_thread_id: None,
+                        forked_from_run_id: None,
+                        status: ThreadStatus::Idle,
+                        active_run_id: None,
+                        latest_run_id: None,
+                        active_provider_thread_id: None,
+                        pending_request_count: 0,
+                        item_count: 0,
+                        last_error: None,
+                        latest_message_preview: None,
+                        created_at: now.clone(),
+                        updated_at: now.clone(),
+                        archived_at: None,
+                        pinned_at: None,
+                        settled_override: None,
+                        settled_at: None,
+                        unsettled_at: None,
+                        snoozed_until: None,
+                        last_visited_at: None,
+                        unread_override: false,
+                        tags: Vec::new(),
+                        group: None,
+                        workspace: None,
+                        link_origin: None,
+                        handoff: None,
+                        goal: None,
+                        side_chat: false,
+                        queue_held: false,
+                        limit_recovery: None,
+                        issues: Vec::new(),
+                        pull_requests: Vec::new(),
+                        session_epoch: 1,
+                        attached_topic_id: None,
+                        context_policy: ThreadContextPolicy::Normal,
+                    },
+                )?;
+            }
+
+            // Seed 1 older queued run (ordinal 1) + 5,000 completed runs on fork_thread,
+            // plus 5,000 succeeded startTurn outbox rows on src_thread, 400 checkpoints, and 400 delegated tasks.
+            let mut run_stmt = tx.prepare(
+                "INSERT INTO runs (
+                    id, thread_id, ordinal, status, provider_instance_id, model_selection_json,
+                    runtime_mode, interaction_mode, created_by, creation_source,
+                    requested_at, started_at, completed_at, follows_thread_selection, fresh_context
+                 ) VALUES (?1, ?2, ?3, ?4, 'pi', ?5, 'full-access', 'default', 'user', 'client', ?6, ?6, ?6, 0, 0)",
+            )?;
+            let mut outbox_stmt = tx.prepare(
+                "INSERT INTO effect_outbox (
+                    effect_id, command_id, thread_id, lane, effect_type, payload_json, status,
+                    attempt_count, available_at, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, 'turnStart', 'startTurn', ?4, 'succeeded', 1, ?5, ?5, ?5)",
+            )?;
+            let mut cp_stmt = tx.prepare(
+                "INSERT INTO checkpoints (id, thread_id, run_id, git_ref, tree_sha, status, created_at)
+                 VALUES (?1, ?2, ?3, 'refs/cgear/cp', 'deadbeef', 'captured', ?4)",
+            )?;
+
+            run_stmt.execute(rusqlite::params![
+                "run_fork_queued_1",
+                fork_thread.as_str(),
+                1i64,
+                "queued",
+                model_json,
+                now.as_str(),
+            ])?;
+            for i in 2..=5_001i64 {
+                let frid = format!("run_fork_{i}");
+                run_stmt.execute(rusqlite::params![
+                    frid,
+                    fork_thread.as_str(),
+                    i,
+                    "completed",
+                    model_json,
+                    now.as_str(),
+                ])?;
+                let srid = format!("run_src_{i}");
+                outbox_stmt.execute(rusqlite::params![
+                    format!("eff_src_{i}"),
+                    format!("cmd_src_{i}"),
+                    src_thread.as_str(),
+                    format!("{{\"type\":\"startTurn\",\"threadId\":\"thread_bench_src\",\"runId\":\"{srid}\",\"prompt\":\"x\"}}"),
+                    now.as_str(),
+                ])?;
+                if i <= 401 {
+                    cp_stmt.execute(rusqlite::params![
+                        format!("cp_{i}"),
+                        fork_thread.as_str(),
+                        frid,
+                        now.as_str(),
+                    ])?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    let t0 = Instant::now();
+    let (has_prior, has_compaction, detail) = {
+        let db = orch.db().lock().unwrap();
+        let conn = db.connection();
+        let has_prior = ProjectionStore::has_prior_completed_started_run(
+            conn,
+            &fork_thread,
+            &RunId::new("run_new"),
+        )
+        .unwrap();
+        let has_compaction = ProjectionStore::has_system_note_with_prefix(
+            conn,
+            &fork_thread,
+            cgear_core::COMPACTION_NOTE_PREFIX,
+        )
+        .unwrap();
+        let detail = ProjectionStore::get_thread_detail(conn, &fork_thread)
+            .unwrap()
+            .unwrap();
+        (has_prior, has_compaction, detail)
+    };
+    let elapsed = t0.elapsed();
+
+    assert!(!has_prior);
+    assert!(!has_compaction);
+    // Bounded runs + older queued run retained!
+    assert_eq!(detail.runs.len(), INITIAL_THREAD_RUN_LIMIT + 1);
+    assert_eq!(detail.runs[0].id.as_str(), "run_fork_queued_1");
+    assert_eq!(detail.checkpoints.len(), INITIAL_THREAD_RUN_LIMIT);
+    assert!(
+        elapsed.as_millis() < 150,
+        "outbox-indexed fork check + bounded detail took {:?}",
+        elapsed
+    );
+}

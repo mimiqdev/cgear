@@ -2062,6 +2062,23 @@ pub(crate) async fn post_create_project_from_thread(
     let session = authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let parsed: CreateProjectFromThreadRequest = parse_optional_json(&body)?;
     let tid = ThreadId::new(thread_id);
+    if let Some(thread) = state
+        .orchestrator
+        .get_thread_shell(&tid)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        && let Some(proj) = state
+            .orchestrator
+            .get_project_shell(&thread.project_id)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+        && proj.project_kind == cgear_contracts::ProjectKind::TopicScratch
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Cannot create a user project from a private topic scratch workspace.",
+            false,
+        ));
+    }
     let raw_root = resolve_thread_workspace_root(&state, &tid)?;
     let canonical_dir = std::fs::canonicalize(&raw_root).unwrap_or_else(|_| PathBuf::from(&raw_root));
     let workspace_root = canonical_dir.to_string_lossy().into_owned();

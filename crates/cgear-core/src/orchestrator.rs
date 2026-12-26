@@ -337,15 +337,15 @@ impl Orchestrator {
     }
 
     pub fn list_topics(&self, include_archived: bool) -> Result<Vec<TopicShell>> {
-        self.with_read_connection(|conn| ProjectionStore::list_topics(conn, include_archived))
+        self.with_read_transaction(|tx| ProjectionStore::list_topics(tx, include_archived))
     }
 
     pub fn get_topic_shell(&self, topic_id: &TopicId) -> Result<Option<TopicShell>> {
-        self.with_read_connection(|conn| ProjectionStore::get_topic_shell(conn, topic_id))
+        self.with_read_transaction(|tx| ProjectionStore::get_topic_shell(tx, topic_id))
     }
 
     pub fn get_topic_detail(&self, topic_id: &TopicId) -> Result<Option<TopicDetail>> {
-        self.with_read_connection(|conn| ProjectionStore::get_topic_detail(conn, topic_id))
+        self.with_read_transaction(|tx| ProjectionStore::get_topic_detail(tx, topic_id))
     }
 
     pub fn list_topic_memory_history(
@@ -2247,8 +2247,15 @@ impl Orchestrator {
                     .target_project_id
                     .clone()
                     .unwrap_or_else(|| payload.thread.project_id.clone());
-                if ProjectionStore::get_project_shell(tx, &target_project_id)?.is_none() {
+                let Some(target_project) =
+                    ProjectionStore::get_project_shell(tx, &target_project_id)?
+                else {
                     anyhow::bail!("target project {target_project_id} not found");
+                };
+                if target_project.project_kind == ProjectKind::TopicScratch {
+                    anyhow::bail!(
+                        "cannot receive handoff into private topic scratch project {target_project_id}"
+                    );
                 }
 
                 let thread_id = payload.thread.id.clone();
@@ -5860,6 +5867,16 @@ fn build_command(
                     error: format!("project {project_id} already exists"),
                 });
             }
+            if ProjectionStore::has_topic_scratch_project_overlapping_path(tx, &workspace_root)? {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Project,
+                    aggregate_id: project_id.to_string(),
+                    command_type,
+                    error: format!(
+                        "workspace root `{workspace_root}` belongs to a private topic scratch workspace"
+                    ),
+                });
+            }
             // Stable ProjectId allows duplicate directory names without sharing history.
             let project = ProjectShell {
                 id: project_id.clone(),
@@ -5910,6 +5927,16 @@ fn build_command(
                     error: format!("project {project_id} not found"),
                 });
             };
+            if project.project_kind == ProjectKind::TopicScratch {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Project,
+                    aggregate_id: project_id.to_string(),
+                    command_type,
+                    error: format!(
+                        "cannot update private topic scratch project {project_id} directly"
+                    ),
+                });
+            }
             if let Some(new_title) = title {
                 project.title = new_title;
             }
@@ -6031,6 +6058,16 @@ fn build_command(
                     error: format!("project {project_id} not found"),
                 });
             };
+            if project.project_kind == ProjectKind::TopicScratch {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!(
+                        "cannot create ordinary threads in private topic scratch project {project_id}"
+                    ),
+                });
+            }
             if ProjectionStore::get_thread_shell(tx, &thread_id)?.is_some() {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,

@@ -402,4 +402,59 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
         json!(true),
         "expected unrelated thread to be forbidden from reading scratch project, got {other_json}"
     );
+
+    // 7. POST /api/threads/{lead_thread_id}/create-project MUST be forbidden (cannot re-register scratch as user project).
+    let create_proj_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/threads/{lead_thread_id}/create-project"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_proj_resp.status(), StatusCode::FORBIDDEN);
+
+    // 8. MCP create_threads targeting scratch_project_id MUST be forbidden.
+    let launch_body = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "create_threads",
+            "arguments": {
+                "projectId": scratch_project_id.as_str(),
+                "threads": [{ "title": "Sneaky", "prompt": "hi" }]
+            }
+        }
+    });
+    let launch_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("authorization", format!("Bearer {other_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(launch_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(launch_resp.status(), StatusCode::OK);
+    let launch_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(launch_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        launch_json["result"]["isError"],
+        json!(true),
+        "expected MCP create_threads on scratch project to fail, got {launch_json}"
+    );
 }

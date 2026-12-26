@@ -315,6 +315,9 @@ CREATE INDEX IF NOT EXISTS idx_effect_outbox_claim
 CREATE INDEX IF NOT EXISTS idx_effect_outbox_command
     ON effect_outbox(command_id, effect_id);
 
+CREATE INDEX IF NOT EXISTS idx_effect_outbox_thread_type_status
+    ON effect_outbox(thread_id, effect_type, status);
+
 CREATE TABLE IF NOT EXISTS provider_sessions (
     session_id TEXT PRIMARY KEY,
     thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,

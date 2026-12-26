@@ -1313,9 +1313,12 @@ impl ProviderSessionManager {
                 };
                 let pending_compaction_note = match (&thread_check, turn_context.as_ref()) {
                     (Ok(_), Some(ctx)) if run_active => {
-                        let items = ProjectionStore::list_context_items(conn, thread_id)?;
-                        if items.iter().any(|item| matches!(item, TurnItem::SystemNote { message, .. }
-                            if message.starts_with(crate::orchestrator::COMPACTION_NOTE_PREFIX))) {
+                        if ProjectionStore::has_system_note_with_prefix(
+                            conn,
+                            thread_id,
+                            crate::orchestrator::COMPACTION_NOTE_PREFIX,
+                        )? {
+                            let items = ProjectionStore::list_context_items(conn, thread_id)?;
                             let runs = ProjectionStore::list_runs(conn, thread_id)?;
                             let completed_starts =
                                 crate::orchestrator::list_succeeded_start_turn_run_ids(
@@ -2644,7 +2647,6 @@ async fn execute_effect(
                     thread,
                     run,
                     project,
-                    has_prior_completed_run,
                     custom_instructions,
                     extra_mcp_servers,
                 ) = {
@@ -2657,8 +2659,6 @@ async fn execute_effect(
                         return Ok(EffectOutcome::StartSkipped);
                     };
                     let project = ProjectionStore::get_project_shell(conn, &thread.project_id)?;
-                    let has_prior_completed_run =
-                        ProjectionStore::has_prior_completed_started_run(conn, thread_id, run_id)?;
                     let custom_instructions = SettingsStore::get_server_settings(conn)
                         .ok()
                         .and_then(|s| s.custom_instructions);
@@ -2674,7 +2674,6 @@ async fn execute_effect(
                         thread,
                         run,
                         project,
-                        has_prior_completed_run,
                         custom_instructions,
                         extra_mcp_servers,
                     )
@@ -2774,6 +2773,20 @@ async fn execute_effect(
                     return Ok::<_, anyhow::Error>(EffectOutcome::StartSkipped);
                 };
 
+                let needs_first_turn_check = acquisition.resume_native_thread_id.is_none()
+                    && (thread.side_chat
+                        || thread.lineage.relationship_to_parent
+                            == Some(ThreadRelationship::Fork));
+                let has_prior_completed_run = if needs_first_turn_check {
+                    let db = orchestrator.db().lock().expect("database mutex poisoned");
+                    ProjectionStore::has_prior_completed_started_run(
+                        db.connection(),
+                        thread_id,
+                        run_id,
+                    )?
+                } else {
+                    true
+                };
                 let is_side_chat_first_turn = thread.side_chat
                     && acquisition.resume_native_thread_id.is_none()
                     && !has_prior_completed_run;
