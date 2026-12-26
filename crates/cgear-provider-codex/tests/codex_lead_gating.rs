@@ -147,7 +147,7 @@ rl.on("line", (line) => {
     fs::create_dir_all(&codex_home).unwrap();
     fs::write(
         codex_home.join("config.toml"),
-        "[mcp_servers.example] # trailing comment\nurl = \"http://127.0.0.1:1/mcp\"\n\n[mcp_servers]\ninline_srv = { command = \"node\", args = [\"-e\", \"process.exit(0)\"] }\n",
+        "[mcp_servers.example] # trailing comment\nurl = \"http://127.0.0.1:1/mcp\"\n\n[mcp_servers . spaced_srv]\nurl = \"http://127.0.0.1:2/mcp\"\n\n[mcp_servers]\ninline_srv = { command = \"node\", args = [\"-e\", \"process.exit(0)\"] }\n",
     )
     .unwrap();
 
@@ -248,6 +248,10 @@ rl.on("line", (line) => {
     assert!(
         argv_json.contains("mcp_servers.inline_srv.enabled=false"),
         "inline table MCP server must be disabled: {argv_json}"
+    );
+    assert!(
+        argv_json.contains("mcp_servers.spaced_srv.enabled=false"),
+        "dotted-key spaced MCP server must be disabled: {argv_json}"
     );
 
     let thread_start = entries.iter().find(|e| e["method"] == "thread/start").unwrap();

@@ -281,15 +281,69 @@ fn is_missing_codex_rollout_error(err: &CodexRpcError) -> bool {
         || lower.contains("unknown thread")
 }
 
-fn parse_toml_key_token(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if let Some(quoted) = trimmed.strip_prefix('"') {
-        quoted.split('"').next().unwrap_or("").trim().to_owned()
-    } else if let Some(single) = trimmed.strip_prefix('\'') {
-        single.split('\'').next().unwrap_or("").trim().to_owned()
-    } else {
-        trimmed.split('.').next().unwrap_or("").trim().to_owned()
+/// Splits a TOML dotted key expression (e.g. `mcp_servers . "my.srv"`, `'mcp_servers'.extra`)
+/// into its unquoted key segments, respecting whitespace around `.` and quoted strings.
+fn split_toml_dotted_keys(raw: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut chars = raw.chars().peekable();
+    loop {
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        let Some(&ch) = chars.peek() else {
+            break;
+        };
+        let key = if ch == '"' {
+            chars.next();
+            let mut s = String::new();
+            let mut escaped = false;
+            for c in chars.by_ref() {
+                if escaped {
+                    s.push(c);
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    break;
+                } else {
+                    s.push(c);
+                }
+            }
+            s
+        } else if ch == '\'' {
+            chars.next();
+            let mut s = String::new();
+            for c in chars.by_ref() {
+                if c == '\'' {
+                    break;
+                }
+                s.push(c);
+            }
+            s
+        } else {
+            let mut s = String::new();
+            while let Some(&c) = chars.peek() {
+                if c == '.' || c.is_whitespace() {
+                    break;
+                }
+                s.push(c);
+                chars.next();
+            }
+            s
+        };
+        if !key.is_empty() {
+            keys.push(key);
+        }
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        if chars.peek() == Some(&'.') {
+            chars.next();
+        } else {
+            break;
+        }
     }
+    keys
 }
 
 /// Collects `-c mcp_servers.<name>.enabled=false` overrides for all non-`cgear` MCP servers
@@ -356,40 +410,40 @@ fn build_codex_disable_native_mcp_args(
                 continue;
             }
             if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                let inner = inner.trim();
-                in_mcp_servers_table = inner == "mcp_servers";
-                if let Some(rest) = inner.strip_prefix("mcp_servers.") {
-                    let name = parse_toml_key_token(rest);
+                let segments = split_toml_dotted_keys(inner.trim());
+                in_mcp_servers_table = segments.len() == 1 && segments[0] == "mcp_servers";
+                if segments.len() >= 2 && segments[0] == "mcp_servers" {
+                    let name = &segments[1];
                     if !name.is_empty() && name != "cgear" {
-                        names.insert(name);
+                        names.insert(name.clone());
                     }
                 }
                 continue;
             }
-            // Handle `[mcp_servers]` followed by `foo = { ... }` or `foo.command = ...`
+            // Handle `[mcp_servers]` followed by `foo = { ... }` or `foo . command = ...`
             if in_mcp_servers_table {
                 if let Some((lhs, _)) = trimmed.split_once('=') {
-                    let name = parse_toml_key_token(lhs.trim());
-                    if !name.is_empty() && name != "cgear" {
-                        names.insert(name);
+                    let segments = split_toml_dotted_keys(lhs);
+                    if let Some(name) = segments.first()
+                        && !name.is_empty()
+                        && name != "cgear"
+                    {
+                        names.insert(name.clone());
                     }
                 }
                 continue;
             }
-            // Handle top-level `mcp_servers.<name>... = ...` or `mcp_servers = { name = { ... } }`
-            if let Some(rest) = trimmed.strip_prefix("mcp_servers.") {
-                if let Some((lhs, _)) = rest.split_once('=') {
-                    let name = parse_toml_key_token(lhs.trim());
+            // Handle top-level `mcp_servers . <name>... = ...` or `mcp_servers = { name = { ... } }`
+            if let Some((lhs, rhs)) = trimmed.split_once('=') {
+                let segments = split_toml_dotted_keys(lhs);
+                if segments.len() >= 2 && segments[0] == "mcp_servers" {
+                    let name = &segments[1];
                     if !name.is_empty() && name != "cgear" {
-                        names.insert(name);
+                        names.insert(name.clone());
                     }
-                }
-            } else if let Some(rest) = trimmed.strip_prefix("mcp_servers") {
-                let rest_trim = rest.trim_start();
-                if let Some(after_eq) = rest_trim.strip_prefix('=') {
-                    let body = after_eq.trim();
+                } else if segments.len() == 1 && segments[0] == "mcp_servers" {
+                    let body = rhs.trim();
                     if let Some(inline) = body.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-                        // Extract top-level keys inside `mcp_servers = { key1 = { ... }, key2 = { ... } }`
                         let mut depth = 0usize;
                         let mut start = 0usize;
                         for (idx, ch) in inline.char_indices() {
@@ -397,10 +451,13 @@ fn build_codex_disable_native_mcp_args(
                                 '{' | '[' => depth += 1,
                                 '}' | ']' => depth = depth.saturating_sub(1),
                                 ',' if depth == 0 => {
-                                    if let Some((lhs, _)) = inline[start..idx].split_once('=') {
-                                        let name = parse_toml_key_token(lhs.trim());
-                                        if !name.is_empty() && name != "cgear" {
-                                            names.insert(name);
+                                    if let Some((entry_lhs, _)) = inline[start..idx].split_once('=') {
+                                        let entry_keys = split_toml_dotted_keys(entry_lhs);
+                                        if let Some(name) = entry_keys.first()
+                                            && !name.is_empty()
+                                            && name != "cgear"
+                                        {
+                                            names.insert(name.clone());
                                         }
                                     }
                                     start = idx + 1;
@@ -408,10 +465,13 @@ fn build_codex_disable_native_mcp_args(
                                 _ => {}
                             }
                         }
-                        if let Some((lhs, _)) = inline[start..].split_once('=') {
-                            let name = parse_toml_key_token(lhs.trim());
-                            if !name.is_empty() && name != "cgear" {
-                                names.insert(name);
+                        if let Some((entry_lhs, _)) = inline[start..].split_once('=') {
+                            let entry_keys = split_toml_dotted_keys(entry_lhs);
+                            if let Some(name) = entry_keys.first()
+                                && !name.is_empty()
+                                && name != "cgear"
+                            {
+                                names.insert(name.clone());
                             }
                         }
                     }

@@ -1093,13 +1093,18 @@ impl ProviderAdapter for PiProviderAdapter {
     async fn start_turn(&self, input: ProviderStartTurnInput) -> Result<(), ProviderAdapterError> {
         let handle = self.get_session(&input.session_id).await?;
 
-        // If Pi is finishing a post-turn threshold auto-compaction, wait briefly for
-        // `compaction_end` before sending the next prompt so Pi does not reject with
-        // "Agent is already processing.".
+        // If Pi is finishing a post-turn threshold auto-compaction, wait for `compaction_end`
+        // before sending the next prompt so Pi does not reject with "Agent is already processing.".
         if handle.compacting.load(Ordering::SeqCst) {
             let notified = handle.compaction_notify.notified();
-            if handle.compacting.load(Ordering::SeqCst) {
-                let _ = tokio::time::timeout(self.config.request_timeout, notified).await;
+            if handle.compacting.load(Ordering::SeqCst)
+                && tokio::time::timeout(self.config.request_timeout, notified)
+                    .await
+                    .is_err()
+            {
+                return Err(ProviderAdapterError::TurnStartFailed(
+                    "timed out waiting for Pi auto-compaction to finish".to_owned(),
+                ));
             }
         }
 

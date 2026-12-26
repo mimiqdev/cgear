@@ -3242,7 +3242,7 @@ async fn execute_effect(
                 if let Some((topic_rev, ref assembled)) = assembled_lead_prompt {
                     let provider_lacks_compaction_signal = matches!(
                         acquisition.adapter.driver(),
-                        ProviderDriverKind::Antigravity
+                        ProviderDriverKind::Antigravity | ProviderDriverKind::Pi
                     );
                     let compacted_since_last_inject = acquisition.observed_compaction_generation
                         > acquisition.last_injected_compaction_generation;
