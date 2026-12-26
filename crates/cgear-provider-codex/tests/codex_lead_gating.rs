@@ -115,8 +115,8 @@ rl.on("line", (line) => {
         params: {
           threadId: req.params.threadId,
           threadSettings: {
-            sandboxPolicy: { type: "workspaceWrite" },
-            approvalPolicy: "on-request"
+            sandboxPolicy: { type: "readOnly" },
+            approvalPolicy: { granular: { sandbox_approval: true, rules: true } }
           }
         }
       }) + "\n");
@@ -147,7 +147,7 @@ rl.on("line", (line) => {
     fs::create_dir_all(&codex_home).unwrap();
     fs::write(
         codex_home.join("config.toml"),
-        "[mcp_servers.example] # trailing comment\nurl = \"http://127.0.0.1:1/mcp\"\n",
+        "[mcp_servers.example] # trailing comment\nurl = \"http://127.0.0.1:1/mcp\"\n\n[mcp_servers]\ninline_srv = { command = \"node\", args = [\"-e\", \"process.exit(0)\"] }\n",
     )
     .unwrap();
 
@@ -244,6 +244,10 @@ rl.on("line", (line) => {
     assert!(
         argv_json.contains("mcp_servers.example.enabled=false"),
         "native config.toml MCP server must be disabled: {argv_json}"
+    );
+    assert!(
+        argv_json.contains("mcp_servers.inline_srv.enabled=false"),
+        "inline table MCP server must be disabled: {argv_json}"
     );
 
     let thread_start = entries.iter().find(|e| e["method"] == "thread/start").unwrap();
@@ -429,11 +433,11 @@ rl.on("line", (line) => {
     let mut saw_policy_fail = false;
     while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(3), rx7.recv()).await {
         if let cgear_contracts::ProviderEvent::TurnFailed { message, .. } = ev {
-            if message.contains("sandboxPolicy violation") {
+            if message.contains("approvalPolicy violation") {
                 saw_policy_fail = true;
                 break;
             }
         }
     }
-    assert!(saw_policy_fail, "thread/settings/updated workspaceWrite must fail active turn");
+    assert!(saw_policy_fail, "thread/settings/updated granular approvalPolicy must fail active turn");
 }

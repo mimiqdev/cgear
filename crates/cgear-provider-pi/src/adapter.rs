@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -23,7 +24,7 @@ use cgear_contracts::provider::{
     ProviderStatus,
 };
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc};
 use tracing::debug;
 
 use crate::mcp_extension::{
@@ -518,6 +519,8 @@ struct PiSessionHandle {
     conn: Arc<PiRpcConnection>,
     state: Arc<Mutex<SessionState>>,
     events: mpsc::UnboundedSender<ProviderEvent>,
+    compacting: Arc<AtomicBool>,
+    compaction_notify: Arc<Notify>,
 }
 
 impl PiSessionHandle {
@@ -1049,6 +1052,8 @@ impl ProviderAdapter for PiProviderAdapter {
             conn: Arc::clone(&conn),
             state: Arc::clone(&session_state),
             events,
+            compacting: Arc::new(AtomicBool::new(false)),
+            compaction_notify: Arc::new(Notify::new()),
         });
 
         {
@@ -1087,6 +1092,16 @@ impl ProviderAdapter for PiProviderAdapter {
 
     async fn start_turn(&self, input: ProviderStartTurnInput) -> Result<(), ProviderAdapterError> {
         let handle = self.get_session(&input.session_id).await?;
+
+        // If Pi is finishing a post-turn threshold auto-compaction, wait briefly for
+        // `compaction_end` before sending the next prompt so Pi does not reject with
+        // "Agent is already processing.".
+        if handle.compacting.load(Ordering::SeqCst) {
+            let notified = handle.compaction_notify.notified();
+            if handle.compacting.load(Ordering::SeqCst) {
+                let _ = tokio::time::timeout(self.config.request_timeout, notified).await;
+            }
+        }
 
         {
             let st = handle.state.lock().await;
@@ -1619,7 +1634,12 @@ async fn handle_rpc_record(handle: &PiSessionHandle, record: Value) {
         "extension_ui_request" => {
             handle_extension_ui_request(handle, &record).await;
         }
+        "compaction_start" | "auto_compaction_start" => {
+            handle.compacting.store(true, Ordering::SeqCst);
+        }
         "compaction_end" | "auto_compaction_end" => {
+            handle.compacting.store(false, Ordering::SeqCst);
+            handle.compaction_notify.notify_waiters();
             if pi_record_bool(&record, "aborted") == Some(true) {
                 return;
             }

@@ -3313,9 +3313,10 @@ async fn execute_effect(
                     sections.join("\n\n")
                 };
 
-                // Re-check thread & run state after async session startup so a delete,
-                // archive, or interrupt arriving during open_session cannot be bypassed.
-                let (thread_open, run_active) = {
+                // Re-check thread, run, and Topic enforcement state after async session startup
+                // so a delete, archive, interrupt, or strict_enforcement toggle arriving during
+                // open_session cannot be bypassed.
+                let (thread_open, run_active, strict_violation) = {
                     let db = orchestrator.db().lock().expect("database mutex poisoned");
                     let conn = db.connection();
                     let thread = ProjectionStore::get_thread_shell(conn, thread_id)?;
@@ -3323,15 +3324,47 @@ async fn execute_effect(
                     let run_active = thread.and_then(|t| t.active_run_id).as_ref() == Some(run_id)
                         && ProjectionStore::get_run(conn, run_id)?
                             .is_some_and(|r| &r.thread_id == thread_id && r.status.is_active());
-                    if thread_open && run_active {
+                    let strict_violation = if thread_open && run_active {
+                        if let Some(latest_topic) =
+                            ProjectionStore::get_topic_by_lead_thread_id(conn, thread_id)?
+                        {
+                            let level = acquisition.adapter.capabilities().lead_enforcement;
+                            if level == cgear_contracts::LeadEnforcementLevel::Unsupported {
+                                Some(format!(
+                                    "Provider `{}` does not support Topic Lead coordination mode",
+                                    run.provider_instance_id
+                                ))
+                            } else if latest_topic.strict_enforcement
+                                && level != cgear_contracts::LeadEnforcementLevel::Enforced
+                            {
+                                Some(format!(
+                                    "Topic `{}` requires strict Lead enforcement, but provider `{}` only supports {:?} mode",
+                                    latest_topic.title, run.provider_instance_id, level
+                                ))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if thread_open && run_active && strict_violation.is_none() {
                         conn.execute(
                             "INSERT INTO provider_turn_bindings(run_id, session_id) VALUES (?1, ?2)
                              ON CONFLICT(run_id) DO NOTHING",
                             params![run_id.as_str(), acquisition.session_id.as_str()],
                         )?;
                     }
-                    (thread_open, run_active)
+                    (thread_open, run_active, strict_violation)
                 };
+                if let Some(reason) = strict_violation {
+                    let _ = session_manager
+                        .close_session(thread_id, &acquisition.session_id)
+                        .await;
+                    anyhow::bail!("{reason}");
+                }
                 if !thread_open {
                     let _ = session_manager
                         .close_session(thread_id, &acquisition.session_id)

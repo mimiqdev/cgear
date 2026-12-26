@@ -281,6 +281,17 @@ fn is_missing_codex_rollout_error(err: &CodexRpcError) -> bool {
         || lower.contains("unknown thread")
 }
 
+fn parse_toml_key_token(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(quoted) = trimmed.strip_prefix('"') {
+        quoted.split('"').next().unwrap_or("").trim().to_owned()
+    } else if let Some(single) = trimmed.strip_prefix('\'') {
+        single.split('\'').next().unwrap_or("").trim().to_owned()
+    } else {
+        trimmed.split('.').next().unwrap_or("").trim().to_owned()
+    }
+}
+
 /// Collects `-c mcp_servers.<name>.enabled=false` overrides for all non-`cgear` MCP servers
 /// declared in Codex's native user or project `config.toml` so Lead sessions cannot inherit
 /// unapproved external MCP tools.
@@ -313,8 +324,9 @@ fn build_codex_disable_native_mcp_args(
         let Ok(raw) = std::fs::read_to_string(&path) else {
             continue;
         };
+        let mut in_mcp_servers_table = false;
         for line in raw.lines() {
-            // Strip inline `#` comments outside double quotes before parsing `[mcp_servers.<name>]`.
+            // Strip inline `#` comments outside double quotes.
             let mut stripped = String::with_capacity(line.len());
             let mut in_quotes = false;
             let mut escaped = false;
@@ -340,20 +352,70 @@ fn build_codex_disable_native_mcp_args(
                 stripped.push(ch);
             }
             let trimmed = stripped.trim();
-            let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+            if trimmed.is_empty() {
                 continue;
-            };
-            let inner = inner.trim();
-            let Some(rest) = inner.strip_prefix("mcp_servers.") else {
+            }
+            if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                let inner = inner.trim();
+                in_mcp_servers_table = inner == "mcp_servers";
+                if let Some(rest) = inner.strip_prefix("mcp_servers.") {
+                    let name = parse_toml_key_token(rest);
+                    if !name.is_empty() && name != "cgear" {
+                        names.insert(name);
+                    }
+                }
                 continue;
-            };
-            let name = if let Some(quoted) = rest.strip_prefix('"') {
-                quoted.split('"').next().unwrap_or("").trim()
-            } else {
-                rest.split('.').next().unwrap_or("").trim()
-            };
-            if !name.is_empty() && name != "cgear" {
-                names.insert(name.to_owned());
+            }
+            // Handle `[mcp_servers]` followed by `foo = { ... }` or `foo.command = ...`
+            if in_mcp_servers_table {
+                if let Some((lhs, _)) = trimmed.split_once('=') {
+                    let name = parse_toml_key_token(lhs.trim());
+                    if !name.is_empty() && name != "cgear" {
+                        names.insert(name);
+                    }
+                }
+                continue;
+            }
+            // Handle top-level `mcp_servers.<name>... = ...` or `mcp_servers = { name = { ... } }`
+            if let Some(rest) = trimmed.strip_prefix("mcp_servers.") {
+                if let Some((lhs, _)) = rest.split_once('=') {
+                    let name = parse_toml_key_token(lhs.trim());
+                    if !name.is_empty() && name != "cgear" {
+                        names.insert(name);
+                    }
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("mcp_servers") {
+                let rest_trim = rest.trim_start();
+                if let Some(after_eq) = rest_trim.strip_prefix('=') {
+                    let body = after_eq.trim();
+                    if let Some(inline) = body.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                        // Extract top-level keys inside `mcp_servers = { key1 = { ... }, key2 = { ... } }`
+                        let mut depth = 0usize;
+                        let mut start = 0usize;
+                        for (idx, ch) in inline.char_indices() {
+                            match ch {
+                                '{' | '[' => depth += 1,
+                                '}' | ']' => depth = depth.saturating_sub(1),
+                                ',' if depth == 0 => {
+                                    if let Some((lhs, _)) = inline[start..idx].split_once('=') {
+                                        let name = parse_toml_key_token(lhs.trim());
+                                        if !name.is_empty() && name != "cgear" {
+                                            names.insert(name);
+                                        }
+                                    }
+                                    start = idx + 1;
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some((lhs, _)) = inline[start..].split_once('=') {
+                            let name = parse_toml_key_token(lhs.trim());
+                            if !name.is_empty() && name != "cgear" {
+                                names.insert(name);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -447,22 +509,23 @@ fn verify_codex_lead_thread_policy(response: &Value) -> Result<(), String> {
 
     let approval_policy = response
         .pointer("/thread/approvalPolicy")
-        .and_then(Value::as_str)
-        .or_else(|| response.get("approvalPolicy").and_then(Value::as_str));
-    match approval_policy {
+        .or_else(|| response.get("approvalPolicy"));
+    match approval_policy.and_then(Value::as_str) {
         Some("never") => Ok(()),
-        Some(other) => Err(format!(
-            "Codex Lead effective approvalPolicy violation: expected 'never', got '{other}'"
-        )),
-        None => Err(
-            "Codex Lead effective approvalPolicy violation: response omitted approvalPolicy"
-                .to_owned(),
-        ),
+        _ => match approval_policy {
+            Some(other) => Err(format!(
+                "Codex Lead effective approvalPolicy violation: expected 'never', got {other}"
+            )),
+            None => Err(
+                "Codex Lead effective approvalPolicy violation: response omitted approvalPolicy"
+                    .to_owned(),
+            ),
+        },
     }
 }
 
 /// Verifies `turn/start` response or `thread/settings/updated` notification when Codex reports
-/// sandboxPolicy or approvalPolicy.
+/// sandboxPolicy or approvalPolicy. Rejects non-string object forms (e.g. `{"granular": ...}`).
 fn verify_codex_lead_turn_policy(response: &Value) -> Result<(), String> {
     if let Some(sandbox) = extract_codex_sandbox_value(response)
         && !is_codex_readonly_sandbox(sandbox)
@@ -473,18 +536,13 @@ fn verify_codex_lead_turn_policy(response: &Value) -> Result<(), String> {
     }
     let approval_policy = response
         .pointer("/turn/approvalPolicy")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            response
-                .pointer("/threadSettings/approvalPolicy")
-                .and_then(Value::as_str)
-        })
-        .or_else(|| response.get("approvalPolicy").and_then(Value::as_str));
+        .or_else(|| response.pointer("/threadSettings/approvalPolicy"))
+        .or_else(|| response.get("approvalPolicy"));
     if let Some(ap) = approval_policy
-        && ap != "never"
+        && ap.as_str() != Some("never")
     {
         return Err(format!(
-            "Codex Lead turn approvalPolicy violation: expected 'never', got '{ap}'"
+            "Codex Lead turn approvalPolicy violation: expected 'never', got {ap}"
         ));
     }
     Ok(())
