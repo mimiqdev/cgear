@@ -143,6 +143,15 @@ import {
   isPlanModeTurn,
   splitAssistantMessagePlanSegments,
 } from "./proposedPlan";
+import {
+  classifyToolCallItem,
+  extractReadableToolOutput,
+  extractToolCallPaths,
+  extractToolCommandPreview,
+  extractToolSummary,
+  resolveToolCallPresentation,
+  type ToolCallCategory,
+} from "./toolCallPresentation";
 import { ProposedPlanCard } from "./ProposedPlanCard";
 import { ThreadFindBar } from "./ThreadFindBar";
 import {
@@ -193,8 +202,6 @@ type ErrorItem = Extract<TurnItem, { type: "error" }>;
 type SystemNoteItem = Extract<TurnItem, { type: "system_note" }>;
 export type WorkLogItem = ReasoningItem | ToolCallItem;
 type NonWorkLogItem = Exclude<TurnItem, WorkLogItem>;
-
-type ToolCallCategory = "read" | "search" | "edit" | "command" | "tool";
 
 type TimelineSegment =
   | {
@@ -258,62 +265,6 @@ function userMessageAuthor(item: UserMessageItem): string {
       : "Agent";
 }
 
-const PATH_KEY_NAMES = ["path", "filePath", "file_path", "target_file", "filename", "file"] as const;
-const COMMAND_KEY_NAMES = ["command", "cmd", "script"] as const;
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
-  return value as Record<string, unknown>;
-}
-
-function isLikelyFilePath(value: string): boolean {
-  const trimmed = value.trim();
-  if (trimmed === "" || trimmed.length > 260) return false;
-  if (trimmed.includes("\n") || trimmed.includes("\r")) return false;
-  if (/^https?:\/\//i.test(trimmed)) return false;
-  if (trimmed.includes("/") || /\.[a-z0-9]{1,10}$/i.test(trimmed)) {
-    return !/\s{2,}/.test(trimmed);
-  }
-  return false;
-}
-
-function extractToolPaths(input: unknown): string[] {
-  const record = asRecord(input);
-  if (record === null) return [];
-  const found: string[] = [];
-  const seen = new Set<string>();
-  const add = (candidate: unknown) => {
-    if (typeof candidate !== "string") return;
-    const trimmed = candidate.trim();
-    if (!isLikelyFilePath(trimmed) || seen.has(trimmed)) return;
-    seen.add(trimmed);
-    found.push(trimmed);
-  };
-
-  for (const key of PATH_KEY_NAMES) {
-    if (key in record) add(record[key]);
-  }
-  if (Array.isArray(record.paths)) {
-    for (const entry of record.paths) add(entry);
-  }
-  if (Array.isArray(record.files)) {
-    for (const entry of record.files) add(entry);
-  }
-  return found.slice(0, 4);
-}
-
-function extractToolCommand(input: unknown): string | null {
-  const record = asRecord(input);
-  if (record === null) return null;
-  for (const key of COMMAND_KEY_NAMES) {
-    const val = record[key];
-    if (typeof val === "string" && val.trim() !== "") {
-      return val.trim().replace(/\s+/g, " ");
-    }
-  }
-  return null;
-}
-
 function firstLinePreview(text: string, maxLen = 96): string {
   const line = text
     .split(/\r?\n/)
@@ -325,27 +276,6 @@ function firstLinePreview(text: string, maxLen = 96): string {
 
 function isWorkLogItem(item: TurnItem): item is WorkLogItem {
   return item.type === "reasoning" || item.type === "tool_call";
-}
-
-function classifyToolCall(item: ToolCallItem): ToolCallCategory {
-  const name = item.toolName.toLowerCase();
-  if (
-    extractToolCommand(item.input) !== null ||
-    /^(bash|sh|shell|exec|terminal|cmd|run_command|command|run)/.test(name) ||
-    /shell|exec|command|terminal/.test(name)
-  ) {
-    return "command";
-  }
-  if (/edit|write|patch|replace|create_file|delete|remove|insert|modify|update_file/.test(name)) {
-    return "edit";
-  }
-  if (/search|grep|rg|find|glob|list_dir|list_files|browse|query|lookup/.test(name)) {
-    return "search";
-  }
-  if (/read|cat|view|open_file|get_file|inspect|stat|fetch/.test(name)) {
-    return "read";
-  }
-  return "tool";
 }
 
 export function summarizeWorkGroup(entries: readonly WorkLogItem[]): {
@@ -373,7 +303,7 @@ export function summarizeWorkGroup(entries: readonly WorkLogItem[]): {
         activeEntry = entry;
       }
     } else {
-      const category = classifyToolCall(entry);
+      const category = classifyToolCallItem(entry);
       if (category === "read") reads += 1;
       else if (category === "search") searches += 1;
       else if (category === "edit") edits += 1;
@@ -418,21 +348,24 @@ export function summarizeWorkGroup(entries: readonly WorkLogItem[]): {
       liveLabel = fallbackEntry.streaming ? "Thinking…" : "Thought";
       liveIcon = "sparkles";
     } else {
-      const category = classifyToolCall(fallbackEntry);
-      const cmd = extractToolCommand(fallbackEntry.input);
-      const paths = extractToolPaths(fallbackEntry.input);
+      const category = classifyToolCallItem(fallbackEntry);
+      const summaryText = extractToolSummary(fallbackEntry.input);
+      const cmd = extractToolCommandPreview(fallbackEntry.input, fallbackEntry.toolName);
+      const paths = extractToolCallPaths(fallbackEntry.input);
+      const pres = resolveToolCallPresentation(fallbackEntry);
       if (cmd !== null) {
-        const preview = cmd.length > 72 ? `${cmd.slice(0, 72)}…` : cmd;
+        const text = summaryText ?? cmd;
+        const preview = text.length > 72 ? `${text.slice(0, 72)}…` : text;
         liveLabel = `Running ${preview}…`;
         liveIcon = "terminal";
       } else if (category === "search") {
-        liveLabel = `Running ${fallbackEntry.toolName}…`;
+        liveLabel = `Running ${pres.label}…`;
         liveIcon = "search";
       } else if (paths[0] !== undefined) {
-        liveLabel = `Running ${fallbackEntry.toolName} ${paths[0]}…`;
+        liveLabel = `Running ${pres.label} ${paths[0]}…`;
         liveIcon = "fileCode";
       } else {
-        liveLabel = `Running ${fallbackEntry.toolName}…`;
+        liveLabel = `Running ${pres.label}…`;
         liveIcon = "wrench";
       }
     }
@@ -4297,7 +4230,7 @@ function ToolCallRow(props: {
   let outputScroll: ScrollRef | undefined;
   let followOutput = true;
   const stream = signal<OutputFrame | null>(null);
-  const command = computed(() => classifyToolCall(props.item()) === "command");
+  const command = computed(() => classifyToolCallItem(props.item()) === "command");
   const itemId = computed(() => props.item().id);
   const threadId = computed(() => props.item().threadId);
   const detailsTruncated = computed(() => props.item().detailsTruncated === true);
@@ -4334,27 +4267,41 @@ function ToolCallRow(props: {
     if (!props.expanded() || !open() || !command()) return;
     return props.registry.activeStore()?.commandOutputs.watch(threadId(), itemId(), frame => stream.set(frame));
   });
-  const outputText = computed(() => stream()?.text ?? formatPayload(props.item().output));
-  const detectedPaths = computed(() => extractToolPaths(props.item().input));
-  const commandSummary = computed(() => extractToolCommand(props.item().input));
+  const outputText = computed(
+    () =>
+      stream()?.text ??
+      extractReadableToolOutput(props.item().output) ??
+      formatPayload(props.item().output),
+  );
+  const detectedPaths = computed(() => extractToolCallPaths(props.item().input));
+  const presentation = computed(() => resolveToolCallPresentation(props.item()));
+  const extraInputText = computed(() => {
+    const extra = presentation().extraInput;
+    return extra !== null ? formatPayload(extra) : "";
+  });
   const icon = computed(() =>
-    toolIconName(commandSummary(), detectedPaths(), classifyToolCall(props.item())),
+    toolIconName(
+      presentation().rawCommand,
+      detectedPaths(),
+      classifyToolCallItem(props.item()),
+    ),
   );
   const hasDetails = computed(
     () =>
+      presentation().rawCommand !== null ||
       inputText().trim() !== "" ||
       outputText().trim() !== "" ||
       props.item().exitCode !== undefined,
   );
-  const inlineSummary = computed(() => {
-    const cmd = commandSummary();
-    if (cmd !== null) return cmd;
-    const firstPath = detectedPaths()[0];
-    if (firstPath !== undefined) return firstPath;
-    if (props.item().status === "inProgress") return "Running…";
-    if (props.item().status === "pending") return "Queued";
-    return "";
-  });
+  const copySectionText = (text: string, label: string) => {
+    const write = writeTextToBrowserClipboard(text);
+    if (write !== null) {
+      void write.then(
+        () => toast.success(`${label} copied`),
+        () => undefined,
+      );
+    }
+  };
 
   return (
     <View class="mb-0">
@@ -4364,7 +4311,7 @@ function ToolCallRow(props: {
       >
         <CollapsibleTrigger
           testID={`tool-call-toggle-${itemId()}`}
-          class="min-h-6 w-full flex-row items-center gap-2 rounded-md px-1 hover:bg-accent/35 active:opacity-70"
+          class="h-6 w-full flex-row items-center gap-2 overflow-hidden rounded-md px-1 hover:bg-accent/35 active:opacity-70"
         >
           <If when={props.item().status === "inProgress"}>
             <UiIcon
@@ -4376,12 +4323,20 @@ function ToolCallRow(props: {
           <If when={props.item().status !== "inProgress"}>
             <UiIcon name={icon()} class="size-3.5 shrink-0 tint-muted-foreground" />
           </If>
-          <Text class="shrink-0 text-xs font-medium text-muted-foreground">
-            {props.item().toolName}
+          <Text class="max-w-44 shrink-0 truncate text-xs font-medium text-muted-foreground">
+            {presentation().label}
           </Text>
-          <Text class="flex-1 min-w-0 truncate text-xs font-mono text-muted-foreground opacity-80">
-            {inlineSummary()}
+          <Text
+            class="flex-1 min-w-0 truncate text-xs text-muted-foreground opacity-85"
+            classList={{ "font-mono": presentation().detailMono }}
+          >
+            {presentation().detail}
           </Text>
+          <If when={presentation().lineCountHint !== null}>
+            <Text class="shrink-0 font-mono text-[11px] text-muted-foreground/70">
+              {presentation().lineCountHint}
+            </Text>
+          </If>
           <If when={props.item().exitCode !== undefined && props.item().exitCode !== 0}>
             <Badge
               variant="destructive"
@@ -4443,17 +4398,76 @@ function ToolCallRow(props: {
                 </Each>
               </View>
             </If>
-            <If when={!excerpt() && inputText().trim() !== ""}>
+            <If when={!excerpt() && presentation().rawCommand !== null}>
+              <View class="gap-1" selectable>
+                <View class="flex-row items-center justify-between gap-2">
+                  <Text class="text-xs text-muted-foreground">
+                    {presentation().commandLineCount > 1
+                      ? `Command · ${presentation().commandLineCount} lines`
+                      : "Command"}
+                  </Text>
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    icon="copy"
+                    accessibilityLabel="Copy command"
+                    onPress={() => copySectionText(presentation().rawCommand!, "Command")}
+                    class="size-5 rounded text-muted-foreground"
+                  />
+                </View>
+                <Scroll style={{ maxHeight: 220 }}>
+                  <Text
+                    testID="tool-command-body"
+                    class="text-xs font-mono leading-relaxed text-foreground"
+                  >
+                    {presentation().rawCommand}
+                  </Text>
+                </Scroll>
+              </View>
+            </If>
+            <If when={!excerpt() && presentation().rawCommand !== null && extraInputText().trim() !== ""}>
               <View class="gap-0.5" selectable>
-                <Text class="text-xs text-muted-foreground">Input</Text>
-                <Text class="text-xs font-mono leading-relaxed text-foreground">{inputText()}</Text>
+                <Text class="text-xs text-muted-foreground">Arguments</Text>
+                <Scroll style={{ maxHeight: 160 }}>
+                  <Text class="text-xs font-mono leading-relaxed text-foreground">
+                    {extraInputText()}
+                  </Text>
+                </Scroll>
+              </View>
+            </If>
+            <If when={!excerpt() && presentation().rawCommand === null && inputText().trim() !== ""}>
+              <View class="gap-1" selectable>
+                <View class="flex-row items-center justify-between gap-2">
+                  <Text class="text-xs text-muted-foreground">Input</Text>
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    icon="copy"
+                    accessibilityLabel="Copy input"
+                    onPress={() => copySectionText(inputText(), "Input")}
+                    class="size-5 rounded text-muted-foreground"
+                  />
+                </View>
+                <Scroll style={{ maxHeight: 220 }}>
+                  <Text class="text-xs font-mono leading-relaxed text-foreground">{inputText()}</Text>
+                </Scroll>
               </View>
             </If>
             <If when={!excerpt() && outputText().trim() !== ""}>
-              <View class="gap-0.5" selectable>
-                <Text class="text-xs text-muted-foreground">
-                  {stream()?.truncated ? "Output · earlier lines omitted" : "Output"}
-                </Text>
+              <View class="gap-1" selectable>
+                <View class="flex-row items-center justify-between gap-2">
+                  <Text class="text-xs text-muted-foreground">
+                    {stream()?.truncated ? "Output · earlier lines omitted" : "Output"}
+                  </Text>
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    icon="copy"
+                    accessibilityLabel="Copy output"
+                    onPress={() => copySectionText(outputText(), "Output")}
+                    class="size-5 rounded text-muted-foreground"
+                  />
+                </View>
                 <Scroll
                   style={{ maxHeight: 280 }}
                   ref={node => { outputScroll = node; }}

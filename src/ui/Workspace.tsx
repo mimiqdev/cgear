@@ -1769,9 +1769,6 @@ export function Workspace(props: WorkspaceProps) {
             class="relative h-full w-full"
             testID="workspace-sidebar-panel"
           >
-            <If when={vimPaneIndicatorVisible("sidebar")}>
-              <View class="pointer-events-none absolute top-0 left-0 right-0 z-30 h-0.5 bg-primary/60" />
-            </If>
             <If when={!compact()}>
               <Sidebar
                 notifications={notifications}
@@ -1816,9 +1813,6 @@ export function Workspace(props: WorkspaceProps) {
               if (activeVimMode.enabled()) activeVimMode.activePane.set("timeline");
             }}
           >
-            <If when={vimPaneIndicatorVisible("timeline")}>
-              <View class="pointer-events-none absolute top-0 left-0 right-0 z-30 h-0.5 bg-primary/60" />
-            </If>
             <If when={!sidebarOpen()}>
               <View
                 class="absolute left-3 top-2.5 z-20 rounded-md bg-background/90"
@@ -2167,9 +2161,6 @@ export function Workspace(props: WorkspaceProps) {
             class="relative h-full w-full"
             testID="workspace-inspector-panel"
           >
-            <If when={vimPaneIndicatorVisible("right")}>
-              <View class="pointer-events-none absolute top-0 left-0 right-0 z-30 h-0.5 bg-primary/60" />
-            </If>
             <If when={layout().inlineInspectorVisible}>
               <RightPanel
                 registry={registry}
