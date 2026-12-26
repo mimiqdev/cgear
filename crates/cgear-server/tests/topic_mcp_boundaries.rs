@@ -820,8 +820,10 @@ async fn blind_context_policy_worker_enforces_default_deny_mcp_allowlist_and_blo
         .filter_map(|t| t.get("name").and_then(Value::as_str))
         .collect();
     assert!(
-        exposed_names.contains(&"tool_search") && exposed_names.contains(&"tool_call"),
-        "blind worker should still have allowlisted tool_search/tool_call: {exposed_names:?}"
+        exposed_names.contains(&"tool_search")
+            && exposed_names.contains(&"tool_call")
+            && exposed_names.contains(&"cgear_submit_output"),
+        "blind worker must eagerly expose allowlisted tool_search/tool_call/cgear_submit_output: {exposed_names:?}"
     );
     for name in &exposed_names {
         assert!(
@@ -1008,8 +1010,8 @@ async fn blind_context_policy_worker_enforces_default_deny_mcp_allowlist_and_blo
         .dispatch(OrchestrationCommand::DelegatedTaskCreate {
             command_id: CommandId::generate(),
             task_id: DelegatedTaskId::generate(),
-            parent_thread_id: lead_tid,
-            parent_run_id: lead_run,
+            parent_thread_id: lead_tid.clone(),
+            parent_run_id: lead_run.clone(),
             child_thread_id: ThreadId::generate(),
             child_run_id: RunId::generate(),
             title: "Conflicting Blind Replay".to_owned(),
@@ -1018,7 +1020,7 @@ async fn blind_context_policy_worker_enforces_default_deny_mcp_allowlist_and_blo
             model_selection: test_model(),
             runtime_mode: RuntimeMode::FullAccess,
             interaction_mode: InteractionMode::Default,
-            client_request_id: Some(req_id),
+            client_request_id: Some(req_id.clone()),
             isolation: Some(WorkspaceMode::Shared),
             wake_policy: DelegatedWakePolicy::OnComplete,
             target_project_id: Some(ProjectId::new("proj_blind")),
@@ -1028,4 +1030,30 @@ async fn blind_context_policy_worker_enforces_default_deny_mcp_allowlist_and_blo
         .await
         .unwrap();
     assert_eq!(r_idemp_blind.status, CommandReceiptStatus::Rejected);
+
+    // Also verify MCP delegate_task fast-path idempotency rejects contextPolicy conflicts.
+    let lead_token = state
+        .mcp_registry
+        .prepare_run(&lead_tid, &lead_run)
+        .await
+        .unwrap()
+        .env
+        .get(cgear_provider_pi::mcp_extension::CGEAR_MCP_BEARER_TOKEN_ENV)
+        .cloned()
+        .unwrap();
+    let (_, mcp_conflict) = mcp_call(
+        &app,
+        &lead_token,
+        "delegate_task",
+        json!({
+            "task": "conflicting replay via mcp",
+            "clientRequestId": req_id,
+            "contextPolicy": "blind"
+        }),
+    )
+    .await;
+    assert!(
+        is_mcp_tool_error(&mcp_conflict),
+        "MCP delegate_task must reject conflicting clientRequestId contextPolicy: {mcp_conflict}"
+    );
 }

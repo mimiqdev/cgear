@@ -1609,10 +1609,13 @@ impl OrchestratorMcpService {
                             && (TOPIC_READ_TOOL_NAMES.contains(&spec.name)
                                 || TOPIC_WRITE_TOOL_NAMES.contains(&spec.name)
                                 || spec.name == "task_cancel");
+                        let eager_for_blind = matches!(access.role, ThreadToolRole::BlindWorker)
+                            && spec.name == "cgear_submit_output";
                         access.is_available(spec)
                             && (mode == McpToolExposureMode::Full
                                 || spec.exposure == ToolExposure::Eager
-                                || eager_for_lead)
+                                || eager_for_lead
+                                || eager_for_blind)
                     })
             })
             .collect()
@@ -2757,14 +2760,33 @@ impl OrchestratorMcpService {
                     .db()
                     .lock()
                     .map_err(|_| McpToolError::internal("database lock poisoned"))?;
-                ProjectionStore::find_delegated_task_by_client_request(
-                    db.connection(),
+                let conn = db.connection();
+                match ProjectionStore::find_delegated_task_by_client_request(
+                    conn,
                     &self.scope.parent_run_id,
                     req_id,
                 )
                 .map_err(|e| McpToolError::internal(e.to_string()))?
+                {
+                    Some(task_record) => {
+                        let existing_policy =
+                            ProjectionStore::get_thread_shell(conn, &task_record.child_thread_id)
+                                .map_err(|e| McpToolError::internal(e.to_string()))?
+                                .map(|t| t.context_policy)
+                                .unwrap_or(cgear_contracts::ThreadContextPolicy::Normal);
+                        Some((task_record, existing_policy))
+                    }
+                    None => None,
+                }
             };
-            if let Some(task_record) = existing {
+            if let Some((task_record, existing_policy)) = existing {
+                let requested_policy =
+                    context_policy.unwrap_or(cgear_contracts::ThreadContextPolicy::Normal);
+                if existing_policy != requested_policy {
+                    return Err(McpToolError::invalid(format!(
+                        "clientRequestId `{req_id}` already exists with contextPolicy `{existing_policy:?}`, conflicting with requested `{requested_policy:?}`"
+                    )));
+                }
                 return serde_json::to_value(&task_record)
                     .map_err(|e| McpToolError::internal(e.to_string()));
             }
