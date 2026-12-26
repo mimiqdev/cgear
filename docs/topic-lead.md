@@ -55,7 +55,9 @@ Topic (AggregateKind::Topic)
   * `session_epoch INTEGER NOT NULL DEFAULT 1`（与 `threads.session_epoch` 严格对齐；会话恢复查询必须过滤 `WHERE session_epoch = thread.session_epoch`，不再仅按创建时间取最新记录）
 * `runs` 新增：
   * `delegation_grant_json TEXT`（持久化本次 Run 的委派授权快照：`{ runtimeCeiling, grantedBySessionId?, peerCeiling?, topicRevision }`，按任务血缘继承并取交集）
-* `events` / `command_receipts` / `cgear-contracts` / `src/contracts.ts` / `ShellStream`：正式引入 `AggregateKind::Topic`，所有 Topic 写操作均走 `Orchestrator` + `EventSink` 事务与幂等回执。
+* `events` / `command_receipts` / `cgear-contracts` / `src/contracts.ts` / `ShellStream`：
+  * 正式引入 `AggregateKind::Topic`，所有 Topic 写操作均走 `Orchestrator` + `EventSink` 事务与幂等回执。
+  * 在 `ShellSnapshot` / `ShellStream` 增量推送中下发服务端权威的**轻量待办摘要 `PendingAttentionItem`**（稳定键 `(environmentId, threadId, requestKind, requestId)`、`topicId?`、`projectId`、`title`、`createdAt`，**绝不含密钥明文**），统一覆盖 `runtime_requests (pending)`、`turn_items` 中未完成密钥请求、自动推进耗尽暂停与 Lead 汇总中断——使首屏冷启动、增量更新与断线重连三处完全一致，无需订阅未打开 Worker 的完整 `ThreadStream`。
 
 ### 2.2 新增表与数据库不变量
 ```sql
@@ -280,7 +282,13 @@ enforcement        : 'enforced' | 'advisory' | 'unsupported'
   * **身份不变量**：首版**只允许对空闲 Worker 执行续派**（同一 `child_thread_id` 至多存在 **1 条非终态 `DelegatedTask`**）；关键的**审批响应与完成确认入口**按 `run_id → delegated_task_id` 精确绑定，不对全仓无关历史查询做过度重构。
 * 非 `blind` Worker 默认附带简洁**证据合同**（改动清单 / 运行命令与真实输出 / 未验证项及原因 / 阻塞选项与后果）。
 
-### 5.2 复用既有汇报机制、统一 `Needs You` 与独立「暂停 Topic」控制
+### 5.2 复用既有汇报机制、四维正交状态与统一 `Needs You`
+* **四维正交状态派生（互不覆盖）**：Topic 的运行时呈现严格拆分为四个独立派生维度：
+  1. **自动推进态**：`active | paused`（源自 `topics.automation_paused`）；
+  2. **执行态**：`runningWorkerCount`（活跃子线程/运行中 `delegated_tasks`）；
+  3. **待办态**：`pendingAttentionCount`（源自服务端 `PendingAttentionItem` 投影）；
+  4. **连接态**：`connected | stale`（源自所属 Environment 连接状态，断线时显式标明数据可能过期）。
+  * **暂停与执行可同时存在**（例如「自动推进已暂停 · 2 个 Worker 运行中 · 1 项待处理」）；最后一个 Worker 完成后运行数归零，**绝不自动将 Topic 标为 `done`**。
 * **一键暂停 Topic 自动推进（`topics.automation_paused`）与连续自动推进预算**：
   * 使用独立字段（不复用会被中断、手动排队恢复和重启恢复改写的 `threads.queue_held`）——暂停期间**用户仍可正常与 Lead 对话**，正在跑的 Worker 正常完成并保留结果与 `Needs You` 项，但服务端统一阻止**已排队唤醒、自动唤醒、`/goal` 续跑、重启自动续跑及新的自动派发**；用户显式恢复后再按合并规则统一投递积压结果。
   * **防无限烧额度**：`max_auto_turns_per_human_turn`（默认 15，0 为不限）限制单次人工触发后的连续自动推进回合数，耗尽时自动置 `automation_paused = 1` 并向 `Needs You` 发出提示等待人类确认继续。
@@ -288,8 +296,8 @@ enforcement        : 'enforced' | 'advisory' | 'unsupported'
 * **投递前持久化合并窗口（8 秒）**：
   * 在 `notification_mailbox` 投递给 Lead **之前**设置持久化 `deliver_after` 合并窗口（最大 **8 秒**），避免空闲 Lead 收到第 1 个结果就立刻开回合、或运行中 Lead 被逐条 Steer；若该批次所有并发子任务提前全部完成则立刻投递；人类 `Ask` / 密钥请求立即呈现不等待。
   * **统一预算函数（覆盖首次合并与撤回重组）**：`merge_waiting_completion` 与 [withdraw_waiting_completion](../crates/cgear-core/src/orchestrator.rs#L10614) 必须共用同一个预算格式化函数，严格执行**总字节上限 `24,000` bytes**（远低于现有 [orchestrator.rs:10685](../crates/cgear-core/src/orchestrator.rs#L10685) 的 96,000 字节拆分阈值），且**省略引用索引计入总预算**；单条按头尾截断，若连紧凑引用索引自身也超出总预算，则只输出可容纳的前 K 条 `threadId / taskId / status` 并附带分页尾注（`... 另有 M 项已完成任务，请调用 cgear_topic_get 或 task_status 分页查看`）。
-* **统一 `Needs You` 投影（覆盖 `runtime_requests` + 待处理密钥请求）**：
-  * 同时聚合子线程的 `runtime_requests`（审批/提问）与 `TurnItem` 中的待处理密钥请求（[secret_tools.rs:186](../crates/cgear-server/src/mcp/secret_tools.rs#L186)），避免折叠 Worker 后遗漏密钥输入；密钥卡片仅提供安全输入入口，绝不向 Lead 暴露密钥值。
+* **统一 `Needs You` 服务端投影（覆盖冷启动密钥请求）**：
+  * 由于现有 `ThreadShell.pendingRequestCount` 不包含 `TurnItem` 中的密钥请求（[secret_tools.rs:186](../crates/cgear-server/src/mcp/secret_tools.rs#L186)），由服务端在 `ShellStream` 直接聚合下发 `PendingAttentionItem` 摘要（含 `runtime_requests`、待处理密钥请求、自动暂停与汇总中断，绝不含密钥值），确保从未打开过的折叠 Worker 在刷新冷启动后仍准确显示待办。
   * 回答前服务端实时核查该子线程当前请求是否仍为 `pending` 且 ID 匹配，否则返回冲突（HTTP 409 / WS 冲突回执）并刷新卡片。
 
 ### 5.3 Provider Session 轮换（基于 `session_epoch` 的严格代次隔离）
@@ -327,6 +335,7 @@ enforcement        : 'enforced' | 'advisory' | 'unsupported'
   * 置顶（Pinned）+ 活跃（Active）两段均采用**手动稳定顺序**（绝不因后台 Worker 完成或新回复上下跳位，护住空间记忆）；
   * 平时每个 Topic 严格占 **1 行**（状态点 + 标题 + `needs_you` 计数）；`Archived` 直接复用现网 `FILTER_OPTIONS` 下拉筛选，不在主列表单独占行；
   * **方案 3 临时单行 Worker 指示**：平时彻底隐藏 Worker；仅当用户在主区点开某个 Worker 的对话详情时，在父 Topic 下方**临时挂出 1 行缩进高亮 `↳ Worker`**（`‹ / ›` 切换待办时该行同步更新），点击父 Topic 行或切回 Lead 时立刻自动收起。
+  * **跨目标巡检预留位（后续增强，不增首版范围）**：`Topics` 标题旁预留「查看全部（`All Topics`）」入口，与 `Needs You`、`Topic Overview` 形成清晰三入口分工（`All Topics` 看哪些目标还在推进，纯事实投影不调模型生成摘要，点行进 `Overview`、点待办数进按该 Topic 筛选的 `Needs You`；普通独立线程继续留在 `Projects`，不强迫迁移）。
 * **`Projects` 次区**：保留现有 `Project → 普通 Thread` 树并支持整体一键折叠、默认折叠空闲仓库；隐藏 `topic_scratch` 内部项目；普通线程右键支持一键「升级为 Topic」或「归入已有 Topic」（归入后从原 Project 列表移走，单一归属不重复）。
 * **多仓渐进显露**：单项目 Topic 隐藏仓库标签保持极简；绑定 ≥2 个 Project 时，自动在 Topic 绑定区（附带一句话职责说明）、Worker 列表/DAG 节点和 `Needs You` 卡片上亮出所属仓库标签。
 
@@ -334,7 +343,10 @@ enforcement        : 'enforced' | 'advisory' | 'unsupported'
 在现网 `ChatHeader (h-11)` 右侧提供轻量分段切换 `Chat | Overview`：
 1. **`Chat`（默认视图，90% 日常停留）**：
    * 默认展示 **Lead 主对话**；点击 `Needs You` 的 Worker 上下文或从 `Overview` 点进某个 Worker 时，**主消息区直接切到该 Worker 的完整对话**（Header 显示 `← Lead / Worker 名 + 仓库` 面包屑），**绝不强行弹右边栏**。
-   * **原地闭环 `ApprovalBar`（复用 [ApprovalBar.tsx](../src/ui/ApprovalBar.tsx) + [SecretRequestCard.tsx](../src/ui/SecretRequestCard.tsx)）**：待审批、提问与密钥卡直接停靠在消息区正下方、输入框正上方；当一个 Topic 同时存在多条并行 Worker 待办时提供 `‹ 1/2 ›` 轻翻页，**点击左右切换时同步切换上方的主消息上下文与左边栏临时 `↳ Worker` 指示行**，清零后自动回到 Lead 对话。
+   * **原地闭环 `ApprovalBar` 与请求身份锚定（复用 [ApprovalBar.tsx](../src/ui/ApprovalBar.tsx) + [SecretRequestCard.tsx](../src/ui/SecretRequestCard.tsx)）**：
+     * 待审批、提问与密钥卡直接停靠在消息区正下方、输入框正上方；多条并行待办时提供 `‹ 1/2 ›` 轻翻页，**左右切换同步更换上方的主消息上下文与左边栏临时 `↳ Worker` 指示行**。
+     * **按请求身份锚定（防多端竞态误批）**：当前聚焦项按 `(environmentId, threadId, requestKind, requestId)` 定位，页码仅负责展示。若本 Topic 有 A、B 两条请求且用户正聚焦 B，另一设备处理了 A 时，主时间线、侧栏临时行与 `ApprovalBar` 均保持指向 B（页码从 `2/2` 平滑变为 `1/1`）；若 B 也被处理，旧操作返回冲突并刷新，绝不误落到下一条。
+     * **清零回位与草稿恢复**：本 Topic 待办全部清零后自动回到 Lead 对话**并恢复原 Lead 输入框草稿**（即便其他 Topic 仍有待办）。
    * **显式 Worker 执行权限**：在创建 Topic 与 [ChatComposer.tsx:1049](../src/ui/ChatComposer.tsx#L1049) 权限选择器中，显式展示并允许调整 Worker 实际生效权限上限（默认继承用户所选权限并与 Host/会话取交集）。
    * 支持 `cgear://thread/<id>` 反幻觉深链接（编造 ID 渲染灰字删除线）。
 2. **`Overview`（Topic 详情页，按需全宽展开）**：
@@ -356,9 +368,9 @@ enforcement        : 'enforced' | 'advisory' | 'unsupported'
 | **Phase 2：委派编排与收口体验** | **跨项目目标路由（Scratch Lead → 目标 User Project Worktree 与跨项目访问授权）** + 沿原始任务继承并取交集的 `delegation_grant` + **`delegate_task(targetThreadId)` 空闲续派与 `run_id → delegated_task_id` 精确归属** + 统一 MCP 白名单（含普通 Topic Worker 边界）+ **人类审批守卫（直达人类不误唤醒 Lead）** + **独立 `topics.automation_paused` 暂停控制与连续推进预算** + 全局 `Needs You` + `ApprovalBar` 同步切主区 Worker 上下文 + 临时单行 `↳ Worker` 指示 + 证据合同 + 投递前 8 秒持久化合并窗口与 24 KB 统一预算 | 跨项目委派与 Worktree 归属正确；普通 Worker 无法越权建线程/代答高危审批；续派任务归属不串；低权限历史任务不被提权；暂停期间可正常与 Lead 对话且不自动唤醒；`‹ / ›` 切换同步换上方消息 |
 | **Phase 3：Provider Session 轮换 & Overview DAG** | 基于 `threads/provider_sessions.session_epoch` 的强制新 Session（含轮换后立即崩溃重启不误恢复旧会话、运行/待审批时禁止轮换）+ `created / unconfirmed` 保守重注权威快照 + 结构化引用 + `cgear_topic_thread_read` 精准补读 + **`Overview` 的 `Graph (DAG)` 拓扑视图** | Worker 运行中轮换 Lead Provider，完成结果准确投递回同一 Lead；轮换后崩盘重启或静默恢复失败均不失忆；DAG 节点直跳 Worker 上下文 |
 | **Phase 4：本机多仓选择与盲审策略** | 多项目 Topic 主项目/目标仓选择 UI 与校验 + `contextPolicy: blind`（默认拒绝 MCP 白名单封堵列表/搜索/历史/wait/import/嵌套委派） | 多仓派发落入正确仓库，盲审子线程无法读取平台历史与 Topic Memory |
-| **Phase 5：跨机器与增强能力** | Peer 远程委派/Ask 完整联动 + 可撤销父子归档级联 + Markdown 导出 + 零散线程自动聚类建议 + 可选 Delta 增量优化 | 断网重连、撤销归档、重复投递均正确收敛 |
+| **Phase 5：跨机器与增强能力** | Peer 远程委派/Ask 完整联动 + **`All Topics` 跨目标巡检页** + 可撤销父子归档级联 + Markdown 导出 + 零散线程自动聚类建议 + 可选 Delta 增量优化 | 断网重连、撤销归档、重复投递均正确收敛；`All Topics` 纯事实投影零模型开销 |
 
-### 第一批必过集成测试（10 项）
+### 第一批必过集成测试（12 项）
 1. 两端以同一 `expectedRevision` 并发修改同一 Memory，一次成功，一次返回冲突；Lead 尝试改写/恢复 `locked=1` 条目被拒。
 2. Worker 运行中对空闲 Lead 执行 Provider Session 轮换（`session_epoch += 1`）并模拟轮换后立即崩溃重启：不误恢复旧原生会话，Worker 完成后通知精准投递回同一 Lead 且仅投递一次；Lead 运行中或有未决审批时轮换被拒。
 3. Worker 提问后自行取消或变更，旧 `Ask` 卡片提交返回冲突且无法批准；Lead 尝试通过 `cgear_pending_request_respond` 自动批准高危命令被拒；折叠 Worker 发起的密钥请求准确出现在 `Needs You` 安全入口中。
@@ -369,3 +381,5 @@ enforcement        : 'enforced' | 'advisory' | 'unsupported'
 8. 同一 Topic 关联两个本地仓库并分别派发任务，Worktree、Diff 与审批归属完全正确；未指定主项目且未传 `projectId` 时明确报错。
 9. 超过 10 个 Worker 同时完成（含首次合并与撤回重组），合并汇报（含省略引用索引）严格 ≤ `24,000` 字节且可按 `threadId` 补读。
 10. 解绑已关联的 `user` Project 时，Lead 保持在固定 `topic_scratch` 上不受影响、历史 Checkpoint/Diff 不串仓、原有 Worker 历史不丢失；且模拟 10,000 回合 Topic 时热路径启动回合与详情首屏保持有界耗时。
+11. **冷启动密钥待办**：从未打开过的折叠 Worker 仅有一条待处理密钥请求，刷新页面冷启动后 `Needs You` 仍准确显示 1，处理后清零，且服务端 `PendingAttentionItem` 摘要绝不含密钥明文。
+12. **多端竞态与四维状态正交**：同一 Topic 存在 A/B 两条待办，本端翻到 B（`2/2`）时另一设备处理 A → 本端主时间线、侧栏临时行与 `ApprovalBar` 保持锁定 B（页码变 `1/1`）；处理完 B 后自动回 Lead 并恢复原 Lead 草稿（即使其他 Topic 仍有待办）；暂停自动推进期间并行 Worker 跑完后运行数归零，Topic 绝不自动变为 `done`，断线时显式标明状态可能过期。
