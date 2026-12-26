@@ -3481,38 +3481,36 @@ async fn execute_effect(
                     .as_ref()
                     == Some(run_id)
             };
-            if !is_still_active_run {
-                warn!(
-                    thread_id = %thread_id,
-                    run_id = %run_id,
-                    "skipping SteerTurn because target run is no longer the active running turn"
-                );
-                return Ok(EffectOutcome::Completed);
-            }
-            let steer_result = match session_manager.get_active(thread_id).await {
-                None => Err(anyhow::anyhow!("no active session for thread {thread_id}")),
-                Some((session_id, adapter)) => {
-                    if &session_id != expected_session {
-                        Err(anyhow::anyhow!("steer session changed for thread {thread_id}"))
-                    } else if !adapter.capabilities().turns.supports_active_steering {
-                        Err(anyhow::anyhow!(
-                            "provider adapter for thread {thread_id} does not support active steering"
-                        ))
-                    } else {
-                        adapter
-                            .steer_turn(ProviderSteerTurnInput {
-                                session_id,
-                                thread_id: thread_id.clone(),
-                                run_id: run_id.clone(),
-                                message: ProviderTurnMessage {
-                                    text: text.clone(),
-                                    sender_thread_id: sender_thread_id.clone(),
-                                    created_by,
-                                    creation_source,
-                                },
-                            })
-                            .await
-                            .map_err(Into::into)
+            let steer_result = if !is_still_active_run {
+                Err(anyhow::anyhow!(
+                    "target run {run_id} is no longer the active running turn"
+                ))
+            } else {
+                match session_manager.get_active(thread_id).await {
+                    None => Err(anyhow::anyhow!("no active session for thread {thread_id}")),
+                    Some((session_id, adapter)) => {
+                        if &session_id != expected_session {
+                            Err(anyhow::anyhow!("steer session changed for thread {thread_id}"))
+                        } else if !adapter.capabilities().turns.supports_active_steering {
+                            Err(anyhow::anyhow!(
+                                "provider adapter for thread {thread_id} does not support active steering"
+                            ))
+                        } else {
+                            adapter
+                                .steer_turn(ProviderSteerTurnInput {
+                                    session_id,
+                                    thread_id: thread_id.clone(),
+                                    run_id: run_id.clone(),
+                                    message: ProviderTurnMessage {
+                                        text: text.clone(),
+                                        sender_thread_id: sender_thread_id.clone(),
+                                        created_by,
+                                        creation_source,
+                                    },
+                                })
+                                .await
+                                .map_err(Into::into)
+                        }
                     }
                 }
             };

@@ -833,6 +833,8 @@ const TOPIC_WORKER_BLOCKED_TOOLS: &[&str] = &[
     "cgear_thread_launch",
     "cgear_thread_fork",
     "cgear_thread_transfer",
+    "cgear_thread_import",
+    "cgear_worktree_handoff",
     "cgear_pending_request_respond",
     "schedule_task",
     "list_scheduled_tasks",
@@ -3864,16 +3866,14 @@ impl OrchestratorMcpService {
             if target.id == self.scope.parent_thread_id {
                 return Ok(true);
             }
-            if let Some(ref other_topic_id) = target_topic_id
-                && other_topic_id != &topic.id
-            {
-                return Ok(false);
-            }
-            // Enforce live project binding even for Lead's own former Workers (post-unlink revokes access).
-            return Ok(topic
-                .projects
-                .iter()
-                .any(|b| b.project_id == target.project_id));
+            // Topic Lead can ONLY access its own authorized Topic Workers whose project is still bound.
+            return Ok(
+                target.lineage.parent_thread_id.as_ref() == Some(&self.scope.parent_thread_id)
+                    && topic
+                        .projects
+                        .iter()
+                        .any(|b| b.project_id == target.project_id),
+            );
         }
 
         if let Some(ref t_topic_id) = target_topic_id {
