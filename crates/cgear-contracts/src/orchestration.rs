@@ -1393,6 +1393,8 @@ pub enum OrchestrationCommand {
         target_project_id: Option<ProjectId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_thread_id: Option<ThreadId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_policy: Option<ThreadContextPolicy>,
     },
     #[serde(rename_all = "camelCase")]
     DelegatedTaskCancel {

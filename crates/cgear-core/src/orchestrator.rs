@@ -2900,6 +2900,7 @@ impl Orchestrator {
             wake_policy: input.wake_policy,
             target_project_id: None,
             target_thread_id: None,
+            context_policy: None,
         };
 
         let mut _lifecycle_cleanup: Vec<ThreadLifecycleCleanup> = Vec::new();
@@ -10442,6 +10443,7 @@ fn build_command(
             wake_policy,
             target_project_id,
             target_thread_id,
+            context_policy,
         } => {
             if let Some(ref req_id) = client_request_id
                 && ProjectionStore::find_delegated_task_by_client_request(
@@ -10617,6 +10619,18 @@ fn build_command(
                         aggregate_id: parent_thread_id.to_string(),
                         command_type,
                         error: err,
+                    });
+                }
+                if context_policy == Some(ThreadContextPolicy::Blind)
+                    || existing_child.context_policy == ThreadContextPolicy::Blind
+                {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: parent_thread_id.to_string(),
+                        command_type,
+                        error: format!(
+                            "blind contextPolicy requires a fresh Worker thread and cannot reuse targetThreadId {existing_child_id}"
+                        ),
                     });
                 }
                 if let Some(ref req_pid) = target_project_id
@@ -10929,7 +10943,7 @@ fn build_command(
                 pull_requests: Vec::new(),
                 session_epoch: 1,
                 attached_topic_id: None,
-                context_policy: ThreadContextPolicy::Normal,
+                context_policy: context_policy.unwrap_or(ThreadContextPolicy::Normal),
             };
             let child_run = RunRecord {
                 id: child_run_id.clone(),
@@ -10952,7 +10966,7 @@ fn build_command(
                 usage: None,
                 queue_order: None,
                 follows_thread_selection: false,
-                fresh_context: false,
+                fresh_context: context_policy == Some(ThreadContextPolicy::Blind),
                 output_schema: None,
                 structured_output: None,
                 delegation_grant: child_delegation_grant,

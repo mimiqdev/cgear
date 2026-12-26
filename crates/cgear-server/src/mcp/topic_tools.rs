@@ -190,9 +190,9 @@ fn require_topic_read_id(access: &ResolvedToolAccess) -> Result<TopicId, McpTool
     match &access.role {
         ThreadToolRole::TopicLead { topic_id }
         | ThreadToolRole::TopicWorker { topic_id, .. } => Ok(topic_id.clone()),
-        ThreadToolRole::Normal => Err(McpToolError::new(
+        ThreadToolRole::BlindWorker | ThreadToolRole::Normal => Err(McpToolError::new(
             "tool_unavailable",
-            "Topic read tools are only available to Topic Lead or Topic Worker sessions.",
+            "Topic read tools are only available to non-blind Topic Lead or Topic Worker sessions.",
         )),
     }
 }
@@ -200,7 +200,9 @@ fn require_topic_read_id(access: &ResolvedToolAccess) -> Result<TopicId, McpTool
 fn require_lead_topic_id(access: &ResolvedToolAccess) -> Result<TopicId, McpToolError> {
     match &access.role {
         ThreadToolRole::TopicLead { topic_id } => Ok(topic_id.clone()),
-        ThreadToolRole::TopicWorker { .. } | ThreadToolRole::Normal => Err(McpToolError::new(
+        ThreadToolRole::BlindWorker
+        | ThreadToolRole::TopicWorker { .. }
+        | ThreadToolRole::Normal => Err(McpToolError::new(
             "tool_unavailable",
             "Topic write tools are only available to Topic Lead sessions.",
         )),

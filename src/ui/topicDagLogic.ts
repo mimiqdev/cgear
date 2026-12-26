@@ -17,6 +17,7 @@ export interface TopicDagNode {
   attentionCount: number;
   layer: number;
   parentRunId?: string;
+  projectTitle?: string;
 }
 
 export interface TopicDagEdge {
@@ -42,6 +43,7 @@ export function buildTopicWorkerDag(input: {
   leadThread: Pick<ThreadShell, "id" | "status"> | null;
   workers: readonly DelegatedTaskRecord[];
   attentionItems: readonly PendingAttentionItem[];
+  projectTitlesByThread?: ReadonlyMap<ThreadId, string>;
 }): TopicWorkerDag {
   const attentionByThread = new Map<ThreadId, number>();
   for (const item of input.attentionItems) {
@@ -99,6 +101,7 @@ export function buildTopicWorkerDag(input: {
           ? "failed"
           : "completed";
     const nodeId = `worker:${w.taskId}`;
+    const projectTitle = input.projectTitlesByThread?.get(w.childThreadId);
     nodes.push({
       id: nodeId,
       threadId: w.childThreadId,
@@ -110,6 +113,7 @@ export function buildTopicWorkerDag(input: {
       attentionCount: attnCount,
       layer,
       parentRunId: w.parentRunId,
+      ...(projectTitle !== undefined ? { projectTitle } : {}),
     });
     edges.push({
       fromNodeId: leadNode.id,

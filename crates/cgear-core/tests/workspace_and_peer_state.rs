@@ -446,6 +446,7 @@ async fn worktree_thread_binds_workspace_and_passes_root_path_to_provider() {
             wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
             target_project_id: None,
             target_thread_id: None,
+            context_policy: None,
         })
         .await
         .unwrap();
@@ -878,6 +879,7 @@ async fn fenced_link_origin_blocks_projects_and_cross_origin_and_stamps_children
                 wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
                 target_project_id: None,
                 target_thread_id: None,
+            context_policy: None,
             },
             RuntimeMode::Auto,
             Some(fenced_a.clone()),

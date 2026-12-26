@@ -158,6 +158,9 @@ export function NeedsYouPage(props: NeedsYouPageProps) {
                     <If when={entry().topicTitle !== undefined}>
                       <Badge variant="outline" label={entry().topicTitle ?? ""} />
                     </If>
+                    <If when={entry().projectTitle !== undefined}>
+                      <Badge variant="secondary" label={entry().projectTitle ?? ""} />
+                    </If>
                     <If when={entry().stale}>
                       <Badge variant="outline" label="Stale" />
                     </If>

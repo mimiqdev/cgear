@@ -55,7 +55,9 @@ function generateClientId(prefix: string): string {
 export function NewTopicDialog(props: NewTopicDialogProps) {
   const title = signal("");
   const briefMd = signal("");
-  const selectedProjectId = signal<string>("");
+  const selectedProjects = signal<Array<{ projectId: ProjectId; isPrimary: boolean; note: string }>>(
+    [],
+  );
   const strictEnforcement = signal(false);
   const workerCeiling = signal<RuntimeMode>("full-access");
   const busy = signal(false);
@@ -93,7 +95,9 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
       title.set("");
       briefMd.set("");
       const firstProject = untracked(userProjects)[0]?.id ?? "";
-      selectedProjectId.set(firstProject);
+      selectedProjects.set(
+        firstProject ? [{ projectId: firstProject as ProjectId, isPrimary: true, note: "" }] : [],
+      );
       strictEnforcement.set(false);
       workerCeiling.set(narrowRuntimeModeToCeiling("full-access", untracked(sessionCeiling)));
       error.set(null);
@@ -131,7 +135,11 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
       const topicId = generateClientId("topic");
       const leadThreadId = generateClientId("thread");
       const scratchProjectId = generateClientId("proj");
-      const boundProjectId = selectedProjectId().trim();
+      const projectsPayload = selectedProjects().map((p) => ({
+        projectId: p.projectId,
+        isPrimary: p.isPrimary,
+        note: p.note.trim(),
+      }));
       await dispatchChecked(props.registry, targetEnvId, {
         type: "topicCreate",
         topicId,
@@ -145,9 +153,7 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
         strictEnforcement: strictEnforcement(),
         workerRuntimeCeiling: effectiveWorkerCeiling(),
         maxAutoTurnsPerHumanTurn: 15,
-        projects: boundProjectId
-          ? [{ projectId: boundProjectId as ProjectId, isPrimary: true, note: "" }]
-          : [],
+        projects: projectsPayload,
       });
       props.registry.selectEnvironmentProjectThread(
         targetEnvId,
@@ -206,18 +212,97 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
           </Field>
 
           <Field>
-            <FieldLabel label="Primary Project (optional)" />
-            <CompactSelect
-              value={selectedProjectId()}
-              onValueChange={({ value }) => selectedProjectId.set(value ?? "")}
-              items={[
-                { value: "", title: "No bound project yet" },
-                ...userProjects().map((project) => ({
-                  value: project.id,
-                  title: project.title,
-                })),
-              ]}
+            <FieldLabel
+              label={
+                selectedProjects().length >= 2
+                  ? `Bound Projects (${selectedProjects().length} — choose Primary & role notes)`
+                  : "Projects (optional — select multiple for multi-repo Topics)"
+              }
             />
+            <View class="flex flex-col gap-1.5 rounded-md border border-border p-2">
+              <If when={userProjects().length === 0}>
+                <Text class="text-xs text-muted-foreground">No user projects available yet.</Text>
+              </If>
+              <Each of={userProjects()} key={(p) => p.id}>
+                {(project) => {
+                  const selected = computed(() =>
+                    selectedProjects().find((entry) => entry.projectId === project().id),
+                  );
+                  const isMulti = computed(() => selectedProjects().length >= 2);
+                  return (
+                    <View class="flex flex-col gap-1.5 rounded-md px-2 py-1.5 hover:bg-accent/40">
+                      <View class="flex-row items-center justify-between gap-2">
+                        <View
+                          role="button"
+                          focusable
+                          testID={`new-topic-project-${project().id}`}
+                          onPress={() => {
+                            const cur = selectedProjects();
+                            const exists = cur.some((e) => e.projectId === project().id);
+                            if (exists) {
+                              const next = cur.filter((e) => e.projectId !== project().id);
+                              if (next.length === 1) {
+                                next[0] = { ...next[0]!, isPrimary: true };
+                              }
+                              selectedProjects.set(next);
+                            } else {
+                              selectedProjects.set([
+                                ...cur,
+                                {
+                                  projectId: project().id,
+                                  isPrimary: cur.length === 0,
+                                  note: "",
+                                },
+                              ]);
+                            }
+                          }}
+                          class="flex-1 min-w-0 flex-row items-center gap-2"
+                        >
+                          <Text class="font-mono text-xs text-muted-foreground">
+                            {selected() !== undefined ? "[x]" : "[ ]"}
+                          </Text>
+                          <Text class="truncate text-sm text-foreground">{project().title}</Text>
+                        </View>
+                        {/* Progressive disclosure: Primary toggle appears only when >= 2 projects are bound */}
+                        <If when={isMulti() && selected() !== undefined}>
+                          <Button
+                            variant={selected()?.isPrimary ? "default" : "outline"}
+                            size="xs"
+                            label={selected()?.isPrimary ? "Primary" : "Set Primary"}
+                            testID={`new-topic-primary-${project().id}`}
+                            class="h-6 px-2 text-[11px]"
+                            onPress={() => {
+                              selectedProjects.set(
+                                selectedProjects().map((e) => ({
+                                  ...e,
+                                  isPrimary: e.projectId === project().id,
+                                })),
+                              );
+                            }}
+                          />
+                        </If>
+                      </View>
+                      {/* Progressive disclosure: one-line role note appears only when >= 2 projects are bound */}
+                      <If when={isMulti() && selected() !== undefined}>
+                        <Input
+                          class="h-7 text-xs"
+                          placeholder="One-line repo role (e.g. Backend API, Web UI)…"
+                          value={selected()?.note ?? ""}
+                          testID={`new-topic-note-${project().id}`}
+                          onChange={({ value }) => {
+                            selectedProjects.set(
+                              selectedProjects().map((e) =>
+                                e.projectId === project().id ? { ...e, note: value } : e,
+                              ),
+                            );
+                          }}
+                        />
+                      </If>
+                    </View>
+                  );
+                }}
+              </Each>
+            </View>
           </Field>
 
           <Field>

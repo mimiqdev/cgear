@@ -2938,6 +2938,10 @@ async fn execute_effect(
                         crate::topic_prompt::assemble_lead_prompt(&facts),
                     ))
                 } else {
+                    if thread.context_policy == cgear_contracts::ThreadContextPolicy::Blind {
+                        // Blind context-policy Workers never mount external user-configured MCP servers.
+                        extra_mcp_servers.clear();
+                    }
                     None
                 };
 

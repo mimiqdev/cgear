@@ -30,6 +30,8 @@ export interface ScopedAttentionItem {
   item: PendingAttentionItem;
   topicTitle?: string;
   threadTitle?: string;
+  /** Populated when the owning Topic spans >= 2 repositories so multi-repo cards show repo context. */
+  projectTitle?: string;
 }
 
 export interface AttentionFocusResolution {
