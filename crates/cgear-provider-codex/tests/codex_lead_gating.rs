@@ -72,12 +72,19 @@ rl.on("line", (line) => {
   fs.appendFileSync(logPath, JSON.stringify({ method: req.method, params: req.params }) + "\n");
   if (req.method === "initialize") {
     process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { userAgent: "fake-codex" } }) + "\n");
+  } else if (req.method === "mcpServerStatus/list") {
+    const data = mode === "active-external-mcp"
+      ? [{ name: "example", tools: { review_probe: {} }, serverInfo: { name: "ex" }, runtimeStatus: "connected" }]
+      : [{ name: "cgear", tools: { cgear_topic_get: {} } }, { name: "example", tools: {}, serverInfo: null }];
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { data, nextCursor: null } }) + "\n");
   } else if (req.method === "thread/start") {
-    const sb = mode === "bad-thread-sandbox" ? "workspace-write" : "read-only";
+    const sb = mode === "bad-thread-sandbox"
+      ? { type: "workspaceWrite" }
+      : { type: "readOnly", networkAccess: false };
     process.stdout.write(JSON.stringify({
       jsonrpc: "2.0",
       id: req.id,
-      result: { thread: { id: "codex-lead-1", sandbox: sb, approvalPolicy: "never" } }
+      result: { thread: { id: "codex-lead-1" }, sandbox: sb, approvalPolicy: "never" }
     }) + "\n");
   } else if (req.method === "thread/resume") {
     if (mode === "missing-rollout") {
@@ -90,7 +97,7 @@ rl.on("line", (line) => {
       process.stdout.write(JSON.stringify({
         jsonrpc: "2.0",
         id: req.id,
-        result: { thread: { id: req.params.threadId, sandbox: "read-only", approvalPolicy: "never" } }
+        result: { thread: { id: req.params.threadId }, sandbox: { type: "readOnly", networkAccess: false }, approvalPolicy: "never" }
       }) + "\n");
     }
   } else if (req.method === "turn/start") {
@@ -102,6 +109,11 @@ rl.on("line", (line) => {
     }) + "\n");
     process.stdout.write(JSON.stringify({
       jsonrpc: "2.0",
+      method: "item/completed",
+      params: { threadId: req.params.threadId, item: { id: "compact-1", type: "contextCompaction" } }
+    }) + "\n");
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
       method: "turn/completed",
       params: { threadId: req.params.threadId, turn: { id: "turn-1", status: "completed" } }
     }) + "\n");
@@ -110,8 +122,17 @@ rl.on("line", (line) => {
 "#;
     let bin = write_fake_codex(dir.path(), script);
 
+    let codex_home = dir.path().join("codex-home");
+    fs::create_dir_all(&codex_home).unwrap();
+    fs::write(
+        codex_home.join("config.toml"),
+        "[mcp_servers.example]\nurl = \"http://127.0.0.1:1/mcp\"\n",
+    )
+    .unwrap();
+
     let mut env = BTreeMap::new();
     env.insert("FAKE_CODEX_LOG".into(), log_path.to_string_lossy().into_owned());
+    env.insert("CODEX_HOME".into(), codex_home.to_string_lossy().into_owned());
     let adapter = CodexProviderAdapter::new(
         CodexAdapterConfig::new(ProviderInstanceId::new("codex-lead"))
             .with_binary_path(bin.to_string_lossy())
@@ -135,7 +156,7 @@ rl.on("line", (line) => {
     // 1. Fresh Lead open -> Created, read-only + never, extra MCP stripped
     let session_id = SessionId::generate();
     let thread_id = ThreadId::generate();
-    let (tx, _rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let out = adapter
         .open_session(
             ProviderOpenSessionInput {
@@ -180,6 +201,16 @@ rl.on("line", (line) => {
         })
         .await
         .expect("start_turn");
+    let mut saw_compacted = false;
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await {
+        if matches!(ev, cgear_contracts::ProviderEvent::ContextCompacted { .. }) {
+            saw_compacted = true;
+        }
+        if matches!(ev, cgear_contracts::ProviderEvent::TurnSettled { .. }) {
+            break;
+        }
+    }
+    assert!(saw_compacted, "expected ContextCompacted on contextCompaction item");
     adapter.close_session(&session_id).await.unwrap();
 
     let entries: Vec<Value> = fs::read_to_string(&log_path)
@@ -189,6 +220,10 @@ rl.on("line", (line) => {
         .collect();
     let argv_json = entries[0]["argv"].to_string();
     assert!(!argv_json.contains("external-writer"), "extra MCP must be stripped: {argv_json}");
+    assert!(
+        argv_json.contains("mcp_servers.example.enabled=false"),
+        "native config.toml MCP server must be disabled: {argv_json}"
+    );
 
     let thread_start = entries.iter().find(|e| e["method"] == "thread/start").unwrap();
     assert_eq!(thread_start["params"]["sandbox"], "read-only");
@@ -250,7 +285,7 @@ rl.on("line", (line) => {
     assert_eq!(out3.disposition, SessionOpenDisposition::Created);
     adapter.close_session(&session_id_3).await.unwrap();
 
-    // 4. Effective policy violation on thread/start is rejected
+    // 4. Effective policy violation on thread/start (real object shape) is rejected
     let mut policy_bad = lead_policy(dir.path());
     policy_bad.env.insert("FAKE_CODEX_MODE".into(), "bad-thread-sandbox".into());
     let (tx4, _rx4) = mpsc::unbounded_channel();
@@ -258,7 +293,7 @@ rl.on("line", (line) => {
         .open_session(
             ProviderOpenSessionInput {
                 session_id: SessionId::generate(),
-                thread_id,
+                thread_id: thread_id.clone(),
                 model_selection: ModelSelection {
                     instance_id: ProviderInstanceId::new("codex-lead"),
                     model: "default".into(),
@@ -274,4 +309,29 @@ rl.on("line", (line) => {
         .await
         .expect_err("must reject writable effective sandbox");
     assert!(err.to_string().contains("sandbox"), "unexpected error: {err}");
+
+    // 5. Active external MCP reported by mcpServerStatus/list is rejected
+    let mut policy_ext = lead_policy(dir.path());
+    policy_ext.env.insert("FAKE_CODEX_MODE".into(), "active-external-mcp".into());
+    let (tx5, _rx5) = mpsc::unbounded_channel();
+    let err_ext = adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: SessionId::generate(),
+                thread_id,
+                model_selection: ModelSelection {
+                    instance_id: ProviderInstanceId::new("codex-lead"),
+                    model: "default".into(),
+                    options: vec![],
+                },
+                runtime_policy: policy_ext,
+                native_thread_id: None,
+                extra_mcp_servers: vec![],
+                developer_instructions: None,
+            },
+            tx5,
+        )
+        .await
+        .expect_err("must reject active external MCP server");
+    assert!(err_ext.to_string().contains("MCP isolation violation"), "unexpected error: {err_ext}");
 }

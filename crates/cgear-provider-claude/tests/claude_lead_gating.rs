@@ -52,6 +52,10 @@ rl.on("line", (line) => {{
     }}) + "\n");
   }} else if (frame.type === "control_response" && frame.response?.request_id === "perm-write-1") {{
     process.stdout.write(JSON.stringify({{
+      type: "system",
+      subtype: "compact_boundary"
+    }}) + "\n");
+    process.stdout.write(JSON.stringify({{
       type: "result",
       subtype: "success",
       is_error: false,
@@ -148,9 +152,11 @@ rl.on("line", (line) => {{
 
     let mut saw_settled = false;
     let mut saw_runtime_request = false;
+    let mut saw_compacted = false;
     while let Ok(Some(ev)) = timeout(Duration::from_secs(5), rx.recv()).await {
         match ev {
             ProviderEvent::RuntimeRequestOpened { .. } => saw_runtime_request = true,
+            ProviderEvent::ContextCompacted { .. } => saw_compacted = true,
             ProviderEvent::TurnSettled { .. } => {
                 saw_settled = true;
                 break;
@@ -160,6 +166,7 @@ rl.on("line", (line) => {{
         }
     }
     assert!(saw_settled, "expected TurnSettled");
+    assert!(saw_compacted, "expected ContextCompacted on compact_boundary");
     assert!(!saw_runtime_request, "Write tool must be auto-denied without surfacing RuntimeRequestOpened");
 
     let entries: Vec<Value> = fs::read_to_string(&log_path)

@@ -275,47 +275,180 @@ fn is_missing_codex_rollout_error(message: &str) -> bool {
         || lower.contains("not found for thread")
 }
 
-/// Verifies that Codex did not silently retain a writable sandbox or interactive approval policy
-/// when operating in Topic Lead read-only coordination mode.
-fn verify_codex_lead_effective_policy(response: &Value) -> Result<(), String> {
-    let sandbox_str = response
-        .pointer("/thread/sandbox")
-        .and_then(Value::as_str)
-        .or_else(|| response.get("sandbox").and_then(Value::as_str));
-    if let Some(sb) = sandbox_str
-        && sb != "read-only"
-    {
-        return Err(format!(
-            "Codex Lead effective sandbox violation: expected 'read-only', got '{sb}'"
-        ));
+/// Collects `-c mcp_servers.<name>.enabled=false` overrides for all non-`cgear` MCP servers
+/// declared in Codex's native user or project `config.toml` so Lead sessions cannot inherit
+/// unapproved external MCP tools.
+fn build_codex_disable_native_mcp_args(
+    merged_env: &BTreeMap<String, String>,
+    cwd: Option<&str>,
+) -> Vec<String> {
+    let mut config_paths: Vec<PathBuf> = Vec::new();
+    let codex_home = merged_env
+        .get("CODEX_HOME")
+        .cloned()
+        .or_else(|| std::env::var("CODEX_HOME").ok())
+        .map(PathBuf::from)
+        .or_else(|| {
+            merged_env
+                .get("HOME")
+                .cloned()
+                .or_else(|| std::env::var("HOME").ok())
+                .map(|h| PathBuf::from(h).join(".codex"))
+        });
+    if let Some(home) = codex_home {
+        config_paths.push(home.join("config.toml"));
+    }
+    if let Some(cwd_str) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        config_paths.push(PathBuf::from(cwd_str).join(".codex").join("config.toml"));
     }
 
-    let sandbox_policy_type = response
-        .pointer("/turn/sandboxPolicy/type")
-        .and_then(Value::as_str)
-        .or_else(|| response.pointer("/sandboxPolicy/type").and_then(Value::as_str))
-        .or_else(|| response.pointer("/thread/sandboxPolicy/type").and_then(Value::as_str));
-    if let Some(sp) = sandbox_policy_type
-        && sp != "readOnly"
+    let mut names: HashSet<String> = HashSet::new();
+    for path in config_paths {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+                continue;
+            };
+            let inner = inner.trim();
+            let Some(rest) = inner.strip_prefix("mcp_servers.") else {
+                continue;
+            };
+            let name = if let Some(quoted) = rest.strip_prefix('"') {
+                quoted.split('"').next().unwrap_or("").trim()
+            } else {
+                rest.split('.').next().unwrap_or("").trim()
+            };
+            if !name.is_empty() && name != "cgear" {
+                names.insert(name.to_owned());
+            }
+        }
+    }
+
+    let mut sorted: Vec<String> = names.into_iter().collect();
+    sorted.sort();
+    let mut args = Vec::with_capacity(sorted.len() * 2);
+    for name in sorted {
+        let key = if name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            format!("mcp_servers.{name}.enabled=false")
+        } else {
+            format!(
+                "mcp_servers.\"{}\".enabled=false",
+                name.replace('\\', "\\\\").replace('"', "\\\"")
+            )
+        };
+        args.push("-c".to_owned());
+        args.push(key);
+    }
+    args
+}
+
+/// Verifies `mcpServerStatus/list` in Lead mode exposes no active non-`cgear` MCP servers.
+fn verify_codex_lead_mcp_servers(status_response: &Value) -> Result<(), String> {
+    let Some(data) = status_response.get("data").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    for server in data {
+        let name = server.get("name").and_then(Value::as_str).unwrap_or("");
+        if name == "cgear" {
+            continue;
+        }
+        let has_tools = server
+            .get("tools")
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty());
+        let has_server_info = server
+            .get("serverInfo")
+            .is_some_and(|v| !v.is_null());
+        let is_connected = server
+            .get("runtimeStatus")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("connected") || s.eq_ignore_ascii_case("ready"));
+        if has_tools || has_server_info || is_connected {
+            return Err(format!(
+                "Codex Lead MCP isolation violation: unexpected external MCP server `{name}` is active"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn extract_codex_sandbox_value(response: &Value) -> Option<&Value> {
+    response
+        .pointer("/thread/sandbox")
+        .or_else(|| response.get("sandbox"))
+        .or_else(|| response.pointer("/turn/sandboxPolicy"))
+        .or_else(|| response.pointer("/thread/sandboxPolicy"))
+        .or_else(|| response.get("sandboxPolicy"))
+}
+
+fn is_codex_readonly_sandbox(val: &Value) -> bool {
+    if let Some(s) = val.as_str() {
+        return s == "read-only" || s == "readOnly";
+    }
+    if let Some(obj) = val.as_object()
+        && let Some(t) = obj.get("type").and_then(Value::as_str)
     {
+        return t == "readOnly" || t == "read-only";
+    }
+    false
+}
+
+/// Verifies that Codex `thread/start` or `thread/resume` explicitly confirmed read-only sandbox
+/// (either real Codex 0.179.0 object `{"type":"readOnly"}` or `"read-only"`) and `approvalPolicy: "never"`.
+fn verify_codex_lead_thread_policy(response: &Value) -> Result<(), String> {
+    let Some(sandbox) = extract_codex_sandbox_value(response) else {
+        return Err(
+            "Codex Lead effective sandbox violation: response omitted sandbox policy".to_owned(),
+        );
+    };
+    if !is_codex_readonly_sandbox(sandbox) {
         return Err(format!(
-            "Codex Lead effective sandboxPolicy violation: expected 'readOnly', got '{sp}'"
+            "Codex Lead effective sandbox violation: expected readOnly/read-only, got {sandbox}"
         ));
     }
 
     let approval_policy = response
+        .pointer("/thread/approvalPolicy")
+        .and_then(Value::as_str)
+        .or_else(|| response.get("approvalPolicy").and_then(Value::as_str));
+    match approval_policy {
+        Some("never") => Ok(()),
+        Some(other) => Err(format!(
+            "Codex Lead effective approvalPolicy violation: expected 'never', got '{other}'"
+        )),
+        None => Err(
+            "Codex Lead effective approvalPolicy violation: response omitted approvalPolicy"
+                .to_owned(),
+        ),
+    }
+}
+
+/// Verifies `turn/start` response when Codex reports turn-level sandboxPolicy or approvalPolicy.
+fn verify_codex_lead_turn_policy(response: &Value) -> Result<(), String> {
+    if let Some(sandbox) = extract_codex_sandbox_value(response)
+        && !is_codex_readonly_sandbox(sandbox)
+    {
+        return Err(format!(
+            "Codex Lead turn sandboxPolicy violation: expected readOnly/read-only, got {sandbox}"
+        ));
+    }
+    let approval_policy = response
         .pointer("/turn/approvalPolicy")
         .and_then(Value::as_str)
-        .or_else(|| response.pointer("/thread/approvalPolicy").and_then(Value::as_str))
         .or_else(|| response.get("approvalPolicy").and_then(Value::as_str));
     if let Some(ap) = approval_policy
         && ap != "never"
     {
         return Err(format!(
-            "Codex Lead effective approvalPolicy violation: expected 'never', got '{ap}'"
+            "Codex Lead turn approvalPolicy violation: expected 'never', got '{ap}'"
         ));
     }
-
     Ok(())
 }
 
@@ -904,6 +1037,12 @@ impl ProviderAdapter for CodexProviderAdapter {
 
         let mut args = vec!["app-server".to_owned()];
         args.extend(self.config.extra_args.iter().cloned());
+        if is_lead {
+            args.extend(build_codex_disable_native_mcp_args(
+                &merged_env,
+                input.runtime_policy.cwd.as_deref(),
+            ));
+        }
         args.extend(build_mcp_config_args(&merged_env));
         if !is_lead {
             args.extend(build_extra_mcp_config_args(&input.extra_mcp_servers));
@@ -921,6 +1060,35 @@ impl ProviderAdapter for CodexProviderAdapter {
         if let Err(err) = conn.initialize(self.config.initialize_timeout).await {
             conn.terminate().await;
             return Err(ProviderAdapterError::SessionOpenFailed(err.to_string()));
+        }
+
+        if is_lead {
+            match conn
+                .request_with_timeout(
+                    "mcpServerStatus/list",
+                    json!({}),
+                    self.config.request_timeout,
+                )
+                .await
+            {
+                Ok(status_resp) => {
+                    if let Err(msg) = verify_codex_lead_mcp_servers(&status_resp) {
+                        conn.terminate().await;
+                        return Err(ProviderAdapterError::SessionOpenFailed(msg));
+                    }
+                }
+                Err(err) => {
+                    // If the fake/older server does not implement mcpServerStatus/list (-32601),
+                    // continue; any other error fails closed.
+                    let msg = err.to_string();
+                    if !msg.contains("-32601") && !msg.to_ascii_lowercase().contains("method not found") {
+                        conn.terminate().await;
+                        return Err(ProviderAdapterError::SessionOpenFailed(format!(
+                            "Codex Lead mcpServerStatus/list check failed: {msg}"
+                        )));
+                    }
+                }
+            }
         }
 
         let (approval_policy, sandbox) = if is_lead {
@@ -1000,7 +1168,7 @@ impl ProviderAdapter for CodexProviderAdapter {
         };
 
         if is_lead {
-            if let Err(msg) = verify_codex_lead_effective_policy(&thread_response) {
+            if let Err(msg) = verify_codex_lead_thread_policy(&thread_response) {
                 conn.terminate().await;
                 return Err(ProviderAdapterError::SessionOpenFailed(msg));
             }
@@ -1131,7 +1299,8 @@ impl ProviderAdapter for CodexProviderAdapter {
         };
 
         if is_lead {
-            if let Err(msg) = verify_codex_lead_effective_policy(&response) {
+            if let Err(msg) = verify_codex_lead_turn_policy(&response) {
+                handle.conn.terminate().await;
                 handle
                     .settle_active_turn(Some((msg.clone(), None)), false, None, false)
                     .await;
@@ -1580,6 +1749,24 @@ async fn handle_notification(handle: &CodexSessionHandle, method: &str, params: 
                 return;
             };
             let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+            if matches!(item_type, "contextCompaction" | "context_compaction") {
+                let (session_id, thread_id, run_id) = {
+                    let st = handle.state.lock().await;
+                    (
+                        st.session_id.clone(),
+                        st.thread_id.clone(),
+                        st.active_turn.as_ref().map(|t| t.run_id.clone()),
+                    )
+                };
+                let _ = handle.events.send(ProviderEvent::ContextCompacted {
+                    session_id,
+                    thread_id,
+                    run_id,
+                    reason: Some("context_compaction".to_owned()),
+                    compacted_at: IsoDateTime::now(),
+                });
+                return;
+            }
             let Some(native_item_id) = item.get("id").and_then(Value::as_str) else {
                 return;
             };

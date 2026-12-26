@@ -1058,7 +1058,8 @@ struct ActiveSession {
     cwd: Option<String>,
     extra_mcp_fingerprint: String,
     last_injected_topic_revision: Option<u64>,
-    needs_topic_snapshot_reinject: bool,
+    compaction_generation: u64,
+    last_injected_compaction_generation: u64,
     adapter: Arc<dyn ProviderAdapter>,
     ingestor: JoinHandle<()>,
 }
@@ -1076,7 +1077,8 @@ pub struct SessionAcquisition {
     pub reused_existing: bool,
     pub open_disposition: Option<cgear_contracts::SessionOpenDisposition>,
     pub last_injected_topic_revision: Option<u64>,
-    pub needs_topic_snapshot_reinject: bool,
+    pub observed_compaction_generation: u64,
+    pub last_injected_compaction_generation: u64,
 }
 
 struct TurnTransitionContext<'a> {
@@ -1235,13 +1237,16 @@ impl ProviderSessionManager {
         thread_id: &ThreadId,
         session_id: &SessionId,
         topic_revision: u64,
+        observed_compaction_generation: u64,
     ) {
         let mut map = self.sessions.lock().await;
         if let Some(active) = map.get_mut(thread_id)
             && &active.session_id == session_id
         {
             active.last_injected_topic_revision = Some(topic_revision);
-            active.needs_topic_snapshot_reinject = false;
+            active.last_injected_compaction_generation = active
+                .last_injected_compaction_generation
+                .max(observed_compaction_generation);
         }
     }
 
@@ -1516,19 +1521,28 @@ impl ProviderSessionManager {
                         reused_existing: true,
                         open_disposition: None,
                         last_injected_topic_revision: existing.last_injected_topic_revision,
-                        needs_topic_snapshot_reinject: existing.needs_topic_snapshot_reinject,
+                        observed_compaction_generation: existing.compaction_generation,
+                        last_injected_compaction_generation: existing
+                            .last_injected_compaction_generation,
                     }));
                 }
                 ProviderSessionTransition::SwitchModelInSession
                     if live_exists && !force_fresh && !mcp_changed =>
                 {
-                    let (session_id, adapter, last_injected_topic_revision, needs_topic_snapshot_reinject) = {
+                    let (
+                        session_id,
+                        adapter,
+                        last_injected_topic_revision,
+                        observed_compaction_generation,
+                        last_injected_compaction_generation,
+                    ) = {
                         let existing = map.get(thread_id).expect("live session checked above");
                         (
                             existing.session_id.clone(),
                             Arc::clone(&existing.adapter),
                             existing.last_injected_topic_revision,
-                            existing.needs_topic_snapshot_reinject,
+                            existing.compaction_generation,
+                            existing.last_injected_compaction_generation,
                         )
                     };
                     {
@@ -1559,7 +1573,8 @@ impl ProviderSessionManager {
                         reused_existing: true,
                         open_disposition: None,
                         last_injected_topic_revision,
-                        needs_topic_snapshot_reinject,
+                        observed_compaction_generation,
+                        last_injected_compaction_generation,
                     }));
                 }
                 ProviderSessionTransition::Reuse
@@ -1647,7 +1662,9 @@ impl ProviderSessionManager {
                     reused_existing: true,
                     open_disposition: None,
                     last_injected_topic_revision: existing.last_injected_topic_revision,
-                    needs_topic_snapshot_reinject: existing.needs_topic_snapshot_reinject,
+                    observed_compaction_generation: existing.compaction_generation,
+                    last_injected_compaction_generation: existing
+                        .last_injected_compaction_generation,
                 };
                 drop(map);
                 let _ = tokio::time::timeout(
@@ -1758,7 +1775,8 @@ impl ProviderSessionManager {
                 cwd: requested_cwd,
                 extra_mcp_fingerprint: requested_mcp_fingerprint,
                 last_injected_topic_revision: None,
-                needs_topic_snapshot_reinject: false,
+                compaction_generation: 0,
+                last_injected_compaction_generation: 0,
                 adapter: Arc::clone(&adapter),
                 ingestor,
             },
@@ -1775,7 +1793,8 @@ impl ProviderSessionManager {
             reused_existing: false,
             open_disposition: Some(open_disposition),
             last_injected_topic_revision: None,
-            needs_topic_snapshot_reinject: false,
+            observed_compaction_generation: 0,
+            last_injected_compaction_generation: 0,
         }))
     }
 
@@ -1929,7 +1948,8 @@ impl ProviderEventIngestor {
                     if let Some(active) = map.get_mut(&thread_id)
                         && active.session_id == session_id
                     {
-                        active.needs_topic_snapshot_reinject = true;
+                        active.compaction_generation =
+                            active.compaction_generation.saturating_add(1);
                     }
                 }
 
@@ -3154,7 +3174,14 @@ async fn execute_effect(
                 let mut sections: Vec<String> = Vec::new();
                 let mut has_labeled_context = false;
                 let mut injected_topic_revision: Option<u64> = None;
+                let observed_compaction_gen = acquisition.observed_compaction_generation;
                 if let Some((topic_rev, ref assembled)) = assembled_lead_prompt {
+                    let provider_lacks_compaction_signal = matches!(
+                        acquisition.adapter.driver(),
+                        ProviderDriverKind::Antigravity
+                    );
+                    let compacted_since_last_inject = acquisition.observed_compaction_generation
+                        > acquisition.last_injected_compaction_generation;
                     let should_inject_l2 = (!acquisition.reused_existing
                         && matches!(
                             acquisition.open_disposition,
@@ -3163,7 +3190,8 @@ async fn execute_effect(
                                     | cgear_contracts::SessionOpenDisposition::Unconfirmed
                             )
                         ))
-                        || acquisition.needs_topic_snapshot_reinject
+                        || compacted_since_last_inject
+                        || provider_lacks_compaction_signal
                         || pending_compaction_note.is_some()
                         || acquisition.last_injected_topic_revision != Some(topic_rev);
                     if should_inject_l2 {
@@ -3268,7 +3296,12 @@ async fn execute_effect(
                 acquisition.adapter.start_turn(start_input).await?;
                 if let Some(topic_rev) = injected_topic_revision {
                     session_manager
-                        .mark_topic_snapshot_injected(thread_id, &session_id_for_mark, topic_rev)
+                        .mark_topic_snapshot_injected(
+                            thread_id,
+                            &session_id_for_mark,
+                            topic_rev,
+                            observed_compaction_gen,
+                        )
                         .await;
                 }
                 if let Some(cgear_contracts::DelegatedNotification::DelegatedTask { task_ids, .. }) = notification {

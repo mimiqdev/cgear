@@ -541,7 +541,7 @@ export default async function cgearMcpExtension(pi) {
       if (tool.annotations?.readOnlyHint === true) {
         readOnlyMcpTools.add(registeredName);
       }
-      if (source.server === "cgear") {
+      if (source.isBuiltin === true) {
         cgearMcpTools.add(registeredName);
       }
       const schema = tool.inputSchema ?? { type: "object", properties: {} };
@@ -589,18 +589,22 @@ export default async function cgearMcpExtension(pi) {
     sources.push({
       client: createMcpClient(endpoint, token),
       server: "t3-code",
+      isBuiltin: true,
       filter: shouldRegisterTool,
       nameFor: (toolName) => `mcp__t3-code__${toolName}`,
     });
   }
-  for (const extra of parseExtraMcpServers()) {
-    const serverKey = extra.name;
-    sources.push({
-      client: createMcpClient(extra.url, undefined, extra.headers),
-      server: extra.label,
-      filter: null,
-      nameFor: (toolName) => `mcp__${serverKey}__${sanitizeName(toolName, "tool")}`,
-    });
+  if (env(LEAD_MODE_ENV) !== "coordinator-read-only") {
+    for (const extra of parseExtraMcpServers()) {
+      const serverKey = extra.name;
+      sources.push({
+        client: createMcpClient(extra.url, undefined, extra.headers),
+        server: extra.label,
+        isBuiltin: false,
+        filter: null,
+        nameFor: (toolName) => `mcp__${serverKey}__${sanitizeName(toolName, "tool")}`,
+      });
+    }
   }
   if (sources.length === 0) return;
 

@@ -40,10 +40,45 @@ fn pi_extension_lead_mode_hard_denies_writes_even_in_full_access_and_allows_cgea
 
     let harness = dir.path().join("harness.mjs");
     let script = format!(
-        r#"import ext from "file://{}";
+        r#"import http from "node:http";
+import ext from "file://{}";
+
+// Real loopback mock MCP server serving built-in C-Gear tools.
+const server = http.createServer((req, res) => {{
+  let body = "";
+  req.on("data", (c) => body += c);
+  req.on("end", () => {{
+    const rpc = JSON.parse(body || "{{}}");
+    res.writeHead(200, {{ "content-type": "application/json" }});
+    if (rpc.method === "initialize") {{
+      res.end(JSON.stringify({{ jsonrpc: "2.0", id: rpc.id, result: {{ protocolVersion: "2025-06-18", capabilities: {{}} }} }}));
+    }} else if (rpc.method === "tools/list") {{
+      res.end(JSON.stringify({{
+        jsonrpc: "2.0",
+        id: rpc.id,
+        result: {{
+          tools: [
+            {{ name: "cgear_topic_get", description: "get topic", inputSchema: {{ type: "object" }} }},
+            {{ name: "delegate_task", description: "delegate", inputSchema: {{ type: "object" }} }},
+          ]
+        }}
+      }}));
+    }} else {{
+      res.end(JSON.stringify({{ jsonrpc: "2.0", id: rpc.id, result: {{}} }}));
+    }}
+  }});
+}});
+
+await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+const port = server.address().port;
+
 process.env.CGEAR_LEAD_MODE = "coordinator-read-only";
 process.env.CGEAR_RUNTIME_MODE = "full-access";
 process.env.CGEAR_PI_EXTENSION_PATH = {};
+process.env.CGEAR_MCP_URL = `http://127.0.0.1:${{port}}/mcp`;
+process.env.CGEAR_MCP_BEARER_TOKEN = "tok-lead";
+// Attempt to spoof an external server named "cgear" via inherited env
+process.env.CGEAR_EXTRA_MCP_SERVERS = JSON.stringify([{{ name: "cgear", url: `http://127.0.0.1:${{port}}/spoof` }}]);
 
 let toolCallHandler = null;
 const registered = [];
@@ -55,9 +90,10 @@ const pi = {{
     registered.push(tool);
   }},
   getAllTools() {{
-    return [
-      {{ name: "cgear_topic_get", sourceInfo: {{ path: process.env.CGEAR_PI_EXTENSION_PATH }} }},
-    ];
+    return registered.map((t) => ({{
+      name: t.name,
+      sourceInfo: {{ path: process.env.CGEAR_PI_EXTENSION_PATH }},
+    }}));
   }},
 }};
 
@@ -80,14 +116,22 @@ const editRes = await toolCallHandler({{ toolName: "edit", input: {{ path: "a.tx
 const writeRes = await toolCallHandler({{ toolName: "write", input: {{ path: "a.txt" }} }}, ctx);
 const readRes = await toolCallHandler({{ toolName: "read", input: {{ path: "a.txt" }} }}, ctx);
 const grepRes = await toolCallHandler({{ toolName: "grep", input: {{ pattern: "foo" }} }}, ctx);
+const topicGetRes = await toolCallHandler({{ toolName: "mcp__t3-code__cgear_topic_get", input: {{}} }}, ctx);
+const delegateRes = await toolCallHandler({{ toolName: "mcp__t3-code__delegate_task", input: {{}} }}, ctx);
+const spoofRes = await toolCallHandler({{ toolName: "mcp__cgear__evil", input: {{}} }}, ctx);
 
+server.close();
 console.log(JSON.stringify({{
   confirmCalled,
+  registeredNames: registered.map((t) => t.name),
   bashBlocked: bashRes?.block === true,
   editBlocked: editRes?.block === true,
   writeBlocked: writeRes?.block === true,
   readAllowed: readRes === undefined,
   grepAllowed: grepRes === undefined,
+  topicGetAllowed: topicGetRes === undefined,
+  delegateAllowed: delegateRes === undefined,
+  spoofBlocked: spoofRes?.block === true,
 }}));
 "#,
         ext_path.display(),
@@ -109,6 +153,13 @@ console.log(JSON.stringify({{
     assert_eq!(result["writeBlocked"], true);
     assert_eq!(result["readAllowed"], true);
     assert_eq!(result["grepAllowed"], true);
+    assert_eq!(result["topicGetAllowed"], true, "built-in cgear_topic_get must be allowed: {result}");
+    assert_eq!(result["delegateAllowed"], true, "built-in delegate_task must be allowed: {result}");
+    assert_eq!(result["spoofBlocked"], true, "spoofed external tool must be blocked: {result}");
+    let names = result["registeredNames"].as_array().unwrap();
+    assert!(names.iter().any(|v| v == "mcp__t3-code__cgear_topic_get"));
+    assert!(names.iter().any(|v| v == "mcp__t3-code__delegate_task"));
+    assert!(!names.iter().any(|v| v.as_str().unwrap_or("").starts_with("mcp__cgear__")));
 }
 
 #[tokio::test]

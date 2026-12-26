@@ -116,6 +116,16 @@ impl Stream {
         }
         match frame["type"].as_str() {
             Some("system") if frame["subtype"] == "init" => self.initialized = true,
+            Some("system") if frame["subtype"] == "compact_boundary" => {
+                let (thread_id, run_id) = self.ids();
+                self.emit(ProviderEvent::ContextCompacted {
+                    session_id: self.input.session_id.clone(),
+                    thread_id,
+                    run_id: Some(run_id),
+                    reason: Some("compact_boundary".into()),
+                    compacted_at: IsoDateTime::now(),
+                });
+            }
             Some("stream_event") if frame["event"]["type"] == "message_start" => {
                 self.blocks.clear();
                 self.emitted.clear();

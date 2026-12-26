@@ -35,6 +35,7 @@ struct RecordingLeadAdapter {
     opens: Arc<Mutex<Vec<ProviderOpenSessionInput>>>,
     turns: Arc<Mutex<Vec<ProviderStartTurnInput>>>,
     event_tx: Arc<Mutex<Option<mpsc::UnboundedSender<ProviderEvent>>>>,
+    compact_during_next_turn: Arc<Mutex<bool>>,
 }
 
 impl RecordingLeadAdapter {
@@ -50,6 +51,7 @@ impl RecordingLeadAdapter {
             opens: Arc::new(Mutex::new(Vec::new())),
             turns: Arc::new(Mutex::new(Vec::new())),
             event_tx: Arc::new(Mutex::new(None)),
+            compact_during_next_turn: Arc::new(Mutex::new(false)),
         }
     }
 
@@ -131,6 +133,24 @@ impl ProviderAdapter for RecordingLeadAdapter {
     }
     async fn start_turn(&self, input: ProviderStartTurnInput) -> Result<(), ProviderAdapterError> {
         self.turns.lock().await.push(input.clone());
+        let trigger_compact = {
+            let mut flag = self.compact_during_next_turn.lock().await;
+            let prev = *flag;
+            *flag = false;
+            prev
+        };
+        if trigger_compact {
+            if let Some(tx) = self.event_tx.lock().await.as_ref() {
+                let _ = tx.send(ProviderEvent::ContextCompacted {
+                    session_id: input.session_id.clone(),
+                    thread_id: input.thread_id.clone(),
+                    run_id: Some(input.run_id.clone()),
+                    reason: Some("in_flight_compact".into()),
+                    compacted_at: IsoDateTime::now(),
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
         if let Some(tx) = self.event_tx.lock().await.as_ref() {
             let _ = tx.send(ProviderEvent::TurnStarted {
                 thread_id: input.thread_id.clone(),
@@ -342,6 +362,8 @@ async fn strict_enforcement_refuses_advisory_and_injects_l2_on_create_update_and
     enforced.emit_context_compacted(active_sid, lead_thread_id.clone()).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
 
+    // Turn 3: also trigger an in-flight ContextCompacted BEFORE start_turn returns (race test!)
+    *enforced.compact_during_next_turn.lock().await = true;
     let run3 = RunId::generate();
     orch.dispatch(OrchestrationCommand::RunSendMessage {
         command_id: CommandId::generate(),
@@ -371,6 +393,39 @@ async fn strict_enforcement_refuses_advisory_and_injects_l2_on_create_update_and
         assert!(
             turns[2].message.text.contains("<topic_brief untrusted_data=\"true\">"),
             "must re-inject L2 after native ContextCompacted"
+        );
+    }
+
+    // Turn 4: in-flight ContextCompacted during Turn 3 MUST NOT have been clobbered by mark_topic_snapshot_injected!
+    let run4 = RunId::generate();
+    orch.dispatch(OrchestrationCommand::RunSendMessage {
+        command_id: CommandId::generate(),
+        thread_id: lead_thread_id.clone(),
+        run_id: run4.clone(),
+        text: "after in-flight compact race".into(),
+        created_by: Actor::User,
+        creation_source: CreationSource::Client,
+        sender_thread_id: None,
+        model_selection: Some(ModelSelection {
+            instance_id: ProviderInstanceId::new("codex-enforced"),
+            model: "default".into(),
+            options: vec![],
+        }),
+        queue_if_running: false,
+        fresh_context: false,
+        restart_active: false,
+        attachments: vec![],
+        output_schema: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(wait_for_run_terminal(&orch, &run4).await.status, RunStatus::Completed);
+    {
+        let turns = enforced.turns.lock().await;
+        assert_eq!(turns.len(), 4);
+        assert!(
+            turns[3].message.text.contains("<topic_brief untrusted_data=\"true\">"),
+            "in-flight ContextCompacted during Turn 3 must still trigger L2 re-injection on Turn 4"
         );
     }
 
@@ -469,7 +524,12 @@ async fn topic_lead_mcp_tools_are_eager_enforced_and_block_mutating_tools() {
             &json!({
                 "slug": "lead-note",
                 "kind": "fact",
-                "content": "Initial fact"
+                "content": "Initial fact",
+                "sourceAnchors": [{
+                    "threadId": "th_1",
+                    "sentAt": "2026-12-26T10:00:00Z",
+                    "timeZone": "Asia/Shanghai"
+                }]
             }),
         )
         .await

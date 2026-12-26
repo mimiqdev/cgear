@@ -248,6 +248,13 @@ impl PiRpcConnection {
         if let Some(cwd) = &options.cwd {
             cmd.current_dir(cwd);
         }
+        // Clear sensitive C-Gear extension env vars inherited from parent before applying per-session env.
+        cmd.env_remove("CGEAR_MCP_URL")
+            .env_remove("CGEAR_MCP_BEARER_TOKEN")
+            .env_remove("CGEAR_EXTRA_MCP_SERVERS")
+            .env_remove("CGEAR_DEVELOPER_INSTRUCTIONS")
+            .env_remove("CGEAR_LEAD_MODE")
+            .env_remove("CGEAR_PI_EXTENSION_PATH");
         if !options.env.is_empty() {
             cmd.envs(&options.env);
         }

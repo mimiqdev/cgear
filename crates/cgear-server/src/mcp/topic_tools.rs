@@ -115,11 +115,13 @@ pub(super) fn definitions() -> Vec<Value> {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "kind": { "type": "string" },
-                                "ref": { "type": "string" },
-                                "label": { "type": "string" }
+                                "threadId": { "type": "string" },
+                                "messageId": { "type": "string" },
+                                "sentAt": { "type": "string" },
+                                "timeZone": { "type": "string" }
                             },
-                            "required": ["kind", "ref"]
+                            "required": ["threadId", "sentAt"],
+                            "additionalProperties": false
                         }
                     }
                 },
