@@ -147,7 +147,14 @@ rl.on("line", (line) => {
     fs::create_dir_all(&codex_home).unwrap();
     fs::write(
         codex_home.join("config.toml"),
-        "[mcp_servers.example] # trailing comment\nurl = \"http://127.0.0.1:1/mcp\"\n\n[mcp_servers . spaced_srv]\nurl = \"http://127.0.0.1:2/mcp\"\n\n[mcp_servers]\ninline_srv = { command = \"node\", args = [\"-e\", \"process.exit(0)\"] }\n",
+        "mcp_servers = { inline_multiline = { command = 'node', args = [\n    '-e',\n    'process.exit(0) # not a comment [',\n] }, second_srv = { url = 'http://127.0.0.1:3/mcp' } }\n",
+    )
+    .unwrap();
+    let project_codex_dir = dir.path().join(".codex");
+    fs::create_dir_all(&project_codex_dir).unwrap();
+    fs::write(
+        project_codex_dir.join("config.toml"),
+        "[mcp_servers . spaced_srv] # trailing comment\nurl = \"http://127.0.0.1:2/mcp\"\n",
     )
     .unwrap();
 
@@ -242,12 +249,12 @@ rl.on("line", (line) => {
     let argv_json = entries[0]["argv"].to_string();
     assert!(!argv_json.contains("external-writer"), "extra MCP must be stripped: {argv_json}");
     assert!(
-        argv_json.contains("mcp_servers.example.enabled=false"),
-        "native config.toml MCP server must be disabled: {argv_json}"
+        argv_json.contains("mcp_servers.inline_multiline.enabled=false"),
+        "multiline inline table MCP server must be disabled: {argv_json}"
     );
     assert!(
-        argv_json.contains("mcp_servers.inline_srv.enabled=false"),
-        "inline table MCP server must be disabled: {argv_json}"
+        argv_json.contains("mcp_servers.second_srv.enabled=false"),
+        "second inline table MCP server after `[` in string must be disabled: {argv_json}"
     );
     assert!(
         argv_json.contains("mcp_servers.spaced_srv.enabled=false"),

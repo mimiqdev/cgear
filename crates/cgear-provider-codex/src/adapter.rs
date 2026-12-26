@@ -281,78 +281,13 @@ fn is_missing_codex_rollout_error(err: &CodexRpcError) -> bool {
         || lower.contains("unknown thread")
 }
 
-/// Splits a TOML dotted key expression (e.g. `mcp_servers . "my.srv"`, `'mcp_servers'.extra`)
-/// into its unquoted key segments, respecting whitespace around `.` and quoted strings.
-fn split_toml_dotted_keys(raw: &str) -> Vec<String> {
-    let mut keys = Vec::new();
-    let mut chars = raw.chars().peekable();
-    loop {
-        while chars.peek().is_some_and(|c| c.is_whitespace()) {
-            chars.next();
-        }
-        let Some(&ch) = chars.peek() else {
-            break;
-        };
-        let key = if ch == '"' {
-            chars.next();
-            let mut s = String::new();
-            let mut escaped = false;
-            for c in chars.by_ref() {
-                if escaped {
-                    s.push(c);
-                    escaped = false;
-                } else if c == '\\' {
-                    escaped = true;
-                } else if c == '"' {
-                    break;
-                } else {
-                    s.push(c);
-                }
-            }
-            s
-        } else if ch == '\'' {
-            chars.next();
-            let mut s = String::new();
-            for c in chars.by_ref() {
-                if c == '\'' {
-                    break;
-                }
-                s.push(c);
-            }
-            s
-        } else {
-            let mut s = String::new();
-            while let Some(&c) = chars.peek() {
-                if c == '.' || c.is_whitespace() {
-                    break;
-                }
-                s.push(c);
-                chars.next();
-            }
-            s
-        };
-        if !key.is_empty() {
-            keys.push(key);
-        }
-        while chars.peek().is_some_and(|c| c.is_whitespace()) {
-            chars.next();
-        }
-        if chars.peek() == Some(&'.') {
-            chars.next();
-        } else {
-            break;
-        }
-    }
-    keys
-}
-
 /// Collects `-c mcp_servers.<name>.enabled=false` overrides for all non-`cgear` MCP servers
-/// declared in Codex's native user or project `config.toml` so Lead sessions cannot inherit
-/// unapproved external MCP tools.
+/// declared in Codex's native user or project `config.toml` using a real TOML parser.
+/// Fails closed if an existing `config.toml` cannot be read or parsed.
 fn build_codex_disable_native_mcp_args(
     merged_env: &BTreeMap<String, String>,
     cwd: Option<&str>,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     let mut config_paths: Vec<PathBuf> = Vec::new();
     let codex_home = merged_env
         .get("CODEX_HOME")
@@ -375,106 +310,26 @@ fn build_codex_disable_native_mcp_args(
 
     let mut names: HashSet<String> = HashSet::new();
     for path in config_paths {
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            continue;
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(format!(
+                    "Codex Lead MCP isolation failed to read `{}`: {err}",
+                    path.display()
+                ));
+            }
         };
-        let mut in_mcp_servers_table = false;
-        for line in raw.lines() {
-            // Strip inline `#` comments outside double quotes.
-            let mut stripped = String::with_capacity(line.len());
-            let mut in_quotes = false;
-            let mut escaped = false;
-            for ch in line.chars() {
-                if escaped {
-                    stripped.push(ch);
-                    escaped = false;
-                    continue;
-                }
-                if ch == '\\' && in_quotes {
-                    stripped.push(ch);
-                    escaped = true;
-                    continue;
-                }
-                if ch == '"' {
-                    in_quotes = !in_quotes;
-                    stripped.push(ch);
-                    continue;
-                }
-                if ch == '#' && !in_quotes {
-                    break;
-                }
-                stripped.push(ch);
-            }
-            let trimmed = stripped.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                let segments = split_toml_dotted_keys(inner.trim());
-                in_mcp_servers_table = segments.len() == 1 && segments[0] == "mcp_servers";
-                if segments.len() >= 2 && segments[0] == "mcp_servers" {
-                    let name = &segments[1];
-                    if !name.is_empty() && name != "cgear" {
-                        names.insert(name.clone());
-                    }
-                }
-                continue;
-            }
-            // Handle `[mcp_servers]` followed by `foo = { ... }` or `foo . command = ...`
-            if in_mcp_servers_table {
-                if let Some((lhs, _)) = trimmed.split_once('=') {
-                    let segments = split_toml_dotted_keys(lhs);
-                    if let Some(name) = segments.first()
-                        && !name.is_empty()
-                        && name != "cgear"
-                    {
-                        names.insert(name.clone());
-                    }
-                }
-                continue;
-            }
-            // Handle top-level `mcp_servers . <name>... = ...` or `mcp_servers = { name = { ... } }`
-            if let Some((lhs, rhs)) = trimmed.split_once('=') {
-                let segments = split_toml_dotted_keys(lhs);
-                if segments.len() >= 2 && segments[0] == "mcp_servers" {
-                    let name = &segments[1];
-                    if !name.is_empty() && name != "cgear" {
-                        names.insert(name.clone());
-                    }
-                } else if segments.len() == 1 && segments[0] == "mcp_servers" {
-                    let body = rhs.trim();
-                    if let Some(inline) = body.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-                        let mut depth = 0usize;
-                        let mut start = 0usize;
-                        for (idx, ch) in inline.char_indices() {
-                            match ch {
-                                '{' | '[' => depth += 1,
-                                '}' | ']' => depth = depth.saturating_sub(1),
-                                ',' if depth == 0 => {
-                                    if let Some((entry_lhs, _)) = inline[start..idx].split_once('=') {
-                                        let entry_keys = split_toml_dotted_keys(entry_lhs);
-                                        if let Some(name) = entry_keys.first()
-                                            && !name.is_empty()
-                                            && name != "cgear"
-                                        {
-                                            names.insert(name.clone());
-                                        }
-                                    }
-                                    start = idx + 1;
-                                }
-                                _ => {}
-                            }
-                        }
-                        if let Some((entry_lhs, _)) = inline[start..].split_once('=') {
-                            let entry_keys = split_toml_dotted_keys(entry_lhs);
-                            if let Some(name) = entry_keys.first()
-                                && !name.is_empty()
-                                && name != "cgear"
-                            {
-                                names.insert(name.clone());
-                            }
-                        }
-                    }
+        let parsed: toml::Value = toml::from_str(&raw).map_err(|err| {
+            format!(
+                "Codex Lead MCP isolation failed to parse `{}`: {err}",
+                path.display()
+            )
+        })?;
+        if let Some(servers) = parsed.get("mcp_servers").and_then(toml::Value::as_table) {
+            for name in servers.keys() {
+                if !name.is_empty() && name != "cgear" {
+                    names.insert(name.clone());
                 }
             }
         }
@@ -498,7 +353,7 @@ fn build_codex_disable_native_mcp_args(
         args.push("-c".to_owned());
         args.push(key);
     }
-    args
+    Ok(args)
 }
 
 /// Verifies `mcpServerStatus/list` in Lead mode exposes no enabled/connecting/errored non-`cgear` MCP servers.
@@ -1194,10 +1049,12 @@ impl ProviderAdapter for CodexProviderAdapter {
         let mut args = vec!["app-server".to_owned()];
         args.extend(self.config.extra_args.iter().cloned());
         if is_lead {
-            args.extend(build_codex_disable_native_mcp_args(
+            let disable_args = build_codex_disable_native_mcp_args(
                 &merged_env,
                 input.runtime_policy.cwd.as_deref(),
-            ));
+            )
+            .map_err(ProviderAdapterError::SessionOpenFailed)?;
+            args.extend(disable_args);
         }
         args.extend(build_mcp_config_args(&merged_env));
         if !is_lead {
