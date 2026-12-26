@@ -44,11 +44,11 @@ flowchart LR
 * **目标**：用零 LLM 协议探针实测本机 `codex 0.179.0`、`claude 2.1.353`、`pi 1.10.0`、`agy 1.6.1` 四个真实 CLI，摸清协议能力与陷阱，明确 PR-1B 的实现约束与行为验收清单。
 * **涉及文件**：`docs/topic-lead.md`（§3.1 已回填协议探针基线与约束）、`docs/topic-lead-plan.md`。
 * **已验证协议基线 & 关键避坑（直接指导 PR-1B）**：
-  1. **只读门控陷阱**：Codex 必须在 `thread/start` / `thread/resume` 传 `sandbox: "read-only"`、在 `turn/start` 传 `sandboxPolicy: {"type":"readOnly"}`（传错为 `sandbox` 会静默保留 `workspaceWrite`），校验实际生效策略并过滤外部 MCP；Claude 必须在发 `mcp_set_servers` 前过滤外部 MCP；Pi 不能简单传 `--tools read,grep,find,ls`（会误删 C-Gear 扩展 MCP 工具），须同步扩展 `mcp_extension.rs:371` 注册白名单放行 `cgear_topic_*`、保留 C-Gear MCP 工具，并增加独立于 `runtime_mode` 的 Lead 硬拒绝 Hook；Antigravity 定性为 `advisory`。
+  1. **只读门控与工具发现陷阱**：Codex 必须在 `thread/start` / `thread/resume` 传 `sandbox: "read-only"`、在 `turn/start` 传 `sandboxPolicy: {"type":"readOnly"}`（传错为 `sandbox` 会静默保留 `workspaceWrite`），校验实际生效策略并过滤外部 MCP；Claude 必须在发 `mcp_set_servers` 前过滤外部 MCP；Pi 不能简单传 `--tools read,grep,find,ls`（会误删 C-Gear 扩展 MCP 工具），须对 Lead 会话采用 eager 暴露 `cgear_topic_*`（或受控 Full/安全代理模式）并同步扩展 `mcp_extension.rs:371` 注册白名单、保留 C-Gear MCP 工具，且增加独立于 `runtime_mode` 的 Lead 硬拒绝 Hook；Antigravity 定性为 `advisory`，且 Lead 模式须优先覆盖 `models.rs:121` 的 `FullAccess`/`AutoAcceptEdits` 自动放行分支。
   2. **Prompt 注入渠道**：Antigravity `initialize` 实测声明 `_meta.antigravity.systemPrompt.append: true`，PR-1B 切到原生 `_meta` 通道；Codex `additionalContext` 为实验性接口且现网未接入，暂走 `developerInstructions`。
   3. **会话恢复与 `SessionOpenDisposition`**：Pi 缺失会话文件时仍返回相同 `sessionFile` 但生成新 `sessionId`，PR-1B 须核验持久化 `sessionId`（无法证明时返回 `Unconfirmed`）；Claude 固定返回 `Unconfirmed`；Antigravity 须区分 `-32002`（缺失）与 `-32000`（未认证）及通信异常，仅在 `session/new` 实际成功后返回 `Created`。
 * **移交 PR-1B 的强制行为验收（通过后方可宣称 `enforced`）**：
-  * 逐引擎执行真实写文件、写命令、额外 MCP 拦截拒绝测试与 compact 后恢复/权威快照重注验收。
+  * 逐引擎执行真实写文件、写命令、额外 MCP 拦截拒绝测试、Lead 实际可发现的 `cgear_topic_*` 工具集验收，以及 C-Gear 主动 compact 与 Provider 会话内原生自动压缩后的权威快照重注验收。
 
 ---
 
@@ -180,7 +180,7 @@ flowchart LR
 
 | 里程碑 | 达成节点 | 用户可感知的真实可用态 |
 | :--- | :--- | :--- |
-| **M0：边界摸底完成** | `PR-0` 合入 | 四 Provider 的只读门控与会话恢复真机数据落纸，零盲区 |
+| **M0：协议基线摸底完成** | `PR-0` 合入 | 四 Provider 协议基线与陷阱已确认，真实写入拒绝与压缩重注待 PR-1B 验收 |
 | **M1：Topic 最小可用** | `PR-1C` 合入 | 左边栏可建单仓/0仓 Topic、编辑 Brief/Memory、与受门控 Lead 长期对话 |
 | **M2：日常主力可用（MVP 完整闭环）** | `PR-2C` 合入 | Lead 跨项目派 Worker、续派必有回报、`Needs You` 冷启动不漏密钥、两栏原地 `‹/›` 审批、随时暂停/防烧额度 |
 | **M3：长周期 & 可视化** | `PR-3` 合入 | Lead 随时无损换模型/换引擎不断委派链，Overview 一键切动态 DAG 图 |
