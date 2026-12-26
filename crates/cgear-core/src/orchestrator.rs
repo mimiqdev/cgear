@@ -4173,40 +4173,60 @@ impl Orchestrator {
 
                     // Promote next queued run if any, otherwise a goal continuation.
                     if let Some(mut next_run) = next_queued {
-                        let effective_selection = queued_run_model_selection(&thread, &next_run);
-                        let effective_mode = effective_queued_runtime_mode(
+                        let session_active = self.session_active_check();
+                        if let Some(block_reason) = validate_topic_queued_run_start(
                             tx,
                             &thread,
                             &next_run,
                             self.config.host_max_runtime_mode,
-                        )?;
-                        next_run.provider_instance_id = effective_selection.instance_id.clone();
-                        next_run.model_selection = effective_selection.clone();
-                        next_run.queue_order = None;
-                        next_run.runtime_mode = effective_mode;
-                        ProjectionStore::upsert_run(tx, &next_run)?;
-                        events.push(thread_event(
-                            &thread_id,
-                            OrchestrationEvent::RunUpdated {
-                                run: next_run.clone(),
-                            },
-                        ));
-                        thread.active_run_id = Some(next_run.id.clone());
-                        thread.latest_run_id = Some(next_run.id.clone());
-                        thread.provider_instance_id = effective_selection.instance_id.clone();
-                        thread.model_selection = effective_selection;
-                        thread.runtime_mode = effective_mode;
-                        thread.status = ThreadStatus::Running;
-                        let prompt = latest_user_prompt_for_run(tx, &thread_id, &next_run.id)?
-                            .unwrap_or_default();
-                        effects.push(PendingEffect::new(
-                            thread_id.clone(),
-                            OutboxEffect::StartTurn {
-                                thread_id: thread_id.clone(),
-                                run_id: next_run.id,
-                                prompt,
-                            },
-                        ));
+                            None,
+                            session_active.as_deref(),
+                        )? {
+                            next_run.status = RunStatus::Cancelled;
+                            next_run.queue_order = None;
+                            next_run.error = Some(block_reason);
+                            next_run.completed_at = Some(completed_at.clone());
+                            ProjectionStore::upsert_run(tx, &next_run)?;
+                            events.push(thread_event(
+                                &thread_id,
+                                OrchestrationEvent::RunUpdated { run: next_run },
+                            ));
+                        } else {
+                            let effective_selection = queued_run_model_selection(&thread, &next_run);
+                            let effective_mode = effective_queued_runtime_mode(
+                                tx,
+                                &thread,
+                                &next_run,
+                                self.config.host_max_runtime_mode,
+                            )?;
+                            next_run.provider_instance_id = effective_selection.instance_id.clone();
+                            next_run.model_selection = effective_selection.clone();
+                            next_run.queue_order = None;
+                            next_run.runtime_mode = effective_mode;
+                            ProjectionStore::upsert_run(tx, &next_run)?;
+                            events.push(thread_event(
+                                &thread_id,
+                                OrchestrationEvent::RunUpdated {
+                                    run: next_run.clone(),
+                                },
+                            ));
+                            thread.active_run_id = Some(next_run.id.clone());
+                            thread.latest_run_id = Some(next_run.id.clone());
+                            thread.provider_instance_id = effective_selection.instance_id.clone();
+                            thread.model_selection = effective_selection;
+                            thread.runtime_mode = effective_mode;
+                            thread.status = ThreadStatus::Running;
+                            let prompt = latest_user_prompt_for_run(tx, &thread_id, &next_run.id)?
+                                .unwrap_or_default();
+                            effects.push(PendingEffect::new(
+                                thread_id.clone(),
+                                OutboxEffect::StartTurn {
+                                    thread_id: thread_id.clone(),
+                                    run_id: next_run.id,
+                                    prompt,
+                                },
+                            ));
+                        }
                     } else if let Some((cont_run, cont_prompt)) = continuation {
                         thread.active_run_id = Some(cont_run.id.clone());
                         thread.latest_run_id = Some(cont_run.id.clone());
@@ -8742,6 +8762,21 @@ fn build_command(
                         ),
                     });
                 }
+                if let Some(err) = validate_topic_queued_run_start(
+                    tx,
+                    &thread,
+                    &next_run,
+                    max_mode,
+                    caller_session_id,
+                    session_active_check,
+                )? {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id,
+                        command_type,
+                        error: err,
+                    });
+                }
                 let effective_mode =
                     effective_queued_runtime_mode(tx, &thread, &next_run, max_mode)?;
                 next_run.provider_instance_id = effective_selection.instance_id.clone();
@@ -8881,48 +8916,20 @@ fn build_command(
                     error: format!("no user message item found for queued run {run_id}"),
                 });
             };
-            if let Some(topic) = topic_for_thread(tx, &thread)? {
-                if thread.id != topic.lead_thread_id
-                    && !topic
-                        .projects
-                        .iter()
-                        .any(|b| b.project_id == thread.project_id)
-                {
-                    return Ok(CommandDecision::Reject {
-                        aggregate_kind: AggregateKind::Thread,
-                        aggregate_id,
-                        command_type,
-                        error: format!(
-                            "cannot start queued run: worker project {} is no longer bound to Topic {}",
-                            thread.project_id, topic.id
-                        ),
-                    });
-                }
-                if let Some(ref grant) = queued_run.delegation_grant {
-                    let caller_ceiling =
-                        narrow_runtime_mode(max_mode, topic.worker_runtime_ceiling);
-                    if let Some(caller_sid) = caller_session_id
-                        && (grant.granted_by_session_id.as_deref() != Some(caller_sid)
-                            || grant.runtime_ceiling.is_above(caller_ceiling))
-                    {
-                        return Ok(CommandDecision::Reject {
-                            aggregate_kind: AggregateKind::Thread,
-                            aggregate_id,
-                            command_type,
-                            error: "cannot start queued Topic run from a lower-privilege or different session".to_owned(),
-                        });
-                    }
-                    if let Some(ref sid) = grant.granted_by_session_id
-                        && is_session_revoked_in_tx(tx, session_active_check, sid)?
-                    {
-                        return Ok(CommandDecision::Reject {
-                            aggregate_kind: AggregateKind::Thread,
-                            aggregate_id,
-                            command_type,
-                            error: format!("delegation grant session `{sid}` has been revoked"),
-                        });
-                    }
-                }
+            if let Some(err) = validate_topic_queued_run_start(
+                tx,
+                &thread,
+                &queued_run,
+                max_mode,
+                caller_session_id,
+                session_active_check,
+            )? {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id,
+                    command_type,
+                    error: err,
+                });
             }
             let effective_mode =
                 effective_queued_runtime_mode(tx, &thread, &queued_run, max_mode)?;
@@ -9177,34 +9184,27 @@ fn build_command(
                         error: err,
                     });
                 }
-                // Prevent promoting a narrower/different-session queued run as a Steer into a Topic Lead or Topic Worker run.
-                if let Some(topic) = topic_for_thread(tx, &thread)? {
-                    if thread.id != topic.lead_thread_id
-                        && !topic
-                            .projects
-                            .iter()
-                            .any(|b| b.project_id == thread.project_id)
-                    {
-                        return Ok(CommandDecision::Reject {
-                            aggregate_kind: AggregateKind::Thread,
-                            aggregate_id,
-                            command_type,
-                            error: format!(
-                                "cannot promote queued run: worker project {} is no longer bound to Topic {}",
-                                thread.project_id, topic.id
-                            ),
-                        });
-                    }
+                // Prevent promoting a narrower/different-session queued run (or from a different caller)
+                // as a Steer into a Topic Lead or Topic Worker run.
+                if let Some(err) = validate_topic_queued_run_start(
+                    tx,
+                    &thread,
+                    &queued_run,
+                    max_mode,
+                    caller_session_id,
+                    session_active_check,
+                )? {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id,
+                        command_type,
+                        error: err,
+                    });
+                }
+                if topic_for_thread(tx, &thread)?.is_some() {
                     let compatible = match (&queued_run.delegation_grant, &target_run.delegation_grant) {
                         (Some(q), Some(t)) => {
-                            let q_revoked = q
-                                .granted_by_session_id
-                                .as_deref()
-                                .map(|sid| is_session_revoked_in_tx(tx, session_active_check, sid))
-                                .transpose()?
-                                .unwrap_or(false);
-                            !q_revoked
-                                && q.runtime_ceiling == t.runtime_ceiling
+                            q.runtime_ceiling == t.runtime_ceiling
                                 && q.granted_by_session_id == t.granted_by_session_id
                         }
                         (None, None) => true,
@@ -9277,6 +9277,21 @@ fn build_command(
             } else {
                 // Thread became idle before promotion arrived: start the queued run directly
                 // so its run ID, single user message, attachments, and model selection are kept.
+                if let Some(err) = validate_topic_queued_run_start(
+                    tx,
+                    &thread,
+                    &queued_run,
+                    max_mode,
+                    caller_session_id,
+                    session_active_check,
+                )? {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id,
+                        command_type,
+                        error: err,
+                    });
+                }
                 let effective_mode =
                     effective_queued_runtime_mode(tx, &thread, &queued_run, max_mode)?;
                 queued_run.queue_order = None;
@@ -11666,6 +11681,50 @@ fn topic_for_thread(
     }
     if let Some(ref pid) = thread.lineage.parent_thread_id {
         return ProjectionStore::get_topic_by_lead_thread_id(tx, pid);
+    }
+    Ok(None)
+}
+
+fn validate_topic_queued_run_start(
+    tx: &Transaction<'_>,
+    thread: &ThreadShell,
+    queued_run: &RunRecord,
+    max_mode: RuntimeMode,
+    caller_session_id: Option<&str>,
+    session_active_check: Option<&SessionActiveCheck>,
+) -> Result<Option<String>> {
+    let Some(topic) = topic_for_thread(tx, thread)? else {
+        return Ok(None);
+    };
+    if thread.id != topic.lead_thread_id
+        && !topic
+            .projects
+            .iter()
+            .any(|b| b.project_id == thread.project_id)
+    {
+        return Ok(Some(format!(
+            "cannot start queued run: worker project {} is no longer bound to Topic {}",
+            thread.project_id, topic.id
+        )));
+    }
+    if let Some(ref grant) = queued_run.delegation_grant {
+        let caller_ceiling = narrow_runtime_mode(max_mode, topic.worker_runtime_ceiling);
+        if let Some(caller_sid) = caller_session_id
+            && (grant.granted_by_session_id.as_deref() != Some(caller_sid)
+                || grant.runtime_ceiling.is_above(caller_ceiling))
+        {
+            return Ok(Some(
+                "cannot start queued Topic run from a lower-privilege or different session"
+                    .to_owned(),
+            ));
+        }
+        if let Some(ref sid) = grant.granted_by_session_id
+            && is_session_revoked_in_tx(tx, session_active_check, sid)?
+        {
+            return Ok(Some(format!(
+                "delegation grant session `{sid}` has been revoked"
+            )));
+        }
     }
     Ok(None)
 }
