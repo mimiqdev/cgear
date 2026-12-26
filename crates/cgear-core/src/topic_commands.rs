@@ -380,22 +380,16 @@ pub(crate) fn build_topic_command(
             }
             topic.revision += 1;
             topic.updated_at = now.clone();
-            // When resuming a paused Topic, reset the auto-turn budget floor to the current max
-            // run ordinal on the Lead thread and re-enqueue delivery for any pending delegated
-            // completions that accumulated while automation was paused.
+            // When resuming a paused Topic, reset the auto-turn budget counter and re-enqueue
+            // delivery for any pending delegated completions that accumulated while paused.
             let mut effects = Vec::new();
             if was_paused && !topic.automation_paused && topic.status == TopicStatus::Active {
-                let current_max_ordinal: u64 = tx.query_row(
-                    "SELECT COALESCE(MAX(ordinal), 0) FROM runs WHERE thread_id = ?1",
-                    [topic.lead_thread_id.as_str()],
-                    |row| row.get(0),
-                )?;
-                let floor_key = format!("topic_auto_budget_floor:{}", topic.id);
+                let used_key = format!("topic_auto_turns_used:{}", topic.id);
                 tx.execute(
                     "INSERT INTO environment_meta (key, value, updated_at)
-                     VALUES (?1, ?2, ?3)
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                    rusqlite::params![floor_key, current_max_ordinal.to_string(), now.as_str()],
+                     VALUES (?1, '0', ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = '0', updated_at = excluded.updated_at",
+                    rusqlite::params![used_key, now.as_str()],
                 )?;
                 let pending_tasks: Vec<(String, String)> = {
                     let mut stmt = tx.prepare(
@@ -414,14 +408,41 @@ pub(crate) fn build_topic_command(
                     .collect::<rusqlite::Result<Vec<_>>>()?
                 };
                 for (task_id, parent_run_id) in pending_tasks {
-                    effects.push(crate::event_sink::PendingEffect::new(
-                        topic.lead_thread_id.clone(),
-                        cgear_contracts::OutboxEffect::DeliverDelegatedResult {
-                            parent_thread_id: topic.lead_thread_id.clone(),
-                            parent_run_id: cgear_contracts::RunId::new(parent_run_id),
-                            task_id: cgear_contracts::DelegatedTaskId::new(task_id),
-                        },
-                    ));
+                    let has_active_siblings: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM delegated_tasks
+                         WHERE parent_thread_id = ?1
+                           AND parent_run_id = ?2
+                           AND task_id != ?3
+                           AND work_state IN ('working', 'waiting_for_children')
+                           AND status IN ('queued', 'running')",
+                        rusqlite::params![topic.lead_thread_id.as_str(), parent_run_id.as_str(), task_id.as_str()],
+                        |row| row.get(0),
+                    )?;
+                    let effect = cgear_contracts::OutboxEffect::DeliverDelegatedResult {
+                        parent_thread_id: topic.lead_thread_id.clone(),
+                        parent_run_id: cgear_contracts::RunId::new(parent_run_id),
+                        task_id: cgear_contracts::DelegatedTaskId::new(task_id),
+                    };
+                    if has_active_siblings > 0 {
+                        let base_dt = chrono::DateTime::parse_from_rfc3339(now.as_str())
+                            .map(|dt| dt.with_timezone(&chrono::Utc))
+                            .unwrap_or_else(|_| chrono::Utc::now());
+                        let delayed = (base_dt
+                            + chrono::Duration::seconds(
+                                crate::wake_budget::TOPIC_COMPLETION_COALESCE_SECS,
+                            ))
+                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                        effects.push(crate::event_sink::PendingEffect::with_available_at(
+                            topic.lead_thread_id.clone(),
+                            effect,
+                            IsoDateTime::new(delayed),
+                        ));
+                    } else {
+                        effects.push(crate::event_sink::PendingEffect::new(
+                            topic.lead_thread_id.clone(),
+                            effect,
+                        ));
+                    }
                 }
             }
             Ok(CommandDecision::Commit(CommandCommit {
