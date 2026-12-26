@@ -375,6 +375,7 @@ function parseSseOrJson(body, contentType) {
 function shouldRegisterTool(name) {
   return (
     ORCHESTRATION_TOOL_ALLOWLIST.has(name) ||
+    name === "cgear_submit_output" ||
     name.startsWith("cgear_thread_") ||
     name.startsWith("cgear_topic_")
   );

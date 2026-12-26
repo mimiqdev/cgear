@@ -3575,6 +3575,11 @@ impl OrchestratorMcpService {
             .get_thread_shell(&thread_id)
             .map_err(|e| McpToolError::internal(e.to_string()))?
             .ok_or_else(|| McpToolError::not_found(format!("Thread {thread_id} not found.")))?;
+        if target.context_policy == cgear_contracts::ThreadContextPolicy::Blind {
+            return Err(McpToolError::forbidden(
+                "Blind context-policy Worker threads do not accept cross-thread agent messages.",
+            ));
+        }
         let active_run = target.active_run_id.clone().filter(|_| {
             matches!(
                 target.status,

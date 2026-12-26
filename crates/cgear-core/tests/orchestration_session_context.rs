@@ -587,6 +587,7 @@ async fn session_manager_recycles_on_runtime_mode_or_cwd_change() {
             max_runtime_mode: None,
             env: Default::default(),
             lead_gating: None,
+            isolate_external_mcp: false,
         },
         native_thread_id: native.map(ToOwned::to_owned),
         extra_mcp_servers: Vec::new(),

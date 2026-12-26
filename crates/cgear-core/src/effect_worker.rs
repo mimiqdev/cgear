@@ -2980,6 +2980,8 @@ async fn execute_effect(
                     } else {
                         None
                     },
+                    isolate_external_mcp: assembled_lead_prompt.is_some()
+                        || thread.context_policy == cgear_contracts::ThreadContextPolicy::Blind,
                 };
 
                 let is_child_thread = thread.lineage.parent_thread_id.is_some()

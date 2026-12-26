@@ -1,4 +1,4 @@
-import { computed, effect, signal, Text, untracked, View } from "nsh";
+import { computed, effect, Scroll, signal, Text, untracked, View } from "nsh";
 import { Input } from "nsh/base";
 import {
   Button,
@@ -183,7 +183,7 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
           <DialogDescription text="Create a persistent Topic with a read-only Lead Coordinator, shared Brief, and versioned Memory." />
         </DialogHeader>
 
-        <View class="flex flex-col gap-4">
+        <Scroll style={{ maxHeight: 280 }} contentClass="flex flex-col gap-4 pr-1">
           <If when={error() !== null}>
             <UiErrorBanner message={error()} />
           </If>
@@ -331,7 +331,7 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
               onCheckedChange={({ checked }) => strictEnforcement.set(checked)}
             />
           </View>
-        </View>
+        </Scroll>
 
         <DialogFooter>
           <Button variant="outline" label="Cancel" disabled={busy()} onPress={props.onClose} />

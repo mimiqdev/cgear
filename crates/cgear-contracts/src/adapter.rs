@@ -76,6 +76,8 @@ pub struct ProviderRuntimePolicy {
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead_gating: Option<LeadGatingPolicy>,
+    #[serde(default)]
+    pub isolate_external_mcp: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

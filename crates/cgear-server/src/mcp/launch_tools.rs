@@ -387,6 +387,14 @@ impl OrchestratorMcpService {
         let run_id = optional_str(args, &["runId", "run_id"])?
             .map(RunId::new)
             .unwrap_or_else(|| self.scope.parent_run_id.clone());
+        let access = self.resolve_tool_access()?;
+        if matches!(access.role, ThreadToolRole::BlindWorker)
+            && (thread_id != self.scope.parent_thread_id || run_id != self.scope.parent_run_id)
+        {
+            return Err(McpToolError::forbidden(
+                "Blind context-policy sessions may only submit output for their own active thread and run.",
+            ));
+        }
         if thread_id != self.scope.parent_thread_id {
             self.ensure_thread_accessible(&thread_id)?;
         }

@@ -7912,6 +7912,20 @@ fn build_command(
                     error: err,
                 });
             }
+            if thread.context_policy == ThreadContextPolicy::Blind
+                && (created_by == Actor::Agent
+                    || creation_source == CreationSource::Mcp
+                    || sender_thread_id.is_some())
+            {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!(
+                        "blind contextPolicy thread {thread_id} does not accept cross-thread agent messages"
+                    ),
+                });
+            }
 
             let mut goal_set_objective: Option<String> = None;
             let delegated_return = created_by == Actor::Agent
@@ -8467,6 +8481,18 @@ fn build_command(
                     aggregate_id: thread_id.to_string(),
                     command_type,
                     error: err,
+                });
+            }
+            if thread.context_policy == ThreadContextPolicy::Blind
+                && (created_by == Actor::Agent || creation_source == CreationSource::Mcp)
+            {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!(
+                        "blind contextPolicy thread {thread_id} does not accept cross-thread agent steer"
+                    ),
                 });
             }
             let Some(run) = ProjectionStore::get_run(tx, &target_run_id)? else {
@@ -10446,13 +10472,27 @@ fn build_command(
             context_policy,
         } => {
             if let Some(ref req_id) = client_request_id
-                && ProjectionStore::find_delegated_task_by_client_request(
+                && let Some(existing_task) = ProjectionStore::find_delegated_task_by_client_request(
                     tx,
                     &parent_run_id,
                     req_id,
                 )?
-                .is_some()
             {
+                let requested_policy = context_policy.unwrap_or(ThreadContextPolicy::Normal);
+                let existing_policy =
+                    ProjectionStore::get_thread_shell(tx, &existing_task.child_thread_id)?
+                        .map(|t| t.context_policy)
+                        .unwrap_or(ThreadContextPolicy::Normal);
+                if existing_policy != requested_policy {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: parent_thread_id.to_string(),
+                        command_type,
+                        error: format!(
+                            "clientRequestId `{req_id}` already exists with contextPolicy `{existing_policy:?}`, conflicting with requested `{requested_policy:?}`"
+                        ),
+                    });
+                }
                 // Already created for this parent_run_id + client_request_id.
                 let seq = ProjectionStore::latest_seq(tx)?;
                 return Ok(CommandDecision::ReturnExisting {
