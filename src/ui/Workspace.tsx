@@ -203,6 +203,26 @@ export function Workspace(props: WorkspaceProps) {
     activeMainPage.set("chat");
   }
 
+  // Re-align or clear anchoredAttentionKey when the user manually switches to another thread
+  // so ApprovalBar never stays stuck on an item belonging to a previously viewed Worker.
+  effect(() => {
+    const ctx = activeTopicCtx();
+    const anchor = untracked(anchoredAttentionKey);
+    if (ctx === null) {
+      if (anchor !== null) anchoredAttentionKey.set(null);
+      return;
+    }
+    if (anchor === null) return;
+    const topicItems = registry.getTopicPendingAttention(ctx.environmentId, ctx.topic.id);
+    const currentAnchored = topicItems.find((entry) => entry.key === anchor);
+    if (currentAnchored !== undefined && currentAnchored.item.threadId !== ctx.activeThread.id) {
+      const sameThreadItem = topicItems.find(
+        (entry) => entry.item.threadId === ctx.activeThread.id,
+      );
+      anchoredAttentionKey.set(sameThreadItem?.key ?? null);
+    }
+  });
+
   // Identity-anchored focus reconciliation + auto-return to Lead (with draft restoration)
   // when a Topic's pending attention drains to 0 while viewing a Worker for attention.
   effect(() => {
@@ -1849,6 +1869,7 @@ export function Workspace(props: WorkspaceProps) {
                 onOpenProjectSettings={openProjectSettings}
                 activePage={activeMainPage}
                 onOpenPage={(page) => activeMainPage.set(page)}
+                topicViewMode={topicViewMode}
                 openAddProjectSignal={openAddProjectCounter}
                 onCollapseSidebar={() => setSidebarOpen(false)}
                 onResetSidebarWidth={resetSidebarWidth}
@@ -2095,7 +2116,17 @@ export function Workspace(props: WorkspaceProps) {
                   }
                   openSubagentInInspector(tid);
                 }}
-                onBackToChat={() => topicViewMode.set("chat")}
+                onBackToChat={() => {
+                  const info = activeTopicInfo();
+                  if (info !== null) {
+                    registry.selectEnvironmentProjectThread(
+                      info.environmentId,
+                      info.topic.scratchProjectId,
+                      info.topic.leadThreadId,
+                    );
+                  }
+                  topicViewMode.set("chat");
+                }}
               />
             </If>
 
@@ -2367,6 +2398,7 @@ export function Workspace(props: WorkspaceProps) {
                 activeMainPage.set(page);
                 closeMobileSidebar(false);
               }}
+              topicViewMode={topicViewMode}
               openAddProjectSignal={openAddProjectCounter}
               onCollapseSidebar={() => closeMobileSidebar(true)}
               onResetSidebarWidth={resetSidebarWidth}

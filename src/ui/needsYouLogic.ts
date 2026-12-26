@@ -210,7 +210,11 @@ export function resolveCgearThreadLink(
 ): ThreadShell | null {
   const targetId = parseCgearThreadLink(href);
   if (targetId === null) return null;
-  return knownThreads.find((t) => t.id === targetId && t.archivedAt === undefined) ?? null;
+  return (
+    knownThreads.find(
+      (t) => t.id === targetId && (t.archivedAt === undefined || t.archivedAt === null),
+    ) ?? null
+  );
 }
 
 export function filterAttentionByTopic(

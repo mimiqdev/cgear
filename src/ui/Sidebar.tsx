@@ -210,6 +210,7 @@ export interface SidebarProps {
   }) => void;
   activePage?: Accessor<SidebarMainPage>;
   onOpenPage?: (page: SidebarMainPage) => void;
+  topicViewMode?: Accessor<"chat" | "overview">;
   openAddProjectSignal?: Accessor<number>;
   onCollapseSidebar?: () => void;
   onResetSidebarWidth?: () => void;
@@ -688,6 +689,9 @@ export function Sidebar(props: SidebarProps) {
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
     if (envId === null || threadId === null) return null;
+    // Topic Workers are shown exclusively via Scheme 3's ephemeral ↳ Worker row under Topics,
+    // never duplicated inside the Projects thread list.
+    if (props.registry.getTopicForThread(envId, threadId) !== null) return null;
     const entry = entries().find((item) => item.environmentId === envId);
     const thread = entry?.store.threads().find((item) => item.id === threadId);
     if (thread === undefined || !isSubagentChildThread(thread)) return null;
@@ -3169,7 +3173,8 @@ export function Sidebar(props: SidebarProps) {
                         !ctx.isViewingWorker ||
                         ctx.environmentId !== entry().environmentId ||
                         ctx.topic.id !== entry().topic.id ||
-                        (props.activePage?.() ?? "chat") !== "chat"
+                        (props.activePage?.() ?? "chat") !== "chat" ||
+                        (props.topicViewMode?.() ?? "chat") === "overview"
                       ) {
                         return null;
                       }
@@ -3192,7 +3197,7 @@ export function Sidebar(props: SidebarProps) {
                           t.attachedTopicId === entry().topic.id;
                         return (
                           belongs &&
-                          t.archivedAt === undefined &&
+                          (t.archivedAt === undefined || t.archivedAt === null) &&
                           (t.status === "running" || t.status === "waiting_approval")
                         );
                       });

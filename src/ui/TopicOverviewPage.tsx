@@ -560,7 +560,41 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     }
   };
 
-  const workers = computed(() => leadThreadDetail()?.delegatedTasks ?? []);
+  const workers = computed(() => {
+    const delegated = leadThreadDetail()?.delegatedTasks ?? [];
+    if (delegated.length > 0) return delegated;
+    // Cold-start fallback when Overview is opened directly from a Worker thread before
+    // Lead detail has streamed in: project active child threads from the shell store.
+    const s = store();
+    if (!s) return [];
+    const leadId = liveTopic().leadThreadId;
+    return s
+      .threads()
+      .filter(
+        (t) =>
+          (t.archivedAt === undefined || t.archivedAt === null) &&
+          t.id !== leadId &&
+          t.lineage.parentThreadId === leadId,
+      )
+      .map((t) => ({
+        taskId: t.id,
+        parentThreadId: leadId,
+        parentRunId: t.latestRunId ?? "",
+        childThreadId: t.id,
+        childRunId: t.latestRunId ?? null,
+        title: t.title,
+        modelSelection: t.modelSelection,
+        runtimeMode: t.runtimeMode,
+        interactionMode: t.interactionMode,
+        status: t.status === "running" ? ("running" as const) : ("completed" as const),
+        workState: t.status === "running" ? ("working" as const) : ("completed" as const),
+        hasPendingApproval: t.pendingRequestCount > 0,
+        hasPendingQuestion: false,
+        createdAt: t.createdAt,
+        updatedAt: t.updatedAt,
+        completedAt: null,
+      }));
+  });
 
   return (
     <Scroll class="flex-1 bg-background" testID="topic-overview-page">

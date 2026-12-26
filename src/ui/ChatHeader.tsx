@@ -180,6 +180,23 @@ export function ChatHeader(props: ChatHeaderProps) {
     const store = props.registry.getStore(ctx.environmentId);
     return store !== null && store.connectionState() !== "connected";
   });
+  const activeTopicIsRunning = computed(() => {
+    const ctx = activeTopicCtx();
+    if (ctx === null) return false;
+    const store = props.registry.getStore(ctx.environmentId);
+    if (store === null) return false;
+    return store.threads().some((t) => {
+      const belongs =
+        t.id === ctx.topic.leadThreadId ||
+        t.lineage.parentThreadId === ctx.topic.leadThreadId ||
+        t.attachedTopicId === ctx.topic.id;
+      return (
+        belongs &&
+        (t.archivedAt === undefined || t.archivedAt === null) &&
+        (t.status === "running" || t.status === "waiting_approval")
+      );
+    });
+  });
   const topicPauseBusy = signal(false);
 
   const activeTopicEnforcement = computed(() => {
@@ -1595,6 +1612,10 @@ export function ChatHeader(props: ChatHeaderProps) {
                     onPress={() => props.onChangeTopicViewMode?.("overview")}
                   />
                 </View>
+
+                <If when={activeTopicIsRunning()}>
+                  <Badge variant="secondary" label="Running" />
+                </If>
 
                 <If when={activeTopicAttentionCount() > 0}>
                   <Badge

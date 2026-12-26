@@ -602,6 +602,13 @@ export function ApprovalBar(props: ApprovalBarProps) {
     }
     return () => {
       for (const childThreadId of wanted) {
+        // Never unsubscribe a thread that just became the active main canvas thread.
+        if (
+          props.registry.activeEnvironmentId() === environmentId &&
+          props.registry.activeThreadId() === childThreadId
+        ) {
+          continue;
+        }
         connection?.supervisor.unsubscribeThread(childThreadId);
       }
     };
@@ -670,9 +677,49 @@ export function ApprovalBar(props: ApprovalBarProps) {
     });
   });
 
+  // When the Topic attention switcher is anchored on a specific item in the currently
+  // displayed thread, scope visible cards and shortcut ownership to that exact item.
+  const anchoredSameThreadItem = computed(() => {
+    if (!showTopicSwitcher()) return null;
+    const focused = topicAttentionFocus().focused;
+    const currentDetail = detail();
+    if (focused === null || currentDetail === null) return null;
+    if (focused.item.threadId !== currentDetail.thread.id) return null;
+    return focused.item;
+  });
+  const visibleCurrentEntries = computed<CardEntry[]>(() => {
+    const anchored = anchoredSameThreadItem();
+    const all = currentEntries();
+    if (anchored === null) return all;
+    if (anchored.requestKind === "secret_request") return [];
+    const matched = all.filter((entry) => entry.request.id === anchored.requestId);
+    return matched.length > 0 ? matched : all;
+  });
+  const visiblePendingSecretRequests = computed(() => {
+    const anchored = anchoredSameThreadItem();
+    const all = pendingSecretRequests();
+    if (anchored === null) return all;
+    if (anchored.requestKind !== "secret_request") return [];
+    const matched = all.filter((item) => item.requestId === anchored.requestId);
+    return matched.length > 0 ? matched : all;
+  });
+
   const activeShortcutCardKey = computed<string | null>(() => {
+    const anchored = anchoredSameThreadItem();
+    const envId = activeEnvId();
+    if (anchored !== null && envId !== null && anchored.requestKind !== "secret_request") {
+      const anchoredKey = requestTargetKey(envId, anchored.threadId, anchored.requestId);
+      const matchingMain = visibleCurrentEntries().find(
+        (entry) =>
+          entry.key === anchoredKey &&
+          isQuestionRequest(entry.request) &&
+          entry.request.status === "pending" &&
+          (entry.request.questions?.length ?? 0) > 0,
+      );
+      if (matchingMain !== undefined) return anchoredKey;
+    }
     const candidates: string[] = [];
-    for (const entry of currentEntries()) {
+    for (const entry of visibleCurrentEntries()) {
       if (
         isQuestionRequest(entry.request) &&
         entry.request.status === "pending" &&
@@ -777,12 +824,14 @@ export function ApprovalBar(props: ApprovalBarProps) {
                       }
                     }}
                   />
-                  <Text
-                    testID="approval-switcher-counter"
-                    class="px-1 font-mono text-[11px] tabular-nums text-muted-foreground"
-                  >
-                    {`${topicAttentionFocus().focusedIndex + 1} / ${topicAttentionItems().length}`}
-                  </Text>
+                </If>
+                <Text
+                  testID="approval-switcher-counter"
+                  class="px-1 font-mono text-[11px] tabular-nums text-muted-foreground"
+                >
+                  {`${topicAttentionFocus().focusedIndex + 1} / ${topicAttentionItems().length}`}
+                </Text>
+                <If when={topicAttentionItems().length > 1}>
                   <Button
                     variant="ghost"
                     size="xs"
@@ -825,7 +874,7 @@ export function ApprovalBar(props: ApprovalBarProps) {
             </View>
           </If>
           <Scroll style={{ maxHeight: 280 }} contentClass="gap-1.5">
-            <Each of={pendingSecretRequests()} key={(item) => `${activeEnvId() ?? ""}\0secret\0${item.requestId}`}>
+            <Each of={visiblePendingSecretRequests()} key={(item) => `${activeEnvId() ?? ""}\0secret\0${item.requestId}`}>
               {(item) => (
                 <SecretRequestCard
                   registry={props.registry}
@@ -835,7 +884,7 @@ export function ApprovalBar(props: ApprovalBarProps) {
                 />
               )}
             </Each>
-            <Each of={currentEntries()} key={(entry) => entry.key}>
+            <Each of={visibleCurrentEntries()} key={(entry) => entry.key}>
               {(entry) => (
                 <RequestCard
                   registry={props.registry}

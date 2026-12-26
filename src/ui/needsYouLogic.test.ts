@@ -107,13 +107,19 @@ describe("needsYouLogic", () => {
     expect(parseCgearThreadLink("cgear://thread/")).toBeNull();
     expect(parseCgearThreadLink("cgear://thread/a/b")).toBeNull();
 
-    const activeThread = { id: "th_real_1" } as ThreadShell;
+    const activeThreadNull = { id: "th_real_1", archivedAt: null } as unknown as ThreadShell;
+    const activeThreadUndef = { id: "th_real_2" } as ThreadShell;
     const archivedThread = { id: "th_arch_1", archivedAt: "2026-12-26T00:00:00Z" } as ThreadShell;
-    expect(resolveCgearThreadLink("cgear://thread/th_real_1", [activeThread, archivedThread])?.id).toBe(
-      "th_real_1",
-    );
-    expect(resolveCgearThreadLink("cgear://thread/th_hallucinated", [activeThread])).toBeNull();
-    expect(resolveCgearThreadLink("cgear://thread/th_arch_1", [activeThread, archivedThread])).toBeNull();
+    expect(
+      resolveCgearThreadLink("cgear://thread/th_real_1", [activeThreadNull, archivedThread])?.id,
+    ).toBe("th_real_1");
+    expect(
+      resolveCgearThreadLink("cgear://thread/th_real_2", [activeThreadUndef, archivedThread])?.id,
+    ).toBe("th_real_2");
+    expect(resolveCgearThreadLink("cgear://thread/th_hallucinated", [activeThreadNull])).toBeNull();
+    expect(
+      resolveCgearThreadLink("cgear://thread/th_arch_1", [activeThreadNull, archivedThread]),
+    ).toBeNull();
   });
 
   test("filterAttentionByTopic and formatAttentionKindLabel work as expected", () => {
