@@ -2705,6 +2705,9 @@ async fn execute_effect(
                     }
                 }
 
+                let is_topic_scratch = project
+                    .as_ref()
+                    .is_some_and(|p| p.project_kind == cgear_contracts::ProjectKind::TopicScratch);
                 let cwd = thread
                     .workspace
                     .as_ref()
@@ -2728,6 +2731,7 @@ async fn execute_effect(
                 ));
 
                 if target_enabled
+                    && !is_topic_scratch
                     && let Some(ref root_path) = policy.cwd
                     && let Some(engine) = registry
                         .checkpoint_engine()
@@ -2735,8 +2739,7 @@ async fn execute_effect(
                 {
                     let has_existing_checkpoints = {
                         let db = orchestrator.db().lock().expect("database mutex poisoned");
-                        ProjectionStore::list_checkpoints(db.connection(), thread_id)
-                            .map(|cps| !cps.is_empty())
+                        ProjectionStore::has_any_checkpoint(db.connection(), thread_id)
                             .unwrap_or(false)
                     };
                     if !has_existing_checkpoints {

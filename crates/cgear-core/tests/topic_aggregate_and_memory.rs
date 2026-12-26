@@ -942,7 +942,7 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
         .unwrap();
     assert_eq!(dup_scratch_proj.status, CommandReceiptStatus::Rejected);
 
-    // Trailing-space scratch path also rejected.
+    // Trailing-space scratch path and non-existent intermediate `..` path also rejected.
     let trailing_space_proj = orch
         .dispatch(OrchestrationCommand::ProjectCreate {
             command_id: CommandId::generate(),
@@ -954,6 +954,19 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
         .await
         .unwrap();
     assert_eq!(trailing_space_proj.status, CommandReceiptStatus::Rejected);
+
+    let dotdot_nonexistent = format!("{s1_root}/nonexistent-dir/..");
+    let dotdot_proj = orch
+        .dispatch(OrchestrationCommand::ProjectCreate {
+            command_id: CommandId::generate(),
+            project_id: ProjectId::generate(),
+            title: "DotDot Scratch".to_owned(),
+            workspace_root: dotdot_nonexistent,
+            default_model_selection: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(dotdot_proj.status, CommandReceiptStatus::Rejected);
 
     // ThreadFork on Lead Thread inside topic_scratch is rejected.
     let bad_fork = orch
@@ -1094,6 +1107,29 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
         .await
         .unwrap();
     assert_eq!(l1_msg.status, CommandReceiptStatus::Accepted);
+    // Worktree delegation directly inside a TopicScratch project is rejected (never silently downgraded).
+    let wt_scratch_deleg = orch
+        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: DelegatedTaskId::generate(),
+            parent_thread_id: t1_lead.clone(),
+            parent_run_id: lead1_run.clone(),
+            child_thread_id: ThreadId::generate(),
+            child_run_id: RunId::generate(),
+            title: "T1 Scratch Worktree".to_owned(),
+            task: "work".to_owned(),
+            role: None,
+            model_selection: test_model(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            isolation: Some(cgear_contracts::WorkspaceMode::Worktree),
+            wake_policy: DelegatedWakePolicy::OnComplete,
+        })
+        .await
+        .unwrap();
+    assert_eq!(wt_scratch_deleg.status, CommandReceiptStatus::Rejected);
+
     let worker_tid = ThreadId::new("thread_t1_worker_attach_guard");
     let w_create = orch
         .dispatch(OrchestrationCommand::DelegatedTaskCreate {

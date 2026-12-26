@@ -914,6 +914,17 @@ impl ProjectionStore {
         Ok(out)
     }
 
+    pub fn has_any_checkpoint(conn: &Connection, thread_id: &ThreadId) -> Result<bool> {
+        let found: Option<i64> = query_row_cached(
+            conn,
+            "SELECT 1 FROM checkpoints WHERE thread_id = ?1 LIMIT 1",
+            [thread_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+        Ok(found.is_some())
+    }
+
     pub fn list_recent_checkpoints(
         conn: &Connection,
         thread_id: &ThreadId,
@@ -4101,12 +4112,29 @@ fn from_sql_err(err: anyhow::Error) -> rusqlite::Error {
 }
 
 fn normalize_path_for_overlap(raw: &str) -> std::path::PathBuf {
+    use std::path::Component;
     let trimmed = raw.trim();
     let path = std::path::PathBuf::from(trimmed);
     if let Ok(canonical) = std::fs::canonicalize(&path) {
         return canonical;
     }
-    let mut cur = path.as_path();
+    // Lexically normalize `.` and `..` first so non-existent intermediate segments never drop `..`.
+    let mut lexical = std::path::PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !lexical.pop() {
+                    lexical.push(comp.as_os_str());
+                }
+            }
+            other => lexical.push(other.as_os_str()),
+        }
+    }
+    if let Ok(canonical) = std::fs::canonicalize(&lexical) {
+        return canonical;
+    }
+    let mut cur = lexical.as_path();
     let mut tail = Vec::new();
     while let Some(parent) = cur.parent() {
         if let Some(name) = cur.file_name() {
@@ -4121,7 +4149,7 @@ fn normalize_path_for_overlap(raw: &str) -> std::path::PathBuf {
         }
         cur = parent;
     }
-    path
+    lexical
 }
 
 fn map_project_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectShell> {

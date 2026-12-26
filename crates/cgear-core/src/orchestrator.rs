@@ -3777,24 +3777,28 @@ impl Orchestrator {
 
                     // Record a pending checkpoint and enqueue background capture without
                     // blocking the run from showing as completed.
-                    let pending_checkpoint = CheckpointRecord {
-                        id: format!("cp_{run_id}"),
-                        thread_id: thread_id.clone(),
-                        run_id: run_id.clone(),
-                        git_ref: String::new(),
-                        tree_sha: None,
-                        status: CheckpointStatus::Pending,
-                        error: None,
-                        created_at: completed_at.clone(),
-                    };
-                    ProjectionStore::upsert_checkpoint(tx, &pending_checkpoint)?;
-                    effects.push(PendingEffect::new(
-                        thread_id.clone(),
-                        OutboxEffect::CaptureCheckpoint {
+                    let is_topic_scratch = ProjectionStore::get_project_shell(tx, &thread.project_id)?
+                        .is_some_and(|p| p.project_kind == ProjectKind::TopicScratch);
+                    if !is_topic_scratch {
+                        let pending_checkpoint = CheckpointRecord {
+                            id: format!("cp_{run_id}"),
                             thread_id: thread_id.clone(),
                             run_id: run_id.clone(),
-                        },
-                    ));
+                            git_ref: String::new(),
+                            tree_sha: None,
+                            status: CheckpointStatus::Pending,
+                            error: None,
+                            created_at: completed_at.clone(),
+                        };
+                        ProjectionStore::upsert_checkpoint(tx, &pending_checkpoint)?;
+                        effects.push(PendingEffect::new(
+                            thread_id.clone(),
+                            OutboxEffect::CaptureCheckpoint {
+                                thread_id: thread_id.clone(),
+                                run_id: run_id.clone(),
+                            },
+                        ));
+                    }
 
                     if let Some(preview) = latest_preview {
                         thread.latest_message_preview = Some(preview);
@@ -9816,22 +9820,30 @@ fn build_command(
                 narrow_runtime_mode(max_mode, parent_thread.runtime_mode),
                 runtime_mode,
             );
+            let parent_project = ProjectionStore::get_project_shell(tx, &parent_thread.project_id)?;
+            let parent_is_scratch = parent_project
+                .as_ref()
+                .is_some_and(|p| p.project_kind == ProjectKind::TopicScratch);
+            if parent_is_scratch
+                && isolation == Some(WorkspaceMode::Worktree)
+                && prepared_workspace.is_none()
+            {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: parent_thread_id.to_string(),
+                    command_type,
+                    error: "cannot create worktree delegation directly inside a private topic scratch workspace".to_owned(),
+                });
+            }
             let workspace = prepared_workspace.or_else(|| match isolation {
                 Some(mode) => {
-                    let project =
-                        ProjectionStore::get_project_shell(tx, &parent_thread.project_id)
-                            .ok()
-                            .flatten();
-                    if project
-                        .as_ref()
-                        .is_some_and(|p| p.project_kind == ProjectKind::TopicScratch)
-                    {
+                    if parent_is_scratch {
                         None
                     } else {
                         Some(WorkspaceBinding {
                             mode,
                             backend: WorkspaceBackendKind::GitWorktree,
-                            root_path: project.map(|p| p.workspace_root).unwrap_or_default(),
+                            root_path: parent_project.map(|p| p.workspace_root).unwrap_or_default(),
                             branch: None,
                             base_commit: None,
                             repositories: Vec::new(),
