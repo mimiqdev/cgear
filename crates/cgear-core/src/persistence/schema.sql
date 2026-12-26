@@ -240,6 +240,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_delegated_tasks_client_request
 CREATE INDEX IF NOT EXISTS idx_delegated_tasks_parent
     ON delegated_tasks(parent_thread_id, created_at ASC);
 
+CREATE INDEX IF NOT EXISTS idx_delegated_tasks_parent_active
+    ON delegated_tasks(parent_thread_id)
+    WHERE status IN ('queued', 'running')
+       OR work_state IN ('working', 'waiting_for_children', 'result_available');
+
 CREATE INDEX IF NOT EXISTS idx_delegated_tasks_child
     ON delegated_tasks(child_thread_id);
 

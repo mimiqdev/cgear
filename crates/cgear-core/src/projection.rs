@@ -369,21 +369,32 @@ impl ProjectionStore {
         conn: &Connection,
         workspace_root: &str,
     ) -> Result<bool> {
-        let candidate = std::path::PathBuf::from(workspace_root);
-        let canonical_candidate =
-            std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+        Self::has_project_kind_overlapping_path(conn, ProjectKind::TopicScratch, workspace_root)
+    }
+
+    pub fn has_user_project_overlapping_path(
+        conn: &Connection,
+        workspace_root: &str,
+    ) -> Result<bool> {
+        Self::has_project_kind_overlapping_path(conn, ProjectKind::User, workspace_root)
+    }
+
+    fn has_project_kind_overlapping_path(
+        conn: &Connection,
+        kind: ProjectKind,
+        workspace_root: &str,
+    ) -> Result<bool> {
+        let canonical_candidate = normalize_path_for_overlap(workspace_root);
         let mut stmt = conn.prepare_cached(
-            "SELECT workspace_root FROM projects WHERE project_kind = 'topic_scratch'",
+            "SELECT workspace_root FROM projects WHERE project_kind = ?1",
         )?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let rows = stmt.query_map([kind.as_str()], |row| row.get::<_, String>(0))?;
         for row in rows {
             let root = row?;
-            let scratch_path = std::path::PathBuf::from(&root);
-            let canonical_scratch =
-                std::fs::canonicalize(&scratch_path).unwrap_or_else(|_| scratch_path.clone());
-            if canonical_candidate == canonical_scratch
-                || canonical_candidate.starts_with(&canonical_scratch)
-                || canonical_scratch.starts_with(&canonical_candidate)
+            let canonical_existing = normalize_path_for_overlap(&root);
+            if canonical_candidate == canonical_existing
+                || canonical_candidate.starts_with(&canonical_existing)
+                || canonical_existing.starts_with(&canonical_candidate)
             {
                 return Ok(true);
             }
@@ -1050,23 +1061,59 @@ impl ProjectionStore {
         Ok(found.is_some())
     }
 
-    pub fn has_system_note_with_prefix(
+    /// O(1) check for whether a thread has an unconsumed system note (e.g., compaction or
+    /// merge-fork note) with `prefix`. Inspects only the latest 20 system notes and checks
+    /// whether any completed, started run produced a later item after that note's ordinal.
+    pub fn has_unconsumed_system_note_with_prefix(
         conn: &Connection,
         thread_id: &ThreadId,
         prefix: &str,
+        exclude_run_id: &RunId,
     ) -> Result<bool> {
-        let pattern = format!("{prefix}%");
-        let found: Option<i64> = query_row_cached(
-            conn,
-            "SELECT 1 FROM turn_items
+        let mut stmt = conn.prepare_cached(
+            "SELECT ordinal, json_extract(payload_json, '$.message')
+             FROM turn_items
              WHERE thread_id = ?1 AND item_type = 'system_note'
-               AND json_extract(payload_json, '$.message') LIKE ?2
+             ORDER BY ordinal DESC
+             LIMIT 20",
+        )?;
+        let mut latest_note_ordinal: Option<i64> = None;
+        let rows = stmt.query_map([thread_id.as_str()], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+        })?;
+        for row in rows {
+            let (ordinal, message) = row?;
+            if message.as_deref().is_some_and(|m| m.starts_with(prefix)) {
+                latest_note_ordinal = Some(ordinal);
+                break;
+            }
+        }
+        let Some(note_ordinal) = latest_note_ordinal else {
+            return Ok(false);
+        };
+        let consumed: Option<i64> = query_row_cached(
+            conn,
+            "SELECT 1
+             FROM turn_items i
+             JOIN runs r ON r.id = i.run_id
+             WHERE i.thread_id = ?1
+               AND i.ordinal > ?2
+               AND i.run_id IS NOT NULL
+               AND i.run_id != ?3
+               AND r.status = 'completed'
+               AND EXISTS (
+                   SELECT 1 FROM effect_outbox e
+                   WHERE e.thread_id = ?1
+                     AND e.effect_type = 'startTurn'
+                     AND e.status = 'succeeded'
+                     AND json_extract(e.payload_json, '$.runId') = r.id
+               )
              LIMIT 1",
-            params![thread_id.as_str(), pattern],
+            params![thread_id.as_str(), note_ordinal, exclude_run_id.as_str()],
             |row| row.get(0),
         )
         .optional()?;
-        Ok(found.is_some())
+        Ok(consumed.is_none())
     }
 
     pub fn list_active_runs(conn: &Connection) -> Result<Vec<RunRecord>> {
@@ -4019,6 +4066,30 @@ pub fn enum_from_str<T: DeserializeOwned>(raw: &str) -> Result<T> {
 
 fn from_sql_err(err: anyhow::Error) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, err.into())
+}
+
+fn normalize_path_for_overlap(raw: &str) -> std::path::PathBuf {
+    let trimmed = raw.trim();
+    let path = std::path::PathBuf::from(trimmed);
+    if let Ok(canonical) = std::fs::canonicalize(&path) {
+        return canonical;
+    }
+    let mut cur = path.as_path();
+    let mut tail = Vec::new();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(canonical_parent) = std::fs::canonicalize(parent) {
+            let mut out = canonical_parent;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        cur = parent;
+    }
+    path
 }
 
 fn map_project_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectShell> {

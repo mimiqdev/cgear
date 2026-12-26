@@ -457,4 +457,23 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
         json!(true),
         "expected MCP create_threads on scratch project to fail, got {launch_json}"
     );
+
+    // 9. Global inbox endpoints MUST reject topic_scratch projectId with 403 Forbidden.
+    for uri in [
+        format!("/api/issues?projectId={scratch_project_id}"),
+        format!("/api/pull-requests?projectId={scratch_project_id}"),
+    ] {
+        let inbox_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&uri)
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(inbox_resp.status(), StatusCode::FORBIDDEN, "uri={uri}");
+    }
 }

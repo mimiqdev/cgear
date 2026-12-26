@@ -909,7 +909,7 @@ impl Orchestrator {
             }
             if let (Some(backend), Some(project), None) = (
                 self.workspace_backend(), self.get_project_shell(project_id)?, self.get_thread_shell(thread_id)?,
-            ) {
+            ) && project.project_kind == ProjectKind::User {
                 let root = project.workspace_root;
                 let result = backend.fetch_pull_request_base(&root, selection).await;
                 Some((root, result))
@@ -1179,6 +1179,7 @@ impl Orchestrator {
                     Ok(ProjectionStore::get_project_shell(conn, project_id)
                         .ok()
                         .flatten()
+                        .filter(|project| project.project_kind == ProjectKind::User)
                         .map(|project| project.workspace_root))
                 })
                 .map_err(|err| (thread_id.to_string(), err.to_string()))?
@@ -1237,6 +1238,7 @@ impl Orchestrator {
                     Ok(ProjectionStore::get_project_shell(conn, &source.project_id)
                         .ok()
                         .flatten()
+                        .filter(|project| project.project_kind == ProjectKind::User)
                         .map(|project| project.workspace_root))
                 })
                 .map_err(|err| (new_thread_id.to_string(), err.to_string()))?
@@ -5867,6 +5869,7 @@ fn build_command(
                     error: format!("project {project_id} already exists"),
                 });
             }
+            let workspace_root = workspace_root.trim().to_owned();
             if ProjectionStore::has_topic_scratch_project_overlapping_path(tx, &workspace_root)? {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Project,
@@ -6321,6 +6324,18 @@ fn build_command(
                             &source_thread_id,
                         )?
                         .is_some());
+            if ProjectionStore::get_project_shell(tx, &source.project_id)?
+                .is_some_and(|p| p.project_kind == ProjectKind::TopicScratch)
+            {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: source_thread_id.to_string(),
+                    command_type,
+                    error: format!(
+                        "cannot fork topic lead thread {source_thread_id} inside its private scratch workspace"
+                    ),
+                });
+            }
             if ProjectionStore::get_thread_shell(tx, &new_thread_id)?.is_some() {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
@@ -9739,6 +9754,30 @@ fn build_command(
                     aggregate_id: parent_thread_id.to_string(),
                     command_type,
                     error: format!("parent run {parent_run_id} not found"),
+                });
+            }
+            if ProjectionStore::get_thread_shell(tx, &child_thread_id)?.is_some() {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: parent_thread_id.to_string(),
+                    command_type,
+                    error: format!("child thread {child_thread_id} already exists"),
+                });
+            }
+            if ProjectionStore::get_run(tx, &child_run_id)?.is_some() {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: parent_thread_id.to_string(),
+                    command_type,
+                    error: format!("child run {child_run_id} already exists"),
+                });
+            }
+            if ProjectionStore::get_delegated_task(tx, &task_id)?.is_some() {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: parent_thread_id.to_string(),
+                    command_type,
+                    error: format!("delegated task {task_id} already exists"),
                 });
             }
 

@@ -557,6 +557,16 @@ async fn receive_transfer(
             .ok_or_else(|| {
                 ApiError::not_found(format!("Target project {target_project_id} not found."))
             })?;
+        if target_project.project_kind == cgear_contracts::ProjectKind::TopicScratch {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                format!(
+                    "Cannot receive handoff into private topic scratch project {target_project_id}."
+                ),
+                false,
+            ));
+        }
         let repo_root = PathBuf::from(target_project.workspace_root);
         let worktrees_root = state.worktrees_root.clone();
         let thread_id = transfer.thread.id.clone();

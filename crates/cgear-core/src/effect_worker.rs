@@ -1313,10 +1313,11 @@ impl ProviderSessionManager {
                 };
                 let pending_compaction_note = match (&thread_check, turn_context.as_ref()) {
                     (Ok(_), Some(ctx)) if run_active => {
-                        if ProjectionStore::has_system_note_with_prefix(
+                        if ProjectionStore::has_unconsumed_system_note_with_prefix(
                             conn,
                             thread_id,
                             crate::orchestrator::COMPACTION_NOTE_PREFIX,
+                            ctx.run_id,
                         )? {
                             let items = ProjectionStore::list_context_items(conn, thread_id)?;
                             let runs = ProjectionStore::list_runs(conn, thread_id)?;
@@ -2810,10 +2811,11 @@ async fn execute_effect(
                     let need_context_items = acquisition.is_provider_switch
                         || is_fork_first_turn
                         || ProjectionStore::has_pending_import_items(conn, thread_id)?
-                        || ProjectionStore::has_system_note_with_prefix(
+                        || ProjectionStore::has_unconsumed_system_note_with_prefix(
                             conn,
                             thread_id,
                             crate::orchestrator::MERGE_FORK_NOTE_PREFIX,
+                            run_id,
                         )?;
                     let (all_items, imported) = if need_context_items {
                         let all_items = ProjectionStore::list_context_items(conn, thread_id)?;

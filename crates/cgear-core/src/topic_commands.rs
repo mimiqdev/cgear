@@ -177,17 +177,27 @@ pub(crate) fn build_topic_command(
             let canonical_scratch =
                 std::fs::canonicalize(&scratch_dir).unwrap_or_else(|_| scratch_dir.clone());
             if !canonical_scratch.starts_with(&canonical_base) {
+                let _ = std::fs::remove_dir(&scratch_dir);
                 return Ok(reject(
                     &topic_id,
                     command_type,
                     "allocated scratch directory escaped scratch root",
                 ));
             }
+            let scratch_root_str = canonical_scratch.to_string_lossy().into_owned();
+            if ProjectionStore::has_user_project_overlapping_path(tx, &scratch_root_str)? {
+                let _ = std::fs::remove_dir(&scratch_dir);
+                return Ok(reject(
+                    &topic_id,
+                    command_type,
+                    "allocated scratch directory overlaps an existing user project workspace",
+                ));
+            }
 
             let scratch_project = ProjectShell {
                 id: scratch_project_id.clone(),
                 title: format!("Topic Scratch: {title}"),
-                workspace_root: canonical_scratch.to_string_lossy().into_owned(),
+                workspace_root: scratch_root_str,
                 project_kind: ProjectKind::TopicScratch,
                 default_model_selection: Some(model_selection.clone()),
                 created_at: now.clone(),

@@ -82,6 +82,14 @@ fn resolve_target_projects(
             .get_project_shell(&pid)
             .map_err(|err| ApiError::internal(err.to_string()))?
             .ok_or_else(|| ApiError::not_found(format!("Project {pid} not found.")))?;
+        if project.project_kind == cgear_contracts::ProjectKind::TopicScratch {
+            return Err(ApiError::new(
+                axum::http::StatusCode::FORBIDDEN,
+                "forbidden",
+                "Topic scratch projects cannot be queried via inbox endpoints.",
+                false,
+            ));
+        }
         Ok(vec![project])
     } else {
         let db = state

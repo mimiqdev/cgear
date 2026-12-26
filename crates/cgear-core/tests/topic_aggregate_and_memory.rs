@@ -942,6 +942,125 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
         .unwrap();
     assert_eq!(dup_scratch_proj.status, CommandReceiptStatus::Rejected);
 
+    // Trailing-space scratch path also rejected.
+    let trailing_space_proj = orch
+        .dispatch(OrchestrationCommand::ProjectCreate {
+            command_id: CommandId::generate(),
+            project_id: ProjectId::generate(),
+            title: "Trailing Space Scratch".to_owned(),
+            workspace_root: format!("{s1_root}   "),
+            default_model_selection: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(trailing_space_proj.status, CommandReceiptStatus::Rejected);
+
+    // ThreadFork on Lead Thread inside topic_scratch is rejected.
+    let bad_fork = orch
+        .dispatch(OrchestrationCommand::ThreadFork {
+            command_id: CommandId::generate(),
+            source_thread_id: t1_lead.clone(),
+            new_thread_id: ThreadId::generate(),
+            up_to_run_id: None,
+            title: Some("Sneaky Fork".to_owned()),
+            workspace_mode: None,
+            side_chat: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(bad_fork.status, CommandReceiptStatus::Rejected);
+
+    // DelegatedTaskCreate reusing an existing Lead Thread ID as child_thread_id is rejected.
+    let parent_tid = ThreadId::new("thread_normal_parent");
+    let p_create = orch
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: parent_tid.clone(),
+            project_id: user_proj.clone(),
+            title: "Normal Parent".to_owned(),
+            model_selection: test_model(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: None,
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: None,
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(p_create.status, CommandReceiptStatus::Accepted);
+    let parent_run = RunId::generate();
+    let p_msg = orch
+        .dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: parent_tid.clone(),
+            run_id: parent_run.clone(),
+            text: "start".to_owned(),
+            attachments: Vec::new(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            model_selection: None,
+            sender_thread_id: None,
+            queue_if_running: false,
+            restart_active: false,
+            fresh_context: false,
+            output_schema: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(p_msg.status, CommandReceiptStatus::Accepted);
+    let hijack_lead = orch
+        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: DelegatedTaskId::generate(),
+            parent_thread_id: parent_tid.clone(),
+            parent_run_id: parent_run,
+            child_thread_id: t1_lead.clone(),
+            child_run_id: RunId::generate(),
+            title: "Hijack Lead".to_owned(),
+            task: "overwrite".to_owned(),
+            role: None,
+            model_selection: test_model(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            isolation: None,
+            wake_policy: DelegatedWakePolicy::OnComplete,
+        })
+        .await
+        .unwrap();
+    assert_eq!(hijack_lead.status, CommandReceiptStatus::Rejected);
+
+    // TopicCreate whose scratch root is covered by an existing user project is rejected.
+    let (orch_overlap, tmp_overlap) = setup_orchestrator();
+    let covering_root = tmp_overlap.path().to_string_lossy().into_owned();
+    create_user_project(&orch_overlap, "proj_cover_all", "Covering", &covering_root).await;
+    let overlap_topic = orch_overlap
+        .dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id: TopicId::new("topic_overlapped"),
+            slug: "overlapped".to_owned(),
+            title: "Overlapped".to_owned(),
+            brief_md: String::new(),
+            lead_thread_id: ThreadId::generate(),
+            scratch_project_id: ProjectId::generate(),
+            provider_instance_id: ProviderInstanceId::new("pi"),
+            model_selection: test_model(),
+            strict_enforcement: false,
+            worker_runtime_ceiling: None,
+            max_auto_turns_per_human_turn: None,
+            projects: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(overlap_topic.status, CommandReceiptStatus::Rejected);
+
     // 4. Memory change updates ShellStream live push, incremental replay, and cold snapshot consistently.
     let mut live_sub = orch.subscribe_shell(None).unwrap();
     let snap_before = live_sub.recv().await.unwrap();
@@ -1085,6 +1204,13 @@ async fn outbox_indexed_fork_check_and_bounded_detail_retain_active_runs() {
                 "INSERT INTO checkpoints (id, thread_id, run_id, git_ref, tree_sha, status, created_at)
                  VALUES (?1, ?2, ?3, 'refs/cgear/cp', 'deadbeef', 'captured', ?4)",
             )?;
+            let mut task_stmt = tx.prepare(
+                "INSERT INTO delegated_tasks (
+                    task_id, parent_thread_id, parent_run_id, child_thread_id, title,
+                    model_selection_json, runtime_mode, interaction_mode, work_state, status,
+                    created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, 'Completed worker', ?5, 'full-access', 'default', 'completed', 'completed', ?6, ?6)",
+            )?;
 
             run_stmt.execute(rusqlite::params![
                 "run_fork_queued_1",
@@ -1119,8 +1245,54 @@ async fn outbox_indexed_fork_check_and_bounded_detail_retain_active_runs() {
                         frid,
                         now.as_str(),
                     ])?;
+                    task_stmt.execute(rusqlite::params![
+                        format!("task_done_{i}"),
+                        fork_thread.as_str(),
+                        frid,
+                        src_thread.as_str(),
+                        model_json,
+                        now.as_str(),
+                    ])?;
                 }
             }
+            // Insert a historical compaction note at ordinal 100 that was already consumed by run_fork_5001 (ordinal 5001).
+            let compact_payload = serde_json::to_string(&TurnItem::SystemNote {
+                id: TurnItemId::new("item_compact_old"),
+                thread_id: fork_thread.clone(),
+                run_id: None,
+                level: cgear_contracts::SystemNoteLevel::Info,
+                message: format!("{}old summary", cgear_core::COMPACTION_NOTE_PREFIX),
+                created_at: now.clone(),
+            })?;
+            tx.execute(
+                "INSERT INTO turn_items (id, thread_id, run_id, ordinal, item_type, payload_json, created_at, updated_at)
+                 VALUES ('item_compact_old', ?1, NULL, 100, 'system_note', ?2, ?3, ?3)",
+                rusqlite::params![fork_thread.as_str(), compact_payload, now.as_str()],
+            )?;
+            let later_item_payload = serde_json::to_string(&TurnItem::UserMessage {
+                id: TurnItemId::new("item_after_compact"),
+                thread_id: fork_thread.clone(),
+                run_id: Some(RunId::new("run_fork_5001")),
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+                sender_thread_id: None,
+                notification: None,
+                text: "after compact".to_owned(),
+                attachments: Vec::new(),
+                created_at: now.clone(),
+            })?;
+            tx.execute(
+                "INSERT INTO turn_items (id, thread_id, run_id, ordinal, item_type, payload_json, created_at, updated_at)
+                 VALUES ('item_after_compact', ?1, 'run_fork_5001', 5001, 'user_message', ?2, ?3, ?3)",
+                rusqlite::params![fork_thread.as_str(), later_item_payload, now.as_str()],
+            )?;
+            outbox_stmt.execute(rusqlite::params![
+                "eff_fork_5001",
+                "cmd_fork_5001",
+                fork_thread.as_str(),
+                "{\"type\":\"startTurn\",\"threadId\":\"thread_bench_fork\",\"runId\":\"run_fork_5001\",\"prompt\":\"after compact\"}",
+                now.as_str(),
+            ])?;
             Ok(())
         })
         .unwrap();
@@ -1133,13 +1305,14 @@ async fn outbox_indexed_fork_check_and_bounded_detail_retain_active_runs() {
         let has_prior = ProjectionStore::has_prior_completed_started_run(
             conn,
             &fork_thread,
-            &RunId::new("run_new"),
+            &RunId::new("run_fork_5001"),
         )
         .unwrap();
-        let has_compaction = ProjectionStore::has_system_note_with_prefix(
+        let has_compaction = ProjectionStore::has_unconsumed_system_note_with_prefix(
             conn,
             &fork_thread,
             cgear_core::COMPACTION_NOTE_PREFIX,
+            &RunId::new("run_new"),
         )
         .unwrap();
         let detail = ProjectionStore::get_thread_detail(conn, &fork_thread)
@@ -1150,11 +1323,12 @@ async fn outbox_indexed_fork_check_and_bounded_detail_retain_active_runs() {
     let elapsed = t0.elapsed();
 
     assert!(!has_prior);
-    assert!(!has_compaction);
+    assert!(!has_compaction, "consumed historical compaction note must not trigger full-history scan");
     // Bounded runs + older queued run retained!
     assert_eq!(detail.runs.len(), INITIAL_THREAD_RUN_LIMIT + 1);
     assert_eq!(detail.runs[0].id.as_str(), "run_fork_queued_1");
     assert_eq!(detail.checkpoints.len(), INITIAL_THREAD_RUN_LIMIT);
+    assert_eq!(detail.delegated_tasks.len(), INITIAL_THREAD_RUN_LIMIT);
     assert!(
         elapsed.as_millis() < 150,
         "outbox-indexed fork check + bounded detail took {:?}",
