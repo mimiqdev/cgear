@@ -1060,6 +1060,7 @@ struct ActiveSession {
     last_injected_topic_revision: Option<u64>,
     compaction_generation: u64,
     last_injected_compaction_generation: u64,
+    pending_topic_snapshot_injection: Option<(RunId, u64, u64)>,
     adapter: Arc<dyn ProviderAdapter>,
     ingestor: JoinHandle<()>,
 }
@@ -1232,10 +1233,11 @@ impl ProviderSessionManager {
             .map(|s| (s.session_id.clone(), Arc::clone(&s.adapter)))
     }
 
-    pub async fn mark_topic_snapshot_injected(
+    pub async fn record_pending_topic_snapshot_injection(
         &self,
         thread_id: &ThreadId,
         session_id: &SessionId,
+        run_id: &RunId,
         topic_revision: u64,
         observed_compaction_generation: u64,
     ) {
@@ -1243,10 +1245,26 @@ impl ProviderSessionManager {
         if let Some(active) = map.get_mut(thread_id)
             && &active.session_id == session_id
         {
-            active.last_injected_topic_revision = Some(topic_revision);
-            active.last_injected_compaction_generation = active
-                .last_injected_compaction_generation
-                .max(observed_compaction_generation);
+            active.pending_topic_snapshot_injection =
+                Some((run_id.clone(), topic_revision, observed_compaction_generation));
+        }
+    }
+
+    pub async fn clear_pending_topic_snapshot_injection(
+        &self,
+        thread_id: &ThreadId,
+        session_id: &SessionId,
+        run_id: &RunId,
+    ) {
+        let mut map = self.sessions.lock().await;
+        if let Some(active) = map.get_mut(thread_id)
+            && &active.session_id == session_id
+            && active
+                .pending_topic_snapshot_injection
+                .as_ref()
+                .is_some_and(|(rid, _, _)| rid == run_id)
+        {
+            active.pending_topic_snapshot_injection = None;
         }
     }
 
@@ -1777,6 +1795,7 @@ impl ProviderSessionManager {
                 last_injected_topic_revision: None,
                 compaction_generation: 0,
                 last_injected_compaction_generation: 0,
+                pending_topic_snapshot_injection: None,
                 adapter: Arc::clone(&adapter),
                 ingestor,
             },
@@ -1927,6 +1946,12 @@ impl ProviderEventIngestor {
                     )),
                     _ => None,
                 };
+                let settled_run_info = match &event {
+                    ProviderEvent::TurnSettled { run_id, summary, .. } => {
+                        Some((run_id.clone(), summary.as_deref() == Some("Interrupted")))
+                    }
+                    _ => None,
+                };
                 let is_closed = matches!(&event, ProviderEvent::SessionClosed { .. });
                 let is_compacted = matches!(&event, ProviderEvent::ContextCompacted { .. });
 
@@ -1953,11 +1978,39 @@ impl ProviderEventIngestor {
                     }
                 }
 
-                if failed_retry_candidate.is_some() {
+                if let Some((settled_run_id, was_interrupted)) = settled_run_info {
                     let mut map = sessions.lock().await;
                     if let Some(active) = map.get_mut(&thread_id)
                         && active.session_id == session_id
                     {
+                        if let Some((pending_rid, topic_rev, observed_gen)) =
+                            active.pending_topic_snapshot_injection.take()
+                        {
+                            if pending_rid == settled_run_id && !was_interrupted {
+                                active.last_injected_topic_revision = Some(topic_rev);
+                                active.last_injected_compaction_generation = active
+                                    .last_injected_compaction_generation
+                                    .max(observed_gen);
+                            } else if pending_rid != settled_run_id {
+                                active.pending_topic_snapshot_injection =
+                                    Some((pending_rid, topic_rev, observed_gen));
+                            }
+                        }
+                    }
+                }
+
+                if let Some((_, ref failed_rid, _, _)) = failed_retry_candidate {
+                    let mut map = sessions.lock().await;
+                    if let Some(active) = map.get_mut(&thread_id)
+                        && active.session_id == session_id
+                    {
+                        if active
+                            .pending_topic_snapshot_injection
+                            .as_ref()
+                            .is_some_and(|(rid, _, _)| rid == failed_rid)
+                        {
+                            active.pending_topic_snapshot_injection = None;
+                        }
                         // A failed turn (e.g., Claude async CLI/MCP init failure) may never
                         // have delivered the L2 snapshot; force re-injection on the next turn.
                         active.last_injected_topic_revision = None;
@@ -3290,6 +3343,17 @@ async fn execute_effect(
                 }
 
                 let session_id_for_mark = acquisition.session_id.clone();
+                if let Some(topic_rev) = injected_topic_revision {
+                    session_manager
+                        .record_pending_topic_snapshot_injection(
+                            thread_id,
+                            &session_id_for_mark,
+                            run_id,
+                            topic_rev,
+                            observed_compaction_gen,
+                        )
+                        .await;
+                }
                 let start_input = ProviderStartTurnInput {
                     session_id: acquisition.session_id,
                     thread_id: thread_id.clone(),
@@ -3304,16 +3368,17 @@ async fn execute_effect(
                     },
                     attachments,
                 };
-                acquisition.adapter.start_turn(start_input).await?;
-                if let Some(topic_rev) = injected_topic_revision {
-                    session_manager
-                        .mark_topic_snapshot_injected(
-                            thread_id,
-                            &session_id_for_mark,
-                            topic_rev,
-                            observed_compaction_gen,
-                        )
-                        .await;
+                if let Err(err) = acquisition.adapter.start_turn(start_input).await {
+                    if injected_topic_revision.is_some() {
+                        session_manager
+                            .clear_pending_topic_snapshot_injection(
+                                thread_id,
+                                &session_id_for_mark,
+                                run_id,
+                            )
+                            .await;
+                    }
+                    return Err(err.into());
                 }
                 if let Some(cgear_contracts::DelegatedNotification::DelegatedTask { task_ids, .. }) = notification {
                     return Ok(EffectOutcome::CompletionAccepted(run_id.clone(), task_ids));

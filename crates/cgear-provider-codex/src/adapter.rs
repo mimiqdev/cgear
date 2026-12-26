@@ -414,6 +414,8 @@ fn extract_codex_sandbox_value(response: &Value) -> Option<&Value> {
         .or_else(|| response.get("sandbox"))
         .or_else(|| response.pointer("/turn/sandboxPolicy"))
         .or_else(|| response.pointer("/thread/sandboxPolicy"))
+        .or_else(|| response.pointer("/threadSettings/sandboxPolicy"))
+        .or_else(|| response.pointer("/threadSettings/sandbox"))
         .or_else(|| response.get("sandboxPolicy"))
 }
 
@@ -459,7 +461,8 @@ fn verify_codex_lead_thread_policy(response: &Value) -> Result<(), String> {
     }
 }
 
-/// Verifies `turn/start` response when Codex reports turn-level sandboxPolicy or approvalPolicy.
+/// Verifies `turn/start` response or `thread/settings/updated` notification when Codex reports
+/// sandboxPolicy or approvalPolicy.
 fn verify_codex_lead_turn_policy(response: &Value) -> Result<(), String> {
     if let Some(sandbox) = extract_codex_sandbox_value(response)
         && !is_codex_readonly_sandbox(sandbox)
@@ -471,6 +474,11 @@ fn verify_codex_lead_turn_policy(response: &Value) -> Result<(), String> {
     let approval_policy = response
         .pointer("/turn/approvalPolicy")
         .and_then(Value::as_str)
+        .or_else(|| {
+            response
+                .pointer("/threadSettings/approvalPolicy")
+                .and_then(Value::as_str)
+        })
         .or_else(|| response.get("approvalPolicy").and_then(Value::as_str));
     if let Some(ap) = approval_policy
         && ap != "never"
@@ -1784,9 +1792,17 @@ async fn handle_notification(handle: &CodexSessionHandle, method: &str, params: 
             let _ = handle.events.send(event);
         }
         "thread/settings/updated" => {
-            let is_lead = handle.state.lock().await.lead_gating
-                == Some(LeadGatingPolicy::CoordinatorReadOnly);
+            let (is_lead, matches_thread) = {
+                let st = handle.state.lock().await;
+                let is_lead = st.lead_gating == Some(LeadGatingPolicy::CoordinatorReadOnly);
+                let matches_thread = params
+                    .get("threadId")
+                    .and_then(Value::as_str)
+                    .is_none_or(|tid| tid == st.native_thread_id);
+                (is_lead, matches_thread)
+            };
             if is_lead
+                && matches_thread
                 && let Err(msg) = verify_codex_lead_turn_policy(params)
             {
                 handle.conn.terminate().await;

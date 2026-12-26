@@ -103,6 +103,25 @@ rl.on("line", (line) => {
       }) + "\n");
     }
   } else if (req.method === "turn/start") {
+    if (mode === "settings-downgrade") {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { turn: { id: "turn-1" } }
+      }) + "\n");
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "thread/settings/updated",
+        params: {
+          threadId: req.params.threadId,
+          threadSettings: {
+            sandboxPolicy: { type: "workspaceWrite" },
+            approvalPolicy: "on-request"
+          }
+        }
+      }) + "\n");
+      return;
+    }
     const sp = mode === "bad-turn-sandbox" ? { type: "workspaceWrite" } : { type: "readOnly" };
     process.stdout.write(JSON.stringify({
       jsonrpc: "2.0",
@@ -345,7 +364,7 @@ rl.on("line", (line) => {
         .open_session(
             ProviderOpenSessionInput {
                 session_id: SessionId::generate(),
-                thread_id,
+                thread_id: thread_id.clone(),
                 model_selection: ModelSelection {
                     instance_id: ProviderInstanceId::new("codex-lead"),
                     model: "default".into(),
@@ -361,4 +380,60 @@ rl.on("line", (line) => {
         .await
         .expect_err("must reject errored external MCP server");
     assert!(err_mcp.to_string().contains("MCP isolation violation"), "unexpected error: {err_mcp}");
+
+    // 7. Real-shape `thread/settings/updated` downgrading to workspaceWrite fails active turn & terminates
+    let mut policy_downgrade = lead_policy(dir.path());
+    policy_downgrade.env.insert("FAKE_CODEX_MODE".into(), "settings-downgrade".into());
+    let sid7 = SessionId::generate();
+    let (tx7, mut rx7) = mpsc::unbounded_channel();
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: sid7.clone(),
+                thread_id: thread_id.clone(),
+                model_selection: ModelSelection {
+                    instance_id: ProviderInstanceId::new("codex-lead"),
+                    model: "default".into(),
+                    options: vec![],
+                },
+                runtime_policy: policy_downgrade.clone(),
+                native_thread_id: None,
+                extra_mcp_servers: vec![],
+                developer_instructions: None,
+            },
+            tx7,
+        )
+        .await
+        .expect("open for settings downgrade");
+    adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: sid7.clone(),
+            thread_id,
+            run_id: RunId::generate(),
+            model_selection: ModelSelection {
+                instance_id: ProviderInstanceId::new("codex-lead"),
+                model: "default".into(),
+                options: vec![],
+            },
+            runtime_policy: policy_downgrade,
+            message: ProviderTurnMessage {
+                text: "trigger settings downgrade".into(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: vec![],
+        })
+        .await
+        .expect("start_turn for downgrade");
+    let mut saw_policy_fail = false;
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(3), rx7.recv()).await {
+        if let cgear_contracts::ProviderEvent::TurnFailed { message, .. } = ev {
+            if message.contains("sandboxPolicy violation") {
+                saw_policy_fail = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_policy_fail, "thread/settings/updated workspaceWrite must fail active turn");
 }

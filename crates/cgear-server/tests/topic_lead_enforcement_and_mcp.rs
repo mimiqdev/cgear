@@ -171,6 +171,9 @@ impl ProviderAdapter for RecordingLeadAdapter {
                     failed_at: IsoDateTime::now(),
                 });
             }
+            // Deliberately sleep before returning Ok(()) to test the race where TurnFailed
+            // is processed by ProviderEventIngestor BEFORE start_turn() returns.
+            tokio::time::sleep(Duration::from_millis(80)).await;
             return Ok(());
         }
         if let Some(tx) = self.event_tx.lock().await.as_ref() {
@@ -381,7 +384,7 @@ async fn strict_enforcement_refuses_advisory_and_injects_l2_on_create_update_and
 
     // Native in-session ContextCompacted event -> third turn MUST re-inject L2 snapshot!
     let active_sid = enforced.opens.lock().await[0].session_id.clone();
-    enforced.emit_context_compacted(active_sid, lead_thread_id.clone()).await;
+    enforced.emit_context_compacted(active_sid.clone(), lead_thread_id.clone()).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     // Turn 3: also trigger an in-flight ContextCompacted BEFORE start_turn returns (race test!)
@@ -451,7 +454,9 @@ async fn strict_enforcement_refuses_advisory_and_injects_l2_on_create_update_and
         );
     }
 
-    // Turn 5: async TurnFailed (like Claude MCP init failure) MUST invalidate L2 cache so Turn 6 re-injects!
+    // Turn 5: trigger compaction AND async TurnFailed arriving BEFORE start_turn returns!
+    enforced.emit_context_compacted(active_sid.clone(), lead_thread_id.clone()).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
     *enforced.fail_next_turn_async.lock().await = true;
     let run5 = RunId::generate();
     orch.dispatch(OrchestrationCommand::RunSendMessage {

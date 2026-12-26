@@ -1491,7 +1491,8 @@ impl OrchestratorMcpService {
                     .and_then(find_tool_spec)
                     .is_some_and(|spec| {
                         let eager_for_lead = matches!(access.role, ThreadToolRole::TopicLead { .. })
-                            && TOPIC_TOOL_NAMES.contains(&spec.name);
+                            && (TOPIC_TOOL_NAMES.contains(&spec.name)
+                                || spec.name == "task_cancel");
                         access.is_available(spec)
                             && (mode == McpToolExposureMode::Full
                                 || spec.exposure == ToolExposure::Eager
