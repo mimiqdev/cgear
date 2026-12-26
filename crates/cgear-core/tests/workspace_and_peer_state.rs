@@ -714,11 +714,13 @@ async fn fenced_link_origin_blocks_projects_and_cross_origin_and_stamps_children
         source_environment_id: EnvironmentId::new("env_peer_a"),
         link_id: PeerLinkId::new("peer_a"),
         fenced: true,
+        source_topic_id: None,
     };
     let fenced_b = LinkOrigin {
         source_environment_id: EnvironmentId::new("env_peer_b"),
         link_id: PeerLinkId::new("peer_b"),
         fenced: true,
+        source_topic_id: None,
     };
 
     // Fenced caller cannot create/update/delete projects.

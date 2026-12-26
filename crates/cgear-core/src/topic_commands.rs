@@ -5,13 +5,150 @@ use anyhow::Result;
 use cgear_contracts::{
     Actor, AggregateKind, CreationSource, InteractionMode, IsoDateTime, LinkOrigin,
     OrchestrationCommand, OrchestrationEvent, ProjectKind, ProjectShell, RuntimeMode,
-    ThreadContextPolicy, ThreadLineage, ThreadShell, ThreadStatus, TopicId, TopicMemoryAuthor,
+    ThreadContextPolicy, ThreadId, ThreadLineage, ThreadShell, ThreadStatus, TopicId,
+    TopicMemoryAuthor,
     TopicMemoryEntry, TopicMemoryEntryId, TopicMemoryHistoryAction, TopicMemoryHistoryId,
     TopicMemoryHistoryRecord, TopicMemoryStatus, TopicProjectBinding, TopicShell, TopicStatus,
 };
 use rusqlite::Transaction;
 
+use serde::{Deserialize, Serialize};
 use crate::event_sink::{CommandCommit, CommandDecision, PendingEvent};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LeadArchiveCascadeSnapshot {
+    archived_at: IsoDateTime,
+    archived_lead: bool,
+    cascaded_worker_ids: Vec<ThreadId>,
+}
+
+fn cascade_archive_topic_threads(
+    tx: &Transaction<'_>,
+    topic: &TopicShell,
+    now: &IsoDateTime,
+) -> Result<Vec<PendingEvent>> {
+    let mut events = Vec::new();
+    let mut cascaded_worker_ids = Vec::new();
+    let mut archived_lead = false;
+
+    // Collect non-archived direct Worker threads and archive only idle ones;
+    // running / waiting_approval / active-task Workers are skipped.
+    let worker_ids: Vec<ThreadId> = {
+        let mut stmt = tx.prepare(
+            "SELECT id FROM threads
+             WHERE parent_thread_id = ?1
+               AND id != ?1
+               AND archived_at IS NULL",
+        )?;
+        stmt.query_map([topic.lead_thread_id.as_str()], |row| {
+            Ok(ThreadId::new(row.get::<_, String>(0)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for wid in worker_ids {
+        let Some(mut worker) = ProjectionStore::get_thread_shell(tx, &wid)? else {
+            continue;
+        };
+        let is_active = worker.active_run_id.is_some()
+            || matches!(
+                worker.status,
+                ThreadStatus::Running | ThreadStatus::WaitingApproval
+            )
+            || ProjectionStore::has_active_delegated_task_for_child_thread(tx, &wid)?;
+        if is_active {
+            continue;
+        }
+        worker.archived_at = Some(now.clone());
+        worker.updated_at = now.clone();
+        cascaded_worker_ids.push(wid.clone());
+        events.push(PendingEvent {
+            aggregate_kind: AggregateKind::Thread,
+            stream_id: wid.to_string(),
+            event: OrchestrationEvent::ThreadUpdated { thread: worker },
+        });
+    }
+
+    if let Some(mut lead) = ProjectionStore::get_thread_shell(tx, &topic.lead_thread_id)?
+        && lead.archived_at.is_none()
+        && lead.active_run_id.is_none()
+        && !matches!(
+            lead.status,
+            ThreadStatus::Running | ThreadStatus::WaitingApproval
+        )
+    {
+        lead.archived_at = Some(now.clone());
+        lead.updated_at = now.clone();
+        archived_lead = true;
+        events.push(PendingEvent {
+            aggregate_kind: AggregateKind::Thread,
+            stream_id: topic.lead_thread_id.to_string(),
+            event: OrchestrationEvent::ThreadUpdated { thread: lead },
+        });
+    }
+
+    let snapshot = LeadArchiveCascadeSnapshot {
+        archived_at: now.clone(),
+        archived_lead,
+        cascaded_worker_ids,
+    };
+    let snapshot_json = serde_json::to_string(&snapshot)?;
+    tx.execute(
+        "UPDATE threads SET lead_status_cascade_json = ?1 WHERE id = ?2",
+        rusqlite::params![snapshot_json, topic.lead_thread_id.as_str()],
+    )?;
+    Ok(events)
+}
+
+fn restore_cascaded_topic_threads(
+    tx: &Transaction<'_>,
+    topic: &TopicShell,
+    now: &IsoDateTime,
+) -> Result<Vec<PendingEvent>> {
+    let mut events = Vec::new();
+    let raw_json: Option<String> = tx
+        .query_row(
+            "SELECT lead_status_cascade_json FROM threads WHERE id = ?1",
+            [topic.lead_thread_id.as_str()],
+            |row| row.get(0),
+        )
+        .ok()
+        .flatten();
+    if let Some(json_str) = raw_json
+        && let Ok(snapshot) = serde_json::from_str::<LeadArchiveCascadeSnapshot>(&json_str)
+    {
+        if snapshot.archived_lead
+            && let Some(mut lead) = ProjectionStore::get_thread_shell(tx, &topic.lead_thread_id)?
+            && lead.archived_at.as_ref() == Some(&snapshot.archived_at)
+        {
+            lead.archived_at = None;
+            lead.updated_at = now.clone();
+            events.push(PendingEvent {
+                aggregate_kind: AggregateKind::Thread,
+                stream_id: topic.lead_thread_id.to_string(),
+                event: OrchestrationEvent::ThreadUpdated { thread: lead },
+            });
+        }
+        for wid in snapshot.cascaded_worker_ids {
+            if let Some(mut worker) = ProjectionStore::get_thread_shell(tx, &wid)?
+                && worker.archived_at.as_ref() == Some(&snapshot.archived_at)
+            {
+                worker.archived_at = None;
+                worker.updated_at = now.clone();
+                events.push(PendingEvent {
+                    aggregate_kind: AggregateKind::Thread,
+                    stream_id: wid.to_string(),
+                    event: OrchestrationEvent::ThreadUpdated { thread: worker },
+                });
+            }
+        }
+    }
+    tx.execute(
+        "UPDATE threads SET lead_status_cascade_json = NULL WHERE id = ?1",
+        [topic.lead_thread_id.as_str()],
+    )?;
+    Ok(events)
+}
 use crate::projection::ProjectionStore;
 
 fn topic_event(topic_id: &TopicId, event: OrchestrationEvent) -> PendingEvent {
@@ -368,6 +505,7 @@ pub(crate) fn build_topic_command(
             } else if let Some(sel) = default_model_selection {
                 topic.default_model_selection = Some(sel);
             }
+            let was_archived = topic.status == TopicStatus::Archived;
             if let Some(new_status) = status {
                 topic.status = new_status;
                 if new_status == TopicStatus::Archived {
@@ -380,6 +518,18 @@ pub(crate) fn build_topic_command(
             }
             topic.revision += 1;
             topic.updated_at = now.clone();
+            let mut events = Vec::new();
+            if !was_archived && topic.status == TopicStatus::Archived {
+                events.extend(cascade_archive_topic_threads(tx, &topic, &now)?);
+            } else if was_archived && topic.status == TopicStatus::Active {
+                events.extend(restore_cascaded_topic_threads(tx, &topic, &now)?);
+            }
+            events.push(topic_event(
+                &topic_id,
+                OrchestrationEvent::TopicUpdated {
+                    topic: topic.clone(),
+                },
+            ));
             // When resuming a paused Topic, reset the auto-turn budget counter and re-enqueue
             // delivery for any pending delegated completions that accumulated while paused.
             let mut effects = Vec::new();
@@ -450,7 +600,7 @@ pub(crate) fn build_topic_command(
                 aggregate_kind: AggregateKind::Topic,
                 aggregate_id: topic_id.to_string(),
                 command_type,
-                events: vec![topic_event(&topic_id, OrchestrationEvent::TopicUpdated { topic })],
+                events,
                 effects,
                 notifications: Vec::new(),
             }))
@@ -476,16 +626,25 @@ pub(crate) fn build_topic_command(
                     format!("topic {topic_id} not found"),
                 ));
             };
+            if topic.status == TopicStatus::Archived {
+                return Ok(reject(
+                    &topic_id,
+                    command_type,
+                    format!("topic {topic_id} is already archived"),
+                ));
+            }
             topic.status = TopicStatus::Archived;
             topic.archived_at = Some(now.clone());
             topic.revision += 1;
-            topic.updated_at = now;
+            topic.updated_at = now.clone();
+            let mut events = cascade_archive_topic_threads(tx, &topic, &now)?;
+            events.push(topic_event(&topic_id, OrchestrationEvent::TopicUpdated { topic }));
             Ok(CommandDecision::Commit(CommandCommit {
                 command_id,
                 aggregate_kind: AggregateKind::Topic,
                 aggregate_id: topic_id.to_string(),
                 command_type,
-                events: vec![topic_event(&topic_id, OrchestrationEvent::TopicUpdated { topic })],
+                events,
                 effects: Vec::new(),
                 notifications: Vec::new(),
             }))

@@ -1544,6 +1544,15 @@ impl OrchestratorMcpService {
                                 topic_id: parent_topic.id,
                                 lead_thread_id: parent_id.clone(),
                             }
+                        } else if let Some(source_topic_id) = thread
+                            .as_ref()
+                            .and_then(|t| t.link_origin.as_ref())
+                            .and_then(|o| o.source_topic_id.as_ref())
+                        {
+                            ThreadToolRole::TopicWorker {
+                                topic_id: source_topic_id.clone(),
+                                lead_thread_id: self.scope.parent_thread_id.clone(),
+                            }
                         } else {
                             ThreadToolRole::Normal
                         }
@@ -2728,10 +2737,71 @@ impl OrchestratorMcpService {
             })?;
 
         if let Some(target_env_or_link) = remote_target {
-            if is_topic_lead {
-                return Err(McpToolError::forbidden(
-                    "Cross-machine Topic delegation is not yet enabled; delegate to a locally bound Topic project.",
+            if context_policy == Some(cgear_contracts::ThreadContextPolicy::Blind) {
+                return Err(McpToolError::invalid(
+                    "Cross-machine Peer delegation does not yet support `contextPolicy: \"blind\"`; run blind reviewers locally.",
                 ));
+            }
+            if target_thread_id.is_some() {
+                return Err(McpToolError::invalid(
+                    "Cross-machine Peer delegation does not support reusing `targetThreadId`.",
+                ));
+            }
+            let mut remote_effective_mode = effective_mode;
+            let mut source_topic_id: Option<cgear_contracts::TopicId> = None;
+            if is_topic_lead {
+                let db = self
+                    .orchestrator
+                    .db()
+                    .lock()
+                    .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+                let conn = db.connection();
+                if let Some(ref grant) = parent_run_grant
+                    && let Some(ref sid) = grant.granted_by_session_id
+                {
+                    let now_iso = IsoDateTime::now();
+                    let row: Option<(Option<String>, String)> = conn
+                        .query_row(
+                            "SELECT revoked_at, expires_at FROM auth_sessions WHERE session_id = ?1",
+                            [sid.as_str()],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .ok();
+                    let valid = match row {
+                        Some((None, exp)) => chrono::DateTime::parse_from_rfc3339(&exp)
+                            .ok()
+                            .zip(chrono::DateTime::parse_from_rfc3339(now_iso.as_str()).ok())
+                            .is_some_and(|(e, n)| e > n),
+                        _ => false,
+                    };
+                    if !valid {
+                        return Err(McpToolError::forbidden(
+                            "Topic Lead delegation grant session is revoked or expired.",
+                        ));
+                    }
+                }
+                if let Some(topic) = ProjectionStore::get_topic_by_lead_thread_id(
+                    conn,
+                    &self.scope.parent_thread_id,
+                )
+                .map_err(|e| McpToolError::internal(e.to_string()))?
+                {
+                    if topic.status != cgear_contracts::TopicStatus::Active {
+                        return Err(McpToolError::forbidden(format!(
+                            "Topic {} is archived and cannot delegate remote tasks.",
+                            topic.id
+                        )));
+                    }
+                    if topic.automation_paused {
+                        return Err(McpToolError::forbidden(format!(
+                            "Topic {} automation is paused; resume before delegating remote tasks.",
+                            topic.id
+                        )));
+                    }
+                    remote_effective_mode =
+                        narrow_runtime_mode(remote_effective_mode, topic.worker_runtime_ceiling);
+                    source_topic_id = Some(topic.id);
+                }
             }
             let remote_project_id = target_project_id.map(|p| p.to_string());
             let requested_model = optional_str(args, &["model"])?;
@@ -2744,10 +2814,11 @@ impl OrchestratorMcpService {
                     task,
                     requested_model,
                     thinking,
-                    effective_mode,
+                    remote_effective_mode,
                     interaction_mode,
                     isolation,
                     client_request_id,
+                    source_topic_id,
                 )
                 .await;
         }
@@ -2857,6 +2928,7 @@ impl OrchestratorMcpService {
         interaction_mode: InteractionMode,
         isolation: Option<WorkspaceMode>,
         client_request_id: Option<String>,
+        source_topic_id: Option<cgear_contracts::TopicId>,
     ) -> Result<Value, McpToolError> {
         let (peer_link, peer_token) = {
             let db = self
@@ -2868,26 +2940,76 @@ impl OrchestratorMcpService {
                 .map_err(|err| McpToolError::new("peer_unavailable", err.to_string()))?
         };
 
-        // Check remote idempotency by (parent_run_id, client_request_id).
-        if let Some(ref req_id) = client_request_id {
-            let existing = {
-                let db = self
-                    .orchestrator
-                    .db()
+        // Serialize concurrent remote delegations sharing the same (parent_run_id, client_request_id)
+        // so duplicates never race and failed `RunSendMessage` attempts can cleanly resume.
+        static REMOTE_CLAIM_LOCKS: std::sync::OnceLock<
+            std::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+        > = std::sync::OnceLock::new();
+        let _inflight_guard = if let Some(ref req_id) = client_request_id {
+            let key = format!("{}:{}", self.scope.parent_run_id.as_str(), req_id);
+            let lock = {
+                let mut map = REMOTE_CLAIM_LOCKS
+                    .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
                     .lock()
-                    .map_err(|_| McpToolError::internal("database lock poisoned"))?;
-                PeerStore::list_remote_delegations(db.connection(), &self.scope.parent_thread_id)
-                    .map_err(|e| McpToolError::internal(e.to_string()))?
-                    .into_iter()
-                    .find(|rec| {
-                        rec.parent_run_id == self.scope.parent_run_id
-                            && rec.client_request_id.as_deref() == Some(req_id.as_str())
-                    })
+                    .map_err(|_| McpToolError::internal("remote claim lock map poisoned"))?;
+                std::sync::Arc::clone(
+                    map.entry(key)
+                        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(()))),
+                )
             };
-            if let Some(record) = existing {
-                return Ok(remote_delegation_json(&record));
+            Some(lock.lock_owned().await)
+        } else {
+            None
+        };
+
+        // Atomically claim the idempotency slot BEFORE issuing any remote HTTP requests.
+        // If an earlier attempt is still `Queued` (e.g. RunSendMessage hit HTTP 503), reuse its
+        // deterministic task/thread/run IDs and retry idempotently.
+        let mut remote_thread_id = ThreadId::generate();
+        let mut remote_run_id = RunId::generate();
+        let mut task_id = DelegatedTaskId::generate();
+        let claim_now = IsoDateTime::now();
+        let placeholder = RemoteDelegationRecord {
+            task_id: task_id.clone(),
+            parent_thread_id: self.scope.parent_thread_id.clone(),
+            parent_run_id: self.scope.parent_run_id.clone(),
+            target_environment_id: peer_link.peer_environment_id.clone(),
+            remote_thread_id: Some(remote_thread_id.clone()),
+            remote_run_id: Some(remote_run_id.clone()),
+            client_request_id: client_request_id.clone(),
+            status: RunStatus::Queued,
+            summary: None,
+            created_at: claim_now.clone(),
+            updated_at: claim_now,
+        };
+        let (claimed, is_new) = {
+            let db = self
+                .orchestrator
+                .db()
+                .lock()
+                .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+            PeerStore::claim_remote_delegation(db.connection(), &placeholder)
+                .map_err(|e| McpToolError::internal(e.to_string()))?
+        };
+        if !is_new {
+            if claimed.status != RunStatus::Queued {
+                return Ok(remote_delegation_json(&claimed));
+            }
+            // Resume incomplete dispatch with the exact same deterministic IDs.
+            task_id = claimed.task_id;
+            if let Some(rtid) = claimed.remote_thread_id {
+                remote_thread_id = rtid;
+            }
+            if let Some(rrid) = claimed.remote_run_id {
+                remote_run_id = rrid;
             }
         }
+
+        let release_claim = |orch: &Orchestrator, tid: &DelegatedTaskId| {
+            if is_new && let Ok(db) = orch.db().lock() {
+                let _ = PeerStore::delete_remote_delegation(db.connection(), tid);
+            }
+        };
 
         let effective_mode = narrow_runtime_mode(requested_mode, peer_link.max_runtime_mode);
         let source_env = self
@@ -2904,26 +3026,35 @@ impl OrchestratorMcpService {
                     projects
                 }
                 Err(err) => {
+                    release_claim(&self.orchestrator, &task_id);
                     record_peer_call_error(self.orchestrator.db(), &peer_link.id, &err);
                     return Err(McpToolError::new("peer_unreachable", err.to_string()));
                 }
             };
         let project = match target_project_id {
-            Some(ref requested_pid) => projects
+            Some(ref requested_pid) => match projects
                 .iter()
                 .find(|p| p.id.as_str() == requested_pid.as_str())
-                .ok_or_else(|| {
-                    McpToolError::not_found(format!(
+            {
+                Some(p) => p,
+                None => {
+                    release_claim(&self.orchestrator, &task_id);
+                    return Err(McpToolError::not_found(format!(
                         "Project `{requested_pid}` not found on peer {}.",
                         peer_link.peer_name
-                    ))
-                })?,
-            None => projects.first().ok_or_else(|| {
-                McpToolError::new(
-                    "peer_project_missing",
-                    format!("Peer {} has no registered projects.", peer_link.peer_name),
-                )
-            })?,
+                    )));
+                }
+            },
+            None => match projects.first() {
+                Some(p) => p,
+                None => {
+                    release_claim(&self.orchestrator, &task_id);
+                    return Err(McpToolError::new(
+                        "peer_project_missing",
+                        format!("Peer {} has no registered projects.", peer_link.peer_name),
+                    ));
+                }
+            },
         };
 
         let mut model_selection = project.default_model_selection.clone().unwrap_or_else(|| {
@@ -2943,13 +3074,11 @@ impl OrchestratorMcpService {
             });
         }
 
-        let remote_thread_id = ThreadId::generate();
-        let remote_run_id = RunId::generate();
-        let task_id = DelegatedTaskId::generate();
         let link_origin = LinkOrigin {
             source_environment_id: source_env.clone(),
             link_id: peer_link.id.clone(),
             fenced: effective_mode != RuntimeMode::FullAccess,
+            source_topic_id,
         };
         let forward_headers = PeerForwardHeaders {
             mode_limit: effective_mode,
@@ -2958,7 +3087,7 @@ impl OrchestratorMcpService {
         };
 
         let create_cmd = OrchestrationCommand::ThreadCreate {
-            command_id: CommandId::generate(),
+            command_id: CommandId::new(format!("cmd_peer_create_{}", task_id.as_str())),
             thread_id: remote_thread_id.clone(),
             project_id: project.id.clone(),
             title,
@@ -2990,11 +3119,13 @@ impl OrchestratorMcpService {
                 receipt
             }
             Err(err) => {
+                release_claim(&self.orchestrator, &task_id);
                 record_peer_call_error(self.orchestrator.db(), &peer_link.id, &err);
                 return Err(McpToolError::new("peer_dispatch_failed", err.to_string()));
             }
         };
         if create_receipt.status == CommandReceiptStatus::Rejected {
+            release_claim(&self.orchestrator, &task_id);
             return Err(McpToolError::new(
                 "orchestration_error",
                 create_receipt
@@ -3004,7 +3135,7 @@ impl OrchestratorMcpService {
         }
 
         let send_cmd = OrchestrationCommand::RunSendMessage {
-            command_id: CommandId::generate(),
+            command_id: CommandId::new(format!("cmd_peer_send_{}", task_id.as_str())),
             thread_id: remote_thread_id.clone(),
             run_id: remote_run_id.clone(),
             text: task,
@@ -3037,6 +3168,7 @@ impl OrchestratorMcpService {
             }
         };
         if send_receipt.status == CommandReceiptStatus::Rejected {
+            release_claim(&self.orchestrator, &task_id);
             return Err(McpToolError::new(
                 "orchestration_error",
                 send_receipt
@@ -3047,11 +3179,11 @@ impl OrchestratorMcpService {
 
         let now = IsoDateTime::now();
         let record = RemoteDelegationRecord {
-            task_id,
+            task_id: task_id.clone(),
             parent_thread_id: self.scope.parent_thread_id.clone(),
             parent_run_id: self.scope.parent_run_id.clone(),
-            target_environment_id: peer_link.peer_environment_id,
-            remote_thread_id: Some(remote_thread_id),
+            target_environment_id: peer_link.peer_environment_id.clone(),
+            remote_thread_id: Some(remote_thread_id.clone()),
             remote_run_id: Some(remote_run_id),
             client_request_id,
             status: RunStatus::Running,
@@ -3068,6 +3200,49 @@ impl OrchestratorMcpService {
             PeerStore::upsert_remote_delegation(db.connection(), &record)
                 .map_err(|e| McpToolError::internal(e.to_string()))?
         };
+        // Spawn a lightweight background attention sync loop for this active remote delegation
+        // so pending remote approvals and secret requests appear in local Needs You automatically
+        // (and recover after disconnect/reconnect) without waiting for explicit `task_status`.
+        {
+            let bg_orch = self.orchestrator.clone();
+            let bg_client = self.http_client.clone();
+            let bg_peer_id = peer_link.id.clone();
+            let bg_peer_env = peer_link.peer_environment_id.clone();
+            let bg_base_url = peer_link.peer_base_url.clone();
+            let bg_token = peer_token.clone();
+            let bg_task_id = task_id.clone();
+            let bg_parent_tid = self.scope.parent_thread_id.clone();
+            let bg_remote_tid = remote_thread_id.clone();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
+                for _ in 0..7200 {
+                    interval.tick().await;
+                    let current = {
+                        let Ok(db) = bg_orch.db().lock() else { break };
+                        PeerStore::get_remote_delegation(db.connection(), &bg_task_id)
+                            .ok()
+                            .flatten()
+                    };
+                    let Some(rec) = current else { break };
+                    if rec.status.is_terminal() {
+                        break;
+                    }
+                    if let Ok(detail) =
+                        peer_get_thread_detail(&bg_client, &bg_base_url, &bg_token, &bg_remote_tid)
+                            .await
+                    {
+                        let _ = record_peer_health(bg_orch.db(), &bg_peer_id, true, None);
+                        sync_remote_attention_to_local(
+                            &bg_orch,
+                            &bg_task_id,
+                            &bg_parent_tid,
+                            &bg_peer_env,
+                            &detail,
+                        );
+                    }
+                }
+            });
+        }
         Ok(remote_delegation_json(&persisted))
     }
 
@@ -3156,6 +3331,13 @@ impl OrchestratorMcpService {
             _ => None,
         });
 
+        sync_remote_attention_to_local(
+            &self.orchestrator,
+            &task_id,
+            &remote.parent_thread_id,
+            &peer_link.peer_environment_id,
+            &detail,
+        );
         let updated = {
             let db = self
                 .orchestrator
@@ -3953,6 +4135,12 @@ impl OrchestratorMcpService {
             ProjectionStore::get_topic_by_lead_thread_id(conn, target_parent_id)
                 .map_err(|e| McpToolError::internal(e.to_string()))?
                 .map(|t| t.id)
+        } else if let Some(ref source_tid) = target
+            .link_origin
+            .as_ref()
+            .and_then(|o| o.source_topic_id.as_ref())
+        {
+            Some((*source_tid).clone())
         } else {
             None
         };
@@ -4366,6 +4554,117 @@ fn parse_runtime_mode_arg(raw: &str) -> Result<RuntimeMode, McpToolError> {
             "Invalid runtimeMode `{raw}`; expected approval-required, auto-accept-edits, auto, or full-access."
         ))
     })
+}
+
+fn sync_remote_attention_to_local(
+    orchestrator: &Orchestrator,
+    task_id: &DelegatedTaskId,
+    parent_thread_id: &ThreadId,
+    peer_environment_id: &cgear_contracts::EnvironmentId,
+    detail: &cgear_contracts::ThreadDetail,
+) {
+    let remote_attention: Vec<cgear_contracts::PendingAttentionItem> = {
+        let Ok(db) = orchestrator.db().lock() else {
+            return;
+        };
+        let source_topic_id = ProjectionStore::get_topic_by_lead_thread_id(
+            db.connection(),
+            parent_thread_id,
+        )
+        .ok()
+        .flatten()
+        .map(|t| t.id);
+
+        let mut synced = Vec::new();
+        for req in &detail.pending_requests {
+            let request_kind = match req.kind {
+                cgear_contracts::RuntimeRequestKind::Command => {
+                    cgear_contracts::AttentionRequestKind::Command
+                }
+                cgear_contracts::RuntimeRequestKind::FileChange => {
+                    cgear_contracts::AttentionRequestKind::FileChange
+                }
+                cgear_contracts::RuntimeRequestKind::FileRead => {
+                    cgear_contracts::AttentionRequestKind::FileRead
+                }
+                cgear_contracts::RuntimeRequestKind::Permission => {
+                    cgear_contracts::AttentionRequestKind::Permission
+                }
+                cgear_contracts::RuntimeRequestKind::McpElicitation => {
+                    cgear_contracts::AttentionRequestKind::McpElicitation
+                }
+                cgear_contracts::RuntimeRequestKind::UserInput => {
+                    cgear_contracts::AttentionRequestKind::UserInput
+                }
+            };
+            let title = req
+                .tool_name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("Remote: {}", detail.thread.title));
+            let summary = req
+                .prompt
+                .as_deref()
+                .or(req.reason.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .map(ToOwned::to_owned);
+            synced.push(cgear_contracts::PendingAttentionItem {
+                topic_id: source_topic_id.clone(),
+                target_environment_id: Some(peer_environment_id.clone()),
+                thread_id: detail.thread.id.clone(),
+                request_kind,
+                request_id: req.id.to_string(),
+                title,
+                summary,
+                created_at: req.created_at.clone(),
+            });
+        }
+        for item in &detail.items {
+            if let TurnItem::SecretRequest {
+                request_id,
+                label,
+                reason,
+                status: cgear_contracts::SecretRequestStatus::Pending,
+                created_at,
+                ..
+            } = item
+            {
+                synced.push(cgear_contracts::PendingAttentionItem {
+                    topic_id: source_topic_id.clone(),
+                    target_environment_id: Some(peer_environment_id.clone()),
+                    thread_id: detail.thread.id.clone(),
+                    request_kind: cgear_contracts::AttentionRequestKind::SecretRequest,
+                    request_id: request_id.to_string(),
+                    title: if !label.trim().is_empty() {
+                        label.clone()
+                    } else {
+                        "Secret requested".to_owned()
+                    },
+                    summary: (!reason.trim().is_empty()).then(|| reason.clone()),
+                    created_at: created_at.clone(),
+                });
+            }
+        }
+        synced
+    };
+
+    let shell_attention = {
+        let Ok(db) = orchestrator.db().lock() else {
+            return;
+        };
+        let conn = db.connection();
+        let _ = PeerStore::update_remote_delegation_attention(conn, task_id, &remote_attention);
+        let seq = ProjectionStore::latest_seq(conn).unwrap_or(0);
+        let items = ProjectionStore::list_pending_attention(conn).unwrap_or_default();
+        (seq, items)
+    };
+    orchestrator
+        .hub()
+        .publish_shell(cgear_contracts::ShellStreamMessage::AttentionUpdated {
+            seq: shell_attention.0,
+            items: shell_attention.1,
+        });
 }
 
 fn remote_delegation_json(record: &RemoteDelegationRecord) -> Value {

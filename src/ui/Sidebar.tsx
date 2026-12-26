@@ -186,7 +186,7 @@ import {
   type ThreadSnoozeRecord,
 } from "./sidebarSnooze";
 
-export type SidebarMainPage = "chat" | "needs-you" | "pull-requests" | "issues";
+export type SidebarMainPage = "chat" | "needs-you" | "all-topics" | "pull-requests" | "issues";
 
 export interface SidebarVimController {
   moveCursor: (delta: number) => string | null;
@@ -3139,13 +3139,25 @@ export function Sidebar(props: SidebarProps) {
               </Text>
             </If>
           </View>
-          <UiIconButton
-            icon="plus"
-            size="xs"
-            accessibilityLabel="New Topic"
-            onPress={() => newTopicDialogOpen.set(true)}
-            testID="sidebar-new-topic"
-          />
+          <View class="flex-row items-center gap-1">
+            <Button
+              variant={props.activePage?.() === "all-topics" ? "secondary" : "ghost"}
+              size="xs"
+              label="All"
+              class="h-5 px-1.5 text-[10px]"
+              onPress={() =>
+                props.onOpenPage?.(props.activePage?.() === "all-topics" ? "chat" : "all-topics")
+              }
+              testID="sidebar-all-topics"
+            />
+            <UiIconButton
+              icon="plus"
+              size="xs"
+              accessibilityLabel="New Topic"
+              onPress={() => newTopicDialogOpen.set(true)}
+              testID="sidebar-new-topic"
+            />
+          </View>
         </View>
 
         <If when={!topicsCollapsed()}>

@@ -494,6 +494,7 @@ pub(crate) async fn post_peer_handoff_receive(
         source_environment_id,
         link_id: PeerLinkId::new(format!("session:{}", session.session_id)),
         fenced: effective_ceiling != RuntimeMode::FullAccess,
+        source_topic_id: None,
     };
 
     // Serialize both the receipt and the checkout, including when the sender

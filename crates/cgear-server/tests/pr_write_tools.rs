@@ -713,6 +713,7 @@ async fn pr_list_update_respond_review_merge_and_ci_tools() {
             source_environment_id: EnvironmentId::new("env-remote"),
             link_id: PeerLinkId::new("link-1"),
             fenced: true,
+            source_topic_id: None,
         }),
     )
     .await;
@@ -824,6 +825,7 @@ async fn pull_request_http_linked_watch_and_write_routes() {
             source_environment_id: EnvironmentId::new("env-remote"),
             link_id: PeerLinkId::new("link-1"),
             fenced: true,
+            source_topic_id: None,
         }),
     )
     .await;

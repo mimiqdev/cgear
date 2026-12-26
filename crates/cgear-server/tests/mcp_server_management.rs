@@ -741,6 +741,7 @@ async fn mcp_server_update_enforces_permissions_and_validation() {
             source_environment_id: EnvironmentId::new("env-peer-1"),
             link_id: PeerLinkId::new("peer-1"),
             fenced: true,
+            source_topic_id: None,
         }),
         output_schema: None,
     })

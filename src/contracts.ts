@@ -949,6 +949,7 @@ export interface LinkOrigin {
   sourceEnvironmentId: EnvironmentId;
   linkId: PeerLinkId;
   fenced: boolean;
+  sourceTopicId?: TopicId;
 }
 
 export type ThreadHandoffMode = "conversation-only" | "with-workspace";
@@ -2141,6 +2142,7 @@ export type AttentionRequestKind =
 export interface PendingAttentionItem {
   threadId: ThreadId;
   topicId?: TopicId;
+  targetEnvironmentId?: EnvironmentId;
   requestKind: AttentionRequestKind;
   requestId: string;
   title: string;

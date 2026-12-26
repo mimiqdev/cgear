@@ -638,6 +638,39 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
   const workersViewMode = signal<"list" | "dag">("list");
   const rolloverBusy = signal(false);
   const rolloverError = signal<string | null>(null);
+  const exportBusy = signal(false);
+  const restoreBusy = signal(false);
+  async function handleExportMarkdown(): Promise<void> {
+    if (exportBusy()) return;
+    exportBusy.set(true);
+    try {
+      const res = await props.registry.exportTopicMarkdown(props.environmentId, liveTopic().id);
+      toast.success(`Exported to ${res.relativePath}`);
+    } catch (err) {
+      toast.error(describeError(err));
+    } finally {
+      exportBusy.set(false);
+    }
+  }
+  async function handleRestoreTopic(): Promise<void> {
+    if (restoreBusy()) return;
+    restoreBusy.set(true);
+    try {
+      await dispatchChecked(props.registry, props.environmentId, {
+        type: "topicUpdate",
+        topicId: liveTopic().id,
+        expectedRevision: liveTopic().revision,
+        status: "active",
+      });
+      lastFetchedKey = "";
+      await refreshDetail();
+      toast.success("Topic restored");
+    } catch (err) {
+      toast.error(describeError(err));
+    } finally {
+      restoreBusy.set(false);
+    }
+  }
   const leadThreadShell = computed(() => {
     const s = store();
     if (!s) return null;
@@ -708,6 +741,42 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
         <If when={rolloverError() !== null}>
           <UiErrorBanner message={rolloverError()} />
         </If>
+
+        {/* Topic quick actions bar */}
+        <View class="flex-row items-center justify-between gap-2">
+          <View class="flex-row items-center gap-2 min-w-0">
+            <Text class="truncate text-sm font-semibold text-foreground">{liveTopic().title}</Text>
+            <If when={liveTopic().status === "archived" || Boolean(liveTopic().archivedAt)}>
+              <Badge variant="outline" label="Archived" />
+            </If>
+          </View>
+          <View class="flex-row items-center gap-2 shrink-0">
+            <If when={liveTopic().status === "archived" || Boolean(liveTopic().archivedAt)}>
+              <Button
+                variant="outline"
+                size="xs"
+                label={restoreBusy() ? "Restoring..." : "Restore Topic"}
+                disabled={restoreBusy()}
+                testID="topic-overview-restore"
+                onPress={() => void handleRestoreTopic()}
+              />
+            </If>
+            <Button
+              variant="outline"
+              size="xs"
+              label={
+                exportBusy()
+                  ? "Exporting..."
+                  : boundProjects().length === 0
+                    ? "Bind a project to export"
+                    : "Export Markdown"
+              }
+              disabled={exportBusy() || boundProjects().length === 0}
+              testID="topic-overview-export-md"
+              onPress={() => void handleExportMarkdown()}
+            />
+          </View>
+        </View>
 
         {/* Section 1: Workers (List | Graph DAG) */}
         <Card>

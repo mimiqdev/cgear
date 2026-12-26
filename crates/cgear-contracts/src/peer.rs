@@ -111,6 +111,8 @@ pub struct LinkOrigin {
     pub link_id: PeerLinkId,
     #[serde(default)]
     pub fenced: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_topic_id: Option<crate::TopicId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
