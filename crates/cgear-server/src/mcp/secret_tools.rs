@@ -157,6 +157,27 @@ impl OrchestratorMcpService {
             if let Some(lock_reason) = check_handoff_mutation_lock(&thread) {
                 return Err(McpToolError::new("handoff_locked", lock_reason));
             }
+            if delivery == SecretDeliveryMode::Inline {
+                let is_topic_lead =
+                    ProjectionStore::get_topic_by_lead_thread_id(conn, &thread_id)
+                        .map_err(|e| McpToolError::internal(e.to_string()))?
+                        .is_some();
+                let is_topic_worker = thread
+                    .lineage
+                    .parent_thread_id
+                    .as_ref()
+                    .and_then(|pid| {
+                        ProjectionStore::get_topic_by_lead_thread_id(conn, pid)
+                            .ok()
+                            .flatten()
+                    })
+                    .is_some();
+                if is_topic_lead || is_topic_worker {
+                    return Err(McpToolError::forbidden(
+                        "Inline secret delivery is disabled for Topic sessions; use `delivery: \"file\"` instead.",
+                    ));
+                }
+            }
             let run = ProjectionStore::get_run(conn, &run_id)
                 .map_err(|e| McpToolError::internal(e.to_string()))?
                 .ok_or_else(|| McpToolError::forbidden("Calling run no longer exists."))?;

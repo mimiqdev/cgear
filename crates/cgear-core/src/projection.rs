@@ -2029,6 +2029,42 @@ impl ProjectionStore {
         .context("failed to query delegated task by child thread")
     }
 
+    pub fn has_active_delegated_task_for_child_thread(
+        conn: &Connection,
+        child_thread_id: &ThreadId,
+    ) -> Result<bool> {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM delegated_tasks
+                 WHERE child_thread_id = ?1
+                   AND status NOT IN ('completed', 'failed', 'interrupted', 'cancelled')",
+                [child_thread_id.as_str()],
+                |row| row.get(0),
+            )
+            .context("failed to count active delegated tasks for child thread")?;
+        Ok(count > 0)
+    }
+
+    pub fn find_delegated_task_by_child_run_id(
+        conn: &Connection,
+        child_run_id: &RunId,
+    ) -> Result<Option<DelegatedTaskRecord>> {
+        conn.query_row(
+            "SELECT task_id, parent_thread_id, parent_run_id, child_thread_id, child_run_id,
+                    title, role, model_selection_json, runtime_mode, interaction_mode,
+                    work_state, status, summary, has_pending_question, has_pending_approval,
+                    client_request_id, wake_policy, observed_by_parent_run_id,
+                    created_at, updated_at, completed_at, notification_disposed_at,
+                    (SELECT delivery_json FROM delegated_completion_delivery d
+                     WHERE d.task_id = delegated_tasks.task_id)
+             FROM delegated_tasks WHERE child_run_id = ?1 LIMIT 1",
+            [child_run_id.as_str()],
+            map_delegated_task_row,
+        )
+        .optional()
+        .context("failed to query delegated task by child run id")
+    }
+
     pub fn find_delegated_task_by_client_request(
         conn: &Connection,
         parent_run_id: &RunId,

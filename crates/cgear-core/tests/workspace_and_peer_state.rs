@@ -444,6 +444,8 @@ async fn worktree_thread_binds_workspace_and_passes_root_path_to_provider() {
             client_request_id: Some("req_wt_1".to_owned()),
             isolation: Some(WorkspaceMode::Worktree),
             wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
+            target_project_id: None,
+            target_thread_id: None,
         })
         .await
         .unwrap();
@@ -874,6 +876,8 @@ async fn fenced_link_origin_blocks_projects_and_cross_origin_and_stamps_children
                 client_request_id: None,
                 isolation: None,
                 wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
+                target_project_id: None,
+                target_thread_id: None,
             },
             RuntimeMode::Auto,
             Some(fenced_a.clone()),

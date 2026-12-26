@@ -3939,10 +3939,16 @@ fn format_delegated_question_wake(
     } else {
         format!("\n{}", details.join("\n"))
     };
-    format!(
-        "{header}{body}\nInspect with cgear_pending_request_list {{\"threadId\":\"{child_thread_id}\"}} and answer with cgear_pending_request_respond {{\"threadId\":\"{child_thread_id}\",\"requestId\":\"{}\",\"decision\":\"accept\"}} (or provide `answers` / `feedback`). If it is no longer pending, it was already answered or cancelled.",
-        req.id
-    )
+    if req.kind == cgear_contracts::RuntimeRequestKind::UserInput {
+        format!(
+            "{header}{body}\nInspect with cgear_pending_request_list {{\"threadId\":\"{child_thread_id}\"}} and answer clarifying questions with cgear_pending_request_respond {{\"threadId\":\"{child_thread_id}\",\"requestId\":\"{}\",\"answers\":{{...}}}} (or `feedback`). If it is no longer pending, it was already answered or cancelled.",
+            req.id
+        )
+    } else {
+        format!(
+            "{header}{body}\nThis request requires human approval in the UI (agents cannot approve high-risk runtime requests). Inspect with cgear_pending_request_list {{\"threadId\":\"{child_thread_id}\"}}.",
+        )
+    }
 }
 
 fn is_handoff_locked(thread: &cgear_contracts::ThreadShell) -> bool {

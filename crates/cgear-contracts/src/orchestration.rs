@@ -1389,6 +1389,10 @@ pub enum OrchestrationCommand {
         isolation: Option<WorkspaceMode>,
         #[serde(default)]
         wake_policy: DelegatedWakePolicy,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_project_id: Option<ProjectId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_thread_id: Option<ThreadId>,
     },
     #[serde(rename_all = "camelCase")]
     DelegatedTaskCancel {

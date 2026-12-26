@@ -1880,6 +1880,8 @@ export type OrchestrationCommand =
       clientRequestId?: string;
       isolation?: WorkspaceMode;
       wakePolicy?: DelegatedWakePolicy;
+      targetProjectId?: ProjectId;
+      targetThreadId?: ThreadId;
     }
   | {
       type: "delegatedTaskCancel";
