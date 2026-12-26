@@ -40,16 +40,13 @@ flowchart LR
 
 ## Phase 0：四 Provider 能力实测（先验证假设，再编码）
 
-### PR-0：`docs(topic-lead): verify 4-provider gating & session disposition matrix`
-* **目标**：用最小探针实测本机 `codex`、`claude`、`pi`、`antigravity` 四个真实 CLI，锁死实现边界，避免 Phase 1 盲写。
-* **涉及目录**：
-  * `crates/cgear-provider-{codex,claude,pi,antigravity}/`（只读探针测试）
-  * `docs/topic-lead.md`（回填实测能力矩阵）
-* **具体验证项**：
-  1. **只读硬门控**：Codex `readOnly` sandbox、Claude `--tools` + `--strict-mcp-config`、Pi `tool_call` 白名单、Antigravity ACP `session/request_permission`——实测对写文件、写命令、额外 MCP 的实际拦截结果，定性 `enforced / advisory / unsupported`。
-  2. **Prompt 注入渠道与上限**：Codex `<4000` 字节分片、Claude `--append-system-prompt`、Pi `systemPromptOptions.sections`、Antigravity `_meta`。
-  3. **会话恢复与静默新建**：实测 `open_session` / `start_turn` 在会话丢失或 compact 后的真实行为，确定各引擎返回 `resumed | created | unconfirmed` 的判定条件。
-* **验收命令**：`cargo test --offline -p cgear-provider-codex -p cgear-provider-pi -p cgear-provider-claude -p cgear-provider-antigravity -- --test-threads=1`
+### PR-0：`docs(topic-lead): verify 4-provider gating & session disposition matrix`（2026-12-26 已实测完成）
+* **目标**：用最小零 LLM 协议探针实测本机 `codex 0.179.0`、`claude 2.1.353`、`pi 1.10.0`、`agy 1.6.1` 四个真实 CLI，锁死实现边界，避免 Phase 1 盲写。
+* **涉及文件**：`docs/topic-lead.md`（§3.1 已回填完整实测矩阵）、`docs/topic-lead-plan.md`。
+* **实测关键结论（供 PR-1B 直接落代码）**：
+  1. **只读硬门控**：Codex 实测接受 `sandbox: "read-only"`；Claude 实测接受 `--tools Read,Grep,Glob --strict-mcp-config`；Pi 实测接受 `--tools read,grep,find,ls` + 现有 `tool_call` Hook 双保险；Antigravity 仅提供 `default/accept-edits/plan` 三态 mode，实测定性为 `advisory`。
+  2. **Prompt 注入渠道**：Antigravity `initialize` 实测明确声明 `_meta.antigravity.systemPrompt.append: true`，PR-1B 直接切到原生 `_meta` 通道替代现网首条用户消息拼接。
+  3. **会话恢复与 `SessionOpenDisposition`**：Codex（`-32600: no rollout found`）与 Antigravity（`-32002: Session not found`）及 Pi 均可精确返回 `Resumed / Created`；Claude 延迟至 `start_turn` 才执行 `--resume`，`open_session` 保守返回 `Unconfirmed`。
 
 ---
 
