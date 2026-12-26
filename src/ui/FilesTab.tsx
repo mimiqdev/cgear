@@ -2701,12 +2701,12 @@ export function FilesTab(props: FilesTabProps) {
                 {searchHeaderLabel()}
               </Text>
               <If when={searchCountLabel() !== ""}>
-                <Badge
-                  variant="secondary"
-                  label={searchCountLabel()}
+                <Text
                   testID="files-search-count"
-                  class="h-4 shrink-0 px-1.5 font-mono text-[10px]"
-                />
+                  class="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground/80"
+                >
+                  {searchCountLabel()}
+                </Text>
               </If>
             </View>
 
@@ -2920,12 +2920,12 @@ export function FilesTab(props: FilesTabProps) {
                                 <View class="flex-1" />
                               </If>
                             </View>
-                            <Badge
-                              variant="secondary"
-                              label={`${matchCount()}`}
+                            <Text
                               testID={`files-search-group-count-${group().path}`}
-                              class="h-4 shrink-0 px-1.5 font-mono text-[10px] tabular-nums"
-                            />
+                              class="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground/75"
+                            >
+                              {`${matchCount()}`}
+                            </Text>
                           </BaseButton>
                           <If when={!collapsed()}>
                             <Each
@@ -3112,11 +3112,9 @@ export function FilesTab(props: FilesTabProps) {
                         <Text class="flex-1 min-w-0 truncate text-xs font-mono text-foreground">
                           {file().path}
                         </Text>
-                        <Badge
-                          variant="outline"
-                          label={formatByteLength(file().byteLength)}
-                          class="h-4 shrink-0 px-1 font-mono text-[10px]"
-                        />
+                        <Text class="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground/75">
+                          {formatByteLength(file().byteLength)}
+                        </Text>
                       </BaseButton>
                     );
                   }}
@@ -3249,17 +3247,20 @@ export function FilesTab(props: FilesTabProps) {
                 </Tabs>
               </If>
               <If when={currentPreviewResolution()?.category === "binary"}>
-                <Badge
-                  variant="secondary"
-                  label={previewCategoryLabel("binary", openedFile()?.path)}
-                  class="h-4 shrink-0 px-1.5 font-mono text-[10px]"
-                />
+                <Text class="shrink-0 font-mono text-[11px] text-muted-foreground/80">
+                  {previewCategoryLabel("binary", openedFile()?.path)}
+                </Text>
               </If>
               <If when={openedFile()?.truncated === true && !openedFile()?.binary}>
-                <Badge variant="outline" label="read-only" class="h-4 shrink-0 px-1.5 text-[10px]" />
+                <Text class="shrink-0 text-[11px] text-muted-foreground/80">read-only</Text>
               </If>
               <If when={draftDirty()}>
-                <Badge variant="outline" label="modified" class="h-4 shrink-0 px-1.5 text-[10px]" />
+                <View class="shrink-0 flex-row items-center gap-1">
+                  <View class="size-1.5 shrink-0 rounded-full bg-amber-500" />
+                  <Text class="text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                    modified
+                  </Text>
+                </View>
               </If>
               <Tooltip
                 trigger={

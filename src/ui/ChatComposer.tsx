@@ -4105,11 +4105,9 @@ export function ChatComposer(props: ChatComposerProps) {
                               {cmd.item.description}
                             </Text>
                             <If when={cmd.item.scopeHint !== undefined}>
-                              <Badge
-                                variant="secondary"
-                                label={cmd.item.scopeHint ?? ""}
-                                class="shrink-0 rounded px-1.5 py-0 text-[10px] font-medium text-muted-foreground"
-                              />
+                              <Text class="shrink-0 text-[11px] text-muted-foreground/75">
+                                {cmd.item.scopeHint ?? ""}
+                              </Text>
                             </If>
                           </>
                         );
@@ -4562,12 +4560,12 @@ export function ChatComposer(props: ChatComposerProps) {
                           {entry().preview}
                         </Text>
                         <If when={entry().run.followsThreadSelection === false}>
-                          <Badge
-                            variant="secondary"
+                          <Text
                             testID={`queued-model-badge-${entry().run.id}`}
-                            label={resolveQueuedRunModelDisplay(entry().run, props.registry.activeStore()).label}
-                            class="shrink-0 max-w-28 truncate rounded border border-border/70 bg-muted/50 px-1.5 py-0 text-[10px] font-medium text-muted-foreground"
-                          />
+                            class="shrink-0 max-w-28 truncate font-mono text-[11px] text-muted-foreground/80"
+                          >
+                            {resolveQueuedRunModelDisplay(entry().run, props.registry.activeStore()).label}
+                          </Text>
                         </If>
                         <If when={busyQueuedRunId() === entry().run.id}>
                           <View class="shrink-0 flex-row items-center gap-1">
@@ -5946,17 +5944,18 @@ export function ChatComposer(props: ChatComposerProps) {
             </If>
             <If when={runtimeWarningLabel()}>
               {(label) => (
-                <Badge
-                  variant="outline"
+                <View
                   testID="composer-permission-pill"
-                  label={label()}
-                  class="h-6 gap-1 rounded-full border-amber-500/30 bg-amber-500/10 px-2 text-xs font-medium text-amber-800 dark:text-amber-300"
+                  class="h-6 shrink-0 flex-row items-center gap-1 px-1"
                 >
                   <UiIcon
                     name="shield"
-                    class="size-3 shrink-0 tint-amber-700 dark:tint-amber-400"
+                    class="size-3 shrink-0 tint-amber-600 dark:tint-amber-400"
                   />
-                </Badge>
+                  <Text class="text-xs font-medium text-amber-700 dark:text-amber-300">
+                    {label()}
+                  </Text>
+                </View>
               )}
             </If>
 

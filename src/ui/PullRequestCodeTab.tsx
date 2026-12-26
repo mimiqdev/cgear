@@ -17,7 +17,6 @@ import {
 import {
   Alert,
   AlertDescription,
-  Badge,
   Button,
   Card,
   CardContent,
@@ -469,11 +468,12 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
                     {`@${thread().comments[0]?.author ?? "Unknown"}`}
                   </Text>
                   <If when={thread().isResolved}>
-                    <Badge
-                      variant="outline"
-                      label="Resolved"
-                      class="h-4 border-emerald-500/30 bg-emerald-500/10 px-1.5 text-[10px] text-emerald-700 dark:text-emerald-300"
-                    />
+                    <View class="flex-row items-center gap-1 shrink-0">
+                      <View class="size-1.5 shrink-0 rounded-full bg-emerald-500" />
+                      <Text class="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                        Resolved
+                      </Text>
+                    </View>
                   </If>
                 </View>
                 <Text class="font-mono text-[10px] text-muted-foreground">
