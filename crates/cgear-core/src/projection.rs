@@ -1071,8 +1071,8 @@ impl ProjectionStore {
         prefix: &str,
         exclude_run_id: &RunId,
     ) -> Result<bool> {
-        // Use literal LIKE predicates for the two indexed hot-path prefixes so SQLite's
-        // query planner matches `idx_turn_items_special_system_note` in O(1).
+        // Use exact substr(...) = literal predicates matching `idx_turn_items_compaction_note`
+        // and `idx_turn_items_merge_fork_note` so SQLite's partial-index planner hits O(1).
         let latest_note_ordinal: Option<i64> = if prefix == crate::orchestrator::COMPACTION_NOTE_PREFIX {
             query_row_cached(
                 conn,
@@ -1080,7 +1080,7 @@ impl ProjectionStore {
                  FROM turn_items
                  WHERE thread_id = ?1
                    AND item_type = 'system_note'
-                   AND json_extract(payload_json, '$.message') LIKE 'Context compacted%'
+                   AND substr(json_extract(payload_json, '$.message'), 1, 17) = 'Context compacted'
                  ORDER BY ordinal DESC
                  LIMIT 1",
                 [thread_id.as_str()],
@@ -1094,7 +1094,7 @@ impl ProjectionStore {
                  FROM turn_items
                  WHERE thread_id = ?1
                    AND item_type = 'system_note'
-                   AND json_extract(payload_json, '$.message') LIKE 'Merged fork %'
+                   AND substr(json_extract(payload_json, '$.message'), 1, 12) = 'Merged fork '
                  ORDER BY ordinal DESC
                  LIMIT 1",
                 [thread_id.as_str()],

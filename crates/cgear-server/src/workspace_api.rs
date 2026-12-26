@@ -2002,6 +2002,22 @@ pub(crate) async fn post_clone_project(
         parsed.destination_dir.as_deref(),
         parsed.name.as_deref(),
     )?;
+    let overlaps_scratch = {
+        let db = state.db();
+        ProjectionStore::has_topic_scratch_project_overlapping_path(
+            db.connection(),
+            &dest.to_string_lossy(),
+        )
+        .map_err(|err| ApiError::internal(err.to_string()))?
+    };
+    if overlaps_scratch {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Cannot clone a repository into a private topic scratch workspace.",
+            false,
+        ));
+    }
 
     if let Ok(meta) = std::fs::symlink_metadata(&dest) {
         if !meta.is_dir() {

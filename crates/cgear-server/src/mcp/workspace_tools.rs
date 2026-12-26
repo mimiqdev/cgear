@@ -296,6 +296,24 @@ impl OrchestratorMcpService {
         )
         .map_err(|err| McpToolError::invalid(err.message()))?;
 
+        let overlaps_scratch = {
+            let db = self
+                .orchestrator
+                .db()
+                .lock()
+                .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+            ProjectionStore::has_topic_scratch_project_overlapping_path(
+                db.connection(),
+                &dest.to_string_lossy(),
+            )
+            .map_err(|e| McpToolError::internal(e.to_string()))?
+        };
+        if overlaps_scratch {
+            return Err(McpToolError::forbidden(
+                "Cannot clone a repository into a private topic scratch workspace.",
+            ));
+        }
+
         let valid_branch = branch
             .as_deref()
             .map(str::trim)

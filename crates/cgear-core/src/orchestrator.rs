@@ -1293,13 +1293,21 @@ impl Orchestrator {
                     if ProjectionStore::get_run(conn, parent_run_id)
                         .ok()
                         .flatten()
-                        .is_none()
+                        .is_none_or(|run| &run.thread_id != parent_thread_id)
+                    {
+                        return Ok(None);
+                    }
+                    if ProjectionStore::get_thread_shell(conn, child_thread_id)
+                        .ok()
+                        .flatten()
+                        .is_some()
                     {
                         return Ok(None);
                     }
                     Ok(ProjectionStore::get_project_shell(conn, &parent.project_id)
                         .ok()
                         .flatten()
+                        .filter(|project| project.project_kind == ProjectKind::User)
                         .map(|project| project.workspace_root))
                 })
                 .map_err(|err| (child_thread_id.to_string(), err.to_string()))?

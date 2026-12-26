@@ -583,4 +583,28 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
     .unwrap();
     assert_eq!(mcp_create_json["result"]["isError"], json!(true));
     assert!(!sneaky_dir.exists(), "rejected cgear_project_create must not leave directory on disk");
+
+    // 13. HTTP POST /api/projects/clone into scratch MUST return 403 Forbidden without cloning.
+    let clone_target = std::path::Path::new(&scratch_root).join("cloned-repo");
+    let clone_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/projects/clone")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "url": "https://github.com/example/repo.git",
+                        "destinationDir": clone_target.to_string_lossy()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(clone_resp.status(), StatusCode::FORBIDDEN);
+    assert!(!clone_target.exists(), "rejected clone must not write into scratch");
 }

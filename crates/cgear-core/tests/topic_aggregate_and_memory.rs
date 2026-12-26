@@ -1446,6 +1446,56 @@ async fn outbox_indexed_fork_check_and_bounded_detail_retain_active_runs() {
                 cgear_core::COMPACTION_NOTE_PREFIX,
                 &RunId::new("run_next"),
             )?);
+
+            // Prove SQLite's query planner actually selects the exact partial/expression indexes.
+            let plan_compact: Vec<String> = tx
+                .prepare(
+                    "EXPLAIN QUERY PLAN
+                     SELECT ordinal FROM turn_items
+                     WHERE thread_id = ?1
+                       AND item_type = 'system_note'
+                       AND substr(json_extract(payload_json, '$.message'), 1, 17) = 'Context compacted'
+                     ORDER BY ordinal DESC LIMIT 1",
+                )?
+                .query_map([fork_thread.as_str()], |row| row.get::<_, String>(3))?
+                .collect::<Result<_, _>>()?;
+            assert!(
+                plan_compact.iter().any(|line| line.contains("idx_turn_items_compaction_note")),
+                "expected idx_turn_items_compaction_note in query plan, got {plan_compact:?}"
+            );
+
+            let plan_merge: Vec<String> = tx
+                .prepare(
+                    "EXPLAIN QUERY PLAN
+                     SELECT ordinal FROM turn_items
+                     WHERE thread_id = ?1
+                       AND item_type = 'system_note'
+                       AND substr(json_extract(payload_json, '$.message'), 1, 12) = 'Merged fork '
+                     ORDER BY ordinal DESC LIMIT 1",
+                )?
+                .query_map([fork_thread.as_str()], |row| row.get::<_, String>(3))?
+                .collect::<Result<_, _>>()?;
+            assert!(
+                plan_merge.iter().any(|line| line.contains("idx_turn_items_merge_fork_note")),
+                "expected idx_turn_items_merge_fork_note in query plan, got {plan_merge:?}"
+            );
+
+            let plan_outbox: Vec<String> = tx
+                .prepare(
+                    "EXPLAIN QUERY PLAN
+                     SELECT 1 FROM effect_outbox e
+                     WHERE e.thread_id = ?1
+                       AND e.effect_type = 'startTurn'
+                       AND e.status = 'succeeded'
+                       AND json_extract(e.payload_json, '$.runId') = 'run_fork_5001'
+                     LIMIT 1",
+                )?
+                .query_map([fork_thread.as_str()], |row| row.get::<_, String>(3))?
+                .collect::<Result<_, _>>()?;
+            assert!(
+                plan_outbox.iter().any(|line| line.contains("idx_effect_outbox_start_turn_run")),
+                "expected idx_effect_outbox_start_turn_run in query plan, got {plan_outbox:?}"
+            );
             Ok(())
         })
         .unwrap();

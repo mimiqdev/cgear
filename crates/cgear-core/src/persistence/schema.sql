@@ -181,11 +181,15 @@ CREATE INDEX IF NOT EXISTS idx_turn_items_type_thread_ordinal
 CREATE INDEX IF NOT EXISTS idx_turn_items_thread_type_ordinal
     ON turn_items(thread_id, item_type, ordinal DESC);
 
-CREATE INDEX IF NOT EXISTS idx_turn_items_special_system_note
-    ON turn_items(thread_id, ordinal DESC)
+CREATE INDEX IF NOT EXISTS idx_turn_items_compaction_note
+    ON turn_items(thread_id, item_type, substr(json_extract(payload_json, '$.message'), 1, 17), ordinal DESC)
     WHERE item_type = 'system_note'
-      AND (json_extract(payload_json, '$.message') LIKE 'Context compacted%'
-           OR json_extract(payload_json, '$.message') LIKE 'Merged fork %');
+      AND substr(json_extract(payload_json, '$.message'), 1, 17) = 'Context compacted';
+
+CREATE INDEX IF NOT EXISTS idx_turn_items_merge_fork_note
+    ON turn_items(thread_id, item_type, substr(json_extract(payload_json, '$.message'), 1, 12), ordinal DESC)
+    WHERE item_type = 'system_note'
+      AND substr(json_extract(payload_json, '$.message'), 1, 12) = 'Merged fork ';
 
 CREATE TABLE IF NOT EXISTS runtime_requests (
     id TEXT PRIMARY KEY,
@@ -325,9 +329,6 @@ CREATE INDEX IF NOT EXISTS idx_effect_outbox_claim
 
 CREATE INDEX IF NOT EXISTS idx_effect_outbox_command
     ON effect_outbox(command_id, effect_id);
-
-CREATE INDEX IF NOT EXISTS idx_effect_outbox_thread_type_status
-    ON effect_outbox(thread_id, effect_type, status);
 
 CREATE INDEX IF NOT EXISTS idx_effect_outbox_start_turn_run
     ON effect_outbox(thread_id, json_extract(payload_json, '$.runId'))
