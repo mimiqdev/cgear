@@ -1047,6 +1047,7 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
             wake_policy: DelegatedWakePolicy::OnComplete,
             target_project_id: None,
             target_thread_id: None,
+            context_policy: None,
         })
         .await
         .unwrap();
@@ -1129,6 +1130,7 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
             wake_policy: DelegatedWakePolicy::OnComplete,
             target_project_id: Some(t1_scratch.clone()),
             target_thread_id: None,
+            context_policy: None,
         })
         .await
         .unwrap();
@@ -1154,6 +1156,7 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
             wake_policy: DelegatedWakePolicy::OnComplete,
             target_project_id: None,
             target_thread_id: None,
+            context_policy: None,
         })
         .await
         .unwrap();

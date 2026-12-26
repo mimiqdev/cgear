@@ -144,6 +144,7 @@ rl.on("line", (line) => {
         max_runtime_mode: None,
         env: BTreeMap::from([("FAKE_AGY_LOAD_ERROR".into(), "-32002".into())]),
         lead_gating: Some(LeadGatingPolicy::CoordinatorReadOnly),
+        isolate_external_mcp: true,
     };
     let s1 = SessionId::generate();
     let (tx1, _rx1) = mpsc::unbounded_channel();

@@ -442,6 +442,7 @@ fn base_policy(mode: RuntimeMode) -> ProviderRuntimePolicy {
         max_runtime_mode: None,
         env: BTreeMap::new(),
             lead_gating: None,
+            isolate_external_mcp: false,
     }
 }
 

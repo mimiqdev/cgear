@@ -1882,6 +1882,7 @@ export type OrchestrationCommand =
       wakePolicy?: DelegatedWakePolicy;
       targetProjectId?: ProjectId;
       targetThreadId?: ThreadId;
+      contextPolicy?: ThreadContextPolicy;
     }
   | {
       type: "delegatedTaskCancel";

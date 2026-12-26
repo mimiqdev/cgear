@@ -25,7 +25,9 @@ pub(super) fn servers(
             ));
         }
     }
-    if policy.lead_gating == Some(LeadGatingPolicy::CoordinatorReadOnly) {
+    if policy.lead_gating == Some(LeadGatingPolicy::CoordinatorReadOnly)
+        || policy.isolate_external_mcp
+    {
         return Ok(servers);
     }
     for s in extra.iter().filter(|s| s.enabled) {
@@ -134,6 +136,7 @@ mod tests {
             max_runtime_mode: None,
             env: Default::default(),
             lead_gating: None,
+            isolate_external_mcp: false,
         };
         let mut extra = McpServerConfig {
             id: "fixture".into(),

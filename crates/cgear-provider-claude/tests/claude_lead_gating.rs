@@ -90,6 +90,7 @@ rl.on("line", (line) => {{
         max_runtime_mode: None,
         env,
         lead_gating: Some(LeadGatingPolicy::CoordinatorReadOnly),
+        isolate_external_mcp: true,
     };
 
     let extra_mcp = vec![McpServerConfig {

@@ -4411,6 +4411,7 @@ export class ClientRegistry {
     item: PendingAttentionItem;
     topicTitle?: string;
     threadTitle?: string;
+    projectTitle?: string;
   }> {
     this.environments();
     const out: Array<{
@@ -4421,6 +4422,7 @@ export class ClientRegistry {
       item: PendingAttentionItem;
       topicTitle?: string;
       threadTitle?: string;
+      projectTitle?: string;
     }> = [];
     for (const [envId, conn] of this.connections) {
       const store = conn.store;
@@ -4430,9 +4432,16 @@ export class ClientRegistry {
       const envName = conn.saved.displayName || conn.saved.host;
       const topicsById = new Map(store.topics().map((t) => [t.id, t]));
       const threadsById = new Map(store.threads().map((t) => [t.id, t]));
+      const projectsById = new Map(store.projects().map((p) => [p.id, p.title]));
       for (const item of items) {
         const topic = item.topicId !== undefined ? topicsById.get(item.topicId) : undefined;
         const thread = threadsById.get(item.threadId);
+        const projectTitle =
+          topic !== undefined &&
+          (topic.projects?.length ?? 0) >= 2 &&
+          thread !== undefined
+            ? projectsById.get(thread.projectId)
+            : undefined;
         out.push({
           key: `${envId}\0${item.threadId}\0${item.requestKind}\0${item.requestId}`,
           environmentId: envId,
@@ -4441,6 +4450,7 @@ export class ClientRegistry {
           item,
           ...(topic !== undefined ? { topicTitle: topic.title } : {}),
           ...(thread !== undefined ? { threadTitle: thread.title } : {}),
+          ...(projectTitle !== undefined ? { projectTitle } : {}),
         });
       }
     }
@@ -4459,6 +4469,7 @@ export class ClientRegistry {
     item: PendingAttentionItem;
     topicTitle?: string;
     threadTitle?: string;
+    projectTitle?: string;
   }> {
     return this.getAllPendingAttention().filter(
       (entry) => entry.environmentId === environmentId && entry.item.topicId === topicId,

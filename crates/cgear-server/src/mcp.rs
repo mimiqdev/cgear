@@ -826,6 +826,7 @@ impl InstanceToolStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ThreadToolRole {
     Normal,
+    BlindWorker,
     TopicLead {
         topic_id: cgear_contracts::TopicId,
     },
@@ -834,6 +835,15 @@ enum ThreadToolRole {
         lead_thread_id: ThreadId,
     },
 }
+
+/// Default-deny minimal MCP allowlist for `contextPolicy: "blind"` sessions.
+/// Blocks all thread listing, search, history reads, topic reads/writes, project reads,
+/// delegation, thread creation, and pending request inspection.
+const BLIND_WORKER_ALLOWED_TOOLS: &[&str] = &[
+    "cgear_submit_output",
+    "tool_search",
+    "tool_call",
+];
 
 const TOPIC_WORKER_BLOCKED_TOOLS: &[&str] = &[
     "delegate_task",
@@ -957,6 +967,14 @@ impl ResolvedToolAccess {
         {
             return Some(format!(
                 "Tool `{}` is only available to Topic Lead or Topic Worker sessions.",
+                spec.name
+            ));
+        }
+        if matches!(self.role, ThreadToolRole::BlindWorker)
+            && !BLIND_WORKER_ALLOWED_TOOLS.contains(&spec.name)
+        {
+            return Some(format!(
+                "Tool `{}` is blocked for blind context-policy sessions (default-deny).",
                 spec.name
             ));
         }
@@ -1501,27 +1519,34 @@ impl OrchestratorMcpService {
             let is_subagent = thread.as_ref().is_some_and(|t| {
                 t.lineage.relationship_to_parent == Some(ThreadRelationship::Subagent)
             });
-            let role = match ProjectionStore::get_topic_by_lead_thread_id(
-                conn,
-                &self.scope.parent_thread_id,
-            )
-            .map_err(|e| McpToolError::internal(e.to_string()))?
+            let role = if thread
+                .as_ref()
+                .is_some_and(|t| t.context_policy == cgear_contracts::ThreadContextPolicy::Blind)
             {
-                Some(topic) => ThreadToolRole::TopicLead { topic_id: topic.id },
-                None => {
-                    if let Some(parent_id) = thread
-                        .as_ref()
-                        .and_then(|t| t.lineage.parent_thread_id.as_ref())
-                        && let Some(parent_topic) =
-                            ProjectionStore::get_topic_by_lead_thread_id(conn, parent_id)
-                                .map_err(|e| McpToolError::internal(e.to_string()))?
-                    {
-                        ThreadToolRole::TopicWorker {
-                            topic_id: parent_topic.id,
-                            lead_thread_id: parent_id.clone(),
+                ThreadToolRole::BlindWorker
+            } else {
+                match ProjectionStore::get_topic_by_lead_thread_id(
+                    conn,
+                    &self.scope.parent_thread_id,
+                )
+                .map_err(|e| McpToolError::internal(e.to_string()))?
+                {
+                    Some(topic) => ThreadToolRole::TopicLead { topic_id: topic.id },
+                    None => {
+                        if let Some(parent_id) = thread
+                            .as_ref()
+                            .and_then(|t| t.lineage.parent_thread_id.as_ref())
+                            && let Some(parent_topic) =
+                                ProjectionStore::get_topic_by_lead_thread_id(conn, parent_id)
+                                    .map_err(|e| McpToolError::internal(e.to_string()))?
+                        {
+                            ThreadToolRole::TopicWorker {
+                                topic_id: parent_topic.id,
+                                lead_thread_id: parent_id.clone(),
+                            }
+                        } else {
+                            ThreadToolRole::Normal
                         }
-                    } else {
-                        ThreadToolRole::Normal
                     }
                 }
             };
@@ -1584,10 +1609,13 @@ impl OrchestratorMcpService {
                             && (TOPIC_READ_TOOL_NAMES.contains(&spec.name)
                                 || TOPIC_WRITE_TOOL_NAMES.contains(&spec.name)
                                 || spec.name == "task_cancel");
+                        let eager_for_blind = matches!(access.role, ThreadToolRole::BlindWorker)
+                            && spec.name == "cgear_submit_output";
                         access.is_available(spec)
                             && (mode == McpToolExposureMode::Full
                                 || spec.exposure == ToolExposure::Eager
-                                || eager_for_lead)
+                                || eager_for_lead
+                                || eager_for_blind)
                     })
             })
             .collect()
@@ -2608,6 +2636,15 @@ impl OrchestratorMcpService {
             optional_str(args, &["projectId", "project_id"])?.map(ProjectId::new);
         let target_thread_id =
             optional_str(args, &["targetThreadId", "target_thread_id"])?.map(ThreadId::new);
+        let context_policy = match optional_str(args, &["contextPolicy", "context_policy"])?.as_deref() {
+            None | Some("normal") => None,
+            Some("blind") => Some(cgear_contracts::ThreadContextPolicy::Blind),
+            Some(other) => {
+                return Err(McpToolError::invalid(format!(
+                    "unsupported contextPolicy `{other}` (expected `normal` or `blind`)"
+                )));
+            }
+        };
 
         let (parent_run_grant, is_topic_lead) = {
             let db = self
@@ -2723,14 +2760,33 @@ impl OrchestratorMcpService {
                     .db()
                     .lock()
                     .map_err(|_| McpToolError::internal("database lock poisoned"))?;
-                ProjectionStore::find_delegated_task_by_client_request(
-                    db.connection(),
+                let conn = db.connection();
+                match ProjectionStore::find_delegated_task_by_client_request(
+                    conn,
                     &self.scope.parent_run_id,
                     req_id,
                 )
                 .map_err(|e| McpToolError::internal(e.to_string()))?
+                {
+                    Some(task_record) => {
+                        let existing_policy =
+                            ProjectionStore::get_thread_shell(conn, &task_record.child_thread_id)
+                                .map_err(|e| McpToolError::internal(e.to_string()))?
+                                .map(|t| t.context_policy)
+                                .unwrap_or(cgear_contracts::ThreadContextPolicy::Normal);
+                        Some((task_record, existing_policy))
+                    }
+                    None => None,
+                }
             };
-            if let Some(task_record) = existing {
+            if let Some((task_record, existing_policy)) = existing {
+                let requested_policy =
+                    context_policy.unwrap_or(cgear_contracts::ThreadContextPolicy::Normal);
+                if existing_policy != requested_policy {
+                    return Err(McpToolError::invalid(format!(
+                        "clientRequestId `{req_id}` already exists with contextPolicy `{existing_policy:?}`, conflicting with requested `{requested_policy:?}`"
+                    )));
+                }
                 return serde_json::to_value(&task_record)
                     .map_err(|e| McpToolError::internal(e.to_string()));
             }
@@ -2758,6 +2814,7 @@ impl OrchestratorMcpService {
             wake_policy,
             target_project_id,
             target_thread_id,
+            context_policy,
         };
         let receipt = self
             .orchestrator
@@ -3540,6 +3597,11 @@ impl OrchestratorMcpService {
             .get_thread_shell(&thread_id)
             .map_err(|e| McpToolError::internal(e.to_string()))?
             .ok_or_else(|| McpToolError::not_found(format!("Thread {thread_id} not found.")))?;
+        if target.context_policy == cgear_contracts::ThreadContextPolicy::Blind {
+            return Err(McpToolError::forbidden(
+                "Blind context-policy Worker threads do not accept cross-thread agent messages.",
+            ));
+        }
         let active_run = target.active_run_id.clone().filter(|_| {
             matches!(
                 target.status,
@@ -4543,7 +4605,8 @@ pub fn all_tool_definitions() -> Vec<Value> {
                     "environmentId": { "type": "string", "description": "Optional linked peer environment id or link id for cross-machine delegation." },
                     "linkId": { "type": "string", "description": "Alias for environmentId." },
                     "projectId": { "type": "string", "description": "Target project id (bound Topic project or remote peer project)." },
-                    "targetThreadId": { "type": "string", "description": "Existing idle Worker thread id to reuse for a tracked follow-up DelegatedTask." }
+                    "targetThreadId": { "type": "string", "description": "Existing idle Worker thread id to reuse for a tracked follow-up DelegatedTask." },
+                    "contextPolicy": { "type": "string", "enum": ["normal", "blind"], "description": "Set to `blind` for an independent reviewer with default-deny MCP isolation and fresh context." }
                 },
                 "required": ["task"],
                 "additionalProperties": false

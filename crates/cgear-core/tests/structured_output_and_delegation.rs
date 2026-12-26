@@ -630,6 +630,7 @@ async fn delegated_task_acknowledge_completion_transitions_delivered_to_acknowle
             wake_policy: DelegatedWakePolicy::OnComplete,
             target_project_id: None,
             target_thread_id: None,
+            context_policy: None,
         })
         .await
         .expect("create delegated task")
@@ -785,6 +786,7 @@ async fn stale_queued_question_wake_cancelled_on_answer_dismiss_and_settle() {
             wake_policy: DelegatedWakePolicy::OnComplete,
             target_project_id: None,
             target_thread_id: None,
+            context_policy: None,
         })
         .await
         .expect("create child")

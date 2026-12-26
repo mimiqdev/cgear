@@ -542,6 +542,31 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     }
   };
 
+  const updateProjectBinding = async (
+    projectId: ProjectId,
+    isPrimary: boolean,
+    note: string,
+  ) => {
+    scopeBusy.set(true);
+    scopeError.set(null);
+    try {
+      await dispatchChecked(props.registry, props.environmentId, {
+        type: "topicLinkProject",
+        topicId: liveTopic().id,
+        projectId,
+        isPrimary,
+        note: note.trim(),
+      });
+      lastFetchedKey = "";
+      await refreshDetail();
+      toast.success(isPrimary ? "Primary project updated" : "Project role note saved");
+    } catch (err) {
+      scopeError.set(describeError(err));
+    } finally {
+      scopeBusy.set(false);
+    }
+  };
+
   const unlinkProject = async (projectId: ProjectId) => {
     scopeBusy.set(true);
     scopeError.set(null);
@@ -648,6 +673,20 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       rolloverBusy.set(false);
     }
   }
+  const multiRepoProjectTitleByThread = computed<ReadonlyMap<ThreadId, string>>(() => {
+    const map = new Map<ThreadId, string>();
+    if (boundProjects().length < 2) return map;
+    const s = store();
+    if (!s) return map;
+    const projectsById = new Map(s.projects().map((p) => [p.id, p.title]));
+    for (const t of s.threads()) {
+      const title = projectsById.get(t.projectId);
+      if (title !== undefined) {
+        map.set(t.id, title);
+      }
+    }
+    return map;
+  });
   const workerDag = computed(() =>
     buildTopicWorkerDag({
       topic: liveTopic(),
@@ -656,6 +695,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       attentionItems: props.registry
         .getTopicPendingAttention(props.environmentId, liveTopic().id)
         .map((e) => e.item),
+      projectTitlesByThread: multiRepoProjectTitleByThread(),
     }),
   );
 
@@ -732,6 +772,12 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
                       </Text>
                     </View>
                     <View class="shrink-0 flex-row items-center gap-2">
+                      <If when={multiRepoProjectTitleByThread().get(task().childThreadId) !== undefined}>
+                        <Badge
+                          variant="outline"
+                          label={multiRepoProjectTitleByThread().get(task().childThreadId) ?? ""}
+                        />
+                      </If>
                       <Badge
                         variant={task().status === "running" ? "default" : "secondary"}
                         label={task().status}
@@ -797,9 +843,14 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
                                   }
                                 />
                               </View>
-                              <Text class="text-[11px] text-muted-foreground">
-                                {node().role}
-                              </Text>
+                              <View class="flex-row items-center justify-between gap-1.5">
+                                <Text class="text-[11px] text-muted-foreground">
+                                  {node().role}
+                                </Text>
+                                <If when={node().projectTitle !== undefined}>
+                                  <Badge variant="outline" label={node().projectTitle ?? ""} />
+                                </If>
+                              </View>
                             </View>
                           )}
                         </Each>
@@ -982,21 +1033,91 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
                       allUserProjects().find((p) => p.id === binding().projectId)?.title ??
                       binding().projectId,
                   );
+                  const isMulti = computed(() => boundProjects().length >= 2);
+                  const noteDraft = signal(binding().note);
+                  let lastSyncedNote = binding().note;
+                  effect(() => {
+                    const serverNote = binding().note;
+                    if (serverNote !== lastSyncedNote) {
+                      lastSyncedNote = serverNote;
+                      noteDraft.set(serverNote);
+                    }
+                  });
+                  const noteDirty = computed(() => noteDraft().trim() !== binding().note.trim());
                   return (
-                    <View class="flex-row items-center justify-between rounded-md border border-border px-3 py-1.5">
-                      <View class="flex-row items-center gap-2">
-                        <Text class="text-xs font-medium text-foreground">{projTitle()}</Text>
-                        <If when={binding().isPrimary}>
-                          <Badge variant="secondary" label="Primary" />
-                        </If>
+                    <View class="flex flex-col gap-1.5 rounded-md border border-border px-3 py-2">
+                      <View class="flex-row items-center justify-between gap-2">
+                        <View class="flex-row items-center gap-2 min-w-0">
+                          <Text class="truncate text-xs font-medium text-foreground">
+                            {projTitle()}
+                          </Text>
+                          <If when={binding().isPrimary}>
+                            <Badge variant="secondary" label="Primary" />
+                          </If>
+                        </View>
+                        <View class="flex-row items-center gap-1 shrink-0">
+                          <If when={isMulti() && !binding().isPrimary}>
+                            <Button
+                              variant="outline"
+                              size="xs"
+                              label="Set Primary"
+                              disabled={scopeBusy()}
+                              testID={`topic-overview-set-primary-${binding().projectId}`}
+                              onPress={() =>
+                                void updateProjectBinding(
+                                  binding().projectId,
+                                  true,
+                                  noteDraft(),
+                                )
+                              }
+                            />
+                          </If>
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            label="Unlink"
+                            disabled={scopeBusy()}
+                            onPress={() => void unlinkProject(binding().projectId)}
+                          />
+                        </View>
                       </View>
-                      <Button
-                        variant="ghost"
-                        size="xs"
-                        label="Unlink"
-                        disabled={scopeBusy()}
-                        onPress={() => void unlinkProject(binding().projectId)}
-                      />
+                      <If when={isMulti()}>
+                        <View class="flex-row items-center gap-1.5">
+                          <Input
+                            class="h-7 flex-1 text-xs"
+                            placeholder="One-line repo role (e.g. Backend API, Web UI)…"
+                            value={noteDraft()}
+                            disabled={scopeBusy()}
+                            testID={`topic-overview-project-note-${binding().projectId}`}
+                            onChange={({ value }) => noteDraft.set(value)}
+                            onSubmit={() => {
+                              if (noteDirty() && !scopeBusy()) {
+                                void updateProjectBinding(
+                                  binding().projectId,
+                                  binding().isPrimary,
+                                  noteDraft(),
+                                );
+                              }
+                            }}
+                          />
+                          <If when={noteDirty()}>
+                            <Button
+                              variant="outline"
+                              size="xs"
+                              label="Save"
+                              disabled={scopeBusy()}
+                              testID={`topic-overview-save-note-${binding().projectId}`}
+                              onPress={() =>
+                                void updateProjectBinding(
+                                  binding().projectId,
+                                  binding().isPrimary,
+                                  noteDraft(),
+                                )
+                              }
+                            />
+                          </If>
+                        </View>
+                      </If>
                     </View>
                   );
                 }}

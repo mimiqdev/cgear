@@ -1041,6 +1041,7 @@ impl ProviderAdapter for CodexProviderAdapter {
         events: mpsc::UnboundedSender<ProviderEvent>,
     ) -> Result<ProviderOpenSessionOutput, ProviderAdapterError> {
         let is_lead = input.runtime_policy.lead_gating == Some(LeadGatingPolicy::CoordinatorReadOnly);
+        let isolate_mcp = is_lead || input.runtime_policy.isolate_external_mcp;
         let mut merged_env = self.config.env.clone();
         for (k, v) in &input.runtime_policy.env {
             merged_env.insert(k.clone(), v.clone());
@@ -1048,7 +1049,7 @@ impl ProviderAdapter for CodexProviderAdapter {
 
         let mut args = vec!["app-server".to_owned()];
         args.extend(self.config.extra_args.iter().cloned());
-        if is_lead {
+        if isolate_mcp {
             let disable_args = build_codex_disable_native_mcp_args(
                 &merged_env,
                 input.runtime_policy.cwd.as_deref(),
@@ -1057,7 +1058,7 @@ impl ProviderAdapter for CodexProviderAdapter {
             args.extend(disable_args);
         }
         args.extend(build_mcp_config_args(&merged_env));
-        if !is_lead {
+        if !isolate_mcp {
             args.extend(build_extra_mcp_config_args(&input.extra_mcp_servers));
         }
 
@@ -1075,7 +1076,7 @@ impl ProviderAdapter for CodexProviderAdapter {
             return Err(ProviderAdapterError::SessionOpenFailed(err.to_string()));
         }
 
-        if is_lead {
+        if isolate_mcp {
             let mut cursor: Option<String> = None;
             loop {
                 let mut req_params = Map::new();

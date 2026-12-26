@@ -43,6 +43,7 @@ impl Lab {
                 cwd: Some(dir.display().to_string()),
                 env: Default::default(),
             lead_gating: None,
+            isolate_external_mcp: false,
             },
             native_thread_id: None,
             extra_mcp_servers: vec![],

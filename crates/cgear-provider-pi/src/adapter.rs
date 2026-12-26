@@ -954,14 +954,16 @@ impl ProviderAdapter for PiProviderAdapter {
             mcp.as_ref(),
             input.runtime_policy.runtime_mode,
         );
-        if is_lead {
-            if !launch
+        let isolate_mcp = is_lead || input.runtime_policy.isolate_external_mcp;
+        if isolate_mcp
+            && !launch
                 .args
                 .iter()
                 .any(|a| a == "--no-extensions" || a == "-ne")
-            {
-                launch.args.insert(2, "--no-extensions".to_owned());
-            }
+        {
+            launch.args.insert(2, "--no-extensions".to_owned());
+        }
+        if is_lead {
             launch.env.insert(
                 CGEAR_LEAD_MODE_ENV.to_owned(),
                 CGEAR_LEAD_MODE_COORDINATOR_READ_ONLY.to_owned(),

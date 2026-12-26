@@ -577,6 +577,7 @@ fn test_policy(runtime_mode: RuntimeMode, env: BTreeMap<String, String>) -> Prov
         max_runtime_mode: None,
         env,
             lead_gating: None,
+            isolate_external_mcp: false,
     }
 }
 

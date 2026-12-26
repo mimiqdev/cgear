@@ -4,9 +4,12 @@ use cgear_contracts::{
     Actor, CommandId, CommandReceiptStatus, CreationSource, DelegatedTaskId, DelegatedWakePolicy,
     InteractionMode, IsoDateTime, ModelSelection, OrchestrationCommand, ProjectId, ProviderEvent,
     ProviderInstanceId, RequestId, RunId, RuntimeMode, RuntimeRequestKind, ThreadId, TopicId,
-    TopicProjectLinkInput,
+    TopicProjectLinkInput, WorkspaceMode,
 };
-use cgear_core::{Database, McpSessionFactory, Orchestrator, OrchestratorConfig, ProviderRegistry};
+use cgear_core::{
+    Database, McpSessionFactory, Orchestrator, OrchestratorConfig, ProjectionStore,
+    ProviderRegistry,
+};
 use cgear_server::{AppState, build_router};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -212,6 +215,7 @@ async fn topic_mcp_bidirectional_boundaries_worker_restrictions_and_inline_secre
             wake_policy: DelegatedWakePolicy::OnComplete,
             target_project_id: None,
             target_thread_id: None,
+            context_policy: None,
         })
         .await
         .unwrap()
@@ -566,5 +570,490 @@ async fn topic_mcp_bidirectional_boundaries_worker_restrictions_and_inline_secre
     assert!(
         is_mcp_tool_error(&lead_topic_read_after_unlink),
         "Lead cgear_topic_thread_read must not read former Worker after project unlink: {lead_topic_read_after_unlink}"
+    );
+}
+
+#[tokio::test]
+async fn blind_context_policy_worker_enforces_default_deny_mcp_allowlist_and_blocks_non_blind_reuse() {
+    let dir = TestTempDir::new();
+    let db = Database::open(&dir.path().join("cgear.db")).expect("open db");
+    let orch = Orchestrator::new(
+        db,
+        OrchestratorConfig {
+            display_name: "test-host".to_owned(),
+            host_max_runtime_mode: RuntimeMode::FullAccess,
+            ..Default::default()
+        },
+    );
+    orch.set_topic_scratch_root(dir.path().join("topic-scratch"));
+
+    let proj_root = dir.path().join("proj_blind");
+    std::fs::create_dir_all(&proj_root).unwrap();
+    orch.dispatch(OrchestrationCommand::ProjectCreate {
+        command_id: CommandId::generate(),
+        project_id: ProjectId::new("proj_blind"),
+        title: "Blind Repo".to_owned(),
+        workspace_root: proj_root.to_string_lossy().to_string(),
+        default_model_selection: None,
+    })
+    .await
+    .unwrap();
+
+    let topic_id = TopicId::new("topic_blind");
+    let lead_tid = ThreadId::new("th_lead_blind");
+    orch.dispatch(OrchestrationCommand::TopicCreate {
+        command_id: CommandId::generate(),
+        topic_id: topic_id.clone(),
+        slug: "blind-test".to_owned(),
+        title: "Blind Test".to_owned(),
+        brief_md: "Brief".to_owned(),
+        lead_thread_id: lead_tid.clone(),
+        scratch_project_id: ProjectId::new("proj_scratch_blind"),
+        provider_instance_id: ProviderInstanceId::new("pi"),
+        model_selection: test_model(),
+        strict_enforcement: false,
+        worker_runtime_ceiling: Some(RuntimeMode::FullAccess),
+        max_auto_turns_per_human_turn: Some(15),
+        projects: vec![TopicProjectLinkInput {
+            project_id: ProjectId::new("proj_blind"),
+            note: "main".to_owned(),
+            is_primary: true,
+        }],
+    })
+    .await
+    .unwrap();
+
+    let lead_run = RunId::generate();
+    orch.dispatch_with_session(
+        OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: lead_tid.clone(),
+            run_id: lead_run.clone(),
+            text: "Start blind review".to_owned(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: None,
+            queue_if_running: true,
+            fresh_context: false,
+            restart_active: false,
+            attachments: Vec::new(),
+            output_schema: None,
+        },
+        RuntimeMode::FullAccess,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // 1. Spawn a normal Worker and verify reusing it with contextPolicy=blind is REJECTED.
+    let normal_tid = ThreadId::new("th_normal_w");
+    let normal_run = RunId::generate();
+    let r_norm = orch
+        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: DelegatedTaskId::generate(),
+            parent_thread_id: lead_tid.clone(),
+            parent_run_id: lead_run.clone(),
+            child_thread_id: normal_tid.clone(),
+            child_run_id: normal_run.clone(),
+            title: "Normal".to_owned(),
+            task: "work".to_owned(),
+            role: None,
+            model_selection: test_model(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            isolation: Some(WorkspaceMode::Shared),
+            wake_policy: DelegatedWakePolicy::OnComplete,
+            target_project_id: Some(ProjectId::new("proj_blind")),
+            target_thread_id: None,
+            context_policy: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(r_norm.status, CommandReceiptStatus::Accepted);
+
+    let r_reuse_blind = orch
+        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: DelegatedTaskId::generate(),
+            parent_thread_id: lead_tid.clone(),
+            parent_run_id: lead_run.clone(),
+            child_thread_id: normal_tid.clone(),
+            child_run_id: RunId::generate(),
+            title: "Invalid Blind Reuse".to_owned(),
+            task: "review".to_owned(),
+            role: Some("review".to_owned()),
+            model_selection: test_model(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            isolation: Some(WorkspaceMode::Shared),
+            wake_policy: DelegatedWakePolicy::OnComplete,
+            target_project_id: Some(ProjectId::new("proj_blind")),
+            target_thread_id: Some(normal_tid.clone()),
+            context_policy: Some(cgear_contracts::ThreadContextPolicy::Blind),
+        })
+        .await
+        .unwrap();
+    assert_eq!(r_reuse_blind.status, CommandReceiptStatus::Rejected);
+
+    // 2. Spawn a genuine blind Worker and verify persisted ThreadContextPolicy::Blind + fresh_context.
+    let blind_tid = ThreadId::new("th_blind_reviewer");
+    let blind_run = RunId::generate();
+    let r_blind = orch
+        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: DelegatedTaskId::generate(),
+            parent_thread_id: lead_tid.clone(),
+            parent_run_id: lead_run.clone(),
+            child_thread_id: blind_tid.clone(),
+            child_run_id: blind_run.clone(),
+            title: "Blind Reviewer".to_owned(),
+            task: "independent audit".to_owned(),
+            role: Some("review".to_owned()),
+            model_selection: test_model(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            isolation: Some(WorkspaceMode::Shared),
+            wake_policy: DelegatedWakePolicy::OnComplete,
+            target_project_id: Some(ProjectId::new("proj_blind")),
+            target_thread_id: None,
+            context_policy: Some(cgear_contracts::ThreadContextPolicy::Blind),
+        })
+        .await
+        .unwrap();
+    assert_eq!(r_blind.status, CommandReceiptStatus::Accepted);
+
+    {
+        let db = orch.db().lock().unwrap();
+        let shell = ProjectionStore::get_thread_shell(db.connection(), &blind_tid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(shell.context_policy, cgear_contracts::ThreadContextPolicy::Blind);
+        let run = ProjectionStore::get_run(db.connection(), &blind_run)
+            .unwrap()
+            .unwrap();
+        assert!(run.fresh_context);
+    }
+
+    // Reusing an existing blind Worker via targetThreadId must also be rejected.
+    let r_reuse_existing_blind = orch
+        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: DelegatedTaskId::generate(),
+            parent_thread_id: lead_tid.clone(),
+            parent_run_id: lead_run.clone(),
+            child_thread_id: blind_tid.clone(),
+            child_run_id: RunId::generate(),
+            title: "Invalid Blind Reuse Followup".to_owned(),
+            task: "second review".to_owned(),
+            role: Some("review".to_owned()),
+            model_selection: test_model(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            isolation: Some(WorkspaceMode::Shared),
+            wake_policy: DelegatedWakePolicy::OnComplete,
+            target_project_id: Some(ProjectId::new("proj_blind")),
+            target_thread_id: Some(blind_tid.clone()),
+            context_policy: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(r_reuse_existing_blind.status, CommandReceiptStatus::Rejected);
+
+    // 3. Verify default-deny MCP allowlist on blind Worker across tools/list, tool_search,
+    //    direct tools/call, and tool_call proxy.
+    let registry = ProviderRegistry::new();
+    let pi = cgear_provider_pi::PiAdapterConfig::new(ProviderInstanceId::new("pi"))
+        .with_binary_path("/bin/false".to_owned());
+    registry.register(
+        std::sync::Arc::new(cgear_provider_pi::PiProviderAdapter::new(pi)),
+        "Pi",
+        true,
+    );
+    let state = AppState::new(orch.clone(), registry, "127.0.0.1:0".parse().unwrap());
+    let app = build_router(state.clone());
+    let blind_token = state
+        .mcp_registry
+        .prepare_run(&blind_tid, &blind_run)
+        .await
+        .unwrap()
+        .env
+        .get(cgear_provider_pi::mcp_extension::CGEAR_MCP_BEARER_TOKEN_ENV)
+        .cloned()
+        .unwrap();
+
+    // tools/list must only expose allowlisted blind tools (never thread/topic/project/delegate tools).
+    let list_body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/list",
+        "params": {}
+    });
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {blind_token}"))
+                .body(Body::from(list_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_bytes = axum::body::to_bytes(list_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let list_payload: Value = serde_json::from_slice(&list_bytes).unwrap();
+    let exposed_names: Vec<&str> = list_payload
+        .pointer("/result/tools")
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str))
+        .collect();
+    assert!(
+        exposed_names.contains(&"tool_search")
+            && exposed_names.contains(&"tool_call")
+            && exposed_names.contains(&"cgear_submit_output"),
+        "blind worker must eagerly expose allowlisted tool_search/tool_call/cgear_submit_output: {exposed_names:?}"
+    );
+    for name in &exposed_names {
+        assert!(
+            matches!(*name, "cgear_submit_output" | "tool_search" | "tool_call"),
+            "unexpected tool exposed to blind worker in tools/list: {name}"
+        );
+    }
+
+    // tool_search must not return any non-allowlisted tools.
+    let (_, search_res) = mcp_call(&app, &blind_token, "tool_search", json!({ "query": "thread" })).await;
+    assert!(!is_mcp_tool_error(&search_res), "tool_search failed: {search_res}");
+    let search_text = search_res
+        .pointer("/result/content/0/text")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(
+        !search_text.contains("cgear_thread_read") && !search_text.contains("cgear_topic_get"),
+        "tool_search leaked non-allowlisted tools to blind worker: {search_text}"
+    );
+
+    for blocked in [
+        ("cgear_thread_list", json!({})),
+        ("cgear_thread_search", json!({ "query": "brief" })),
+        ("cgear_thread_read", json!({ "threadId": lead_tid })),
+        ("cgear_thread_wait", json!({ "threadId": lead_tid })),
+        ("cgear_topic_get", json!({})),
+        ("cgear_topic_memory_list", json!({})),
+        ("cgear_topic_thread_read", json!({ "threadId": lead_tid })),
+        ("delegate_task", json!({ "task": "nested" })),
+        ("create_threads", json!({ "threads": [] })),
+        ("cgear_project_list", json!({})),
+        ("cgear_pending_request_list", json!({})),
+    ] {
+        let (_, direct) = mcp_call(&app, &blind_token, blocked.0, blocked.1.clone()).await;
+        assert!(
+            is_mcp_tool_error(&direct),
+            "blind worker must be denied `{}` directly: {direct}",
+            blocked.0
+        );
+        let (_, proxied) = mcp_call(
+            &app,
+            &blind_token,
+            "tool_call",
+            json!({ "name": blocked.0, "arguments": blocked.1 }),
+        )
+        .await;
+        assert!(
+            is_mcp_tool_error(&proxied),
+            "blind worker must be denied `{}` via tool_call proxy: {proxied}",
+            blocked.0
+        );
+    }
+
+    // 4. Blind Worker MUST NOT submit structured output to any other thread/run (direct or via tool_call).
+    let other_tid = ThreadId::new("th_other_structured");
+    assert_eq!(
+        orch.dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: other_tid.clone(),
+            project_id: ProjectId::new("proj_blind"),
+            title: "Other Structured".to_owned(),
+            model_selection: test_model(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: Some("grade".to_owned()),
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: None,
+            link_origin: None,
+            output_schema: Some(json!({
+                "type": "object",
+                "properties": { "score": { "type": "integer" } },
+                "required": ["score"]
+            })),
+        })
+        .await
+        .unwrap()
+        .status,
+        CommandReceiptStatus::Accepted
+    );
+    let other_run = orch
+        .get_thread_shell(&other_tid)
+        .unwrap()
+        .unwrap()
+        .active_run_id
+        .unwrap();
+    let (_, cross_direct) = mcp_call(
+        &app,
+        &blind_token,
+        "cgear_submit_output",
+        json!({ "threadId": other_tid, "runId": other_run, "output": { "score": 1 } }),
+    )
+    .await;
+    assert!(
+        is_mcp_tool_error(&cross_direct),
+        "blind worker must be denied cross-thread cgear_submit_output: {cross_direct}"
+    );
+    let (_, cross_proxied) = mcp_call(
+        &app,
+        &blind_token,
+        "tool_call",
+        json!({
+            "name": "cgear_submit_output",
+            "arguments": { "threadId": other_tid, "runId": other_run, "output": { "score": 2 } }
+        }),
+    )
+    .await;
+    assert!(
+        is_mcp_tool_error(&cross_proxied),
+        "blind worker must be denied cross-thread cgear_submit_output via tool_call: {cross_proxied}"
+    );
+    {
+        let db = orch.db().lock().unwrap();
+        let other_run_rec = ProjectionStore::get_run(db.connection(), &other_run)
+            .unwrap()
+            .unwrap();
+        assert!(other_run_rec.structured_output.is_none());
+    }
+
+    // 5. Normal sibling Topic Worker MUST NOT inject messages or mutate queue on a blind Worker.
+    let normal_token = state
+        .mcp_registry
+        .prepare_run(&normal_tid, &normal_run)
+        .await
+        .unwrap()
+        .env
+        .get(cgear_provider_pi::mcp_extension::CGEAR_MCP_BEARER_TOKEN_ENV)
+        .cloned()
+        .unwrap();
+    let (_, send_to_blind) = mcp_call(
+        &app,
+        &normal_token,
+        "cgear_thread_send",
+        json!({ "threadId": blind_tid, "text": "leaked brief", "mode": "queue" }),
+    )
+    .await;
+    assert!(
+        is_mcp_tool_error(&send_to_blind),
+        "normal worker must be denied sending messages to blind worker: {send_to_blind}"
+    );
+    let (_, queue_on_blind) = mcp_call(
+        &app,
+        &normal_token,
+        "cgear_queue",
+        json!({ "action": "list", "threadId": blind_tid }),
+    )
+    .await;
+    assert!(
+        is_mcp_tool_error(&queue_on_blind),
+        "normal worker must be denied queue operations on blind worker: {queue_on_blind}"
+    );
+
+    // 6. Idempotent clientRequestId with mismatched contextPolicy MUST be rejected.
+    let req_id = "idemp-policy-conflict".to_owned();
+    let r_idemp_norm = orch
+        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: DelegatedTaskId::generate(),
+            parent_thread_id: lead_tid.clone(),
+            parent_run_id: lead_run.clone(),
+            child_thread_id: ThreadId::generate(),
+            child_run_id: RunId::generate(),
+            title: "First Normal".to_owned(),
+            task: "work".to_owned(),
+            role: None,
+            model_selection: test_model(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: Some(req_id.clone()),
+            isolation: Some(WorkspaceMode::Shared),
+            wake_policy: DelegatedWakePolicy::OnComplete,
+            target_project_id: Some(ProjectId::new("proj_blind")),
+            target_thread_id: None,
+            context_policy: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(r_idemp_norm.status, CommandReceiptStatus::Accepted);
+    let r_idemp_blind = orch
+        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: DelegatedTaskId::generate(),
+            parent_thread_id: lead_tid.clone(),
+            parent_run_id: lead_run.clone(),
+            child_thread_id: ThreadId::generate(),
+            child_run_id: RunId::generate(),
+            title: "Conflicting Blind Replay".to_owned(),
+            task: "work".to_owned(),
+            role: None,
+            model_selection: test_model(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: Some(req_id.clone()),
+            isolation: Some(WorkspaceMode::Shared),
+            wake_policy: DelegatedWakePolicy::OnComplete,
+            target_project_id: Some(ProjectId::new("proj_blind")),
+            target_thread_id: None,
+            context_policy: Some(cgear_contracts::ThreadContextPolicy::Blind),
+        })
+        .await
+        .unwrap();
+    assert_eq!(r_idemp_blind.status, CommandReceiptStatus::Rejected);
+
+    // Also verify MCP delegate_task fast-path idempotency rejects contextPolicy conflicts.
+    let lead_token = state
+        .mcp_registry
+        .prepare_run(&lead_tid, &lead_run)
+        .await
+        .unwrap()
+        .env
+        .get(cgear_provider_pi::mcp_extension::CGEAR_MCP_BEARER_TOKEN_ENV)
+        .cloned()
+        .unwrap();
+    let (_, mcp_conflict) = mcp_call(
+        &app,
+        &lead_token,
+        "delegate_task",
+        json!({
+            "task": "conflicting replay via mcp",
+            "clientRequestId": req_id,
+            "contextPolicy": "blind"
+        }),
+    )
+    .await;
+    assert!(
+        is_mcp_tool_error(&mcp_conflict),
+        "MCP delegate_task must reject conflicting clientRequestId contextPolicy: {mcp_conflict}"
     );
 }

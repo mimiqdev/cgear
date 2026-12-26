@@ -275,6 +275,18 @@ impl OrchestratorMcpService {
             .map(ThreadId::new)
             .unwrap_or_else(|| self.scope.parent_thread_id.clone());
 
+        if let Some(target) = self
+            .orchestrator
+            .get_thread_shell(&thread_id)
+            .map_err(|e| McpToolError::internal(e.to_string()))?
+            && target.context_policy == cgear_contracts::ThreadContextPolicy::Blind
+            && thread_id != self.scope.parent_thread_id
+        {
+            return Err(McpToolError::forbidden(
+                "Blind context-policy Worker threads do not accept cross-thread queue operations.",
+            ));
+        }
+
         match action.trim() {
             "list" => {
                 self.ensure_thread_in_project(&thread_id)?;
