@@ -1045,6 +1045,8 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
             client_request_id: None,
             isolation: None,
             wake_policy: DelegatedWakePolicy::OnComplete,
+            target_project_id: None,
+            target_thread_id: None,
         })
         .await
         .unwrap();
@@ -1107,7 +1109,7 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
         .await
         .unwrap();
     assert_eq!(l1_msg.status, CommandReceiptStatus::Accepted);
-    // Worktree delegation directly inside a TopicScratch project is rejected (never silently downgraded).
+    // Worktree delegation explicitly targeting a TopicScratch project is rejected (never silently downgraded).
     let wt_scratch_deleg = orch
         .dispatch(OrchestrationCommand::DelegatedTaskCreate {
             command_id: CommandId::generate(),
@@ -1125,6 +1127,8 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
             client_request_id: None,
             isolation: Some(cgear_contracts::WorkspaceMode::Worktree),
             wake_policy: DelegatedWakePolicy::OnComplete,
+            target_project_id: Some(t1_scratch.clone()),
+            target_thread_id: None,
         })
         .await
         .unwrap();
@@ -1148,15 +1152,25 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
             client_request_id: None,
             isolation: Some(cgear_contracts::WorkspaceMode::Shared),
             wake_policy: DelegatedWakePolicy::OnComplete,
+            target_project_id: None,
+            target_thread_id: None,
         })
         .await
         .unwrap();
     assert_eq!(w_create.status, CommandReceiptStatus::Accepted);
-    // Shared delegation from a scratch Lead must NOT leak the scratch path into ThreadShell.workspace.
+    // Cross-project Topic delegation must resolve to the bound user project and never leak scratch path.
     let worker_shell = orch.get_thread_shell(&worker_tid).unwrap().unwrap();
+    assert_ne!(worker_shell.project_id, t1_scratch);
+    let scratch_path_str = orch
+        .effective_topic_scratch_root()
+        .to_string_lossy()
+        .to_string();
     assert!(
-        worker_shell.workspace.is_none(),
-        "scratch path must not leak into shared worker workspace: {:?}",
+        worker_shell
+            .workspace
+            .as_ref()
+            .is_none_or(|ws| !ws.root_path.contains(&scratch_path_str)),
+        "scratch path must not leak into worker workspace: {:?}",
         worker_shell.workspace
     );
     let dual_attach = orch

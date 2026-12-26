@@ -867,13 +867,22 @@ async fn post_rpc_dispatch(
         Some(origin) => {
             state
                 .orchestrator
-                .dispatch_with_origin(command, effective_ceiling, Some(origin))
+                .dispatch_with_origin_and_session(
+                    command,
+                    effective_ceiling,
+                    Some(origin),
+                    Some(session.session_id.to_string()),
+                )
                 .await
         }
         None => {
             state
                 .orchestrator
-                .dispatch_with_ceiling(command, effective_ceiling)
+                .dispatch_with_session(
+                    command,
+                    effective_ceiling,
+                    Some(session.session_id.to_string()),
+                )
                 .await
         }
     }
@@ -1788,7 +1797,11 @@ async fn ws_loop(
                                     } else {
                                         match state
                                             .orchestrator
-                                            .dispatch_with_ceiling(command, session.max_runtime_mode)
+                                            .dispatch_with_session(
+                                                command,
+                                                session.max_runtime_mode,
+                                                Some(session.session_id.to_string()),
+                                            )
                                             .await
                                         {
                                             Ok(receipt) => {

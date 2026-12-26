@@ -152,12 +152,23 @@ pub(super) fn definitions() -> Vec<Value> {
     ]
 }
 
+fn require_topic_read_id(access: &ResolvedToolAccess) -> Result<TopicId, McpToolError> {
+    match &access.role {
+        ThreadToolRole::TopicLead { topic_id }
+        | ThreadToolRole::TopicWorker { topic_id, .. } => Ok(topic_id.clone()),
+        ThreadToolRole::Normal => Err(McpToolError::new(
+            "tool_unavailable",
+            "Topic read tools are only available to Topic Lead or Topic Worker sessions.",
+        )),
+    }
+}
+
 fn require_lead_topic_id(access: &ResolvedToolAccess) -> Result<TopicId, McpToolError> {
     match &access.role {
         ThreadToolRole::TopicLead { topic_id } => Ok(topic_id.clone()),
-        ThreadToolRole::Normal => Err(McpToolError::new(
+        ThreadToolRole::TopicWorker { .. } | ThreadToolRole::Normal => Err(McpToolError::new(
             "tool_unavailable",
-            "Topic tools are only available to Topic Lead sessions.",
+            "Topic write tools are only available to Topic Lead sessions.",
         )),
     }
 }
@@ -188,7 +199,7 @@ impl OrchestratorMcpService {
         args: &Value,
         access: &ResolvedToolAccess,
     ) -> Result<Value, McpToolError> {
-        let topic_id = require_lead_topic_id(access)?;
+        let topic_id = require_topic_read_id(access)?;
         if let Some(req_id) = args.get("topicId").and_then(Value::as_str)
             && req_id != topic_id.as_str()
         {
@@ -243,7 +254,7 @@ impl OrchestratorMcpService {
         args: &Value,
         access: &ResolvedToolAccess,
     ) -> Result<Value, McpToolError> {
-        let topic_id = require_lead_topic_id(access)?;
+        let topic_id = require_topic_read_id(access)?;
         let status_filter = args
             .get("status")
             .and_then(Value::as_str)
@@ -299,7 +310,7 @@ impl OrchestratorMcpService {
         args: &Value,
         access: &ResolvedToolAccess,
     ) -> Result<Value, McpToolError> {
-        let topic_id = require_lead_topic_id(access)?;
+        let topic_id = require_topic_read_id(access)?;
         let entry_id = args.get("entryId").and_then(Value::as_str);
         let slug = args.get("slug").and_then(Value::as_str);
         let include_history = args

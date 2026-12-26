@@ -205,6 +205,12 @@ pub trait WorkspaceBackend: Send + Sync {
         &self,
         path: &str,
     ) -> Result<WorkspaceBinding, WorkspaceBackendError>;
+
+    /// Returns `Some(true)` if the backend's worktree path for `thread_id` already exists on disk,
+    /// `Some(false)` if it does not yet exist, or `None` if unknown.
+    fn worktree_path_exists(&self, _thread_id: &ThreadId) -> Option<bool> {
+        None
+    }
 }
 
 // --- VCS & Diff types ---

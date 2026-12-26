@@ -503,8 +503,22 @@ impl OrchestratorMcpService {
                 .db()
                 .lock()
                 .map_err(|_| McpToolError::internal("database lock poisoned"))?;
-            ProjectionStore::search_threads(db.connection(), &query, Some(&project_id), limit)
-                .map_err(|e| McpToolError::internal(e.to_string()))?
+            let conn = db.connection();
+            let mut res = ProjectionStore::search_threads(conn, &query, Some(&project_id), limit)
+                .map_err(|e| McpToolError::internal(e.to_string()))?;
+            let mut visible_hits = Vec::with_capacity(res.hits.len());
+            for hit in res.hits {
+                let Some(target) = ProjectionStore::get_thread_shell(conn, &hit.thread_id)
+                    .map_err(|e| McpToolError::internal(e.to_string()))?
+                else {
+                    continue;
+                };
+                if self.is_thread_visible_to_caller(conn, &parent, &target)? {
+                    visible_hits.push(hit);
+                }
+            }
+            res.hits = visible_hits;
+            res
         };
         serde_json::to_value(&result).map_err(|e| McpToolError::internal(e.to_string()))
     }

@@ -849,6 +849,15 @@ impl WorkspaceBackend for GitWorktreeBackend {
         )))
     }
 
+    fn worktree_path_exists(&self, thread_id: &ThreadId) -> Option<bool> {
+        if !self.worktrees_root.exists() {
+            return Some(false);
+        }
+        let canonical = fs::canonicalize(&self.worktrees_root).ok()?;
+        let target = worktree_path_for_thread(&canonical, thread_id);
+        Some(fs::symlink_metadata(&target).is_ok())
+    }
+
     async fn inspect_workspace(
         &self,
         path: &str,

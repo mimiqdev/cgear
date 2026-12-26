@@ -3474,56 +3474,108 @@ async fn execute_effect(
                 anyhow::bail!("steer input {item_id} missing on thread {thread_id}");
             };
             anyhow::ensure!(&owner == run_id, "steer input {item_id} belongs to another run");
-            let steer_result = match session_manager.get_active(thread_id).await {
-                None => Err(anyhow::anyhow!("no active session for thread {thread_id}")),
-                Some((session_id, adapter)) => {
-                    if &session_id != expected_session {
-                        Err(anyhow::anyhow!("steer session changed for thread {thread_id}"))
-                    } else if !adapter.capabilities().turns.supports_active_steering {
-                        Err(anyhow::anyhow!(
-                            "provider adapter for thread {thread_id} does not support active steering"
-                        ))
-                    } else {
-                        adapter
-                            .steer_turn(ProviderSteerTurnInput {
-                                session_id,
-                                thread_id: thread_id.clone(),
-                                run_id: run_id.clone(),
-                                message: ProviderTurnMessage {
-                                    text: text.clone(),
-                                    sender_thread_id: sender_thread_id.clone(),
-                                    created_by,
-                                    creation_source,
-                                },
-                            })
-                            .await
-                            .map_err(Into::into)
+            let is_still_active_run = {
+                let db = orchestrator.db().lock().expect("database mutex poisoned");
+                ProjectionStore::get_thread_shell(db.connection(), thread_id)?
+                    .and_then(|t| t.active_run_id)
+                    .as_ref()
+                    == Some(run_id)
+            };
+            let steer_result = if !is_still_active_run {
+                Err(anyhow::anyhow!(
+                    "target run {run_id} is no longer the active running turn"
+                ))
+            } else {
+                match session_manager.get_active(thread_id).await {
+                    None => Err(anyhow::anyhow!("no active session for thread {thread_id}")),
+                    Some((session_id, adapter)) => {
+                        if &session_id != expected_session {
+                            Err(anyhow::anyhow!("steer session changed for thread {thread_id}"))
+                        } else if !adapter.capabilities().turns.supports_active_steering {
+                            Err(anyhow::anyhow!(
+                                "provider adapter for thread {thread_id} does not support active steering"
+                            ))
+                        } else {
+                            adapter
+                                .steer_turn(ProviderSteerTurnInput {
+                                    session_id,
+                                    thread_id: thread_id.clone(),
+                                    run_id: run_id.clone(),
+                                    message: ProviderTurnMessage {
+                                        text: text.clone(),
+                                        sender_thread_id: sender_thread_id.clone(),
+                                        created_by,
+                                        creation_source,
+                                    },
+                                })
+                                .await
+                                .map_err(Into::into)
+                        }
                     }
                 }
             };
             if let Err(err) = steer_result {
+                let (is_topic_worker_agent_steer, fallback_max_mode, fallback_grant) = {
+                    let db = orchestrator.db().lock().expect("database mutex poisoned");
+                    let conn = db.connection();
+                    let thread = ProjectionStore::get_thread_shell(conn, thread_id)?;
+                    let target_run = ProjectionStore::get_run(conn, run_id)?;
+                    let is_topic_worker = thread
+                        .as_ref()
+                        .and_then(|t| t.lineage.parent_thread_id.as_ref())
+                        .and_then(|pid| {
+                            ProjectionStore::get_topic_by_lead_thread_id(conn, pid)
+                                .ok()
+                                .flatten()
+                        })
+                        .is_some();
+                    let grant = target_run.as_ref().and_then(|r| r.delegation_grant.clone());
+                    let max_mode = grant
+                        .as_ref()
+                        .map(|g| g.runtime_ceiling)
+                        .or_else(|| target_run.as_ref().map(|r| r.runtime_mode))
+                        .or_else(|| thread.as_ref().map(|t| t.runtime_mode))
+                        .unwrap_or(RuntimeMode::ApprovalRequired);
+                    (is_topic_worker && created_by == Actor::Agent, max_mode, grant)
+                };
+                if is_topic_worker_agent_steer {
+                    warn!(
+                        thread_id = %thread_id,
+                        run_id = %run_id,
+                        error = %err,
+                        "lightweight steer to Topic Worker failed; refusing to fall back to untracked plain Run"
+                    );
+                    return Ok(EffectOutcome::Completed);
+                }
                 warn!(
                     thread_id = %thread_id,
                     run_id = %run_id,
                     error = %err,
-                    "steer failed or unsupported; falling back to queued follow-up turn"
+                    "steer failed or unsupported; falling back to queued follow-up turn with preserved delegation grant"
                 );
                 let receipt = orchestrator
-                    .dispatch_worker_message(OrchestrationCommand::RunSendMessage {
-                        command_id: cgear_contracts::CommandId::new(format!("steer-fallback:{item_id}")),
-                        thread_id: thread_id.clone(),
-                        run_id: RunId::generate(),
-                        text,
-                        created_by,
-                        creation_source: CreationSource::Server,
-                        sender_thread_id,
-                        model_selection: None,
-                        queue_if_running: true,
-                        fresh_context: false,
-                        restart_active: false,
-                        attachments: Vec::new(),
-                        output_schema: None,
-                    }, notification)
+                    .dispatch_steer_fallback(
+                        OrchestrationCommand::RunSendMessage {
+                            command_id: cgear_contracts::CommandId::new(format!(
+                                "steer-fallback:{item_id}"
+                            )),
+                            thread_id: thread_id.clone(),
+                            run_id: RunId::generate(),
+                            text,
+                            created_by,
+                            creation_source: CreationSource::Server,
+                            sender_thread_id,
+                            model_selection: None,
+                            queue_if_running: true,
+                            fresh_context: false,
+                            restart_active: false,
+                            attachments: Vec::new(),
+                            output_schema: None,
+                        },
+                        fallback_max_mode,
+                        fallback_grant,
+                        notification,
+                    )
                     .await?;
                 if receipt.status == CommandReceiptStatus::Rejected {
                     anyhow::bail!(
@@ -3939,10 +3991,16 @@ fn format_delegated_question_wake(
     } else {
         format!("\n{}", details.join("\n"))
     };
-    format!(
-        "{header}{body}\nInspect with cgear_pending_request_list {{\"threadId\":\"{child_thread_id}\"}} and answer with cgear_pending_request_respond {{\"threadId\":\"{child_thread_id}\",\"requestId\":\"{}\",\"decision\":\"accept\"}} (or provide `answers` / `feedback`). If it is no longer pending, it was already answered or cancelled.",
-        req.id
-    )
+    if req.kind == cgear_contracts::RuntimeRequestKind::UserInput {
+        format!(
+            "{header}{body}\nInspect with cgear_pending_request_list {{\"threadId\":\"{child_thread_id}\"}} and answer clarifying questions with cgear_pending_request_respond {{\"threadId\":\"{child_thread_id}\",\"requestId\":\"{}\",\"answers\":{{...}}}} (or `feedback`). If it is no longer pending, it was already answered or cancelled.",
+            req.id
+        )
+    } else {
+        format!(
+            "{header}{body}\nThis request requires human approval in the UI (agents cannot approve high-risk runtime requests). Inspect with cgear_pending_request_list {{\"threadId\":\"{child_thread_id}\"}}.",
+        )
+    }
 }
 
 fn is_handoff_locked(thread: &cgear_contracts::ThreadShell) -> bool {
