@@ -412,7 +412,7 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
                 .uri(format!("/api/threads/{lead_thread_id}/create-project"))
                 .header("authorization", format!("Bearer {token}"))
                 .header("content-type", "application/json")
-                .body(Body::from("{}"))
+                .body(Body::from("{\"cols\":80,\"rows\":24}"))
                 .unwrap(),
         )
         .await
@@ -513,4 +513,74 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
         .await
         .unwrap();
     assert_eq!(abs_read_resp.status(), StatusCode::FORBIDDEN);
+
+    // 11. GET /api/fs/browse on topic-scratch root and POST /api/threads/{lead}/terminals MUST be 403 Forbidden.
+    let browse_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/fs/browse?path={}",
+                    tmp.path().join("topic-scratch").to_string_lossy()
+                ))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(browse_resp.status(), StatusCode::FORBIDDEN);
+
+    let term_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/threads/{lead_thread_id}/terminals"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from("{\"cols\":80,\"rows\":24}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(term_resp.status(), StatusCode::FORBIDDEN);
+
+    // 12. MCP cgear_project_create with createWorkspaceRootIfMissing=true inside scratch MUST fail WITHOUT creating the directory.
+    let sneaky_dir = std::path::Path::new(&scratch_root).join("sneaky-subdir");
+    let create_body = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "cgear_project_create",
+            "arguments": {
+                "title": "Sneaky",
+                "workspaceRoot": sneaky_dir.to_string_lossy(),
+                "createWorkspaceRootIfMissing": true
+            }
+        }
+    });
+    let mcp_create_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("authorization", format!("Bearer {other_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(create_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mcp_create_resp.status(), StatusCode::OK);
+    let mcp_create_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(mcp_create_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(mcp_create_json["result"]["isError"], json!(true));
+    assert!(!sneaky_dir.exists(), "rejected cgear_project_create must not leave directory on disk");
 }

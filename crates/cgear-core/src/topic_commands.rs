@@ -514,19 +514,23 @@ pub(crate) fn build_topic_command(
                     existing.is_primary = false;
                 }
             }
-            let binding = TopicProjectBinding {
-                topic_id: topic_id.clone(),
-                project_id: project_id.clone(),
-                is_primary,
-                note,
-                added_at: now.clone(),
-            };
-            if let Some(existing) = topic.projects.iter_mut().find(|b| b.project_id == project_id) {
-                existing.is_primary = binding.is_primary;
-                existing.note = binding.note.clone();
+            let binding = if let Some(existing) =
+                topic.projects.iter_mut().find(|b| b.project_id == project_id)
+            {
+                existing.is_primary = is_primary;
+                existing.note = note;
+                existing.clone()
             } else {
-                topic.projects.push(binding.clone());
-            }
+                let created = TopicProjectBinding {
+                    topic_id: topic_id.clone(),
+                    project_id: project_id.clone(),
+                    is_primary,
+                    note,
+                    added_at: now.clone(),
+                };
+                topic.projects.push(created.clone());
+                created
+            };
             topic.revision += 1;
             topic.updated_at = now;
             Ok(CommandDecision::Commit(CommandCommit {

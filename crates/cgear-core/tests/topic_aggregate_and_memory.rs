@@ -1110,12 +1110,19 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
             runtime_mode: RuntimeMode::FullAccess,
             interaction_mode: InteractionMode::Default,
             client_request_id: None,
-            isolation: None,
+            isolation: Some(cgear_contracts::WorkspaceMode::Shared),
             wake_policy: DelegatedWakePolicy::OnComplete,
         })
         .await
         .unwrap();
     assert_eq!(w_create.status, CommandReceiptStatus::Accepted);
+    // Shared delegation from a scratch Lead must NOT leak the scratch path into ThreadShell.workspace.
+    let worker_shell = orch.get_thread_shell(&worker_tid).unwrap().unwrap();
+    assert!(
+        worker_shell.workspace.is_none(),
+        "scratch path must not leak into shared worker workspace: {:?}",
+        worker_shell.workspace
+    );
     let dual_attach = orch
         .dispatch(OrchestrationCommand::TopicAttachThread {
             command_id: CommandId::generate(),

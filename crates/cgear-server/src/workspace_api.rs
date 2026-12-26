@@ -1382,7 +1382,7 @@ impl ServerInternalPaths {
             db_path: state.db_path.clone(),
             state_dir: state.state_dir.clone(),
             attachments_dir: state.attachment_store.root_dir().to_path_buf(),
-            topic_scratch_root: state.orchestrator.topic_scratch_root(),
+            topic_scratch_root: Some(state.orchestrator.effective_topic_scratch_root()),
         }
     }
 
@@ -1811,11 +1811,27 @@ pub(crate) async fn get_fs_browse(
 ) -> ApiResult<FsBrowseResult> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
     let path = query.path;
-    let result =
+    let internal_ctx = ServerInternalPaths::from_state(&state);
+    if let Some(ref raw) = path
+        && !raw.trim().is_empty()
+    {
+        let normalized = canonical_or_lexical(std::path::Path::new(raw.trim()));
+        if internal_ctx.is_internal(&normalized) {
+            return Err(server_internal_error());
+        }
+    }
+    let mut result =
         tokio::task::spawn_blocking(move || filesystem::browse_directory(path.as_deref()))
             .await
             .map_err(|err| ApiError::internal(err.to_string()))?
             .map_err(|err| map_workspace_err("fs_error", err))?;
+    let current = canonical_or_lexical(std::path::Path::new(&result.path));
+    if internal_ctx.is_internal(&current) {
+        return Err(server_internal_error());
+    }
+    result
+        .entries
+        .retain(|entry| !internal_ctx.is_internal(&canonical_or_lexical(std::path::Path::new(&entry.path))));
     Ok(Json(result))
 }
 
@@ -2322,6 +2338,14 @@ fn terminal_location(
     let project = state.orchestrator.get_project_shell(&thread.project_id)
         .map_err(|err| ApiError::internal(err.to_string()))?
         .ok_or_else(|| ApiError::not_found("Project not found"))?;
+    if project.project_kind == cgear_contracts::ProjectKind::TopicScratch {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Topic scratch workspace is private and cannot be opened in a terminal.",
+            false,
+        ));
+    }
     let project_root = project.workspace_root.trim();
     if project_root.is_empty() {
         return Err(ApiError::bad_request("Project root is unavailable."));

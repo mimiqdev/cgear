@@ -181,6 +181,12 @@ CREATE INDEX IF NOT EXISTS idx_turn_items_type_thread_ordinal
 CREATE INDEX IF NOT EXISTS idx_turn_items_thread_type_ordinal
     ON turn_items(thread_id, item_type, ordinal DESC);
 
+CREATE INDEX IF NOT EXISTS idx_turn_items_special_system_note
+    ON turn_items(thread_id, ordinal DESC)
+    WHERE item_type = 'system_note'
+      AND (json_extract(payload_json, '$.message') LIKE 'Context compacted%'
+           OR json_extract(payload_json, '$.message') LIKE 'Merged fork %');
+
 CREATE TABLE IF NOT EXISTS runtime_requests (
     id TEXT PRIMARY KEY,
     thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
@@ -323,6 +329,10 @@ CREATE INDEX IF NOT EXISTS idx_effect_outbox_command
 CREATE INDEX IF NOT EXISTS idx_effect_outbox_thread_type_status
     ON effect_outbox(thread_id, effect_type, status);
 
+CREATE INDEX IF NOT EXISTS idx_effect_outbox_start_turn_run
+    ON effect_outbox(thread_id, json_extract(payload_json, '$.runId'))
+    WHERE effect_type = 'startTurn' AND status = 'succeeded';
+
 CREATE TABLE IF NOT EXISTS provider_sessions (
     session_id TEXT PRIMARY KEY,
     thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
@@ -462,6 +472,22 @@ BEFORE INSERT ON topics
 WHEN (SELECT attached_topic_id FROM threads WHERE id = NEW.lead_thread_id) IS NOT NULL
 BEGIN
     SELECT RAISE(ABORT, 'attached thread cannot become a topic lead');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_topics_lead_not_attached_update
+BEFORE UPDATE OF lead_thread_id ON topics
+WHEN (SELECT attached_topic_id FROM threads WHERE id = NEW.lead_thread_id) IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'attached thread cannot become a topic lead');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_projects_scratch_kind_immutable_update
+BEFORE UPDATE OF project_kind ON projects
+WHEN OLD.project_kind = 'topic_scratch'
+ AND NEW.project_kind != 'topic_scratch'
+ AND EXISTS (SELECT 1 FROM topics WHERE scratch_project_id = OLD.id)
+BEGIN
+    SELECT RAISE(ABORT, 'cannot change project_kind of an active topic scratch project');
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_topics_forbid_delete_active

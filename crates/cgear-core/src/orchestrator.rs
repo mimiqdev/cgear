@@ -174,6 +174,11 @@ impl Orchestrator {
             .clone()
     }
 
+    pub fn effective_topic_scratch_root(&self) -> std::path::PathBuf {
+        self.topic_scratch_root()
+            .unwrap_or_else(|| std::env::temp_dir().join("cgear-topic-scratch"))
+    }
+
     /// Freezes provider event ingestion during graceful shutdown so late callbacks
     /// (e.g. TurnSettled/TurnFailed from exiting child processes) cannot overwrite
     /// active runs before shutdown reconciliation commits.
@@ -9809,14 +9814,21 @@ fn build_command(
                         ProjectionStore::get_project_shell(tx, &parent_thread.project_id)
                             .ok()
                             .flatten();
-                    Some(WorkspaceBinding {
-                        mode,
-                        backend: WorkspaceBackendKind::GitWorktree,
-                        root_path: project.map(|p| p.workspace_root).unwrap_or_default(),
-                        branch: None,
-                        base_commit: None,
-                        repositories: Vec::new(),
-                    })
+                    if project
+                        .as_ref()
+                        .is_some_and(|p| p.project_kind == ProjectKind::TopicScratch)
+                    {
+                        None
+                    } else {
+                        Some(WorkspaceBinding {
+                            mode,
+                            backend: WorkspaceBackendKind::GitWorktree,
+                            root_path: project.map(|p| p.workspace_root).unwrap_or_default(),
+                            branch: None,
+                            base_commit: None,
+                            repositories: Vec::new(),
+                        })
+                    }
                 }
                 None => parent_thread.workspace.clone(),
             });

@@ -1071,20 +1071,52 @@ impl ProjectionStore {
         prefix: &str,
         exclude_run_id: &RunId,
     ) -> Result<bool> {
-        let pattern = format!("{prefix}%");
-        let latest_note_ordinal: Option<i64> = query_row_cached(
-            conn,
-            "SELECT ordinal
-             FROM turn_items
-             WHERE thread_id = ?1
-               AND item_type = 'system_note'
-               AND json_extract(payload_json, '$.message') LIKE ?2
-             ORDER BY ordinal DESC
-             LIMIT 1",
-            params![thread_id.as_str(), pattern],
-            |row| row.get(0),
-        )
-        .optional()?;
+        // Use literal LIKE predicates for the two indexed hot-path prefixes so SQLite's
+        // query planner matches `idx_turn_items_special_system_note` in O(1).
+        let latest_note_ordinal: Option<i64> = if prefix == crate::orchestrator::COMPACTION_NOTE_PREFIX {
+            query_row_cached(
+                conn,
+                "SELECT ordinal
+                 FROM turn_items
+                 WHERE thread_id = ?1
+                   AND item_type = 'system_note'
+                   AND json_extract(payload_json, '$.message') LIKE 'Context compacted%'
+                 ORDER BY ordinal DESC
+                 LIMIT 1",
+                [thread_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?
+        } else if prefix == crate::orchestrator::MERGE_FORK_NOTE_PREFIX {
+            query_row_cached(
+                conn,
+                "SELECT ordinal
+                 FROM turn_items
+                 WHERE thread_id = ?1
+                   AND item_type = 'system_note'
+                   AND json_extract(payload_json, '$.message') LIKE 'Merged fork %'
+                 ORDER BY ordinal DESC
+                 LIMIT 1",
+                [thread_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?
+        } else {
+            let pattern = format!("{prefix}%");
+            query_row_cached(
+                conn,
+                "SELECT ordinal
+                 FROM turn_items
+                 WHERE thread_id = ?1
+                   AND item_type = 'system_note'
+                   AND json_extract(payload_json, '$.message') LIKE ?2
+                 ORDER BY ordinal DESC
+                 LIMIT 1",
+                params![thread_id.as_str(), pattern],
+                |row| row.get(0),
+            )
+            .optional()?
+        };
         let Some(note_ordinal) = latest_note_ordinal else {
             return Ok(false);
         };

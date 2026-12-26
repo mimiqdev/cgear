@@ -381,6 +381,21 @@ impl OrchestratorMcpService {
             ),
         };
 
+        let overlaps_scratch = {
+            let db = self
+                .orchestrator
+                .db()
+                .lock()
+                .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+            ProjectionStore::has_topic_scratch_project_overlapping_path(db.connection(), &raw_root)
+                .map_err(|e| McpToolError::internal(e.to_string()))?
+        };
+        if overlaps_scratch {
+            return Err(McpToolError::forbidden(format!(
+                "workspaceRoot `{raw_root}` belongs to a private topic scratch workspace."
+            )));
+        }
+
         let root_path = PathBuf::from(&raw_root);
         if create_if_missing && !root_path.exists() {
             std::fs::create_dir_all(&root_path).map_err(|e| {
