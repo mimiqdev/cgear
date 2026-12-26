@@ -750,6 +750,46 @@ const TOOL_SPECS: &[ToolSpec] = &[
         hidden_from_subagents: false,
         search_aliases: &["html", "render", "preview", "screenshot", "png", "visual"],
     },
+    ToolSpec {
+        name: "cgear_topic_get",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: true,
+        search_aliases: &["topic", "brief", "lead", "summary", "projects"],
+    },
+    ToolSpec {
+        name: "cgear_topic_memory_list",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: true,
+        search_aliases: &["topic", "memory", "list", "constraints", "decisions"],
+    },
+    ToolSpec {
+        name: "cgear_topic_memory_get",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: true,
+        search_aliases: &["topic", "memory", "get", "history", "slug"],
+    },
+    ToolSpec {
+        name: "cgear_topic_memory_upsert",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: true,
+        search_aliases: &["topic", "memory", "upsert", "create", "update"],
+    },
+    ToolSpec {
+        name: "cgear_topic_memory_supersede",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: true,
+        search_aliases: &["topic", "memory", "supersede", "replace", "obsolete"],
+    },
 ];
 
 fn find_tool_spec(name: &str) -> Option<&'static ToolSpec> {
@@ -775,11 +815,58 @@ impl InstanceToolStatus {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ThreadToolRole {
+    Normal,
+    TopicLead { topic_id: cgear_contracts::TopicId },
+}
+
+const TOPIC_TOOL_NAMES: &[&str] = &[
+    "cgear_topic_get",
+    "cgear_topic_memory_list",
+    "cgear_topic_memory_get",
+    "cgear_topic_memory_upsert",
+    "cgear_topic_memory_supersede",
+];
+
+/// Single-point MCP allowlist for Topic Lead coordinator sessions.
+/// Covers direct `tools/call`, `tool_call` proxy, `tools/list`, and `tool_search`.
+const TOPIC_LEAD_ALLOWED_TOOLS: &[&str] = &[
+    "orchestrator_capabilities",
+    "delegate_task",
+    "task_status",
+    "task_cancel",
+    "cgear_task_wake_policy",
+    "cgear_task_dispose",
+    "tool_search",
+    "tool_call",
+    "cgear_topic_get",
+    "cgear_topic_memory_list",
+    "cgear_topic_memory_get",
+    "cgear_topic_memory_upsert",
+    "cgear_topic_memory_supersede",
+    "cgear_thread_list",
+    "cgear_thread_read",
+    "cgear_thread_send",
+    "cgear_thread_interrupt",
+    "cgear_thread_wait",
+    "cgear_background_wait",
+    "cgear_thread_search",
+    "cgear_pending_request_list",
+    "cgear_pending_request_respond",
+    "cgear_project_list",
+    "cgear_project_read",
+    "cgear_worktree_list",
+    "cgear_worktree_status",
+    "cgear_environment_links",
+];
+
 #[derive(Debug, Clone)]
 struct ResolvedToolAccess {
     instance_id: Option<ProviderInstanceId>,
     instance_status: InstanceToolStatus,
     is_subagent: bool,
+    role: ThreadToolRole,
 }
 
 impl ResolvedToolAccess {
@@ -818,6 +905,22 @@ impl ResolvedToolAccess {
         if spec.hidden_from_subagents && self.is_subagent {
             return Some(format!(
                 "Tool `{}` is not available to delegated subagent threads.",
+                spec.name
+            ));
+        }
+        if TOPIC_TOOL_NAMES.contains(&spec.name)
+            && !matches!(self.role, ThreadToolRole::TopicLead { .. })
+        {
+            return Some(format!(
+                "Tool `{}` is only available to Topic Lead coordinator sessions.",
+                spec.name
+            ));
+        }
+        if matches!(self.role, ThreadToolRole::TopicLead { .. })
+            && !TOPIC_LEAD_ALLOWED_TOOLS.contains(&spec.name)
+        {
+            return Some(format!(
+                "Tool `{}` is blocked for Topic Lead coordinator sessions.",
                 spec.name
             ));
         }
@@ -918,6 +1021,11 @@ pub const DEFERRED_TOOL_NAMES: &[&str] = &[
     "cgear_thread_send_attachments",
     "html_preview",
     "html_render",
+    "cgear_topic_get",
+    "cgear_topic_memory_list",
+    "cgear_topic_memory_get",
+    "cgear_topic_memory_upsert",
+    "cgear_topic_memory_supersede",
 ];
 
 /// Every callable MCP tool name, eager and deferred.
@@ -1005,6 +1113,11 @@ pub const TOOL_NAMES: &[&str] = &[
     "cgear_thread_send_attachments",
     "html_preview",
     "html_render",
+    "cgear_topic_get",
+    "cgear_topic_memory_list",
+    "cgear_topic_memory_get",
+    "cgear_topic_memory_upsert",
+    "cgear_topic_memory_supersede",
 ];
 
 /// Builds the loopback endpoint injected into provider sessions.
@@ -1299,7 +1412,7 @@ impl OrchestratorMcpService {
     }
 
     fn resolve_tool_access(&self) -> Result<ResolvedToolAccess, McpToolError> {
-        let (instance_id, is_subagent) = {
+        let (instance_id, is_subagent, role) = {
             let db = self
                 .orchestrator
                 .db()
@@ -1313,10 +1426,19 @@ impl OrchestratorMcpService {
             let is_subagent = thread.as_ref().is_some_and(|t| {
                 t.lineage.relationship_to_parent == Some(ThreadRelationship::Subagent)
             });
+            let role = match ProjectionStore::get_topic_by_lead_thread_id(
+                conn,
+                &self.scope.parent_thread_id,
+            )
+            .map_err(|e| McpToolError::internal(e.to_string()))?
+            {
+                Some(topic) => ThreadToolRole::TopicLead { topic_id: topic.id },
+                None => ThreadToolRole::Normal,
+            };
             let instance_id = run
                 .map(|r| r.provider_instance_id)
                 .or_else(|| thread.map(|t| t.provider_instance_id));
-            (instance_id, is_subagent)
+            (instance_id, is_subagent, role)
         };
         let instance_status = match instance_id
             .as_ref()
@@ -1333,6 +1455,7 @@ impl OrchestratorMcpService {
             instance_id,
             instance_status,
             is_subagent,
+            role,
         })
     }
 
@@ -1367,9 +1490,13 @@ impl OrchestratorMcpService {
                     .and_then(Value::as_str)
                     .and_then(find_tool_spec)
                     .is_some_and(|spec| {
+                        let eager_for_lead = matches!(access.role, ThreadToolRole::TopicLead { .. })
+                            && (TOPIC_TOOL_NAMES.contains(&spec.name)
+                                || spec.name == "task_cancel");
                         access.is_available(spec)
                             && (mode == McpToolExposureMode::Full
-                                || spec.exposure == ToolExposure::Eager)
+                                || spec.exposure == ToolExposure::Eager
+                                || eager_for_lead)
                     })
             })
             .collect()
@@ -1423,6 +1550,11 @@ impl OrchestratorMcpService {
             "tool_call" => Err(McpToolError::invalid(
                 "Cannot invoke `tool_call` via tool_call.",
             )),
+            "cgear_topic_get" => self.cgear_topic_get(args, access),
+            "cgear_topic_memory_list" => self.cgear_topic_memory_list(args, access),
+            "cgear_topic_memory_get" => self.cgear_topic_memory_get(args, access),
+            "cgear_topic_memory_upsert" => self.cgear_topic_memory_upsert(args, access).await,
+            "cgear_topic_memory_supersede" => self.cgear_topic_memory_supersede(args, access).await,
             "cgear_thread_list" => self.thread_list(args),
             "cgear_thread_read" => self.thread_read(args).await,
             "cgear_thread_import" => self.thread_import(args).await,
@@ -4588,6 +4720,7 @@ pub fn all_tool_definitions() -> Vec<Value> {
     defs.extend(preview_tools::definitions());
     defs.extend(attachment_tools::definitions());
     defs.extend(html_tools::definitions());
+    defs.extend(topic_tools::definitions());
     defs
 }
 
@@ -5081,3 +5214,6 @@ mod secret_tools;
 
 #[path = "mcp/mcp_server_tools.rs"]
 mod mcp_server_tools;
+
+#[path = "mcp/topic_tools.rs"]
+mod topic_tools;

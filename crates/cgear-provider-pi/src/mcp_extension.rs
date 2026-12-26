@@ -11,6 +11,8 @@ pub const CGEAR_MCP_BEARER_TOKEN_ENV: &str = "CGEAR_MCP_BEARER_TOKEN";
 pub const CGEAR_EXTRA_MCP_SERVERS_ENV: &str = "CGEAR_EXTRA_MCP_SERVERS";
 pub const CGEAR_DEVELOPER_INSTRUCTIONS_ENV: &str = "CGEAR_DEVELOPER_INSTRUCTIONS";
 pub const CGEAR_RUNTIME_MODE_ENV: &str = "CGEAR_RUNTIME_MODE";
+pub const CGEAR_LEAD_MODE_ENV: &str = "CGEAR_LEAD_MODE";
+pub const CGEAR_LEAD_MODE_COORDINATOR_READ_ONLY: &str = "coordinator-read-only";
 pub const CGEAR_PI_EXTENSION_PATH_ENV: &str = "CGEAR_PI_EXTENSION_PATH";
 pub const PI_FILE_CHANGE_TOOLS: &[&str] = &["edit", "write"];
 
@@ -168,6 +170,7 @@ pub fn build_pi_rpc_launch(
     env.remove(CGEAR_MCP_BEARER_TOKEN_ENV);
     env.remove(CGEAR_EXTRA_MCP_SERVERS_ENV);
     env.remove(CGEAR_DEVELOPER_INSTRUCTIONS_ENV);
+    env.remove(CGEAR_LEAD_MODE_ENV);
     env.remove(CGEAR_PI_EXTENSION_PATH_ENV);
 
     if let Some(ext) = ext_str {
@@ -202,6 +205,7 @@ import * as NodeURL from "node:url";
 const URL_ENV = "CGEAR_MCP_URL";
 const TOKEN_ENV = "CGEAR_MCP_BEARER_TOKEN";
 const RUNTIME_MODE_ENV = "CGEAR_RUNTIME_MODE";
+const LEAD_MODE_ENV = "CGEAR_LEAD_MODE";
 const EXTENSION_PATH_ENV = "CGEAR_PI_EXTENSION_PATH";
 const EXTRA_SERVERS_ENV = "CGEAR_EXTRA_MCP_SERVERS";
 const DEVELOPER_INSTRUCTIONS_ENV = "CGEAR_DEVELOPER_INSTRUCTIONS";
@@ -369,7 +373,11 @@ function parseSseOrJson(body, contentType) {
 }
 
 function shouldRegisterTool(name) {
-  return ORCHESTRATION_TOOL_ALLOWLIST.has(name) || name.startsWith("cgear_thread_");
+  return (
+    ORCHESTRATION_TOOL_ALLOWLIST.has(name) ||
+    name.startsWith("cgear_thread_") ||
+    name.startsWith("cgear_topic_")
+  );
 }
 
 function mcpModelContent(result) {
@@ -471,10 +479,11 @@ function createMcpClient(endpoint, token, customHeaders = {}) {
 
 export default async function cgearMcpExtension(pi) {
   const readOnlyMcpTools = new Set();
+  const cgearMcpTools = new Set();
 
-  const isReadOnlyMcpTool = (name) => {
+  const isExtensionToolInSet = (name, allowedSet) => {
     const extensionPath = env(EXTENSION_PATH_ENV);
-    if (!extensionPath || !readOnlyMcpTools.has(name) || typeof pi.getAllTools !== "function") {
+    if (!extensionPath || !allowedSet.has(name) || typeof pi.getAllTools !== "function") {
       return false;
     }
     return pi
@@ -487,11 +496,34 @@ export default async function cgearMcpExtension(pi) {
       );
   };
 
+  const isReadOnlyMcpTool = (name) => isExtensionToolInSet(name, readOnlyMcpTools);
+  const isCgearMcpTool = (name) => isExtensionToolInSet(name, cgearMcpTools);
+  const isBuiltinReadOnlyTool = (name) => {
+    if (!READ_ONLY_TOOLS.has(name)) return false;
+    if (typeof pi.getAllTools !== "function") return false;
+    const matches = pi.getAllTools().filter((tool) => tool.name === name);
+    if (matches.length === 0) return true;
+    return matches.every(
+      (tool) =>
+        !tool.sourceInfo ||
+        tool.sourceInfo.source === "builtin" ||
+        (tool.sourceInfo.source === undefined && typeof tool.sourceInfo.path !== "string"),
+    );
+  };
+
   pi.on("tool_call", async (event, ctx) => {
+    const { toolName, input } = event;
+    if (env(LEAD_MODE_ENV) === "coordinator-read-only") {
+      if (isBuiltinReadOnlyTool(toolName) || isCgearMcpTool(toolName)) return;
+      return {
+        block: true,
+        reason: `${toolName} is blocked: Topic Lead is restricted to read-only coordination mode.`,
+      };
+    }
+
     const mode = runtimeMode();
     if (mode === "full-access" || mode === "auto") return;
 
-    const { toolName, input } = event;
     if (READ_ONLY_TOOLS.has(toolName) || isReadOnlyMcpTool(toolName)) return;
 
     if (
@@ -520,6 +552,9 @@ export default async function cgearMcpExtension(pi) {
       if (!registeredName) continue;
       if (tool.annotations?.readOnlyHint === true) {
         readOnlyMcpTools.add(registeredName);
+      }
+      if (source.isBuiltin === true) {
+        cgearMcpTools.add(registeredName);
       }
       const schema = tool.inputSchema ?? { type: "object", properties: {} };
       pi.registerTool({
@@ -566,18 +601,22 @@ export default async function cgearMcpExtension(pi) {
     sources.push({
       client: createMcpClient(endpoint, token),
       server: "t3-code",
+      isBuiltin: true,
       filter: shouldRegisterTool,
       nameFor: (toolName) => `mcp__t3-code__${toolName}`,
     });
   }
-  for (const extra of parseExtraMcpServers()) {
-    const serverKey = extra.name;
-    sources.push({
-      client: createMcpClient(extra.url, undefined, extra.headers),
-      server: extra.label,
-      filter: null,
-      nameFor: (toolName) => `mcp__${serverKey}__${sanitizeName(toolName, "tool")}`,
-    });
+  if (env(LEAD_MODE_ENV) !== "coordinator-read-only") {
+    for (const extra of parseExtraMcpServers()) {
+      const serverKey = extra.name;
+      sources.push({
+        client: createMcpClient(extra.url, undefined, extra.headers),
+        server: extra.label,
+        isBuiltin: false,
+        filter: null,
+        nameFor: (toolName) => `mcp__${serverKey}__${sanitizeName(toolName, "tool")}`,
+      });
+    }
   }
   if (sources.length === 0) return;
 

@@ -7,9 +7,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use cgear_contracts::adapter::{
-    ProviderAdapter, ProviderAdapterError, ProviderEvent, ProviderInterruptTurnInput,
-    ProviderOpenSessionInput, ProviderRespondRequestInput, ProviderStartTurnInput,
-    ProviderSteerTurnInput,
+    LeadGatingPolicy, ProviderAdapter, ProviderAdapterError, ProviderEvent,
+    ProviderInterruptTurnInput, ProviderOpenSessionInput, ProviderOpenSessionOutput,
+    ProviderRespondRequestInput, ProviderStartTurnInput, ProviderSteerTurnInput,
+    SessionOpenDisposition,
 };
 use cgear_contracts::ids::{
     IsoDateTime, ProviderInstanceId, RequestId, RunId, SessionId, ThreadId, TurnItemId,
@@ -821,6 +822,7 @@ struct SessionState {
     thread_id: ThreadId,
     native_session_id: String,
     runtime_mode: RuntimeMode,
+    lead_gating: Option<LeadGatingPolicy>,
     available_modes: Vec<String>,
     current_mode: Option<String>,
     config_options: Vec<Value>,
@@ -1503,7 +1505,8 @@ impl ProviderAdapter for AntigravityProviderAdapter {
         &self,
         input: ProviderOpenSessionInput,
         events: mpsc::UnboundedSender<ProviderEvent>,
-    ) -> Result<String, ProviderAdapterError> {
+    ) -> Result<ProviderOpenSessionOutput, ProviderAdapterError> {
+        let is_lead = input.runtime_policy.lead_gating == Some(LeadGatingPolicy::CoordinatorReadOnly);
         let merged_env = self.merged_env(&input.runtime_policy.env);
         let cwd_str = input
             .runtime_policy
@@ -1542,6 +1545,10 @@ impl ProviderAdapter for AntigravityProviderAdapter {
             }
         };
         let prompt_capabilities = AcpPromptCapabilities::from_initialize(&init_response);
+        let supports_system_prompt_append = init_response
+            .pointer("/agentCapabilities/_meta/antigravity/systemPrompt/append")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let steers_with_prompt = match extract_initialize_version(&init_response) {
             Some(version) => {
                 self.record_detected_version(&version);
@@ -1553,44 +1560,65 @@ impl ProviderAdapter for AntigravityProviderAdapter {
                 .is_some_and(antigravity_steers_with_prompt),
         };
 
-        let mcp_servers = build_mcp_servers(&merged_env, &input.extra_mcp_servers);
+        let mcp_servers = if is_lead {
+            build_builtin_mcp_servers(&merged_env)
+        } else {
+            build_mcp_servers(&merged_env, &input.extra_mcp_servers)
+        };
+        let trimmed_instructions = input
+            .developer_instructions
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let native_system_prompt_meta = if supports_system_prompt_append {
+            trimmed_instructions.map(|instructions| {
+                json!({
+                    "antigravity": {
+                        "systemPrompt": {
+                            "append": instructions
+                        }
+                    }
+                })
+            })
+        } else {
+            None
+        };
 
-        let (native_session_id, session_response, is_fresh_session) = if let Some(requested_id) =
+        let (native_session_id, session_response, disposition) = if let Some(requested_id) =
             input.native_thread_id.as_deref().filter(|s| !s.trim().is_empty())
         {
+            let mut load_params = json!({
+                "sessionId": requested_id,
+                "cwd": cwd_str,
+                "mcpServers": mcp_servers,
+            });
+            if let Some(meta) = &native_system_prompt_meta {
+                load_params["_meta"] = meta.clone();
+            }
             match conn
-                .request_with_timeout(
-                    "session/load",
-                    json!({
-                        "sessionId": requested_id,
-                        "cwd": cwd_str,
-                        "mcpServers": mcp_servers,
-                    }),
-                    self.config.request_timeout,
-                )
+                .request_with_timeout("session/load", load_params, self.config.request_timeout)
                 .await
             {
                 Ok(resp) => {
                     let sid = json_str(&resp, "sessionId")
                         .unwrap_or(requested_id)
                         .to_owned();
-                    (sid, resp, false)
+                    (sid, resp, SessionOpenDisposition::Resumed)
                 }
-                Err(err) => {
+                Err(AcpRpcError::Remote { code: Some(-32002), .. }) => {
                     debug!(
                         session_id = requested_id,
-                        error = %err,
-                        "session/load failed; falling back to session/new"
+                        "session/load returned -32002 (session not found); falling back to session/new"
                     );
+                    let mut new_params = json!({
+                        "cwd": cwd_str,
+                        "mcpServers": mcp_servers,
+                    });
+                    if let Some(meta) = &native_system_prompt_meta {
+                        new_params["_meta"] = meta.clone();
+                    }
                     match conn
-                        .request_with_timeout(
-                            "session/new",
-                            json!({
-                                "cwd": cwd_str,
-                                "mcpServers": mcp_servers,
-                            }),
-                            self.config.request_timeout,
-                        )
+                        .request_with_timeout("session/new", new_params, self.config.request_timeout)
                         .await
                     {
                         Ok(resp) => {
@@ -1602,7 +1630,7 @@ impl ProviderAdapter for AntigravityProviderAdapter {
                                 },
                             );
                             match sid {
-                                Ok(sid) => (sid, resp, true),
+                                Ok(sid) => (sid, resp, SessionOpenDisposition::Created),
                                 Err(e) => {
                                     conn.terminate().await;
                                     return Err(e);
@@ -1617,17 +1645,23 @@ impl ProviderAdapter for AntigravityProviderAdapter {
                         }
                     }
                 }
+                Err(err) => {
+                    conn.terminate().await;
+                    return Err(ProviderAdapterError::SessionOpenFailed(format!(
+                        "session/load failed: {err}"
+                    )));
+                }
             }
         } else {
+            let mut new_params = json!({
+                "cwd": cwd_str,
+                "mcpServers": mcp_servers,
+            });
+            if let Some(meta) = &native_system_prompt_meta {
+                new_params["_meta"] = meta.clone();
+            }
             match conn
-                .request_with_timeout(
-                    "session/new",
-                    json!({
-                        "cwd": cwd_str,
-                        "mcpServers": mcp_servers,
-                    }),
-                    self.config.request_timeout,
-                )
+                .request_with_timeout("session/new", new_params, self.config.request_timeout)
                 .await
             {
                 Ok(resp) => {
@@ -1639,7 +1673,7 @@ impl ProviderAdapter for AntigravityProviderAdapter {
                             )
                         });
                     match sid {
-                        Ok(sid) => (sid, resp, true),
+                        Ok(sid) => (sid, resp, SessionOpenDisposition::Created),
                         Err(e) => {
                             conn.terminate().await;
                             return Err(e);
@@ -1666,16 +1700,13 @@ impl ProviderAdapter for AntigravityProviderAdapter {
             .cloned()
             .unwrap_or_default();
 
-        let pending_developer_instructions = if is_fresh_session {
-            input
-                .developer_instructions
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-        } else {
-            None
-        };
+        let pending_developer_instructions =
+            if disposition == SessionOpenDisposition::Created && native_system_prompt_meta.is_none()
+            {
+                trimmed_instructions.map(ToOwned::to_owned)
+            } else {
+                None
+            };
 
         let (flush_tx, flush_rx) = mpsc::unbounded_channel();
         let state = Arc::new(Mutex::new(SessionState {
@@ -1683,6 +1714,7 @@ impl ProviderAdapter for AntigravityProviderAdapter {
             thread_id: input.thread_id.clone(),
             native_session_id: native_session_id.clone(),
             runtime_mode: input.runtime_policy.runtime_mode,
+            lead_gating: input.runtime_policy.lead_gating,
             available_modes,
             current_mode,
             config_options,
@@ -1725,7 +1757,10 @@ impl ProviderAdapter for AntigravityProviderAdapter {
             prev.conn.terminate().await;
         }
 
-        Ok(native_session_id)
+        Ok(ProviderOpenSessionOutput {
+            native_thread_id: native_session_id,
+            disposition,
+        })
     }
 
     async fn start_turn(&self, input: ProviderStartTurnInput) -> Result<(), ProviderAdapterError> {
@@ -2097,17 +2132,17 @@ async fn handle_permission_request(
         .to_owned();
     let is_user_input = is_antigravity_user_input_request(&tool_call_id);
 
-    let (runtime_mode, active_ids) = {
+    let (runtime_mode, lead_gating, active_ids) = {
         let st = handle.state.lock().await;
         let ids = st
             .active_turn
             .as_ref()
             .map(|t| (t.thread_id.clone(), t.run_id.clone()));
-        (st.runtime_mode, ids)
+        (st.runtime_mode, st.lead_gating, ids)
     };
 
     if !is_user_input {
-        match antigravity_permission_disposition(runtime_mode, params) {
+        match antigravity_permission_disposition(runtime_mode, lead_gating, params) {
             PermissionDisposition::Allow => {
                 if let Some(opt_id) = option_id_for_kind(&options, "allow_once")
                     .or_else(|| option_id_for_kind(&options, "allow_always"))

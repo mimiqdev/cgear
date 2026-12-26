@@ -2,13 +2,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use cgear_contracts::adapter::{
-    ProviderAdapter, ProviderAdapterError, ProviderEvent, ProviderInterruptTurnInput,
-    ProviderOpenSessionInput, ProviderRespondRequestInput, ProviderStartTurnInput,
-    ProviderSteerTurnInput,
+    LeadGatingPolicy, ProviderAdapter, ProviderAdapterError, ProviderEvent,
+    ProviderInterruptTurnInput, ProviderOpenSessionInput, ProviderOpenSessionOutput,
+    ProviderRespondRequestInput, ProviderStartTurnInput, ProviderSteerTurnInput,
+    SessionOpenDisposition,
 };
 use cgear_contracts::ids::{
     IsoDateTime, ProviderInstanceId, RequestId, RunId, SessionId, ThreadId, TurnItemId,
@@ -22,11 +24,12 @@ use cgear_contracts::provider::{
     ProviderStatus,
 };
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc};
 use tracing::debug;
 
 use crate::mcp_extension::{
-    CGEAR_DEVELOPER_INSTRUCTIONS_ENV, CGEAR_EXTRA_MCP_SERVERS_ENV, PI_FILE_CHANGE_TOOLS, PiMcpConfig,
+    CGEAR_DEVELOPER_INSTRUCTIONS_ENV, CGEAR_EXTRA_MCP_SERVERS_ENV,
+    CGEAR_LEAD_MODE_COORDINATOR_READ_ONLY, CGEAR_LEAD_MODE_ENV, PI_FILE_CHANGE_TOOLS, PiMcpConfig,
     build_pi_rpc_launch, default_extension_cache_dir, extra_http_mcp_servers_json,
     materialize_mcp_extension,
 };
@@ -461,6 +464,28 @@ fn session_files_match(cwd: Option<&str>, requested: &str, actual: &str) -> bool
     }
 }
 
+/// Reads the persisted `sessionId` from the first JSONL header line of an existing Pi session
+/// file before spawning Pi, so we can distinguish true resume from a missing file that Pi
+/// silently recreates with a brand-new `sessionId`.
+fn read_persisted_pi_session_id(path: &str) -> Option<String> {
+    use std::io::BufRead as _;
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut first_line = String::new();
+    let n = reader.read_line(&mut first_line).ok()?;
+    if n == 0 {
+        return None;
+    }
+    let header: Value = serde_json::from_str(first_line.trim()).ok()?;
+    header
+        .get("id")
+        .or_else(|| header.get("sessionId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LateTerminalExpectation {
     ExpectNone,
@@ -494,6 +519,8 @@ struct PiSessionHandle {
     conn: Arc<PiRpcConnection>,
     state: Arc<Mutex<SessionState>>,
     events: mpsc::UnboundedSender<ProviderEvent>,
+    compacting: Arc<AtomicBool>,
+    compaction_notify: Arc<Notify>,
 }
 
 impl PiSessionHandle {
@@ -657,7 +684,7 @@ impl PiProviderAdapter {
         &self,
         input: ProviderOpenSessionInput,
         events: mpsc::UnboundedSender<ProviderEvent>,
-    ) -> Result<String, ProviderAdapterError> {
+    ) -> Result<ProviderOpenSessionOutput, ProviderAdapterError> {
         self.open_session(input, events).await
     }
 
@@ -854,7 +881,8 @@ impl ProviderAdapter for PiProviderAdapter {
         &self,
         input: ProviderOpenSessionInput,
         events: mpsc::UnboundedSender<ProviderEvent>,
-    ) -> Result<String, ProviderAdapterError> {
+    ) -> Result<ProviderOpenSessionOutput, ProviderAdapterError> {
+        let is_lead = input.runtime_policy.lead_gating == Some(LeadGatingPolicy::CoordinatorReadOnly);
         let cwd = input.runtime_policy.cwd.as_deref();
         if self.sessions.lock().await.contains_key(&input.session_id) {
             return Err(ProviderAdapterError::SessionOpenFailed(format!(
@@ -874,6 +902,9 @@ impl ProviderAdapter for PiProviderAdapter {
             }
             None => None,
         };
+        let pre_existing_session_id = requested_resume
+            .as_deref()
+            .and_then(read_persisted_pi_session_id);
 
         let mut base_env = self.config.env.clone();
         for (k, v) in &input.runtime_policy.env {
@@ -886,14 +917,19 @@ impl ProviderAdapter for PiProviderAdapter {
             .clone()
             .or_else(|| PiMcpConfig::from_env_map(&input.runtime_policy.env));
 
-        let extra_mcp_env = extra_http_mcp_servers_json(&input.extra_mcp_servers);
+        let extra_mcp_env = if is_lead {
+            None
+        } else {
+            extra_http_mcp_servers_json(&input.extra_mcp_servers)
+        };
         let developer_instructions_env = input
             .developer_instructions
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
-        let extension_path = if mcp.is_some()
+        let extension_path = if is_lead
+            || mcp.is_some()
             || extra_mcp_env.is_some()
             || developer_instructions_env.is_some()
             || input.runtime_policy.runtime_mode != cgear_contracts::permissions::RuntimeMode::FullAccess
@@ -918,6 +954,19 @@ impl ProviderAdapter for PiProviderAdapter {
             mcp.as_ref(),
             input.runtime_policy.runtime_mode,
         );
+        if is_lead {
+            if !launch
+                .args
+                .iter()
+                .any(|a| a == "--no-extensions" || a == "-ne")
+            {
+                launch.args.insert(2, "--no-extensions".to_owned());
+            }
+            launch.env.insert(
+                CGEAR_LEAD_MODE_ENV.to_owned(),
+                CGEAR_LEAD_MODE_COORDINATOR_READ_ONLY.to_owned(),
+            );
+        }
         if let Some(extra_mcp) = extra_mcp_env {
             launch
                 .env
@@ -1003,6 +1052,8 @@ impl ProviderAdapter for PiProviderAdapter {
             conn: Arc::clone(&conn),
             state: Arc::clone(&session_state),
             events,
+            compacting: Arc::new(AtomicBool::new(false)),
+            compaction_notify: Arc::new(Notify::new()),
         });
 
         {
@@ -1018,17 +1069,44 @@ impl ProviderAdapter for PiProviderAdapter {
             sessions.insert(input.session_id, Arc::clone(&handle));
         }
 
+        let reported_session_id = pi_record_str(&state_data, "sessionId").map(ToOwned::to_owned);
+        let disposition = match (&requested_resume, &pre_existing_session_id, &reported_session_id) {
+            (None, _, _) => SessionOpenDisposition::Created,
+            (Some(_), Some(expected_id), Some(actual_id)) if expected_id == actual_id => {
+                SessionOpenDisposition::Resumed
+            }
+            (Some(_), _, _) => SessionOpenDisposition::Unconfirmed,
+        };
+
         let pump_handle = Arc::clone(&handle);
         let sessions_ref = Arc::clone(&self.sessions);
         tokio::spawn(async move {
             run_event_pump(pump_handle, events_rx, sessions_ref).await;
         });
 
-        Ok(native_thread_id)
+        Ok(ProviderOpenSessionOutput {
+            native_thread_id,
+            disposition,
+        })
     }
 
     async fn start_turn(&self, input: ProviderStartTurnInput) -> Result<(), ProviderAdapterError> {
         let handle = self.get_session(&input.session_id).await?;
+
+        // If Pi is finishing a post-turn threshold auto-compaction, wait for `compaction_end`
+        // before sending the next prompt so Pi does not reject with "Agent is already processing.".
+        if handle.compacting.load(Ordering::SeqCst) {
+            let notified = handle.compaction_notify.notified();
+            if handle.compacting.load(Ordering::SeqCst)
+                && tokio::time::timeout(self.config.request_timeout, notified)
+                    .await
+                    .is_err()
+            {
+                return Err(ProviderAdapterError::TurnStartFailed(
+                    "timed out waiting for Pi auto-compaction to finish".to_owned(),
+                ));
+            }
+        }
 
         {
             let st = handle.state.lock().await;
@@ -1560,6 +1638,34 @@ async fn handle_rpc_record(handle: &PiSessionHandle, record: Value) {
         }
         "extension_ui_request" => {
             handle_extension_ui_request(handle, &record).await;
+        }
+        "compaction_start" | "auto_compaction_start" => {
+            handle.compacting.store(true, Ordering::SeqCst);
+        }
+        "compaction_end" | "auto_compaction_end" => {
+            handle.compacting.store(false, Ordering::SeqCst);
+            handle.compaction_notify.notify_waiters();
+            if pi_record_bool(&record, "aborted") == Some(true) {
+                return;
+            }
+            let (session_id, thread_id, run_id) = {
+                let st = handle.state.lock().await;
+                (
+                    st.session_id.clone(),
+                    st.thread_id.clone(),
+                    st.active_turn.as_ref().map(|t| t.run_id.clone()),
+                )
+            };
+            let reason = pi_record_str(&record, "reason")
+                .or_else(|| pi_record_str(&record, "type"))
+                .map(ToOwned::to_owned);
+            let _ = handle.events.send(ProviderEvent::ContextCompacted {
+                session_id,
+                thread_id,
+                run_id,
+                reason,
+                compacted_at: IsoDateTime::now(),
+            });
         }
         "auto_retry_start" => {
             debug!(

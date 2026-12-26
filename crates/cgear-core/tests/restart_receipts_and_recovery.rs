@@ -98,6 +98,7 @@ fn make_capabilities(can_resume_after_restart: bool) -> ProviderCapabilities {
             supports_structured_questions: true,
         },
         runtime_policy_enforcement: RuntimePolicyEnforcement::ClientBoundary,
+            lead_enforcement: Default::default(),
     }
 }
 
@@ -221,11 +222,9 @@ impl ProviderAdapter for RecordingAdapter {
         Ok(vec![])
     }
 
-    async fn open_session(
-        &self,
-        input: ProviderOpenSessionInput,
+    async fn open_session(&self, input: ProviderOpenSessionInput,
         events: UnboundedSender<ProviderEvent>,
-    ) -> Result<String, ProviderAdapterError> {
+    ) -> Result<cgear_contracts::ProviderOpenSessionOutput, ProviderAdapterError> {
         self.senders
             .lock()
             .unwrap()
@@ -248,7 +247,7 @@ impl ProviderAdapter for RecordingAdapter {
             native_id
         };
         self.notify.notify_waiters();
-        Ok(returned_native_id)
+        Ok(cgear_contracts::ProviderOpenSessionOutput::created(returned_native_id))
     }
 
     async fn start_turn(&self, input: ProviderStartTurnInput) -> Result<(), ProviderAdapterError> {

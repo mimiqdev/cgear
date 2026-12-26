@@ -441,6 +441,7 @@ fn base_policy(mode: RuntimeMode) -> ProviderRuntimePolicy {
         cwd: Some("/tmp".to_owned()),
         max_runtime_mode: None,
         env: BTreeMap::new(),
+            lead_gating: None,
     }
 }
 
@@ -564,7 +565,7 @@ async fn open_session_streams_text_reasoning_tools_and_passes_mcp_args() {
         )
         .await
         .expect("open_session");
-    assert_eq!(native_thread_id, "codex-thread-1");
+    assert_eq!(native_thread_id.native_thread_id, "codex-thread-1");
 
     // Verify MCP override args were passed to codex app-server.
     let logged = fs::read_to_string(&args_log).expect("read args log");

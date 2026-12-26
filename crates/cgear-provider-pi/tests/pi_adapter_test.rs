@@ -453,6 +453,7 @@ async fn adapter_streams_text_tools_and_settles() {
                     cwd: Some(dir.path().to_string_lossy().into_owned()),
                     max_runtime_mode: None,
                     env: BTreeMap::new(),
+            lead_gating: None,
                 },
                 native_thread_id: None,
                 extra_mcp_servers: Vec::new(),
@@ -462,7 +463,7 @@ async fn adapter_streams_text_tools_and_settles() {
         )
         .await
         .expect("open session");
-    assert_eq!(native_id, "/tmp/pi-sess-1.jsonl");
+    assert_eq!(native_id.native_thread_id, "/tmp/pi-sess-1.jsonl");
 
     adapter
         .start_turn(ProviderStartTurnInput {
@@ -483,6 +484,7 @@ async fn adapter_streams_text_tools_and_settles() {
                 cwd: None,
                 max_runtime_mode: None,
                 env: BTreeMap::new(),
+            lead_gating: None,
             },
             message: ProviderTurnMessage {
                 text: "STREAM_WITH_TOOL".to_owned(),
@@ -585,6 +587,7 @@ async fn adapter_passes_attachments_to_prompt_payload() {
                     cwd: None,
                     max_runtime_mode: None,
                     env: BTreeMap::new(),
+            lead_gating: None,
                 },
                 native_thread_id: None,
                 extra_mcp_servers: Vec::new(),
@@ -611,6 +614,7 @@ async fn adapter_passes_attachments_to_prompt_payload() {
                 cwd: None,
                 max_runtime_mode: None,
                 env: BTreeMap::new(),
+            lead_gating: None,
             },
             message: ProviderTurnMessage {
                 text: "ATTACHMENTS".to_owned(),
@@ -711,6 +715,7 @@ async fn rejects_unhydrated_inline_doc_missing_and_oversized_attachments() {
                     cwd: None,
                     max_runtime_mode: None,
                     env: BTreeMap::new(),
+            lead_gating: None,
                 },
                 native_thread_id: None,
                 extra_mcp_servers: Vec::new(),
@@ -785,6 +790,7 @@ async fn rejects_unhydrated_inline_doc_missing_and_oversized_attachments() {
                     cwd: None,
                     max_runtime_mode: None,
                     env: BTreeMap::new(),
+            lead_gating: None,
                 },
                 message: ProviderTurnMessage {
                     text: "check".to_owned(),
@@ -819,6 +825,7 @@ async fn rejects_unhydrated_inline_doc_missing_and_oversized_attachments() {
                 cwd: None,
                 max_runtime_mode: None,
                 env: BTreeMap::new(),
+            lead_gating: None,
             },
             message: ProviderTurnMessage {
                 text: "ATTACHMENTS".to_owned(),
@@ -915,6 +922,7 @@ async fn adapter_injects_extra_mcp_env_and_emits_token_usage() {
                     cwd: Some(dir.path().to_string_lossy().into_owned()),
                     max_runtime_mode: None,
                     env: BTreeMap::new(),
+            lead_gating: None,
                 },
                 native_thread_id: None,
                 extra_mcp_servers,
@@ -962,6 +970,7 @@ async fn adapter_injects_extra_mcp_env_and_emits_token_usage() {
                 cwd: None,
                 max_runtime_mode: None,
                 env: BTreeMap::new(),
+            lead_gating: None,
             },
             message: ProviderTurnMessage {
                 text: "TOKEN_USAGE".to_owned(),
@@ -1026,6 +1035,7 @@ async fn adapter_forwards_extension_ui_request_and_response() {
                     cwd: None,
                     max_runtime_mode: None,
                     env: BTreeMap::new(),
+            lead_gating: None,
                 },
                 native_thread_id: None,
                 extra_mcp_servers: Vec::new(),
@@ -1052,6 +1062,7 @@ async fn adapter_forwards_extension_ui_request_and_response() {
                 cwd: None,
                 max_runtime_mode: None,
                 env: BTreeMap::new(),
+            lead_gating: None,
             },
             message: ProviderTurnMessage {
                 text: "ASK_APPROVAL".to_owned(),
@@ -1137,6 +1148,7 @@ async fn adapter_stop_turn_aborts_and_settles_open_tools() {
                     cwd: None,
                     max_runtime_mode: None,
                     env: BTreeMap::new(),
+            lead_gating: None,
                 },
                 native_thread_id: None,
                 extra_mcp_servers: Vec::new(),
@@ -1163,6 +1175,7 @@ async fn adapter_stop_turn_aborts_and_settles_open_tools() {
                 cwd: None,
                 max_runtime_mode: None,
                 env: BTreeMap::new(),
+            lead_gating: None,
             },
             message: ProviderTurnMessage {
                 text: "HANG_WITH_OPEN_TOOL".to_owned(),
@@ -1274,6 +1287,7 @@ rl.on('line', (line) => {{
                     cwd: Some(dir.path().to_string_lossy().into_owned()),
                     max_runtime_mode: None,
                     env: BTreeMap::new(),
+            lead_gating: None,
                 },
                 native_thread_id: None,
                 extra_mcp_servers: Vec::new(),

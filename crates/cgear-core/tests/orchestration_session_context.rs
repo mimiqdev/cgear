@@ -203,6 +203,7 @@ impl ProviderAdapter for RecordingAdapter {
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
             runtime_policy_enforcement: RuntimePolicyEnforcement::Native,
+            lead_enforcement: Default::default(),
             sessions: ProviderSessionCapabilities {
                 supports_model_switch_in_session: true,
                 supports_runtime_mode_switch_in_session: false,
@@ -244,11 +245,9 @@ impl ProviderAdapter for RecordingAdapter {
         }])
     }
 
-    async fn open_session(
-        &self,
-        input: ProviderOpenSessionInput,
+    async fn open_session(&self, input: ProviderOpenSessionInput,
         events: UnboundedSender<ProviderEvent>,
-    ) -> Result<String, ProviderAdapterError> {
+    ) -> Result<cgear_contracts::ProviderOpenSessionOutput, ProviderAdapterError> {
         let mut st = self.state.lock().expect("lock");
         let native = input
             .native_thread_id
@@ -256,7 +255,7 @@ impl ProviderAdapter for RecordingAdapter {
             .unwrap_or_else(|| format!("{}-{}", self.native_id_prefix, st.opened_sessions.len() + 1));
         st.senders.insert(input.session_id.clone(), events);
         st.opened_sessions.push(input);
-        Ok(native)
+        Ok(cgear_contracts::ProviderOpenSessionOutput::created(native))
     }
 
     async fn start_turn(&self, input: ProviderStartTurnInput) -> Result<(), ProviderAdapterError> {
@@ -587,6 +586,7 @@ async fn session_manager_recycles_on_runtime_mode_or_cwd_change() {
             cwd: Some(cwd.to_owned()),
             max_runtime_mode: None,
             env: Default::default(),
+            lead_gating: None,
         },
         native_thread_id: native.map(ToOwned::to_owned),
         extra_mcp_servers: Vec::new(),

@@ -84,6 +84,8 @@ export interface ProviderApprovalCapabilities {
   supportsStructuredQuestions: boolean;
 }
 
+export type LeadEnforcementLevel = "enforced" | "advisory" | "unsupported";
+
 export interface ProviderCapabilities {
   sessions: ProviderSessionCapabilities;
   turns: ProviderTurnCapabilities;
@@ -91,6 +93,7 @@ export interface ProviderCapabilities {
   tools: ProviderToolCapabilities;
   approvals: ProviderApprovalCapabilities;
   runtimePolicyEnforcement: RuntimePolicyEnforcement;
+  leadEnforcement?: LeadEnforcementLevel;
 }
 
 export type ProviderOptionValue = string | boolean;
@@ -2495,12 +2498,22 @@ export type WsServerFrame =
 
 // --- adapter inputs ---
 
+export type LeadGatingPolicy = "coordinator-read-only";
+
+export type SessionOpenDisposition = "resumed" | "created" | "unconfirmed";
+
+export interface ProviderOpenSessionOutput {
+  nativeThreadId: string;
+  disposition: SessionOpenDisposition;
+}
+
 export interface ProviderRuntimePolicy {
   runtimeMode: RuntimeMode;
   interactionMode: InteractionMode;
   cwd: string | null;
   maxRuntimeMode?: RuntimeMode;
   env: Record<string, string>;
+  leadGating?: LeadGatingPolicy;
 }
 
 export interface ProviderOpenSessionInput {
@@ -2598,6 +2611,14 @@ export type ProviderEvent =
       code?: string;
       retryable: boolean;
       failedAt: IsoDateTime;
+    }
+  | {
+      type: "contextCompacted";
+      sessionId: SessionId;
+      threadId: ThreadId;
+      runId?: RunId;
+      reason?: string;
+      compactedAt: IsoDateTime;
     }
   | {
       type: "sessionClosed";

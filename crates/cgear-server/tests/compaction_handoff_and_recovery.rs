@@ -60,6 +60,7 @@ fn capabilities() -> ProviderCapabilities {
             supports_structured_questions: false,
         },
         runtime_policy_enforcement: RuntimePolicyEnforcement::ClientBoundary,
+            lead_enforcement: Default::default(),
     }
 }
 
@@ -122,11 +123,9 @@ impl ProviderAdapter for RecordingAdapter {
         }])
     }
 
-    async fn open_session(
-        &self,
-        input: ProviderOpenSessionInput,
+    async fn open_session(&self, input: ProviderOpenSessionInput,
         event_tx: mpsc::UnboundedSender<ProviderEvent>,
-    ) -> Result<String, ProviderAdapterError> {
+    ) -> Result<cgear_contracts::ProviderOpenSessionOutput, ProviderAdapterError> {
         let sid = input.session_id.clone();
         let count = {
             let mut opened = self.opened.lock().expect("opened lock");
@@ -134,7 +133,7 @@ impl ProviderAdapter for RecordingAdapter {
             opened.len()
         };
         self.senders.lock().expect("senders lock").insert(sid, event_tx);
-        Ok(format!("native-{}-{count}", self.instance_id))
+        Ok(cgear_contracts::ProviderOpenSessionOutput::created(format!("native-{}-{count}", self.instance_id)))
     }
 
     async fn start_turn(&self, input: ProviderStartTurnInput) -> Result<(), ProviderAdapterError> {

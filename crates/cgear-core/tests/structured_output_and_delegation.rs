@@ -193,6 +193,7 @@ impl ProviderAdapter for RecordingAdapter {
                 supports_structured_questions: false,
             },
             runtime_policy_enforcement: RuntimePolicyEnforcement::ClientBoundary,
+            lead_enforcement: Default::default(),
         }
     }
 
@@ -207,13 +208,11 @@ impl ProviderAdapter for RecordingAdapter {
         }])
     }
 
-    async fn open_session(
-        &self,
-        _input: ProviderOpenSessionInput,
+    async fn open_session(&self, _input: ProviderOpenSessionInput,
         events: tokio::sync::mpsc::UnboundedSender<ProviderEvent>,
-    ) -> Result<String, ProviderAdapterError> {
+    ) -> Result<cgear_contracts::ProviderOpenSessionOutput, ProviderAdapterError> {
         self.state.lock().expect("state").events_tx = Some(events);
-        Ok("native-recording".to_owned())
+        Ok(cgear_contracts::ProviderOpenSessionOutput::created("native-recording".to_owned()))
     }
 
     async fn start_turn(&self, input: ProviderStartTurnInput) -> Result<(), ProviderAdapterError> {

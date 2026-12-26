@@ -97,6 +97,9 @@ impl ClaudeAdapter {
     }
     fn launch(&self, session: &Session, input: &ProviderStartTurnInput) -> Result<Child, Error> {
         let mut cmd = self.command();
+        let is_lead = session.open.runtime_policy.lead_gating
+            == Some(LeadGatingPolicy::CoordinatorReadOnly)
+            || input.runtime_policy.lead_gating == Some(LeadGatingPolicy::CoordinatorReadOnly);
         let mut policy = input.runtime_policy.clone();
         let opened = &session.open.runtime_policy;
         policy.runtime_mode = narrow_runtime_mode(policy.runtime_mode, opened.runtime_mode);
@@ -105,6 +108,10 @@ impl ClaudeAdapter {
         }
         if opened.interaction_mode == InteractionMode::Plan {
             policy.interaction_mode = InteractionMode::Plan;
+        }
+        if is_lead {
+            policy.runtime_mode = RuntimeMode::ApprovalRequired;
+            cmd.args(["--tools", "Read,Grep,Glob"]);
         }
         cmd.args(["--permission-mode", permission(&policy)])
             .arg(if session.resume {
@@ -179,6 +186,7 @@ impl ProviderAdapter for ClaudeAdapter {
                 supports_structured_questions: true,
             },
             runtime_policy_enforcement: RuntimePolicyEnforcement::Native,
+            lead_enforcement: LeadEnforcementLevel::Enforced,
         }
     }
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>, Error> {
@@ -188,7 +196,7 @@ impl ProviderAdapter for ClaudeAdapter {
         &self,
         input: ProviderOpenSessionInput,
         events: Events,
-    ) -> Result<String, Error> {
+    ) -> Result<ProviderOpenSessionOutput, Error> {
         let mut sessions = self.sessions.lock().await;
         if input.model_selection.instance_id != self.instance
             || sessions.contains_key(&input.session_id)
@@ -214,7 +222,8 @@ impl ProviderAdapter for ClaudeAdapter {
                 active: None,
             },
         );
-        Ok(native)
+        // Claude defers `--resume` until `start_turn`, so open_session cannot confirm resume.
+        Ok(ProviderOpenSessionOutput::unconfirmed(native))
     }
     async fn start_turn(&self, input: ProviderStartTurnInput) -> Result<(), Error> {
         let (input, body) = if input.attachments.is_empty() {
@@ -241,7 +250,14 @@ impl ProviderAdapter for ClaudeAdapter {
                 "Busy or mismatched Claude session".into(),
             ));
         }
-        let servers = mcp::servers(&input.runtime_policy, &s.open.extra_mcp_servers)?;
+        let is_lead = s.open.runtime_policy.lead_gating
+            == Some(LeadGatingPolicy::CoordinatorReadOnly)
+            || input.runtime_policy.lead_gating == Some(LeadGatingPolicy::CoordinatorReadOnly);
+        let mut mcp_policy = input.runtime_policy.clone();
+        if is_lead {
+            mcp_policy.lead_gating = Some(LeadGatingPolicy::CoordinatorReadOnly);
+        }
+        let servers = mcp::servers(&mcp_policy, &s.open.extra_mcp_servers)?;
         let mut child = self.launch(s, &input)?;
         let mut stdin = child.stdin.take().unwrap();
         let (tx, rx) = mpsc::unbounded_channel();
@@ -250,7 +266,7 @@ impl ProviderAdapter for ClaudeAdapter {
         let native = s.native.clone();
         s.active = Some((input.run_id.clone(), tx));
         tokio::spawn(async move {
-            let mut stream = stream::Stream::new(input, events);
+            let mut stream = stream::Stream::new(input, events, is_lead);
             let result = stream
                 .run(&mut child, &mut stdin, rx, body, &native, servers)
                 .await;

@@ -217,6 +217,7 @@ impl ProviderAdapter for MockAdapter {
                 supports_mcp_tools: true,
             },
             runtime_policy_enforcement: RuntimePolicyEnforcement::ClientBoundary,
+            lead_enforcement: Default::default(),
         }
     }
 
@@ -231,17 +232,15 @@ impl ProviderAdapter for MockAdapter {
         }])
     }
 
-    async fn open_session(
-        &self,
-        input: ProviderOpenSessionInput,
+    async fn open_session(&self, input: ProviderOpenSessionInput,
         event_tx: UnboundedSender<ProviderEvent>,
-    ) -> Result<String, ProviderAdapterError> {
+    ) -> Result<cgear_contracts::ProviderOpenSessionOutput, ProviderAdapterError> {
         self.state
             .lock()
             .unwrap()
             .senders
             .insert(input.session_id.clone(), event_tx);
-        Ok(format!("native-{}", input.session_id))
+        Ok(cgear_contracts::ProviderOpenSessionOutput::created(format!("native-{}", input.session_id)))
     }
 
     async fn start_turn(

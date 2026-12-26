@@ -19,6 +19,15 @@ pub enum RuntimePolicyEnforcement {
     ClientBoundary,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LeadEnforcementLevel {
+    Enforced,
+    Advisory,
+    #[default]
+    Unsupported,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderSessionCapabilities {
@@ -70,6 +79,8 @@ pub struct ProviderCapabilities {
     pub tools: ProviderToolCapabilities,
     pub approvals: ProviderApprovalCapabilities,
     pub runtime_policy_enforcement: RuntimePolicyEnforcement,
+    #[serde(default)]
+    pub lead_enforcement: LeadEnforcementLevel,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -9,6 +9,7 @@ struct Pending {
 pub(super) struct Stream {
     pub input: ProviderStartTurnInput,
     pub initialized: bool,
+    is_lead: bool,
     events: Events,
     pending: HashMap<RequestId, Pending>,
     seen_requests: HashSet<String>,
@@ -28,11 +29,12 @@ pub(super) async fn write(stdin: &mut ChildStdin, value: Value) -> Result<(), St
 }
 
 impl Stream {
-    pub fn new(input: ProviderStartTurnInput, events: Events) -> Self {
+    pub fn new(input: ProviderStartTurnInput, events: Events, is_lead: bool) -> Self {
         Self {
             input,
             events,
             initialized: false,
+            is_lead,
             pending: HashMap::new(),
             seen_requests: HashSet::new(),
             tools: HashMap::new(),
@@ -89,12 +91,17 @@ impl Stream {
                 _ = self.events.closed() => return Err("Claude event receiver closed".into()),
                 line=lines.next_line()=>{
                     let line=line.map_err(|e|e.to_string())?.ok_or("Claude exited before a result")?;
-                    if self.handle_line(&line, native)? { return Ok(None); }
+                    if self.handle_line(&line, native, stdin).await? { return Ok(None); }
                 }
             }
         }
     }
-    fn handle_line(&mut self, line: &str, native: &str) -> Result<bool, String> {
+    async fn handle_line(
+        &mut self,
+        line: &str,
+        native: &str,
+        stdin: &mut ChildStdin,
+    ) -> Result<bool, String> {
         if line.trim().is_empty() {
             return Ok(false);
         }
@@ -109,6 +116,16 @@ impl Stream {
         }
         match frame["type"].as_str() {
             Some("system") if frame["subtype"] == "init" => self.initialized = true,
+            Some("system") if frame["subtype"] == "compact_boundary" => {
+                let (thread_id, run_id) = self.ids();
+                self.emit(ProviderEvent::ContextCompacted {
+                    session_id: self.input.session_id.clone(),
+                    thread_id,
+                    run_id: Some(run_id),
+                    reason: Some("compact_boundary".into()),
+                    compacted_at: IsoDateTime::now(),
+                });
+            }
             Some("stream_event") if frame["event"]["type"] == "message_start" => {
                 self.blocks.clear();
                 self.emitted.clear();
@@ -117,7 +134,7 @@ impl Stream {
             Some("assistant") if frame["error"].is_string() => return Err(failure(&frame)),
             Some("assistant") => self.assistant(&frame["message"]),
             Some("user") => self.tool_results(&frame["message"]),
-            Some("control_request") => self.permission(&frame)?,
+            Some("control_request") => self.permission(&frame, stdin).await?,
             Some("control_cancel_request") => {
                 self.pending.retain(|_, p| frame["request_id"] != p.native)
             }
@@ -250,7 +267,11 @@ impl Stream {
             }
         }
     }
-    fn permission(&mut self, frame: &Value) -> Result<(), String> {
+    async fn permission(
+        &mut self,
+        frame: &Value,
+        stdin: &mut ChildStdin,
+    ) -> Result<(), String> {
         let req = &frame["request"];
         let native = frame["request_id"]
             .as_str()
@@ -263,6 +284,27 @@ impl Stream {
             return Ok(());
         }
         let name = req["tool_name"].as_str().ok_or("Missing Claude tool")?;
+        if self.is_lead
+            && !matches!(name, "Read" | "Grep" | "Glob" | "AskUserQuestion")
+            && !name.starts_with("mcp__cgear__")
+        {
+            write(
+                stdin,
+                json!({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "success",
+                        "request_id": native,
+                        "response": {
+                            "behavior": "deny",
+                            "message": format!("Topic Lead is restricted to read-only coordination mode; tool `{name}` is blocked.")
+                        }
+                    }
+                }),
+            )
+            .await?;
+            return Ok(());
+        }
         let input = req["input"].clone();
         let mut questions = vec![];
         let kind = match name {

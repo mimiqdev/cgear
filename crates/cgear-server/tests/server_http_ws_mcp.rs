@@ -1543,6 +1543,7 @@ impl cgear_contracts::ProviderAdapter for GatedProviderAdapter {
                 supports_structured_questions: false,
             },
             runtime_policy_enforcement: cgear_contracts::RuntimePolicyEnforcement::Native,
+            lead_enforcement: Default::default(),
         }
     }
 
@@ -1566,7 +1567,7 @@ impl cgear_contracts::ProviderAdapter for GatedProviderAdapter {
         &self,
         _input: cgear_contracts::ProviderOpenSessionInput,
         _events: tokio::sync::mpsc::UnboundedSender<cgear_contracts::ProviderEvent>,
-    ) -> Result<String, cgear_contracts::ProviderAdapterError> {
+    ) -> Result<cgear_contracts::ProviderOpenSessionOutput, cgear_contracts::ProviderAdapterError> {
         unimplemented!()
     }
 

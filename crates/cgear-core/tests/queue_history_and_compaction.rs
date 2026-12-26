@@ -67,6 +67,7 @@ fn capabilities(supports_model_switch: bool, supports_steer: bool) -> ProviderCa
             supports_structured_questions: false,
         },
         runtime_policy_enforcement: RuntimePolicyEnforcement::Native,
+            lead_enforcement: Default::default(),
     }
 }
 
@@ -129,20 +130,18 @@ impl ProviderAdapter for RecordingAdapter {
         }])
     }
 
-    async fn open_session(
-        &self,
-        input: ProviderOpenSessionInput,
+    async fn open_session(&self, input: ProviderOpenSessionInput,
         events: mpsc::UnboundedSender<ProviderEvent>,
-    ) -> Result<String, ProviderAdapterError> {
+    ) -> Result<cgear_contracts::ProviderOpenSessionOutput, ProviderAdapterError> {
         self.recorder.lock().unwrap().open_calls.push((
             input.session_id,
             input.model_selection.model,
             input.native_thread_id.clone(),
         ));
         *self.event_tx.lock().unwrap() = Some(events);
-        Ok(input
+        Ok(cgear_contracts::ProviderOpenSessionOutput::created(input
             .native_thread_id
-            .unwrap_or_else(|| format!("native_{}", self.instance_id)))
+            .unwrap_or_else(|| format!("native_{}", self.instance_id))))
     }
 
     async fn start_turn(&self, input: ProviderStartTurnInput) -> Result<(), ProviderAdapterError> {

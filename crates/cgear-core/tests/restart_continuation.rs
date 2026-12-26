@@ -198,6 +198,7 @@ fn test_capabilities() -> ProviderCapabilities {
             supports_structured_questions: true,
         },
         runtime_policy_enforcement: RuntimePolicyEnforcement::ClientBoundary,
+            lead_enforcement: Default::default(),
     }
 }
 
@@ -219,16 +220,14 @@ impl ProviderAdapter for TestProviderAdapter {
         Ok(vec![])
     }
 
-    async fn open_session(
-        &self,
-        input: ProviderOpenSessionInput,
+    async fn open_session(&self, input: ProviderOpenSessionInput,
         events: UnboundedSender<ProviderEvent>,
-    ) -> Result<String, ProviderAdapterError> {
+    ) -> Result<cgear_contracts::ProviderOpenSessionOutput, ProviderAdapterError> {
         self.senders
             .lock()
             .unwrap()
             .insert(input.session_id.clone(), events);
-        Ok(format!("native_{}", input.thread_id))
+        Ok(cgear_contracts::ProviderOpenSessionOutput::created(format!("native_{}", input.thread_id)))
     }
 
     async fn start_turn(&self, input: ProviderStartTurnInput) -> Result<(), ProviderAdapterError> {
