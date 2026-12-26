@@ -78,7 +78,10 @@ import { canSwitchThreadWorkspaceMode } from "./branchToolbarLogic";
 import { selectionForModelSwitch } from "./modelPickerOptions";
 import { ModelPicker } from "./ModelPicker";
 import { UiIcon, UiIconButton } from "./icons";
-import { formatRuntimeCeilingLabel } from "./topicUiLogic";
+import {
+  formatRuntimeCeilingLabel,
+  narrowRuntimeModeToCeiling,
+} from "./topicUiLogic";
 import {
   RUNTIME_MODES,
   currentEffortValue,
@@ -1097,7 +1100,19 @@ export function ChatComposer(props: ChatComposerProps) {
   const runtimeValue = computed<RuntimeMode>(
     () => activeThread()?.runtimeMode ?? "approval-required",
   );
-  const activeTopicInfo = computed(() => props.registry.getActiveTopic());
+  const activeTopicInfo = computed(() => {
+    const envId = props.registry.activeEnvironmentId();
+    const tid = targetThreadId();
+    if (envId === null || tid === null) return null;
+    const topic = store()?.getTopicByLeadThreadId(tid) ?? null;
+    if (topic === null) return null;
+    return { environmentId: envId, topic };
+  });
+  const effectiveTopicWorkerCeiling = computed<RuntimeMode | null>(() => {
+    const info = activeTopicInfo();
+    if (!info) return null;
+    return narrowRuntimeModeToCeiling(info.topic.workerRuntimeCeiling, runtimeCeiling());
+  });
   const topicCeilingBusy = signal(false);
   const updateTopicWorkerCeiling = async (mode: RuntimeMode) => {
     const info = activeTopicInfo();
@@ -5989,7 +6004,7 @@ export function ChatComposer(props: ChatComposerProps) {
                 >
                   <Text class="text-[11px] text-muted-foreground">Workers:</Text>
                   <CompactSelect
-                    value={info().topic.workerRuntimeCeiling}
+                    value={effectiveTopicWorkerCeiling() ?? info().topic.workerRuntimeCeiling}
                     disabled={topicCeilingBusy()}
                     size="xs"
                     onValueChange={({ value }) => {
@@ -6000,6 +6015,11 @@ export function ChatComposer(props: ChatComposerProps) {
                       title: formatRuntimeCeilingLabel(mode),
                     }))}
                   />
+                  <If when={effectiveTopicWorkerCeiling() !== info().topic.workerRuntimeCeiling}>
+                    <Text class="text-[10px] text-amber-600 dark:text-amber-400">
+                      (capped)
+                    </Text>
+                  </If>
                 </View>
               )}
             </If>

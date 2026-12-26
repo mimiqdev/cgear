@@ -288,6 +288,7 @@ export class EnvironmentStore {
       }
       this.hasShellSnapshot = true;
       const incomingTopics = Array.isArray(msg.topics) ? [...msg.topics] : [];
+      const incomingTopicIds = new Set(incomingTopics.map((topic) => topic.id));
       const visibleProjects = msg.projects.filter((p) => p.projectKind !== "topic_scratch");
       batch(() => {
         this.projects.set(visibleProjects);
@@ -297,6 +298,23 @@ export class EnvironmentStore {
         this.shellHydrated.set(true);
         this.pruneUnreadThreads(present);
       });
+      let topicDetailsChanged = false;
+      for (const topicId of [...this.topicDetails.keys()]) {
+        if (!incomingTopicIds.has(topicId)) {
+          this.topicDetails.delete(topicId);
+          topicDetailsChanged = true;
+        }
+      }
+      for (const topic of incomingTopics) {
+        const cached = this.topicDetails.get(topic.id);
+        if (cached !== undefined && cached.topic.revision !== topic.revision) {
+          this.topicDetails.delete(topic.id);
+          topicDetailsChanged = true;
+        }
+      }
+      if (topicDetailsChanged) {
+        this.topicDetailsRevision.update((rev) => rev + 1);
+      }
       let pruned = false;
       for (const threadId of [...this.threadDetails.keys()]) {
         if (!present.has(threadId)) {
@@ -342,10 +360,15 @@ export class EnvironmentStore {
           );
           const cached = this.topicDetails.get(msg.topic.id);
           if (cached !== undefined) {
-            this.topicDetails.set(msg.topic.id, {
-              ...cached,
-              topic: msg.topic,
-            });
+            if (cached.topic.revision !== msg.topic.revision) {
+              // Memory entries in the cached detail may be stale when topic revision advances.
+              this.topicDetails.delete(msg.topic.id);
+            } else {
+              this.topicDetails.set(msg.topic.id, {
+                ...cached,
+                topic: msg.topic,
+              });
+            }
             this.topicDetailsRevision.update((rev) => rev + 1);
           }
           this.shellSeq.set(msg.seq);
@@ -429,14 +452,42 @@ export class EnvironmentStore {
     return this.topicDetails.get(topicId) ?? null;
   }
 
-  setTopicDetail(detail: TopicDetail): void {
+  reconcileTopics(incoming: readonly TopicShell[]): void {
+    const existingById = new Map(this.topics().map((topic) => [topic.id, topic]));
+    const next: TopicShell[] = [];
+    for (const topic of incoming) {
+      const existing = existingById.get(topic.id);
+      if (existing !== undefined && existing.revision > topic.revision) {
+        next.push(existing);
+      } else {
+        next.push(topic);
+      }
+    }
+    this.topics.set(next);
+  }
+
+  setTopicDetail(detail: TopicDetail): boolean {
+    const existingTopic = this.topics().find((topic) => topic.id === detail.topic.id);
+    const existingDetail = this.topicDetails.get(detail.topic.id);
+    const currentRevision = Math.max(
+      existingTopic?.revision ?? -1,
+      existingDetail?.topic.revision ?? -1,
+    );
+    if (detail.topic.revision < currentRevision) {
+      return false;
+    }
     batch(() => {
-      this.topics.update((topics) =>
-        upsertById(topics, detail.topic, (topic) => topic.id),
-      );
+      // Avoid replacing the topics array when the cached shell is already at the same revision
+      // so reactive effects watching liveTopic().revision do not re-trigger fetch loops.
+      if (existingTopic === undefined || detail.topic.revision > existingTopic.revision) {
+        this.topics.update((topics) =>
+          upsertById(topics, detail.topic, (topic) => topic.id),
+        );
+      }
       this.topicDetails.set(detail.topic.id, detail);
       this.topicDetailsRevision.update((rev) => rev + 1);
     });
+    return true;
   }
 
   private recordRemovedThread(threadId: ThreadId, shellSeq: number): void {
@@ -1204,6 +1255,7 @@ export class EnvironmentStore {
       this.providers.set([]);
       this.modelsByProvider.set({});
       this.projects.set([]);
+      this.topics.set([]);
       this.threads.set([]);
       this.shellSeq.set(0);
       this.activeThreadId.set(null);
@@ -1213,8 +1265,10 @@ export class EnvironmentStore {
       this.terminalBuffers.set({});
       this.threadPreviewStates.set({});
       this.detailsRevision.update((revision) => revision + 1);
+      this.topicDetailsRevision.update((revision) => revision + 1);
     });
     this.hasShellSnapshot = false;
+    this.topicDetails.clear();
     this.threadDetails.clear();
     this.threadSeqMap.clear();
     this.threadSnapshotIds.clear();

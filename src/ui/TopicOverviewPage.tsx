@@ -1,4 +1,4 @@
-import { computed, effect, Scroll, signal, Text, View } from "nsh";
+import { computed, effect, Scroll, signal, Text, untracked, View } from "nsh";
 import { Input } from "nsh/base";
 import {
   Alert,
@@ -36,12 +36,14 @@ import type {
   TopicShell,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import { describeError, dispatchChecked } from "./logic";
+import { describeError, dispatchChecked, environmentById } from "./logic";
 import { CompactSelect, UiErrorBanner } from "./primitives";
 import {
+  allowedWorkerCeilingModes,
   formatMemoryKindLabel,
   formatRuntimeCeilingLabel,
   isOptimisticLockConflict,
+  narrowRuntimeModeToCeiling,
   resolveTopicEnforcementBadge,
   slugifyTopicInput,
   sortTopicMemoryEntries,
@@ -63,19 +65,13 @@ const MEMORY_KINDS: readonly TopicMemoryKind[] = [
   "open_question",
 ];
 
-const CEILING_OPTIONS: readonly RuntimeMode[] = [
-  "full-access",
-  "auto",
-  "auto-accept-edits",
-  "approval-required",
-];
-
 export function TopicOverviewPage(props: TopicOverviewPageProps) {
   const detail = signal<TopicDetail | null>(null);
   const loading = signal(false);
   const loadError = signal<string | null>(null);
 
   const briefDraft = signal(props.topic.briefMd);
+  const briefBaseRevision = signal(props.topic.briefRevision);
   const briefDirty = signal(false);
   const briefSaving = signal(false);
   const briefError = signal<string | null>(null);
@@ -99,12 +95,40 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
   const scopeBusy = signal(false);
   const scopeError = signal<string | null>(null);
 
+  let detailRequestSeq = 0;
+  let historyRequestSeq = 0;
+  let lastIdentityKey = `${props.environmentId}:${props.topic.id}`;
+  let lastFetchedKey = "";
+
   const store = computed(() => props.registry.getStore(props.environmentId));
+
+  const sessionCeiling = computed<RuntimeMode>(
+    () =>
+      environmentById(props.registry.environments(), props.environmentId)?.maxRuntimeMode ??
+      "full-access",
+  );
+
+  const allowedCeilings = computed<RuntimeMode[]>(() =>
+    allowedWorkerCeilingModes(sessionCeiling()),
+  );
 
   const liveTopic = computed<TopicShell>(() => {
     const fromStore = store()?.topics().find((t) => t.id === props.topic.id);
-    return fromStore ?? detail()?.topic ?? props.topic;
+    if (fromStore) return fromStore;
+    const cachedDetail = detail();
+    if (cachedDetail && cachedDetail.topic.id === props.topic.id) {
+      return cachedDetail.topic;
+    }
+    return props.topic;
   });
+
+  const effectiveWorkerCeiling = computed<RuntimeMode>(() =>
+    narrowRuntimeModeToCeiling(liveTopic().workerRuntimeCeiling, sessionCeiling()),
+  );
+
+  const briefRemoteConflict = computed(
+    () => briefDirty() && liveTopic().briefRevision > briefBaseRevision(),
+  );
 
   const boundProjects = computed(() => liveTopic().projects ?? []);
 
@@ -143,47 +167,135 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     return showSuperseded() ? sorted : sorted.filter((e) => e.status === "active");
   });
 
-  const refreshDetail = async () => {
+  const refreshDetail = async (
+    targetEnvId = props.environmentId,
+    targetTopicId = props.topic.id,
+  ) => {
+    const reqSeq = ++detailRequestSeq;
     loading.set(true);
     loadError.set(null);
     try {
-      const fetched = await props.registry.fetchTopicDetail(props.environmentId, props.topic.id);
+      const fetched = await props.registry.fetchTopicDetail(targetEnvId, targetTopicId);
+      if (
+        reqSeq !== detailRequestSeq ||
+        props.environmentId !== targetEnvId ||
+        props.topic.id !== targetTopicId
+      ) {
+        return;
+      }
+      const existingDetail = untracked(detail);
+      if (
+        existingDetail !== null &&
+        existingDetail.topic.id === fetched.topic.id &&
+        fetched.topic.revision < existingDetail.topic.revision
+      ) {
+        return;
+      }
       detail.set(fetched);
-      if (!briefDirty()) {
+      if (!untracked(briefDirty)) {
         briefDraft.set(fetched.topic.briefMd);
+        briefBaseRevision.set(fetched.topic.briefRevision);
       }
     } catch (err) {
+      if (
+        reqSeq !== detailRequestSeq ||
+        props.environmentId !== targetEnvId ||
+        props.topic.id !== targetTopicId
+      ) {
+        return;
+      }
       loadError.set(describeError(err));
     } finally {
-      loading.set(false);
+      if (reqSeq === detailRequestSeq) {
+        loading.set(false);
+      }
     }
   };
 
   effect(() => {
-    const _id = props.topic.id;
-    const _rev = liveTopic().revision;
-    void _id;
-    void _rev;
-    void refreshDetail();
+    const envId = props.environmentId;
+    const topicId = props.topic.id;
+    const identityKey = `${envId}:${topicId}`;
+    if (identityKey !== lastIdentityKey) {
+      lastIdentityKey = identityKey;
+      lastFetchedKey = "";
+      detailRequestSeq += 1;
+      historyRequestSeq += 1;
+      const initialTopic = untracked(liveTopic);
+      detail.set(untracked(store)?.getTopicDetail(topicId) ?? null);
+      briefDraft.set(initialTopic.briefMd);
+      briefBaseRevision.set(initialTopic.briefRevision);
+      briefDirty.set(false);
+      briefSaving.set(false);
+      briefError.set(null);
+      memoryDialogOpen.set(false);
+      editingEntry.set(null);
+      historyEntry.set(null);
+      historyRecords.set([]);
+      historyLoading.set(false);
+      historyError.set(null);
+      linkProjectId.set("");
+      scopeError.set(null);
+      loadError.set(null);
+    }
+
+    const rev = liveTopic().revision;
+    if (!untracked(briefDirty)) {
+      const latest = untracked(liveTopic);
+      if (untracked(briefBaseRevision) !== latest.briefRevision) {
+        briefDraft.set(latest.briefMd);
+        briefBaseRevision.set(latest.briefRevision);
+      }
+    }
+
+    const fetchKey = `${envId}:${topicId}:${rev}`;
+    if (fetchKey === lastFetchedKey) {
+      return;
+    }
+    lastFetchedKey = fetchKey;
+    void refreshDetail(envId, topicId);
   });
 
+  const reloadLatestBrief = () => {
+    const latest = liveTopic();
+    briefDraft.set(latest.briefMd);
+    briefBaseRevision.set(latest.briefRevision);
+    briefDirty.set(false);
+    briefError.set(null);
+  };
+
   const saveBrief = async () => {
+    const targetEnvId = props.environmentId;
+    const targetTopicId = liveTopic().id;
+    const savingText = briefDraft();
+    const expectedBriefRevision = briefBaseRevision();
     briefSaving.set(true);
     briefError.set(null);
     try {
-      await dispatchChecked(props.registry, props.environmentId, {
+      await dispatchChecked(props.registry, targetEnvId, {
         type: "topicBriefUpdate",
-        topicId: liveTopic().id,
-        briefMd: briefDraft(),
-        expectedBriefRevision: liveTopic().briefRevision,
+        topicId: targetTopicId,
+        briefMd: savingText,
+        expectedBriefRevision,
       });
-      briefDirty.set(false);
-      await refreshDetail();
+      if (props.environmentId !== targetEnvId || props.topic.id !== targetTopicId) {
+        return;
+      }
+      briefBaseRevision.set(expectedBriefRevision + 1);
+      if (briefDraft() === savingText) {
+        briefDirty.set(false);
+      }
+      lastFetchedKey = "";
+      await refreshDetail(targetEnvId, targetTopicId);
       toast.success("Topic Brief saved");
     } catch (err) {
-      briefError.set(describeError(err));
+      if (props.environmentId === targetEnvId && props.topic.id === targetTopicId) {
+        briefError.set(describeError(err));
+      }
     } finally {
-      briefSaving.set(false);
+      if (props.environmentId === targetEnvId && props.topic.id === targetTopicId) {
+        briefSaving.set(false);
+      }
     }
   };
 
@@ -208,12 +320,14 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
   };
 
   const saveMemory = async () => {
-    const slug = (editingEntry()?.slug ?? slugifyTopicInput(memSlug())).trim();
+    const editing = editingEntry();
+    const rawSlug = memSlug().trim();
     const content = memContent().trim();
-    if (!slug || !content) {
+    if ((!editing && !rawSlug) || !content) {
       memError.set("Slug and content are required.");
       return;
     }
+    const slug = editing ? editing.slug : slugifyTopicInput(rawSlug);
     memBusy.set(true);
     memError.set(null);
     try {
@@ -225,11 +339,19 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
         content,
         author: "user",
         locked: memLocked(),
-        expectedRevision: editingEntry()?.revision,
+        expectedRevision: editing?.revision,
+        ...(editing
+          ? {
+              sourceAnchors: editing.sourceAnchors,
+              eventDate: editing.eventDate,
+              reviewAfter: editing.reviewAfter,
+            }
+          : {}),
       });
       memoryDialogOpen.set(false);
+      lastFetchedKey = "";
       await refreshDetail();
-      toast.success(editingEntry() ? "Memory updated" : "Memory added");
+      toast.success(editing ? "Memory updated" : "Memory added");
     } catch (err) {
       memError.set(describeError(err));
     } finally {
@@ -248,7 +370,11 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
         author: "user",
         locked: !entry.locked,
         expectedRevision: entry.revision,
+        sourceAnchors: entry.sourceAnchors,
+        eventDate: entry.eventDate,
+        reviewAfter: entry.reviewAfter,
       });
+      lastFetchedKey = "";
       await refreshDetail();
       toast.success(!entry.locked ? "Memory locked" : "Memory unlocked");
     } catch (err) {
@@ -277,6 +403,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
         });
         toast.success(`Restored "${entry.slug}"`);
       }
+      lastFetchedKey = "";
       await refreshDetail();
     } catch (err) {
       toast.error(describeError(err));
@@ -284,21 +411,36 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
   };
 
   const openHistory = async (entry: TopicMemoryEntry) => {
+    const reqSeq = ++historyRequestSeq;
+    const targetEnvId = props.environmentId;
+    const targetTopicId = liveTopic().id;
     historyEntry.set(entry);
     historyRecords.set([]);
     historyError.set(null);
     historyLoading.set(true);
     try {
       const records = await props.registry.listTopicMemoryHistory(
-        props.environmentId,
-        liveTopic().id,
+        targetEnvId,
+        targetTopicId,
         entry.id,
       );
+      if (
+        reqSeq !== historyRequestSeq ||
+        props.environmentId !== targetEnvId ||
+        props.topic.id !== targetTopicId ||
+        untracked(historyEntry)?.id !== entry.id
+      ) {
+        return;
+      }
       historyRecords.set(records);
     } catch (err) {
-      historyError.set(describeError(err));
+      if (reqSeq === historyRequestSeq) {
+        historyError.set(describeError(err));
+      }
     } finally {
-      historyLoading.set(false);
+      if (reqSeq === historyRequestSeq) {
+        historyLoading.set(false);
+      }
     }
   };
 
@@ -316,6 +458,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
         expectedRevision: liveTopic().revision,
         ...patch,
       });
+      lastFetchedKey = "";
       await refreshDetail();
     } catch (err) {
       scopeError.set(describeError(err));
@@ -338,6 +481,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
         note: "",
       });
       linkProjectId.set("");
+      lastFetchedKey = "";
       await refreshDetail();
       toast.success("Project linked to Topic");
     } catch (err) {
@@ -356,6 +500,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
         topicId: liveTopic().id,
         projectId,
       });
+      lastFetchedKey = "";
       await refreshDetail();
       toast.success("Project unlinked");
     } catch (err) {
@@ -436,11 +581,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
                   size="sm"
                   label="Discard"
                   disabled={briefSaving()}
-                  onPress={() => {
-                    briefDraft.set(liveTopic().briefMd);
-                    briefDirty.set(false);
-                    briefError.set(null);
-                  }}
+                  onPress={reloadLatestBrief}
                 />
               </If>
               <Button
@@ -453,15 +594,28 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
             </View>
           </CardHeader>
           <CardContent class="flex flex-col gap-3">
-            <If when={briefError() !== null}>
+            <If when={briefRemoteConflict() || briefError() !== null}>
               <Alert variant="destructive">
-                <AlertDescription
-                  description={
-                    isOptimisticLockConflict(briefError())
-                      ? `Brief revision conflict (${briefError()}). Reload to merge the latest revision.`
-                      : briefError() ?? ""
-                  }
-                />
+                <View class="flex-row items-center justify-between gap-2">
+                  <AlertDescription
+                    description={
+                      briefError() !== null
+                        ? isOptimisticLockConflict(briefError())
+                          ? `Brief revision conflict (${briefError()}). Reload latest to merge.`
+                          : briefError() ?? ""
+                        : `Brief was updated remotely (rev ${liveTopic().briefRevision} vs draft rev ${briefBaseRevision()}). Saving will fail until reloaded.`
+                    }
+                  />
+                  <If when={briefRemoteConflict() || isOptimisticLockConflict(briefError())}>
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      label="Reload latest"
+                      onPress={reloadLatestBrief}
+                      testID="topic-brief-reload"
+                    />
+                  </If>
+                </View>
               </Alert>
             </If>
             <Textarea
@@ -469,8 +623,11 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
               placeholder="Write the authoritative Topic Brief..."
               value={briefDraft()}
               onChange={({ value }) => {
+                if (!briefDirty()) {
+                  briefBaseRevision.set(liveTopic().briefRevision);
+                }
                 briefDraft.set(value);
-                briefDirty.set(value !== liveTopic().briefMd);
+                briefDirty.set(value !== liveTopic().briefMd || liveTopic().briefRevision !== briefBaseRevision());
               }}
               testID="topic-brief-textarea"
             />
@@ -632,15 +789,17 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
                 <View class="flex-1 flex-col gap-0.5 pr-3">
                   <Text class="text-xs font-medium text-foreground">Worker Execution Ceiling</Text>
                   <Text class="text-[11px] text-muted-foreground">
-                    Maximum runtime permission granted to delegated Workers.
+                    {effectiveWorkerCeiling() !== liveTopic().workerRuntimeCeiling
+                      ? `Configured: ${formatRuntimeCeilingLabel(liveTopic().workerRuntimeCeiling)} (capped by session ceiling: ${formatRuntimeCeilingLabel(sessionCeiling())}).`
+                      : "Maximum runtime permission granted to delegated Workers."}
                   </Text>
                 </View>
                 <CompactSelect
-                  value={liveTopic().workerRuntimeCeiling}
+                  value={effectiveWorkerCeiling()}
                   onValueChange={({ value }) => {
                     if (value) void updateTopicSetting({ workerRuntimeCeiling: value as RuntimeMode });
                   }}
-                  items={CEILING_OPTIONS.map((mode) => ({
+                  items={allowedCeilings().map((mode) => ({
                     value: mode,
                     title: formatRuntimeCeilingLabel(mode),
                   }))}

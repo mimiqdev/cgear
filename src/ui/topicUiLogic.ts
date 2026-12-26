@@ -1,13 +1,94 @@
 import type {
   LeadEnforcementLevel,
+  ModelSelection,
   ProjectShell,
+  ProviderInstanceDescriptor,
+  ProviderInstanceId,
+  ProviderModelInfo,
   RuntimeMode,
   TopicMemoryEntry,
   TopicMemoryKind,
   TopicShell,
 } from "../contracts";
+import { RUNTIME_MODES, runtimeModeAllowed } from "./logic";
 
 export type TopicViewMode = "chat" | "overview";
+
+export function narrowRuntimeModeToCeiling(
+  mode: RuntimeMode,
+  ceiling: RuntimeMode,
+): RuntimeMode {
+  return runtimeModeAllowed(mode, ceiling) ? mode : ceiling;
+}
+
+export function allowedWorkerCeilingModes(ceiling: RuntimeMode): RuntimeMode[] {
+  return RUNTIME_MODES.filter((mode) => runtimeModeAllowed(mode, ceiling));
+}
+
+export type LeadProviderSelectionResult =
+  | {
+      ok: true;
+      providerInstanceId: ProviderInstanceId;
+      modelSelection: ModelSelection;
+    }
+  | {
+      ok: false;
+      error: string;
+    };
+
+export function selectLeadProviderAndModel(
+  providers: readonly ProviderInstanceDescriptor[],
+  modelsByProvider: Readonly<Record<string, readonly ProviderModelInfo[]>>,
+  strictEnforcement: boolean,
+): LeadProviderSelectionResult {
+  const eligible = providers.filter((provider) => {
+    if (!provider.enabled) return false;
+    if (strictEnforcement) {
+      return provider.capabilities.leadEnforcement === "enforced";
+    }
+    return provider.capabilities.leadEnforcement !== "unsupported";
+  });
+
+  const preferred =
+    eligible.find((provider) => provider.capabilities.leadEnforcement === "enforced") ??
+    eligible[0];
+
+  if (!preferred) {
+    return {
+      ok: false,
+      error: strictEnforcement
+        ? "No enabled provider supports strict (enforced) Lead gating."
+        : "No enabled provider supports Topic Lead sessions.",
+    };
+  }
+
+  const models = modelsByProvider[preferred.instanceId] ?? preferred.models ?? [];
+  const chosenModel =
+    models.find((model) => model.isDefault)?.id ??
+    models[0]?.id ??
+    preferred.models.find((model) => model.isDefault)?.id ??
+    preferred.models[0]?.id ??
+    "default";
+
+  return {
+    ok: true,
+    providerInstanceId: preferred.instanceId,
+    modelSelection: {
+      instanceId: preferred.instanceId,
+      model: chosenModel,
+      options: [],
+    },
+  };
+}
+
+export function sortSidebarTopics(topics: readonly TopicShell[]): TopicShell[] {
+  return [...topics].sort((a, b) => {
+    if (a.createdAt !== b.createdAt) {
+      return b.createdAt.localeCompare(a.createdAt);
+    }
+    return a.id.localeCompare(b.id);
+  });
+}
 
 export function slugifyTopicInput(raw: string): string {
   const cleaned = raw

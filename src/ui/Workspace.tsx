@@ -172,8 +172,10 @@ export function Workspace(props: WorkspaceProps) {
   const topicViewMode = signal<TopicViewMode>("chat");
   const activeTopicInfo = computed(() => registry.getActiveTopic());
   effect(() => {
-    // Reset to Chat view when switching threads/topics.
+    // Reset to Chat view when switching environments or threads/topics.
+    const _envId = registry.activeEnvironmentId();
     const _tid = registry.activeThreadId();
+    void _envId;
     void _tid;
     topicViewMode.set("chat");
   });

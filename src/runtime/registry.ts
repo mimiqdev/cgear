@@ -4371,9 +4371,10 @@ export class ClientRegistry {
     const topics = await listTopicsHttp(
       buildHttpBaseUrl(targetOf(connection.saved)),
       connection.saved.token,
+      { includeArchived: true },
     );
-    connection.store.topics.set(topics);
-    return topics;
+    connection.store.reconcileTopics(topics);
+    return connection.store.topics();
   }
 
   async fetchTopicDetail(environmentId: EnvironmentId, topicId: TopicId): Promise<TopicDetail> {
@@ -4383,7 +4384,10 @@ export class ClientRegistry {
       connection.saved.token,
       topicId,
     );
-    connection.store.setTopicDetail(detail);
+    const applied = connection.store.setTopicDetail(detail);
+    if (!applied) {
+      return connection.store.getTopicDetail(topicId) ?? detail;
+    }
     return detail;
   }
 

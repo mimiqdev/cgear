@@ -1,12 +1,21 @@
 import { describe, expect, test } from "nsh/test";
 
-import type { ProjectShell, TopicMemoryEntry, TopicShell } from "../contracts";
+import type {
+  ProjectShell,
+  ProviderInstanceDescriptor,
+  TopicMemoryEntry,
+  TopicShell,
+} from "../contracts";
 import {
+  allowedWorkerCeilingModes,
   filterVisibleTopics,
   formatRuntimeCeilingLabel,
   isOptimisticLockConflict,
+  narrowRuntimeModeToCeiling,
   resolveTopicEnforcementBadge,
+  selectLeadProviderAndModel,
   slugifyTopicInput,
+  sortSidebarTopics,
   sortTopicMemoryEntries,
   visibleUserProjects,
 } from "./topicUiLogic";
@@ -109,5 +118,103 @@ describe("topicUiLogic", () => {
     expect(formatRuntimeCeilingLabel("full-access")).toBe("Full access");
     expect(isOptimisticLockConflict("expectedBriefRevision mismatch: expected 2")).toBe(true);
     expect(isOptimisticLockConflict("network offline")).toBe(false);
+  });
+
+  test("selectLeadProviderAndModel matches providerInstanceId and modelSelection.instanceId without falling back to disabled Pi", () => {
+    const makeProvider = (
+      instanceId: string,
+      enabled: boolean,
+      leadEnforcement: "enforced" | "advisory" | "unsupported",
+      modelId: string,
+    ): ProviderInstanceDescriptor => ({
+      instanceId,
+      driver: instanceId === "codex" ? "codex" : instanceId === "pi" ? "pi" : "antigravity",
+      displayName: instanceId,
+      enabled,
+      status: { type: "ready" },
+      capabilities: {
+        sessions: {
+          supportsModelSwitchInSession: true,
+          supportsRuntimeModeSwitchInSession: true,
+          canResumeAfterRestart: true,
+        },
+        turns: {
+          supportsInterrupt: true,
+          supportsActiveSteering: true,
+          supportsQueuedMessages: true,
+          emitsTurnStarted: true,
+          emitsTurnCompleted: true,
+        },
+        streaming: {
+          streamsAssistantText: true,
+          streamsReasoning: true,
+          streamsToolOutput: true,
+        },
+        tools: {
+          emitsToolStarted: true,
+          emitsToolCompleted: true,
+          supportsMcpTools: true,
+        },
+        approvals: {
+          supportsCommandApproval: true,
+          supportsFileChangeApproval: true,
+          supportsStructuredQuestions: true,
+        },
+        runtimePolicyEnforcement: "native",
+        leadEnforcement,
+      },
+      models: [{ id: modelId, label: modelId, isDefault: true, options: [] }],
+    });
+
+    const piDisabled = makeProvider("pi", false, "enforced", "pi-default");
+    const codexEnforced = makeProvider("codex", true, "enforced", "gpt-5.4");
+    const agyAdvisory = makeProvider("agy", true, "advisory", "gemini-neon");
+
+    const res = selectLeadProviderAndModel([piDisabled, codexEnforced], {}, true);
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.providerInstanceId).toBe("codex");
+      expect(res.modelSelection.instanceId).toBe("codex");
+      expect(res.modelSelection.model).toBe("gpt-5.4");
+    }
+
+    // Strict mode must refuse when only advisory providers are enabled.
+    const strictFail = selectLeadProviderAndModel([agyAdvisory], {}, true);
+    expect(strictFail.ok).toBe(false);
+
+    // Non-strict mode accepts advisory provider with matching model instanceId.
+    const nonStrict = selectLeadProviderAndModel([agyAdvisory], {}, false);
+    expect(nonStrict.ok).toBe(true);
+    if (nonStrict.ok) {
+      expect(nonStrict.providerInstanceId).toBe("agy");
+      expect(nonStrict.modelSelection.instanceId).toBe("agy");
+      expect(nonStrict.modelSelection.model).toBe("gemini-neon");
+    }
+  });
+
+  test("narrowRuntimeModeToCeiling and allowedWorkerCeilingModes clamp to session ceiling", () => {
+    expect(narrowRuntimeModeToCeiling("full-access", "auto")).toBe("auto");
+    expect(narrowRuntimeModeToCeiling("approval-required", "auto")).toBe("approval-required");
+    expect(allowedWorkerCeilingModes("auto-accept-edits")).toEqual([
+      "approval-required",
+      "auto-accept-edits",
+    ]);
+  });
+
+  test("sortSidebarTopics keeps stable createdAt order regardless of updatedAt mutations", () => {
+    const older = makeTopic({
+      id: "topic_old",
+      createdAt: "2026-12-26T08:00:00Z",
+      updatedAt: "2026-12-26T20:00:00Z",
+    });
+    const newer = makeTopic({
+      id: "topic_new",
+      createdAt: "2026-12-26T12:00:00Z",
+      updatedAt: "2026-12-26T12:00:00Z",
+    });
+    expect(sortSidebarTopics([older, newer]).map((t) => t.id)).toEqual([
+      "topic_new",
+      "topic_old",
+    ]);
   });
 });

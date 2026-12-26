@@ -1,4 +1,4 @@
-import { computed, effect, signal, Text, View } from "nsh";
+import { computed, effect, signal, Text, untracked, View } from "nsh";
 import { Input } from "nsh/base";
 import {
   Button,
@@ -24,11 +24,14 @@ import type { ClientRegistry } from "../runtime";
 import {
   describeError,
   dispatchChecked,
-  resolvePiModelSelection,
+  environmentById,
 } from "./logic";
 import { CompactSelect, UiErrorBanner } from "./primitives";
 import {
+  allowedWorkerCeilingModes,
   formatRuntimeCeilingLabel,
+  narrowRuntimeModeToCeiling,
+  selectLeadProviderAndModel,
   slugifyTopicInput,
   visibleUserProjects,
 } from "./topicUiLogic";
@@ -40,13 +43,6 @@ export interface NewTopicDialogProps {
   onClose: () => void;
   onCreated?: (input: { environmentId: EnvironmentId; topicId: string; leadThreadId: string }) => void;
 }
-
-const CEILING_OPTIONS: readonly RuntimeMode[] = [
-  "full-access",
-  "auto",
-  "auto-accept-edits",
-  "approval-required",
-];
 
 function generateClientId(prefix: string): string {
   const rand =
@@ -74,21 +70,36 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
     return id ? props.registry.getStore(id) : null;
   });
 
+  const sessionCeiling = computed<RuntimeMode>(
+    () => environmentById(props.registry.environments(), envId())?.maxRuntimeMode ?? "full-access",
+  );
+
+  const allowedCeilings = computed<RuntimeMode[]>(() =>
+    allowedWorkerCeilingModes(sessionCeiling()),
+  );
+
+  const effectiveWorkerCeiling = computed<RuntimeMode>(() =>
+    narrowRuntimeModeToCeiling(workerCeiling(), sessionCeiling()),
+  );
+
   const userProjects = computed(() =>
     visibleUserProjects(store()?.projects() ?? []),
   );
 
+  let wasOpen = false;
   effect(() => {
-    if (props.open) {
+    const isOpen = props.open;
+    if (isOpen && !wasOpen) {
       title.set("");
       briefMd.set("");
-      const firstProject = userProjects()[0]?.id ?? "";
+      const firstProject = untracked(userProjects)[0]?.id ?? "";
       selectedProjectId.set(firstProject);
       strictEnforcement.set(false);
-      workerCeiling.set("full-access");
+      workerCeiling.set(narrowRuntimeModeToCeiling("full-access", untracked(sessionCeiling)));
       error.set(null);
       busy.set(false);
     }
+    wasOpen = isOpen;
   });
 
   const handleSubmit = async () => {
@@ -104,30 +115,15 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
       return;
     }
 
-    const providers = targetStore.providers();
-    const preferredProvider =
-      providers.find(
-        (p) =>
-          p.enabled &&
-          (strictEnforcement()
-            ? p.capabilities.leadEnforcement === "enforced"
-            : p.capabilities.leadEnforcement !== "unsupported"),
-      ) ?? providers.find((p) => p.enabled);
-
-    if (!preferredProvider) {
-      error.set("No enabled provider is available for this Topic Lead.");
+    const selection = selectLeadProviderAndModel(
+      targetStore.providers(),
+      targetStore.modelsByProvider(),
+      strictEnforcement(),
+    );
+    if (!selection.ok) {
+      error.set(selection.error);
       return;
     }
-
-    const defaultModel =
-      resolvePiModelSelection(targetStore) ?? {
-        instanceId: preferredProvider.instanceId,
-        model:
-          preferredProvider.models.find((m) => m.isDefault)?.id ??
-          preferredProvider.models[0]?.id ??
-          "default",
-        options: [],
-      };
 
     busy.set(true);
     error.set(null);
@@ -144,10 +140,10 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
         briefMd: briefMd().trim(),
         leadThreadId,
         scratchProjectId,
-        providerInstanceId: preferredProvider.instanceId,
-        modelSelection: defaultModel,
+        providerInstanceId: selection.providerInstanceId,
+        modelSelection: selection.modelSelection,
         strictEnforcement: strictEnforcement(),
-        workerRuntimeCeiling: workerCeiling(),
+        workerRuntimeCeiling: effectiveWorkerCeiling(),
         maxAutoTurnsPerHumanTurn: 15,
         projects: boundProjectId
           ? [{ projectId: boundProjectId as ProjectId, isPrimary: true, note: "" }]
@@ -194,6 +190,7 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
               value={title()}
               onChange={({ value }) => title.set(value)}
               onSubmit={() => void handleSubmit()}
+              testID="new-topic-title-input"
             />
           </Field>
 
@@ -204,6 +201,7 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
               placeholder="Goals, constraints, and scope for the Lead Coordinator..."
               value={briefMd()}
               onChange={({ value }) => briefMd.set(value)}
+              testID="new-topic-brief-input"
             />
           </Field>
 
@@ -225,11 +223,11 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
           <Field>
             <FieldLabel label="Worker Execution Ceiling" />
             <CompactSelect
-              value={workerCeiling()}
+              value={effectiveWorkerCeiling()}
               onValueChange={({ value }) => {
                 if (value) workerCeiling.set(value as RuntimeMode);
               }}
-              items={CEILING_OPTIONS.map((mode) => ({
+              items={allowedCeilings().map((mode) => ({
                 value: mode,
                 title: formatRuntimeCeilingLabel(mode),
               }))}
@@ -256,6 +254,7 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
             label={busy() ? "Creating..." : "Create Topic"}
             disabled={busy() || title().trim().length === 0}
             onPress={() => void handleSubmit()}
+            testID="new-topic-submit"
           />
         </DialogFooter>
       </DialogContent>

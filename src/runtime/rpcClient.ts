@@ -767,12 +767,18 @@ function isScopeList(value: unknown): value is AuthScope[] {
 export async function listTopicsHttp(
   baseUrl: string,
   token: string,
+  options?: { includeArchived?: boolean },
 ): Promise<TopicShell[]> {
-  const payload = await requestJson<{ topics?: TopicShell[] }>(joinUrl(baseUrl, "/api/topics"), {
-    method: "GET",
-    headers: authGetHeaders(token),
-  });
-  return Array.isArray(payload.topics) ? payload.topics : [];
+  const query = options?.includeArchived === false ? "" : "?includeArchived=true";
+  const payload = await requestJson<TopicShell[] | { topics?: TopicShell[] }>(
+    joinUrl(baseUrl, `/api/topics${query}`),
+    {
+      method: "GET",
+      headers: authGetHeaders(token),
+    },
+  );
+  if (Array.isArray(payload)) return payload;
+  return Array.isArray(payload?.topics) ? payload.topics : [];
 }
 
 export async function getTopicDetailHttp(
@@ -795,7 +801,9 @@ export async function listTopicMemoryHistoryHttp(
   topicId: TopicId,
   entryId: TopicMemoryEntryId,
 ): Promise<TopicMemoryHistoryRecord[]> {
-  const payload = await requestJson<{ history?: TopicMemoryHistoryRecord[] }>(
+  const payload = await requestJson<
+    TopicMemoryHistoryRecord[] | { history?: TopicMemoryHistoryRecord[] }
+  >(
     joinUrl(
       baseUrl,
       `/api/topics/${encodeURIComponent(topicId)}/memory/${encodeURIComponent(entryId)}/history`,
@@ -805,7 +813,8 @@ export async function listTopicMemoryHistoryHttp(
       headers: authGetHeaders(token),
     },
   );
-  return Array.isArray(payload.history) ? payload.history : [];
+  if (Array.isArray(payload)) return payload;
+  return Array.isArray(payload?.history) ? payload.history : [];
 }
 
 export async function exchangePairingCode(
