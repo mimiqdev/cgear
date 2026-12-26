@@ -3129,7 +3129,7 @@ impl Orchestrator {
                 });
             }
 
-            let Some(mut task) = ProjectionStore::get_delegated_task(tx, task_id)? else {
+            let Some(task) = ProjectionStore::get_delegated_task(tx, task_id)? else {
                 dismiss_notification_by_id(tx, &entry.id)?;
                 return Ok(InternalWrite::default());
             };
@@ -3172,6 +3172,31 @@ impl Orchestrator {
 
             let topic_for_parent =
                 ProjectionStore::get_topic_by_lead_thread_id(tx, parent_thread_id)?;
+            if let Some(mut topic) = topic_for_parent.clone() {
+                if topic.automation_paused {
+                    release_claimed_notification(tx, &entry.id)?;
+                    return Ok(InternalWrite::default());
+                }
+                if topic.max_auto_turns_per_human_turn > 0 {
+                    let consecutive =
+                        consecutive_auto_turns_since_human(tx, &topic.id, &topic.lead_thread_id)?;
+                    if consecutive >= u64::from(topic.max_auto_turns_per_human_turn) {
+                        topic.automation_paused = true;
+                        topic.revision += 1;
+                        topic.updated_at = now.clone();
+                        release_claimed_notification(tx, &entry.id)?;
+                        events.push(PendingEvent {
+                            aggregate_kind: AggregateKind::Topic,
+                            stream_id: topic.id.to_string(),
+                            event: OrchestrationEvent::TopicUpdated { topic },
+                        });
+                        return Ok(InternalWrite {
+                            events,
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
             let session_active = self.session_active_check();
             let inherited_grant = if let Some(ref topic) = topic_for_parent {
                 let origin_grant = ProjectionStore::get_run(tx, &task.parent_run_id)?
@@ -3188,14 +3213,54 @@ impl Orchestrator {
                 None
             };
 
-            let text = format_delegated_completion_wake(&task);
+            // For Topic Lead threads, coalesce all currently pending sibling notifications
+            // from the same parent_run_id into one atomic wake turn.
+            let mut batch_entries: Vec<(NotificationMailboxEntry, DelegatedTaskRecord)> =
+                vec![(entry.clone(), task.clone())];
+            if topic_for_parent.is_some() {
+                let extra = find_ready_sibling_delegated_notifications(
+                    tx,
+                    parent_thread_id,
+                    &task.parent_run_id,
+                    &entry.id,
+                    &task.task_id,
+                )?;
+                batch_entries.extend(extra);
+            }
+            let batch_tasks: Vec<DelegatedTaskRecord> =
+                batch_entries.iter().map(|(_, t)| t.clone()).collect();
+            let text = if batch_tasks.len() == 1 {
+                format_delegated_completion_wake(&batch_tasks[0])
+            } else {
+                crate::wake_budget::format_delegated_completion_batch(
+                    &batch_tasks,
+                    crate::wake_budget::MAX_DELEGATED_COMPLETION_BYTES,
+                )
+            };
+            let batch_task_ids: Vec<DelegatedTaskId> =
+                batch_tasks.iter().map(|t| t.task_id.clone()).collect();
+            let batch_status = batch_tasks
+                .iter()
+                .skip(1)
+                .fold(batch_tasks[0].status, |acc, t| {
+                    combined_completion_status(acc, t.status)
+                });
+            let batch_title = if batch_tasks.len() == 1 {
+                batch_tasks[0].title.clone()
+            } else {
+                format!("{} delegated tasks", batch_tasks.len())
+            };
             let notification = Some(DelegatedNotification::DelegatedTask {
-                title: task.title.clone(),
-                task_ids: vec![task.task_id.clone()],
+                title: batch_title,
+                task_ids: batch_task_ids,
                 parent_run_id: task.parent_run_id.clone(),
-                status: task.status,
+                status: batch_status,
             });
-            let child_thread_id = task.child_thread_id.clone();
+            let sender_thread_id = if batch_tasks.len() == 1 {
+                Some(task.child_thread_id.clone())
+            } else {
+                None
+            };
             let has_active = parent_thread.active_run_id.is_some()
                 && matches!(
                     parent_thread.status,
@@ -3225,7 +3290,7 @@ impl Orchestrator {
                 && parent_thread.active_run_id.as_ref().is_some()
                 && active_run_allows_steer;
             let observer_run_id = if let Some((run_id, item)) =
-                merge_waiting_completion(tx, &parent_thread, &task, &text)?
+                merge_waiting_completion(tx, &parent_thread, &batch_tasks)?
             {
                 // Cross-grant merge must never escalate permissions: intersect grants on the queued wake run.
                 if topic_for_parent.is_some()
@@ -3273,7 +3338,7 @@ impl Orchestrator {
                     created_by: Actor::Agent,
                     creation_source: CreationSource::Server,
                     notification,
-                    sender_thread_id: Some(child_thread_id),
+                    sender_thread_id: sender_thread_id.clone(),
                     text: text.clone(),
                     attachments: Vec::new(),
                     created_at: now.clone(),
@@ -3347,7 +3412,7 @@ impl Orchestrator {
                     created_by: Actor::Agent,
                     creation_source: CreationSource::Server,
                     notification,
-                    sender_thread_id: Some(child_thread_id),
+                    sender_thread_id: sender_thread_id.clone(),
                     text: text.clone(),
                     attachments: Vec::new(),
                     created_at: now.clone(),
@@ -3389,16 +3454,21 @@ impl Orchestrator {
                 wake_run_id
             };
 
-            ProjectionStore::mark_notification_delivered(tx, &entry.id, &now)?;
-            task.completion_delivery = Some(CompletionDelivery::Claimed {
-                run_id: observer_run_id.clone(),
-            });
-            if task.work_state == DelegatedTaskWorkState::ResultAvailable {
-                task.work_state = DelegatedTaskWorkState::Completed;
+            for (batch_entry, mut batch_task) in batch_entries {
+                ProjectionStore::mark_notification_delivered(tx, &batch_entry.id, &now)?;
+                batch_task.completion_delivery = Some(CompletionDelivery::Claimed {
+                    run_id: observer_run_id.clone(),
+                });
+                if batch_task.work_state == DelegatedTaskWorkState::ResultAvailable {
+                    batch_task.work_state = DelegatedTaskWorkState::Completed;
+                }
+                batch_task.observed_by_parent_run_id = Some(observer_run_id.clone());
+                batch_task.updated_at = now.clone();
+                events.push(thread_event(
+                    parent_thread_id,
+                    OrchestrationEvent::DelegatedTaskUpdated { task: batch_task },
+                ));
             }
-            task.observed_by_parent_run_id = Some(observer_run_id);
-            task.updated_at = now.clone();
-            events.push(thread_event(parent_thread_id, OrchestrationEvent::DelegatedTaskUpdated { task }));
 
             outcome = DelegatedResultDeliveryOutcome::Delivered;
             Ok(InternalWrite {
@@ -4070,10 +4140,12 @@ impl Orchestrator {
                     thread.updated_at = completed_at.clone();
 
                     let is_archived = thread.archived_at.is_some();
+                    let topic_automation_paused =
+                        is_thread_topic_automation_paused(tx, &thread)?;
                     let queued_candidate = if is_archived {
                         None
                     } else {
-                        find_next_queued_run(tx, &thread_id)?
+                        find_next_queued_run_filtered(tx, &thread_id, topic_automation_paused)?
                     };
                     let has_queued_runs = queued_candidate.is_some();
                     let next_queued = if thread.queue_held {
@@ -4085,6 +4157,7 @@ impl Orchestrator {
                     let is_antigravity =
                         thread.model_selection.instance_id.as_str() == "antigravity";
                     if !is_archived
+                        && !topic_automation_paused
                         && let Some(goal) = thread.goal.as_mut()
                         && goal.status == ThreadGoalStatus::Active
                     {
@@ -4224,7 +4297,11 @@ impl Orchestrator {
                             candidate_opt = if thread.queue_held || is_archived {
                                 None
                             } else {
-                                find_next_queued_run(tx, &thread_id)?
+                                find_next_queued_run_filtered(
+                                    tx,
+                                    &thread_id,
+                                    topic_automation_paused,
+                                )?
                             };
                         } else {
                             promotable_next = Some(candidate);
@@ -4371,17 +4448,14 @@ impl Orchestrator {
                                 })
                                 .to_string(),
                                 status: "pending".to_owned(),
-                                created_at: completed_at,
+                                created_at: completed_at.clone(),
                                 delivered_at: None,
                             });
-                            effects.push(PendingEffect::new(
-                                task.parent_thread_id.clone(),
-                                OutboxEffect::DeliverDelegatedResult {
-                                    parent_thread_id: task.parent_thread_id,
-                                    parent_run_id: task.parent_run_id,
-                                    task_id: task.task_id,
-                                },
-                            ));
+                            effects.push(build_delegated_delivery_effect(
+                                tx,
+                                &task,
+                                &completed_at,
+                            )?);
                         }
                     }
 
@@ -4534,17 +4608,14 @@ impl Orchestrator {
                                 })
                                 .to_string(),
                                 status: "pending".to_owned(),
-                                created_at: failed_at,
+                                created_at: failed_at.clone(),
                                 delivered_at: None,
                             });
-                            effects.push(PendingEffect::new(
-                                task.parent_thread_id.clone(),
-                                OutboxEffect::DeliverDelegatedResult {
-                                    parent_thread_id: task.parent_thread_id,
-                                    parent_run_id: task.parent_run_id,
-                                    task_id: task.task_id,
-                                },
-                            ));
+                            effects.push(build_delegated_delivery_effect(
+                                tx,
+                                &task,
+                                &failed_at,
+                            )?);
                         }
                     }
 
@@ -4842,55 +4913,11 @@ fn cancel_pending_requests_for_thread(
 
 pub const DELEGATED_RESULT_INLINE_BYTES: usize = 16_000;
 
-fn truncate_utf8(s: &str, max_bytes: usize) -> (&str, bool) {
-    if s.len() <= max_bytes {
-        return (s, false);
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    (&s[..end], true)
-}
-
 pub fn format_delegated_completion_wake(task: &DelegatedTaskRecord) -> String {
-    let status_label = match task.status {
-        RunStatus::Completed => "completed",
-        RunStatus::Failed => "failed",
-        RunStatus::Interrupted => "interrupted",
-        RunStatus::Cancelled => "cancelled",
-        RunStatus::Running => "running",
-        RunStatus::Queued => "queued",
-    };
-    let title = task.title.split_whitespace().collect::<Vec<_>>().join(" ");
-    let header = if title.is_empty() {
-        format!(
-            "Delegated task [{status_label}] (taskId: {}, childThreadId: {})",
-            task.task_id, task.child_thread_id
-        )
-    } else {
-        format!(
-            "Delegated task \"{title}\" [{status_label}] (taskId: {}, childThreadId: {})",
-            task.task_id, task.child_thread_id
-        )
-    };
-    match task.summary.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(summary) => {
-            let (snippet, truncated) = truncate_utf8(summary, DELEGATED_RESULT_INLINE_BYTES);
-            if truncated {
-                format!(
-                    "{header}:\n{snippet}\n\n[Summary truncated at {DELEGATED_RESULT_INLINE_BYTES} bytes. Read full details with task_status {{\"taskId\":\"{}\"}} or cgear_thread_read {{\"threadId\":\"{}\"}}.]",
-                    task.task_id, task.child_thread_id
-                )
-            } else {
-                format!("{header}:\n{summary}")
-            }
-        }
-        None => format!(
-            "{header}. Read details with task_status {{\"taskId\":\"{}\"}} or cgear_thread_read {{\"threadId\":\"{}\"}}.",
-            task.task_id, task.child_thread_id
-        ),
-    }
+    crate::wake_budget::format_delegated_completion_batch(
+        std::slice::from_ref(task),
+        DELEGATED_RESULT_INLINE_BYTES.min(crate::wake_budget::MAX_DELEGATED_COMPLETION_BYTES),
+    )
 }
 
 pub fn delegated_completion_text(task_id: &DelegatedTaskId) -> String {
@@ -10973,17 +11000,10 @@ fn build_command(
                     source_id: task.task_id.to_string(),
                     payload_json: payload.to_string(),
                     status: "pending".to_owned(),
-                    created_at: now,
+                    created_at: now.clone(),
                     delivered_at: None,
                 });
-                effects.push(PendingEffect::new(
-                    parent_thread_id.clone(),
-                    OutboxEffect::DeliverDelegatedResult {
-                        parent_thread_id: parent_thread_id.clone(),
-                        parent_run_id: task.parent_run_id.clone(),
-                        task_id: task.task_id.clone(),
-                    },
-                ));
+                effects.push(build_delegated_delivery_effect(tx, &task, &now)?);
             }
 
             Ok(CommandDecision::Commit(CommandCommit {
@@ -12025,34 +12045,48 @@ fn withdraw_waiting_completion(
         run.queue_order = None;
         events.push(thread_event(&parent.id, OrchestrationEvent::RunUpdated { run }));
     } else {
-        let mut reports = Vec::new();
+        let mut remaining_tasks = Vec::new();
         for sibling_id in task_ids.iter() {
             let sibling = ProjectionStore::get_delegated_task(tx, sibling_id)?
                 .context("missing delegated sibling")?;
-            anyhow::ensure!(sibling.parent_thread_id == parent.id &&
-                sibling.parent_run_id == task.parent_run_id, "invalid completion cohort");
-            reports.push(format_delegated_completion_wake(&sibling));
-            if reports.len() == 1 {
-                *title = sibling.title;
-                *sender_thread_id = Some(sibling.child_thread_id);
+            anyhow::ensure!(
+                sibling.parent_thread_id == parent.id
+                    && sibling.parent_run_id == task.parent_run_id,
+                "invalid completion cohort"
+            );
+            if remaining_tasks.is_empty() {
+                *title = sibling.title.clone();
+                *sender_thread_id = Some(sibling.child_thread_id.clone());
                 *status = sibling.status;
             } else {
                 *status = combined_completion_status(*status, sibling.status);
             }
+            remaining_tasks.push(sibling);
         }
-        if reports.len() > 1 {
-            *title = format!("{} delegated tasks", reports.len());
+        if remaining_tasks.len() > 1 {
+            *title = format!("{} delegated tasks", remaining_tasks.len());
             *sender_thread_id = None;
         }
-        *text = reports.join("\n\n");
+        *text = if remaining_tasks.len() == 1 {
+            format_delegated_completion_wake(&remaining_tasks[0])
+        } else {
+            crate::wake_budget::format_delegated_completion_batch(
+                &remaining_tasks,
+                crate::wake_budget::MAX_DELEGATED_COMPLETION_BYTES,
+            )
+        };
         if parent.latest_run_id.as_ref() == Some(id) {
             parent.latest_message_preview = Some(preview_text(text));
             parent.updated_at = now.clone();
-            events.push(thread_event(&task.parent_thread_id,
-                OrchestrationEvent::ThreadUpdated { thread: parent }));
+            events.push(thread_event(
+                &task.parent_thread_id,
+                OrchestrationEvent::ThreadUpdated { thread: parent },
+            ));
         }
-        events.push(thread_event(&task.parent_thread_id,
-            OrchestrationEvent::TurnItemUpserted { item }));
+        events.push(thread_event(
+            &task.parent_thread_id,
+            OrchestrationEvent::TurnItemUpserted { item },
+        ));
     }
     Ok(true)
 }
@@ -12060,28 +12094,218 @@ fn withdraw_waiting_completion(
 fn merge_waiting_completion(
     tx: &Transaction<'_>,
     parent: &ThreadShell,
-    task: &DelegatedTaskRecord,
-    detail: &str,
+    incoming_tasks: &[DelegatedTaskRecord],
 ) -> Result<Option<(RunId, TurnItem)>> {
-    let Some(mut item) = waiting_completion(tx, parent, task, None)? else { return Ok(None) };
+    let Some(first_task) = incoming_tasks.first() else {
+        return Ok(None);
+    };
+    let Some(mut item) = waiting_completion(tx, parent, first_task, None)? else {
+        return Ok(None);
+    };
     let TurnItem::UserMessage {
-        run_id: Some(run_id), text, sender_thread_id,
-        notification: Some(DelegatedNotification::DelegatedTask {
-            title, task_ids, status, ..
-        }), ..
-    } = &mut item else { return Ok(None) };
-    // Split oversized cohorts rather than losing the last child's report.
-    if task_ids.contains(&task.task_id) || text.len() + 2 + detail.len() > 96_000 {
+        run_id: Some(run_id),
+        text,
+        sender_thread_id,
+        notification:
+            Some(DelegatedNotification::DelegatedTask {
+                title,
+                task_ids,
+                status,
+                ..
+            }),
+        ..
+    } = &mut item
+    else {
+        return Ok(None);
+    };
+    let mut added_any = false;
+    for incoming in incoming_tasks {
+        if !task_ids.contains(&incoming.task_id) {
+            task_ids.push(incoming.task_id.clone());
+            *status = combined_completion_status(*status, incoming.status);
+            added_any = true;
+        }
+    }
+    if !added_any {
         return Ok(None);
     }
-    task_ids.push(task.task_id.clone());
+    let mut all_tasks = Vec::with_capacity(task_ids.len());
+    for tid in task_ids.iter() {
+        if let Some(inc) = incoming_tasks.iter().find(|t| &t.task_id == tid) {
+            all_tasks.push(inc.clone());
+        } else if let Some(existing) = ProjectionStore::get_delegated_task(tx, tid)? {
+            all_tasks.push(existing);
+        }
+    }
     *title = format!("{} delegated tasks", task_ids.len());
-    *status = combined_completion_status(*status, task.status);
     // No individual child authored the combined prompt.
     *sender_thread_id = None;
-    text.push_str("\n\n");
-    text.push_str(detail);
+    *text = crate::wake_budget::format_delegated_completion_batch(
+        &all_tasks,
+        crate::wake_budget::MAX_DELEGATED_COMPLETION_BYTES,
+    );
     Ok(Some((run_id.clone(), item)))
+}
+
+fn is_thread_topic_automation_paused(tx: &Transaction<'_>, thread: &ThreadShell) -> Result<bool> {
+    if ProjectionStore::get_topic_by_lead_thread_id(tx, &thread.id)?
+        .is_some_and(|t| t.automation_paused)
+    {
+        return Ok(true);
+    }
+    if let Some(ref topic_id) = thread.attached_topic_id
+        && ProjectionStore::get_topic_shell(tx, topic_id)?.is_some_and(|t| t.automation_paused)
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn consecutive_auto_turns_since_human(
+    tx: &Transaction<'_>,
+    topic_id: &TopicId,
+    lead_thread_id: &ThreadId,
+) -> Result<u64> {
+    let user_floor: u64 = tx.query_row(
+        "SELECT COALESCE(MAX(ordinal), 0) FROM runs
+         WHERE thread_id = ?1 AND created_by = 'user' AND status != 'cancelled'",
+        [lead_thread_id.as_str()],
+        |row| row.get(0),
+    )?;
+    let floor_key = format!("topic_auto_budget_floor:{topic_id}");
+    let resume_floor: u64 = tx
+        .query_row(
+            "SELECT value FROM environment_meta WHERE key = ?1",
+            [floor_key.as_str()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let floor = user_floor.max(resume_floor);
+    let count: u64 = tx.query_row(
+        "SELECT COUNT(*) FROM runs
+         WHERE thread_id = ?1 AND ordinal > ?2 AND created_by = 'agent' AND status != 'cancelled'",
+        params![lead_thread_id.as_str(), floor],
+        |row| row.get(0),
+    )?;
+    Ok(count)
+}
+
+fn find_ready_sibling_delegated_notifications(
+    tx: &Transaction<'_>,
+    parent_thread_id: &ThreadId,
+    parent_run_id: &RunId,
+    exclude_entry_id: &str,
+    exclude_task_id: &DelegatedTaskId,
+) -> Result<Vec<(NotificationMailboxEntry, DelegatedTaskRecord)>> {
+    let mut stmt = tx.prepare(
+        "SELECT id, thread_id, source_kind, source_id, payload_json, status, created_at, delivered_at
+         FROM notification_mailbox
+         WHERE thread_id = ?1
+           AND source_kind = 'delegated_task'
+           AND status = 'pending'
+           AND id != ?2
+         ORDER BY created_at ASC",
+    )?;
+    let rows = stmt
+        .query_map(
+            params![parent_thread_id.as_str(), exclude_entry_id],
+            |row| {
+                Ok(NotificationMailboxEntry {
+                    id: row.get(0)?,
+                    thread_id: ThreadId::new(row.get::<_, String>(1)?),
+                    source_kind: row.get(2)?,
+                    source_id: row.get(3)?,
+                    payload_json: row.get(4)?,
+                    status: row.get(5)?,
+                    created_at: IsoDateTime::new(row.get::<_, String>(6)?),
+                    delivered_at: row.get::<_, Option<String>>(7)?.map(IsoDateTime::new),
+                })
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::new();
+    let mut seen_tasks = std::collections::HashSet::new();
+    seen_tasks.insert(exclude_task_id.as_str().to_owned());
+    for entry in rows {
+        if !seen_tasks.insert(entry.source_id.clone()) {
+            continue;
+        }
+        let task_id = DelegatedTaskId::new(entry.source_id.clone());
+        let Some(task) = ProjectionStore::get_delegated_task(tx, &task_id)? else {
+            continue;
+        };
+        if &task.parent_thread_id != parent_thread_id || &task.parent_run_id != parent_run_id {
+            continue;
+        }
+        if matches!(
+            task.work_state,
+            DelegatedTaskWorkState::Completed | DelegatedTaskWorkState::Cancelled
+        ) || !ProjectionStore::should_wake_for_result(tx, &task)?
+        {
+            continue;
+        }
+        out.push((entry, task));
+    }
+    Ok(out)
+}
+
+fn build_delegated_delivery_effect(
+    tx: &Transaction<'_>,
+    task: &DelegatedTaskRecord,
+    now: &IsoDateTime,
+) -> Result<PendingEffect> {
+    let effect = OutboxEffect::DeliverDelegatedResult {
+        parent_thread_id: task.parent_thread_id.clone(),
+        parent_run_id: task.parent_run_id.clone(),
+        task_id: task.task_id.clone(),
+    };
+    let is_topic_lead =
+        ProjectionStore::get_topic_by_lead_thread_id(tx, &task.parent_thread_id)?.is_some();
+    if !is_topic_lead {
+        return Ok(PendingEffect::new(task.parent_thread_id.clone(), effect));
+    }
+    let active_siblings: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM delegated_tasks
+         WHERE parent_thread_id = ?1
+           AND parent_run_id = ?2
+           AND task_id != ?3
+           AND work_state IN ('working', 'waiting_for_children')
+           AND status IN ('queued', 'running')",
+        params![
+            task.parent_thread_id.as_str(),
+            task.parent_run_id.as_str(),
+            task.task_id.as_str(),
+        ],
+        |row| row.get(0),
+    )?;
+    if active_siblings > 0 {
+        let base_dt = chrono::DateTime::parse_from_rfc3339(now.as_str())
+            .map(|dt| dt.with_timezone(&chrono::Utc))
+            .unwrap_or_else(|_| chrono::Utc::now());
+        let delayed = (base_dt
+            + chrono::Duration::seconds(crate::wake_budget::TOPIC_COMPLETION_COALESCE_SECS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        Ok(PendingEffect::with_available_at(
+            task.parent_thread_id.clone(),
+            effect,
+            IsoDateTime::new(delayed),
+        ))
+    } else {
+        // Last sibling in the cohort just settled: release any previously delayed pending
+        // delivery effects for this Lead thread so the batch wakes immediately.
+        tx.execute(
+            "UPDATE effect_outbox
+             SET available_at = ?1, updated_at = ?1
+             WHERE thread_id = ?2
+               AND effect_type = 'deliverDelegatedResult'
+               AND status = 'pending'
+               AND available_at > ?1",
+            params![now.as_str(), task.parent_thread_id.as_str()],
+        )?;
+        Ok(PendingEffect::new(task.parent_thread_id.clone(), effect))
+    }
 }
 
 fn combined_completion_status(left: RunStatus, right: RunStatus) -> RunStatus {
@@ -12094,6 +12318,14 @@ fn combined_completion_status(left: RunStatus, right: RunStatus) -> RunStatus {
 }
 
 fn find_next_queued_run(tx: &Transaction<'_>, thread_id: &ThreadId) -> Result<Option<RunRecord>> {
+    find_next_queued_run_filtered(tx, thread_id, false)
+}
+
+fn find_next_queued_run_filtered(
+    tx: &Transaction<'_>,
+    thread_id: &ThreadId,
+    user_only: bool,
+) -> Result<Option<RunRecord>> {
     // Only the head of each lane competes by request time. A manual reorder
     // therefore changes the message lane without dragging automatic work along.
     let id: Option<String> = tx.query_row(
@@ -12105,14 +12337,17 @@ fn find_next_queued_run(tx: &Transaction<'_>, thread_id: &ThreadId) -> Result<Op
                      WHEN 'delegated_task' THEN 0
                      WHEN 'delegated_question' THEN 1
                      ELSE 2 END AS lane
-            FROM runs r WHERE r.thread_id = ?1 AND r.status = 'queued'
+            FROM runs r
+            WHERE r.thread_id = ?1
+              AND r.status = 'queued'
+              AND (?2 = 0 OR r.created_by = 'user')
          ), ranked AS (
             SELECT id, requested_at, lane,
                    ROW_NUMBER() OVER (PARTITION BY lane ORDER BY position, ordinal) AS pos
             FROM queued
          )
          SELECT id FROM ranked WHERE pos = 1 ORDER BY requested_at, lane LIMIT 1",
-        [thread_id.as_str()],
+        params![thread_id.as_str(), if user_only { 1_i64 } else { 0_i64 }],
         |row| row.get(0),
     ).optional()?;
     match id {

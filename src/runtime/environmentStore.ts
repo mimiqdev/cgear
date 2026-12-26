@@ -11,6 +11,7 @@ import type {
   GitHookProgress,
   PeerLinkId,
   PeerLinkRecord,
+  PendingAttentionItem,
   ProviderInstanceDescriptor,
   ProviderInstanceId,
   ProviderModelInfo,
@@ -161,6 +162,7 @@ export class EnvironmentStore {
 
   readonly projects: Signal<ProjectShell[]> = signal<ProjectShell[]>([]);
   readonly topics: Signal<TopicShell[]> = signal<TopicShell[]>([]);
+  readonly pendingAttention: Signal<PendingAttentionItem[]> = signal<PendingAttentionItem[]>([]);
   readonly threads: Signal<ThreadShell[]> = signal<ThreadShell[]>([]);
   readonly shellSeq: Signal<number> = signal<number>(0);
 
@@ -294,10 +296,14 @@ export class EnvironmentStore {
         return existing !== undefined && existing.revision > topic.revision ? existing : topic;
       });
       const incomingTopicIds = new Set(incomingTopics.map((topic) => topic.id));
+      const incomingAttention = Array.isArray(msg.pendingAttention)
+        ? [...msg.pendingAttention]
+        : [];
       const visibleProjects = msg.projects.filter((p) => p.projectKind !== "topic_scratch");
       batch(() => {
         this.projects.set(visibleProjects);
         this.topics.set(incomingTopics);
+        this.pendingAttention.set(incomingAttention);
         this.threads.set(nextThreads);
         this.shellSeq.set(msg.seq);
         this.shellHydrated.set(true);
@@ -341,6 +347,17 @@ export class EnvironmentStore {
       for (const thread of nextThreads) {
         this.updateCachedThreadShell(thread);
       }
+      return;
+    }
+
+    if (msg.type === "attentionUpdated") {
+      if (msg.seq < currentSeq) return;
+      batch(() => {
+        this.pendingAttention.set([...msg.items]);
+        if (msg.seq > currentSeq) {
+          this.shellSeq.set(msg.seq);
+        }
+      });
       return;
     }
 
@@ -1284,6 +1301,7 @@ export class EnvironmentStore {
       this.modelsByProvider.set({});
       this.projects.set([]);
       this.topics.set([]);
+      this.pendingAttention.set([]);
       this.threads.set([]);
       this.shellSeq.set(0);
       this.activeThreadId.set(null);

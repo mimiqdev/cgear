@@ -2413,6 +2413,17 @@ async fn continue_interrupted_threads_on_startup(orchestrator: &Orchestrator) ->
             if thread.archived_at.is_some() {
                 continue;
             }
+            if ProjectionStore::get_topic_by_lead_thread_id(conn, &thread.id)?
+                .is_some_and(|t| t.automation_paused)
+            {
+                continue;
+            }
+            if let Some(ref topic_id) = thread.attached_topic_id
+                && ProjectionStore::get_topic_shell(conn, topic_id)?
+                    .is_some_and(|t| t.automation_paused)
+            {
+                continue;
+            }
             if let Some(handoff) = thread.handoff.as_ref()
                 && matches!(
                     handoff.status,

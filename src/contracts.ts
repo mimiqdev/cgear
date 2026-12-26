@@ -2119,6 +2119,27 @@ export type OutboxEffect =
       runId: RunId;
     };
 
+export type AttentionRequestKind =
+  | "command"
+  | "file_change"
+  | "file_read"
+  | "permission"
+  | "mcp_elicitation"
+  | "user_input"
+  | "secret_request"
+  | "automation_paused"
+  | "summary_interrupted";
+
+export interface PendingAttentionItem {
+  threadId: ThreadId;
+  topicId?: TopicId;
+  requestKind: AttentionRequestKind;
+  requestId: string;
+  title: string;
+  summary?: string;
+  createdAt: IsoDateTime;
+}
+
 export type ShellStreamMessage =
   | {
       type: "snapshot";
@@ -2126,6 +2147,7 @@ export type ShellStreamMessage =
       projects: ProjectShell[];
       threads: ThreadShell[];
       topics?: TopicShell[];
+      pendingAttention?: PendingAttentionItem[];
     }
   | {
       type: "projectUpserted";
@@ -2151,6 +2173,11 @@ export type ShellStreamMessage =
       type: "topicUpserted";
       seq: number;
       topic: TopicShell;
+    }
+  | {
+      type: "attentionUpdated";
+      seq: number;
+      items: PendingAttentionItem[];
     }
   | {
       type: "synchronized";

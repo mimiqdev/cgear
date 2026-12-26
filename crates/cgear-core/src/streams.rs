@@ -77,6 +77,7 @@ impl ShellSubscription {
             projects: snap.projects,
             threads: snap.threads,
             topics: snap.topics,
+            pending_attention: snap.pending_attention,
         })
     }
 
@@ -101,10 +102,15 @@ impl ShellSubscription {
             match self.live.recv().await {
                 Ok(msg) => {
                     let seq = shell_msg_seq(&msg);
-                    if seq <= self.head_seq {
+                    let is_attention = matches!(msg, ShellStreamMessage::AttentionUpdated { .. });
+                    if if is_attention {
+                        seq < self.head_seq
+                    } else {
+                        seq <= self.head_seq
+                    } {
                         continue;
                     }
-                    self.head_seq = seq;
+                    self.head_seq = self.head_seq.max(seq);
                     return Some(msg);
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => self.needs_resync = true,
@@ -124,10 +130,15 @@ impl ShellSubscription {
             match self.live.try_recv() {
                 Ok(msg) => {
                     let seq = shell_msg_seq(&msg);
-                    if seq <= self.head_seq {
+                    let is_attention = matches!(msg, ShellStreamMessage::AttentionUpdated { .. });
+                    if if is_attention {
+                        seq < self.head_seq
+                    } else {
+                        seq <= self.head_seq
+                    } {
                         continue;
                     }
-                    self.head_seq = seq;
+                    self.head_seq = self.head_seq.max(seq);
                     return Some(msg);
                 }
                 Err(broadcast::error::TryRecvError::Lagged(_)) => {
@@ -303,6 +314,7 @@ impl ShellStream {
                                 projects: snap.projects,
                                 threads: snap.threads,
                                 topics: snap.topics,
+                                pending_attention: snap.pending_attention,
                             });
                             queue.push_back(ShellStreamMessage::Synchronized { seq: snap.seq });
                             snap.seq
@@ -312,6 +324,11 @@ impl ShellStream {
                                     queue.push_back(msg);
                                 }
                             }
+                            let attention = ProjectionStore::list_pending_attention(tx)?;
+                            queue.push_back(ShellStreamMessage::AttentionUpdated {
+                                seq: head,
+                                items: attention,
+                            });
                             queue.push_back(ShellStreamMessage::Synchronized { seq: head });
                             head
                         }
@@ -322,6 +339,7 @@ impl ShellStream {
                             projects: snap.projects,
                             threads: snap.threads,
                             topics: snap.topics,
+                            pending_attention: snap.pending_attention,
                         });
                         queue.push_back(ShellStreamMessage::Synchronized { seq: snap.seq });
                         snap.seq
@@ -334,6 +352,7 @@ impl ShellStream {
                         projects: snap.projects,
                         threads: snap.threads,
                         topics: snap.topics,
+                        pending_attention: snap.pending_attention,
                     });
                     queue.push_back(ShellStreamMessage::Synchronized { seq: snap.seq });
                     snap.seq
@@ -480,6 +499,7 @@ fn shell_msg_seq(msg: &ShellStreamMessage) -> u64 {
         | ShellStreamMessage::ThreadUpserted { seq, .. }
         | ShellStreamMessage::ThreadRemoved { seq, .. }
         | ShellStreamMessage::TopicUpserted { seq, .. }
+        | ShellStreamMessage::AttentionUpdated { seq, .. }
         | ShellStreamMessage::Synchronized { seq } => *seq,
     }
 }

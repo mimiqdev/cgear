@@ -17,6 +17,7 @@ mod thread_search;
 mod thread_title;
 pub mod topic_commands;
 pub mod topic_prompt;
+pub mod wake_budget;
 pub mod workspace_hooks;
 
 pub use assistant_citations::{

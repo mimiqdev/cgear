@@ -1810,6 +1810,37 @@ impl OutboxEffect {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionRequestKind {
+    Command,
+    FileChange,
+    FileRead,
+    Permission,
+    McpElicitation,
+    UserInput,
+    SecretRequest,
+    AutomationPaused,
+    SummaryInterrupted,
+}
+
+/// Server-projected summary of an actionable item requiring human attention.
+/// Stable identity key per environment: `(thread_id, request_kind, request_id)`.
+/// Never contains plaintext secret values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingAttentionItem {
+    pub thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_id: Option<TopicId>,
+    pub request_kind: AttentionRequestKind,
+    pub request_id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    pub created_at: IsoDateTime,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ShellStreamMessage {
@@ -1820,6 +1851,8 @@ pub enum ShellStreamMessage {
         threads: Vec<ThreadShell>,
         #[serde(default)]
         topics: Vec<TopicShell>,
+        #[serde(default)]
+        pending_attention: Vec<PendingAttentionItem>,
     },
     #[serde(rename_all = "camelCase")]
     ProjectUpserted { seq: u64, project: ProjectShell },
@@ -1831,6 +1864,11 @@ pub enum ShellStreamMessage {
     ThreadRemoved { seq: u64, thread_id: ThreadId },
     #[serde(rename_all = "camelCase")]
     TopicUpserted { seq: u64, topic: TopicShell },
+    #[serde(rename_all = "camelCase")]
+    AttentionUpdated {
+        seq: u64,
+        items: Vec<PendingAttentionItem>,
+    },
     #[serde(rename_all = "camelCase")]
     Synchronized { seq: u64 },
 }
