@@ -692,22 +692,23 @@ export function ApprovalBar(props: ApprovalBarProps) {
     const all = currentEntries();
     if (anchored === null) return all;
     if (anchored.requestKind === "secret_request") return [];
-    const matched = all.filter((entry) => entry.request.id === anchored.requestId);
-    return matched.length > 0 ? matched : all;
+    // Never fall back to unrelated cards during the transient window between
+    // thread requestUpdated and shell attentionUpdated; wait for attention reconciliation.
+    return all.filter((entry) => entry.request.id === anchored.requestId);
   });
   const visiblePendingSecretRequests = computed(() => {
     const anchored = anchoredSameThreadItem();
     const all = pendingSecretRequests();
     if (anchored === null) return all;
     if (anchored.requestKind !== "secret_request") return [];
-    const matched = all.filter((item) => item.requestId === anchored.requestId);
-    return matched.length > 0 ? matched : all;
+    return all.filter((item) => item.requestId === anchored.requestId);
   });
 
   const activeShortcutCardKey = computed<string | null>(() => {
     const anchored = anchoredSameThreadItem();
     const envId = activeEnvId();
-    if (anchored !== null && envId !== null && anchored.requestKind !== "secret_request") {
+    if (anchored !== null && envId !== null) {
+      if (anchored.requestKind === "secret_request") return null;
       const anchoredKey = requestTargetKey(envId, anchored.threadId, anchored.requestId);
       const matchingMain = visibleCurrentEntries().find(
         (entry) =>
@@ -716,7 +717,7 @@ export function ApprovalBar(props: ApprovalBarProps) {
           entry.request.status === "pending" &&
           (entry.request.questions?.length ?? 0) > 0,
       );
-      if (matchingMain !== undefined) return anchoredKey;
+      return matchingMain !== undefined ? anchoredKey : null;
     }
     const candidates: string[] = [];
     for (const entry of visibleCurrentEntries()) {

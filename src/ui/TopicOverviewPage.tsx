@@ -576,24 +576,37 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
           t.id !== leadId &&
           t.lineage.parentThreadId === leadId,
       )
-      .map((t) => ({
-        taskId: t.id,
-        parentThreadId: leadId,
-        parentRunId: t.latestRunId ?? "",
-        childThreadId: t.id,
-        childRunId: t.latestRunId ?? null,
-        title: t.title,
-        modelSelection: t.modelSelection,
-        runtimeMode: t.runtimeMode,
-        interactionMode: t.interactionMode,
-        status: t.status === "running" ? ("running" as const) : ("completed" as const),
-        workState: t.status === "running" ? ("working" as const) : ("completed" as const),
-        hasPendingApproval: t.pendingRequestCount > 0,
-        hasPendingQuestion: false,
-        createdAt: t.createdAt,
-        updatedAt: t.updatedAt,
-        completedAt: null,
-      }));
+      .map((t) => {
+        const isActive = t.status === "running" || t.status === "waiting_approval";
+        const isFailed = t.status === "error" || t.status === "interrupted";
+        return {
+          taskId: t.id,
+          parentThreadId: leadId,
+          parentRunId: t.latestRunId ?? "",
+          childThreadId: t.id,
+          childRunId: t.latestRunId ?? null,
+          title: t.title,
+          role: "worker",
+          modelSelection: t.modelSelection,
+          runtimeMode: t.runtimeMode,
+          interactionMode: t.interactionMode,
+          status: isActive
+            ? ("running" as const)
+            : isFailed
+              ? ("failed" as const)
+              : ("completed" as const),
+          workState: isActive
+            ? ("working" as const)
+            : isFailed
+              ? ("failed" as const)
+              : ("completed" as const),
+          hasPendingApproval: t.pendingRequestCount > 0 || t.status === "waiting_approval",
+          hasPendingQuestion: false,
+          createdAt: t.createdAt,
+          updatedAt: t.updatedAt,
+          completedAt: null,
+        };
+      });
   });
 
   return (

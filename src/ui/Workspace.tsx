@@ -212,8 +212,18 @@ export function Workspace(props: WorkspaceProps) {
       if (anchor !== null) anchoredAttentionKey.set(null);
       return;
     }
-    if (anchor === null) return;
     const topicItems = registry.getTopicPendingAttention(ctx.environmentId, ctx.topic.id);
+    if (anchor === null) {
+      if (ctx.isViewingWorker) {
+        const sameThreadItem = topicItems.find(
+          (entry) => entry.item.threadId === ctx.activeThread.id,
+        );
+        if (sameThreadItem !== undefined) {
+          anchoredAttentionKey.set(sameThreadItem.key);
+        }
+      }
+      return;
+    }
     const currentAnchored = topicItems.find((entry) => entry.key === anchor);
     if (currentAnchored !== undefined && currentAnchored.item.threadId !== ctx.activeThread.id) {
       const sameThreadItem = topicItems.find(
