@@ -44,6 +44,7 @@ import { isAuthHttpError, type ClientRegistry } from "../runtime";
 import { keybindingsStore } from "./keybindings";
 import { resolveCommandShortcutLabel } from "./commandPaletteLogic";
 import { ThreadDetailsPanel } from "./ThreadDetailsPanel";
+import type { ThreadDetailsPresentation } from "./threadDetailsLayout";
 import {
   formatIssueChipLabel,
   formatIssueTooltip,
@@ -75,6 +76,11 @@ import {
   type ProjectScriptEditorResult,
 } from "./ProjectScriptEditor";
 
+export interface ChatHeaderProjectScriptActions {
+  runScript: (script: ProjectScript) => void;
+  openAddScriptEditor: () => void;
+}
+
 export interface ChatHeaderProps {
   registry: ClientRegistry;
   onOpenSubagent?: (threadId: ThreadId | null) => void;
@@ -84,6 +90,11 @@ export interface ChatHeaderProps {
   createPrRequestNonce?: number;
   inspectorOpen?: boolean;
   onToggleInspector?: () => void;
+  threadDetailsPresentation?: ThreadDetailsPresentation;
+  threadDetailsOpen?: boolean;
+  onToggleThreadDetailsInline?: () => void;
+  onThreadDetailsPopoverOpenChange?: (open: boolean) => void;
+  onRegisterProjectScriptActions?: (actions: ChatHeaderProjectScriptActions | null) => void;
   onOpenHandoff?: () => void;
   onOpenCommandPalette?: () => void;
   onOpenScriptPreview?: (request: ScriptPreviewRequest) => void;
@@ -652,7 +663,7 @@ export function ChatHeader(props: ChatHeaderProps) {
     const env = props.registry.activeEnvironmentId();
     const tid = props.registry.activeThreadId();
     if (env === null || tid === null || scriptsBusy() || scriptsSaving() ||
-        !projectScripts().includes(script)) return;
+        !projectScripts().some((entry) => entry.id === script.id)) return;
     const preview = script.autoOpenPreview && script.previewUrl
       ? scriptPreviewRequest(props.registry, script.previewUrl) : null;
     const generation = scriptsGeneration;
@@ -716,6 +727,18 @@ export function ChatHeader(props: ChatHeaderProps) {
       scopeKey: scriptThreadScope(),
     });
   };
+
+  effect(() => {
+    const register = props.onRegisterProjectScriptActions;
+    if (register === undefined) return;
+    register({
+      runScript: (script) => {
+        void runProjectScript(script);
+      },
+      openAddScriptEditor,
+    });
+    cleanup(() => register(null));
+  });
 
   const openEditScriptEditor = (script: ProjectScript) => {
     if (script.source !== "settings" || scriptsSaving()) return;
@@ -1657,6 +1680,10 @@ export function ChatHeader(props: ChatHeaderProps) {
           <If when={activeThread() !== null && props.onOpenSubagent !== undefined}>
             <ThreadDetailsPanel
               registry={props.registry}
+              presentation={props.threadDetailsPresentation}
+              open={props.threadDetailsOpen}
+              onToggleInline={props.onToggleThreadDetailsInline}
+              onPopoverOpenChange={props.onThreadDetailsPopoverOpenChange}
               onOpenSubagent={(id) => props.onOpenSubagent?.(id)}
               onOpenPullRequest={props.onOpenPullRequest}
               onOpenIssue={props.onOpenIssue}

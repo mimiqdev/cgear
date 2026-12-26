@@ -45,7 +45,21 @@ import { MainSubagentStatus } from "./SubagentsTab";
 import { ApprovalBar } from "./ApprovalBar";
 import { clearComposerCache } from "./composerDraftState";
 import { ChatComposer, type CitationInsertRequest, type ComposerVimHandle } from "./ChatComposer";
-import { ChatHeader } from "./ChatHeader";
+import { ChatHeader, type ChatHeaderProjectScriptActions } from "./ChatHeader";
+import { ThreadDetailsInlineCard } from "./ThreadDetailsPanel";
+import {
+  estimateChatCanvasWidth,
+  promotePopoverToInline,
+  readPersistedThreadDetailsVisibility,
+  resolveThreadDetailsLayout,
+  selectThreadDetailsVisibility,
+  setThreadDetailsOpen,
+  syncThreadDetailsWithInspectorTransition,
+  threadDetailsContextKey,
+  toggleThreadDetailsOpen,
+  writePersistedThreadDetailsVisibility,
+  type ThreadDetailsVisibility,
+} from "./threadDetailsLayout";
 import { CommandPalette } from "./CommandPalette";
 import { HandoffDialog } from "./HandoffDialog";
 import { connectionMeta, describeError, dispatchChecked, resolvePiModelSelection } from "./logic";
@@ -231,6 +245,121 @@ export function Workspace(props: WorkspaceProps) {
     computeTitleBarInsets(rawTitleBar(), false).sidebarLeftInset,
   );
   const inspectorOpen = computed(() => layout().inspectorVisible);
+
+  const threadDetailsVisibilityByContext = signal<Record<string, ThreadDetailsVisibility>>(
+    readPersistedThreadDetailsVisibility(storage),
+  );
+  const measuredChatCanvasSize = signal<{ width: number; height: number } | null>(null);
+  let headerProjectScriptActions: ChatHeaderProjectScriptActions | null = null;
+
+  const activeThreadDetailsKey = computed(() => {
+    const envId = registry.activeEnvironmentId();
+    const tid = registry.activeThreadId();
+    return envId !== null && tid !== null ? threadDetailsContextKey(envId, tid) : null;
+  });
+
+  const activeThreadDetailsVisibility = computed(() =>
+    selectThreadDetailsVisibility(threadDetailsVisibilityByContext(), activeThreadDetailsKey()),
+  );
+
+  const estimatedChatCanvasWidth = computed(() =>
+    estimateChatCanvasWidth({
+      viewportWidth: effectiveViewportWidth(),
+      sidebarOccupiedWidth: layout().sidebarOccupiedWidth,
+      inlineInspectorVisible: layout().inlineInspectorVisible,
+      displayedInspectorWidth: layout().displayedInspectorWidth,
+    }),
+  );
+
+  const chatCanvasWidth = computed(() => {
+    if (props.viewportWidthOverride !== undefined) {
+      return estimatedChatCanvasWidth();
+    }
+    return measuredChatCanvasSize()?.width ?? estimatedChatCanvasWidth();
+  });
+
+  const chatCanvasHeight = computed(() => {
+    const measured = measuredChatCanvasSize()?.height;
+    if (measured !== undefined && Number.isFinite(measured) && measured > 0) return measured;
+    const winHeight = windowSize().height;
+    return Number.isFinite(winHeight) && winHeight > 0 ? Math.max(0, winHeight - 48) : null;
+  });
+
+  const threadDetailsLayout = computed(() =>
+    resolveThreadDetailsLayout({
+      canvasWidth: chatCanvasWidth(),
+      canvasHeight: chatCanvasHeight(),
+      inlineOpen: activeThreadDetailsVisibility().inlineOpen,
+    }),
+  );
+
+  const threadDetailsOpen = computed(() =>
+    threadDetailsLayout().mode === "inline"
+      ? activeThreadDetailsVisibility().inlineOpen
+      : activeThreadDetailsVisibility().popoverOpen,
+  );
+
+  const toggleThreadDetailsInline = () => {
+    const key = activeThreadDetailsKey();
+    if (key === null) return;
+    const next = toggleThreadDetailsOpen(threadDetailsVisibilityByContext(), key, "inline");
+    threadDetailsVisibilityByContext.set(next);
+    writePersistedThreadDetailsVisibility(next, storage);
+  };
+
+  const setThreadDetailsPopoverOpen = (open: boolean) => {
+    const key = activeThreadDetailsKey();
+    if (key === null) return;
+    threadDetailsVisibilityByContext.set(
+      setThreadDetailsOpen(threadDetailsVisibilityByContext(), key, "popover", open),
+    );
+  };
+
+  // Match T3: when the chat canvas widens into inline mode while a popover is
+  // open, seamlessly promote it into the docked inline card.
+  effect(() => {
+    if (threadDetailsLayout().mode !== "inline") return;
+    const key = activeThreadDetailsKey();
+    if (key === null) return;
+    const current = selectThreadDetailsVisibility(threadDetailsVisibilityByContext(), key);
+    if (!current.popoverOpen) return;
+    const next = promotePopoverToInline(untracked(threadDetailsVisibilityByContext), key);
+    threadDetailsVisibilityByContext.set(next);
+    writePersistedThreadDetailsVisibility(next, storage);
+  });
+
+  // Match T3: opening the inspector closes a transient details popover; closing
+  // the inspector promotes an open popover back to inline.
+  let prevInspectorOpen = untracked(inspectorOpen);
+  effect(() => {
+    const nextInspectorOpen = inspectorOpen();
+    if (nextInspectorOpen === prevInspectorOpen) return;
+    const wasOpen = prevInspectorOpen;
+    prevInspectorOpen = nextInspectorOpen;
+    const key = untracked(activeThreadDetailsKey);
+    if (key === null) return;
+    const currentMap = untracked(threadDetailsVisibilityByContext);
+    const nextMap = syncThreadDetailsWithInspectorTransition(
+      currentMap,
+      key,
+      wasOpen,
+      nextInspectorOpen,
+    );
+    if (nextMap !== currentMap) {
+      threadDetailsVisibilityByContext.set(nextMap);
+      writePersistedThreadDetailsVisibility(nextMap, storage);
+    }
+  });
+
+  effect(() => {
+    if (
+      activeMainPage() !== "chat" ||
+      layout().chatColumnMaximizedAway ||
+      registry.activeThreadId() === null
+    ) {
+      measuredChatCanvasSize.set(null);
+    }
+  });
 
   const resetSidebarWidth = () => {
     clearSidebarWidth(storage);
@@ -1755,6 +1884,13 @@ export function Workspace(props: WorkspaceProps) {
               registry={registry}
               inspectorOpen={inspectorOpen()}
               onToggleInspector={toggleInspector}
+              threadDetailsPresentation={threadDetailsLayout().mode}
+              threadDetailsOpen={threadDetailsOpen()}
+              onToggleThreadDetailsInline={toggleThreadDetailsInline}
+              onThreadDetailsPopoverOpenChange={setThreadDetailsPopoverOpen}
+              onRegisterProjectScriptActions={(actions) => {
+                headerProjectScriptActions = actions;
+              }}
               onOpenHandoff={openHandoffDialog}
               onOpenCommandPalette={openCommandPaletteDialog}
               onOpenTerminal={id => { requestedPreview.set(null); requestedTerminal.set(id); openInspector(); }}
@@ -1852,91 +1988,128 @@ export function Workspace(props: WorkspaceProps) {
             </If>
 
             <If when={registry.initialized() && activeThread() !== null}>
-              <If when={sideChatErrorBanner() !== null}>
-                <Alert
-                  variant="destructive"
-                  icon="circle-alert"
-                  testID="workspace-side-chat-error"
-                  class="shrink-0 flex-row items-center justify-between gap-2 rounded-none border-x-0 border-t-0 border-b border-destructive/30 bg-destructive/10 px-3 py-1"
-                >
-                  <AlertDescription
-                    description={sideChatErrorBanner() ?? ""}
-                    class="flex-1 min-w-0 text-xs"
-                  />
-                  <UiIconButton
-                    icon="x"
-                    size="xs"
-                    accessibilityLabel="Dismiss side chat error"
-                    onPress={() => sideChatErrorBanner.set(null)}
-                  />
-                </Alert>
-              </If>
-              <Timeline
-                registry={registry}
-                onOpenThread={openSubagentInInspector}
-                onOpenFile={openFileInInspector}
-                onOpenPullRequest={openPullRequestInInspector}
-                focusedEditor={() => focusedEditor}
-                onQuoteText={(quote) => {
-                  plainQuote.set(quote);
-                }}
-                citationEditorOpen={citationEditorOpen()}
-                modalOpen={isAnyDialogOpen()}
-                onQuoteCitation={addActiveCitation}
-                onAskInSideChat={
-                  sideChatAvailable()
-                    ? (citation) => {
-                        void sideChatController.openDraft({ citation });
-                      }
-                    : undefined
-                }
-                onJumpToCitation={jumpToCitationSource}
-                requestedItemId={requestedItemId()}
-                onClearRequestedItem={() => requestedItemId.set(null)}
-                requestedCitation={requestedCitation()}
-                onClearRequestedCitation={() => requestedCitation.set(null)}
-                onVimController={(controller) => {
-                  timelineVimController = controller;
-                }}
-              />
-              <If when={activeThread()?.lineage.relationshipToParent === "subagent"}>
-                <MainSubagentStatus registry={registry} />
-              </If>
-              <ApprovalBar registry={registry} />
-              <ChatComposer
-                registry={registry}
-                onOpenFile={openFileInInspector}
-                onEditorFocus={(editor) => {
-                  focusedEditor = editor;
-                  composerFocused.set(editor !== null);
-                }}
-                onVimHandle={(handle) => {
-                  composerVimHandle = handle;
-                }}
-                pendingQuote={pendingQuote()}
-                onClearQuote={clearActiveQuote}
-                pendingTerminalContexts={pendingTerminalContexts()}
-                onRemoveTerminalContext={removeTerminalContext}
-                onClearTerminalContexts={clearTerminalContexts}
-                citationInsertRequest={citationInsertRequest()}
-                onCitationEditorOpenChange={(open) => citationEditorOpen.set(open)}
-                onJumpToCitation={jumpToCitationSource}
-                onSideChat={({ prompt, citations }) => {
-                  if (prompt === "" && (citations?.length ?? 0) > 0) {
-                    return sideChatController.openDraft({ citation: citations![0]! });
+              <View
+                testID="workspace-chat-canvas"
+                class="relative flex-1 min-h-0"
+                onLayout={({ bounds }) => {
+                  if (bounds.size.width > 0 && bounds.size.height > 0) {
+                    measuredChatCanvasSize.set({
+                      width: bounds.size.width,
+                      height: bounds.size.height,
+                    });
                   }
-                  const finalPrompt =
-                    citations && citations.length > 0
-                      ? formatAssistantCitationsForPrompt(citations, prompt)
-                      : prompt;
-                  return sideChatController.open(
-                    finalPrompt !== "" ? { prompt: finalPrompt } : undefined,
-                  );
                 }}
-                sideChatAvailable={sideChatAvailable()}
-                sideChatDisabledReason={sideChatDisabledReason()}
-                sendRequestNonce={composerSendNonce()}
-              />
+              >
+                <View
+                  class="flex-1 min-h-0"
+                  style={
+                    threadDetailsLayout().chatLanePaddingRight > 0
+                      ? { paddingRight: threadDetailsLayout().chatLanePaddingRight }
+                      : undefined
+                  }
+                >
+                  <If when={sideChatErrorBanner() !== null}>
+                    <Alert
+                      variant="destructive"
+                      icon="circle-alert"
+                      testID="workspace-side-chat-error"
+                      class="shrink-0 flex-row items-center justify-between gap-2 rounded-none border-x-0 border-t-0 border-b border-destructive/30 bg-destructive/10 px-3 py-1"
+                    >
+                      <AlertDescription
+                        description={sideChatErrorBanner() ?? ""}
+                        class="flex-1 min-w-0 text-xs"
+                      />
+                      <UiIconButton
+                        icon="x"
+                        size="xs"
+                        accessibilityLabel="Dismiss side chat error"
+                        onPress={() => sideChatErrorBanner.set(null)}
+                      />
+                    </Alert>
+                  </If>
+                  <Timeline
+                    registry={registry}
+                    onOpenThread={openSubagentInInspector}
+                    onOpenFile={openFileInInspector}
+                    onOpenPullRequest={openPullRequestInInspector}
+                    focusedEditor={() => focusedEditor}
+                    onQuoteText={(quote) => {
+                      plainQuote.set(quote);
+                    }}
+                    citationEditorOpen={citationEditorOpen()}
+                    modalOpen={isAnyDialogOpen()}
+                    onQuoteCitation={addActiveCitation}
+                    onAskInSideChat={
+                      sideChatAvailable()
+                        ? (citation) => {
+                            void sideChatController.openDraft({ citation });
+                          }
+                        : undefined
+                    }
+                    onJumpToCitation={jumpToCitationSource}
+                    requestedItemId={requestedItemId()}
+                    onClearRequestedItem={() => requestedItemId.set(null)}
+                    requestedCitation={requestedCitation()}
+                    onClearRequestedCitation={() => requestedCitation.set(null)}
+                    onVimController={(controller) => {
+                      timelineVimController = controller;
+                    }}
+                  />
+                  <If when={activeThread()?.lineage.relationshipToParent === "subagent"}>
+                    <MainSubagentStatus registry={registry} />
+                  </If>
+                  <ApprovalBar registry={registry} />
+                  <ChatComposer
+                    registry={registry}
+                    onOpenFile={openFileInInspector}
+                    onEditorFocus={(editor) => {
+                      focusedEditor = editor;
+                      composerFocused.set(editor !== null);
+                    }}
+                    onVimHandle={(handle) => {
+                      composerVimHandle = handle;
+                    }}
+                    pendingQuote={pendingQuote()}
+                    onClearQuote={clearActiveQuote}
+                    pendingTerminalContexts={pendingTerminalContexts()}
+                    onRemoveTerminalContext={removeTerminalContext}
+                    onClearTerminalContexts={clearTerminalContexts}
+                    citationInsertRequest={citationInsertRequest()}
+                    onCitationEditorOpenChange={(open) => citationEditorOpen.set(open)}
+                    onJumpToCitation={jumpToCitationSource}
+                    onSideChat={({ prompt, citations }) => {
+                      if (prompt === "" && (citations?.length ?? 0) > 0) {
+                        return sideChatController.openDraft({ citation: citations![0]! });
+                      }
+                      const finalPrompt =
+                        citations && citations.length > 0
+                          ? formatAssistantCitationsForPrompt(citations, prompt)
+                          : prompt;
+                      return sideChatController.open(
+                        finalPrompt !== "" ? { prompt: finalPrompt } : undefined,
+                      );
+                    }}
+                    sideChatAvailable={sideChatAvailable()}
+                    sideChatDisabledReason={sideChatDisabledReason()}
+                    sendRequestNonce={composerSendNonce()}
+                  />
+                </View>
+
+                <If when={threadDetailsLayout().inlineVisible}>
+                  <ThreadDetailsInlineCard
+                    registry={registry}
+                    width={threadDetailsLayout().cardWidth}
+                    gap={threadDetailsLayout().cardGap}
+                    maxHeight={threadDetailsLayout().cardMaxHeight}
+                    onOpenSubagent={openSubagentInInspector}
+                    onOpenPullRequest={openPullRequestInInspector}
+                    onOpenIssue={openIssueInInspector}
+                    onOpenChanges={openChangesInInspector}
+                    onRunProjectScript={(script) => headerProjectScriptActions?.runScript(script)}
+                    onOpenProjectScripts={() => headerProjectScriptActions?.openAddScriptEditor()}
+                  />
+                </If>
+              </View>
             </If>
 
             <If when={registry.initialized() && activeThread() === null}>
