@@ -6,6 +6,7 @@ import {
   extractReadableToolOutput,
   extractToolCallPaths,
   extractToolCommandPreview,
+  formatDisplayFilePath,
   resolveToolCallPresentation,
 } from "./toolCallPresentation";
 
@@ -125,4 +126,40 @@ test("extractReadableToolOutput unwraps command output envelopes and keeps struc
       tools: [{ name: "watch_pull_request" }],
     }),
   ).toBeNull();
+});
+
+test("formatDisplayFilePath strips workspace root and middle-elides deep hash paths preserving filename", () => {
+  expect(
+    formatDisplayFilePath(
+      "/home/mrtoniliu/.t3/projects/mmq-studio/src/ui/Timeline.tsx",
+      "/home/mrtoniliu/.t3/projects/mmq-studio",
+    ),
+  ).toBe("src/ui/Timeline.tsx");
+
+  expect(
+    formatDisplayFilePath(
+      "/home/mrtoniliu/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/cf15f1a4-0c13-440f-9168-129180721f0e/verify-tool-call-expanded.png",
+      "/home/mrtoniliu/.t3/projects/mmq-studio",
+    ),
+  ).toBe("~/…/verify-tool-call-expanded.png");
+
+  expect(
+    formatDisplayFilePath(
+      "/tmp/t3code/apps/web/src/components/chat/TimelineWorkEntryRow.tsx",
+      "/home/mrtoniliu/.t3/projects/mmq-studio",
+    ),
+  ).toBe("/…/chat/TimelineWorkEntryRow.tsx");
+
+  const readOnlyPath = resolveToolCallPresentation(
+    {
+      toolName: "File /home/mrtoniliu/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/cf15f1a4-0c13-440f-9168-129180721f0e/verify-tool-call-expanded.png",
+      input: {
+        Path: "/home/mrtoniliu/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/cf15f1a4-0c13-440f-9168-129180721f0e/verify-tool-call-expanded.png",
+      },
+      status: "completed",
+    },
+    "/home/mrtoniliu/.t3/projects/mmq-studio",
+  );
+  expect(readOnlyPath.detail).toBe("~/…/verify-tool-call-expanded.png");
+  expect(readOnlyPath.hideRedundantInput).toBe(true);
 });
