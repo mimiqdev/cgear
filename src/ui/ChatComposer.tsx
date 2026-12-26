@@ -5912,6 +5912,38 @@ export function ChatComposer(props: ChatComposerProps) {
             }}
           </Each>
 
+          <If when={activeTopicInfo()}>
+            {(info) => (
+              <View
+                testID="composer-topic-worker-ceiling"
+                class="mt-1.5 flex-row flex-wrap items-center justify-between gap-1.5 rounded-md border border-border/60 bg-muted/35 px-2 py-1"
+              >
+                <View class="flex-row items-center gap-1.5 min-w-0">
+                  <Text class="text-[11px] font-medium text-muted-foreground">
+                    Worker ceiling
+                  </Text>
+                  <If when={effectiveTopicWorkerCeiling() !== info().topic.workerRuntimeCeiling}>
+                    <Text class="text-[10px] text-amber-600 dark:text-amber-400">
+                      (capped by session)
+                    </Text>
+                  </If>
+                </View>
+                <CompactSelect
+                  value={effectiveTopicWorkerCeiling() ?? info().topic.workerRuntimeCeiling}
+                  disabled={topicCeilingBusy()}
+                  size="xs"
+                  onValueChange={({ value }) => {
+                    if (value) void updateTopicWorkerCeiling(value as RuntimeMode);
+                  }}
+                  items={allowedRuntimeModes().map((mode) => ({
+                    value: mode,
+                    title: formatRuntimeCeilingLabel(mode),
+                  }))}
+                />
+              </View>
+            )}
+          </If>
+
           <View class="mt-2 flex-row items-center gap-1.5">
             <Tooltip
               side="top"
@@ -5995,34 +6027,6 @@ export function ChatComposer(props: ChatComposerProps) {
             </If>
 
             <View class="flex-1" />
-
-            <If when={activeTopicInfo()}>
-              {(info) => (
-                <View
-                  testID="composer-topic-worker-ceiling"
-                  class="mr-1.5 flex-row items-center gap-1 rounded-md border border-border/70 bg-muted/40 px-1.5 py-0.5"
-                >
-                  <Text class="text-[11px] text-muted-foreground">Workers:</Text>
-                  <CompactSelect
-                    value={effectiveTopicWorkerCeiling() ?? info().topic.workerRuntimeCeiling}
-                    disabled={topicCeilingBusy()}
-                    size="xs"
-                    onValueChange={({ value }) => {
-                      if (value) void updateTopicWorkerCeiling(value as RuntimeMode);
-                    }}
-                    items={allowedRuntimeModes().map((mode) => ({
-                      value: mode,
-                      title: formatRuntimeCeilingLabel(mode),
-                    }))}
-                  />
-                  <If when={effectiveTopicWorkerCeiling() !== info().topic.workerRuntimeCeiling}>
-                    <Text class="text-[10px] text-amber-600 dark:text-amber-400">
-                      (capped)
-                    </Text>
-                  </If>
-                </View>
-              )}
-            </If>
 
             <ModelPicker
               registry={props.registry}

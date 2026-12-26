@@ -190,6 +190,25 @@ describe("topicUiLogic", () => {
       expect(nonStrict.modelSelection.instanceId).toBe("agy");
       expect(nonStrict.modelSelection.model).toBe("gemini-neon");
     }
+
+    // Enabled enforced provider with error status and empty models must be skipped in favor of ready provider.
+    const piBroken: ProviderInstanceDescriptor = {
+      ...piDisabled,
+      enabled: true,
+      status: { type: "error", message: "binary missing" },
+      models: [],
+    };
+    const skipBroken = selectLeadProviderAndModel([piBroken, codexEnforced], {}, true);
+    expect(skipBroken.ok).toBe(true);
+    if (skipBroken.ok) {
+      expect(skipBroken.providerInstanceId).toBe("codex");
+      expect(skipBroken.modelSelection.instanceId).toBe("codex");
+      expect(skipBroken.modelSelection.model).toBe("gpt-5.4");
+    }
+
+    // Only broken provider available must fail cleanly instead of selecting it.
+    const onlyBroken = selectLeadProviderAndModel([piBroken], {}, false);
+    expect(onlyBroken.ok).toBe(false);
   });
 
   test("narrowRuntimeModeToCeiling and allowedWorkerCeilingModes clamp to session ceiling", () => {

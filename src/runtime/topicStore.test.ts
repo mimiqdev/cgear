@@ -133,6 +133,36 @@ describe("topicStore and HTTP parsing", () => {
     expect(store.topics()[0]?.revision).toBe(3);
     expect(store.getTopicDetail("topic_1")).toBeNull();
 
+    // Newer HTTP detail at rev 4 must NOT be rolled back by older WS topicUpserted (rev 3) or snapshot (rev 3).
+    store.setTopicDetail(makeDetail(makeTopic({ revision: 4, briefRevision: 3, briefMd: "v4" })));
+    store.applyShellMessage({
+      type: "topicUpserted",
+      seq: 3,
+      topic: makeTopic({ revision: 3, briefRevision: 2, briefMd: "stale-ws" }),
+    });
+    expect(store.topics()[0]?.revision).toBe(4);
+    expect(store.getTopicDetail("topic_1")?.topic.revision).toBe(4);
+
+    store.applyShellMessage({
+      type: "snapshot",
+      seq: 4,
+      projects: [],
+      threads: [],
+      topics: [makeTopic({ revision: 3, briefRevision: 2, briefMd: "stale-snap" })],
+    });
+    expect(store.topics()[0]?.revision).toBe(4);
+
+    // reconcileTopics preserves newly added WS topics and invalidates stale detail cache on higher revision.
+    store.applyShellMessage({
+      type: "topicUpserted",
+      seq: 5,
+      topic: makeTopic({ id: "topic_ws_new", leadThreadId: "th_lead_2", revision: 1 }),
+    });
+    store.reconcileTopics([makeTopic({ revision: 5, briefRevision: 4, briefMd: "v5" })]);
+    expect(store.topics().map((t) => t.id).sort()).toEqual(["topic_1", "topic_ws_new"]);
+    expect(store.topics().find((t) => t.id === "topic_1")?.revision).toBe(5);
+    expect(store.getTopicDetail("topic_1")).toBeNull();
+
     // reset() clears topics and topicDetails.
     store.reset();
     expect(store.topics()).toEqual([]);

@@ -74,6 +74,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
   const briefBaseRevision = signal(props.topic.briefRevision);
   const briefDirty = signal(false);
   const briefSaving = signal(false);
+  const briefReloading = signal(false);
   const briefError = signal<string | null>(null);
 
   const showSuperseded = signal(false);
@@ -227,6 +228,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       briefBaseRevision.set(initialTopic.briefRevision);
       briefDirty.set(false);
       briefSaving.set(false);
+      briefReloading.set(false);
       briefError.set(null);
       memoryDialogOpen.set(false);
       editingEntry.set(null);
@@ -256,12 +258,54 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     void refreshDetail(envId, topicId);
   });
 
-  const reloadLatestBrief = () => {
+  const discardBriefLocal = () => {
     const latest = liveTopic();
     briefDraft.set(latest.briefMd);
     briefBaseRevision.set(latest.briefRevision);
     briefDirty.set(false);
     briefError.set(null);
+  };
+
+  const reloadLatestBrief = async (mode: "replace" | "rebase" = "replace") => {
+    const targetEnvId = props.environmentId;
+    const targetTopicId = liveTopic().id;
+    briefReloading.set(true);
+    try {
+      const fetched = await props.registry.fetchTopicDetail(targetEnvId, targetTopicId);
+      if (props.environmentId !== targetEnvId || props.topic.id !== targetTopicId) {
+        return;
+      }
+      const existingDetail = untracked(detail);
+      if (
+        existingDetail === null ||
+        existingDetail.topic.id !== fetched.topic.id ||
+        fetched.topic.revision >= existingDetail.topic.revision
+      ) {
+        detail.set(fetched);
+      }
+      const authoritativeTopic =
+        existingDetail !== null &&
+        existingDetail.topic.id === fetched.topic.id &&
+        existingDetail.topic.briefRevision > fetched.topic.briefRevision
+          ? existingDetail.topic
+          : fetched.topic;
+      briefBaseRevision.set(authoritativeTopic.briefRevision);
+      if (mode === "replace") {
+        briefDraft.set(authoritativeTopic.briefMd);
+        briefDirty.set(false);
+      } else {
+        briefDirty.set(briefDraft() !== authoritativeTopic.briefMd);
+      }
+      briefError.set(null);
+    } catch (err) {
+      if (props.environmentId === targetEnvId && props.topic.id === targetTopicId) {
+        briefError.set(describeError(err));
+      }
+    } finally {
+      if (props.environmentId === targetEnvId && props.topic.id === targetTopicId) {
+        briefReloading.set(false);
+      }
+    }
   };
 
   const saveBrief = async () => {
@@ -290,7 +334,13 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       toast.success("Topic Brief saved");
     } catch (err) {
       if (props.environmentId === targetEnvId && props.topic.id === targetTopicId) {
-        briefError.set(describeError(err));
+        const message = describeError(err);
+        briefError.set(message);
+        if (isOptimisticLockConflict(message)) {
+          // Proactively fetch latest detail without clobbering the user's draft.
+          lastFetchedKey = "";
+          void refreshDetail(targetEnvId, targetTopicId);
+        }
       }
     } finally {
       if (props.environmentId === targetEnvId && props.topic.id === targetTopicId) {
@@ -580,14 +630,14 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
                   variant="ghost"
                   size="sm"
                   label="Discard"
-                  disabled={briefSaving()}
-                  onPress={reloadLatestBrief}
+                  disabled={briefSaving() || briefReloading()}
+                  onPress={discardBriefLocal}
                 />
               </If>
               <Button
                 size="sm"
                 label={briefSaving() ? "Saving..." : "Save Brief"}
-                disabled={briefSaving() || !briefDirty()}
+                disabled={briefSaving() || briefReloading() || !briefDirty()}
                 onPress={() => void saveBrief()}
                 testID="topic-brief-save"
               />
@@ -596,24 +646,35 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
           <CardContent class="flex flex-col gap-3">
             <If when={briefRemoteConflict() || briefError() !== null}>
               <Alert variant="destructive">
-                <View class="flex-row items-center justify-between gap-2">
+                <View class="flex-col gap-2">
                   <AlertDescription
                     description={
                       briefError() !== null
                         ? isOptimisticLockConflict(briefError())
-                          ? `Brief revision conflict (${briefError()}). Reload latest to merge.`
+                          ? `Brief revision conflict (${briefError()}). Reload latest or rebase your draft onto the latest revision.`
                           : briefError() ?? ""
-                        : `Brief was updated remotely (rev ${liveTopic().briefRevision} vs draft rev ${briefBaseRevision()}). Saving will fail until reloaded.`
+                        : `Brief was updated remotely (rev ${liveTopic().briefRevision} vs draft rev ${briefBaseRevision()}). Saving will fail until reloaded or rebased.`
                     }
                   />
                   <If when={briefRemoteConflict() || isOptimisticLockConflict(briefError())}>
-                    <Button
-                      variant="outline"
-                      size="xs"
-                      label="Reload latest"
-                      onPress={reloadLatestBrief}
-                      testID="topic-brief-reload"
-                    />
+                    <View class="flex-row flex-wrap items-center gap-2">
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        label={briefReloading() ? "Reloading..." : "Reload latest"}
+                        disabled={briefReloading() || briefSaving()}
+                        onPress={() => void reloadLatestBrief("replace")}
+                        testID="topic-brief-reload"
+                      />
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        label="Keep draft on latest rev"
+                        disabled={briefReloading() || briefSaving()}
+                        onPress={() => void reloadLatestBrief("rebase")}
+                        testID="topic-brief-rebase"
+                      />
+                    </View>
                   </If>
                 </View>
               </Alert>

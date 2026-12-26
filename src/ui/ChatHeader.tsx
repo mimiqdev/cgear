@@ -1145,9 +1145,19 @@ export function ChatHeader(props: ChatHeaderProps) {
     const thread = activeThread();
     const environmentId = props.registry.activeEnvironmentId();
     if (thread === null || environmentId === null) return;
+    const topicInfo = activeTopicInfo();
     actionError.set(null);
     actionBusy.set("archive");
     try {
+      if (topicInfo !== null && topicInfo.topic.leadThreadId === thread.id) {
+        if (topicInfo.topic.status !== "archived" && !topicInfo.topic.archivedAt) {
+          await dispatchChecked(props.registry, topicInfo.environmentId, {
+            type: "topicArchive",
+            topicId: topicInfo.topic.id,
+          });
+        }
+        return;
+      }
       if (thread.archivedAt !== null) {
         await dispatchChecked(props.registry, environmentId, {
           type: "threadUnarchive",

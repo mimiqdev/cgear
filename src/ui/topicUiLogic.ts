@@ -41,8 +41,18 @@ export function selectLeadProviderAndModel(
   modelsByProvider: Readonly<Record<string, readonly ProviderModelInfo[]>>,
   strictEnforcement: boolean,
 ): LeadProviderSelectionResult {
+  const modelsFor = (provider: ProviderInstanceDescriptor): readonly ProviderModelInfo[] => {
+    const dynamicModels = modelsByProvider[provider.instanceId];
+    if (dynamicModels !== undefined && dynamicModels.length > 0) {
+      return dynamicModels;
+    }
+    return provider.models ?? [];
+  };
+
   const eligible = providers.filter((provider) => {
     if (!provider.enabled) return false;
+    if (provider.status.type !== "ready") return false;
+    if (modelsFor(provider).length === 0) return false;
     if (strictEnforcement) {
       return provider.capabilities.leadEnforcement === "enforced";
     }
@@ -57,18 +67,14 @@ export function selectLeadProviderAndModel(
     return {
       ok: false,
       error: strictEnforcement
-        ? "No enabled provider supports strict (enforced) Lead gating."
-        : "No enabled provider supports Topic Lead sessions.",
+        ? "No ready provider with available models supports strict (enforced) Lead gating."
+        : "No ready provider with available models supports Topic Lead sessions.",
     };
   }
 
-  const models = modelsByProvider[preferred.instanceId] ?? preferred.models ?? [];
+  const models = modelsFor(preferred);
   const chosenModel =
-    models.find((model) => model.isDefault)?.id ??
-    models[0]?.id ??
-    preferred.models.find((model) => model.isDefault)?.id ??
-    preferred.models[0]?.id ??
-    "default";
+    models.find((model) => model.isDefault)?.id ?? models[0]!.id;
 
   return {
     ok: true,

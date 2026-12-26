@@ -287,7 +287,12 @@ export class EnvironmentStore {
         }
       }
       this.hasShellSnapshot = true;
-      const incomingTopics = Array.isArray(msg.topics) ? [...msg.topics] : [];
+      const existingTopicsById = new Map(this.topics().map((topic) => [topic.id, topic]));
+      const rawIncomingTopics = Array.isArray(msg.topics) ? msg.topics : [];
+      const incomingTopics = rawIncomingTopics.map((topic) => {
+        const existing = existingTopicsById.get(topic.id);
+        return existing !== undefined && existing.revision > topic.revision ? existing : topic;
+      });
       const incomingTopicIds = new Set(incomingTopics.map((topic) => topic.id));
       const visibleProjects = msg.projects.filter((p) => p.projectKind !== "topic_scratch");
       batch(() => {
@@ -353,7 +358,12 @@ export class EnvironmentStore {
         });
         return;
 
-      case "topicUpserted":
+      case "topicUpserted": {
+        const existingTopic = this.topics().find((topic) => topic.id === msg.topic.id);
+        if (existingTopic !== undefined && existingTopic.revision > msg.topic.revision) {
+          this.shellSeq.set(msg.seq);
+          return;
+        }
         batch(() => {
           this.topics.update((topics) =>
             upsertById(topics, msg.topic, (topic) => topic.id),
@@ -374,6 +384,7 @@ export class EnvironmentStore {
           this.shellSeq.set(msg.seq);
         });
         return;
+      }
 
       case "projectRemoved": {
         const removedThreadIds: ThreadId[] = [];
@@ -454,16 +465,33 @@ export class EnvironmentStore {
 
   reconcileTopics(incoming: readonly TopicShell[]): void {
     const existingById = new Map(this.topics().map((topic) => [topic.id, topic]));
+    const seen = new Set<TopicId>();
     const next: TopicShell[] = [];
+    let detailInvalidated = false;
     for (const topic of incoming) {
+      seen.add(topic.id);
       const existing = existingById.get(topic.id);
-      if (existing !== undefined && existing.revision > topic.revision) {
-        next.push(existing);
-      } else {
-        next.push(topic);
+      const chosen =
+        existing !== undefined && existing.revision > topic.revision ? existing : topic;
+      next.push(chosen);
+      const cached = this.topicDetails.get(chosen.id);
+      if (cached !== undefined && cached.topic.revision < chosen.revision) {
+        this.topicDetails.delete(chosen.id);
+        detailInvalidated = true;
       }
     }
-    this.topics.set(next);
+    // Preserve topics newly added via ShellStream during an in-flight HTTP list request.
+    for (const [id, existing] of existingById) {
+      if (!seen.has(id)) {
+        next.push(existing);
+      }
+    }
+    batch(() => {
+      this.topics.set(next);
+      if (detailInvalidated) {
+        this.topicDetailsRevision.update((rev) => rev + 1);
+      }
+    });
   }
 
   setTopicDetail(detail: TopicDetail): boolean {
