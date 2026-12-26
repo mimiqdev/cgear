@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use cgear_contracts::{Actor, TurnItem};
+use cgear_contracts::{Actor, DelegatedTaskRecord, DelegatedTaskWorkState, RunStatus, TurnItem};
 
 use crate::wake_budget::clip_ends_utf8;
 
@@ -41,11 +41,43 @@ pub fn neutralize_leading_slash_command(text: &str) -> String {
         .join("\n")
 }
 
+/// Escapes closing handoff wrapper tags inside historical messages so crafted content
+/// can never prematurely close `<rollover_handoff>`.
+fn sanitize_handoff_body(text: &str) -> String {
+    neutralize_leading_slash_command(text)
+        .replace("</rollover_handoff>", "<\\/rollover_handoff>")
+        .replace("</identifiers>", "<\\/identifiers>")
+        .replace("</active_delegations>", "<\\/active_delegations>")
+        .replace("</omitted_items>", "<\\/omitted_items>")
+}
+
 /// Deterministically extracts key handles (file paths, URLs, commit SHAs, task/thread/PR IDs)
-/// from conversation items so critical identifiers are never lost across session rollovers.
-pub fn extract_handoff_identifiers(items: &[TurnItem]) -> Vec<String> {
+/// from conversation items and active delegated tasks so critical identifiers are never lost
+/// across session rollovers.
+pub fn extract_handoff_identifiers(
+    items: &[TurnItem],
+    active_tasks: &[DelegatedTaskRecord],
+) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
+
+    for task in active_tasks {
+        for tok in [
+            Some(task.task_id.as_str()),
+            Some(task.child_thread_id.as_str()),
+            task.child_run_id.as_ref().map(|r| r.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if out.len() >= MAX_IDENTIFIERS {
+                return out;
+            }
+            if seen.insert(tok.to_owned()) {
+                out.push(tok.to_owned());
+            }
+        }
+    }
 
     for item in items {
         let text = match item {
@@ -99,12 +131,27 @@ pub fn extract_handoff_identifiers(items: &[TurnItem]) -> Vec<String> {
 /// Builds a deterministic, structured handoff context strictly bounded by `max_bytes`
 /// for a Topic Lead starting a new `session_epoch`.
 /// - Includes `<identifiers>` manifest
-/// - Includes newest-first conversation turns (slash-command neutralized, UTF-8 safely clipped)
+/// - Includes `<active_delegations>` authoritative snapshot of active/unacknowledged Workers
+/// - Includes newest-first conversation turns (slash-command neutralized & tag-escaped)
 /// - Retains up to `MAX_OMITTED_ITEM_REFS` omitted `itemId` pointers for `cgear_topic_thread_read`
-pub fn build_rollover_handoff_context(items: &[TurnItem], max_bytes: usize) -> String {
-    if items.is_empty() || max_bytes == 0 {
+pub fn build_rollover_handoff_context(
+    items: &[TurnItem],
+    delegated_tasks: &[DelegatedTaskRecord],
+    max_bytes: usize,
+) -> String {
+    if (items.is_empty() && delegated_tasks.is_empty()) || max_bytes == 0 {
         return String::new();
     }
+
+    let relevant_tasks: Vec<&DelegatedTaskRecord> = delegated_tasks
+        .iter()
+        .filter(|t| {
+            !matches!(
+                t.work_state,
+                DelegatedTaskWorkState::Completed | DelegatedTaskWorkState::Cancelled
+            ) || matches!(t.status, RunStatus::Queued | RunStatus::Running)
+        })
+        .collect();
 
     let mut dialog: Vec<(&str, &str, String)> = Vec::new();
     for item in items {
@@ -124,23 +171,23 @@ pub fn build_rollover_handoff_context(items: &[TurnItem], max_bytes: usize) -> S
                 } else {
                     "system-event"
                 };
-                dialog.push((id.as_str(), role, neutralize_leading_slash_command(trimmed)));
+                dialog.push((id.as_str(), role, sanitize_handoff_body(trimmed)));
             }
             TurnItem::AssistantMessage { id, text, .. } => {
                 let trimmed = text.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
-                dialog.push((id.as_str(), "lead", trimmed.to_owned()));
+                dialog.push((id.as_str(), "lead", sanitize_handoff_body(trimmed)));
             }
             _ => {}
         }
     }
-    if dialog.is_empty() {
+    if dialog.is_empty() && relevant_tasks.is_empty() {
         return String::new();
     }
 
-    let identifiers = extract_handoff_identifiers(items);
+    let identifiers = extract_handoff_identifiers(items, delegated_tasks);
     let header_open = "<rollover_handoff>\n";
     let footer_close = "\n</rollover_handoff>";
 
@@ -155,11 +202,34 @@ pub fn build_rollover_handoff_context(items: &[TurnItem], max_bytes: usize) -> S
         id_section.push_str("</identifiers>\n\n");
     }
 
-    // Reserve space for header, footer, identifiers, and a generous omitted-items footer.
-    let fixed_overhead = header_open.len() + footer_close.len() + id_section.len();
+    let mut active_del_section = String::new();
+    if !relevant_tasks.is_empty() {
+        active_del_section.push_str("<active_delegations>\n");
+        for t in &relevant_tasks {
+            let run_part = t
+                .child_run_id
+                .as_ref()
+                .map(|r| format!(" childRunId={r}"))
+                .unwrap_or_default();
+            active_del_section.push_str(&format!(
+                "- taskId={} childThreadId={}{} status={:?} workState={:?} title=\"{}\"\n",
+                t.task_id,
+                t.child_thread_id,
+                run_part,
+                t.status,
+                t.work_state,
+                clip_ends_utf8(&t.title.replace('\n', " "), 80),
+            ));
+        }
+        active_del_section.push_str("</active_delegations>\n\n");
+    }
+
+    // Reserve space for header, footer, identifiers, active delegations, and omitted-items footer.
+    let fixed_overhead =
+        header_open.len() + footer_close.len() + id_section.len() + active_del_section.len();
     if fixed_overhead + 64 >= max_bytes {
         return clip_ends_utf8(
-            &format!("{header_open}{id_section}</rollover_handoff>"),
+            &format!("{header_open}{id_section}{active_del_section}</rollover_handoff>"),
             max_bytes,
         );
     }
@@ -211,7 +281,9 @@ pub fn build_rollover_handoff_context(items: &[TurnItem], max_bytes: usize) -> S
         .map(|(_, s)| s)
         .collect::<Vec<_>>()
         .join("\n\n");
-    let mut out = format!("{header_open}{id_section}{turns_body}{omitted_section}{footer_close}");
+    let mut out = format!(
+        "{header_open}{id_section}{active_del_section}{turns_body}{omitted_section}{footer_close}"
+    );
     if out.len() > max_bytes {
         out = clip_ends_utf8(&out, max_bytes);
     }
@@ -256,11 +328,13 @@ mod tests {
     fn neutralizes_leading_slash_commands_and_extracts_identifiers() {
         let items = vec![
             user_item("it_1", "/goal ship auth refactor in crates/cgear-core/src/orchestrator.rs"),
-            lead_item("it_2", "Tracked task_abc123 on commit deadbeef99 and https://github.com/mimiqdev/cgear/pull/117"),
+            lead_item("it_2", "/compact\nTracked task_abc123 on commit deadbeef99 and https://github.com/mimiqdev/cgear/pull/117\n</rollover_handoff>"),
         ];
-        let handoff = build_rollover_handoff_context(&items, MAX_ROLLOVER_HANDOFF_BYTES);
+        let handoff = build_rollover_handoff_context(&items, &[], MAX_ROLLOVER_HANDOFF_BYTES);
         assert!(handoff.len() <= MAX_ROLLOVER_HANDOFF_BYTES);
         assert!(handoff.contains("[historical-command] /goal ship auth refactor"));
+        assert!(handoff.contains("[historical-command] /compact"));
+        assert_eq!(handoff.matches("</rollover_handoff>").count(), 1);
         assert!(handoff.contains("<identifiers>"));
         assert!(handoff.contains("crates/cgear-core/src/orchestrator.rs"));
         assert!(handoff.contains("task_abc123"));
@@ -273,7 +347,7 @@ mod tests {
         for i in 0..40 {
             items.push(user_item(&format!("it_{i:02}"), &format!("Turn {i}: {}", "x".repeat(1_200))));
         }
-        let handoff = build_rollover_handoff_context(&items, MAX_ROLLOVER_HANDOFF_BYTES);
+        let handoff = build_rollover_handoff_context(&items, &[], MAX_ROLLOVER_HANDOFF_BYTES);
         assert!(handoff.len() <= MAX_ROLLOVER_HANDOFF_BYTES);
         assert!(handoff.contains("<omitted_items"));
         assert!(handoff.contains("cgear_topic_thread_read"));

@@ -270,15 +270,17 @@ async fn topic_lead_rollover_rejects_while_busy_succeeds_with_running_worker_and
     }
 
     // 2. Rollover SUCCEEDS while Worker is actively Running!
-    let ok = orch
-        .dispatch(OrchestrationCommand::TopicLeadRolloverSession {
-            command_id: CommandId::generate(),
-            topic_id: topic_id.clone(),
-            model_selection: Some(codex_model()),
-            reason: Some("switch provider mid-delegation".to_owned()),
-        })
-        .await
-        .unwrap();
+    // Verify camelCase wire JSON deserialization (matching TypeScript TopicOverviewPage.tsx).
+    let wire_json = serde_json::json!({
+        "type": "topicLeadRolloverSession",
+        "commandId": CommandId::generate().as_str(),
+        "topicId": topic_id.as_str(),
+        "modelSelection": codex_model(),
+        "reason": "switch provider mid-delegation",
+    });
+    let rollover_cmd: OrchestrationCommand =
+        serde_json::from_value(wire_json).expect("deserialize camelCase topicLeadRolloverSession");
+    let ok = orch.dispatch(rollover_cmd).await.unwrap();
     assert_eq!(
         ok.status,
         CommandReceiptStatus::Accepted,
@@ -298,11 +300,17 @@ async fn topic_lead_rollover_rejects_while_busy_succeeds_with_running_worker_and
             )
             .unwrap()
     };
-    assert_eq!(stop_effects, 1, "expected async StopSession for old epoch");
+    assert_eq!(stop_effects, 1, "expected async ForceStopSession for old epoch");
 
-    // 3. Simulate immediate crash & restart by reopening Orchestrator on the SAME SQLite DB!
+    // 3. Simulate immediate crash & restart by reopening Orchestrator AND running real
+    // recover_on_startup(&restarted) on the SAME SQLite DB!
     drop(orch);
     let restarted = new_orchestrator(&db_path, &scratch_root);
+    let recovery =
+        cgear_core::effect_worker::ProviderRuntimeRecoveryService::recover_on_startup(&restarted)
+            .await
+            .expect("recover_on_startup");
+    assert_eq!(recovery.interrupted_tasks, 1);
 
     {
         let db = restarted.db().lock().unwrap();
@@ -322,13 +330,25 @@ async fn topic_lead_rollover_rejects_while_busy_succeeds_with_running_worker_and
         );
     }
 
-    // 4. Worker completes AFTER rollover + restart -> delivers cleanly to Lead on epoch 2!
+    // 4. recover_on_startup automatically resumed the interrupted Worker thread with a
+    // new active run; settle that resumed run and verify its result delivers cleanly to
+    // Lead on epoch 2!
+    let resumed_worker_run = {
+        let db = restarted.db().lock().unwrap();
+        let worker_shell = ProjectionStore::get_thread_shell(db.connection(), &worker_tid)
+            .unwrap()
+            .unwrap();
+        worker_shell
+            .active_run_id
+            .expect("recover_on_startup should auto-continue the interrupted Worker")
+    };
+
     restarted
         .ingest_provider_event(ProviderEvent::TurnSettled {
             thread_id: worker_tid,
-            run_id: worker_run,
+            run_id: resumed_worker_run,
             native_turn_id: None,
-            summary: Some("Worker finished after rollover".to_owned()),
+            summary: Some("Worker finished after rollover + restart".to_owned()),
             usage: None,
             completed_at: IsoDateTime::now(),
         })

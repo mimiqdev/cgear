@@ -89,9 +89,9 @@ export function buildTopicWorkerDag(input: {
   for (const w of sortedWorkers) {
     const waveKey = w.parentRunId || "wave_default";
     const layer = waveLayerByParentRun.get(waveKey) ?? 1;
+    const explicitAttn = attentionByThread.get(w.childThreadId) ?? 0;
     const attnCount =
-      (attentionByThread.get(w.childThreadId) ?? 0) +
-      (w.hasPendingApproval || w.hasPendingQuestion ? 1 : 0);
+      explicitAttn > 0 ? explicitAttn : w.hasPendingApproval || w.hasPendingQuestion ? 1 : 0;
     const status: TopicDagNode["status"] =
       w.status === "running" || w.status === "queued"
         ? "running"

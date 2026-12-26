@@ -3295,10 +3295,20 @@ async fn execute_effect(
                         Some(cgear_contracts::SessionOpenDisposition::Resumed)
                     )
                 {
-                    let prior_items = {
+                    let (prior_items, delegated_tasks) = {
                         let db = orchestrator.db().lock().expect("database mutex poisoned");
-                        ProjectionStore::list_context_items(db.connection(), thread_id)?
-                            .into_iter()
+                        let conn = db.connection();
+                        // Bounded SQLite read of the latest 80 items (reversed to chronological order).
+                        let mut stmt = conn.prepare(
+                            "SELECT payload_json FROM turn_items
+                             WHERE thread_id = ?1
+                             ORDER BY ordinal DESC
+                             LIMIT 80",
+                        )?;
+                        let mut items: Vec<cgear_contracts::TurnItem> = stmt
+                            .query_map([thread_id.as_str()], |row| row.get::<_, String>(0))?
+                            .filter_map(|r| r.ok())
+                            .filter_map(|s| serde_json::from_str::<cgear_contracts::TurnItem>(&s).ok())
                             .filter(|item| match item {
                                 cgear_contracts::TurnItem::UserMessage { run_id: rid, .. }
                                 | cgear_contracts::TurnItem::AssistantMessage {
@@ -3306,10 +3316,14 @@ async fn execute_effect(
                                 } => rid.as_ref() != Some(run_id),
                                 _ => true,
                             })
-                            .collect::<Vec<_>>()
+                            .collect();
+                        items.reverse();
+                        let tasks = ProjectionStore::list_delegated_tasks(conn, thread_id)?;
+                        (items, tasks)
                     };
                     let built = crate::rollover_handoff::build_rollover_handoff_context(
                         &prior_items,
+                        &delegated_tasks,
                         crate::rollover_handoff::MAX_ROLLOVER_HANDOFF_BYTES,
                     );
                     if built.is_empty() { None } else { Some(built) }

@@ -1561,6 +1561,7 @@ pub enum OrchestrationCommand {
     /// Rolls a Topic Lead thread over to a fresh `session_epoch` (optionally switching
     /// provider/model), stopping any active old-epoch native session asynchronously while
     /// keeping running Workers and delegation lineage intact.
+    #[serde(rename_all = "camelCase")]
     TopicLeadRolloverSession {
         command_id: CommandId,
         topic_id: TopicId,

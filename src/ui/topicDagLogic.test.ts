@@ -35,7 +35,9 @@ function makeWorker(
 describe("topicDagLogic", () => {
   test("groups parallel siblings into the same wave layer and highlights Needs You nodes", () => {
     const w1 = makeWorker("t1", "th_w1", "run_lead_1", "2026-12-26T10:00:00Z");
-    const w2 = makeWorker("t2", "th_w2", "run_lead_1", "2026-12-26T10:00:01Z");
+    const w2 = makeWorker("t2", "th_w2", "run_lead_1", "2026-12-26T10:00:01Z", {
+      hasPendingApproval: true,
+    });
     const w3 = makeWorker("t3", "th_w3", "run_lead_2", "2026-12-26T10:05:00Z", {
       status: "completed",
       workState: "completed",

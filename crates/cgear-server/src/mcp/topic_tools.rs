@@ -523,7 +523,7 @@ impl OrchestratorMcpService {
         args: &Value,
         access: &ResolvedToolAccess,
     ) -> Result<Value, McpToolError> {
-        let topic_id = require_topic_read_id(access)?;
+        let topic_id = require_lead_topic_id(access)?;
         let thread_id_str = args
             .get("threadId")
             .and_then(Value::as_str)
@@ -560,30 +560,61 @@ impl OrchestratorMcpService {
             .map_err(|_| McpToolError::internal("database lock poisoned"))?;
         let conn = db.connection();
 
-        let topic = ProjectionStore::get_topic_shell(conn, &topic_id)
-            .map_err(|e| McpToolError::internal(e.to_string()))?
-            .ok_or_else(|| McpToolError::new("not_found", format!("Topic `{topic_id}` not found")))?;
         let target_thread = ProjectionStore::get_thread_shell(conn, &target_tid)
             .map_err(|e| McpToolError::internal(e.to_string()))?
             .ok_or_else(|| McpToolError::new("not_found", format!("Thread `{target_tid}` not found")))?;
 
-        // Enforce strict Topic ownership boundary: target must be this Topic's Lead,
-        // a direct Worker of this Topic's Lead, or explicitly attached to this Topic.
-        let belongs_to_topic = target_thread.id == topic.lead_thread_id
-            || target_thread.lineage.parent_thread_id.as_ref() == Some(&topic.lead_thread_id)
-            || target_thread.attached_topic_id.as_ref() == Some(&topic.id);
-        if !belongs_to_topic {
+        let caller_thread =
+            ProjectionStore::get_thread_shell(conn, &self.scope.parent_thread_id)
+                .map_err(|e| McpToolError::internal(e.to_string()))?
+                .ok_or_else(|| McpToolError::new("not_found", "Caller thread not found"))?;
+        // Reuse the authoritative bidirectional visibility check (also blocks unlinked projects!).
+        let visible =
+            self.is_thread_visible_to_caller(conn, &caller_thread, &target_thread)?;
+        if !visible {
             return Err(McpToolError::new(
                 "forbidden",
-                format!("Thread `{target_tid}` does not belong to Topic `{topic_id}`."),
+                format!("Thread `{target_tid}` is not accessible to Topic `{topic_id}`."),
             ));
         }
 
-        let all_items = ProjectionStore::list_context_items(conn, &target_tid)
-            .map_err(|e| McpToolError::internal(e.to_string()))?;
+        // Bounded SQLite reads: exact single-row lookup when itemId is provided, otherwise
+        // bounded scan of at most 500 recent items.
+        let raw_items: Vec<cgear_contracts::TurnItem> = if let Some(ref wanted_id) = filter_item_id {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT payload_json FROM turn_items WHERE thread_id = ?1 AND id = ?2 LIMIT 1",
+                )
+                .map_err(|e| McpToolError::internal(e.to_string()))?;
+            stmt.query_map(
+                rusqlite::params![target_tid.as_str(), wanted_id.as_str()],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(|e| McpToolError::internal(e.to_string()))?
+            .filter_map(|r| r.ok())
+            .filter_map(|s| serde_json::from_str::<cgear_contracts::TurnItem>(&s).ok())
+            .collect()
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT payload_json FROM turn_items
+                     WHERE thread_id = ?1
+                     ORDER BY ordinal DESC
+                     LIMIT 500",
+                )
+                .map_err(|e| McpToolError::internal(e.to_string()))?;
+            let mut list: Vec<cgear_contracts::TurnItem> = stmt
+                .query_map([target_tid.as_str()], |row| row.get::<_, String>(0))
+                .map_err(|e| McpToolError::internal(e.to_string()))?
+                .filter_map(|r| r.ok())
+                .filter_map(|s| serde_json::from_str::<cgear_contracts::TurnItem>(&s).ok())
+                .collect();
+            list.reverse();
+            list
+        };
 
         let mut matched: Vec<Value> = Vec::new();
-        for item in all_items {
+        for item in raw_items {
             let (id_str, kind, role, text, created_at) = match &item {
                 cgear_contracts::TurnItem::UserMessage {
                     id,
@@ -642,11 +673,6 @@ impl OrchestratorMcpService {
                 ),
                 _ => continue,
             };
-            if let Some(ref wanted_id) = filter_item_id
-                && &id_str != wanted_id
-            {
-                continue;
-            }
             if let Some(ref q) = query_lower
                 && !text.to_lowercase().contains(q)
             {
@@ -663,23 +689,32 @@ impl OrchestratorMcpService {
 
         let total_matched = matched.len();
         let mut returned = Vec::new();
-        let mut used_bytes = 0usize;
+        let mut used_bytes = 2usize; // `[]` JSON array overhead
         let mut next_idx = cursor.min(total_matched);
         for mut entry in matched.into_iter().skip(cursor) {
-            let serialized_len = serde_json::to_string(&entry).map(|s| s.len()).unwrap_or(0);
-            if !returned.is_empty() && used_bytes + serialized_len > max_bytes {
+            let comma = if returned.is_empty() { 0 } else { 1 };
+            let mut serialized_len = serde_json::to_string(&entry).map(|s| s.len()).unwrap_or(0);
+            if !returned.is_empty() && used_bytes + comma + serialized_len > max_bytes {
                 break;
             }
-            if returned.is_empty() && serialized_len > max_bytes {
-                // Clip single oversized item text cleanly to stay within max_bytes.
-                if let Some(t) = entry.get("text").and_then(Value::as_str) {
-                    let clipped =
-                        cgear_core::wake_budget::clip_ends_utf8(t, max_bytes.saturating_sub(160));
-                    entry["text"] = json!(clipped);
+            if returned.is_empty() && used_bytes + serialized_len > max_bytes {
+                // Shrink single oversized item text until serialized JSON strictly fits `max_bytes`.
+                if let Some(orig) = entry.get("text").and_then(Value::as_str).map(ToOwned::to_owned) {
+                    let mut budget = max_bytes.saturating_sub(128).min(orig.len());
                     entry["truncated"] = json!(true);
+                    loop {
+                        let clipped = cgear_core::wake_budget::clip_ends_utf8(&orig, budget);
+                        entry["text"] = json!(clipped);
+                        serialized_len =
+                            serde_json::to_string(&entry).map(|s| s.len()).unwrap_or(0);
+                        if used_bytes + serialized_len <= max_bytes || budget == 0 {
+                            break;
+                        }
+                        budget = budget.saturating_sub(((used_bytes + serialized_len) - max_bytes).max(16));
+                    }
                 }
             }
-            used_bytes += serde_json::to_string(&entry).map(|s| s.len()).unwrap_or(0);
+            used_bytes += comma + serialized_len;
             returned.push(entry);
             next_idx += 1;
         }
