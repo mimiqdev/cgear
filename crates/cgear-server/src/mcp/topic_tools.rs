@@ -149,6 +149,40 @@ pub(super) fn definitions() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "cgear_topic_thread_read",
+            "description": "Read targeted history items from a thread within the current Topic (Lead or Topic Workers) by exact itemId, case-insensitive query, or cursor pagination strictly bounded by maxBytes. Does not consume delegated task notifications.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "threadId": {
+                        "type": "string",
+                        "description": "Target thread ID belonging to this Topic (Lead or Worker)."
+                    },
+                    "itemId": {
+                        "type": "string",
+                        "description": "Optional exact TurnItemId to fetch (e.g. from rollover <omitted_items>)."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Optional case-insensitive substring filter across item text."
+                    },
+                    "cursor": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Zero-based pagination offset into matched items."
+                    },
+                    "maxBytes": {
+                        "type": "integer",
+                        "minimum": 256,
+                        "maximum": 24000,
+                        "description": "Maximum total UTF-8 bytes of returned items (default 16000, max 24000)."
+                    }
+                },
+                "required": ["threadId"],
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -482,5 +516,182 @@ impl OrchestratorMcpService {
                 .map_err(|e| McpToolError::internal(e.to_string()))?
         };
         Ok(json!({ "action": "superseded", "entry": updated }))
+    }
+
+    pub(super) fn cgear_topic_thread_read(
+        &self,
+        args: &Value,
+        access: &ResolvedToolAccess,
+    ) -> Result<Value, McpToolError> {
+        let topic_id = require_topic_read_id(access)?;
+        let thread_id_str = args
+            .get("threadId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| McpToolError::invalid("`threadId` is required"))?;
+        let target_tid = ThreadId::new(thread_id_str.to_owned());
+        let filter_item_id = args
+            .get("itemId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let query_lower = args
+            .get("query")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let cursor = args
+            .get("cursor")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let max_bytes = args
+            .get("maxBytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(16_000)
+            .clamp(256, 24_000) as usize;
+
+        let db = self
+            .orchestrator
+            .db()
+            .lock()
+            .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+        let conn = db.connection();
+
+        let topic = ProjectionStore::get_topic_shell(conn, &topic_id)
+            .map_err(|e| McpToolError::internal(e.to_string()))?
+            .ok_or_else(|| McpToolError::new("not_found", format!("Topic `{topic_id}` not found")))?;
+        let target_thread = ProjectionStore::get_thread_shell(conn, &target_tid)
+            .map_err(|e| McpToolError::internal(e.to_string()))?
+            .ok_or_else(|| McpToolError::new("not_found", format!("Thread `{target_tid}` not found")))?;
+
+        // Enforce strict Topic ownership boundary: target must be this Topic's Lead,
+        // a direct Worker of this Topic's Lead, or explicitly attached to this Topic.
+        let belongs_to_topic = target_thread.id == topic.lead_thread_id
+            || target_thread.lineage.parent_thread_id.as_ref() == Some(&topic.lead_thread_id)
+            || target_thread.attached_topic_id.as_ref() == Some(&topic.id);
+        if !belongs_to_topic {
+            return Err(McpToolError::new(
+                "forbidden",
+                format!("Thread `{target_tid}` does not belong to Topic `{topic_id}`."),
+            ));
+        }
+
+        let all_items = ProjectionStore::list_context_items(conn, &target_tid)
+            .map_err(|e| McpToolError::internal(e.to_string()))?;
+
+        let mut matched: Vec<Value> = Vec::new();
+        for item in all_items {
+            let (id_str, kind, role, text, created_at) = match &item {
+                cgear_contracts::TurnItem::UserMessage {
+                    id,
+                    created_by,
+                    text,
+                    created_at,
+                    ..
+                } => (
+                    id.as_str().to_owned(),
+                    "user_message",
+                    if *created_by == cgear_contracts::Actor::User {
+                        "user"
+                    } else {
+                        "agent"
+                    },
+                    text.clone(),
+                    created_at.as_str().to_owned(),
+                ),
+                cgear_contracts::TurnItem::AssistantMessage {
+                    id,
+                    text,
+                    created_at,
+                    ..
+                } => (
+                    id.as_str().to_owned(),
+                    "assistant_message",
+                    "assistant",
+                    text.clone(),
+                    created_at.as_str().to_owned(),
+                ),
+                cgear_contracts::TurnItem::Error {
+                    id,
+                    message,
+                    created_at,
+                    ..
+                } => (
+                    id.as_str().to_owned(),
+                    "error",
+                    "system",
+                    message.clone(),
+                    created_at.as_str().to_owned(),
+                ),
+                cgear_contracts::TurnItem::SecretRequest {
+                    id,
+                    label,
+                    reason,
+                    status,
+                    created_at,
+                    ..
+                } => (
+                    id.as_str().to_owned(),
+                    "secret_request",
+                    "system",
+                    format!("[secret request: {label} ({status:?}) — {reason}]"),
+                    created_at.as_str().to_owned(),
+                ),
+                _ => continue,
+            };
+            if let Some(ref wanted_id) = filter_item_id
+                && &id_str != wanted_id
+            {
+                continue;
+            }
+            if let Some(ref q) = query_lower
+                && !text.to_lowercase().contains(q)
+            {
+                continue;
+            }
+            matched.push(json!({
+                "itemId": id_str,
+                "kind": kind,
+                "role": role,
+                "text": text,
+                "createdAt": created_at,
+            }));
+        }
+
+        let total_matched = matched.len();
+        let mut returned = Vec::new();
+        let mut used_bytes = 0usize;
+        let mut next_idx = cursor.min(total_matched);
+        for mut entry in matched.into_iter().skip(cursor) {
+            let serialized_len = serde_json::to_string(&entry).map(|s| s.len()).unwrap_or(0);
+            if !returned.is_empty() && used_bytes + serialized_len > max_bytes {
+                break;
+            }
+            if returned.is_empty() && serialized_len > max_bytes {
+                // Clip single oversized item text cleanly to stay within max_bytes.
+                if let Some(t) = entry.get("text").and_then(Value::as_str) {
+                    let clipped =
+                        cgear_core::wake_budget::clip_ends_utf8(t, max_bytes.saturating_sub(160));
+                    entry["text"] = json!(clipped);
+                    entry["truncated"] = json!(true);
+                }
+            }
+            used_bytes += serde_json::to_string(&entry).map(|s| s.len()).unwrap_or(0);
+            returned.push(entry);
+            next_idx += 1;
+        }
+        let has_more = next_idx < total_matched;
+        Ok(json!({
+            "threadId": target_tid,
+            "totalMatched": total_matched,
+            "returnedCount": returned.len(),
+            "cursor": cursor,
+            "nextCursor": if has_more { Some(next_idx) } else { None },
+            "hasMore": has_more,
+            "items": returned,
+        }))
     }
 }

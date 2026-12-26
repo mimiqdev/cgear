@@ -38,6 +38,7 @@ import type {
 import type { ClientRegistry } from "../runtime";
 import { describeError, dispatchChecked, environmentById } from "./logic";
 import { CompactSelect, UiErrorBanner } from "./primitives";
+import { buildTopicWorkerDag } from "./topicDagLogic";
 import {
   allowedWorkerCeilingModes,
   formatMemoryKindLabel,
@@ -609,58 +610,205 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       });
   });
 
+  const workersViewMode = signal<"list" | "dag">("list");
+  const rolloverBusy = signal(false);
+  const rolloverError = signal<string | null>(null);
+  const leadThreadShell = computed(() => {
+    const s = store();
+    if (!s) return null;
+    return s.threads().find((t) => t.id === liveTopic().leadThreadId) ?? null;
+  });
+  const canRolloverLead = computed(() => {
+    const lead = leadThreadShell();
+    if (lead === null) return false;
+    return (
+      liveTopic().status === "active" &&
+      lead.activeRunId === null &&
+      lead.status !== "running" &&
+      lead.status !== "waiting_approval" &&
+      lead.pendingRequestCount === 0
+    );
+  });
+  async function handleRolloverSession(): Promise<void> {
+    if (!canRolloverLead() || rolloverBusy()) return;
+    rolloverBusy.set(true);
+    rolloverError.set(null);
+    try {
+      const receipt = await props.registry.dispatchCommand(props.environmentId, {
+        type: "topicLeadRolloverSession",
+        commandId: `cmd_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        topicId: liveTopic().id,
+      });
+      if (receipt.status === "rejected") {
+        rolloverError.set(receipt.error ?? "Session rollover rejected");
+      }
+    } catch (err) {
+      rolloverError.set(err instanceof Error ? err.message : String(err));
+    } finally {
+      rolloverBusy.set(false);
+    }
+  }
+  const workerDag = computed(() =>
+    buildTopicWorkerDag({
+      topic: liveTopic(),
+      leadThread: leadThreadShell(),
+      workers: workers(),
+      attentionItems: props.registry
+        .getTopicPendingAttention(props.environmentId, liveTopic().id)
+        .map((e) => e.item),
+    }),
+  );
+
   return (
     <Scroll class="flex-1 bg-background" testID="topic-overview-page">
       <View class="mx-auto flex w-full max-w-4xl flex-col gap-5 px-6 py-5">
         <If when={loadError() !== null}>
           <UiErrorBanner message={loadError()} />
         </If>
+        <If when={rolloverError() !== null}>
+          <UiErrorBanner message={rolloverError()} />
+        </If>
 
-        {/* Section 1: Workers (List) */}
+        {/* Section 1: Workers (List | Graph DAG) */}
         <Card>
-          <CardHeader class="flex-row items-center justify-between pb-3">
+          <CardHeader class="flex-row items-center justify-between gap-2 pb-3">
             <View class="flex-row items-center gap-2">
               <CardTitle title="Workers" />
               <Badge variant="secondary" label={`${workers().length}`} />
+              <Badge
+                variant="outline"
+                label={`Epoch ${leadThreadShell()?.sessionEpoch ?? 1}`}
+              />
             </View>
-            <If when={props.onBackToChat !== undefined}>
-              <Button variant="ghost" size="sm" label="Back to Lead Chat" onPress={props.onBackToChat} />
-            </If>
+            <View class="flex-row items-center gap-2">
+              <View class="flex-row items-center rounded-md border border-border/70 bg-muted/40 p-0.5">
+                <Button
+                  variant={workersViewMode() === "list" ? "secondary" : "ghost"}
+                  size="xs"
+                  label="List"
+                  testID="topic-workers-view-list"
+                  class="h-5 px-2 text-[11px]"
+                  onPress={() => workersViewMode.set("list")}
+                />
+                <Button
+                  variant={workersViewMode() === "dag" ? "secondary" : "ghost"}
+                  size="xs"
+                  label="Graph"
+                  testID="topic-workers-view-dag"
+                  class="h-5 px-2 text-[11px]"
+                  onPress={() => workersViewMode.set("dag")}
+                />
+              </View>
+              <Button
+                variant="outline"
+                size="xs"
+                label={rolloverBusy() ? "Rolling over…" : "Rollover Session"}
+                disabled={!canRolloverLead() || rolloverBusy()}
+                testID="topic-rollover-session"
+                class="h-6 px-2 text-[11px]"
+                onPress={() => void handleRolloverSession()}
+              />
+              <If when={props.onBackToChat !== undefined}>
+                <Button variant="ghost" size="sm" label="Back to Lead Chat" onPress={props.onBackToChat} />
+              </If>
+            </View>
           </CardHeader>
           <CardContent class="flex flex-col gap-2">
-            <If when={workers().length === 0}>
-              <Text class="text-xs text-muted-foreground">
-                No delegated Workers yet. Ask the Lead Coordinator in Chat to delegate implementation or research tasks.
-              </Text>
-            </If>
-            <Each of={workers()} key={(task) => task.taskId}>
-              {(task) => (
-                <View class="flex-row items-center justify-between rounded-md border border-border px-3 py-2">
-                  <View class="flex-1 min-w-0 flex-col gap-0.5 pr-2">
-                    <Text class="truncate text-xs font-medium text-foreground">
-                      {task().title || task().role || task().childThreadId}
-                    </Text>
-                    <Text class="text-[11px] text-muted-foreground">
-                      {`${task().role} · ${task().status} · ${task().workState}`}
-                    </Text>
-                  </View>
-                  <View class="shrink-0 flex-row items-center gap-2">
-                    <Badge
-                      variant={task().status === "running" ? "default" : "secondary"}
-                      label={task().status}
-                    />
-                    <If when={props.onOpenWorkerThread !== undefined}>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        label="Inspect"
-                        onPress={() => props.onOpenWorkerThread?.(task().childThreadId)}
+            <If when={workersViewMode() === "list"}>
+              <If when={workers().length === 0}>
+                <Text class="text-xs text-muted-foreground">
+                  No delegated Workers yet. Ask the Lead Coordinator in Chat to delegate implementation or research tasks.
+                </Text>
+              </If>
+              <Each of={workers()} key={(task) => task.taskId}>
+                {(task) => (
+                  <View class="flex-row items-center justify-between rounded-md border border-border px-3 py-2">
+                    <View class="flex-1 min-w-0 flex-col gap-0.5 pr-2">
+                      <Text class="truncate text-xs font-medium text-foreground">
+                        {task().title || task().role || task().childThreadId}
+                      </Text>
+                      <Text class="text-[11px] text-muted-foreground">
+                        {`${task().role ?? "worker"} · ${task().status} · ${task().workState}`}
+                      </Text>
+                    </View>
+                    <View class="shrink-0 flex-row items-center gap-2">
+                      <Badge
+                        variant={task().status === "running" ? "default" : "secondary"}
+                        label={task().status}
                       />
-                    </If>
+                      <If when={props.onOpenWorkerThread !== undefined}>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          label="Inspect"
+                          onPress={() => props.onOpenWorkerThread?.(task().childThreadId)}
+                        />
+                      </If>
+                    </View>
                   </View>
-                </View>
-              )}
-            </Each>
+                )}
+              </Each>
+            </If>
+
+            <If when={workersViewMode() === "dag"}>
+              <View testID="topic-workers-dag" class="flex flex-col gap-3">
+                <Each of={workerDag().layers} key={(_layer, idx) => `layer-${idx}`}>
+                  {(layer, layerIdx) => (
+                    <View class="flex flex-col gap-1.5">
+                      <Text class="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                        {layerIdx() === 0 ? "Coordinator" : `Wave ${layerIdx()}`}
+                      </Text>
+                      <View class="flex-row flex-wrap gap-2">
+                        <Each of={layer()} key={(node) => node.id}>
+                          {(node) => (
+                            <View
+                              role="button"
+                              focusable
+                              testID={`topic-dag-node-${node().threadId}`}
+                              onPress={() => {
+                                if (node().kind === "lead") {
+                                  props.onBackToChat?.();
+                                } else {
+                                  props.onOpenWorkerThread?.(node().threadId);
+                                }
+                              }}
+                              class="min-w-[180px] max-w-[260px] flex-col gap-1 rounded-lg border px-3 py-2 hover:bg-accent/40"
+                              classList={{
+                                "border-destructive bg-destructive/10": node().needsYou,
+                                "border-border bg-card": !node().needsYou,
+                              }}
+                            >
+                              <View class="flex-row items-center justify-between gap-1.5">
+                                <Text class="truncate text-xs font-medium text-foreground">
+                                  {node().label}
+                                </Text>
+                                <Badge
+                                  variant={
+                                    node().needsYou
+                                      ? "destructive"
+                                      : node().status === "running"
+                                        ? "default"
+                                        : "secondary"
+                                  }
+                                  label={
+                                    node().needsYou
+                                      ? `Needs You (${node().attentionCount})`
+                                      : node().status
+                                  }
+                                />
+                              </View>
+                              <Text class="text-[11px] text-muted-foreground">
+                                {node().role}
+                              </Text>
+                            </View>
+                          )}
+                        </Each>
+                      </View>
+                    </View>
+                  )}
+                </Each>
+              </View>
+            </If>
           </CardContent>
         </Card>
 

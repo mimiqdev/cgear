@@ -790,6 +790,14 @@ const TOOL_SPECS: &[ToolSpec] = &[
         hidden_from_subagents: true,
         search_aliases: &["topic", "memory", "supersede", "replace", "obsolete"],
     },
+    ToolSpec {
+        name: "cgear_topic_thread_read",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["topic", "thread", "read", "item", "history", "rollover"],
+    },
 ];
 
 fn find_tool_spec(name: &str) -> Option<&'static ToolSpec> {
@@ -846,6 +854,7 @@ const TOPIC_READ_TOOL_NAMES: &[&str] = &[
     "cgear_topic_get",
     "cgear_topic_memory_list",
     "cgear_topic_memory_get",
+    "cgear_topic_thread_read",
 ];
 
 const TOPIC_WRITE_TOOL_NAMES: &[&str] = &[
@@ -869,6 +878,7 @@ const TOPIC_LEAD_ALLOWED_TOOLS: &[&str] = &[
     "cgear_topic_memory_get",
     "cgear_topic_memory_upsert",
     "cgear_topic_memory_supersede",
+    "cgear_topic_thread_read",
     "cgear_thread_list",
     "cgear_thread_read",
     "cgear_thread_send",
@@ -1069,6 +1079,7 @@ pub const DEFERRED_TOOL_NAMES: &[&str] = &[
     "cgear_topic_memory_get",
     "cgear_topic_memory_upsert",
     "cgear_topic_memory_supersede",
+    "cgear_topic_thread_read",
 ];
 
 /// Every callable MCP tool name, eager and deferred.
@@ -1161,6 +1172,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "cgear_topic_memory_get",
     "cgear_topic_memory_upsert",
     "cgear_topic_memory_supersede",
+    "cgear_topic_thread_read",
 ];
 
 /// Builds the loopback endpoint injected into provider sessions.
@@ -1614,6 +1626,7 @@ impl OrchestratorMcpService {
             "cgear_topic_memory_get" => self.cgear_topic_memory_get(args, access),
             "cgear_topic_memory_upsert" => self.cgear_topic_memory_upsert(args, access).await,
             "cgear_topic_memory_supersede" => self.cgear_topic_memory_supersede(args, access).await,
+            "cgear_topic_thread_read" => self.cgear_topic_thread_read(args, access),
             "cgear_thread_list" => self.thread_list(args),
             "cgear_thread_read" => self.thread_read(args).await,
             "cgear_thread_import" => self.thread_import(args).await,

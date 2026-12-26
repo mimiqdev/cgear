@@ -8,6 +8,7 @@ pub mod orchestrator;
 pub mod peer_store;
 pub mod persistence;
 pub mod projection;
+pub mod rollover_handoff;
 pub mod run_output;
 pub mod settings_store;
 pub mod side_chat;

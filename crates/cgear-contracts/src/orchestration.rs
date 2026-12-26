@@ -1558,6 +1558,17 @@ pub enum OrchestrationCommand {
         topic_id: TopicId,
         thread_id: ThreadId,
     },
+    /// Rolls a Topic Lead thread over to a fresh `session_epoch` (optionally switching
+    /// provider/model), stopping any active old-epoch native session asynchronously while
+    /// keeping running Workers and delegation lineage intact.
+    TopicLeadRolloverSession {
+        command_id: CommandId,
+        topic_id: TopicId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_selection: Option<ModelSelection>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
 }
 
 impl OrchestrationCommand {
@@ -1613,7 +1624,8 @@ impl OrchestrationCommand {
             | Self::TopicMemorySupersede { command_id, .. }
             | Self::TopicMemoryRestore { command_id, .. }
             | Self::TopicAttachThread { command_id, .. }
-            | Self::TopicDetachThread { command_id, .. } => command_id,
+            | Self::TopicDetachThread { command_id, .. }
+            | Self::TopicLeadRolloverSession { command_id, .. } => command_id,
         }
     }
 
@@ -1670,6 +1682,7 @@ impl OrchestrationCommand {
             Self::TopicMemoryRestore { .. } => "topicMemoryRestore",
             Self::TopicAttachThread { .. } => "topicAttachThread",
             Self::TopicDetachThread { .. } => "topicDetachThread",
+            Self::TopicLeadRolloverSession { .. } => "topicLeadRolloverSession",
         }
     }
 }

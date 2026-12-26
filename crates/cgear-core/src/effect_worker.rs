@@ -3284,7 +3284,42 @@ async fn execute_effect(
                 if let Some(context) = side_chat_context {
                     sections.push(context);
                 }
-                if let Some(digest) = digest {
+                // When a Topic Lead opens a fresh session on a rolled-over session_epoch (> 1),
+                // inject structured handoff context (<identifiers> + bounded recent turns +
+                // omitted itemId pointers) instead of relying on raw digest alone.
+                let rollover_handoff = if assembled_lead_prompt.is_some()
+                    && thread.session_epoch > 1
+                    && !acquisition.reused_existing
+                    && !matches!(
+                        acquisition.open_disposition,
+                        Some(cgear_contracts::SessionOpenDisposition::Resumed)
+                    )
+                {
+                    let prior_items = {
+                        let db = orchestrator.db().lock().expect("database mutex poisoned");
+                        ProjectionStore::list_context_items(db.connection(), thread_id)?
+                            .into_iter()
+                            .filter(|item| match item {
+                                cgear_contracts::TurnItem::UserMessage { run_id: rid, .. }
+                                | cgear_contracts::TurnItem::AssistantMessage {
+                                    run_id: rid, ..
+                                } => rid.as_ref() != Some(run_id),
+                                _ => true,
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    let built = crate::rollover_handoff::build_rollover_handoff_context(
+                        &prior_items,
+                        crate::rollover_handoff::MAX_ROLLOVER_HANDOFF_BYTES,
+                    );
+                    if built.is_empty() { None } else { Some(built) }
+                } else {
+                    None
+                };
+                if let Some(handoff) = rollover_handoff {
+                    sections.push(handoff);
+                    has_labeled_context = true;
+                } else if let Some(digest) = digest {
                     let header = if acquisition.is_provider_switch {
                         "[Context handoff from previous provider session]"
                     } else if is_fork_first_turn {
