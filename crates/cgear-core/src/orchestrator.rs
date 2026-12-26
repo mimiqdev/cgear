@@ -4171,62 +4171,103 @@ impl Orchestrator {
                         }
                     }
 
-                    // Promote next queued run if any, otherwise a goal continuation.
-                    if let Some(mut next_run) = next_queued {
-                        let session_active = self.session_active_check();
+                    // Skip and cancel any queued runs whose Topic grant/session/binding is no longer valid,
+                    // releasing any Claimed delegated completions so results are never orphaned.
+                    let session_active = self.session_active_check();
+                    let mut promotable_next: Option<RunRecord> = None;
+                    let mut candidate_opt = next_queued;
+                    while let Some(mut candidate) = candidate_opt {
                         if let Some(block_reason) = validate_topic_queued_run_start(
                             tx,
                             &thread,
-                            &next_run,
+                            &candidate,
                             self.config.host_max_runtime_mode,
                             None,
                             session_active.as_deref(),
                         )? {
-                            next_run.status = RunStatus::Cancelled;
-                            next_run.queue_order = None;
-                            next_run.error = Some(block_reason);
-                            next_run.completed_at = Some(completed_at.clone());
-                            ProjectionStore::upsert_run(tx, &next_run)?;
+                            let cancelled_run_id = candidate.id.clone();
+                            candidate.status = RunStatus::Cancelled;
+                            candidate.queue_order = None;
+                            candidate.error = Some(block_reason);
+                            candidate.completed_at = Some(completed_at.clone());
+                            ProjectionStore::upsert_run(tx, &candidate)?;
                             events.push(thread_event(
                                 &thread_id,
-                                OrchestrationEvent::RunUpdated { run: next_run },
+                                OrchestrationEvent::RunUpdated { run: candidate },
                             ));
+                            // Release any delegated task completions that were Claimed by this cancelled wake run.
+                            for mut dt in ProjectionStore::list_delegated_tasks(tx, &thread_id)? {
+                                let claimed_by_cancelled = matches!(
+                                    &dt.completion_delivery,
+                                    Some(CompletionDelivery::Claimed { run_id }) if run_id == &cancelled_run_id
+                                );
+                                let observed_by_cancelled =
+                                    dt.observed_by_parent_run_id.as_ref() == Some(&cancelled_run_id);
+                                if claimed_by_cancelled || observed_by_cancelled {
+                                    if claimed_by_cancelled {
+                                        dt.completion_delivery = Some(CompletionDelivery::Pending);
+                                        if dt.work_state == DelegatedTaskWorkState::Completed {
+                                            dt.work_state = DelegatedTaskWorkState::ResultAvailable;
+                                        }
+                                    }
+                                    if observed_by_cancelled {
+                                        dt.observed_by_parent_run_id = None;
+                                    }
+                                    dt.updated_at = completed_at.clone();
+                                    ProjectionStore::upsert_delegated_task(tx, &dt)?;
+                                    events.push(thread_event(
+                                        &thread_id,
+                                        OrchestrationEvent::DelegatedTaskUpdated { task: dt },
+                                    ));
+                                }
+                            }
+                            candidate_opt = if thread.queue_held || is_archived {
+                                None
+                            } else {
+                                find_next_queued_run(tx, &thread_id)?
+                            };
                         } else {
-                            let effective_selection = queued_run_model_selection(&thread, &next_run);
-                            let effective_mode = effective_queued_runtime_mode(
-                                tx,
-                                &thread,
-                                &next_run,
-                                self.config.host_max_runtime_mode,
-                            )?;
-                            next_run.provider_instance_id = effective_selection.instance_id.clone();
-                            next_run.model_selection = effective_selection.clone();
-                            next_run.queue_order = None;
-                            next_run.runtime_mode = effective_mode;
-                            ProjectionStore::upsert_run(tx, &next_run)?;
-                            events.push(thread_event(
-                                &thread_id,
-                                OrchestrationEvent::RunUpdated {
-                                    run: next_run.clone(),
-                                },
-                            ));
-                            thread.active_run_id = Some(next_run.id.clone());
-                            thread.latest_run_id = Some(next_run.id.clone());
-                            thread.provider_instance_id = effective_selection.instance_id.clone();
-                            thread.model_selection = effective_selection;
-                            thread.runtime_mode = effective_mode;
-                            thread.status = ThreadStatus::Running;
-                            let prompt = latest_user_prompt_for_run(tx, &thread_id, &next_run.id)?
-                                .unwrap_or_default();
-                            effects.push(PendingEffect::new(
-                                thread_id.clone(),
-                                OutboxEffect::StartTurn {
-                                    thread_id: thread_id.clone(),
-                                    run_id: next_run.id,
-                                    prompt,
-                                },
-                            ));
+                            promotable_next = Some(candidate);
+                            break;
                         }
+                    }
+
+                    // Promote next queued run if any, otherwise a goal continuation.
+                    if let Some(mut next_run) = promotable_next {
+                        let effective_selection = queued_run_model_selection(&thread, &next_run);
+                        let effective_mode = effective_queued_runtime_mode(
+                            tx,
+                            &thread,
+                            &next_run,
+                            self.config.host_max_runtime_mode,
+                        )?;
+                        next_run.provider_instance_id = effective_selection.instance_id.clone();
+                        next_run.model_selection = effective_selection.clone();
+                        next_run.queue_order = None;
+                        next_run.runtime_mode = effective_mode;
+                        ProjectionStore::upsert_run(tx, &next_run)?;
+                        events.push(thread_event(
+                            &thread_id,
+                            OrchestrationEvent::RunUpdated {
+                                run: next_run.clone(),
+                            },
+                        ));
+                        thread.active_run_id = Some(next_run.id.clone());
+                        thread.latest_run_id = Some(next_run.id.clone());
+                        thread.provider_instance_id = effective_selection.instance_id.clone();
+                        thread.model_selection = effective_selection;
+                        thread.runtime_mode = effective_mode;
+                        thread.status = ThreadStatus::Running;
+                        let prompt = latest_user_prompt_for_run(tx, &thread_id, &next_run.id)?
+                            .unwrap_or_default();
+                        effects.push(PendingEffect::new(
+                            thread_id.clone(),
+                            OutboxEffect::StartTurn {
+                                thread_id: thread_id.clone(),
+                                run_id: next_run.id,
+                                prompt,
+                            },
+                        ));
                     } else if let Some((cont_run, cont_prompt)) = continuation {
                         thread.active_run_id = Some(cont_run.id.clone());
                         thread.latest_run_id = Some(cont_run.id.clone());
