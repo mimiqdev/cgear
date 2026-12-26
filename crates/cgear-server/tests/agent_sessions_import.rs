@@ -495,6 +495,7 @@ async fn http_endpoints_and_mcp_tool_import_external_session() {
     let scope = McpRunScope {
         parent_thread_id: harness.caller_thread_id.clone(),
         parent_run_id: RunId::generate(),
+            session_epoch: 1,
         effective_runtime_mode: RuntimeMode::FullAccess,
         active: true,
     };

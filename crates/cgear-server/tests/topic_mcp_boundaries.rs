@@ -498,6 +498,42 @@ async fn topic_mcp_bidirectional_boundaries_worker_restrictions_and_inline_secre
         "Lead cgear_thread_send to idle Worker must be rejected: {lead_send_idle}"
     );
 
+    // 6b. Targeted cgear_topic_thread_read supports exact itemId, query, maxBytes pagination,
+    // and enforces strict Topic boundary (forbids external thread).
+    let (_, lead_topic_read_worker) = mcp_call(
+        &app,
+        &lead_token,
+        "cgear_topic_thread_read",
+        json!({ "threadId": worker_tid, "maxBytes": 4096 }),
+    )
+    .await;
+    assert!(
+        !is_mcp_tool_error(&lead_topic_read_worker),
+        "Lead cgear_topic_thread_read on own Worker should succeed: {lead_topic_read_worker}"
+    );
+    let (_, lead_topic_read_external) = mcp_call(
+        &app,
+        &lead_token,
+        "cgear_topic_thread_read",
+        json!({ "threadId": external_tid }),
+    )
+    .await;
+    assert!(
+        is_mcp_tool_error(&lead_topic_read_external),
+        "Lead cgear_topic_thread_read must reject unrelated thread: {lead_topic_read_external}"
+    );
+    let (_, worker_topic_read_lead) = mcp_call(
+        &app,
+        &worker_token,
+        "cgear_topic_thread_read",
+        json!({ "threadId": lead_tid }),
+    )
+    .await;
+    assert!(
+        is_mcp_tool_error(&worker_topic_read_lead),
+        "Topic Worker must not call cgear_topic_thread_read: {worker_topic_read_lead}"
+    );
+
     // 7. After unlinking user_proj from Topic, Lead can no longer read the former Worker.
     let unlink = orch
         .dispatch(OrchestrationCommand::TopicUnlinkProject {
@@ -519,5 +555,16 @@ async fn topic_mcp_bidirectional_boundaries_worker_restrictions_and_inline_secre
     assert!(
         is_mcp_tool_error(&lead_read_after_unlink),
         "Lead must not read former Worker after project unlink: {lead_read_after_unlink}"
+    );
+    let (_, lead_topic_read_after_unlink) = mcp_call(
+        &app,
+        &lead_token,
+        "cgear_topic_thread_read",
+        json!({ "threadId": worker_tid }),
+    )
+    .await;
+    assert!(
+        is_mcp_tool_error(&lead_topic_read_after_unlink),
+        "Lead cgear_topic_thread_read must not read former Worker after project unlink: {lead_topic_read_after_unlink}"
     );
 }

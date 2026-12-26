@@ -2040,6 +2040,13 @@ export type OrchestrationCommand =
       commandId: CommandId;
       topicId: TopicId;
       threadId: ThreadId;
+    }
+  | {
+      type: "topicLeadRolloverSession";
+      commandId: CommandId;
+      topicId: TopicId;
+      modelSelection?: ModelSelection;
+      reason?: string;
     };
 
 export type OrchestrationEvent =

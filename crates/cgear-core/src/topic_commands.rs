@@ -1182,6 +1182,148 @@ pub(crate) fn build_topic_command(
                 notifications: Vec::new(),
             }))
         }
+        OrchestrationCommand::TopicLeadRolloverSession {
+            command_id,
+            topic_id,
+            model_selection,
+            reason: _,
+        } => {
+            if let Some(origin) = fencing_origin {
+                return Ok(reject(
+                    &topic_id,
+                    command_type,
+                    format!(
+                        "fenced link origin ({}/{}) cannot roll over topic lead sessions",
+                        origin.source_environment_id, origin.link_id
+                    ),
+                ));
+            }
+            let Some(mut topic) = ProjectionStore::get_topic_shell(tx, &topic_id)? else {
+                return Ok(reject(
+                    &topic_id,
+                    command_type,
+                    format!("topic {topic_id} not found"),
+                ));
+            };
+            if topic.status == TopicStatus::Archived {
+                return Ok(reject(
+                    &topic_id,
+                    command_type,
+                    format!("cannot roll over archived topic {topic_id}"),
+                ));
+            }
+            let Some(mut lead_thread) =
+                ProjectionStore::get_thread_shell(tx, &topic.lead_thread_id)?
+            else {
+                return Ok(reject(
+                    &topic_id,
+                    command_type,
+                    format!("topic lead thread {} not found", topic.lead_thread_id),
+                ));
+            };
+            if lead_thread.archived_at.is_some() {
+                return Ok(reject(
+                    &topic_id,
+                    command_type,
+                    format!("topic lead thread {} is archived", lead_thread.id),
+                ));
+            }
+            let pending_reqs: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM runtime_requests
+                 WHERE thread_id = ?1 AND status = 'pending'",
+                [lead_thread.id.as_str()],
+                |row| row.get(0),
+            )?;
+            if lead_thread.active_run_id.is_some()
+                || matches!(
+                    lead_thread.status,
+                    ThreadStatus::Running | ThreadStatus::WaitingApproval
+                )
+                || lead_thread.pending_request_count > 0
+                || pending_reqs > 0
+            {
+                return Ok(reject(
+                    &topic_id,
+                    command_type,
+                    "cannot roll over Topic Lead session while Lead is running or awaiting approval",
+                ));
+            }
+
+            let mut events = Vec::new();
+            let mut effects = Vec::new();
+            let new_epoch = lead_thread.session_epoch.saturating_add(1).max(2);
+
+            if let Some(sel) = model_selection {
+                if sel.instance_id.as_str().trim().is_empty() || sel.model.trim().is_empty() {
+                    return Ok(reject(
+                        &topic_id,
+                        command_type,
+                        "modelSelection must specify non-empty instanceId and model",
+                    ));
+                }
+                lead_thread.provider_instance_id = sel.instance_id.clone();
+                lead_thread.model_selection = sel.clone();
+                topic.default_model_selection = Some(sel);
+                topic.revision += 1;
+                topic.updated_at = now.clone();
+                events.push(topic_event(
+                    &topic_id,
+                    OrchestrationEvent::TopicUpdated { topic },
+                ));
+            }
+
+            // Collect any active old-epoch provider sessions to stop asynchronously, AND
+            // immediately mark all old-epoch sessions stopped in SQLite so a crash/restart
+            // right after rollover can never resume an old-epoch native session.
+            let old_active_sessions: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT session_id FROM provider_sessions
+                     WHERE thread_id = ?1 AND session_epoch < ?2 AND status != 'stopped'",
+                )?;
+                stmt.query_map(
+                    rusqlite::params![lead_thread.id.as_str(), new_epoch as i64],
+                    |row| row.get::<_, String>(0),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            tx.execute(
+                "UPDATE provider_sessions
+                 SET status = 'stopped', closed_at = ?1, updated_at = ?1
+                 WHERE thread_id = ?2 AND session_epoch < ?3 AND status != 'stopped'",
+                rusqlite::params![now.as_str(), lead_thread.id.as_str(), new_epoch as i64],
+            )?;
+            for sid in old_active_sessions {
+                effects.push(crate::event_sink::PendingEffect::new(
+                    lead_thread.id.clone(),
+                    cgear_contracts::OutboxEffect::ForceStopSession {
+                        session_id: cgear_contracts::SessionId::new(sid),
+                        thread_id: lead_thread.id.clone(),
+                    },
+                ));
+            }
+
+            lead_thread.session_epoch = new_epoch;
+            lead_thread.active_provider_thread_id = None;
+            lead_thread.updated_at = now;
+            let lead_id_str = lead_thread.id.to_string();
+            events.push(PendingEvent {
+                aggregate_kind: AggregateKind::Thread,
+                stream_id: lead_id_str,
+                event: OrchestrationEvent::ThreadUpdated {
+                    thread: lead_thread,
+                },
+            });
+
+            Ok(CommandDecision::Commit(CommandCommit {
+                command_id,
+                aggregate_kind: AggregateKind::Topic,
+                aggregate_id: topic_id.to_string(),
+                command_type,
+                events,
+                effects,
+                notifications: Vec::new(),
+            }))
+        }
         _ => unreachable!("build_topic_command only handles Topic* commands"),
     }
 }

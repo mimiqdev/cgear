@@ -790,6 +790,14 @@ const TOOL_SPECS: &[ToolSpec] = &[
         hidden_from_subagents: true,
         search_aliases: &["topic", "memory", "supersede", "replace", "obsolete"],
     },
+    ToolSpec {
+        name: "cgear_topic_thread_read",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["topic", "thread", "read", "item", "history", "rollover"],
+    },
 ];
 
 fn find_tool_spec(name: &str) -> Option<&'static ToolSpec> {
@@ -869,6 +877,7 @@ const TOPIC_LEAD_ALLOWED_TOOLS: &[&str] = &[
     "cgear_topic_memory_get",
     "cgear_topic_memory_upsert",
     "cgear_topic_memory_supersede",
+    "cgear_topic_thread_read",
     "cgear_thread_list",
     "cgear_thread_read",
     "cgear_thread_send",
@@ -1069,6 +1078,7 @@ pub const DEFERRED_TOOL_NAMES: &[&str] = &[
     "cgear_topic_memory_get",
     "cgear_topic_memory_upsert",
     "cgear_topic_memory_supersede",
+    "cgear_topic_thread_read",
 ];
 
 /// Every callable MCP tool name, eager and deferred.
@@ -1161,6 +1171,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "cgear_topic_memory_get",
     "cgear_topic_memory_upsert",
     "cgear_topic_memory_supersede",
+    "cgear_topic_thread_read",
 ];
 
 /// Builds the loopback endpoint injected into provider sessions.
@@ -1175,11 +1186,12 @@ pub fn mcp_endpoint(addr: SocketAddr) -> String {
     format!("http://{host}:{}/mcp", addr.port())
 }
 
-/// Scope attached to a thread's persistent MCP credential, updated per active run.
+/// Scope attached to a thread's epoch-bound MCP credential, updated per active run.
 #[derive(Debug, Clone)]
 pub struct McpRunScope {
     pub parent_thread_id: ThreadId,
     pub parent_run_id: RunId,
+    pub session_epoch: u64,
     pub effective_runtime_mode: RuntimeMode,
     pub active: bool,
 }
@@ -1188,8 +1200,9 @@ pub struct McpRunScope {
 struct McpRegistryState {
     /// Keyed by SHA-256 hex of bearer token.
     sessions: HashMap<String, McpRunScope>,
-    /// Persistent bearer token per thread so a reused Pi process keeps working across turns.
-    thread_tokens: HashMap<ThreadId, String>,
+    /// Persistent bearer token per (thread, session_epoch) so reused processes stay valid
+    /// within an epoch while rollover immediately rotates and revokes old-epoch credentials.
+    thread_tokens: HashMap<ThreadId, (u64, String)>,
 }
 
 #[derive(Clone)]
@@ -1235,6 +1248,7 @@ impl McpSessionRegistry {
             match (thread, run) {
                 (Some(thread), Some(run))
                     if thread.archived_at.is_none()
+                        && thread.session_epoch == snapshot.session_epoch
                         && thread.active_run_id.as_ref() == Some(&snapshot.parent_run_id)
                         && run.thread_id == snapshot.parent_thread_id
                         && run.status.is_active() =>
@@ -1287,7 +1301,7 @@ impl McpSessionRegistry {
 
     pub fn revoke_thread(&self, thread_id: &ThreadId) {
         let mut state = self.state.lock().expect("mcp sessions mutex poisoned");
-        if let Some(token) = state.thread_tokens.remove(thread_id) {
+        if let Some((_, token)) = state.thread_tokens.remove(thread_id) {
             state.sessions.remove(&sha256_hex(&token));
         }
         state
@@ -1316,17 +1330,35 @@ impl McpSessionFactory for McpSessionRegistry {
                 "MCP session requires the active run of an unarchived thread"
             );
             let mut state = self.state.lock().expect("mcp sessions mutex poisoned");
-            let token = state
-                .thread_tokens
-                .entry(run.thread_id.clone())
-                .or_insert_with(|| random_hex(32))
-                .clone();
+            let current_epoch = thread.session_epoch;
+            let token = match state.thread_tokens.get(&run.thread_id) {
+                Some((stored_epoch, existing_token)) if *stored_epoch == current_epoch => {
+                    existing_token.clone()
+                }
+                _ => {
+                    // Epoch rolled over (or first token): revoke any previous epoch tokens
+                    // for this thread before minting a fresh epoch-bound credential.
+                    if let Some((_, old_token)) = state.thread_tokens.remove(&run.thread_id) {
+                        state.sessions.remove(&sha256_hex(&old_token));
+                    }
+                    state.sessions.retain(|_, scope| {
+                        scope.parent_thread_id != run.thread_id
+                            || scope.session_epoch == current_epoch
+                    });
+                    let fresh = random_hex(32);
+                    state
+                        .thread_tokens
+                        .insert(run.thread_id.clone(), (current_epoch, fresh.clone()));
+                    fresh
+                }
+            };
             let key = sha256_hex(&token);
             state.sessions.insert(
                 key,
                 McpRunScope {
                     parent_thread_id: run.thread_id.clone(),
                     parent_run_id: run.id.clone(),
+                    session_epoch: current_epoch,
                     effective_runtime_mode: run.runtime_mode,
                     active: true,
                 },
@@ -1614,6 +1646,7 @@ impl OrchestratorMcpService {
             "cgear_topic_memory_get" => self.cgear_topic_memory_get(args, access),
             "cgear_topic_memory_upsert" => self.cgear_topic_memory_upsert(args, access).await,
             "cgear_topic_memory_supersede" => self.cgear_topic_memory_supersede(args, access).await,
+            "cgear_topic_thread_read" => self.cgear_topic_thread_read(args, access),
             "cgear_thread_list" => self.thread_list(args),
             "cgear_thread_read" => self.thread_read(args).await,
             "cgear_thread_import" => self.thread_import(args).await,

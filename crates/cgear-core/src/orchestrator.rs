@@ -5875,7 +5875,8 @@ impl CommandReceiptExpectation {
             | OrchestrationCommand::TopicMemorySupersede { topic_id, .. }
             | OrchestrationCommand::TopicMemoryRestore { topic_id, .. }
             | OrchestrationCommand::TopicAttachThread { topic_id, .. }
-            | OrchestrationCommand::TopicDetachThread { topic_id, .. } => (
+            | OrchestrationCommand::TopicDetachThread { topic_id, .. }
+            | OrchestrationCommand::TopicLeadRolloverSession { topic_id, .. } => (
                 ExpectedAggregate::Exact {
                     kind: AggregateKind::Topic,
                     id: topic_id.to_string(),
@@ -11547,7 +11548,8 @@ fn build_command(
         | OrchestrationCommand::TopicMemorySupersede { .. }
         | OrchestrationCommand::TopicMemoryRestore { .. }
         | OrchestrationCommand::TopicAttachThread { .. }
-        | OrchestrationCommand::TopicDetachThread { .. }) => {
+        | OrchestrationCommand::TopicDetachThread { .. }
+        | OrchestrationCommand::TopicLeadRolloverSession { .. }) => {
             let resume_topic_id = match &cmd {
                 OrchestrationCommand::TopicUpdate {
                     topic_id,
