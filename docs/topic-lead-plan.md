@@ -40,16 +40,15 @@ flowchart LR
 
 ## Phase 0：四 Provider 能力实测（先验证假设，再编码）
 
-### PR-0：`docs(topic-lead): verify 4-provider gating & session disposition matrix`
-* **目标**：用最小探针实测本机 `codex`、`claude`、`pi`、`antigravity` 四个真实 CLI，锁死实现边界，避免 Phase 1 盲写。
-* **涉及目录**：
-  * `crates/cgear-provider-{codex,claude,pi,antigravity}/`（只读探针测试）
-  * `docs/topic-lead.md`（回填实测能力矩阵）
-* **具体验证项**：
-  1. **只读硬门控**：Codex `readOnly` sandbox、Claude `--tools` + `--strict-mcp-config`、Pi `tool_call` 白名单、Antigravity ACP `session/request_permission`——实测对写文件、写命令、额外 MCP 的实际拦截结果，定性 `enforced / advisory / unsupported`。
-  2. **Prompt 注入渠道与上限**：Codex `<4000` 字节分片、Claude `--append-system-prompt`、Pi `systemPromptOptions.sections`、Antigravity `_meta`。
-  3. **会话恢复与静默新建**：实测 `open_session` / `start_turn` 在会话丢失或 compact 后的真实行为，确定各引擎返回 `resumed | created | unconfirmed` 的判定条件。
-* **验收命令**：`cargo test --offline -p cgear-provider-codex -p cgear-provider-pi -p cgear-provider-claude -p cgear-provider-antigravity -- --test-threads=1`
+### PR-0：`docs(topic-lead): verify 4-provider gating & session disposition matrix`（Phase 0 协议基线已探明，行为拒绝测试移交 PR-1B 验收）
+* **目标**：用零 LLM 协议探针实测本机 `codex 0.179.0`、`claude 2.1.353`、`pi 1.10.0`、`agy 1.6.1` 四个真实 CLI，摸清协议能力与陷阱，明确 PR-1B 的实现约束与行为验收清单。
+* **涉及文件**：`docs/topic-lead.md`（§3.1 已回填协议探针基线与约束）、`docs/topic-lead-plan.md`。
+* **已验证协议基线 & 关键避坑（直接指导 PR-1B）**：
+  1. **只读门控与工具发现陷阱**：Codex 必须在 `thread/start` / `thread/resume` 传 `sandbox: "read-only"` + `approvalPolicy: "never"`、在 `turn/start` 同时传 `sandboxPolicy: {"type":"readOnly"}` 与 `approvalPolicy: "never"`（传错为 `sandbox` 会静默保留 `workspaceWrite`，且每回合会重算 `approvalPolicy`），校验实际生效策略并过滤外部 MCP；Claude 必须在发 `mcp_set_servers` 前过滤外部 MCP；Pi 不能简单传 `--tools read,grep,find,ls`（会误删 C-Gear 扩展 MCP 工具），须对 Lead 会话采用 eager 暴露 `cgear_topic_*`（或受控 Full/安全代理模式）并同步扩展 `mcp_extension.rs:371` 注册白名单、保留 C-Gear MCP 工具，且增加独立于 `runtime_mode` 的 Lead 硬拒绝 Hook；Antigravity 定性为 `advisory`，且 Lead 模式须优先覆盖 `models.rs:121` 的 `FullAccess`/`AutoAcceptEdits` 自动放行分支。
+  2. **Prompt 注入渠道**：Antigravity `initialize` 实测声明 `_meta.antigravity.systemPrompt.append: true`，PR-1B 切到原生 `_meta` 通道；Codex `additionalContext` 为实验性接口且现网未接入，暂走 `developerInstructions`；Claude `2.1.353` 默认启用 `--system-prompt-snapshot on`（`--resume` 时复用旧系统提示），故 `--append-system-prompt` 仅用于静态 L0，动态 L2 权威快照必须走回合消息注入。
+  3. **会话恢复与 `SessionOpenDisposition`**：Pi 缺失会话文件时仍返回相同 `sessionFile` 但生成新 `sessionId`，PR-1B 须核验持久化 `sessionId`（无法证明时返回 `Unconfirmed`）；Claude 固定返回 `Unconfirmed`；Antigravity 须区分 `-32002`（缺失）与 `-32000`（未认证）及通信异常，仅在 `session/new` 实际成功后返回 `Created`。
+* **移交 PR-1B 的强制行为验收（通过后方可宣称 `enforced`）**：
+  * 逐引擎执行真实写文件、写命令、额外 MCP 拦截拒绝测试、Lead 实际可发现的 `cgear_topic_*` 工具集验收，以及 C-Gear 主动 compact 与 Provider 会话内原生自动压缩后的权威快照重注验收。
 
 ---
 
@@ -181,7 +180,7 @@ flowchart LR
 
 | 里程碑 | 达成节点 | 用户可感知的真实可用态 |
 | :--- | :--- | :--- |
-| **M0：边界摸底完成** | `PR-0` 合入 | 四 Provider 的只读门控与会话恢复真机数据落纸，零盲区 |
+| **M0：协议基线摸底完成** | `PR-0` 合入 | 四 Provider 协议基线与陷阱已确认，真实写入拒绝与压缩重注待 PR-1B 验收 |
 | **M1：Topic 最小可用** | `PR-1C` 合入 | 左边栏可建单仓/0仓 Topic、编辑 Brief/Memory、与受门控 Lead 长期对话 |
 | **M2：日常主力可用（MVP 完整闭环）** | `PR-2C` 合入 | Lead 跨项目派 Worker、续派必有回报、`Needs You` 冷启动不漏密钥、两栏原地 `‹/›` 审批、随时暂停/防烧额度 |
 | **M3：长周期 & 可视化** | `PR-3` 合入 | Lead 随时无损换模型/换引擎不断委派链，Overview 一键切动态 DAG 图 |

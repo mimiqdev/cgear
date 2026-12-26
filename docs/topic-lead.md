@@ -219,18 +219,20 @@ END;
 
 ## 3. 权限模型、全生命周期委派授权与人类审批守卫
 
-### 3.1 四 Provider 真实门控矩阵（首版 Lead 固定为协调者）
+### 3.1 四 Provider 真实门控矩阵（首版 Lead 固定为协调者 · 2026-12-26 Phase 0 协议探针基线）
 ```text
 strictEnforcement  : boolean (持久化在 topics.strict_enforcement)
 enforcement        : 'enforced' | 'advisory' | 'unsupported'
 ```
 
-| Provider | 协调者只读门控实现方案 | 预期级别（Phase 0 实测确认） |
-| :--- | :--- | :--- |
-| **Codex** | 显式切到原生 `readOnly` sandbox，禁止审批提权与带写能力的外部 MCP | `enforced` |
-| **Claude Code** | 通过原生 `--tools` 白名单显式剔除写文件/任意执行工具 + `--strict-mcp-config` | `enforced` |
-| **Pi** | 在 `tool_call` Hook 中增加独立于 `runtime_mode` 的 Lead 白名单拦截 | `enforced` |
-| **Antigravity (ACP)** | 拦截 `session/request_permission` + 行为契约（若无法证明全部写操作必经客户端审批） | `advisory`（UI 明示「软约束」） |
+> **重要区分**：本表区分**已验证的协议/CLI 握手能力**与**目标门控级别**；所有标注「目标 `enforced`」的引擎，均须在 **PR-1B** 通过真实写文件、写命令、额外 MCP 拦截与 compact 后恢复的端到端拒绝测试后，方可对 UI 正式宣称 `enforced`。
+
+| Provider（实测版本） | 已验证协议/CLI 能力 & PR-1B 必须补齐的门控约束 | 目标级别（PR-1B 实测定级） | Prompt 注入渠道（实测） | 会话恢复与 `SessionOpenDisposition`（实测） |
+| :--- | :--- | :--- | :--- | :--- |
+| **Codex**（`codex-cli 0.179.0`） | `thread/start` 与 `thread/resume` 须传 `sandbox: "read-only"` + `approvalPolicy: "never"`，而 **`turn/start` 须同时传 `sandboxPolicy: {"type":"readOnly"}` 与 `approvalPolicy: "never"`**（传错为 `sandbox: "read-only"` 会静默保留 `workspaceWrite`，且现网 [adapter.rs:1021](../crates/cgear-provider-codex/src/adapter.rs#L1021) 每回合会按 `runtime_mode` 重算 `approvalPolicy`）；同进程恢复已加载线程也可能保留旧策略，且只读态仍暴露额外 MCP。PR-1B 须在三处按正确字段锁定、校验实际生效策略，并过滤非白名单外部 MCP | 目标 `enforced`（待 PR-1B 写入拒绝实测） | `developerInstructions`（现网已接）；`turn/start` `additionalContext` 为实验性接口且现网未接入，未来若接入可按 4,000 字节作保守分片策略（`0.179.0` 本机未复现该硬上限） | `thread/resume` 缺 rollout 时明确返回 `-32600: no rollout found`，据此区分 `Resumed` / `Created` |
+| **Claude Code**（`2.1.353`） | 接受 `--tools Read,Grep,Glob --strict-mcp-config`（另提供 `--restricted`）并正常返回 `initialize`；但严格配置下仍可通过 `mcp_set_servers` 控制帧动态注入额外 MCP，且 `can_use_tool` 仅处理实际发出的权限请求。PR-1B 须在发 `mcp_set_servers` 前主动过滤外部 MCP 并配合 `can_use_tool` 兜底 | 目标 `enforced`（待 PR-1B 写入拒绝实测） | `--append-system-prompt`（现网已接，仅用于静态 L0；`2.1.353` 默认 `--system-prompt-snapshot on` 在 `--resume` 时会复用旧系统提示，故动态 L2 权威快照必须走回合消息注入） | `open_session` 仅登记本地 UUID，真实 `--resume` 延后至 `start_turn` 且缺失会话报执行错误 → `open_session` 须保守返回 `Unconfirmed` |
+| **Pi**（`1.10.0`） | 接受 `--tools` / `--exclude-tools` 与 `tool_call` Hook；但实测仅传 `--tools read,grep,find,ls` **会一并排除 C-Gear 扩展注册的 MCP 工具**，服务端默认 `DeferredProxy`（[mcp.rs:54](../crates/cgear-server/src/mcp.rs#L54)）仅暴露 5 个 eager 工具且 [mcp_extension.rs:371](../crates/cgear-provider-pi/src/mcp_extension.rs#L371) 同时过滤了 `tool_search` / `tool_call` 与新增 `cgear_topic_*`，而 [mcp_extension.rs:490](../crates/cgear-provider-pi/src/mcp_extension.rs#L490) 在 `auto/full-access` 下直接放行、其他模式允许人工批准。PR-1B 须对 Lead 会话采用 eager 暴露 `cgear_topic_*`（或受控 Full/安全代理模式）并同步扩展注册白名单、使用 `--exclude-tools`（或显式保留 C-Gear MCP 工具）+ **独立于 `runtime_mode` 的 Lead 硬拒绝 `tool_call` 拦截**，并验证实际可见工具集合 | 目标 `enforced`（待 PR-1B 写入拒绝与工具发现实测） | `--append-system-prompt` + `before_agent_start` `systemPromptOptions.sections` | **实测反例**：缺失会话文件时 Pi 仍返回相同 `sessionFile` 路径但生成全新 `sessionId`，仅比对路径会误判恢复！PR-1B 须持久化并核验 `sessionId`，无法证明一致时一律返回 `Unconfirmed` |
+| **Antigravity**（`agy 1.6.1`） | `session/new` 仅返回 `default` / `accept-edits` / `plan` 三态 mode（`--sandbox` 仅限终端约束，不能证明全面只读），依赖 ACP `session/request_permission` + 行为契约；且现网 [models.rs:121](../crates/cgear-provider-antigravity/src/models.rs#L121) 在 `FullAccess` / `AutoAcceptEdits` 下会自动放行权限请求，PR-1B 须让 Lead 协调模式**优先覆盖这些自动放行分支**，拒绝收到的写操作权限请求 | `advisory`（UI 明示「软约束」，`strict_enforcement=1` 时拒绝启动） | `initialize` 实测声明 `_meta.antigravity.systemPrompt.append: true`（PR-1B 升级走原生 `_meta`，替代首条用户消息拼接） | 须区分 `-32002`（Session not found → 仅在 `session/new` 实际成功后返回 `Created`）、`-32000`（未认证）与通信异常，避免对所有加载错误盲目新建 |
 
 ### 3.2 启动校验、全生命周期委派授权与 MCP 统一白名单
 1. **启动与切换校验**：`unsupported` 一律拒绝启动 Lead；当 `strict_enforcement = 1` 时，`advisory` 也拒绝启动（禁止静默降级）。在**切换模型/Provider、恢复会话、Session 轮换**时全部重新校验。
@@ -260,11 +262,13 @@ enforcement        : 'enforced' | 'advisory' | 'unsupported'
 * **时间锚定**：在用户输入入口采集发送者时区（导入/缺失保留 `unknown`），Memory 显式保存 `source_anchors_json` 与可选 `event_date`，禁止用 `updated_at` 推断事件发生时间。
 
 ### 4.2 有预算的权威快照注入（纯函数 `assemble_lead_prompt` + Golden Tests）
-* **L0（静态前缀）**：Lead 角色契约 + MCP 工具规范（按各 Provider 原生渠道注入；Codex 单条 `additionalContext < 4,000` 字节分片）。
+* **L0（静态前缀）**：Lead 角色契约 + MCP 工具规范（按 §3.1 各 Provider 实测原生渠道注入；Codex 现网走 `developerInstructions`，未来若接入实验性 `additionalContext` 可按 `< 4,000` 字节作保守分片）。
 * **L1（仓库原生）**：`AGENTS.md` / `CLAUDE.md` 由底层 CLI 原生加载，不重复拼装。
 * **L2（有预算权威快照 — 每次原生上下文新建/重建必重注）**：
   * **分项预算**：`Brief` 独立预算（超限 UI 显式预警）+ `locked` 约束优先常驻 + 其余活跃 Memory 按短摘要 + `slug` 索引注入，明确标出「已注入 X 条，另有 Y 条可通过 `cgear_topic_memory_list` 查询」。
-  * **触发重注条件（三态 `SessionOpenDisposition`）**：`ProviderAdapter::open_session` 返回三态结果 `SessionOpenDisposition (resumed | created | unconfirmed)`——解决 Codex 静默恢复失败新建会话（[adapter.rs:912](../crates/cgear-provider-codex/src/adapter.rs#L912)）以及 Claude `open_session` 仅登记本地状态、真正 `--resume` 延后到 `start_turn` 才确认（[Claude lib.rs:200](../crates/cgear-provider-claude/src/lib.rs#L200)）的问题。凡返回 **`created` 或 `unconfirmed`**，一律保守重注完整权威快照；后续再根据 Phase 0 实测结果针对具体 Provider 做优化。
+  * **触发重注条件（三态 `SessionOpenDisposition` + 会话内原生自动压缩事件）**：
+    * `ProviderAdapter::open_session` 返回三态结果 `SessionOpenDisposition (resumed | created | unconfirmed)`——解决 Codex 静默恢复失败新建会话（[adapter.rs:912](../crates/cgear-provider-codex/src/adapter.rs#L912)）、Pi 缺失文件仍返回同路径但换 `sessionId` 以及 Claude 延后到 `start_turn` 才确认 `--resume`（[Claude lib.rs:200](../crates/cgear-provider-claude/src/lib.rs#L200)）的问题。凡返回 **`created` 或 `unconfirmed`**，一律保守重注完整权威快照。
+    * **区分 C-Gear 主动 compact 与 Provider 会话内原生自动压缩**：现网 [effect_worker.rs:1467](../crates/cgear-core/src/effect_worker.rs#L1467) 复用活跃会话时不调用 `open_session`，而 Pi 等引擎可在同一会话内完成原生自动压缩。PR-1B 须监听 Provider 的会话内压缩事件（或在无事件信号时于下一正式回合保守重注权威快照），并配独立验收用例验证压缩后不失忆。
   * 会话中途 Brief/Memory 发生更新时，首版在下一正式回合附带紧凑的当前权威快照（或明确 revision 提示引导按需读取），**不做脆弱的异步 Delta 确认状态机**，待后续按各 Provider 真实确认点演进。
 
 ---
@@ -363,7 +367,7 @@ enforcement        : 'enforced' | 'advisory' | 'unsupported'
 
 | 阶段 | 交付范围 | 关键验收 |
 | :--- | :--- | :--- |
-| **Phase 0：四 Provider 能力实测** | 实测 Codex/Claude/Pi/Antigravity 的只读门控、Prompt 注入渠道、compact 后重注、**以及原生会话恢复确认与静默新建（`resumed / created / unconfirmed`）行为** | 输出实测能力矩阵，确认 `enforced / advisory / unsupported` 与会话恢复边界 |
+| **Phase 0：四 Provider 协议基线探针** | 零 LLM 协议握手实测 Codex/Claude/Pi/Antigravity 的只读参数、Prompt 注入渠道与会话恢复错误码（真实写拒绝与 compact 后重注验收移交 PR-1B） | 输出协议能力与陷阱基线矩阵，明确各引擎的目标门控级别与 PR-1B 行为验收项 |
 | **Phase 1：Topic 最小闭环** | `AggregateKind::Topic` + 稳定 Lead Thread（固定驻留专属隐藏 `topic_scratch`、`threads/provider_sessions.session_epoch`、热路径有界读取）+ 首版 Lead 门控 + 单项目绑定 + Brief/版本化 Memory（含 `locked` 与完整历史）+ 有预算权威快照注入（含三态 `SessionOpenDisposition`）+ 左边栏 Topics 与 `Overview`（List 版） | 重启、断线重连、并发写冲突、拒绝误删项目/Scratch/Lead 均通过；万回合 Topic 启动回合耗时有界 |
 | **Phase 2：委派编排与收口体验** | **跨项目目标路由（Scratch Lead → 目标 User Project Worktree 与跨项目访问授权）** + 沿原始任务继承并取交集的 `delegation_grant` + **`delegate_task(targetThreadId)` 空闲续派与 `run_id → delegated_task_id` 精确归属** + 统一 MCP 白名单（含普通 Topic Worker 边界）+ **人类审批守卫（直达人类不误唤醒 Lead）** + **独立 `topics.automation_paused` 暂停控制与连续推进预算** + 全局 `Needs You` + `ApprovalBar` 同步切主区 Worker 上下文 + 临时单行 `↳ Worker` 指示 + 证据合同 + 投递前 8 秒持久化合并窗口与 24 KB 统一预算 | 跨项目委派与 Worktree 归属正确；普通 Worker 无法越权建线程/代答高危审批；续派任务归属不串；低权限历史任务不被提权；暂停期间可正常与 Lead 对话且不自动唤醒；`‹ / ›` 切换同步换上方消息 |
 | **Phase 3：Provider Session 轮换 & Overview DAG** | 基于 `threads/provider_sessions.session_epoch` 的强制新 Session（含轮换后立即崩溃重启不误恢复旧会话、运行/待审批时禁止轮换）+ `created / unconfirmed` 保守重注权威快照 + 结构化引用 + `cgear_topic_thread_read` 精准补读 + **`Overview` 的 `Graph (DAG)` 拓扑视图** | Worker 运行中轮换 Lead Provider，完成结果准确投递回同一 Lead；轮换后崩盘重启或静默恢复失败均不失忆；DAG 节点直跳 Worker 上下文 |
