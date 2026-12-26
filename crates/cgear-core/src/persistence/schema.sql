@@ -612,6 +612,7 @@ CREATE TABLE IF NOT EXISTS remote_delegations (
     client_request_id TEXT,
     status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'interrupted', 'cancelled')),
     summary TEXT,
+    pending_attention_json TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );

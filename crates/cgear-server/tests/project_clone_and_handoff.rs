@@ -701,6 +701,7 @@ async fn mcp_pr_review_guides_roundtrip_and_jail() {
             source_environment_id: EnvironmentId::new("peer-env"),
             link_id: PeerLinkId::new("link-1"),
             fenced: true,
+            source_topic_id: None,
         }),
     )
     .await;

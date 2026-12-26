@@ -764,8 +764,14 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
             <Button
               variant="outline"
               size="xs"
-              label={exportBusy() ? "Exporting..." : "Export Markdown"}
-              disabled={exportBusy()}
+              label={
+                exportBusy()
+                  ? "Exporting..."
+                  : boundProjects().length === 0
+                    ? "Bind a project to export"
+                    : "Export Markdown"
+              }
+              disabled={exportBusy() || boundProjects().length === 0}
               testID="topic-overview-export-md"
               onPress={() => void handleExportMarkdown()}
             />

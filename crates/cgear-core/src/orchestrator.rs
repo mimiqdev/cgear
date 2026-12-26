@@ -12893,17 +12893,20 @@ fn resolve_handoff_origin(
             source_environment_id: origin.source_environment_id.clone(),
             link_id: origin.link_id.clone(),
             fenced: caller_is_fenced || payload_origin_fenced,
+            source_topic_id: origin.source_topic_id.clone(),
         }),
         None => match payload.thread.link_origin.as_ref() {
             Some(origin) => Some(LinkOrigin {
                 source_environment_id: origin.source_environment_id.clone(),
                 link_id: origin.link_id.clone(),
                 fenced: origin.fenced || effective_ceiling != RuntimeMode::FullAccess,
+                source_topic_id: origin.source_topic_id.clone(),
             }),
             None if effective_ceiling != RuntimeMode::FullAccess => Some(LinkOrigin {
                 source_environment_id: source_env.clone(),
                 link_id: PeerLinkId::new(format!("handoff:{}", payload.handoff_id)),
                 fenced: true,
+                source_topic_id: None,
             }),
             None => None,
         },

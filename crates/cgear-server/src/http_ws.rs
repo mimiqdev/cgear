@@ -840,21 +840,29 @@ async fn post_rpc_dispatch(
 
     let source_env = header_str(&headers, HEADER_SOURCE_ENV)?;
     let peer_link_id = header_str(&headers, HEADER_PEER_LINK_ID)?;
+    if source_env.is_some() != peer_link_id.is_some() {
+        return Err(ApiError::bad_request(
+            "Both X-CGEAR-Source-Env and X-CGEAR-Peer-Link-Id headers must be provided together.",
+        ));
+    }
+
+    let Json(command) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let cmd_source_topic_id = match &command {
+        OrchestrationCommand::ThreadCreate {
+            link_origin: Some(lo),
+            ..
+        } => lo.source_topic_id.clone(),
+        _ => None,
+    };
     let link_origin = match (source_env, peer_link_id) {
         (Some(source_environment_id), Some(link_id)) => Some(LinkOrigin {
             source_environment_id: EnvironmentId::new(source_environment_id),
             link_id: PeerLinkId::new(link_id),
             fenced: effective_ceiling != RuntimeMode::FullAccess,
+            source_topic_id: cmd_source_topic_id,
         }),
-        (None, None) => None,
-        _ => {
-            return Err(ApiError::bad_request(
-                "Both X-CGEAR-Source-Env and X-CGEAR-Peer-Link-Id headers must be provided together.",
-            ));
-        }
+        _ => None,
     };
-
-    let Json(command) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
     if matches!(command, OrchestrationCommand::SecretRequestRecord { .. }) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -989,7 +997,9 @@ async fn export_topic_markdown(
         } else if let Some(first) = detail.topic.projects.first() {
             first.project_id.clone()
         } else {
-            detail.topic.scratch_project_id.clone()
+            return Err(ApiError::bad_request(
+                "Bind at least one user project to this Topic before exporting Markdown.",
+            ));
         };
         let target_project = projects
             .iter()
@@ -1039,6 +1049,27 @@ async fn export_topic_markdown(
         ));
     }
     let file_path = canonical_dir.join(format!("{slug}.md"));
+    if file_path.exists()
+        && let Ok(existing_md) = std::fs::read_to_string(&file_path)
+    {
+        let expected_marker = format!("- **Topic ID**: `{tid}`");
+        let existing_owner = existing_md
+            .lines()
+            .find(|line| line.starts_with("- **Topic ID**: `"));
+        if let Some(owner_line) = existing_owner
+            && owner_line.trim() != expected_marker
+        {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "export_conflict",
+                format!(
+                    "Export path `.cgear/topics/{slug}.md` already belongs to another Topic ({}).",
+                    owner_line.trim()
+                ),
+                false,
+            ));
+        }
+    }
     let tmp_path = canonical_dir.join(format!(".{slug}.{}.tmp", uuid::Uuid::new_v4()));
     std::fs::write(&tmp_path, markdown.as_bytes())
         .map_err(|err| ApiError::internal(format!("Failed to write export temp file: {err}")))?;

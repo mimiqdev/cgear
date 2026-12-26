@@ -949,6 +949,7 @@ export interface LinkOrigin {
   sourceEnvironmentId: EnvironmentId;
   linkId: PeerLinkId;
   fenced: boolean;
+  sourceTopicId?: TopicId;
 }
 
 export type ThreadHandoffMode = "conversation-only" | "with-workspace";

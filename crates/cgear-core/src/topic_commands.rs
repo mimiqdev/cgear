@@ -18,6 +18,7 @@ use crate::event_sink::{CommandCommit, CommandDecision, PendingEvent};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LeadArchiveCascadeSnapshot {
+    archived_at: IsoDateTime,
     archived_lead: bool,
     cascaded_worker_ids: Vec<ThreadId>,
 }
@@ -87,6 +88,7 @@ fn cascade_archive_topic_threads(
     }
 
     let snapshot = LeadArchiveCascadeSnapshot {
+        archived_at: now.clone(),
         archived_lead,
         cascaded_worker_ids,
     };
@@ -117,7 +119,7 @@ fn restore_cascaded_topic_threads(
     {
         if snapshot.archived_lead
             && let Some(mut lead) = ProjectionStore::get_thread_shell(tx, &topic.lead_thread_id)?
-            && lead.archived_at.is_some()
+            && lead.archived_at.as_ref() == Some(&snapshot.archived_at)
         {
             lead.archived_at = None;
             lead.updated_at = now.clone();
@@ -129,7 +131,7 @@ fn restore_cascaded_topic_threads(
         }
         for wid in snapshot.cascaded_worker_ids {
             if let Some(mut worker) = ProjectionStore::get_thread_shell(tx, &wid)?
-                && worker.archived_at.is_some()
+                && worker.archived_at.as_ref() == Some(&snapshot.archived_at)
             {
                 worker.archived_at = None;
                 worker.updated_at = now.clone();

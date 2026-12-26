@@ -260,13 +260,20 @@ export function Workspace(props: WorkspaceProps) {
       }
     }
   });
+  let pendingTopicViewMode: "overview" | null = null;
   effect(() => {
-    // Reset to Chat view when switching environments or threads/topics.
+    // Reset to Chat view when switching environments or threads/topics unless
+    // an explicit navigation (e.g. All Topics row click) requested Overview.
     const _envId = registry.activeEnvironmentId();
     const _tid = registry.activeThreadId();
     void _envId;
     void _tid;
-    topicViewMode.set("chat");
+    if (pendingTopicViewMode !== null) {
+      topicViewMode.set(pendingTopicViewMode);
+      pendingTopicViewMode = null;
+    } else {
+      topicViewMode.set("chat");
+    }
   });
   effect(() => onEnvironmentForgotten(id => closedViews.forgetEnvironment(id)));
   const panelSessionCache = createRightPanelSessionCache(storage);
@@ -1879,7 +1886,12 @@ export function Workspace(props: WorkspaceProps) {
                 onOpenSettings={openGeneralSettings}
                 onOpenProjectSettings={openProjectSettings}
                 activePage={activeMainPage}
-                onOpenPage={(page) => activeMainPage.set(page)}
+                onOpenPage={(page) => {
+                  if (page === "needs-you") {
+                    needsYouTopicFilter.set(null);
+                  }
+                  activeMainPage.set(page);
+                }}
                 topicViewMode={topicViewMode}
                 openAddProjectSignal={openAddProjectCounter}
                 onCollapseSidebar={() => setSidebarOpen(false)}
@@ -1941,6 +1953,7 @@ export function Workspace(props: WorkspaceProps) {
                   const s = registry.getStore(environmentId);
                   const topic = s?.topics().find((t) => t.id === topicId);
                   if (topic) {
+                    pendingTopicViewMode = "overview";
                     registry.selectEnvironmentProjectThread(
                       environmentId,
                       topic.scratchProjectId,
@@ -2438,6 +2451,9 @@ export function Workspace(props: WorkspaceProps) {
               onOpenProjectSettings={openProjectSettings}
               activePage={activeMainPage}
               onOpenPage={(page) => {
+                if (page === "needs-you") {
+                  needsYouTopicFilter.set(null);
+                }
                 activeMainPage.set(page);
                 closeMobileSidebar(false);
               }}

@@ -471,6 +471,7 @@ async fn topic_markdown_export_writes_deterministic_file_and_blocks_unbound_proj
 
     // Export targeting an unbound project MUST return 400.
     let bad_resp = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -483,6 +484,88 @@ async fn topic_markdown_export_writes_deterministic_file_and_blocks_unbound_proj
         .await
         .unwrap();
     assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Second Topic with case-colliding slug targeting same project MUST return 409 Conflict
+    // and MUST NOT overwrite the first Topic's file.
+    let colliding_topic = TopicId::new("topic_export_collide");
+    assert_eq!(
+        orch.dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id: colliding_topic.clone(),
+            slug: "Direct-IP-Export".to_owned(),
+            title: "Colliding Topic".to_owned(),
+            brief_md: "Should not overwrite.".to_owned(),
+            lead_thread_id: ThreadId::new("th_lead_collide"),
+            scratch_project_id: ProjectId::new("proj_scratch_collide"),
+            provider_instance_id: ProviderInstanceId::new("pi"),
+            model_selection: test_model(),
+            strict_enforcement: false,
+            worker_runtime_ceiling: Some(RuntimeMode::FullAccess),
+            max_auto_turns_per_human_turn: Some(15),
+            projects: vec![TopicProjectLinkInput {
+                project_id: proj_bound.clone(),
+                is_primary: true,
+                note: String::new(),
+            }],
+        })
+        .await
+        .unwrap()
+        .status,
+        CommandReceiptStatus::Accepted
+    );
+    let collide_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/topics/{colliding_topic}/export"))
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(collide_resp.status(), StatusCode::CONFLICT);
+    let intact = std::fs::read_to_string(&exported_path).unwrap();
+    assert!(intact.contains("# Direct-IP Export"));
+
+    // Scratch-only Topic (0 bound projects) MUST return 400 Bad Request, not 404.
+    let scratch_only_topic = TopicId::new("topic_export_scratch");
+    assert_eq!(
+        orch.dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id: scratch_only_topic.clone(),
+            slug: "scratch-only".to_owned(),
+            title: "Scratch Only".to_owned(),
+            brief_md: String::new(),
+            lead_thread_id: ThreadId::new("th_lead_scratch_exp"),
+            scratch_project_id: ProjectId::new("proj_scratch_exp"),
+            provider_instance_id: ProviderInstanceId::new("pi"),
+            model_selection: test_model(),
+            strict_enforcement: false,
+            worker_runtime_ceiling: Some(RuntimeMode::FullAccess),
+            max_auto_turns_per_human_turn: Some(15),
+            projects: Vec::new(),
+        })
+        .await
+        .unwrap()
+        .status,
+        CommandReceiptStatus::Accepted
+    );
+    let scratch_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/topics/{scratch_only_topic}/export"))
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(scratch_resp.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -526,7 +609,7 @@ async fn topic_lead_cross_machine_peer_delegation_enforces_guards_and_delegates_
     );
     let remote_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let remote_addr = remote_listener.local_addr().unwrap();
-    let remote_app = build_router(remote_state);
+    let remote_app = build_router(remote_state.clone());
     let remote_handle = tokio::spawn(async move {
         let _ = axum::serve(remote_listener, remote_app).await;
     });
@@ -733,6 +816,134 @@ async fn topic_lead_cross_machine_peer_delegation_enforces_guards_and_delegates_
         remote_records[0].target_environment_id,
         remote_meta.environment_id
     );
+    let remote_tid = remote_records[0].remote_thread_id.clone().unwrap();
+    let remote_rid = remote_records[0].remote_run_id.clone().unwrap();
+    let remote_task_id = remote_records[0].task_id.clone();
+
+    // 2d. P1-1: Verify remote Worker preserves source_topic_id and blocks delegate_task in tools/list.
+    let remote_shell = remote_orch.get_thread_shell(&remote_tid).unwrap().unwrap();
+    assert_eq!(
+        remote_shell.link_origin.as_ref().and_then(|o| o.source_topic_id.as_ref()),
+        Some(&topic_id)
+    );
+    let remote_mcp_tok = remote_state
+        .mcp_registry
+        .prepare_run(&remote_tid, &remote_rid)
+        .await
+        .unwrap()
+        .env
+        .get(cgear_provider_pi::mcp_extension::CGEAR_MCP_BEARER_TOKEN_ENV)
+        .cloned()
+        .unwrap();
+    let remote_router = build_router(remote_state.clone());
+    let list_resp = remote_router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {remote_mcp_tok}"))
+                .body(Body::from(
+                    json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let list_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(list_resp.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    let advertised: Vec<&str> = list_json
+        .pointer("/result/tools")
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str))
+        .collect();
+    assert!(
+        !advertised.contains(&"delegate_task"),
+        "remote Topic Worker must not advertise delegate_task: {advertised:?}"
+    );
+
+    // 2e. P1-2: Remote RuntimeRequestOpened enters both remote and local Needs You under source Topic.
+    remote_orch
+        .ingest_provider_event(ProviderEvent::RuntimeRequestOpened {
+            thread_id: remote_tid.clone(),
+            run_id: remote_rid.clone(),
+            request_id: cgear_contracts::RequestId::new("req_remote_cmd_1"),
+            native_request_id: None,
+            kind: cgear_contracts::RuntimeRequestKind::Command,
+            prompt: Some("Run cargo test".to_owned()),
+            reason: None,
+            tool_name: Some("bash".to_owned()),
+            input: None,
+            questions: Vec::new(),
+            created_at: IsoDateTime::now(),
+        })
+        .await
+        .unwrap();
+    {
+        let rdb = remote_orch.db().lock().unwrap();
+        let r_att = cgear_core::ProjectionStore::list_pending_attention(rdb.connection()).unwrap();
+        assert_eq!(r_att.len(), 1);
+        assert_eq!(r_att[0].topic_id.as_ref(), Some(&topic_id));
+    }
+    let (_, status_res) = mcp_call(
+        &local_app,
+        &lead_token,
+        "task_status",
+        json!({ "taskId": remote_task_id }),
+    )
+    .await;
+    assert!(!is_mcp_tool_error(&status_res), "task_status failed: {status_res}");
+    {
+        let ldb = local_orch.db().lock().unwrap();
+        let l_att = cgear_core::ProjectionStore::list_pending_attention(ldb.connection()).unwrap();
+        assert_eq!(l_att.len(), 1);
+        assert_eq!(l_att[0].topic_id.as_ref(), Some(&topic_id));
+    }
+
+    // 2f. P1-3: Concurrent duplicate clientRequestId MUST NOT create duplicate remote threads.
+    let (dup_a, dup_b) = tokio::join!(
+        mcp_call(
+            &local_app,
+            &lead_token,
+            "delegate_task",
+            json!({
+                "task": "concurrent idempotent check",
+                "clientRequestId": "peer-dedup-1",
+                "environmentId": remote_meta.environment_id,
+                "projectId": remote_proj
+            }),
+        ),
+        mcp_call(
+            &local_app,
+            &lead_token,
+            "delegate_task",
+            json!({
+                "task": "concurrent idempotent check",
+                "clientRequestId": "peer-dedup-1",
+                "environmentId": remote_meta.environment_id,
+                "projectId": remote_proj
+            }),
+        ),
+    );
+    assert!(!is_mcp_tool_error(&dup_a.1), "dup_a failed: {}", dup_a.1);
+    assert!(!is_mcp_tool_error(&dup_b.1), "dup_b failed: {}", dup_b.1);
+    let records_after = {
+        let db = local_orch.db().lock().unwrap();
+        PeerStore::list_remote_delegations(db.connection(), &lead_tid).unwrap()
+    };
+    assert_eq!(records_after.len(), 2, "concurrent duplicate must only add 1 record");
+    let remote_threads_count: i64 = {
+        let rdb = remote_orch.db().lock().unwrap();
+        rdb.connection()
+            .query_row("SELECT COUNT(*) FROM threads", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(remote_threads_count, 2, "concurrent duplicate must not spawn extra remote threads");
 
     remote_handle.abort();
 }

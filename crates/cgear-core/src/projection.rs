@@ -377,11 +377,15 @@ impl ProjectionStore {
             }
         }
 
-        let mut thread_meta: std::collections::HashMap<String, (String, Option<String>, Option<String>)> =
-            std::collections::HashMap::new();
+        let mut thread_meta: std::collections::HashMap<
+            String,
+            (String, Option<String>, Option<String>, Option<String>),
+        > = std::collections::HashMap::new();
         {
             let mut stmt = conn.prepare_cached(
-                "SELECT id, title, parent_thread_id, attached_topic_id FROM threads WHERE archived_at IS NULL",
+                "SELECT id, title, parent_thread_id, attached_topic_id, link_origin_json
+                 FROM threads
+                 WHERE archived_at IS NULL",
             )?;
             let rows = stmt.query_map([], |row| {
                 Ok((
@@ -389,11 +393,12 @@ impl ProjectionStore {
                     row.get::<_, String>(1)?,
                     row.get::<_, Option<String>>(2)?,
                     row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             })?;
             for row in rows {
-                let (id, title, parent, attached_topic_id) = row?;
-                thread_meta.insert(id, (title, parent, attached_topic_id));
+                let (id, title, parent, attached_topic_id, link_origin_json) = row?;
+                thread_meta.insert(id, (title, parent, attached_topic_id, link_origin_json));
             }
         }
 
@@ -401,12 +406,20 @@ impl ProjectionStore {
             if let Some(tid) = topic_by_lead.get(thread_id) {
                 return Some(tid.clone());
             }
-            if let Some((_, parent, attached)) = thread_meta.get(thread_id) {
+            if let Some((_, parent, attached, link_origin_json)) = thread_meta.get(thread_id) {
                 if let Some(tid) = attached {
                     return Some(TopicId::new(tid.clone()));
                 }
-                if let Some(parent) = parent {
-                    return topic_by_lead.get(parent).cloned();
+                if let Some(parent) = parent
+                    && let Some(tid) = topic_by_lead.get(parent)
+                {
+                    return Some(tid.clone());
+                }
+                if let Some(raw_origin) = link_origin_json
+                    && let Ok(origin) = serde_json::from_str::<cgear_contracts::LinkOrigin>(raw_origin)
+                    && let Some(source_tid) = origin.source_topic_id
+                {
+                    return Some(source_tid);
                 }
             }
             None
@@ -452,18 +465,14 @@ impl ProjectionStore {
                 };
                 let title = tool_name
                     .filter(|s| !s.trim().is_empty())
-                    .or_else(|| thread_meta.get(&thread_id).map(|(t, _, _)| t.clone()))
+                    .or_else(|| thread_meta.get(&thread_id).map(|(t, _, _, _)| t.clone()))
                     .unwrap_or_else(|| "Pending approval".to_owned());
                 let summary = prompt
                     .filter(|s| !s.trim().is_empty())
                     .or_else(|| reason.filter(|s| !s.trim().is_empty()));
                 let topic_id = resolve_topic_id(&thread_id);
-                if topic_id
-                    .as_ref()
-                    .is_some_and(|tid| archived_topic_ids.contains(tid))
-                {
-                    continue;
-                }
+                // Keep active (non-archived) Worker runtime requests visible in Needs You even
+                // if the owning Topic was archived (archive cascade intentionally skips active Workers).
                 items.push(PendingAttentionItem {
                     topic_id,
                     thread_id: ThreadId::new(thread_id),
@@ -506,12 +515,8 @@ impl ProjectionStore {
                     continue;
                 };
                 let topic_id = resolve_topic_id(&thread_id);
-                if topic_id
-                    .as_ref()
-                    .is_some_and(|tid| archived_topic_ids.contains(tid))
-                {
-                    continue;
-                }
+                // Keep active (non-archived) Worker secret requests visible in Needs You even
+                // if the owning Topic was archived.
                 items.push(PendingAttentionItem {
                     topic_id,
                     thread_id: ThreadId::new(thread_id),
@@ -590,6 +595,32 @@ impl ProjectionStore {
                     ),
                     created_at: IsoDateTime::new(updated_at),
                 });
+            }
+        }
+
+        // 5. Synced pending attention items from active cross-machine Peer remote delegations.
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT rd.parent_thread_id, rd.pending_attention_json
+                 FROM remote_delegations rd
+                 JOIN threads t ON t.id = rd.parent_thread_id
+                 WHERE t.archived_at IS NULL
+                   AND rd.pending_attention_json IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (parent_thread_id, raw_json) = row?;
+                let topic_id = resolve_topic_id(&parent_thread_id);
+                if let Ok(remote_items) = serde_json::from_str::<Vec<PendingAttentionItem>>(&raw_json) {
+                    for mut item in remote_items {
+                        if item.topic_id.is_none() {
+                            item.topic_id = topic_id.clone();
+                        }
+                        items.push(item);
+                    }
+                }
             }
         }
 

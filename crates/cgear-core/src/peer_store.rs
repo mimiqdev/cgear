@@ -290,6 +290,85 @@ impl PeerStore {
         Ok(record.clone())
     }
 
+    /// Atomically claims a remote delegation slot before issuing remote HTTP requests.
+    /// Returns `(record, true)` if newly claimed, or `(existing, false)` if a concurrent
+    /// or prior call already claimed `(parent_run_id, client_request_id)`.
+    pub fn claim_remote_delegation(
+        conn: &Connection,
+        record: &RemoteDelegationRecord,
+    ) -> Result<(RemoteDelegationRecord, bool)> {
+        if let Some(ref client_request_id) = record.client_request_id
+            && let Some(existing) = conn
+                .query_row(
+                    "SELECT task_id, parent_thread_id, parent_run_id, target_environment_id,
+                            remote_thread_id, remote_run_id, client_request_id, status,
+                            summary, created_at, updated_at
+                     FROM remote_delegations
+                     WHERE parent_run_id = ?1 AND client_request_id = ?2",
+                    params![record.parent_run_id.as_str(), client_request_id],
+                    map_remote_delegation_row,
+                )
+                .optional()
+                .context("failed to check existing remote delegation claim")?
+        {
+            return Ok((existing, false));
+        }
+
+        let status = enum_to_str(&record.status)?;
+        conn.execute(
+            "INSERT INTO remote_delegations (
+                task_id, parent_thread_id, parent_run_id, target_environment_id,
+                remote_thread_id, remote_run_id, client_request_id, status,
+                summary, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                record.task_id.as_str(),
+                record.parent_thread_id.as_str(),
+                record.parent_run_id.as_str(),
+                record.target_environment_id.as_str(),
+                record.remote_thread_id.as_ref().map(ThreadId::as_str),
+                record.remote_run_id.as_ref().map(RunId::as_str),
+                record.client_request_id,
+                status,
+                record.summary,
+                record.created_at.as_str(),
+                record.updated_at.as_str(),
+            ],
+        )
+        .context("failed to claim remote delegation")?;
+        Ok((record.clone(), true))
+    }
+
+    pub fn delete_remote_delegation(
+        conn: &Connection,
+        task_id: &DelegatedTaskId,
+    ) -> Result<()> {
+        conn.execute(
+            "DELETE FROM remote_delegations WHERE task_id = ?1",
+            [task_id.as_str()],
+        )
+        .context("failed to delete remote delegation")?;
+        Ok(())
+    }
+
+    pub fn update_remote_delegation_attention(
+        conn: &Connection,
+        task_id: &DelegatedTaskId,
+        items: &[cgear_contracts::PendingAttentionItem],
+    ) -> Result<()> {
+        let json_val = if items.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(items)?)
+        };
+        conn.execute(
+            "UPDATE remote_delegations SET pending_attention_json = ?1 WHERE task_id = ?2",
+            params![json_val, task_id.as_str()],
+        )
+        .context("failed to update remote delegation attention")?;
+        Ok(())
+    }
+
     pub fn get_remote_delegation(
         conn: &Connection,
         task_id: &DelegatedTaskId,
