@@ -2728,10 +2728,69 @@ impl OrchestratorMcpService {
             })?;
 
         if let Some(target_env_or_link) = remote_target {
-            if is_topic_lead {
-                return Err(McpToolError::forbidden(
-                    "Cross-machine Topic delegation is not yet enabled; delegate to a locally bound Topic project.",
+            if context_policy == Some(cgear_contracts::ThreadContextPolicy::Blind) {
+                return Err(McpToolError::invalid(
+                    "Cross-machine Peer delegation does not yet support `contextPolicy: \"blind\"`; run blind reviewers locally.",
                 ));
+            }
+            if target_thread_id.is_some() {
+                return Err(McpToolError::invalid(
+                    "Cross-machine Peer delegation does not support reusing `targetThreadId`.",
+                ));
+            }
+            let mut remote_effective_mode = effective_mode;
+            if is_topic_lead {
+                let db = self
+                    .orchestrator
+                    .db()
+                    .lock()
+                    .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+                let conn = db.connection();
+                if let Some(ref grant) = parent_run_grant
+                    && let Some(ref sid) = grant.granted_by_session_id
+                {
+                    let now_iso = IsoDateTime::now();
+                    let row: Option<(Option<String>, String)> = conn
+                        .query_row(
+                            "SELECT revoked_at, expires_at FROM auth_sessions WHERE session_id = ?1",
+                            [sid.as_str()],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .ok();
+                    let valid = match row {
+                        Some((None, exp)) => chrono::DateTime::parse_from_rfc3339(&exp)
+                            .ok()
+                            .zip(chrono::DateTime::parse_from_rfc3339(now_iso.as_str()).ok())
+                            .is_some_and(|(e, n)| e > n),
+                        _ => false,
+                    };
+                    if !valid {
+                        return Err(McpToolError::forbidden(
+                            "Topic Lead delegation grant session is revoked or expired.",
+                        ));
+                    }
+                }
+                if let Some(topic) = ProjectionStore::get_topic_by_lead_thread_id(
+                    conn,
+                    &self.scope.parent_thread_id,
+                )
+                .map_err(|e| McpToolError::internal(e.to_string()))?
+                {
+                    if topic.status != cgear_contracts::TopicStatus::Active {
+                        return Err(McpToolError::forbidden(format!(
+                            "Topic {} is archived and cannot delegate remote tasks.",
+                            topic.id
+                        )));
+                    }
+                    if topic.automation_paused {
+                        return Err(McpToolError::forbidden(format!(
+                            "Topic {} automation is paused; resume before delegating remote tasks.",
+                            topic.id
+                        )));
+                    }
+                    remote_effective_mode =
+                        narrow_runtime_mode(remote_effective_mode, topic.worker_runtime_ceiling);
+                }
             }
             let remote_project_id = target_project_id.map(|p| p.to_string());
             let requested_model = optional_str(args, &["model"])?;
@@ -2744,7 +2803,7 @@ impl OrchestratorMcpService {
                     task,
                     requested_model,
                     thinking,
-                    effective_mode,
+                    remote_effective_mode,
                     interaction_mode,
                     isolation,
                     client_request_id,

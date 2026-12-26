@@ -77,6 +77,7 @@ import { SettingsDialog } from "./SettingsDialog";
 import { IssuesPage } from "./IssuesPage";
 import { PullRequestsPage } from "./PullRequestsPage";
 import { NeedsYouPage } from "./NeedsYouPage";
+import { AllTopicsPage } from "./AllTopicsPage";
 import {
   reconcileAttentionFocus,
   type AttentionKey,
@@ -1931,6 +1932,38 @@ export function Workspace(props: WorkspaceProps) {
                   testID="workspace-show-sidebar"
                 />
               </View>
+            </If>
+
+            <If when={activeMainPage() === "all-topics"}>
+              <AllTopicsPage
+                registry={registry}
+                onOpenTopicOverview={(environmentId, topicId) => {
+                  const s = registry.getStore(environmentId);
+                  const topic = s?.topics().find((t) => t.id === topicId);
+                  if (topic) {
+                    registry.selectEnvironmentProjectThread(
+                      environmentId,
+                      topic.scratchProjectId,
+                      topic.leadThreadId,
+                    );
+                    topicViewMode.set("overview");
+                    activeMainPage.set("chat");
+                  }
+                }}
+                onOpenTopicNeedsYou={(environmentId, topicId, title) => {
+                  needsYouTopicFilter.set({ environmentId, topicId, title });
+                  activeMainPage.set("needs-you");
+                }}
+                onBackToChat={() => activeMainPage.set("chat")}
+                titleBarLeftInset={
+                  titleBarInsets().headerLeftInset > 0
+                    ? titleBarInsets().headerLeftInset + (!sidebarOpen() ? 36 : 0)
+                    : !sidebarOpen()
+                      ? 44
+                      : 0
+                }
+                titleBarRightInset={titleBarInsets().headerRightInset}
+              />
             </If>
 
             <If when={activeMainPage() === "needs-you"}>

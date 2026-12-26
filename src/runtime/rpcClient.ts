@@ -795,6 +795,31 @@ export async function getTopicDetailHttp(
   );
 }
 
+export interface TopicMarkdownExportResponse {
+  topicId: TopicId;
+  projectId: ProjectId;
+  path: string;
+  relativePath: string;
+  bytes: number;
+  markdown: string;
+}
+
+export async function exportTopicMarkdownHttp(
+  baseUrl: string,
+  token: string,
+  topicId: TopicId,
+  projectId?: ProjectId,
+): Promise<TopicMarkdownExportResponse> {
+  return requestJson<TopicMarkdownExportResponse>(
+    joinUrl(baseUrl, `/api/topics/${encodeURIComponent(topicId)}/export`),
+    {
+      method: "POST",
+      headers: authJsonHeaders(token),
+      body: JSON.stringify(projectId ? { projectId } : {}),
+    },
+  );
+}
+
 export async function listTopicMemoryHistoryHttp(
   baseUrl: string,
   token: string,

@@ -275,8 +275,10 @@ import {
   fetchAttachmentBytes as fetchAttachmentBytesHttp,
   fetchWorkspaceRawFileBytes as fetchWorkspaceRawFileBytesHttp,
   listTopicsHttp,
+  exportTopicMarkdownHttp,
   getTopicDetailHttp,
   listTopicMemoryHistoryHttp,
+  type TopicMarkdownExportResponse,
   verifyAttachment as verifyAttachmentHttp,
   type AttachmentBytesResult,
   type AttachmentVerification,
@@ -4499,6 +4501,20 @@ export class ClientRegistry {
       return connection.store.getTopicDetail(topicId) ?? detail;
     }
     return detail;
+  }
+
+  async exportTopicMarkdown(
+    environmentId: EnvironmentId,
+    topicId: TopicId,
+    projectId?: ProjectId,
+  ): Promise<TopicMarkdownExportResponse> {
+    const connection = this.requireConnection(environmentId);
+    return exportTopicMarkdownHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      topicId,
+      projectId,
+    );
   }
 
   async listTopicMemoryHistory(

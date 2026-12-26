@@ -946,6 +946,117 @@ async fn get_topic_detail(
     Ok(Json(detail))
 }
 
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ExportTopicRequest {
+    project_id: Option<String>,
+}
+
+async fn export_topic_markdown(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(topic_id): Path<String>,
+    body: Option<Json<ExportTopicRequest>>,
+) -> ApiResult<serde_json::Value> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let tid = cgear_contracts::TopicId::new(topic_id);
+    let detail = state
+        .orchestrator
+        .get_topic_detail(&tid)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .ok_or_else(|| ApiError::not_found(format!("Topic {tid} not found.")))?;
+    let slug = cgear_core::topic_export::sanitize_export_slug(&detail.topic.slug)
+        .map_err(ApiError::bad_request)?;
+
+    let (projects, workers, target_project) = {
+        let db = state.db();
+        let conn = db.connection();
+        let projects = ProjectionStore::list_projects(conn, true)
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        let workers = ProjectionStore::list_delegated_tasks(conn, &detail.topic.lead_thread_id)
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        let requested_pid = body.and_then(|Json(req)| req.project_id).filter(|s| !s.trim().is_empty());
+        let resolved_pid = if let Some(pid_str) = requested_pid {
+            let pid = cgear_contracts::ProjectId::new(pid_str);
+            if !detail.topic.projects.iter().any(|b| b.project_id == pid) {
+                return Err(ApiError::bad_request(format!(
+                    "Project {pid} is not bound to Topic {tid}."
+                )));
+            }
+            pid
+        } else if let Some(primary) = detail.topic.projects.iter().find(|b| b.is_primary) {
+            primary.project_id.clone()
+        } else if let Some(first) = detail.topic.projects.first() {
+            first.project_id.clone()
+        } else {
+            detail.topic.scratch_project_id.clone()
+        };
+        let target_project = projects
+            .iter()
+            .find(|p| p.id == resolved_pid)
+            .cloned()
+            .ok_or_else(|| {
+                ApiError::not_found(format!("Target export project {resolved_pid} not found."))
+            })?;
+        (projects, workers, target_project)
+    };
+
+    let markdown = cgear_core::topic_export::render_topic_markdown_export(
+        &detail, &projects, &workers,
+    );
+    let workspace_root = std::path::PathBuf::from(&target_project.workspace_root);
+    let canonical_root = std::fs::canonicalize(&workspace_root).map_err(|err| {
+        ApiError::bad_request(format!(
+            "Export workspace root {} is not accessible: {err}",
+            workspace_root.display()
+        ))
+    })?;
+    let cgear_dir = canonical_root.join(".cgear");
+    if cgear_dir
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err(ApiError::bad_request(
+            "Refusing to export through symlinked `.cgear` directory.",
+        ));
+    }
+    let export_dir = cgear_dir.join("topics");
+    if export_dir
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err(ApiError::bad_request(
+            "Refusing to export through symlinked `.cgear/topics` directory.",
+        ));
+    }
+    std::fs::create_dir_all(&export_dir)
+        .map_err(|err| ApiError::internal(format!("Failed to create export dir: {err}")))?;
+    let canonical_dir = std::fs::canonicalize(&export_dir)
+        .map_err(|err| ApiError::internal(format!("Failed to resolve export dir: {err}")))?;
+    if !canonical_dir.starts_with(&canonical_root) {
+        return Err(ApiError::bad_request(
+            "Export directory escaped target project workspace root.",
+        ));
+    }
+    let file_path = canonical_dir.join(format!("{slug}.md"));
+    let tmp_path = canonical_dir.join(format!(".{slug}.{}.tmp", uuid::Uuid::new_v4()));
+    std::fs::write(&tmp_path, markdown.as_bytes())
+        .map_err(|err| ApiError::internal(format!("Failed to write export temp file: {err}")))?;
+    std::fs::rename(&tmp_path, &file_path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp_path);
+        ApiError::internal(format!("Failed to finalize export file: {err}"))
+    })?;
+
+    Ok(Json(serde_json::json!({
+        "topicId": tid,
+        "projectId": target_project.id,
+        "path": file_path.to_string_lossy(),
+        "relativePath": format!(".cgear/topics/{slug}.md"),
+        "bytes": markdown.len(),
+        "markdown": markdown,
+    })))
+}
+
 async fn get_topic_memory_history(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2151,6 +2262,7 @@ fn build_inner_router(state: AppState) -> Router {
         .route("/api/projects", get(get_projects))
         .route("/api/topics", get(get_topics))
         .route("/api/topics/{topic_id}", get(get_topic_detail))
+        .route("/api/topics/{topic_id}/export", post(export_topic_markdown))
         .route(
             "/api/topics/{topic_id}/memory/{entry_id}/history",
             get(get_topic_memory_history),
