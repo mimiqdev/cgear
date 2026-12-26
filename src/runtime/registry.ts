@@ -118,6 +118,11 @@ import type {
   ThreadSearchResult,
   ThreadShell,
   ThreadTurnDiff,
+  TopicDetail,
+  TopicId,
+  TopicMemoryEntryId,
+  TopicMemoryHistoryRecord,
+  TopicShell,
   TurnItem,
   TurnItemId,
   UsageSummaryQuery,
@@ -268,6 +273,9 @@ import {
   uploadAttachment as uploadAttachmentHttp,
   fetchAttachmentBytes as fetchAttachmentBytesHttp,
   fetchWorkspaceRawFileBytes as fetchWorkspaceRawFileBytesHttp,
+  listTopicsHttp,
+  getTopicDetailHttp,
+  listTopicMemoryHistoryHttp,
   verifyAttachment as verifyAttachmentHttp,
   type AttachmentBytesResult,
   type AttachmentVerification,
@@ -4340,6 +4348,61 @@ export class ClientRegistry {
 
   isThreadUnread(environmentId: EnvironmentId, threadId: ThreadId): boolean {
     return this.connections.get(environmentId)?.store.isThreadUnread(threadId) ?? false;
+  }
+
+  getTopicByLeadThreadId(environmentId: EnvironmentId, threadId: ThreadId): TopicShell | null {
+    return this.connections.get(environmentId)?.store.getTopicByLeadThreadId(threadId) ?? null;
+  }
+
+  getActiveTopic(): { environmentId: EnvironmentId; topic: TopicShell } | null {
+    const envId = this.activeEnvironmentId();
+    if (envId === null) return null;
+    const store = this.connections.get(envId)?.store;
+    if (store === undefined) return null;
+    const threadId = store.activeThreadId();
+    if (threadId === null) return null;
+    const topic = store.getTopicByLeadThreadId(threadId);
+    if (topic === null) return null;
+    return { environmentId: envId, topic };
+  }
+
+  async listTopics(environmentId: EnvironmentId): Promise<TopicShell[]> {
+    const connection = this.requireConnection(environmentId);
+    const topics = await listTopicsHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      { includeArchived: true },
+    );
+    connection.store.reconcileTopics(topics);
+    return connection.store.topics();
+  }
+
+  async fetchTopicDetail(environmentId: EnvironmentId, topicId: TopicId): Promise<TopicDetail> {
+    const connection = this.requireConnection(environmentId);
+    const detail = await getTopicDetailHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      topicId,
+    );
+    const applied = connection.store.setTopicDetail(detail);
+    if (!applied) {
+      return connection.store.getTopicDetail(topicId) ?? detail;
+    }
+    return detail;
+  }
+
+  async listTopicMemoryHistory(
+    environmentId: EnvironmentId,
+    topicId: TopicId,
+    entryId: TopicMemoryEntryId,
+  ): Promise<TopicMemoryHistoryRecord[]> {
+    const connection = this.requireConnection(environmentId);
+    return listTopicMemoryHistoryHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      topicId,
+      entryId,
+    );
   }
 
   private requireConnection(environmentId: EnvironmentId): EnvironmentConnection {

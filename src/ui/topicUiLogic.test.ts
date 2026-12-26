@@ -1,0 +1,239 @@
+import { describe, expect, test } from "nsh/test";
+
+import type {
+  ProjectShell,
+  ProviderInstanceDescriptor,
+  TopicMemoryEntry,
+  TopicShell,
+} from "../contracts";
+import {
+  allowedWorkerCeilingModes,
+  filterVisibleTopics,
+  formatRuntimeCeilingLabel,
+  isOptimisticLockConflict,
+  narrowRuntimeModeToCeiling,
+  resolveTopicEnforcementBadge,
+  selectLeadProviderAndModel,
+  slugifyTopicInput,
+  sortSidebarTopics,
+  sortTopicMemoryEntries,
+  visibleUserProjects,
+} from "./topicUiLogic";
+
+function makeTopic(overrides: Partial<TopicShell> = {}): TopicShell {
+  return {
+    id: "topic_1",
+    slug: "auth-migration",
+    title: "Auth Migration",
+    briefMd: "Migrate auth.",
+    briefRevision: 1,
+    leadThreadId: "th_lead_1",
+    scratchProjectId: "proj_scratch_1",
+    strictEnforcement: true,
+    workerRuntimeCeiling: "full-access",
+    automationPaused: false,
+    maxAutoTurnsPerHumanTurn: 15,
+    status: "active",
+    revision: 1,
+    projects: [],
+    createdAt: "2026-12-26T10:00:00Z",
+    updatedAt: "2026-12-26T10:00:00Z",
+    ...overrides,
+  };
+}
+
+function makeMemory(overrides: Partial<TopicMemoryEntry> = {}): TopicMemoryEntry {
+  return {
+    id: "tmem_1",
+    topicId: "topic_1",
+    slug: "entry-1",
+    kind: "fact",
+    content: "body",
+    status: "active",
+    locked: false,
+    author: "user",
+    revision: 1,
+    createdAt: "2026-12-26T10:00:00Z",
+    updatedAt: "2026-12-26T10:00:00Z",
+    ...overrides,
+  };
+}
+
+describe("topicUiLogic", () => {
+  test("slugifyTopicInput normalizes titles and falls back for non-ascii", () => {
+    expect(slugifyTopicInput("  Topic + Lead Agent!  ")).toBe("topic-lead-agent");
+    expect(slugifyTopicInput("中文主题")).toMatch(/^topic-[a-z0-9]+$/);
+  });
+
+  test("filterVisibleTopics separates active and archived topics", () => {
+    const active = makeTopic({ id: "t1", status: "active" });
+    const archived = makeTopic({ id: "t2", status: "archived", archivedAt: "2026-12-26T11:00:00Z" });
+    expect(filterVisibleTopics([active, archived], false).map((t) => t.id)).toEqual(["t1"]);
+    expect(filterVisibleTopics([active, archived], true).map((t) => t.id)).toEqual(["t2"]);
+  });
+
+  test("visibleUserProjects excludes topic_scratch projects", () => {
+    const projects: ProjectShell[] = [
+      {
+        id: "p1",
+        title: "cgear",
+        workspaceRoot: "/repo/cgear",
+        projectKind: "user",
+        defaultModelSelection: null,
+        archivedAt: null,
+        createdAt: "2026-12-26T10:00:00Z",
+        updatedAt: "2026-12-26T10:00:00Z",
+      },
+      {
+        id: "p2",
+        title: "scratch",
+        workspaceRoot: "/tmp/scratch",
+        projectKind: "topic_scratch",
+        defaultModelSelection: null,
+        archivedAt: null,
+        createdAt: "2026-12-26T10:00:00Z",
+        updatedAt: "2026-12-26T10:00:00Z",
+      },
+    ];
+    expect(visibleUserProjects(projects).map((p) => p.id)).toEqual(["p1"]);
+  });
+
+  test("resolveTopicEnforcementBadge flags strict conflict on advisory and unsupported", () => {
+    expect(resolveTopicEnforcementBadge("enforced", true).strictConflict).toBe(false);
+    expect(resolveTopicEnforcementBadge("advisory", false).strictConflict).toBe(false);
+    expect(resolveTopicEnforcementBadge("advisory", true).strictConflict).toBe(true);
+    expect(resolveTopicEnforcementBadge("unsupported", false).strictConflict).toBe(true);
+  });
+
+  test("sortTopicMemoryEntries prioritizes active and locked entries first", () => {
+    const sorted = sortTopicMemoryEntries([
+      makeMemory({ id: "m1", slug: "sup", status: "superseded", locked: true, updatedAt: "2026-12-26T12:00:00Z" }),
+      makeMemory({ id: "m2", slug: "unlocked", status: "active", locked: false, updatedAt: "2026-12-26T12:00:00Z" }),
+      makeMemory({ id: "m3", slug: "locked", status: "active", locked: true, updatedAt: "2026-12-25T10:00:00Z" }),
+    ]);
+    expect(sorted.map((e) => e.id)).toEqual(["m3", "m2", "m1"]);
+  });
+
+  test("formatRuntimeCeilingLabel and isOptimisticLockConflict", () => {
+    expect(formatRuntimeCeilingLabel("full-access")).toBe("Full access");
+    expect(isOptimisticLockConflict("expectedBriefRevision mismatch: expected 2")).toBe(true);
+    expect(isOptimisticLockConflict("network offline")).toBe(false);
+  });
+
+  test("selectLeadProviderAndModel matches providerInstanceId and modelSelection.instanceId without falling back to disabled Pi", () => {
+    const makeProvider = (
+      instanceId: string,
+      enabled: boolean,
+      leadEnforcement: "enforced" | "advisory" | "unsupported",
+      modelId: string,
+    ): ProviderInstanceDescriptor => ({
+      instanceId,
+      driver: instanceId === "codex" ? "codex" : instanceId === "pi" ? "pi" : "antigravity",
+      displayName: instanceId,
+      enabled,
+      status: { type: "ready" },
+      capabilities: {
+        sessions: {
+          supportsModelSwitchInSession: true,
+          supportsRuntimeModeSwitchInSession: true,
+          canResumeAfterRestart: true,
+        },
+        turns: {
+          supportsInterrupt: true,
+          supportsActiveSteering: true,
+          supportsQueuedMessages: true,
+          emitsTurnStarted: true,
+          emitsTurnCompleted: true,
+        },
+        streaming: {
+          streamsAssistantText: true,
+          streamsReasoning: true,
+          streamsToolOutput: true,
+        },
+        tools: {
+          emitsToolStarted: true,
+          emitsToolCompleted: true,
+          supportsMcpTools: true,
+        },
+        approvals: {
+          supportsCommandApproval: true,
+          supportsFileChangeApproval: true,
+          supportsStructuredQuestions: true,
+        },
+        runtimePolicyEnforcement: "native",
+        leadEnforcement,
+      },
+      models: [{ id: modelId, label: modelId, isDefault: true, options: [] }],
+    });
+
+    const piDisabled = makeProvider("pi", false, "enforced", "pi-default");
+    const codexEnforced = makeProvider("codex", true, "enforced", "gpt-5.4");
+    const agyAdvisory = makeProvider("agy", true, "advisory", "gemini-neon");
+
+    const res = selectLeadProviderAndModel([piDisabled, codexEnforced], {}, true);
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.providerInstanceId).toBe("codex");
+      expect(res.modelSelection.instanceId).toBe("codex");
+      expect(res.modelSelection.model).toBe("gpt-5.4");
+    }
+
+    // Strict mode must refuse when only advisory providers are enabled.
+    const strictFail = selectLeadProviderAndModel([agyAdvisory], {}, true);
+    expect(strictFail.ok).toBe(false);
+
+    // Non-strict mode accepts advisory provider with matching model instanceId.
+    const nonStrict = selectLeadProviderAndModel([agyAdvisory], {}, false);
+    expect(nonStrict.ok).toBe(true);
+    if (nonStrict.ok) {
+      expect(nonStrict.providerInstanceId).toBe("agy");
+      expect(nonStrict.modelSelection.instanceId).toBe("agy");
+      expect(nonStrict.modelSelection.model).toBe("gemini-neon");
+    }
+
+    // Enabled enforced provider with error status and empty models must be skipped in favor of ready provider.
+    const piBroken: ProviderInstanceDescriptor = {
+      ...piDisabled,
+      enabled: true,
+      status: { type: "error", message: "binary missing" },
+      models: [],
+    };
+    const skipBroken = selectLeadProviderAndModel([piBroken, codexEnforced], {}, true);
+    expect(skipBroken.ok).toBe(true);
+    if (skipBroken.ok) {
+      expect(skipBroken.providerInstanceId).toBe("codex");
+      expect(skipBroken.modelSelection.instanceId).toBe("codex");
+      expect(skipBroken.modelSelection.model).toBe("gpt-5.4");
+    }
+
+    // Only broken provider available must fail cleanly instead of selecting it.
+    const onlyBroken = selectLeadProviderAndModel([piBroken], {}, false);
+    expect(onlyBroken.ok).toBe(false);
+  });
+
+  test("narrowRuntimeModeToCeiling and allowedWorkerCeilingModes clamp to session ceiling", () => {
+    expect(narrowRuntimeModeToCeiling("full-access", "auto")).toBe("auto");
+    expect(narrowRuntimeModeToCeiling("approval-required", "auto")).toBe("approval-required");
+    expect(allowedWorkerCeilingModes("auto-accept-edits")).toEqual([
+      "approval-required",
+      "auto-accept-edits",
+    ]);
+  });
+
+  test("sortSidebarTopics keeps stable createdAt order regardless of updatedAt mutations", () => {
+    const older = makeTopic({
+      id: "topic_old",
+      createdAt: "2026-12-26T08:00:00Z",
+      updatedAt: "2026-12-26T20:00:00Z",
+    });
+    const newer = makeTopic({
+      id: "topic_new",
+      createdAt: "2026-12-26T12:00:00Z",
+      updatedAt: "2026-12-26T12:00:00Z",
+    });
+    expect(sortSidebarTopics([older, newer]).map((t) => t.id)).toEqual([
+      "topic_new",
+      "topic_old",
+    ]);
+  });
+});

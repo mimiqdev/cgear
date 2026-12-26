@@ -45,6 +45,8 @@ import {
   buildSameTitleProjectMap,
   type AddProjectEntryMode,
 } from "./AddProjectDialog";
+import { NewTopicDialog } from "./NewTopicDialog";
+import { filterVisibleTopics, sortSidebarTopics } from "./topicUiLogic";
 import { CustomSnoozeDialog, type SnoozeDialogInitialView } from "./CustomSnoozeDialog";
 import {
   createNotificationSettings,
@@ -456,6 +458,38 @@ export function Sidebar(props: SidebarProps) {
   const rowMoveGuard = createRowMoveGuard();
   const sidebarError = signal<string | null>(null);
   const collapsedProjects = signal<Record<string, boolean>>({});
+  const newTopicDialogOpen = signal(false);
+  const topicsCollapsed = signal(false);
+
+  const sidebarTopics = computed(() => {
+    const showArchived = threadFilter() === "archived";
+    const envs = props.registry.environments();
+    const out: { environmentId: EnvironmentId; topic: import("../contracts").TopicShell }[] = [];
+    for (const env of envs) {
+      const store = props.registry.getStore(env.environmentId);
+      if (!store) continue;
+      for (const topic of sortSidebarTopics(filterVisibleTopics(store.topics(), showArchived))) {
+        out.push({ environmentId: env.environmentId, topic });
+      }
+    }
+    return out;
+  });
+
+  const leadThreadIdsByEnv = computed(() => {
+    const map = new Map<EnvironmentId, ReadonlySet<ThreadId>>();
+    for (const entry of props.registry.allEnvironmentEntries()) {
+      const ids = new Set<ThreadId>();
+      for (const topic of entry.store.topics()) {
+        ids.add(topic.leadThreadId);
+      }
+      map.set(entry.environmentId, ids);
+    }
+    return map;
+  });
+
+  const isListedNonLeadThread = (environmentId: EnvironmentId, thread: ThreadShell): boolean =>
+    isListedSidebarThread(thread) &&
+    !(leadThreadIdsByEnv().get(environmentId)?.has(thread.id) ?? false);
   const notifications = props.notifications ?? createNotificationSettings(
     props.notificationCapabilities, props.notificationStorage,
   );
@@ -492,7 +526,10 @@ export function Sidebar(props: SidebarProps) {
   const listedThreadsByEnv = computed(() => {
     const map = new Map<EnvironmentId, readonly ThreadShell[]>();
     for (const entry of entries()) {
-      map.set(entry.environmentId, entry.store.threads().filter(isListedSidebarThread));
+      map.set(
+        entry.environmentId,
+        entry.store.threads().filter((thread) => isListedNonLeadThread(entry.environmentId, thread)),
+      );
     }
     return map;
   });
@@ -676,7 +713,9 @@ export function Sidebar(props: SidebarProps) {
         environmentId: entry.environmentId,
         environmentName: entry.saved.displayName,
         projects: entry.store.projects(),
-        threads: entry.store.threads().filter(isListedSidebarThread),
+        threads: entry.store
+          .threads()
+          .filter((thread) => isListedNonLeadThread(entry.environmentId, thread)),
       })),
       snoozedKeys: effectiveSnoozedKeys(),
       snoozeEntries: snoozeState().entries,
@@ -1143,7 +1182,7 @@ export function Sidebar(props: SidebarProps) {
     for (const entry of entries()) {
       if (scoped !== null && entry.environmentId !== scoped.environmentId) continue;
       for (const thread of entry.store.threads()) {
-        if (!isListedSidebarThread(thread)) continue;
+        if (!isListedNonLeadThread(entry.environmentId, thread)) continue;
         if (scoped !== null && thread.projectId !== scoped.project.id) continue;
         items.push({ environmentId: entry.environmentId, thread });
       }
@@ -1173,7 +1212,7 @@ export function Sidebar(props: SidebarProps) {
         projectTitles.set(project.id, project.title);
       }
       for (const thread of entry.store.threads()) {
-        if (!isListedSidebarThread(thread)) continue;
+        if (!isListedNonLeadThread(entry.environmentId, thread)) continue;
         if (scoped !== null && thread.projectId !== scoped.project.id) continue;
         if (thread.archivedAt !== null) continue;
         if (thread.lineage.relationshipToParent === "subagent") continue;
@@ -1238,7 +1277,7 @@ export function Sidebar(props: SidebarProps) {
         connectionState: entry.store.connectionState(),
         projects: entry.store.projects(),
       })),
-      threadsByEnv: threadsByEnv(),
+      threadsByEnv: listedThreadsByEnv(),
       orgPrefs: orgPrefs(),
       searchQuery: searchQuery(),
       threadFilter: threadFilter(),
@@ -3040,6 +3079,96 @@ export function Sidebar(props: SidebarProps) {
         </View>
       </If>
 
+      {/* Scheme A: Topics primary section above Projects */}
+      <View testID="sidebar-topics-section" class="shrink-0 border-b border-border/60 px-2 py-1.5">
+        <View class="flex-row items-center justify-between px-1 pb-1">
+          <View
+            role="button"
+            focusable
+            onPress={() => topicsCollapsed.update((v) => !v)}
+            class="flex-row items-center gap-1.5"
+            testID="sidebar-topics-toggle"
+          >
+            <UiIcon
+              name={topicsCollapsed() ? "chevronRight" : "chevronDown"}
+              class="size-3 shrink-0 tint-muted-foreground"
+            />
+            <Text class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+              Topics
+            </Text>
+            <If when={sidebarTopics().length > 0}>
+              <Text class="text-[11px] text-muted-foreground/80">
+                {`${sidebarTopics().length}`}
+              </Text>
+            </If>
+          </View>
+          <UiIconButton
+            icon="plus"
+            size="xs"
+            accessibilityLabel="New Topic"
+            onPress={() => newTopicDialogOpen.set(true)}
+            testID="sidebar-new-topic"
+          />
+        </View>
+
+        <If when={!topicsCollapsed()}>
+          <If when={sidebarTopics().length === 0}>
+            <Text class="px-2 py-1 text-[11px] text-muted-foreground/75">
+              {threadFilter() === "archived" ? "No archived topics" : "No topics yet"}
+            </Text>
+          </If>
+          <If when={sidebarTopics().length > 0}>
+            <Scroll style={{ maxHeight: 220 }} testID="sidebar-topics-scroll">
+              <View class="flex flex-col gap-0.5">
+                <Each of={sidebarTopics()} key={(entry) => `${entry.environmentId}:${entry.topic.id}`}>
+                  {(entry) => {
+                    const isActiveTopic = computed(
+                      () =>
+                        props.registry.activeEnvironmentId() === entry().environmentId &&
+                        props.registry.activeThreadId() === entry().topic.leadThreadId &&
+                        (props.activePage?.() ?? "chat") === "chat",
+                    );
+                    return (
+                      <View
+                        role="button"
+                        focusable
+                        testID={`sidebar-topic-${entry().topic.id}`}
+                        onPress={() => {
+                          props.registry.selectEnvironmentProjectThread(
+                            entry().environmentId,
+                            entry().topic.scratchProjectId,
+                            entry().topic.leadThreadId,
+                          );
+                          props.onOpenPage?.("chat");
+                        }}
+                        class="flex-row items-center justify-between gap-1.5 rounded-md px-2 py-1.5 hover:bg-accent/60"
+                        classList={{
+                          "bg-accent text-accent-foreground": isActiveTopic(),
+                        }}
+                      >
+                        <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
+                          <Text class="truncate text-xs font-medium text-foreground">
+                            {entry().topic.title}
+                          </Text>
+                        </View>
+                        <View class="shrink-0 flex-row items-center gap-1">
+                          <If when={(entry().topic.projects?.length ?? 0) > 0}>
+                            <Badge variant="outline" label={`${entry().topic.projects?.length ?? 0}p`} />
+                          </If>
+                          <If when={entry().topic.automationPaused}>
+                            <Badge variant="secondary" label="Paused" />
+                          </If>
+                        </View>
+                      </View>
+                    );
+                  }}
+                </Each>
+              </View>
+            </Scroll>
+          </If>
+        </If>
+      </View>
+
       <List
         ref={(node) => {
           sidebarListRef = node;
@@ -3797,6 +3926,16 @@ export function Sidebar(props: SidebarProps) {
         </View>
         <HostPressureIndicator registry={props.registry} />
       </View>
+
+      <NewTopicDialog
+        registry={props.registry}
+        open={newTopicDialogOpen()}
+        environmentId={props.registry.activeEnvironmentId()}
+        onClose={() => newTopicDialogOpen.set(false)}
+        onCreated={() => {
+          props.onOpenPage?.("chat");
+        }}
+      />
 
       <If when={addProjectEnvId() !== null}>
         <AddProjectDialog

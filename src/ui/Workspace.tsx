@@ -76,6 +76,8 @@ import type { RequestedIssueTarget } from "./IssueDetailPanel";
 import { SettingsDialog } from "./SettingsDialog";
 import { IssuesPage } from "./IssuesPage";
 import { PullRequestsPage } from "./PullRequestsPage";
+import { TopicOverviewPage } from "./TopicOverviewPage";
+import type { TopicViewMode } from "./topicUiLogic";
 import { Sidebar, type SidebarMainPage, type SidebarVimController } from "./Sidebar";
 import {
   formatAssistantCitationsForPrompt,
@@ -167,6 +169,16 @@ export function Workspace(props: WorkspaceProps) {
   const closedViews = createClosedPanelViews(storage);
   const requestedView = signal<ClosedPanelView | null>(null);
   const activeMainPage = signal<SidebarMainPage>("chat");
+  const topicViewMode = signal<TopicViewMode>("chat");
+  const activeTopicInfo = computed(() => registry.getActiveTopic());
+  effect(() => {
+    // Reset to Chat view when switching environments or threads/topics.
+    const _envId = registry.activeEnvironmentId();
+    const _tid = registry.activeThreadId();
+    void _envId;
+    void _tid;
+    topicViewMode.set("chat");
+  });
   effect(() => onEnvironmentForgotten(id => closedViews.forgetEnvironment(id)));
   const panelSessionCache = createRightPanelSessionCache(storage);
 
@@ -1898,6 +1910,8 @@ export function Workspace(props: WorkspaceProps) {
               titleBarLeadingOffset={
                 !sidebarOpen() && titleBarInsets().headerLeftInset > 0 ? 24 : 0
               }
+              topicViewMode={topicViewMode}
+              onChangeTopicViewMode={(mode) => topicViewMode.set(mode)}
             />
 
             <If when={updater.bannerVisible()}>
@@ -1981,7 +1995,17 @@ export function Workspace(props: WorkspaceProps) {
               </View>
             </If>
 
-            <If when={registry.initialized() && activeThread() !== null}>
+            <If when={registry.initialized() && activeThread() !== null && activeTopicInfo() !== null && topicViewMode() === "overview"}>
+              <TopicOverviewPage
+                registry={registry}
+                environmentId={activeTopicInfo()!.environmentId}
+                topic={activeTopicInfo()!.topic}
+                onOpenWorkerThread={(tid) => openSubagentInInspector(tid)}
+                onBackToChat={() => topicViewMode.set("chat")}
+              />
+            </If>
+
+            <If when={registry.initialized() && activeThread() !== null && !(activeTopicInfo() !== null && topicViewMode() === "overview")}>
               <View
                 testID="workspace-chat-canvas"
                 class="relative flex-1 min-h-0"

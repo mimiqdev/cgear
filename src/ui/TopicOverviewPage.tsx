@@ -1,0 +1,1022 @@
+import { computed, effect, Scroll, signal, Text, untracked, View } from "nsh";
+import { Input } from "nsh/base";
+import {
+  Alert,
+  AlertDescription,
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  CardHeader,
+  CardTitle,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  Field,
+  FieldLabel,
+  Separator,
+  Spinner,
+  Switch,
+  Textarea,
+  toast,
+} from "nsh-shadcn";
+
+import type {
+  EnvironmentId,
+  ProjectId,
+  RuntimeMode,
+  ThreadId,
+  TopicDetail,
+  TopicMemoryEntry,
+  TopicMemoryHistoryRecord,
+  TopicMemoryKind,
+  TopicShell,
+} from "../contracts";
+import type { ClientRegistry } from "../runtime";
+import { describeError, dispatchChecked, environmentById } from "./logic";
+import { CompactSelect, UiErrorBanner } from "./primitives";
+import {
+  allowedWorkerCeilingModes,
+  formatMemoryKindLabel,
+  formatRuntimeCeilingLabel,
+  isOptimisticLockConflict,
+  narrowRuntimeModeToCeiling,
+  resolveTopicEnforcementBadge,
+  slugifyTopicInput,
+  sortTopicMemoryEntries,
+  visibleUserProjects,
+} from "./topicUiLogic";
+
+export interface TopicOverviewPageProps {
+  registry: ClientRegistry;
+  environmentId: EnvironmentId;
+  topic: TopicShell;
+  onOpenWorkerThread?: (threadId: ThreadId) => void;
+  onBackToChat?: () => void;
+}
+
+const MEMORY_KINDS: readonly TopicMemoryKind[] = [
+  "decision",
+  "constraint",
+  "fact",
+  "open_question",
+];
+
+export function TopicOverviewPage(props: TopicOverviewPageProps) {
+  const detail = signal<TopicDetail | null>(null);
+  const loading = signal(false);
+  const loadError = signal<string | null>(null);
+
+  const briefDraft = signal(props.topic.briefMd);
+  const briefBaseRevision = signal(props.topic.briefRevision);
+  const briefDirty = signal(false);
+  const briefSaving = signal(false);
+  const briefReloading = signal(false);
+  const briefError = signal<string | null>(null);
+
+  const showSuperseded = signal(false);
+  const memoryDialogOpen = signal(false);
+  const editingEntry = signal<TopicMemoryEntry | null>(null);
+  const memSlug = signal("");
+  const memKind = signal<TopicMemoryKind>("decision");
+  const memContent = signal("");
+  const memLocked = signal(false);
+  const memBusy = signal(false);
+  const memError = signal<string | null>(null);
+
+  const historyEntry = signal<TopicMemoryEntry | null>(null);
+  const historyRecords = signal<TopicMemoryHistoryRecord[]>([]);
+  const historyLoading = signal(false);
+  const historyError = signal<string | null>(null);
+
+  const linkProjectId = signal("");
+  const scopeBusy = signal(false);
+  const scopeError = signal<string | null>(null);
+
+  let detailRequestSeq = 0;
+  let historyRequestSeq = 0;
+  let lastIdentityKey = `${props.environmentId}:${props.topic.id}`;
+  let lastFetchedKey = "";
+
+  const store = computed(() => props.registry.getStore(props.environmentId));
+
+  const sessionCeiling = computed<RuntimeMode>(
+    () =>
+      environmentById(props.registry.environments(), props.environmentId)?.maxRuntimeMode ??
+      "full-access",
+  );
+
+  const allowedCeilings = computed<RuntimeMode[]>(() =>
+    allowedWorkerCeilingModes(sessionCeiling()),
+  );
+
+  const liveTopic = computed<TopicShell>(() => {
+    const fromStore = store()?.topics().find((t) => t.id === props.topic.id);
+    if (fromStore) return fromStore;
+    const cachedDetail = detail();
+    if (cachedDetail && cachedDetail.topic.id === props.topic.id) {
+      return cachedDetail.topic;
+    }
+    return props.topic;
+  });
+
+  const effectiveWorkerCeiling = computed<RuntimeMode>(() =>
+    narrowRuntimeModeToCeiling(liveTopic().workerRuntimeCeiling, sessionCeiling()),
+  );
+
+  const briefRemoteConflict = computed(
+    () => briefDirty() && liveTopic().briefRevision > briefBaseRevision(),
+  );
+
+  const boundProjects = computed(() => liveTopic().projects ?? []);
+
+  const leadThreadDetail = computed(() => {
+    const s = store();
+    if (!s) return null;
+    return s.getThreadDetail(liveTopic().leadThreadId);
+  });
+
+  const leadProvider = computed(() => {
+    const s = store();
+    const leadThread =
+      leadThreadDetail()?.thread ??
+      s?.threads().find((t) => t.id === liveTopic().leadThreadId);
+    if (!s || !leadThread) return null;
+    return s.providers().find((p) => p.instanceId === leadThread.providerInstanceId) ?? null;
+  });
+
+  const enforcementBadge = computed(() =>
+    resolveTopicEnforcementBadge(
+      leadProvider()?.capabilities.leadEnforcement,
+      liveTopic().strictEnforcement,
+    ),
+  );
+
+  const allUserProjects = computed(() => visibleUserProjects(store()?.projects() ?? []));
+
+  const unlinkedProjects = computed(() => {
+    const linked = new Set(boundProjects().map((p) => p.projectId));
+    return allUserProjects().filter((p) => !linked.has(p.id));
+  });
+
+  const visibleMemories = computed(() => {
+    const entries = detail()?.memoryEntries ?? [];
+    const sorted = sortTopicMemoryEntries(entries);
+    return showSuperseded() ? sorted : sorted.filter((e) => e.status === "active");
+  });
+
+  const refreshDetail = async (
+    targetEnvId = props.environmentId,
+    targetTopicId = props.topic.id,
+  ) => {
+    const reqSeq = ++detailRequestSeq;
+    loading.set(true);
+    loadError.set(null);
+    try {
+      const fetched = await props.registry.fetchTopicDetail(targetEnvId, targetTopicId);
+      if (
+        reqSeq !== detailRequestSeq ||
+        props.environmentId !== targetEnvId ||
+        props.topic.id !== targetTopicId
+      ) {
+        return;
+      }
+      const existingDetail = untracked(detail);
+      if (
+        existingDetail !== null &&
+        existingDetail.topic.id === fetched.topic.id &&
+        fetched.topic.revision < existingDetail.topic.revision
+      ) {
+        return;
+      }
+      detail.set(fetched);
+      if (!untracked(briefDirty)) {
+        briefDraft.set(fetched.topic.briefMd);
+        briefBaseRevision.set(fetched.topic.briefRevision);
+      }
+    } catch (err) {
+      if (
+        reqSeq !== detailRequestSeq ||
+        props.environmentId !== targetEnvId ||
+        props.topic.id !== targetTopicId
+      ) {
+        return;
+      }
+      loadError.set(describeError(err));
+    } finally {
+      if (reqSeq === detailRequestSeq) {
+        loading.set(false);
+      }
+    }
+  };
+
+  effect(() => {
+    const envId = props.environmentId;
+    const topicId = props.topic.id;
+    const identityKey = `${envId}:${topicId}`;
+    if (identityKey !== lastIdentityKey) {
+      lastIdentityKey = identityKey;
+      lastFetchedKey = "";
+      detailRequestSeq += 1;
+      historyRequestSeq += 1;
+      const initialTopic = untracked(liveTopic);
+      detail.set(untracked(store)?.getTopicDetail(topicId) ?? null);
+      briefDraft.set(initialTopic.briefMd);
+      briefBaseRevision.set(initialTopic.briefRevision);
+      briefDirty.set(false);
+      briefSaving.set(false);
+      briefReloading.set(false);
+      briefError.set(null);
+      memoryDialogOpen.set(false);
+      editingEntry.set(null);
+      historyEntry.set(null);
+      historyRecords.set([]);
+      historyLoading.set(false);
+      historyError.set(null);
+      linkProjectId.set("");
+      scopeError.set(null);
+      loadError.set(null);
+    }
+
+    const rev = liveTopic().revision;
+    if (!untracked(briefDirty)) {
+      const latest = untracked(liveTopic);
+      if (untracked(briefBaseRevision) !== latest.briefRevision) {
+        briefDraft.set(latest.briefMd);
+        briefBaseRevision.set(latest.briefRevision);
+      }
+    }
+
+    const fetchKey = `${envId}:${topicId}:${rev}`;
+    if (fetchKey === lastFetchedKey) {
+      return;
+    }
+    lastFetchedKey = fetchKey;
+    void refreshDetail(envId, topicId);
+  });
+
+  const discardBriefLocal = () => {
+    const latest = liveTopic();
+    briefDraft.set(latest.briefMd);
+    briefBaseRevision.set(latest.briefRevision);
+    briefDirty.set(false);
+    briefError.set(null);
+  };
+
+  const reloadLatestBrief = async (mode: "replace" | "rebase" = "replace") => {
+    const targetEnvId = props.environmentId;
+    const targetTopicId = liveTopic().id;
+    briefReloading.set(true);
+    try {
+      const fetched = await props.registry.fetchTopicDetail(targetEnvId, targetTopicId);
+      if (props.environmentId !== targetEnvId || props.topic.id !== targetTopicId) {
+        return;
+      }
+      const existingDetail = untracked(detail);
+      if (
+        existingDetail === null ||
+        existingDetail.topic.id !== fetched.topic.id ||
+        fetched.topic.revision >= existingDetail.topic.revision
+      ) {
+        detail.set(fetched);
+      }
+      const authoritativeTopic =
+        existingDetail !== null &&
+        existingDetail.topic.id === fetched.topic.id &&
+        existingDetail.topic.briefRevision > fetched.topic.briefRevision
+          ? existingDetail.topic
+          : fetched.topic;
+      briefBaseRevision.set(authoritativeTopic.briefRevision);
+      if (mode === "replace") {
+        briefDraft.set(authoritativeTopic.briefMd);
+        briefDirty.set(false);
+      } else {
+        briefDirty.set(briefDraft() !== authoritativeTopic.briefMd);
+      }
+      briefError.set(null);
+    } catch (err) {
+      if (props.environmentId === targetEnvId && props.topic.id === targetTopicId) {
+        briefError.set(describeError(err));
+      }
+    } finally {
+      if (props.environmentId === targetEnvId && props.topic.id === targetTopicId) {
+        briefReloading.set(false);
+      }
+    }
+  };
+
+  const saveBrief = async () => {
+    const targetEnvId = props.environmentId;
+    const targetTopicId = liveTopic().id;
+    const savingText = briefDraft();
+    const expectedBriefRevision = briefBaseRevision();
+    briefSaving.set(true);
+    briefError.set(null);
+    try {
+      await dispatchChecked(props.registry, targetEnvId, {
+        type: "topicBriefUpdate",
+        topicId: targetTopicId,
+        briefMd: savingText,
+        expectedBriefRevision,
+      });
+      if (props.environmentId !== targetEnvId || props.topic.id !== targetTopicId) {
+        return;
+      }
+      briefBaseRevision.set(expectedBriefRevision + 1);
+      if (briefDraft() === savingText) {
+        briefDirty.set(false);
+      }
+      lastFetchedKey = "";
+      await refreshDetail(targetEnvId, targetTopicId);
+      toast.success("Topic Brief saved");
+    } catch (err) {
+      if (props.environmentId === targetEnvId && props.topic.id === targetTopicId) {
+        const message = describeError(err);
+        briefError.set(message);
+        if (isOptimisticLockConflict(message)) {
+          // Proactively fetch latest detail without clobbering the user's draft.
+          lastFetchedKey = "";
+          void refreshDetail(targetEnvId, targetTopicId);
+        }
+      }
+    } finally {
+      if (props.environmentId === targetEnvId && props.topic.id === targetTopicId) {
+        briefSaving.set(false);
+      }
+    }
+  };
+
+  const openCreateMemory = () => {
+    editingEntry.set(null);
+    memSlug.set("");
+    memKind.set("decision");
+    memContent.set("");
+    memLocked.set(false);
+    memError.set(null);
+    memoryDialogOpen.set(true);
+  };
+
+  const openEditMemory = (entry: TopicMemoryEntry) => {
+    editingEntry.set(entry);
+    memSlug.set(entry.slug);
+    memKind.set(entry.kind);
+    memContent.set(entry.content);
+    memLocked.set(entry.locked);
+    memError.set(null);
+    memoryDialogOpen.set(true);
+  };
+
+  const saveMemory = async () => {
+    const editing = editingEntry();
+    const rawSlug = memSlug().trim();
+    const content = memContent().trim();
+    if ((!editing && !rawSlug) || !content) {
+      memError.set("Slug and content are required.");
+      return;
+    }
+    const slug = editing ? editing.slug : slugifyTopicInput(rawSlug);
+    memBusy.set(true);
+    memError.set(null);
+    try {
+      await dispatchChecked(props.registry, props.environmentId, {
+        type: "topicMemoryUpsert",
+        topicId: liveTopic().id,
+        slug,
+        kind: memKind(),
+        content,
+        author: "user",
+        locked: memLocked(),
+        expectedRevision: editing?.revision,
+        ...(editing
+          ? {
+              sourceAnchors: editing.sourceAnchors,
+              eventDate: editing.eventDate,
+              reviewAfter: editing.reviewAfter,
+            }
+          : {}),
+      });
+      memoryDialogOpen.set(false);
+      lastFetchedKey = "";
+      await refreshDetail();
+      toast.success(editing ? "Memory updated" : "Memory added");
+    } catch (err) {
+      memError.set(describeError(err));
+    } finally {
+      memBusy.set(false);
+    }
+  };
+
+  const toggleMemoryLock = async (entry: TopicMemoryEntry) => {
+    try {
+      await dispatchChecked(props.registry, props.environmentId, {
+        type: "topicMemoryUpsert",
+        topicId: liveTopic().id,
+        slug: entry.slug,
+        kind: entry.kind,
+        content: entry.content,
+        author: "user",
+        locked: !entry.locked,
+        expectedRevision: entry.revision,
+        sourceAnchors: entry.sourceAnchors,
+        eventDate: entry.eventDate,
+        reviewAfter: entry.reviewAfter,
+      });
+      lastFetchedKey = "";
+      await refreshDetail();
+      toast.success(!entry.locked ? "Memory locked" : "Memory unlocked");
+    } catch (err) {
+      toast.error(describeError(err));
+    }
+  };
+
+  const supersedeOrRestoreMemory = async (entry: TopicMemoryEntry) => {
+    try {
+      if (entry.status === "active") {
+        await dispatchChecked(props.registry, props.environmentId, {
+          type: "topicMemorySupersede",
+          topicId: liveTopic().id,
+          entryId: entry.id,
+          author: "user",
+          expectedRevision: entry.revision,
+        });
+        toast.success(`Superseded "${entry.slug}"`);
+      } else {
+        await dispatchChecked(props.registry, props.environmentId, {
+          type: "topicMemoryRestore",
+          topicId: liveTopic().id,
+          entryId: entry.id,
+          author: "user",
+          expectedRevision: entry.revision,
+        });
+        toast.success(`Restored "${entry.slug}"`);
+      }
+      lastFetchedKey = "";
+      await refreshDetail();
+    } catch (err) {
+      toast.error(describeError(err));
+    }
+  };
+
+  const openHistory = async (entry: TopicMemoryEntry) => {
+    const reqSeq = ++historyRequestSeq;
+    const targetEnvId = props.environmentId;
+    const targetTopicId = liveTopic().id;
+    historyEntry.set(entry);
+    historyRecords.set([]);
+    historyError.set(null);
+    historyLoading.set(true);
+    try {
+      const records = await props.registry.listTopicMemoryHistory(
+        targetEnvId,
+        targetTopicId,
+        entry.id,
+      );
+      if (
+        reqSeq !== historyRequestSeq ||
+        props.environmentId !== targetEnvId ||
+        props.topic.id !== targetTopicId ||
+        untracked(historyEntry)?.id !== entry.id
+      ) {
+        return;
+      }
+      historyRecords.set(records);
+    } catch (err) {
+      if (reqSeq === historyRequestSeq) {
+        historyError.set(describeError(err));
+      }
+    } finally {
+      if (reqSeq === historyRequestSeq) {
+        historyLoading.set(false);
+      }
+    }
+  };
+
+  const updateTopicSetting = async (patch: {
+    strictEnforcement?: boolean;
+    workerRuntimeCeiling?: RuntimeMode;
+    automationPaused?: boolean;
+  }) => {
+    scopeBusy.set(true);
+    scopeError.set(null);
+    try {
+      await dispatchChecked(props.registry, props.environmentId, {
+        type: "topicUpdate",
+        topicId: liveTopic().id,
+        expectedRevision: liveTopic().revision,
+        ...patch,
+      });
+      lastFetchedKey = "";
+      await refreshDetail();
+    } catch (err) {
+      scopeError.set(describeError(err));
+    } finally {
+      scopeBusy.set(false);
+    }
+  };
+
+  const linkProject = async () => {
+    const pid = linkProjectId().trim();
+    if (!pid) return;
+    scopeBusy.set(true);
+    scopeError.set(null);
+    try {
+      await dispatchChecked(props.registry, props.environmentId, {
+        type: "topicLinkProject",
+        topicId: liveTopic().id,
+        projectId: pid as ProjectId,
+        isPrimary: boundProjects().length === 0,
+        note: "",
+      });
+      linkProjectId.set("");
+      lastFetchedKey = "";
+      await refreshDetail();
+      toast.success("Project linked to Topic");
+    } catch (err) {
+      scopeError.set(describeError(err));
+    } finally {
+      scopeBusy.set(false);
+    }
+  };
+
+  const unlinkProject = async (projectId: ProjectId) => {
+    scopeBusy.set(true);
+    scopeError.set(null);
+    try {
+      await dispatchChecked(props.registry, props.environmentId, {
+        type: "topicUnlinkProject",
+        topicId: liveTopic().id,
+        projectId,
+      });
+      lastFetchedKey = "";
+      await refreshDetail();
+      toast.success("Project unlinked");
+    } catch (err) {
+      scopeError.set(describeError(err));
+    } finally {
+      scopeBusy.set(false);
+    }
+  };
+
+  const workers = computed(() => leadThreadDetail()?.delegatedTasks ?? []);
+
+  return (
+    <Scroll class="flex-1 bg-background" testID="topic-overview-page">
+      <View class="mx-auto flex w-full max-w-4xl flex-col gap-5 px-6 py-5">
+        <If when={loadError() !== null}>
+          <UiErrorBanner message={loadError()} />
+        </If>
+
+        {/* Section 1: Workers (List) */}
+        <Card>
+          <CardHeader class="flex-row items-center justify-between pb-3">
+            <View class="flex-row items-center gap-2">
+              <CardTitle title="Workers" />
+              <Badge variant="secondary" label={`${workers().length}`} />
+            </View>
+            <If when={props.onBackToChat !== undefined}>
+              <Button variant="ghost" size="sm" label="Back to Lead Chat" onPress={props.onBackToChat} />
+            </If>
+          </CardHeader>
+          <CardContent class="flex flex-col gap-2">
+            <If when={workers().length === 0}>
+              <Text class="text-xs text-muted-foreground">
+                No delegated Workers yet. Ask the Lead Coordinator in Chat to delegate implementation or research tasks.
+              </Text>
+            </If>
+            <Each of={workers()} key={(task) => task.taskId}>
+              {(task) => (
+                <View class="flex-row items-center justify-between rounded-md border border-border px-3 py-2">
+                  <View class="flex-1 min-w-0 flex-col gap-0.5 pr-2">
+                    <Text class="truncate text-xs font-medium text-foreground">
+                      {task().title || task().role || task().childThreadId}
+                    </Text>
+                    <Text class="text-[11px] text-muted-foreground">
+                      {`${task().role} · ${task().status} · ${task().workState}`}
+                    </Text>
+                  </View>
+                  <View class="shrink-0 flex-row items-center gap-2">
+                    <Badge
+                      variant={task().status === "running" ? "default" : "secondary"}
+                      label={task().status}
+                    />
+                    <If when={props.onOpenWorkerThread !== undefined}>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        label="Inspect"
+                        onPress={() => props.onOpenWorkerThread?.(task().childThreadId)}
+                      />
+                    </If>
+                  </View>
+                </View>
+              )}
+            </Each>
+          </CardContent>
+        </Card>
+
+        {/* Section 2: Topic Brief & Memory */}
+        <Card>
+          <CardHeader class="flex-row items-center justify-between pb-3">
+            <View class="flex-row items-center gap-2">
+              <CardTitle title="Topic Brief" />
+              <Badge variant="outline" label={`rev ${liveTopic().briefRevision}`} />
+            </View>
+            <View class="flex-row items-center gap-2">
+              <If when={briefDirty()}>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  label="Discard"
+                  disabled={briefSaving() || briefReloading()}
+                  onPress={discardBriefLocal}
+                />
+              </If>
+              <Button
+                size="sm"
+                label={briefSaving() ? "Saving..." : "Save Brief"}
+                disabled={briefSaving() || briefReloading() || !briefDirty()}
+                onPress={() => void saveBrief()}
+                testID="topic-brief-save"
+              />
+            </View>
+          </CardHeader>
+          <CardContent class="flex flex-col gap-3">
+            <If when={briefRemoteConflict() || briefError() !== null}>
+              <Alert variant="destructive">
+                <View class="flex-col gap-2">
+                  <AlertDescription
+                    description={
+                      briefError() !== null
+                        ? isOptimisticLockConflict(briefError())
+                          ? `Brief revision conflict (${briefError()}). Reload latest or rebase your draft onto the latest revision.`
+                          : briefError() ?? ""
+                        : `Brief was updated remotely (rev ${liveTopic().briefRevision} vs draft rev ${briefBaseRevision()}). Saving will fail until reloaded or rebased.`
+                    }
+                  />
+                  <If when={briefRemoteConflict() || isOptimisticLockConflict(briefError())}>
+                    <View class="flex-row flex-wrap items-center gap-2">
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        label={briefReloading() ? "Reloading..." : "Reload latest"}
+                        disabled={briefReloading() || briefSaving()}
+                        onPress={() => void reloadLatestBrief("replace")}
+                        testID="topic-brief-reload"
+                      />
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        label="Keep draft on latest rev"
+                        disabled={briefReloading() || briefSaving()}
+                        onPress={() => void reloadLatestBrief("rebase")}
+                        testID="topic-brief-rebase"
+                      />
+                    </View>
+                  </If>
+                </View>
+              </Alert>
+            </If>
+            <Textarea
+              class="min-h-32 text-xs font-mono"
+              placeholder="Write the authoritative Topic Brief..."
+              value={briefDraft()}
+              onChange={({ value }) => {
+                if (!briefDirty()) {
+                  briefBaseRevision.set(liveTopic().briefRevision);
+                }
+                briefDraft.set(value);
+                briefDirty.set(value !== liveTopic().briefMd || liveTopic().briefRevision !== briefBaseRevision());
+              }}
+              testID="topic-brief-textarea"
+            />
+
+            <Separator />
+
+            <View class="flex-row items-center justify-between">
+              <View class="flex-row items-center gap-2">
+                <Text class="text-sm font-semibold text-foreground">Topic Memory</Text>
+                <Badge variant="secondary" label={`${visibleMemories().length}`} />
+                <If when={loading()}>
+                  <Spinner class="size-3.5 text-muted-foreground" />
+                </If>
+              </View>
+              <View class="flex-row items-center gap-2">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  label={showSuperseded() ? "Hide Superseded" : "Show Superseded"}
+                  onPress={() => showSuperseded.set(!showSuperseded())}
+                />
+                <Button
+                  size="sm"
+                  label="+ Add Memory"
+                  onPress={openCreateMemory}
+                  testID="topic-memory-add"
+                />
+              </View>
+            </View>
+
+            <If when={visibleMemories().length === 0}>
+              <Text class="text-xs text-muted-foreground">
+                No memory entries yet. Add durable decisions, constraints, or facts here.
+              </Text>
+            </If>
+            <View class="flex flex-col gap-2">
+              <Each of={visibleMemories()} key={(entry) => entry.id}>
+                {(entry) => (
+                  <View class="flex flex-col gap-2 rounded-md border border-border p-3">
+                    <View class="flex-row items-center justify-between gap-2">
+                      <View class="flex-1 flex-row items-center gap-1.5 flex-wrap">
+                        <Text class="text-xs font-semibold text-foreground">{entry().slug}</Text>
+                        <Badge variant="outline" label={formatMemoryKindLabel(entry().kind)} />
+                        <Badge variant="secondary" label={`rev ${entry().revision}`} />
+                        <If when={entry().locked}>
+                          <Badge variant="default" label="Locked" />
+                        </If>
+                        <If when={entry().status === "superseded"}>
+                          <Badge variant="destructive" label="Superseded" />
+                        </If>
+                      </View>
+                      <View class="shrink-0 flex-row items-center gap-1">
+                        <Button variant="ghost" size="xs" label="History" onPress={() => void openHistory(entry())} />
+                        <Button variant="ghost" size="xs" label="Edit" onPress={() => openEditMemory(entry())} />
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          label={entry().locked ? "Unlock" : "Lock"}
+                          onPress={() => void toggleMemoryLock(entry())}
+                        />
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          label={entry().status === "active" ? "Supersede" : "Restore"}
+                          onPress={() => void supersedeOrRestoreMemory(entry())}
+                        />
+                      </View>
+                    </View>
+                    <Text class="text-xs text-foreground">{entry().content}</Text>
+                  </View>
+                )}
+              </Each>
+            </View>
+          </CardContent>
+        </Card>
+
+        {/* Section 3: Scope & Sessions */}
+        <Card>
+          <CardHeader class="pb-3">
+            <CardTitle title="Scope & Sessions" />
+          </CardHeader>
+          <CardContent class="flex flex-col gap-4">
+            <If when={scopeError() !== null}>
+              <UiErrorBanner message={scopeError()} />
+            </If>
+
+            <View class="flex flex-col gap-2">
+              <Text class="text-xs font-medium text-foreground">Bound Projects</Text>
+              <If when={boundProjects().length === 0}>
+                <Text class="text-xs text-muted-foreground">No projects linked yet.</Text>
+              </If>
+              <Each of={boundProjects()} key={(b) => b.projectId}>
+                {(binding) => {
+                  const projTitle = computed(
+                    () =>
+                      allUserProjects().find((p) => p.id === binding().projectId)?.title ??
+                      binding().projectId,
+                  );
+                  return (
+                    <View class="flex-row items-center justify-between rounded-md border border-border px-3 py-1.5">
+                      <View class="flex-row items-center gap-2">
+                        <Text class="text-xs font-medium text-foreground">{projTitle()}</Text>
+                        <If when={binding().isPrimary}>
+                          <Badge variant="secondary" label="Primary" />
+                        </If>
+                      </View>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        label="Unlink"
+                        disabled={scopeBusy()}
+                        onPress={() => void unlinkProject(binding().projectId)}
+                      />
+                    </View>
+                  );
+                }}
+              </Each>
+              <If when={unlinkedProjects().length > 0}>
+                <View class="flex-row items-center gap-2 pt-1">
+                  <CompactSelect
+                    value={linkProjectId()}
+                    onValueChange={({ value }) => linkProjectId.set(value ?? "")}
+                    items={[
+                      { value: "", title: "Select project to link..." },
+                      ...unlinkedProjects().map((p) => ({ value: p.id, title: p.title })),
+                    ]}
+                  />
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    label="Link Project"
+                    disabled={scopeBusy() || !linkProjectId()}
+                    onPress={() => void linkProject()}
+                  />
+                </View>
+              </If>
+            </View>
+
+            <Separator />
+
+            <View class="flex flex-col gap-3">
+              <View class="flex-row items-center justify-between">
+                <View class="flex-1 flex-col gap-0.5 pr-3">
+                  <Text class="text-xs font-medium text-foreground">Lead Enforcement</Text>
+                  <Text class="text-[11px] text-muted-foreground">
+                    {`Current provider gating: ${enforcementBadge().label}`}
+                  </Text>
+                </View>
+                <Switch
+                  checked={liveTopic().strictEnforcement}
+                  disabled={scopeBusy()}
+                  onCheckedChange={({ checked }) =>
+                    void updateTopicSetting({ strictEnforcement: checked })
+                  }
+                />
+              </View>
+
+              <View class="flex-row items-center justify-between">
+                <View class="flex-1 flex-col gap-0.5 pr-3">
+                  <Text class="text-xs font-medium text-foreground">Worker Execution Ceiling</Text>
+                  <Text class="text-[11px] text-muted-foreground">
+                    {effectiveWorkerCeiling() !== liveTopic().workerRuntimeCeiling
+                      ? `Configured: ${formatRuntimeCeilingLabel(liveTopic().workerRuntimeCeiling)} (capped by session ceiling: ${formatRuntimeCeilingLabel(sessionCeiling())}).`
+                      : "Maximum runtime permission granted to delegated Workers."}
+                  </Text>
+                </View>
+                <CompactSelect
+                  value={effectiveWorkerCeiling()}
+                  onValueChange={({ value }) => {
+                    if (value) void updateTopicSetting({ workerRuntimeCeiling: value as RuntimeMode });
+                  }}
+                  items={allowedCeilings().map((mode) => ({
+                    value: mode,
+                    title: formatRuntimeCeilingLabel(mode),
+                  }))}
+                />
+              </View>
+
+              <View class="flex-row items-center justify-between">
+                <View class="flex-1 flex-col gap-0.5 pr-3">
+                  <Text class="text-xs font-medium text-foreground">Automation Paused</Text>
+                  <Text class="text-[11px] text-muted-foreground">
+                    Pause automatic wakeups while keeping manual Lead chat active.
+                  </Text>
+                </View>
+                <Switch
+                  checked={liveTopic().automationPaused}
+                  disabled={scopeBusy()}
+                  onCheckedChange={({ checked }) =>
+                    void updateTopicSetting({ automationPaused: checked })
+                  }
+                />
+              </View>
+
+              <View class="flex-row items-center justify-between">
+                <Text class="text-xs text-muted-foreground">{`Topic Revision: ${liveTopic().revision}`}</Text>
+                <Text class="text-xs text-muted-foreground">
+                  {`Lead Session Epoch: ${leadThreadDetail()?.thread.sessionEpoch ?? 1}`}
+                </Text>
+              </View>
+            </View>
+          </CardContent>
+        </Card>
+      </View>
+
+      {/* Memory Create / Edit Dialog */}
+      <Dialog
+        open={memoryDialogOpen()}
+        onOpenChange={({ open }) => {
+          if (!open && !memBusy()) memoryDialogOpen.set(false);
+        }}
+      >
+        <DialogContent class="max-w-lg p-6 gap-4">
+          <DialogHeader>
+            <DialogTitle text={editingEntry() ? "Edit Memory Entry" : "Add Memory Entry"} />
+            <DialogDescription
+              text={
+                editingEntry()
+                  ? `Updating revision ${editingEntry()!.revision} with optimistic lock.`
+                  : "Create a durable Topic memory entry."
+              }
+            />
+          </DialogHeader>
+          <View class="flex flex-col gap-4">
+            <If when={memError() !== null}>
+              <UiErrorBanner message={memError()} />
+            </If>
+            <Field>
+              <FieldLabel label="Slug" />
+              <Input
+                class="h-9 text-sm"
+                disabled={editingEntry() !== null}
+                placeholder="e.g. sqlite-only-storage"
+                value={memSlug()}
+                onChange={({ value }) => memSlug.set(value)}
+              />
+            </Field>
+            <Field>
+              <FieldLabel label="Kind" />
+              <CompactSelect
+                value={memKind()}
+                onValueChange={({ value }) => {
+                  if (value) memKind.set(value as TopicMemoryKind);
+                }}
+                items={MEMORY_KINDS.map((k) => ({
+                  value: k,
+                  title: formatMemoryKindLabel(k),
+                }))}
+              />
+            </Field>
+            <Field>
+              <FieldLabel label="Content" />
+              <Textarea
+                class="min-h-28 text-sm"
+                placeholder="Markdown content..."
+                value={memContent()}
+                onChange={({ value }) => memContent.set(value)}
+              />
+            </Field>
+            <View class="flex-row items-center justify-between rounded-md border border-border px-3 py-2">
+              <Text class="text-sm text-foreground">Lock entry (prevent Lead edits)</Text>
+              <Switch
+                checked={memLocked()}
+                onCheckedChange={({ checked }) => memLocked.set(checked)}
+              />
+            </View>
+          </View>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              label="Cancel"
+              disabled={memBusy()}
+              onPress={() => memoryDialogOpen.set(false)}
+            />
+            <Button
+              label={memBusy() ? "Saving..." : "Save"}
+              disabled={memBusy()}
+              onPress={() => void saveMemory()}
+            />
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Memory History Dialog */}
+      <Dialog
+        open={historyEntry() !== null}
+        onOpenChange={({ open }) => {
+          if (!open) historyEntry.set(null);
+        }}
+      >
+        <DialogContent class="max-w-xl p-6 gap-4">
+          <DialogHeader>
+            <DialogTitle text={`Revision History · ${historyEntry()?.slug ?? ""}`} />
+            <DialogDescription text="Full revision audit trail for this memory entry." />
+          </DialogHeader>
+          <If when={historyError() !== null}>
+            <UiErrorBanner message={historyError()} />
+          </If>
+          <Scroll class="flex-1" style={{ height: 340 }}>
+            <View class="flex flex-col gap-2 pr-2">
+              <If when={historyLoading()}>
+                <Spinner class="size-4 text-muted-foreground" />
+              </If>
+              <If when={!historyLoading() && historyRecords().length === 0}>
+                <Text class="text-xs text-muted-foreground">No history records found.</Text>
+              </If>
+              <Each of={historyRecords()} key={(rec) => rec.id}>
+                {(rec) => (
+                  <View class="flex flex-col gap-1 rounded-md border border-border p-3">
+                    <View class="flex-row items-center justify-between">
+                      <Text class="text-xs font-semibold text-foreground">
+                        {`rev ${rec().revision} · ${rec().action} · by ${rec().author}`}
+                      </Text>
+                      <Text class="text-[11px] text-muted-foreground">
+                        {`topic rev ${rec().topicRevision}`}
+                      </Text>
+                    </View>
+                    <Text class="text-xs text-foreground">{rec().snapshot.content}</Text>
+                  </View>
+                )}
+              </Each>
+            </View>
+          </Scroll>
+          <DialogFooter>
+            <Button variant="outline" label="Close" onPress={() => historyEntry.set(null)} />
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </Scroll>
+  );
+}

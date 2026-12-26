@@ -79,6 +79,10 @@ import { selectionForModelSwitch } from "./modelPickerOptions";
 import { ModelPicker } from "./ModelPicker";
 import { UiIcon, UiIconButton } from "./icons";
 import {
+  formatRuntimeCeilingLabel,
+  narrowRuntimeModeToCeiling,
+} from "./topicUiLogic";
+import {
   RUNTIME_MODES,
   currentEffortValue,
   decodeModelValue,
@@ -1096,6 +1100,37 @@ export function ChatComposer(props: ChatComposerProps) {
   const runtimeValue = computed<RuntimeMode>(
     () => activeThread()?.runtimeMode ?? "approval-required",
   );
+  const activeTopicInfo = computed(() => {
+    const envId = props.registry.activeEnvironmentId();
+    const tid = targetThreadId();
+    if (envId === null || tid === null) return null;
+    const topic = store()?.getTopicByLeadThreadId(tid) ?? null;
+    if (topic === null) return null;
+    return { environmentId: envId, topic };
+  });
+  const effectiveTopicWorkerCeiling = computed<RuntimeMode | null>(() => {
+    const info = activeTopicInfo();
+    if (!info) return null;
+    return narrowRuntimeModeToCeiling(info.topic.workerRuntimeCeiling, runtimeCeiling());
+  });
+  const topicCeilingBusy = signal(false);
+  const updateTopicWorkerCeiling = async (mode: RuntimeMode) => {
+    const info = activeTopicInfo();
+    if (!info || topicCeilingBusy()) return;
+    topicCeilingBusy.set(true);
+    try {
+      await dispatchChecked(props.registry, info.environmentId, {
+        type: "topicUpdate",
+        topicId: info.topic.id,
+        expectedRevision: info.topic.revision,
+        workerRuntimeCeiling: mode,
+      });
+    } catch (err) {
+      toast.error(describeError(err));
+    } finally {
+      topicCeilingBusy.set(false);
+    }
+  };
   const allowedRuntimeModes = computed<RuntimeMode[]>(() => {
     const ceiling = runtimeCeiling();
     return RUNTIME_MODES.filter((mode) => runtimeModeAllowed(mode, ceiling));
@@ -5876,6 +5911,38 @@ export function ChatComposer(props: ChatComposerProps) {
               );
             }}
           </Each>
+
+          <If when={activeTopicInfo()}>
+            {(info) => (
+              <View
+                testID="composer-topic-worker-ceiling"
+                class="mt-1.5 flex-row flex-wrap items-center justify-between gap-1.5 rounded-md border border-border/60 bg-muted/35 px-2 py-1"
+              >
+                <View class="flex-row items-center gap-1.5 min-w-0">
+                  <Text class="text-[11px] font-medium text-muted-foreground">
+                    Worker ceiling
+                  </Text>
+                  <If when={effectiveTopicWorkerCeiling() !== info().topic.workerRuntimeCeiling}>
+                    <Text class="text-[10px] text-amber-600 dark:text-amber-400">
+                      (capped by session)
+                    </Text>
+                  </If>
+                </View>
+                <CompactSelect
+                  value={effectiveTopicWorkerCeiling() ?? info().topic.workerRuntimeCeiling}
+                  disabled={topicCeilingBusy()}
+                  size="xs"
+                  onValueChange={({ value }) => {
+                    if (value) void updateTopicWorkerCeiling(value as RuntimeMode);
+                  }}
+                  items={allowedRuntimeModes().map((mode) => ({
+                    value: mode,
+                    title: formatRuntimeCeilingLabel(mode),
+                  }))}
+                />
+              </View>
+            )}
+          </If>
 
           <View class="mt-2 flex-row items-center gap-1.5">
             <Tooltip
