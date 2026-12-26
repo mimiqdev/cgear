@@ -952,6 +952,13 @@ impl ProviderAdapter for PiProviderAdapter {
             input.runtime_policy.runtime_mode,
         );
         if is_lead {
+            if !launch
+                .args
+                .iter()
+                .any(|a| a == "--no-extensions" || a == "-ne")
+            {
+                launch.args.insert(2, "--no-extensions".to_owned());
+            }
             launch.env.insert(
                 CGEAR_LEAD_MODE_ENV.to_owned(),
                 CGEAR_LEAD_MODE_COORDINATOR_READ_ONLY.to_owned(),

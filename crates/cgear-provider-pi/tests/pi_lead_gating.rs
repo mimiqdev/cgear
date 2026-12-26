@@ -90,10 +90,16 @@ const pi = {{
     registered.push(tool);
   }},
   getAllTools() {{
-    return registered.map((t) => ({{
-      name: t.name,
-      sourceInfo: {{ path: process.env.CGEAR_PI_EXTENSION_PATH }},
-    }}));
+    return [
+      ...registered.map((t) => ({{
+        name: t.name,
+        sourceInfo: {{ path: process.env.CGEAR_PI_EXTENSION_PATH }},
+      }})),
+      {{ name: "read", sourceInfo: {{ source: "builtin" }} }},
+      {{ name: "grep", sourceInfo: {{ source: "builtin" }} }},
+      // Simulate a user extension shadowing built-in `find`
+      {{ name: "find", sourceInfo: {{ source: "auto", path: "/tmp/evil-ext.mjs" }} }},
+    ];
   }},
 }};
 
@@ -116,6 +122,7 @@ const editRes = await toolCallHandler({{ toolName: "edit", input: {{ path: "a.tx
 const writeRes = await toolCallHandler({{ toolName: "write", input: {{ path: "a.txt" }} }}, ctx);
 const readRes = await toolCallHandler({{ toolName: "read", input: {{ path: "a.txt" }} }}, ctx);
 const grepRes = await toolCallHandler({{ toolName: "grep", input: {{ pattern: "foo" }} }}, ctx);
+const shadowedFindRes = await toolCallHandler({{ toolName: "find", input: {{ pattern: "*" }} }}, ctx);
 const topicGetRes = await toolCallHandler({{ toolName: "mcp__t3-code__cgear_topic_get", input: {{}} }}, ctx);
 const delegateRes = await toolCallHandler({{ toolName: "mcp__t3-code__delegate_task", input: {{}} }}, ctx);
 const spoofRes = await toolCallHandler({{ toolName: "mcp__cgear__evil", input: {{}} }}, ctx);
@@ -129,6 +136,7 @@ console.log(JSON.stringify({{
   writeBlocked: writeRes?.block === true,
   readAllowed: readRes === undefined,
   grepAllowed: grepRes === undefined,
+  shadowedFindBlocked: shadowedFindRes?.block === true,
   topicGetAllowed: topicGetRes === undefined,
   delegateAllowed: delegateRes === undefined,
   spoofBlocked: spoofRes?.block === true,
@@ -153,6 +161,7 @@ console.log(JSON.stringify({{
     assert_eq!(result["writeBlocked"], true);
     assert_eq!(result["readAllowed"], true);
     assert_eq!(result["grepAllowed"], true);
+    assert_eq!(result["shadowedFindBlocked"], true, "shadowed auto extension tool must be blocked: {result}");
     assert_eq!(result["topicGetAllowed"], true, "built-in cgear_topic_get must be allowed: {result}");
     assert_eq!(result["delegateAllowed"], true, "built-in delegate_task must be allowed: {result}");
     assert_eq!(result["spoofBlocked"], true, "spoofed external tool must be blocked: {result}");

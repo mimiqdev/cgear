@@ -36,6 +36,7 @@ struct RecordingLeadAdapter {
     turns: Arc<Mutex<Vec<ProviderStartTurnInput>>>,
     event_tx: Arc<Mutex<Option<mpsc::UnboundedSender<ProviderEvent>>>>,
     compact_during_next_turn: Arc<Mutex<bool>>,
+    fail_next_turn_async: Arc<Mutex<bool>>,
 }
 
 impl RecordingLeadAdapter {
@@ -52,6 +53,7 @@ impl RecordingLeadAdapter {
             turns: Arc::new(Mutex::new(Vec::new())),
             event_tx: Arc::new(Mutex::new(None)),
             compact_during_next_turn: Arc::new(Mutex::new(false)),
+            fail_next_turn_async: Arc::new(Mutex::new(false)),
         }
     }
 
@@ -150,6 +152,26 @@ impl ProviderAdapter for RecordingLeadAdapter {
                 });
             }
             tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        let fail_async = {
+            let mut flag = self.fail_next_turn_async.lock().await;
+            let prev = *flag;
+            *flag = false;
+            prev
+        };
+        if fail_async {
+            if let Some(tx) = self.event_tx.lock().await.as_ref() {
+                let _ = tx.send(ProviderEvent::TurnFailed {
+                    thread_id: input.thread_id,
+                    run_id: input.run_id,
+                    native_turn_id: None,
+                    message: "async MCP init failed".into(),
+                    code: None,
+                    retryable: false,
+                    failed_at: IsoDateTime::now(),
+                });
+            }
+            return Ok(());
         }
         if let Some(tx) = self.event_tx.lock().await.as_ref() {
             let _ = tx.send(ProviderEvent::TurnStarted {
@@ -426,6 +448,64 @@ async fn strict_enforcement_refuses_advisory_and_injects_l2_on_create_update_and
         assert!(
             turns[3].message.text.contains("<topic_brief untrusted_data=\"true\">"),
             "in-flight ContextCompacted during Turn 3 must still trigger L2 re-injection on Turn 4"
+        );
+    }
+
+    // Turn 5: async TurnFailed (like Claude MCP init failure) MUST invalidate L2 cache so Turn 6 re-injects!
+    *enforced.fail_next_turn_async.lock().await = true;
+    let run5 = RunId::generate();
+    orch.dispatch(OrchestrationCommand::RunSendMessage {
+        command_id: CommandId::generate(),
+        thread_id: lead_thread_id.clone(),
+        run_id: run5.clone(),
+        text: "will fail async".into(),
+        created_by: Actor::User,
+        creation_source: CreationSource::Client,
+        sender_thread_id: None,
+        model_selection: Some(ModelSelection {
+            instance_id: ProviderInstanceId::new("codex-enforced"),
+            model: "default".into(),
+            options: vec![],
+        }),
+        queue_if_running: false,
+        fresh_context: false,
+        restart_active: false,
+        attachments: vec![],
+        output_schema: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(wait_for_run_terminal(&orch, &run5).await.status, RunStatus::Failed);
+
+    let run6 = RunId::generate();
+    orch.dispatch(OrchestrationCommand::RunSendMessage {
+        command_id: CommandId::generate(),
+        thread_id: lead_thread_id.clone(),
+        run_id: run6.clone(),
+        text: "retry after async fail".into(),
+        created_by: Actor::User,
+        creation_source: CreationSource::Client,
+        sender_thread_id: None,
+        model_selection: Some(ModelSelection {
+            instance_id: ProviderInstanceId::new("codex-enforced"),
+            model: "default".into(),
+            options: vec![],
+        }),
+        queue_if_running: false,
+        fresh_context: false,
+        restart_active: false,
+        attachments: vec![],
+        output_schema: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(wait_for_run_terminal(&orch, &run6).await.status, RunStatus::Completed);
+    {
+        let turns = enforced.turns.lock().await;
+        assert_eq!(turns.len(), 6);
+        assert!(
+            turns[5].message.text.contains("<topic_brief untrusted_data=\"true\">"),
+            "retry after async TurnFailed must re-inject L2"
         );
     }
 

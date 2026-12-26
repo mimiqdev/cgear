@@ -75,7 +75,9 @@ rl.on("line", (line) => {
   } else if (req.method === "mcpServerStatus/list") {
     const data = mode === "active-external-mcp"
       ? [{ name: "example", tools: { review_probe: {} }, serverInfo: { name: "ex" }, runtimeStatus: "connected" }]
-      : [{ name: "cgear", tools: { cgear_topic_get: {} } }, { name: "example", tools: {}, serverInfo: null }];
+      : mode === "errored-external-mcp"
+      ? [{ name: "example", tools: {}, serverInfo: null, toolsError: "temporarily unreachable" }]
+      : [{ name: "cgear", tools: { cgear_topic_get: {} } }, { name: "example", tools: {}, serverInfo: null, toolsError: null, runtimeStatus: null }];
     process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { data, nextCursor: null } }) + "\n");
   } else if (req.method === "thread/start") {
     const sb = mode === "bad-thread-sandbox"
@@ -126,7 +128,7 @@ rl.on("line", (line) => {
     fs::create_dir_all(&codex_home).unwrap();
     fs::write(
         codex_home.join("config.toml"),
-        "[mcp_servers.example]\nurl = \"http://127.0.0.1:1/mcp\"\n",
+        "[mcp_servers.example] # trailing comment\nurl = \"http://127.0.0.1:1/mcp\"\n",
     )
     .unwrap();
 
@@ -318,7 +320,7 @@ rl.on("line", (line) => {
         .open_session(
             ProviderOpenSessionInput {
                 session_id: SessionId::generate(),
-                thread_id,
+                thread_id: thread_id.clone(),
                 model_selection: ModelSelection {
                     instance_id: ProviderInstanceId::new("codex-lead"),
                     model: "default".into(),
@@ -334,4 +336,29 @@ rl.on("line", (line) => {
         .await
         .expect_err("must reject active external MCP server");
     assert!(err_ext.to_string().contains("MCP isolation violation"), "unexpected error: {err_ext}");
+
+    // 6. External MCP with toolsError (delayed startup / unreachable) is also rejected fail-closed
+    let mut policy_err_mcp = lead_policy(dir.path());
+    policy_err_mcp.env.insert("FAKE_CODEX_MODE".into(), "errored-external-mcp".into());
+    let (tx6, _rx6) = mpsc::unbounded_channel();
+    let err_mcp = adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: SessionId::generate(),
+                thread_id,
+                model_selection: ModelSelection {
+                    instance_id: ProviderInstanceId::new("codex-lead"),
+                    model: "default".into(),
+                    options: vec![],
+                },
+                runtime_policy: policy_err_mcp,
+                native_thread_id: None,
+                extra_mcp_servers: vec![],
+                developer_instructions: None,
+            },
+            tx6,
+        )
+        .await
+        .expect_err("must reject errored external MCP server");
+    assert!(err_mcp.to_string().contains("MCP isolation violation"), "unexpected error: {err_mcp}");
 }

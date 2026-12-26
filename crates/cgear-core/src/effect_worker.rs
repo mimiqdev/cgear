@@ -1953,6 +1953,17 @@ impl ProviderEventIngestor {
                     }
                 }
 
+                if failed_retry_candidate.is_some() {
+                    let mut map = sessions.lock().await;
+                    if let Some(active) = map.get_mut(&thread_id)
+                        && active.session_id == session_id
+                    {
+                        // A failed turn (e.g., Claude async CLI/MCP init failure) may never
+                        // have delivered the L2 snapshot; force re-injection on the next turn.
+                        active.last_injected_topic_revision = None;
+                    }
+                }
+
                 if let Some((failed_thread_id, failed_run_id, message, code)) =
                     failed_retry_candidate
                 {

@@ -498,11 +498,23 @@ export default async function cgearMcpExtension(pi) {
 
   const isReadOnlyMcpTool = (name) => isExtensionToolInSet(name, readOnlyMcpTools);
   const isCgearMcpTool = (name) => isExtensionToolInSet(name, cgearMcpTools);
+  const isBuiltinReadOnlyTool = (name) => {
+    if (!READ_ONLY_TOOLS.has(name)) return false;
+    if (typeof pi.getAllTools !== "function") return false;
+    const matches = pi.getAllTools().filter((tool) => tool.name === name);
+    if (matches.length === 0) return true;
+    return matches.every(
+      (tool) =>
+        !tool.sourceInfo ||
+        tool.sourceInfo.source === "builtin" ||
+        (tool.sourceInfo.source === undefined && typeof tool.sourceInfo.path !== "string"),
+    );
+  };
 
   pi.on("tool_call", async (event, ctx) => {
     const { toolName, input } = event;
     if (env(LEAD_MODE_ENV) === "coordinator-read-only") {
-      if (READ_ONLY_TOOLS.has(toolName) || isCgearMcpTool(toolName)) return;
+      if (isBuiltinReadOnlyTool(toolName) || isCgearMcpTool(toolName)) return;
       return {
         block: true,
         reason: `${toolName} is blocked: Topic Lead is restricted to read-only coordination mode.`,

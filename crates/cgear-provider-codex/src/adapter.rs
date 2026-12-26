@@ -39,8 +39,9 @@ use crate::revert::{
     revert_codex_thread_from_known_turns,
 };
 use crate::rpc::{
-    CodexRpcConnection, CodexRpcIncoming, CodexRpcSpawnOptions, DEFAULT_INITIALIZE_TIMEOUT,
-    DEFAULT_REQUEST_TIMEOUT, build_extra_mcp_config_args, build_mcp_config_args,
+    CodexRpcConnection, CodexRpcError, CodexRpcIncoming, CodexRpcSpawnOptions,
+    DEFAULT_INITIALIZE_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, build_extra_mcp_config_args,
+    build_mcp_config_args,
 };
 use crate::status::probe_status;
 
@@ -266,13 +267,18 @@ impl CodexAdapterConfig {
     }
 }
 
-/// Maps c-gear's `RuntimeMode` to Codex's native `approvalPolicy`, `sandbox`, and `sandboxPolicy`.
-fn is_missing_codex_rollout_error(message: &str) -> bool {
+/// Matches Codex's confirmed missing-rollout JSON-RPC error (`-32600`).
+fn is_missing_codex_rollout_error(err: &CodexRpcError) -> bool {
+    let CodexRpcError::Remote { code, message, .. } = err else {
+        return false;
+    };
+    if *code != -32600 {
+        return false;
+    }
     let lower = message.to_ascii_lowercase();
     lower.contains("no rollout found")
         || lower.contains("thread not found")
         || lower.contains("unknown thread")
-        || lower.contains("not found for thread")
 }
 
 /// Collects `-c mcp_servers.<name>.enabled=false` overrides for all non-`cgear` MCP servers
@@ -308,7 +314,32 @@ fn build_codex_disable_native_mcp_args(
             continue;
         };
         for line in raw.lines() {
-            let trimmed = line.trim();
+            // Strip inline `#` comments outside double quotes before parsing `[mcp_servers.<name>]`.
+            let mut stripped = String::with_capacity(line.len());
+            let mut in_quotes = false;
+            let mut escaped = false;
+            for ch in line.chars() {
+                if escaped {
+                    stripped.push(ch);
+                    escaped = false;
+                    continue;
+                }
+                if ch == '\\' && in_quotes {
+                    stripped.push(ch);
+                    escaped = true;
+                    continue;
+                }
+                if ch == '"' {
+                    in_quotes = !in_quotes;
+                    stripped.push(ch);
+                    continue;
+                }
+                if ch == '#' && !in_quotes {
+                    break;
+                }
+                stripped.push(ch);
+            }
+            let trimmed = stripped.trim();
             let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
                 continue;
             };
@@ -348,10 +379,13 @@ fn build_codex_disable_native_mcp_args(
     args
 }
 
-/// Verifies `mcpServerStatus/list` in Lead mode exposes no active non-`cgear` MCP servers.
+/// Verifies `mcpServerStatus/list` in Lead mode exposes no enabled/connecting/errored non-`cgear` MCP servers.
 fn verify_codex_lead_mcp_servers(status_response: &Value) -> Result<(), String> {
     let Some(data) = status_response.get("data").and_then(Value::as_array) else {
-        return Ok(());
+        return Err(
+            "Codex Lead MCP isolation violation: mcpServerStatus/list response missing `data` array"
+                .to_owned(),
+        );
     };
     for server in data {
         let name = server.get("name").and_then(Value::as_str).unwrap_or("");
@@ -362,16 +396,12 @@ fn verify_codex_lead_mcp_servers(status_response: &Value) -> Result<(), String> 
             .get("tools")
             .and_then(Value::as_object)
             .is_some_and(|m| !m.is_empty());
-        let has_server_info = server
-            .get("serverInfo")
-            .is_some_and(|v| !v.is_null());
-        let is_connected = server
-            .get("runtimeStatus")
-            .and_then(Value::as_str)
-            .is_some_and(|s| s.eq_ignore_ascii_case("connected") || s.eq_ignore_ascii_case("ready"));
-        if has_tools || has_server_info || is_connected {
+        let has_server_info = server.get("serverInfo").is_some_and(|v| !v.is_null());
+        let has_tools_error = server.get("toolsError").is_some_and(|v| !v.is_null());
+        let has_runtime_status = server.get("runtimeStatus").is_some_and(|v| !v.is_null());
+        if has_tools || has_server_info || has_tools_error || has_runtime_status {
             return Err(format!(
-                "Codex Lead MCP isolation violation: unexpected external MCP server `{name}` is active"
+                "Codex Lead MCP isolation violation: unexpected external MCP server `{name}` is enabled or active"
             ));
         }
     }
@@ -1063,30 +1093,39 @@ impl ProviderAdapter for CodexProviderAdapter {
         }
 
         if is_lead {
-            match conn
-                .request_with_timeout(
-                    "mcpServerStatus/list",
-                    json!({}),
-                    self.config.request_timeout,
-                )
-                .await
-            {
-                Ok(status_resp) => {
-                    if let Err(msg) = verify_codex_lead_mcp_servers(&status_resp) {
-                        conn.terminate().await;
-                        return Err(ProviderAdapterError::SessionOpenFailed(msg));
-                    }
+            let mut cursor: Option<String> = None;
+            loop {
+                let mut req_params = Map::new();
+                if let Some(c) = cursor.take() {
+                    req_params.insert("cursor".to_owned(), json!(c));
                 }
-                Err(err) => {
-                    // If the fake/older server does not implement mcpServerStatus/list (-32601),
-                    // continue; any other error fails closed.
-                    let msg = err.to_string();
-                    if !msg.contains("-32601") && !msg.to_ascii_lowercase().contains("method not found") {
+                let status_resp = match conn
+                    .request_with_timeout(
+                        "mcpServerStatus/list",
+                        Value::Object(req_params),
+                        self.config.request_timeout,
+                    )
+                    .await
+                {
+                    Ok(resp) => resp,
+                    Err(err) => {
                         conn.terminate().await;
                         return Err(ProviderAdapterError::SessionOpenFailed(format!(
-                            "Codex Lead mcpServerStatus/list check failed: {msg}"
+                            "Codex Lead mcpServerStatus/list check failed: {err}"
                         )));
                     }
+                };
+                if let Err(msg) = verify_codex_lead_mcp_servers(&status_resp) {
+                    conn.terminate().await;
+                    return Err(ProviderAdapterError::SessionOpenFailed(msg));
+                }
+                match status_resp
+                    .get("nextCursor")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(next) => cursor = Some(next.to_owned()),
+                    None => break,
                 }
             }
         }
@@ -1130,7 +1169,7 @@ impl ProviderAdapter for CodexProviderAdapter {
                 .await
             {
                 Ok(resp) => (Ok(resp), SessionOpenDisposition::Resumed),
-                Err(err) if is_missing_codex_rollout_error(&err.to_string()) => {
+                Err(err) if is_missing_codex_rollout_error(&err) => {
                     tracing::warn!(
                         thread_id = %input.thread_id,
                         stale_native_thread_id = existing_id,
@@ -1743,6 +1782,18 @@ async fn handle_notification(handle: &CodexSessionHandle, method: &str, params: 
                 }
             };
             let _ = handle.events.send(event);
+        }
+        "thread/settings/updated" => {
+            let is_lead = handle.state.lock().await.lead_gating
+                == Some(LeadGatingPolicy::CoordinatorReadOnly);
+            if is_lead
+                && let Err(msg) = verify_codex_lead_turn_policy(params)
+            {
+                handle.conn.terminate().await;
+                handle
+                    .settle_active_turn(Some((msg, None)), false, None, true)
+                    .await;
+            }
         }
         "item/completed" => {
             let Some(item) = params.get("item") else {
