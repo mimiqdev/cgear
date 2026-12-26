@@ -200,6 +200,15 @@ impl OrchestratorMcpService {
                         "Cannot move a scheduled task to a different project.",
                     ));
                 }
+                if let Some(ref tid) = existing.thread_id
+                    && let Some(target) = ProjectionStore::get_thread_shell(conn, tid)
+                        .map_err(|e| McpToolError::internal(e.to_string()))?
+                    && !self.is_thread_visible_to_caller(conn, &current_thread, &target)?
+                {
+                    return Err(McpToolError::forbidden(
+                        "Scheduled task target thread is not accessible to this caller.",
+                    ));
+                }
                 if let Some(prompt) = prompt_patch {
                     if prompt.trim().is_empty() {
                         return Err(McpToolError::invalid("Argument `prompt` must not be empty."));
@@ -405,11 +414,24 @@ impl OrchestratorMcpService {
                 .db()
                 .lock()
                 .map_err(|_| McpToolError::internal("database lock poisoned"))?;
-            SettingsStore::list_scheduled_tasks(db.connection())
+            let conn = db.connection();
+            let mut visible = Vec::new();
+            for task in SettingsStore::list_scheduled_tasks(conn)
                 .map_err(|e| McpToolError::internal(e.to_string()))?
-                .into_iter()
-                .filter(|task| task.project_id == parent.project_id)
-                .collect()
+            {
+                if task.project_id != parent.project_id {
+                    continue;
+                }
+                if let Some(ref tid) = task.thread_id
+                    && let Some(target) = ProjectionStore::get_thread_shell(conn, tid)
+                        .map_err(|e| McpToolError::internal(e.to_string()))?
+                    && !self.is_thread_visible_to_caller(conn, &parent, &target)?
+                {
+                    continue;
+                }
+                visible.push(task);
+            }
+            visible
         };
         Ok(json!({
             "projectId": parent.project_id,

@@ -110,6 +110,17 @@ async fn create_topic(
     (tid, lead_tid, scratch_pid)
 }
 
+fn seed_auth_session(orch: &Orchestrator, session_id: &str) {
+    let db = orch.db().lock().unwrap();
+    db.connection()
+        .execute(
+            "INSERT OR IGNORE INTO auth_sessions (session_id, token_hash, device_label, scopes_json, max_runtime_mode, issued_at, expires_at, revoked_at)
+             VALUES (?1, ?2, 'test', '[\"orchestration:read\",\"orchestration:operate\"]', 'full-access', '2026-01-01T00:00:00Z', '2099-01-01T00:00:00Z', NULL)",
+            rusqlite::params![session_id, format!("hash_{session_id}")],
+        )
+        .unwrap();
+}
+
 async fn send_human_turn(
     orch: &Orchestrator,
     thread_id: &ThreadId,
@@ -117,6 +128,9 @@ async fn send_human_turn(
     ceiling: RuntimeMode,
     session_id: Option<&str>,
 ) -> RunId {
+    if let Some(sid) = session_id {
+        seed_auth_session(orch, sid);
+    }
     let run_id = RunId::generate();
     let receipt = orch
         .dispatch_with_session(
@@ -471,6 +485,35 @@ async fn delegation_grant_prevents_escalation_on_auto_wake_steer_and_revocation(
         Some("sess_high"),
     )
     .await;
+
+    // Low-privilege session attempting to submit DelegatedTaskCreate referencing a high-privilege parent_run_id is REJECTED (P0-5).
+    let low_borrow = orch
+        .dispatch_with_session(
+            OrchestrationCommand::DelegatedTaskCreate {
+                command_id: CommandId::generate(),
+                task_id: DelegatedTaskId::generate(),
+                parent_thread_id: lead_tid.clone(),
+                parent_run_id: high_lead_run.clone(),
+                child_thread_id: ThreadId::generate(),
+                child_run_id: RunId::generate(),
+                title: "Borrowed grant".to_owned(),
+                task: "should fail".to_owned(),
+                role: None,
+                model_selection: test_model(),
+                runtime_mode: RuntimeMode::ApprovalRequired,
+                interaction_mode: InteractionMode::Default,
+                client_request_id: None,
+                isolation: None,
+                wake_policy: DelegatedWakePolicy::OnComplete,
+                target_project_id: None,
+                target_thread_id: None,
+            },
+            RuntimeMode::ApprovalRequired,
+            Some("sess_low".to_owned()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(low_borrow.status, CommandReceiptStatus::Rejected);
 
     // Low worker completes while high_lead_run is active -> must NOT steer into high_lead_run!
     orch.ingest_provider_event(ProviderEvent::TurnSettled {

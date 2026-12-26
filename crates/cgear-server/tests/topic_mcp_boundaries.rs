@@ -150,6 +150,18 @@ async fn topic_mcp_bidirectional_boundaries_worker_restrictions_and_inline_secre
         CommandReceiptStatus::Accepted
     );
 
+    // Seed active auth_session for sess_human_1 (fail-closed revocation check).
+    {
+        let db = orch.db().lock().unwrap();
+        db.connection()
+            .execute(
+                "INSERT INTO auth_sessions (session_id, token_hash, device_label, scopes_json, max_runtime_mode, issued_at, expires_at, revoked_at)
+                 VALUES ('sess_human_1', 'hash_sess_human_1', 'test', '[\"orchestration:read\",\"orchestration:operate\"]', 'full-access', '2026-01-01T00:00:00Z', '2099-01-01T00:00:00Z', NULL)",
+                [],
+            )
+            .unwrap();
+    }
+
     // Start human turn on Lead so Lead has a DelegationGrant.
     let lead_run = RunId::generate();
     assert_eq!(
@@ -352,6 +364,33 @@ async fn topic_mcp_bidirectional_boundaries_worker_restrictions_and_inline_secre
     )
     .await;
     assert!(is_mcp_tool_error(&worker_schedule), "Topic Worker schedule_task must be blocked");
+
+    let (_, worker_fork) = mcp_call(
+        &app,
+        &worker_token,
+        "cgear_thread_fork",
+        json!({ "title": "escape fork" }),
+    )
+    .await;
+    assert!(is_mcp_tool_error(&worker_fork), "Topic Worker cgear_thread_fork must be blocked");
+
+    let (_, lead_remote_delegate) = mcp_call(
+        &app,
+        &lead_token,
+        "delegate_task",
+        json!({ "task": "remote bypass", "environmentId": "env_remote_1" }),
+    )
+    .await;
+    assert!(is_mcp_tool_error(&lead_remote_delegate), "Topic Lead remote delegation must be blocked in PR-2A");
+
+    let (_, lead_restart_ext) = mcp_call(
+        &app,
+        &lead_token,
+        "cgear_thread_send",
+        json!({ "threadId": external_tid, "text": "hijack", "mode": "restart" }),
+    )
+    .await;
+    assert!(is_mcp_tool_error(&lead_restart_ext), "Topic Lead must not send/restart unrelated regular threads");
 
     // Lead cgear_thread_send(mode="auto") to running Topic Worker must be rejected (only mode="steer" allowed).
     let (_, lead_auto_running) = mcp_call(

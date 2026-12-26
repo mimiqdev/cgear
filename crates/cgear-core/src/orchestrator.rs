@@ -1107,7 +1107,21 @@ impl Orchestrator {
             }
         };
 
-        let prepared_workspace_for_cleanup = prepared_workspace.clone();
+        let prepared_workspace_for_cleanup = prepared_workspace
+            .as_ref()
+            .filter(|ws| ws.mode == WorkspaceMode::Worktree)
+            .cloned();
+        let existed_before_prepare = prepared_workspace_for_cleanup.as_ref().is_some_and(|ws| {
+            self.with_read_connection(|conn| {
+                let count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM threads WHERE json_extract(workspace_json, '$.rootPath') = ?1",
+                    [ws.root_path.as_str()],
+                    |row| row.get(0),
+                )?;
+                Ok(count > 0)
+            })
+            .unwrap_or(true)
+        });
         let prepared = prepared_workspace.is_some() && fencing_origin.is_none();
         let mut setup_owner = None;
         let settlement_owner = match &command {
@@ -1215,11 +1229,24 @@ impl Orchestrator {
         // never stall unrelated threads.
         drop(_guard);
         if outcome.receipt.status == CommandReceiptStatus::Rejected
+            && !existed_before_prepare
             && let Some(ws) = prepared_workspace_for_cleanup
             && ws.mode == WorkspaceMode::Worktree
             && let Some(backend) = self.workspace_backend()
         {
-            if let Err(err) = backend.remove_worktree(&ws).await {
+            let still_referenced = self
+                .with_read_connection(|conn| {
+                    let count: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM threads WHERE json_extract(workspace_json, '$.rootPath') = ?1",
+                        [ws.root_path.as_str()],
+                        |row| row.get(0),
+                    )?;
+                    Ok(count > 0)
+                })
+                .unwrap_or(true);
+            if !still_referenced
+                && let Err(err) = backend.remove_worktree(&ws).await
+            {
                 tracing::warn!(worktree = %ws.root_path, error = %err, "failed to clean up rejected worktree");
             }
         }
@@ -8182,17 +8209,29 @@ fn build_command(
                     error: format!("run {target_run_id} not found"),
                 });
             };
-            if run.thread_id != thread_id || !run.status.is_active() {
+            if run.thread_id != thread_id
+                || thread.active_run_id.as_ref() != Some(&target_run_id)
+                || run.status != RunStatus::Running
+            {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
                     aggregate_id: thread_id.to_string(),
                     command_type,
-                    error: format!("run {target_run_id} is not active"),
+                    error: format!("run {target_run_id} is not the currently running active run"),
                 });
             }
-            // Prevent cross-privilege or cross-session Steer into a running Topic Lead
-            // regardless of client-declared `created_by`.
-            if let Some(topic) = ProjectionStore::get_topic_by_lead_thread_id(tx, &thread_id)? {
+            // Prevent cross-privilege, cross-session, or revoked Steer into a running Topic Lead
+            // or Topic Worker regardless of client-declared `created_by`.
+            let steer_topic = if let Some(topic) =
+                ProjectionStore::get_topic_by_lead_thread_id(tx, &thread_id)?
+            {
+                Some(topic)
+            } else if let Some(ref pid) = thread.lineage.parent_thread_id {
+                ProjectionStore::get_topic_by_lead_thread_id(tx, pid)?
+            } else {
+                None
+            };
+            if let Some(topic) = steer_topic {
                 let caller_ceiling = narrow_runtime_mode(max_mode, topic.worker_runtime_ceiling);
                 let grant_matches = run.delegation_grant.as_ref().is_some_and(|grant| {
                     grant.runtime_ceiling == caller_ceiling
@@ -8207,7 +8246,7 @@ fn build_command(
                         aggregate_kind: AggregateKind::Thread,
                         aggregate_id: thread_id.to_string(),
                         command_type,
-                        error: "cannot steer running Topic Lead from a different permission ceiling or session; queue the message instead".to_owned(),
+                        error: "cannot steer running Topic session from a different permission ceiling or session; queue the message instead".to_owned(),
                     });
                 }
             }
@@ -9306,18 +9345,34 @@ fn build_command(
                     error: format!("no user message item found for queued run {run_id}"),
                 });
             };
-            if let Some(topic) = ProjectionStore::get_topic_by_lead_thread_id(tx, &thread_id)?
-                && let Some(ref grant) = run.delegation_grant
+            let edit_topic = if let Some(topic) =
+                ProjectionStore::get_topic_by_lead_thread_id(tx, &thread_id)?
             {
+                Some(topic)
+            } else if let Some(ref pid) = thread.lineage.parent_thread_id {
+                ProjectionStore::get_topic_by_lead_thread_id(tx, pid)?
+            } else {
+                None
+            };
+            if let Some(topic) = edit_topic {
                 let caller_ceiling = narrow_runtime_mode(max_mode, topic.worker_runtime_ceiling);
-                if grant.runtime_ceiling.is_above(caller_ceiling)
-                    || grant.granted_by_session_id.as_deref() != caller_session_id
-                {
+                if let Some(ref grant) = run.delegation_grant {
+                    if grant.runtime_ceiling.is_above(caller_ceiling)
+                        || grant.granted_by_session_id.as_deref() != caller_session_id
+                    {
+                        return Ok(CommandDecision::Reject {
+                            aggregate_kind: AggregateKind::Thread,
+                            aggregate_id: thread_id.to_string(),
+                            command_type,
+                            error: "cannot edit a queued Topic message owned by a higher-privilege or different session".to_owned(),
+                        });
+                    }
+                } else if run.runtime_mode.is_above(caller_ceiling) {
                     return Ok(CommandDecision::Reject {
                         aggregate_kind: AggregateKind::Thread,
                         aggregate_id: thread_id.to_string(),
                         command_type,
-                        error: "cannot edit a queued Topic Lead message owned by a higher-privilege or different session".to_owned(),
+                        error: "cannot edit a queued Topic Worker message whose runtime mode exceeds caller ceiling".to_owned(),
                     });
                 }
             }
@@ -10152,6 +10207,17 @@ fn build_command(
                         error: "Topic Lead run has no active delegation grant".to_owned(),
                     });
                 };
+                if let Some(caller_sid) = caller_session_id
+                    && (grant.granted_by_session_id.as_deref() != Some(caller_sid)
+                        || grant.runtime_ceiling.is_above(max_mode))
+                {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: parent_thread_id.to_string(),
+                        command_type,
+                        error: "caller session does not match parent run delegation grant".to_owned(),
+                    });
+                }
                 if let Some(ref sid) = grant.granted_by_session_id
                     && is_session_revoked_in_tx(tx, session_active_check, sid)?
                 {
@@ -10215,6 +10281,19 @@ fn build_command(
                         aggregate_id: parent_thread_id.to_string(),
                         command_type,
                         error: err,
+                    });
+                }
+                if let Some(ref req_pid) = target_project_id
+                    && req_pid != &existing_child.project_id
+                {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: parent_thread_id.to_string(),
+                        command_type,
+                        error: format!(
+                            "targetProjectId {req_pid} conflicts with target worker thread {existing_child_id} project {}",
+                            existing_child.project_id
+                        ),
                     });
                 }
                 if let Some(ref topic) = topic_for_lead
@@ -11476,17 +11555,13 @@ fn resolve_topic_delegation_project(
     }
 }
 
-fn is_session_revoked(check: Option<&SessionActiveCheck>, session_id: &str) -> bool {
-    check.is_some_and(|is_active| !is_active(session_id))
-}
-
 fn is_session_revoked_in_conn(
     conn: &Connection,
     check: Option<&SessionActiveCheck>,
     session_id: &str,
 ) -> Result<bool> {
-    if is_session_revoked(check, session_id) {
-        return Ok(true);
+    if let Some(is_active) = check {
+        return Ok(!is_active(session_id));
     }
     let row: Option<(String, Option<String>)> = conn
         .query_row(
@@ -11496,8 +11571,9 @@ fn is_session_revoked_in_conn(
         )
         .optional()
         .context("failed to check delegation grant session status")?;
+    // Fail closed when a delegation grant names a session ID that does not exist in auth_sessions.
     let Some((expires_at, revoked_at)) = row else {
-        return Ok(false);
+        return Ok(true);
     };
     if revoked_at.is_some() {
         return Ok(true);

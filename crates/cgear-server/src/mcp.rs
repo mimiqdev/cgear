@@ -831,6 +831,8 @@ const TOPIC_WORKER_BLOCKED_TOOLS: &[&str] = &[
     "delegate_task",
     "create_threads",
     "cgear_thread_launch",
+    "cgear_thread_fork",
+    "cgear_thread_transfer",
     "cgear_pending_request_respond",
     "schedule_task",
     "list_scheduled_tasks",
@@ -2654,6 +2656,11 @@ impl OrchestratorMcpService {
             })?;
 
         if let Some(target_env_or_link) = remote_target {
+            if is_topic_lead {
+                return Err(McpToolError::forbidden(
+                    "Cross-machine Topic delegation is not yet enabled; delegate to a locally bound Topic project.",
+                ));
+            }
             let remote_project_id = target_project_id.map(|p| p.to_string());
             let requested_model = optional_str(args, &["model"])?;
             let thinking = optional_str(args, &["thinking"])?;
@@ -3505,9 +3512,12 @@ impl OrchestratorMcpService {
             )
         });
         let access = self.resolve_tool_access()?;
-        if matches!(access.role, ThreadToolRole::TopicLead { .. })
-            && target.lineage.parent_thread_id.as_ref() == Some(&self.scope.parent_thread_id)
-        {
+        if matches!(access.role, ThreadToolRole::TopicLead { .. }) {
+            if target.lineage.parent_thread_id.as_ref() != Some(&self.scope.parent_thread_id) {
+                return Err(McpToolError::forbidden(
+                    "Topic Lead can only steer its own authorized Topic Worker threads.",
+                ));
+            }
             if active_run.is_none() {
                 return Err(McpToolError::invalid(
                     "Worker thread is idle; use `delegate_task` with `targetThreadId` so the follow-up creates a tracked DelegatedTask and reports back to the Lead.",
@@ -3519,19 +3529,24 @@ impl OrchestratorMcpService {
                 ));
             }
         }
-        let ceiling = if matches!(access.role, ThreadToolRole::TopicLead { .. }) {
+        let (ceiling, caller_session_id) = if matches!(access.role, ThreadToolRole::TopicLead { .. }) {
             let db = self
                 .orchestrator
                 .db()
                 .lock()
                 .map_err(|_| McpToolError::internal("database lock poisoned"))?;
-            ProjectionStore::get_run(db.connection(), &self.scope.parent_run_id)
+            let grant = ProjectionStore::get_run(db.connection(), &self.scope.parent_run_id)
                 .map_err(|e| McpToolError::internal(e.to_string()))?
-                .and_then(|r| r.delegation_grant)
-                .map(|g| g.runtime_ceiling)
-                .unwrap_or(self.scope.effective_runtime_mode)
+                .and_then(|r| r.delegation_grant);
+            (
+                grant
+                    .as_ref()
+                    .map(|g| g.runtime_ceiling)
+                    .unwrap_or(self.scope.effective_runtime_mode),
+                grant.and_then(|g| g.granted_by_session_id),
+            )
         } else {
-            self.scope.effective_runtime_mode
+            (self.scope.effective_runtime_mode, None)
         };
 
         match mode.as_str() {
@@ -3539,7 +3554,7 @@ impl OrchestratorMcpService {
                 let target_run_id = active_run.expect("checked active run");
                 let receipt = self
                     .orchestrator
-                    .dispatch_with_ceiling(
+                    .dispatch_with_session(
                         OrchestrationCommand::RunSteer {
                             command_id: cgear_contracts::CommandId::generate(),
                             thread_id: thread_id.clone(),
@@ -3549,6 +3564,7 @@ impl OrchestratorMcpService {
                             creation_source: CreationSource::Mcp,
                         },
                         ceiling,
+                        caller_session_id,
                     )
                     .await
                     .map_err(|e| McpToolError::new("orchestration_error", e.to_string()))?;

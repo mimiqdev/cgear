@@ -654,22 +654,25 @@ impl OrchestratorMcpService {
             }
             let threads = ProjectionStore::list_threads(conn, false)
                 .map_err(|e| McpToolError::internal(e.to_string()))?;
-            let worktrees: Vec<Value> = threads
-                .into_iter()
-                .filter(|t| t.project_id == project_id)
-                .filter_map(|t| {
-                    t.workspace.map(|ws| {
-                        json!({
-                            "threadId": t.id,
-                            "title": t.title,
-                            "workspaceMode": ws.mode,
-                            "rootPath": ws.root_path,
-                            "branch": ws.branch,
-                            "baseCommit": ws.base_commit,
-                        })
-                    })
-                })
-                .collect();
+            let mut worktrees: Vec<Value> = Vec::new();
+            for t in threads {
+                if t.project_id != project_id {
+                    continue;
+                }
+                if !self.is_thread_visible_to_caller(conn, &parent, &t)? {
+                    continue;
+                }
+                if let Some(ws) = t.workspace {
+                    worktrees.push(json!({
+                        "threadId": t.id,
+                        "title": t.title,
+                        "workspaceMode": ws.mode,
+                        "rootPath": ws.root_path,
+                        "branch": ws.branch,
+                        "baseCommit": ws.base_commit,
+                    }));
+                }
+            }
             (project, worktrees)
         };
 

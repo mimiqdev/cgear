@@ -3474,6 +3474,21 @@ async fn execute_effect(
                 anyhow::bail!("steer input {item_id} missing on thread {thread_id}");
             };
             anyhow::ensure!(&owner == run_id, "steer input {item_id} belongs to another run");
+            let is_still_active_run = {
+                let db = orchestrator.db().lock().expect("database mutex poisoned");
+                ProjectionStore::get_thread_shell(db.connection(), thread_id)?
+                    .and_then(|t| t.active_run_id)
+                    .as_ref()
+                    == Some(run_id)
+            };
+            if !is_still_active_run {
+                warn!(
+                    thread_id = %thread_id,
+                    run_id = %run_id,
+                    "skipping SteerTurn because target run is no longer the active running turn"
+                );
+                return Ok(EffectOutcome::Completed);
+            }
             let steer_result = match session_manager.get_active(thread_id).await {
                 None => Err(anyhow::anyhow!("no active session for thread {thread_id}")),
                 Some((session_id, adapter)) => {
@@ -3516,12 +3531,13 @@ async fn execute_effect(
                                 .flatten()
                         })
                         .is_some();
-                    let max_mode = target_run
+                    let grant = target_run.as_ref().and_then(|r| r.delegation_grant.clone());
+                    let max_mode = grant
                         .as_ref()
-                        .map(|r| r.runtime_mode)
+                        .map(|g| g.runtime_ceiling)
+                        .or_else(|| target_run.as_ref().map(|r| r.runtime_mode))
                         .or_else(|| thread.as_ref().map(|t| t.runtime_mode))
                         .unwrap_or(RuntimeMode::ApprovalRequired);
-                    let grant = target_run.and_then(|r| r.delegation_grant);
                     (is_topic_worker && created_by == Actor::Agent, max_mode, grant)
                 };
                 if is_topic_worker_agent_steer {
