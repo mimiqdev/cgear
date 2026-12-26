@@ -1,6 +1,6 @@
 import { scriptPreviewRequest, type ScriptPreviewRequest } from "./previewTarget";
 import { prCiColorClass, prCiSummary } from "./PullRequestPanel";
-import type { JSX, PressEvent } from "nsh";
+import type { Accessor, JSX, PressEvent } from "nsh";
 import { batch, cleanup, computed, effect, lifecycle, setColorScheme, signal, Text, untracked, View } from "nsh";
 import { Input, TitleBar } from "nsh/base";
 import { isAvailable as isDesktopAvailable } from "nsh/desktop";
@@ -55,6 +55,10 @@ import { type IconName, UiIcon, UiIconButton } from "./icons";
 import { describeError, dispatchChecked } from "./logic";
 import { CompactSelect, UiButton, UiErrorBanner, UiField, UiToggle, UiTooltip } from "./primitives";
 import {
+  resolveTopicEnforcementBadge,
+  type TopicViewMode,
+} from "./topicUiLogic";
+import {
   EMPTY_PROJECT_SCRIPT_DRAFT,
   PROJECT_SCRIPT_CONFLICT_MESSAGE,
   ProjectScriptEditorDialog,
@@ -102,6 +106,8 @@ export interface ChatHeaderProps {
   titleBarLeftInset?: number;
   titleBarRightInset?: number;
   titleBarLeadingOffset?: number;
+  topicViewMode?: Accessor<TopicViewMode>;
+  onChangeTopicViewMode?: (mode: TopicViewMode) => void;
 }
 
 function goalStatusLabel(status: ThreadGoalStatus): string {
@@ -158,6 +164,40 @@ export function ChatHeader(props: ChatHeaderProps) {
   const createPrBody = signal("");
   const createPrBase = signal("");
   const createPrDraft = signal(false);
+  const activeTopicInfo = computed(() => props.registry.getActiveTopic());
+  const topicPauseBusy = signal(false);
+
+  const activeTopicEnforcement = computed(() => {
+    const info = activeTopicInfo();
+    if (!info) return null;
+    const store = props.registry.getStore(info.environmentId);
+    const thread = store?.threads().find((t) => t.id === info.topic.leadThreadId);
+    const provider = thread
+      ? store?.providers().find((p) => p.instanceId === thread.providerInstanceId)
+      : undefined;
+    return resolveTopicEnforcementBadge(
+      provider?.capabilities.leadEnforcement,
+      info.topic.strictEnforcement,
+    );
+  });
+
+  const toggleTopicAutomationPaused = async () => {
+    const info = activeTopicInfo();
+    if (!info || topicPauseBusy()) return;
+    topicPauseBusy.set(true);
+    try {
+      await dispatchChecked(props.registry, info.environmentId, {
+        type: "topicUpdate",
+        topicId: info.topic.id,
+        expectedRevision: info.topic.revision,
+        automationPaused: !info.topic.automationPaused,
+      });
+    } catch (err) {
+      toast.error(describeError(err));
+    } finally {
+      topicPauseBusy.set(false);
+    }
+  };
   const createPrBusy = signal(false);
   const createPrError = signal<string | null>(null);
 
@@ -1490,6 +1530,61 @@ export function ChatHeader(props: ChatHeaderProps) {
                 />
               )}
             </Each>
+          </If>
+
+          <If when={activeTopicInfo()}>
+            {(info) => (
+              <View class="mr-1.5 shrink-0 flex-row items-center gap-1.5" testID="header-topic-controls">
+                <View class="flex-row items-center rounded-md border border-border/70 bg-muted/40 p-0.5">
+                  <Button
+                    variant={(props.topicViewMode?.() ?? "chat") === "chat" ? "secondary" : "ghost"}
+                    size="xs"
+                    label="Chat"
+                    testID="topic-view-toggle-chat"
+                    class="h-5 px-2 text-[11px]"
+                    onPress={() => props.onChangeTopicViewMode?.("chat")}
+                  />
+                  <Button
+                    variant={(props.topicViewMode?.() ?? "chat") === "overview" ? "secondary" : "ghost"}
+                    size="xs"
+                    label="Overview"
+                    testID="topic-view-toggle-overview"
+                    class="h-5 px-2 text-[11px]"
+                    onPress={() => props.onChangeTopicViewMode?.("overview")}
+                  />
+                </View>
+
+                <If when={(info().topic.projects?.length ?? 0) > 0}>
+                  <Badge
+                    variant="outline"
+                    label={
+                      (info().topic.projects?.length ?? 0) === 1
+                        ? "1 project"
+                        : `${info().topic.projects?.length ?? 0} projects`
+                    }
+                  />
+                </If>
+
+                <If when={activeTopicEnforcement()}>
+                  {(enf) => (
+                    <Badge
+                      variant={enf().strictConflict ? "destructive" : "secondary"}
+                      label={enf().label}
+                    />
+                  )}
+                </If>
+
+                <Button
+                  variant={info().topic.automationPaused ? "default" : "outline"}
+                  size="xs"
+                  label={info().topic.automationPaused ? "Resume" : "Pause"}
+                  disabled={topicPauseBusy()}
+                  testID="topic-pause-toggle"
+                  class="h-6 px-2 text-[11px]"
+                  onPress={() => void toggleTopicAutomationPaused()}
+                />
+              </View>
+            )}
           </If>
 
           <If when={latestUsage()}>

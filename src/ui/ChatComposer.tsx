@@ -78,6 +78,7 @@ import { canSwitchThreadWorkspaceMode } from "./branchToolbarLogic";
 import { selectionForModelSwitch } from "./modelPickerOptions";
 import { ModelPicker } from "./ModelPicker";
 import { UiIcon, UiIconButton } from "./icons";
+import { formatRuntimeCeilingLabel } from "./topicUiLogic";
 import {
   RUNTIME_MODES,
   currentEffortValue,
@@ -1096,6 +1097,25 @@ export function ChatComposer(props: ChatComposerProps) {
   const runtimeValue = computed<RuntimeMode>(
     () => activeThread()?.runtimeMode ?? "approval-required",
   );
+  const activeTopicInfo = computed(() => props.registry.getActiveTopic());
+  const topicCeilingBusy = signal(false);
+  const updateTopicWorkerCeiling = async (mode: RuntimeMode) => {
+    const info = activeTopicInfo();
+    if (!info || topicCeilingBusy()) return;
+    topicCeilingBusy.set(true);
+    try {
+      await dispatchChecked(props.registry, info.environmentId, {
+        type: "topicUpdate",
+        topicId: info.topic.id,
+        expectedRevision: info.topic.revision,
+        workerRuntimeCeiling: mode,
+      });
+    } catch (err) {
+      toast.error(describeError(err));
+    } finally {
+      topicCeilingBusy.set(false);
+    }
+  };
   const allowedRuntimeModes = computed<RuntimeMode[]>(() => {
     const ceiling = runtimeCeiling();
     return RUNTIME_MODES.filter((mode) => runtimeModeAllowed(mode, ceiling));
@@ -5960,6 +5980,29 @@ export function ChatComposer(props: ChatComposerProps) {
             </If>
 
             <View class="flex-1" />
+
+            <If when={activeTopicInfo()}>
+              {(info) => (
+                <View
+                  testID="composer-topic-worker-ceiling"
+                  class="mr-1.5 flex-row items-center gap-1 rounded-md border border-border/70 bg-muted/40 px-1.5 py-0.5"
+                >
+                  <Text class="text-[11px] text-muted-foreground">Workers:</Text>
+                  <CompactSelect
+                    value={info().topic.workerRuntimeCeiling}
+                    disabled={topicCeilingBusy()}
+                    size="xs"
+                    onValueChange={({ value }) => {
+                      if (value) void updateTopicWorkerCeiling(value as RuntimeMode);
+                    }}
+                    items={allowedRuntimeModes().map((mode) => ({
+                      value: mode,
+                      title: formatRuntimeCeilingLabel(mode),
+                    }))}
+                  />
+                </View>
+              )}
+            </If>
 
             <ModelPicker
               registry={props.registry}

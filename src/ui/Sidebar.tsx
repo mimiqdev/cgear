@@ -45,6 +45,8 @@ import {
   buildSameTitleProjectMap,
   type AddProjectEntryMode,
 } from "./AddProjectDialog";
+import { NewTopicDialog } from "./NewTopicDialog";
+import { filterVisibleTopics } from "./topicUiLogic";
 import { CustomSnoozeDialog, type SnoozeDialogInitialView } from "./CustomSnoozeDialog";
 import {
   createNotificationSettings,
@@ -456,6 +458,22 @@ export function Sidebar(props: SidebarProps) {
   const rowMoveGuard = createRowMoveGuard();
   const sidebarError = signal<string | null>(null);
   const collapsedProjects = signal<Record<string, boolean>>({});
+  const newTopicDialogOpen = signal(false);
+  const topicsCollapsed = signal(false);
+
+  const sidebarTopics = computed(() => {
+    const showArchived = threadFilter() === "archived";
+    const envs = props.registry.environments();
+    const out: { environmentId: EnvironmentId; topic: import("../contracts").TopicShell }[] = [];
+    for (const env of envs) {
+      const store = props.registry.getStore(env.environmentId);
+      if (!store) continue;
+      for (const topic of filterVisibleTopics(store.topics(), showArchived)) {
+        out.push({ environmentId: env.environmentId, topic });
+      }
+    }
+    return out;
+  });
   const notifications = props.notifications ?? createNotificationSettings(
     props.notificationCapabilities, props.notificationStorage,
   );
@@ -3040,6 +3058,90 @@ export function Sidebar(props: SidebarProps) {
         </View>
       </If>
 
+      {/* Scheme A: Topics primary section above Projects */}
+      <View testID="sidebar-topics-section" class="shrink-0 border-b border-border/60 px-2 py-1.5">
+        <View class="flex-row items-center justify-between px-1 pb-1">
+          <View
+            role="button"
+            focusable
+            onPress={() => topicsCollapsed.update((v) => !v)}
+            class="flex-row items-center gap-1.5"
+            testID="sidebar-topics-toggle"
+          >
+            <UiIcon
+              name={topicsCollapsed() ? "chevronRight" : "chevronDown"}
+              class="size-3 shrink-0 tint-muted-foreground"
+            />
+            <Text class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+              Topics
+            </Text>
+            <If when={sidebarTopics().length > 0}>
+              <Text class="text-[11px] text-muted-foreground/80">
+                {`${sidebarTopics().length}`}
+              </Text>
+            </If>
+          </View>
+          <UiIconButton
+            icon="plus"
+            size="xs"
+            accessibilityLabel="New Topic"
+            onPress={() => newTopicDialogOpen.set(true)}
+            testID="sidebar-new-topic"
+          />
+        </View>
+
+        <If when={!topicsCollapsed()}>
+          <If when={sidebarTopics().length === 0}>
+            <Text class="px-2 py-1 text-[11px] text-muted-foreground/75">
+              {threadFilter() === "archived" ? "No archived topics" : "No topics yet"}
+            </Text>
+          </If>
+          <Each of={sidebarTopics()} key={(entry) => `${entry.environmentId}:${entry.topic.id}`}>
+            {(entry) => {
+              const isActiveTopic = computed(
+                () =>
+                  props.registry.activeEnvironmentId() === entry().environmentId &&
+                  props.registry.activeThreadId() === entry().topic.leadThreadId &&
+                  (props.activePage?.() ?? "chat") === "chat",
+              );
+              return (
+                <View
+                  role="button"
+                  focusable
+                  testID={`sidebar-topic-${entry().topic.id}`}
+                  onPress={() => {
+                    props.registry.selectEnvironmentProjectThread(
+                      entry().environmentId,
+                      entry().topic.scratchProjectId,
+                      entry().topic.leadThreadId,
+                    );
+                    props.onOpenPage?.("chat");
+                  }}
+                  class="flex-row items-center justify-between gap-1.5 rounded-md px-2 py-1.5 hover:bg-accent/60"
+                  classList={{
+                    "bg-accent text-accent-foreground": isActiveTopic(),
+                  }}
+                >
+                  <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
+                    <Text class="truncate text-xs font-medium text-foreground">
+                      {entry().topic.title}
+                    </Text>
+                  </View>
+                  <View class="shrink-0 flex-row items-center gap-1">
+                    <If when={(entry().topic.projects?.length ?? 0) > 0}>
+                      <Badge variant="outline" label={`${entry().topic.projects?.length ?? 0}p`} />
+                    </If>
+                    <If when={entry().topic.automationPaused}>
+                      <Badge variant="secondary" label="Paused" />
+                    </If>
+                  </View>
+                </View>
+              );
+            }}
+          </Each>
+        </If>
+      </View>
+
       <List
         ref={(node) => {
           sidebarListRef = node;
@@ -3797,6 +3899,16 @@ export function Sidebar(props: SidebarProps) {
         </View>
         <HostPressureIndicator registry={props.registry} />
       </View>
+
+      <NewTopicDialog
+        registry={props.registry}
+        open={newTopicDialogOpen()}
+        environmentId={props.registry.activeEnvironmentId()}
+        onClose={() => newTopicDialogOpen.set(false)}
+        onCreated={() => {
+          props.onOpenPage?.("chat");
+        }}
+      />
 
       <If when={addProjectEnvId() !== null}>
         <AddProjectDialog

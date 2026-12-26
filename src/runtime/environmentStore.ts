@@ -27,6 +27,9 @@ import type {
   ThreadPreviewState,
   ThreadShell,
   ThreadStreamMessage,
+  TopicDetail,
+  TopicId,
+  TopicShell,
   TurnItem,
 } from "../contracts";
 
@@ -157,6 +160,7 @@ export class EnvironmentStore {
   >({});
 
   readonly projects: Signal<ProjectShell[]> = signal<ProjectShell[]>([]);
+  readonly topics: Signal<TopicShell[]> = signal<TopicShell[]>([]);
   readonly threads: Signal<ThreadShell[]> = signal<ThreadShell[]>([]);
   readonly shellSeq: Signal<number> = signal<number>(0);
 
@@ -180,6 +184,9 @@ export class EnvironmentStore {
 
   /** Per-thread detail cache, keyed by thread id. */
   readonly threadDetails = new Map<ThreadId, ThreadDetail>();
+  /** Per-topic detail cache, keyed by topic id. */
+  readonly topicDetails = new Map<TopicId, TopicDetail>();
+  private readonly topicDetailsRevision = signal<number>(0);
   /** Latest server-side agent preview state per thread (ephemeral, synced via WS). */
   readonly threadPreviewStates = signal<Record<string, ThreadPreviewState>>({});
   /** Last committed thread stream sequence per thread. */
@@ -280,8 +287,11 @@ export class EnvironmentStore {
         }
       }
       this.hasShellSnapshot = true;
+      const incomingTopics = Array.isArray(msg.topics) ? [...msg.topics] : [];
+      const visibleProjects = msg.projects.filter((p) => p.projectKind !== "topic_scratch");
       batch(() => {
-        this.projects.set([...msg.projects]);
+        this.projects.set(visibleProjects);
+        this.topics.set(incomingTopics);
         this.threads.set(nextThreads);
         this.shellSeq.set(msg.seq);
         this.shellHydrated.set(true);
@@ -316,9 +326,28 @@ export class EnvironmentStore {
     switch (msg.type) {
       case "projectUpserted":
         batch(() => {
-          this.projects.update((projects) =>
-            upsertById(projects, msg.project, (project) => project.id),
+          if (msg.project.projectKind !== "topic_scratch") {
+            this.projects.update((projects) =>
+              upsertById(projects, msg.project, (project) => project.id),
+            );
+          }
+          this.shellSeq.set(msg.seq);
+        });
+        return;
+
+      case "topicUpserted":
+        batch(() => {
+          this.topics.update((topics) =>
+            upsertById(topics, msg.topic, (topic) => topic.id),
           );
+          const cached = this.topicDetails.get(msg.topic.id);
+          if (cached !== undefined) {
+            this.topicDetails.set(msg.topic.id, {
+              ...cached,
+              topic: msg.topic,
+            });
+            this.topicDetailsRevision.update((rev) => rev + 1);
+          }
           this.shellSeq.set(msg.seq);
         });
         return;
@@ -389,6 +418,25 @@ export class EnvironmentStore {
         this.shellSeq.set(msg.seq);
         return;
     }
+  }
+
+  getTopicByLeadThreadId(threadId: ThreadId): TopicShell | null {
+    return this.topics().find((topic) => topic.leadThreadId === threadId) ?? null;
+  }
+
+  getTopicDetail(topicId: TopicId): TopicDetail | null {
+    this.topicDetailsRevision();
+    return this.topicDetails.get(topicId) ?? null;
+  }
+
+  setTopicDetail(detail: TopicDetail): void {
+    batch(() => {
+      this.topics.update((topics) =>
+        upsertById(topics, detail.topic, (topic) => topic.id),
+      );
+      this.topicDetails.set(detail.topic.id, detail);
+      this.topicDetailsRevision.update((rev) => rev + 1);
+    });
   }
 
   private recordRemovedThread(threadId: ThreadId, shellSeq: number): void {

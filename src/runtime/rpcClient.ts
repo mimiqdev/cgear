@@ -140,6 +140,11 @@ import type {
   ThreadShell,
   ThreadStreamMessage,
   ThreadTurnDiff,
+  TopicDetail,
+  TopicId,
+  TopicMemoryEntryId,
+  TopicMemoryHistoryRecord,
+  TopicShell,
   TurnItem,
   TurnItemId,
   UsageSummaryQuery,
@@ -757,6 +762,50 @@ export async function fetchEnvironmentDescriptor(
 
 function isScopeList(value: unknown): value is AuthScope[] {
   return Array.isArray(value) && value.every(scope => AUTH_SCOPES.includes(scope));
+}
+
+export async function listTopicsHttp(
+  baseUrl: string,
+  token: string,
+): Promise<TopicShell[]> {
+  const payload = await requestJson<{ topics?: TopicShell[] }>(joinUrl(baseUrl, "/api/topics"), {
+    method: "GET",
+    headers: authGetHeaders(token),
+  });
+  return Array.isArray(payload.topics) ? payload.topics : [];
+}
+
+export async function getTopicDetailHttp(
+  baseUrl: string,
+  token: string,
+  topicId: TopicId,
+): Promise<TopicDetail> {
+  return requestJson<TopicDetail>(
+    joinUrl(baseUrl, `/api/topics/${encodeURIComponent(topicId)}`),
+    {
+      method: "GET",
+      headers: authGetHeaders(token),
+    },
+  );
+}
+
+export async function listTopicMemoryHistoryHttp(
+  baseUrl: string,
+  token: string,
+  topicId: TopicId,
+  entryId: TopicMemoryEntryId,
+): Promise<TopicMemoryHistoryRecord[]> {
+  const payload = await requestJson<{ history?: TopicMemoryHistoryRecord[] }>(
+    joinUrl(
+      baseUrl,
+      `/api/topics/${encodeURIComponent(topicId)}/memory/${encodeURIComponent(entryId)}/history`,
+    ),
+    {
+      method: "GET",
+      headers: authGetHeaders(token),
+    },
+  );
+  return Array.isArray(payload.history) ? payload.history : [];
 }
 
 export async function exchangePairingCode(
