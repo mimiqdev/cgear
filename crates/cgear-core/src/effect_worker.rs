@@ -3298,11 +3298,12 @@ async fn execute_effect(
                     let (prior_items, delegated_tasks) = {
                         let db = orchestrator.db().lock().expect("database mutex poisoned");
                         let conn = db.connection();
-                        // Bounded SQLite read of the latest 80 items (reversed to chronological order).
+                        // Bounded SQLite read of the latest 80 non-rewound items (chronological).
                         let mut stmt = conn.prepare(
-                            "SELECT payload_json FROM turn_items
-                             WHERE thread_id = ?1
-                             ORDER BY ordinal DESC
+                            "SELECT i.payload_json FROM turn_items i
+                             LEFT JOIN provider_turn_bindings b ON b.run_id = i.run_id
+                             WHERE i.thread_id = ?1 AND b.rewound_to IS NULL
+                             ORDER BY i.ordinal DESC
                              LIMIT 80",
                         )?;
                         let mut items: Vec<cgear_contracts::TurnItem> = stmt
@@ -3318,7 +3319,22 @@ async fn execute_effect(
                             })
                             .collect();
                         items.reverse();
-                        let tasks = ProjectionStore::list_delegated_tasks(conn, thread_id)?;
+                        // Bounded read of non-terminal / unacknowledged delegated tasks only.
+                        let tasks = ProjectionStore::list_delegated_tasks(conn, thread_id)?
+                            .into_iter()
+                            .filter(|t| {
+                                !matches!(
+                                    t.work_state,
+                                    cgear_contracts::DelegatedTaskWorkState::Completed
+                                        | cgear_contracts::DelegatedTaskWorkState::Cancelled
+                                ) || matches!(
+                                    t.status,
+                                    cgear_contracts::RunStatus::Queued
+                                        | cgear_contracts::RunStatus::Running
+                                )
+                            })
+                            .take(50)
+                            .collect::<Vec<_>>();
                         (items, tasks)
                     };
                     let built = crate::rollover_handoff::build_rollover_handoff_context(

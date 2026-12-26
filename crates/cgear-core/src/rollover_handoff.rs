@@ -187,7 +187,9 @@ pub fn build_rollover_handoff_context(
         return String::new();
     }
 
-    let identifiers = extract_handoff_identifiers(items, delegated_tasks);
+    let relevant_owned: Vec<DelegatedTaskRecord> =
+        relevant_tasks.iter().map(|t| (*t).clone()).collect();
+    let identifiers = extract_handoff_identifiers(items, &relevant_owned);
     let header_open = "<rollover_handoff>\n";
     let footer_close = "\n</rollover_handoff>";
 
@@ -218,7 +220,7 @@ pub fn build_rollover_handoff_context(
                 run_part,
                 t.status,
                 t.work_state,
-                clip_ends_utf8(&t.title.replace('\n', " "), 80),
+                clip_ends_utf8(&sanitize_handoff_body(&t.title.replace('\n', " ")), 80),
             ));
         }
         active_del_section.push_str("</active_delegations>\n\n");

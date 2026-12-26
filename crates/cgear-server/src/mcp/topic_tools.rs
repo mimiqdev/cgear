@@ -578,12 +578,15 @@ impl OrchestratorMcpService {
             ));
         }
 
-        // Bounded SQLite reads: exact single-row lookup when itemId is provided, otherwise
-        // bounded scan of at most 500 recent items.
+        // Bounded SQLite reads excluding rewound turns (matching ProjectionStore::list_context_items):
+        // exact single-row lookup when itemId is provided, otherwise bounded scan of up to 500 items.
         let raw_items: Vec<cgear_contracts::TurnItem> = if let Some(ref wanted_id) = filter_item_id {
             let mut stmt = conn
                 .prepare(
-                    "SELECT payload_json FROM turn_items WHERE thread_id = ?1 AND id = ?2 LIMIT 1",
+                    "SELECT i.payload_json FROM turn_items i
+                     LEFT JOIN provider_turn_bindings b ON b.run_id = i.run_id
+                     WHERE i.thread_id = ?1 AND i.id = ?2 AND b.rewound_to IS NULL
+                     LIMIT 1",
                 )
                 .map_err(|e| McpToolError::internal(e.to_string()))?;
             stmt.query_map(
@@ -597,9 +600,10 @@ impl OrchestratorMcpService {
         } else {
             let mut stmt = conn
                 .prepare(
-                    "SELECT payload_json FROM turn_items
-                     WHERE thread_id = ?1
-                     ORDER BY ordinal DESC
+                    "SELECT i.payload_json FROM turn_items i
+                     LEFT JOIN provider_turn_bindings b ON b.run_id = i.run_id
+                     WHERE i.thread_id = ?1 AND b.rewound_to IS NULL
+                     ORDER BY i.ordinal DESC
                      LIMIT 500",
                 )
                 .map_err(|e| McpToolError::internal(e.to_string()))?;

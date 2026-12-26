@@ -577,6 +577,7 @@ async fn topic_lead_mcp_tools_are_eager_enforced_and_block_mutating_tools() {
         McpRunScope {
             parent_thread_id: lead_thread_id,
             parent_run_id: RunId::generate(),
+            session_epoch: 1,
             effective_runtime_mode: RuntimeMode::FullAccess,
             active: true,
         },
