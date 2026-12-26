@@ -2940,11 +2940,34 @@ impl OrchestratorMcpService {
                 .map_err(|err| McpToolError::new("peer_unavailable", err.to_string()))?
         };
 
-        // Atomically claim the idempotency slot BEFORE issuing any remote HTTP requests so
-        // concurrent duplicate calls never spawn duplicate remote threads.
-        let remote_thread_id = ThreadId::generate();
-        let remote_run_id = RunId::generate();
-        let task_id = DelegatedTaskId::generate();
+        // Serialize concurrent remote delegations sharing the same (parent_run_id, client_request_id)
+        // so duplicates never race and failed `RunSendMessage` attempts can cleanly resume.
+        static REMOTE_CLAIM_LOCKS: std::sync::OnceLock<
+            std::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+        > = std::sync::OnceLock::new();
+        let _inflight_guard = if let Some(ref req_id) = client_request_id {
+            let key = format!("{}:{}", self.scope.parent_run_id.as_str(), req_id);
+            let lock = {
+                let mut map = REMOTE_CLAIM_LOCKS
+                    .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+                    .lock()
+                    .map_err(|_| McpToolError::internal("remote claim lock map poisoned"))?;
+                std::sync::Arc::clone(
+                    map.entry(key)
+                        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(()))),
+                )
+            };
+            Some(lock.lock_owned().await)
+        } else {
+            None
+        };
+
+        // Atomically claim the idempotency slot BEFORE issuing any remote HTTP requests.
+        // If an earlier attempt is still `Queued` (e.g. RunSendMessage hit HTTP 503), reuse its
+        // deterministic task/thread/run IDs and retry idempotently.
+        let mut remote_thread_id = ThreadId::generate();
+        let mut remote_run_id = RunId::generate();
+        let mut task_id = DelegatedTaskId::generate();
         let claim_now = IsoDateTime::now();
         let placeholder = RemoteDelegationRecord {
             task_id: task_id.clone(),
@@ -2969,11 +2992,21 @@ impl OrchestratorMcpService {
                 .map_err(|e| McpToolError::internal(e.to_string()))?
         };
         if !is_new {
-            return Ok(remote_delegation_json(&claimed));
+            if claimed.status != RunStatus::Queued {
+                return Ok(remote_delegation_json(&claimed));
+            }
+            // Resume incomplete dispatch with the exact same deterministic IDs.
+            task_id = claimed.task_id;
+            if let Some(rtid) = claimed.remote_thread_id {
+                remote_thread_id = rtid;
+            }
+            if let Some(rrid) = claimed.remote_run_id {
+                remote_run_id = rrid;
+            }
         }
 
         let release_claim = |orch: &Orchestrator, tid: &DelegatedTaskId| {
-            if let Ok(db) = orch.db().lock() {
+            if is_new && let Ok(db) = orch.db().lock() {
                 let _ = PeerStore::delete_remote_delegation(db.connection(), tid);
             }
         };
@@ -3054,7 +3087,7 @@ impl OrchestratorMcpService {
         };
 
         let create_cmd = OrchestrationCommand::ThreadCreate {
-            command_id: CommandId::generate(),
+            command_id: CommandId::new(format!("cmd_peer_create_{}", task_id.as_str())),
             thread_id: remote_thread_id.clone(),
             project_id: project.id.clone(),
             title,
@@ -3102,7 +3135,7 @@ impl OrchestratorMcpService {
         }
 
         let send_cmd = OrchestrationCommand::RunSendMessage {
-            command_id: CommandId::generate(),
+            command_id: CommandId::new(format!("cmd_peer_send_{}", task_id.as_str())),
             thread_id: remote_thread_id.clone(),
             run_id: remote_run_id.clone(),
             text: task,
@@ -3135,6 +3168,7 @@ impl OrchestratorMcpService {
             }
         };
         if send_receipt.status == CommandReceiptStatus::Rejected {
+            release_claim(&self.orchestrator, &task_id);
             return Err(McpToolError::new(
                 "orchestration_error",
                 send_receipt
@@ -3145,11 +3179,11 @@ impl OrchestratorMcpService {
 
         let now = IsoDateTime::now();
         let record = RemoteDelegationRecord {
-            task_id,
+            task_id: task_id.clone(),
             parent_thread_id: self.scope.parent_thread_id.clone(),
             parent_run_id: self.scope.parent_run_id.clone(),
-            target_environment_id: peer_link.peer_environment_id,
-            remote_thread_id: Some(remote_thread_id),
+            target_environment_id: peer_link.peer_environment_id.clone(),
+            remote_thread_id: Some(remote_thread_id.clone()),
             remote_run_id: Some(remote_run_id),
             client_request_id,
             status: RunStatus::Running,
@@ -3166,6 +3200,49 @@ impl OrchestratorMcpService {
             PeerStore::upsert_remote_delegation(db.connection(), &record)
                 .map_err(|e| McpToolError::internal(e.to_string()))?
         };
+        // Spawn a lightweight background attention sync loop for this active remote delegation
+        // so pending remote approvals and secret requests appear in local Needs You automatically
+        // (and recover after disconnect/reconnect) without waiting for explicit `task_status`.
+        {
+            let bg_orch = self.orchestrator.clone();
+            let bg_client = self.http_client.clone();
+            let bg_peer_id = peer_link.id.clone();
+            let bg_peer_env = peer_link.peer_environment_id.clone();
+            let bg_base_url = peer_link.peer_base_url.clone();
+            let bg_token = peer_token.clone();
+            let bg_task_id = task_id.clone();
+            let bg_parent_tid = self.scope.parent_thread_id.clone();
+            let bg_remote_tid = remote_thread_id.clone();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
+                for _ in 0..7200 {
+                    interval.tick().await;
+                    let current = {
+                        let Ok(db) = bg_orch.db().lock() else { break };
+                        PeerStore::get_remote_delegation(db.connection(), &bg_task_id)
+                            .ok()
+                            .flatten()
+                    };
+                    let Some(rec) = current else { break };
+                    if rec.status.is_terminal() {
+                        break;
+                    }
+                    if let Ok(detail) =
+                        peer_get_thread_detail(&bg_client, &bg_base_url, &bg_token, &bg_remote_tid)
+                            .await
+                    {
+                        let _ = record_peer_health(bg_orch.db(), &bg_peer_id, true, None);
+                        sync_remote_attention_to_local(
+                            &bg_orch,
+                            &bg_task_id,
+                            &bg_parent_tid,
+                            &bg_peer_env,
+                            &detail,
+                        );
+                    }
+                }
+            });
+        }
         Ok(remote_delegation_json(&persisted))
     }
 
@@ -3254,93 +3331,29 @@ impl OrchestratorMcpService {
             _ => None,
         });
 
-        let remote_attention: Vec<cgear_contracts::PendingAttentionItem> = {
+        sync_remote_attention_to_local(
+            &self.orchestrator,
+            &task_id,
+            &remote.parent_thread_id,
+            &peer_link.peer_environment_id,
+            &detail,
+        );
+        let updated = {
             let db = self
                 .orchestrator
                 .db()
                 .lock()
                 .map_err(|_| McpToolError::internal("database lock poisoned"))?;
-            let source_topic_id = ProjectionStore::get_topic_by_lead_thread_id(
+            PeerStore::update_remote_delegation_status(
                 db.connection(),
-                &remote.parent_thread_id,
-            )
-            .ok()
-            .flatten()
-            .map(|t| t.id);
-            let mut synced = Vec::new();
-            for req in &detail.pending_requests {
-                let request_kind = match req.kind {
-                    cgear_contracts::RuntimeRequestKind::Command => {
-                        cgear_contracts::AttentionRequestKind::Command
-                    }
-                    cgear_contracts::RuntimeRequestKind::FileChange => {
-                        cgear_contracts::AttentionRequestKind::FileChange
-                    }
-                    cgear_contracts::RuntimeRequestKind::FileRead => {
-                        cgear_contracts::AttentionRequestKind::FileRead
-                    }
-                    cgear_contracts::RuntimeRequestKind::Permission => {
-                        cgear_contracts::AttentionRequestKind::Permission
-                    }
-                    cgear_contracts::RuntimeRequestKind::McpElicitation => {
-                        cgear_contracts::AttentionRequestKind::McpElicitation
-                    }
-                    cgear_contracts::RuntimeRequestKind::UserInput => {
-                        cgear_contracts::AttentionRequestKind::UserInput
-                    }
-                };
-                let title = req
-                    .tool_name
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| format!("Remote: {}", detail.thread.title));
-                let summary = req
-                    .prompt
-                    .as_deref()
-                    .or(req.reason.as_deref())
-                    .filter(|s| !s.trim().is_empty())
-                    .map(ToOwned::to_owned);
-                synced.push(cgear_contracts::PendingAttentionItem {
-                    topic_id: source_topic_id.clone(),
-                    thread_id: remote.parent_thread_id.clone(),
-                    request_kind,
-                    request_id: format!("peer:{}:{}", peer_link.peer_environment_id, req.id),
-                    title,
-                    summary,
-                    created_at: req.created_at.clone(),
-                });
-            }
-            synced
-        };
-
-        let (updated, shell_attention) = {
-            let db = self
-                .orchestrator
-                .db()
-                .lock()
-                .map_err(|_| McpToolError::internal("database lock poisoned"))?;
-            let conn = db.connection();
-            let _ = PeerStore::update_remote_delegation_attention(conn, &task_id, &remote_attention);
-            let updated = PeerStore::update_remote_delegation_status(
-                conn,
                 &task_id,
                 status,
                 summary.as_deref(),
                 &IsoDateTime::now(),
             )
             .map_err(|e| McpToolError::internal(e.to_string()))?
-            .unwrap_or(remote);
-            let seq = ProjectionStore::latest_seq(conn).unwrap_or(0);
-            let items = ProjectionStore::list_pending_attention(conn).unwrap_or_default();
-            (updated, (seq, items))
+            .unwrap_or(remote)
         };
-        self.orchestrator
-            .hub()
-            .publish_shell(cgear_contracts::ShellStreamMessage::AttentionUpdated {
-                seq: shell_attention.0,
-                items: shell_attention.1,
-            });
         Ok(remote_delegation_json(&updated))
     }
 
@@ -4122,6 +4135,12 @@ impl OrchestratorMcpService {
             ProjectionStore::get_topic_by_lead_thread_id(conn, target_parent_id)
                 .map_err(|e| McpToolError::internal(e.to_string()))?
                 .map(|t| t.id)
+        } else if let Some(ref source_tid) = target
+            .link_origin
+            .as_ref()
+            .and_then(|o| o.source_topic_id.as_ref())
+        {
+            Some((*source_tid).clone())
         } else {
             None
         };
@@ -4535,6 +4554,117 @@ fn parse_runtime_mode_arg(raw: &str) -> Result<RuntimeMode, McpToolError> {
             "Invalid runtimeMode `{raw}`; expected approval-required, auto-accept-edits, auto, or full-access."
         ))
     })
+}
+
+fn sync_remote_attention_to_local(
+    orchestrator: &Orchestrator,
+    task_id: &DelegatedTaskId,
+    parent_thread_id: &ThreadId,
+    peer_environment_id: &cgear_contracts::EnvironmentId,
+    detail: &cgear_contracts::ThreadDetail,
+) {
+    let remote_attention: Vec<cgear_contracts::PendingAttentionItem> = {
+        let Ok(db) = orchestrator.db().lock() else {
+            return;
+        };
+        let source_topic_id = ProjectionStore::get_topic_by_lead_thread_id(
+            db.connection(),
+            parent_thread_id,
+        )
+        .ok()
+        .flatten()
+        .map(|t| t.id);
+
+        let mut synced = Vec::new();
+        for req in &detail.pending_requests {
+            let request_kind = match req.kind {
+                cgear_contracts::RuntimeRequestKind::Command => {
+                    cgear_contracts::AttentionRequestKind::Command
+                }
+                cgear_contracts::RuntimeRequestKind::FileChange => {
+                    cgear_contracts::AttentionRequestKind::FileChange
+                }
+                cgear_contracts::RuntimeRequestKind::FileRead => {
+                    cgear_contracts::AttentionRequestKind::FileRead
+                }
+                cgear_contracts::RuntimeRequestKind::Permission => {
+                    cgear_contracts::AttentionRequestKind::Permission
+                }
+                cgear_contracts::RuntimeRequestKind::McpElicitation => {
+                    cgear_contracts::AttentionRequestKind::McpElicitation
+                }
+                cgear_contracts::RuntimeRequestKind::UserInput => {
+                    cgear_contracts::AttentionRequestKind::UserInput
+                }
+            };
+            let title = req
+                .tool_name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("Remote: {}", detail.thread.title));
+            let summary = req
+                .prompt
+                .as_deref()
+                .or(req.reason.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .map(ToOwned::to_owned);
+            synced.push(cgear_contracts::PendingAttentionItem {
+                topic_id: source_topic_id.clone(),
+                target_environment_id: Some(peer_environment_id.clone()),
+                thread_id: detail.thread.id.clone(),
+                request_kind,
+                request_id: req.id.to_string(),
+                title,
+                summary,
+                created_at: req.created_at.clone(),
+            });
+        }
+        for item in &detail.items {
+            if let TurnItem::SecretRequest {
+                request_id,
+                label,
+                reason,
+                status: cgear_contracts::SecretRequestStatus::Pending,
+                created_at,
+                ..
+            } = item
+            {
+                synced.push(cgear_contracts::PendingAttentionItem {
+                    topic_id: source_topic_id.clone(),
+                    target_environment_id: Some(peer_environment_id.clone()),
+                    thread_id: detail.thread.id.clone(),
+                    request_kind: cgear_contracts::AttentionRequestKind::SecretRequest,
+                    request_id: request_id.to_string(),
+                    title: if !label.trim().is_empty() {
+                        label.clone()
+                    } else {
+                        "Secret requested".to_owned()
+                    },
+                    summary: (!reason.trim().is_empty()).then(|| reason.clone()),
+                    created_at: created_at.clone(),
+                });
+            }
+        }
+        synced
+    };
+
+    let shell_attention = {
+        let Ok(db) = orchestrator.db().lock() else {
+            return;
+        };
+        let conn = db.connection();
+        let _ = PeerStore::update_remote_delegation_attention(conn, task_id, &remote_attention);
+        let seq = ProjectionStore::latest_seq(conn).unwrap_or(0);
+        let items = ProjectionStore::list_pending_attention(conn).unwrap_or_default();
+        (seq, items)
+    };
+    orchestrator
+        .hub()
+        .publish_shell(cgear_contracts::ShellStreamMessage::AttentionUpdated {
+            seq: shell_attention.0,
+            items: shell_attention.1,
+        });
 }
 
 fn remote_delegation_json(record: &RemoteDelegationRecord) -> Value {

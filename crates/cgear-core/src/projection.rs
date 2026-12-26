@@ -475,6 +475,7 @@ impl ProjectionStore {
                 // if the owning Topic was archived (archive cascade intentionally skips active Workers).
                 items.push(PendingAttentionItem {
                     topic_id,
+                    target_environment_id: None,
                     thread_id: ThreadId::new(thread_id),
                     request_kind,
                     request_id: req_id,
@@ -519,6 +520,7 @@ impl ProjectionStore {
                 // if the owning Topic was archived.
                 items.push(PendingAttentionItem {
                     topic_id,
+                    target_environment_id: None,
                     thread_id: ThreadId::new(thread_id),
                     request_kind: AttentionRequestKind::SecretRequest,
                     request_id,
@@ -536,6 +538,7 @@ impl ProjectionStore {
             items.push(PendingAttentionItem {
                 thread_id: lead_thread_id,
                 topic_id: Some(topic_id.clone()),
+                target_environment_id: None,
                 request_kind: AttentionRequestKind::AutomationPaused,
                 request_id: format!("topic-paused:{topic_id}"),
                 title: format!("Topic paused: {title}"),
@@ -586,6 +589,7 @@ impl ProjectionStore {
                 }
                 items.push(PendingAttentionItem {
                     topic_id,
+                    target_environment_id: None,
                     thread_id: ThreadId::new(parent_thread_id),
                     request_kind: AttentionRequestKind::SummaryInterrupted,
                     request_id: task_id,
@@ -599,13 +603,13 @@ impl ProjectionStore {
         }
 
         // 5. Synced pending attention items from active cross-machine Peer remote delegations.
+        // Do NOT filter by local Lead archived_at so active remote Workers keep their pending
+        // approvals visible even if the owning Topic was archived.
         {
             let mut stmt = conn.prepare_cached(
                 "SELECT rd.parent_thread_id, rd.pending_attention_json
                  FROM remote_delegations rd
-                 JOIN threads t ON t.id = rd.parent_thread_id
-                 WHERE t.archived_at IS NULL
-                   AND rd.pending_attention_json IS NOT NULL",
+                 WHERE rd.pending_attention_json IS NOT NULL",
             )?;
             let rows = stmt.query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))

@@ -187,7 +187,8 @@ export function Workspace(props: WorkspaceProps) {
   } | null>(null);
 
   function openAttentionItemInChat(entry: ScopedAttentionItem, anchorKey: AttentionKey): void {
-    const store = registry.getStore(entry.environmentId);
+    const targetEnvId = entry.item.targetEnvironmentId ?? entry.environmentId;
+    const store = registry.getStore(targetEnvId);
     const targetThread = store?.threads().find((t) => t.id === entry.item.threadId);
     const projectId =
       targetThread?.projectId ??
@@ -196,8 +197,8 @@ export function Workspace(props: WorkspaceProps) {
         : undefined);
     anchoredAttentionKey.set(anchorKey);
     if (projectId !== undefined) {
-      registry.selectEnvironmentProjectThread(entry.environmentId, projectId, entry.item.threadId);
-    } else if (registry.activeEnvironmentId() === entry.environmentId) {
+      registry.selectEnvironmentProjectThread(targetEnvId, projectId, entry.item.threadId);
+    } else if (registry.activeEnvironmentId() === targetEnvId) {
       registry.selectThread(entry.item.threadId);
     }
     topicViewMode.set("chat");
@@ -260,17 +261,24 @@ export function Workspace(props: WorkspaceProps) {
       }
     }
   });
-  let pendingTopicViewMode: "overview" | null = null;
+  let pendingTopicViewTarget: {
+    environmentId: EnvironmentId;
+    threadId: ThreadId;
+    mode: "overview";
+  } | null = null;
   effect(() => {
     // Reset to Chat view when switching environments or threads/topics unless
-    // an explicit navigation (e.g. All Topics row click) requested Overview.
-    const _envId = registry.activeEnvironmentId();
-    const _tid = registry.activeThreadId();
-    void _envId;
-    void _tid;
-    if (pendingTopicViewMode !== null) {
-      topicViewMode.set(pendingTopicViewMode);
-      pendingTopicViewMode = null;
+    // an explicit navigation (e.g. All Topics row click) requested Overview for this exact target.
+    const envId = registry.activeEnvironmentId();
+    const tid = registry.activeThreadId();
+    const pending = pendingTopicViewTarget;
+    pendingTopicViewTarget = null;
+    if (
+      pending !== null &&
+      envId === pending.environmentId &&
+      tid === pending.threadId
+    ) {
+      topicViewMode.set(pending.mode);
     } else {
       topicViewMode.set("chat");
     }
@@ -1953,12 +1961,21 @@ export function Workspace(props: WorkspaceProps) {
                   const s = registry.getStore(environmentId);
                   const topic = s?.topics().find((t) => t.id === topicId);
                   if (topic) {
-                    pendingTopicViewMode = "overview";
-                    registry.selectEnvironmentProjectThread(
-                      environmentId,
-                      topic.scratchProjectId,
-                      topic.leadThreadId,
-                    );
+                    const alreadyActive =
+                      registry.activeEnvironmentId() === environmentId &&
+                      registry.activeThreadId() === topic.leadThreadId;
+                    if (!alreadyActive) {
+                      pendingTopicViewTarget = {
+                        environmentId,
+                        threadId: topic.leadThreadId,
+                        mode: "overview",
+                      };
+                      registry.selectEnvironmentProjectThread(
+                        environmentId,
+                        topic.scratchProjectId,
+                        topic.leadThreadId,
+                      );
+                    }
                     topicViewMode.set("overview");
                     activeMainPage.set("chat");
                   }

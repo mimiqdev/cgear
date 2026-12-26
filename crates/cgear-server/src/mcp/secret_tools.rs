@@ -171,7 +171,12 @@ impl OrchestratorMcpService {
                             .ok()
                             .flatten()
                     })
-                    .is_some();
+                    .is_some()
+                    || thread
+                        .link_origin
+                        .as_ref()
+                        .and_then(|o| o.source_topic_id.as_ref())
+                        .is_some();
                 if is_topic_lead || is_topic_worker {
                     return Err(McpToolError::forbidden(
                         "Inline secret delivery is disabled for Topic sessions; use `delivery: \"file\"` instead.",

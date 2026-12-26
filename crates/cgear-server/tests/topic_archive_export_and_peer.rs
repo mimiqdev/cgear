@@ -530,6 +530,57 @@ async fn topic_markdown_export_writes_deterministic_file_and_blocks_unbound_proj
     let intact = std::fs::read_to_string(&exported_path).unwrap();
     assert!(intact.contains("# Direct-IP Export"));
 
+    // Pre-existing unowned user Markdown file (no Topic ID header) MUST return 409 Conflict
+    // and MUST NOT be overwritten.
+    let unowned_path = bound_root.join(".cgear/topics/unowned-doc.md");
+    std::fs::create_dir_all(unowned_path.parent().unwrap()).unwrap();
+    std::fs::write(&unowned_path, "# My hand-written notes\nDo not overwrite me.\n").unwrap();
+    let unowned_topic = TopicId::new("topic_unowned_collide");
+    assert_eq!(
+        orch.dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id: unowned_topic.clone(),
+            slug: "unowned-doc".to_owned(),
+            title: "Unowned Collide".to_owned(),
+            brief_md: "Attempt overwrite.".to_owned(),
+            lead_thread_id: ThreadId::new("th_lead_unowned"),
+            scratch_project_id: ProjectId::new("proj_scratch_unowned"),
+            provider_instance_id: ProviderInstanceId::new("pi"),
+            model_selection: test_model(),
+            strict_enforcement: false,
+            worker_runtime_ceiling: Some(RuntimeMode::FullAccess),
+            max_auto_turns_per_human_turn: Some(15),
+            projects: vec![TopicProjectLinkInput {
+                project_id: proj_bound.clone(),
+                is_primary: true,
+                note: String::new(),
+            }],
+        })
+        .await
+        .unwrap()
+        .status,
+        CommandReceiptStatus::Accepted
+    );
+    let unowned_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/topics/{unowned_topic}/export"))
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unowned_resp.status(), StatusCode::CONFLICT);
+    assert!(
+        std::fs::read_to_string(&unowned_path)
+            .unwrap()
+            .contains("Do not overwrite me.")
+    );
+
     // Scratch-only Topic (0 bound projects) MUST return 400 Bad Request, not 404.
     let scratch_only_topic = TopicId::new("topic_export_scratch");
     assert_eq!(
@@ -866,6 +917,23 @@ async fn topic_lead_cross_machine_peer_delegation_enforces_guards_and_delegates_
         !advertised.contains(&"delegate_task"),
         "remote Topic Worker must not advertise delegate_task: {advertised:?}"
     );
+    // Remote Topic Worker MUST also be blocked from inline secret delivery.
+    let remote_router2 = build_router(remote_state.clone());
+    let (_, inline_secret_res) = mcp_call(
+        &remote_router2,
+        &remote_mcp_tok,
+        "request_secret",
+        json!({
+            "label": "API Key",
+            "reason": "test",
+            "delivery": "inline"
+        }),
+    )
+    .await;
+    assert!(
+        is_mcp_tool_error(&inline_secret_res),
+        "remote Topic Worker must be denied inline secret delivery: {inline_secret_res}"
+    );
 
     // 2e. P1-2: Remote RuntimeRequestOpened enters both remote and local Needs You under source Topic.
     remote_orch
@@ -903,6 +971,12 @@ async fn topic_lead_cross_machine_peer_delegation_enforces_guards_and_delegates_
         let l_att = cgear_core::ProjectionStore::list_pending_attention(ldb.connection()).unwrap();
         assert_eq!(l_att.len(), 1);
         assert_eq!(l_att[0].topic_id.as_ref(), Some(&topic_id));
+        assert_eq!(l_att[0].thread_id, remote_tid);
+        assert_eq!(l_att[0].request_id, "req_remote_cmd_1");
+        assert_eq!(
+            l_att[0].target_environment_id.as_ref(),
+            Some(&remote_meta.environment_id)
+        );
     }
 
     // 2f. P1-3: Concurrent duplicate clientRequestId MUST NOT create duplicate remote threads.

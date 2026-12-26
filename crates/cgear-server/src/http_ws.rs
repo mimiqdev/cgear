@@ -1048,23 +1048,35 @@ async fn export_topic_markdown(
             "Export directory escaped target project workspace root.",
         ));
     }
+    static EXPORT_WRITE_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let _export_guard = EXPORT_WRITE_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .map_err(|_| ApiError::internal("export lock poisoned"))?;
+
     let file_path = canonical_dir.join(format!("{slug}.md"));
-    if file_path.exists()
-        && let Ok(existing_md) = std::fs::read_to_string(&file_path)
-    {
+    if file_path.symlink_metadata().is_ok() {
+        let existing_md = std::fs::read_to_string(&file_path).map_err(|_| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "export_conflict",
+                format!(
+                    "Export path `.cgear/topics/{slug}.md` already exists and cannot be verified as owned by Topic {tid}."
+                ),
+                false,
+            )
+        })?;
         let expected_marker = format!("- **Topic ID**: `{tid}`");
         let existing_owner = existing_md
             .lines()
-            .find(|line| line.starts_with("- **Topic ID**: `"));
-        if let Some(owner_line) = existing_owner
-            && owner_line.trim() != expected_marker
-        {
+            .find(|line| line.starts_with("- **Topic ID**: `"))
+            .map(str::trim);
+        if existing_owner != Some(expected_marker.as_str()) {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
                 "export_conflict",
                 format!(
-                    "Export path `.cgear/topics/{slug}.md` already belongs to another Topic ({}).",
-                    owner_line.trim()
+                    "Export path `.cgear/topics/{slug}.md` already exists and is not owned by Topic {tid}."
                 ),
                 false,
             ));

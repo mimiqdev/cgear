@@ -2142,6 +2142,7 @@ export type AttentionRequestKind =
 export interface PendingAttentionItem {
   threadId: ThreadId;
   topicId?: TopicId;
+  targetEnvironmentId?: EnvironmentId;
   requestKind: AttentionRequestKind;
   requestId: string;
   title: string;

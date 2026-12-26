@@ -37,16 +37,19 @@ export function buildAllTopicRows(
   environments: readonly AllTopicsEnvironmentInput[],
   attentionItems: readonly ScopedAttentionItem[],
 ): AllTopicRow[] {
-  const attentionByTopic = new Map<string, { count: number; high: boolean }>();
+  const attentionByTopicId = new Map<string, { count: number; high: boolean }>();
+  const seenRemoteKeys = new Set<string>();
   for (const entry of attentionItems) {
     if (!entry.item.topicId) continue;
-    const key = `${entry.environmentId}:${entry.item.topicId}`;
-    const prev = attentionByTopic.get(key) ?? { count: 0, high: false };
+    const dedupKey = `${entry.item.targetEnvironmentId ?? entry.environmentId}:${entry.item.threadId}:${entry.item.requestId}`;
+    if (seenRemoteKeys.has(dedupKey)) continue;
+    seenRemoteKeys.add(dedupKey);
+    const prev = attentionByTopicId.get(entry.item.topicId) ?? { count: 0, high: false };
     prev.count += 1;
     if (isHighAttentionKind(entry.item.requestKind)) {
       prev.high = true;
     }
-    attentionByTopic.set(key, prev);
+    attentionByTopicId.set(entry.item.topicId, prev);
   }
 
   const rows: AllTopicRow[] = [];
@@ -75,7 +78,7 @@ export function buildAllTopicRows(
 
     for (const topic of env.topics) {
       const key = `${env.environmentId}:${topic.id}`;
-      const att = attentionByTopic.get(key) ?? { count: 0, high: false };
+      const att = attentionByTopicId.get(topic.id) ?? { count: 0, high: false };
       const workerStats = workersByLead.get(topic.leadThreadId) ?? {
         total: 0,
         running: 0,
