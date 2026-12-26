@@ -1,4 +1,4 @@
-import { cleanup, computed, effect, type JSX, Scroll, signal, Text, untracked, View } from "nsh";
+import { type Accessor, cleanup, computed, effect, type JSX, Scroll, signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton, Input, Progress } from "nsh/base";
 import {
   Alert,
@@ -34,7 +34,7 @@ import type {
   VcsStatusSnapshot,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
-import { UiIcon } from "./icons";
+import { UiIcon, UiIconButton } from "./icons";
 import { describeError } from "./logic";
 import { openExternalUrl } from "./PullRequestPanel";
 import {
@@ -77,15 +77,41 @@ import {
   type ThreadDetailsItemId,
   type ThreadDetailsStoredVisibility,
 } from "./threadDetailsItems";
+import type { ThreadDetailsPresentation } from "./threadDetailsLayout";
 
-export interface ThreadDetailsPanelProps {
-  registry: ClientRegistry;
+export interface ThreadDetailsActionsProps {
   onOpenSubagent: (id: ThreadId | null) => void;
   onOpenPullRequest?: () => void;
   onOpenIssue?: (link: ThreadIssueLink) => void;
   onOpenChanges?: () => void;
   onRunProjectScript?: (script: ProjectScript) => void;
   onOpenProjectScripts?: () => void;
+}
+
+export interface ThreadDetailsPanelProps extends ThreadDetailsActionsProps {
+  registry: ClientRegistry;
+  /** Resolved presentation mode ("inline" docked on wide canvas, "popover" when narrow). */
+  presentation?: ThreadDetailsPresentation;
+  /** Controlled open state for the active presentation mode. */
+  open?: boolean;
+  /** Called when the user toggles the docked inline card from the header button. */
+  onToggleInline?: () => void;
+  /** Called when the popover open state changes in popover mode. */
+  onPopoverOpenChange?: (open: boolean) => void;
+}
+
+export interface ThreadDetailsInlineCardProps extends ThreadDetailsActionsProps {
+  registry: ClientRegistry;
+  width: number;
+  gap: number;
+  maxHeight: number;
+}
+
+interface ThreadDetailsCardBodyProps extends ThreadDetailsActionsProps {
+  registry: ClientRegistry;
+  active: Accessor<boolean>;
+  maxScrollHeight: Accessor<number>;
+  onDismiss?: () => void;
 }
 
 interface ParsedPlanTask {
@@ -245,9 +271,10 @@ function sectionHeader(
   );
 }
 
-export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
+function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
   const registry = props.registry;
-  const open = signal(false);
+  const open = () => props.active();
+  const dismiss = () => props.onDismiss?.();
   const customizing = signal(false);
   const previousExpanded = signal(false);
   const tasksExpanded = signal(false);
@@ -270,17 +297,26 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
     toast.success("Thread details reset to default.");
   };
 
-  // Close transient sub-views when changing environment or thread.
+  // Reset transient sub-views only when switching environment or thread (never on initial mount,
+  // because PopoverContent mounts lazily when opened).
+  let prevThreadScope: string | null | undefined = undefined;
   effect(() => {
-    registry.activeEnvironmentId();
-    registry.activeThreadId();
-    open.set(false);
+    const envId = registry.activeEnvironmentId();
+    const tid = registry.activeThreadId();
+    const scope = envId !== null && tid !== null ? `${envId}:${tid}` : null;
+    if (prevThreadScope === undefined) {
+      prevThreadScope = scope;
+      return;
+    }
+    if (scope === prevThreadScope) return;
+    prevThreadScope = scope;
+    dismiss();
     customizing.set(false);
     previousExpanded.set(false);
     tasksExpanded.set(false);
   });
 
-  // Reset customization view whenever popover closes.
+  // Reset customization view whenever card closes.
   effect(() => {
     if (!open()) customizing.set(false);
   });
@@ -328,7 +364,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
       const receipt = await registry.compactThread(envId, tid);
       if (receipt.status === "accepted") {
         toast.success("Context compacted.");
-        open.set(false);
+        dismiss();
       } else {
         toast.error(receipt.error ?? "Could not compact context.");
       }
@@ -646,7 +682,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
   });
 
   const showAgent = (id: ThreadId | null) => {
-    open.set(false);
+    dismiss();
     props.onOpenSubagent(id);
   };
 
@@ -773,7 +809,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                 class="min-w-0 flex-1 flex-row items-center gap-1.5 text-left"
                 accessibilityLabel={`Open issue ${formatIssueChipLabel(issue())}: ${issue().title}`}
                 onPress={() => {
-                  open.set(false);
+                  dismiss();
                   props.onOpenIssue?.(issue());
                 }}
               >
@@ -827,21 +863,23 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
   const renderEnvironment = () => (
     <If when={envInfo()}>
       {(info) => (
-        <View class={compactRowClass} testID="thread-details-environment">
-          <UiIcon name="server" class="size-3.5 shrink-0 tint-muted-foreground" />
-          <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
+        <View class="gap-0.5 px-2 py-1" testID="thread-details-environment">
+          <View class="flex-row items-center gap-2">
+            <UiIcon name="server" class="size-3.5 shrink-0 tint-muted-foreground" />
             <Text class="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
               {info().name}
             </Text>
-            <Text class="shrink-0 text-xs text-muted-foreground">{info().kindLabel}</Text>
+            <View class="shrink-0 flex-row items-center gap-1.5">
+              <View
+                accessibilityLabel={info().connectionLabel}
+                class={`size-1.5 rounded-full ${connectionDotClass(info().connectionState)}`}
+              />
+              <Text class="text-[11px] font-medium text-muted-foreground">{info().kindLabel}</Text>
+            </View>
           </View>
-          <View class="shrink-0 flex-row items-center gap-1">
-            <View
-              accessibilityLabel={info().connectionLabel}
-              class={`size-1.5 rounded-full ${connectionDotClass(info().connectionState)}`}
-            />
-            <Text class="text-xs font-mono text-muted-foreground">{info().endpoint}</Text>
-          </View>
+          <Text class="pl-5.5 truncate font-mono text-[11px] text-muted-foreground select-text">
+            {info().endpoint}
+          </Text>
         </View>
       )}
     </If>
@@ -896,7 +934,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
               accessibilityLabel="Edit project scripts"
               class="size-5 rounded-md"
               onPress={() => {
-                open.set(false);
+                dismiss();
                 props.onOpenProjectScripts?.();
               }}
             >
@@ -911,7 +949,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
               class={compactRowClass}
               disabled={props.onRunProjectScript === undefined}
               onPress={() => {
-                open.set(false);
+                dismiss();
                 props.onRunProjectScript?.(script());
               }}
             >
@@ -955,7 +993,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                 class={rowClass}
                 disabled={props.onOpenPullRequest === undefined}
                 onPress={() => {
-                  open.set(false);
+                  dismiss();
                   props.onOpenPullRequest?.();
                 }}
               >
@@ -994,7 +1032,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
           class={compactRowClass}
           disabled={props.onOpenChanges === undefined}
           onPress={() => {
-            open.set(false);
+            dismiss();
             props.onOpenChanges?.();
           }}
         >
@@ -1143,7 +1181,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
             testID={`lineage-thread-${thread().id}`}
             class={compactRowClass}
             onPress={() => {
-              open.set(false);
+              dismiss();
               registry.selectThread(thread().id);
             }}
           >
@@ -1475,164 +1513,252 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
   };
 
   return (
-    <UiTooltip
-      text="Thread details"
-      side="bottom"
-      align="end"
-      open={open() ? false : null}
-      trigger={
-        <Popover
-          open={open()}
-          onOpenChange={({ open: next }) => open.set(next)}
-          side="bottom"
-          align="end"
-          sideOffset={6}
-          trigger={
-            <View
-              role="button"
-              focusable
-              testID="header-thread-details"
-              accessibilityLabel="Toggle thread details panel"
-              accessibilityState={{ selected: open(), expanded: open() }}
-              class="size-7 shrink-0 cursor-pointer items-center justify-center rounded-md transition hover:bg-accent dark:hover:bg-accent/50 active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
-              classList={{ "bg-accent": open() }}
-            >
-              <UiIcon name="squareMenu" class="size-4 tint-muted-foreground" />
-            </View>
-          }
+    <View class="overflow-hidden">
+      <View class="flex-row items-center justify-between border-b border-border/50 px-3 py-2">
+        <Text class="text-xs font-medium text-muted-foreground">
+          {customizing() ? "Show in thread details" : "Thread details"}
+        </Text>
+        <Button
+          variant="ghost"
+          size="icon-xs"
+          testID="thread-details-customize"
+          accessibilityLabel="Choose what to show"
+          accessibilityState={{ selected: customizing() }}
+          class="size-6 rounded-md"
+          classList={{ "bg-accent": customizing() }}
+          onPress={() => customizing.set(!customizing())}
         >
-      <PopoverContent class="w-80 overflow-hidden rounded-xl border-border/80 bg-popover p-0 text-popover-foreground shadow-xl">
-        <View class="overflow-hidden">
-          <View class="flex-row items-center justify-between border-b border-border/50 px-3 py-2">
-            <Text class="text-xs font-medium text-muted-foreground">
-              {customizing() ? "Show in thread details" : "Thread details"}
-            </Text>
+          <UiIcon name="slidersHorizontal" class="size-3.5 tint-muted-foreground" />
+        </Button>
+      </View>
+
+      <Scroll style={{ maxHeight: props.maxScrollHeight() }}>
+        <If when={customizing()}>
+          <View class="gap-0.5 p-1.5" testID="thread-details-customize-menu">
+            <Each of={THREAD_DETAILS_ITEMS} key={(item) => item.id}>
+              {(item) => (
+                <Field
+                  orientation="horizontal"
+                  class="min-h-7 items-center justify-between gap-2 rounded-md px-2 py-1 hover:bg-accent/70"
+                >
+                  <FieldLabel
+                    label={item().label}
+                    class="min-w-0 flex-1 truncate text-xs font-normal text-foreground"
+                  />
+                  <Switch
+                    testID={`thread-details-toggle-${item().id}`}
+                    size="sm"
+                    checked={visibility()[item().id]}
+                    accessibilityLabel={item().label}
+                    onCheckedChange={() => toggleItem(item().id)}
+                  />
+                </Field>
+              )}
+            </Each>
+            <Separator class="my-1 bg-border/50" />
             <Button
               variant="ghost"
-              size="icon-xs"
-              testID="thread-details-customize"
-              accessibilityLabel="Choose what to show"
-              accessibilityState={{ selected: customizing() }}
-              class="size-6 rounded-md"
-              classList={{ "bg-accent": customizing() }}
-              onPress={() => customizing.set(!customizing())}
+              size="sm"
+              testID="thread-details-reset"
+              disabled={isDefaultVisibility()}
+              class="h-7 w-full justify-start gap-2 rounded-md px-2 text-xs"
+              onPress={resetVisibility}
             >
-              <UiIcon name="slidersHorizontal" class="size-3.5 tint-muted-foreground" />
+              <UiIcon name="rotateCcw" class="size-3.5 shrink-0 tint-muted-foreground" />
+              <Text
+                class="text-xs"
+                classList={{
+                  "text-muted-foreground/50": isDefaultVisibility(),
+                  "text-foreground": !isDefaultVisibility(),
+                }}
+              >
+                Reset to default
+              </Text>
             </Button>
           </View>
+        </If>
 
-          <Scroll style={{ maxHeight: 460 }}>
-            <If when={customizing()}>
-              <View class="gap-0.5 p-1.5" testID="thread-details-customize-menu">
-                <Each of={THREAD_DETAILS_ITEMS} key={(item) => item.id}>
-                  {(item) => (
-                    <Field
-                      orientation="horizontal"
-                      class="min-h-7 items-center justify-between gap-2 rounded-md px-2 py-1 hover:bg-accent/70"
-                    >
-                      <FieldLabel
-                        label={item().label}
-                        class="min-w-0 flex-1 truncate text-xs font-normal text-foreground"
-                      />
-                      <Switch
-                        testID={`thread-details-toggle-${item().id}`}
-                        size="sm"
-                        checked={visibility()[item().id]}
-                        accessibilityLabel={item().label}
-                        onCheckedChange={() => toggleItem(item().id)}
-                      />
-                    </Field>
-                  )}
-                </Each>
-                <Separator class="my-1 bg-border/50" />
+        <If when={!customizing()}>
+          <View>
+            <Each of={activeSections()} key={(section) => section.key}>
+              {(section, index) => (
+                <View>
+                  <If when={index() > 0}>
+                    <Separator class="bg-border/50" />
+                  </If>
+                  <View class="gap-0.5 px-1.5 py-1.5">
+                    <Each of={section().items} key={(item) => item.id}>
+                      {(item) => renderItem(item().id)}
+                    </Each>
+                  </View>
+                </View>
+              )}
+            </Each>
+
+            <If when={activeSections().length > 0}>
+              <Separator class="bg-border/50" />
+            </If>
+            <View class="gap-0.5 px-1.5 py-1.5">
+              {renderLinkedIssues()}
+            </View>
+
+            <If when={activeThread() !== null}>
+              <Separator class="bg-border/50" />
+              <View class="p-1.5">
                 <Button
                   variant="ghost"
                   size="sm"
-                  testID="thread-details-reset"
-                  disabled={isDefaultVisibility()}
+                  testID="thread-details-compact-context"
+                  disabled={compacting() || !canCompactContext()}
                   class="h-7 w-full justify-start gap-2 rounded-md px-2 text-xs"
-                  onPress={resetVisibility}
+                  onPress={() => void handleCompactContext()}
                 >
-                  <UiIcon name="rotateCcw" class="size-3.5 shrink-0 tint-muted-foreground" />
-                  <Text
-                    class="text-xs"
-                    classList={{
-                      "text-muted-foreground/50": isDefaultVisibility(),
-                      "text-foreground": !isDefaultVisibility(),
-                    }}
-                  >
-                    Reset to default
+                  <UiIcon name="minimize2" class="size-3.5 shrink-0 tint-muted-foreground" />
+                  <Text class="text-xs font-medium text-foreground">
+                    {compacting() ? "Compacting…" : "Compact context"}
                   </Text>
                 </Button>
               </View>
             </If>
 
-            <If when={!customizing()}>
-              <View>
-                <Each of={activeSections()} key={(section) => section.key}>
-                  {(section, index) => (
-                    <View>
-                      <If when={index() > 0}>
-                        <Separator class="bg-border/50" />
-                      </If>
-                      <View class="gap-0.5 px-1.5 py-1.5">
-                        <Each of={section().items} key={(item) => item.id}>
-                          {(item) => renderItem(item().id)}
-                        </Each>
-                      </View>
-                    </View>
-                  )}
-                </Each>
-
-                <If when={activeSections().length > 0}>
-                  <Separator class="bg-border/50" />
-                </If>
-                <View class="gap-0.5 px-1.5 py-1.5">
-                  {renderLinkedIssues()}
-                </View>
-
-                <If when={activeThread() !== null}>
-                  <Separator class="bg-border/50" />
-                  <View class="p-1.5">
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      testID="thread-details-compact-context"
-                      disabled={compacting() || !canCompactContext()}
-                      class="h-7 w-full justify-start gap-2 rounded-md px-2 text-xs"
-                      onPress={() => void handleCompactContext()}
-                    >
-                      <UiIcon name="minimize2" class="size-3.5 shrink-0 tint-muted-foreground" />
-                      <Text class="text-xs font-medium text-foreground">
-                        {compacting() ? "Compacting…" : "Compact context"}
-                      </Text>
-                    </Button>
-                  </View>
-                </If>
-
-                <If when={activeSections().length === 0}>
-                  <View class="p-1.5">
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      testID="thread-details-empty-customize"
-                      class="h-8 w-full justify-start gap-2 rounded-lg px-2 text-xs"
-                      onPress={() => customizing.set(true)}
-                    >
-                      <UiIcon name="slidersHorizontal" class="size-3.5 shrink-0 tint-muted-foreground" />
-                      <Text class="text-xs font-medium text-muted-foreground">
-                        Choose what to show
-                      </Text>
-                    </Button>
-                  </View>
-                </If>
+            <If when={activeSections().length === 0}>
+              <View class="p-1.5">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  testID="thread-details-empty-customize"
+                  class="h-8 w-full justify-start gap-2 rounded-lg px-2 text-xs"
+                  onPress={() => customizing.set(true)}
+                >
+                  <UiIcon name="slidersHorizontal" class="size-3.5 shrink-0 tint-muted-foreground" />
+                  <Text class="text-xs font-medium text-muted-foreground">
+                    Choose what to show
+                  </Text>
+                </Button>
               </View>
             </If>
-          </Scroll>
-        </View>
-      </PopoverContent>
-        </Popover>
-      }
-    />
+          </View>
+        </If>
+      </Scroll>
+    </View>
+  );
+}
+
+export function ThreadDetailsInlineCard(props: ThreadDetailsInlineCardProps) {
+  return (
+    <View
+      testID="thread-details-inline-card"
+      class="absolute z-20 overflow-hidden rounded-xl border border-border/80 bg-popover text-popover-foreground shadow-sm"
+      style={{
+        right: props.gap,
+        top: props.gap,
+        width: props.width,
+        maxHeight: props.maxHeight,
+      }}
+    >
+      <ThreadDetailsCardBody
+        registry={props.registry}
+        active={() => true}
+        maxScrollHeight={() => Math.max(120, props.maxHeight - 40)}
+        onOpenSubagent={props.onOpenSubagent}
+        onOpenPullRequest={props.onOpenPullRequest}
+        onOpenIssue={props.onOpenIssue}
+        onOpenChanges={props.onOpenChanges}
+        onRunProjectScript={props.onRunProjectScript}
+        onOpenProjectScripts={props.onOpenProjectScripts}
+      />
+    </View>
+  );
+}
+
+export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
+  const localPopoverOpen = signal(false);
+
+  effect(() => {
+    props.registry.activeEnvironmentId();
+    props.registry.activeThreadId();
+    if (props.onPopoverOpenChange === undefined) {
+      localPopoverOpen.set(false);
+    }
+  });
+
+  const presentation = computed<ThreadDetailsPresentation>(() => props.presentation ?? "popover");
+  const isOpen = computed(() =>
+    props.open !== undefined ? props.open : localPopoverOpen(),
+  );
+  const setPopoverOpen = (next: boolean) => {
+    if (props.onPopoverOpenChange !== undefined) {
+      props.onPopoverOpenChange(next);
+    } else {
+      localPopoverOpen.set(next);
+    }
+  };
+
+  return (
+    <View class="shrink-0">
+      <If when={presentation() === "inline"}>
+        <UiTooltip
+          text={isOpen() ? "Hide thread details" : "Show thread details"}
+          side="bottom"
+          align="end"
+          trigger={
+            <UiIconButton
+              icon="squareMenu"
+              size="sm"
+              active={isOpen()}
+              accessibilityLabel="Toggle thread details panel"
+              onPress={() => props.onToggleInline?.()}
+              testID="header-thread-details"
+            />
+          }
+        />
+      </If>
+
+      <If when={presentation() === "popover"}>
+        <UiTooltip
+          text="Thread details"
+          side="bottom"
+          align="end"
+          open={isOpen() ? false : null}
+          trigger={
+            <Popover
+              open={isOpen()}
+              onOpenChange={({ open: next }) => setPopoverOpen(next)}
+              side="bottom"
+              align="end"
+              sideOffset={6}
+              trigger={
+                <View
+                  role="button"
+                  focusable
+                  testID="header-thread-details"
+                  accessibilityLabel="Toggle thread details panel"
+                  accessibilityState={{ selected: isOpen(), expanded: isOpen() }}
+                  class="size-7 shrink-0 cursor-pointer items-center justify-center rounded-md transition hover:bg-accent dark:hover:bg-accent/50 active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
+                  classList={{ "bg-accent": isOpen() }}
+                >
+                  <UiIcon name="squareMenu" class="size-4 tint-muted-foreground" />
+                </View>
+              }
+            >
+              <PopoverContent class="w-[280px] overflow-hidden rounded-xl border-border/80 bg-popover p-0 text-popover-foreground shadow-xl">
+                <ThreadDetailsCardBody
+                  registry={props.registry}
+                  active={isOpen}
+                  maxScrollHeight={() => 460}
+                  onDismiss={() => setPopoverOpen(false)}
+                  onOpenSubagent={props.onOpenSubagent}
+                  onOpenPullRequest={props.onOpenPullRequest}
+                  onOpenIssue={props.onOpenIssue}
+                  onOpenChanges={props.onOpenChanges}
+                  onRunProjectScript={props.onRunProjectScript}
+                  onOpenProjectScripts={props.onOpenProjectScripts}
+                />
+              </PopoverContent>
+            </Popover>
+          }
+        />
+      </If>
+    </View>
   );
 }
