@@ -249,14 +249,6 @@ pub(crate) fn resolve_thread_workspace_root(
     let thread = ProjectionStore::get_thread_shell(conn, thread_id)
         .map_err(|err| ApiError::internal(err.to_string()))?
         .ok_or_else(|| ApiError::not_found(format!("Thread {thread_id} not found.")))?;
-    if let Some(root) = thread
-        .workspace
-        .as_ref()
-        .map(|ws| ws.root_path.trim())
-        .filter(|root| !root.is_empty())
-    {
-        return Ok(root.to_owned());
-    }
     let project = ProjectionStore::get_project_shell(conn, &thread.project_id)
         .map_err(|err| ApiError::internal(err.to_string()))?
         .ok_or_else(|| {
@@ -265,6 +257,22 @@ pub(crate) fn resolve_thread_workspace_root(
                 thread.project_id
             ))
         })?;
+    if project.project_kind == cgear_contracts::ProjectKind::TopicScratch {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Topic scratch workspace is private and not exposed via thread file endpoints.",
+            false,
+        ));
+    }
+    if let Some(root) = thread
+        .workspace
+        .as_ref()
+        .map(|ws| ws.root_path.trim())
+        .filter(|root| !root.is_empty())
+    {
+        return Ok(root.to_owned());
+    }
     let root = project.workspace_root.trim();
     if root.is_empty() {
         return Err(ApiError::bad_request(format!(
@@ -1365,6 +1373,7 @@ struct ServerInternalPaths {
     db_path: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     attachments_dir: PathBuf,
+    topic_scratch_root: Option<PathBuf>,
 }
 
 impl ServerInternalPaths {
@@ -1373,6 +1382,7 @@ impl ServerInternalPaths {
             db_path: state.db_path.clone(),
             state_dir: state.state_dir.clone(),
             attachments_dir: state.attachment_store.root_dir().to_path_buf(),
+            topic_scratch_root: state.orchestrator.topic_scratch_root(),
         }
     }
 
@@ -1385,6 +1395,13 @@ impl ServerInternalPaths {
         let attachments_dir = canonical_or_lexical(&self.attachments_dir);
         if is_path_within(path, &attachments_dir) {
             return true;
+        }
+
+        if let Some(ref scratch_root) = self.topic_scratch_root {
+            let canonical_scratch = canonical_or_lexical(scratch_root);
+            if is_path_within(path, &canonical_scratch) {
+                return true;
+            }
         }
 
         if let Some(ref db_path) = self.db_path {

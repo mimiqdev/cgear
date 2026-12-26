@@ -476,4 +476,41 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
             .unwrap();
         assert_eq!(inbox_resp.status(), StatusCode::FORBIDDEN, "uri={uri}");
     }
+
+    // 10. Thread file endpoints on Lead Thread AND absolute-path reads into topic-scratch MUST be 403 Forbidden.
+    let lead_files_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/threads/{lead_thread_id}/files"))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lead_files_resp.status(), StatusCode::FORBIDDEN);
+
+    let scratch_root = orchestrator
+        .get_project_shell(&scratch_project_id)
+        .unwrap()
+        .unwrap()
+        .workspace_root;
+    let secret_scratch_file = std::path::Path::new(&scratch_root).join("private.txt");
+    std::fs::write(&secret_scratch_file, "private scratch content").unwrap();
+    let abs_read_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/threads/{unrelated_thread_id}/files/read?path={}",
+                    secret_scratch_file.to_string_lossy()
+                ))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(abs_read_resp.status(), StatusCode::FORBIDDEN);
 }

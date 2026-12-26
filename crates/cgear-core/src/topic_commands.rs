@@ -994,6 +994,32 @@ pub(crate) fn build_topic_command(
                     format!("lead thread {thread_id} cannot be attached to another topic"),
                 ));
             }
+            if ProjectionStore::get_project_shell(tx, &thread.project_id)?
+                .is_some_and(|p| p.project_kind == ProjectKind::TopicScratch)
+            {
+                return Ok(reject(
+                    &topic_id,
+                    command_type,
+                    format!(
+                        "thread {thread_id} lives in a private topic scratch workspace and cannot be attached to another topic"
+                    ),
+                ));
+            }
+            if let Some(task) =
+                ProjectionStore::find_delegated_task_by_child_thread(tx, &thread_id)?
+                && let Some(owner_topic) =
+                    ProjectionStore::get_topic_by_lead_thread_id(tx, &task.parent_thread_id)?
+                && owner_topic.id != topic_id
+            {
+                return Ok(reject(
+                    &topic_id,
+                    command_type,
+                    format!(
+                        "thread {thread_id} is a delegated worker of topic {} and cannot be attached to topic {topic_id}",
+                        owner_topic.id
+                    ),
+                ));
+            }
             thread.attached_topic_id = Some(topic_id.clone());
             thread.updated_at = now;
             let tid_str = thread.id.to_string();

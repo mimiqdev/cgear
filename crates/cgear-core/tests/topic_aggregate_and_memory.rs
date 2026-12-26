@@ -1061,6 +1061,71 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
         .unwrap();
     assert_eq!(overlap_topic.status, CommandReceiptStatus::Rejected);
 
+    // 5. offer_handoff on Topic Lead is rejected (cannot strand Topic with Released Lead).
+    let lead_handoff = orch
+        .offer_handoff(
+            &t1_lead,
+            cgear_contracts::ThreadHandoffMode::ConversationOnly,
+            cgear_contracts::EnvironmentId::new("env_remote"),
+            None,
+            None,
+        )
+        .await;
+    assert!(lead_handoff.is_err(), "offer_handoff on topic lead must fail");
+
+    // 6. Delegated worker of Topic 1 cannot be attached to Topic 2 (prevents dual Topic membership).
+    let lead1_run = RunId::generate();
+    let l1_msg = orch
+        .dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: t1_lead.clone(),
+            run_id: lead1_run.clone(),
+            text: "delegate".to_owned(),
+            attachments: Vec::new(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            model_selection: None,
+            sender_thread_id: None,
+            queue_if_running: false,
+            restart_active: false,
+            fresh_context: false,
+            output_schema: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(l1_msg.status, CommandReceiptStatus::Accepted);
+    let worker_tid = ThreadId::new("thread_t1_worker_attach_guard");
+    let w_create = orch
+        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: DelegatedTaskId::generate(),
+            parent_thread_id: t1_lead.clone(),
+            parent_run_id: lead1_run,
+            child_thread_id: worker_tid.clone(),
+            child_run_id: RunId::generate(),
+            title: "T1 Worker".to_owned(),
+            task: "work".to_owned(),
+            role: None,
+            model_selection: test_model(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            isolation: None,
+            wake_policy: DelegatedWakePolicy::OnComplete,
+        })
+        .await
+        .unwrap();
+    assert_eq!(w_create.status, CommandReceiptStatus::Accepted);
+    let dual_attach = orch
+        .dispatch(OrchestrationCommand::TopicAttachThread {
+            command_id: CommandId::generate(),
+            topic_id: t2_id.clone(),
+            thread_id: worker_tid,
+        })
+        .await
+        .unwrap();
+    assert_eq!(dual_attach.status, CommandReceiptStatus::Rejected);
+
     // 4. Memory change updates ShellStream live push, incremental replay, and cold snapshot consistently.
     let mut live_sub = orch.subscribe_shell(None).unwrap();
     let snap_before = live_sub.recv().await.unwrap();
@@ -1329,6 +1394,55 @@ async fn outbox_indexed_fork_check_and_bounded_detail_retain_active_runs() {
     assert_eq!(detail.runs[0].id.as_str(), "run_fork_queued_1");
     assert_eq!(detail.checkpoints.len(), INITIAL_THREAD_RUN_LIMIT);
     assert_eq!(detail.delegated_tasks.len(), INITIAL_THREAD_RUN_LIMIT);
+
+    // Unconsumed compaction note MUST still be detected even after 25 unrelated system notes.
+    {
+        let mut db = orch.db().lock().unwrap();
+        db.transaction(|tx| -> anyhow::Result<()> {
+            let new_compact = serde_json::to_string(&TurnItem::SystemNote {
+                id: TurnItemId::new("item_compact_unconsumed"),
+                thread_id: fork_thread.clone(),
+                run_id: None,
+                level: cgear_contracts::SystemNoteLevel::Info,
+                message: format!("{}fresh summary", cgear_core::COMPACTION_NOTE_PREFIX),
+                created_at: now.clone(),
+            })?;
+            tx.execute(
+                "INSERT INTO turn_items (id, thread_id, run_id, ordinal, item_type, payload_json, created_at, updated_at)
+                 VALUES ('item_compact_unconsumed', ?1, NULL, 6000, 'system_note', ?2, ?3, ?3)",
+                rusqlite::params![fork_thread.as_str(), new_compact, now.as_str()],
+            )?;
+            for k in 1..=25i64 {
+                let goal_note = serde_json::to_string(&TurnItem::SystemNote {
+                    id: TurnItemId::new(format!("item_goal_{k}")),
+                    thread_id: fork_thread.clone(),
+                    run_id: None,
+                    level: cgear_contracts::SystemNoteLevel::Info,
+                    message: format!("Goal status check #{k}"),
+                    created_at: now.clone(),
+                })?;
+                tx.execute(
+                    "INSERT INTO turn_items (id, thread_id, run_id, ordinal, item_type, payload_json, created_at, updated_at)
+                     VALUES (?1, ?2, NULL, ?3, 'system_note', ?4, ?5, ?5)",
+                    rusqlite::params![
+                        format!("item_goal_{k}"),
+                        fork_thread.as_str(),
+                        6000 + k,
+                        goal_note,
+                        now.as_str(),
+                    ],
+                )?;
+            }
+            assert!(ProjectionStore::has_unconsumed_system_note_with_prefix(
+                tx,
+                &fork_thread,
+                cgear_core::COMPACTION_NOTE_PREFIX,
+                &RunId::new("run_next"),
+            )?);
+            Ok(())
+        })
+        .unwrap();
+    }
     assert!(
         elapsed.as_millis() < 150,
         "outbox-indexed fork check + bounded detail took {:?}",

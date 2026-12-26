@@ -1604,6 +1604,14 @@ impl Orchestrator {
             let Some(mut thread) = ProjectionStore::get_thread_shell(tx, thread_id)? else {
                 anyhow::bail!("thread {thread_id} not found");
             };
+            if ProjectionStore::get_topic_by_lead_thread_id(tx, thread_id)?.is_some()
+                || ProjectionStore::get_project_shell(tx, &thread.project_id)?
+                    .is_some_and(|p| p.project_kind == ProjectKind::TopicScratch)
+            {
+                anyhow::bail!(
+                    "cannot hand off topic lead or private topic scratch thread {thread_id}"
+                );
+            }
             anyhow::ensure!(checkpoint_recovery(tx, thread_id)?.is_none(), "finish checkpoint recovery before handoff");
             if mode == ThreadHandoffMode::WithWorkspace
                 && thread.workspace.as_ref().is_some_and(|ws| !ws.repositories.is_empty())
@@ -2183,6 +2191,15 @@ impl Orchestrator {
 
             let mut events = Vec::new();
             if let Some(mut existing) = ProjectionStore::get_thread_shell(tx, &payload.thread.id)? {
+                if ProjectionStore::get_topic_by_lead_thread_id(tx, &existing.id)?.is_some()
+                    || ProjectionStore::get_project_shell(tx, &existing.project_id)?
+                        .is_some_and(|p| p.project_kind == ProjectKind::TopicScratch)
+                {
+                    anyhow::bail!(
+                        "cannot receive handoff into private topic scratch thread {}",
+                        existing.id
+                    );
+                }
                 check_handoff_existing_thread(&existing, caller_fencing.as_ref(), &source_env)?;
                 check_receive_project(&payload, &existing)?;
                 // A valid handback also settles a missing acknowledgement of the move out.

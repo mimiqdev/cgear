@@ -1061,33 +1061,30 @@ impl ProjectionStore {
         Ok(found.is_some())
     }
 
-    /// O(1) check for whether a thread has an unconsumed system note (e.g., compaction or
-    /// merge-fork note) with `prefix`. Inspects only the latest 20 system notes and checks
-    /// whether any completed, started run produced a later item after that note's ordinal.
+    /// Checks whether a thread has an unconsumed system note (e.g., compaction or
+    /// merge-fork note) with `prefix`. Uses `idx_turn_items_thread_type_ordinal` to locate
+    /// the latest matching `system_note` (without a fixed count cutoff) and matches
+    /// `is_note_consumed_after` semantics (excluding `system_note` items and rewound runs).
     pub fn has_unconsumed_system_note_with_prefix(
         conn: &Connection,
         thread_id: &ThreadId,
         prefix: &str,
         exclude_run_id: &RunId,
     ) -> Result<bool> {
-        let mut stmt = conn.prepare_cached(
-            "SELECT ordinal, json_extract(payload_json, '$.message')
+        let pattern = format!("{prefix}%");
+        let latest_note_ordinal: Option<i64> = query_row_cached(
+            conn,
+            "SELECT ordinal
              FROM turn_items
-             WHERE thread_id = ?1 AND item_type = 'system_note'
+             WHERE thread_id = ?1
+               AND item_type = 'system_note'
+               AND json_extract(payload_json, '$.message') LIKE ?2
              ORDER BY ordinal DESC
-             LIMIT 20",
-        )?;
-        let mut latest_note_ordinal: Option<i64> = None;
-        let rows = stmt.query_map([thread_id.as_str()], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
-        })?;
-        for row in rows {
-            let (ordinal, message) = row?;
-            if message.as_deref().is_some_and(|m| m.starts_with(prefix)) {
-                latest_note_ordinal = Some(ordinal);
-                break;
-            }
-        }
+             LIMIT 1",
+            params![thread_id.as_str(), pattern],
+            |row| row.get(0),
+        )
+        .optional()?;
         let Some(note_ordinal) = latest_note_ordinal else {
             return Ok(false);
         };
@@ -1095,11 +1092,14 @@ impl ProjectionStore {
             conn,
             "SELECT 1
              FROM turn_items i
+             LEFT JOIN provider_turn_bindings b ON b.run_id = i.run_id
              JOIN runs r ON r.id = i.run_id
              WHERE i.thread_id = ?1
                AND i.ordinal > ?2
                AND i.run_id IS NOT NULL
                AND i.run_id != ?3
+               AND i.item_type != 'system_note'
+               AND b.rewound_to IS NULL
                AND r.status = 'completed'
                AND EXISTS (
                    SELECT 1 FROM effect_outbox e
