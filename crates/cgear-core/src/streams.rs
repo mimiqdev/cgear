@@ -298,6 +298,11 @@ impl ShellStream {
             let mut queue = VecDeque::new();
             let resolved_head = match classify_cursor(after_seq, head, pruned, MAX_SHELL_REPLAY_GAP) {
                 ReplayDecision::UpToDate => {
+                    let attention = ProjectionStore::list_pending_attention(tx)?;
+                    queue.push_back(ShellStreamMessage::AttentionUpdated {
+                        seq: head,
+                        items: attention,
+                    });
                     queue.push_back(ShellStreamMessage::Synchronized { seq: head });
                     head
                 }

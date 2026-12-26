@@ -3177,7 +3177,11 @@ impl Orchestrator {
                     release_claimed_notification(tx, &entry.id)?;
                     return Ok(InternalWrite::default());
                 }
-                if topic.max_auto_turns_per_human_turn > 0 {
+                // Merging into an already-queued waiting completion does not create a new
+                // auto-turn and therefore must not trip max_auto_turns_per_human_turn.
+                let will_merge_into_waiting =
+                    waiting_completion(tx, &parent_thread, &task, None)?.is_some();
+                if !will_merge_into_waiting && topic.max_auto_turns_per_human_turn > 0 {
                     let consecutive =
                         consecutive_auto_turns_since_human(tx, &topic.id, &topic.lead_thread_id)?;
                     if consecutive >= u64::from(topic.max_auto_turns_per_human_turn) {
@@ -4140,8 +4144,10 @@ impl Orchestrator {
                     thread.updated_at = completed_at.clone();
 
                     let is_archived = thread.archived_at.is_some();
-                    let topic_automation_paused =
-                        is_thread_topic_automation_paused(tx, &thread)?;
+                    let topic_for_settled = topic_for_thread(tx, &thread)?;
+                    let mut topic_automation_paused = topic_for_settled
+                        .as_ref()
+                        .is_some_and(|t| t.automation_paused);
                     let queued_candidate = if is_archived {
                         None
                     } else {
@@ -4157,7 +4163,6 @@ impl Orchestrator {
                     let is_antigravity =
                         thread.model_selection.instance_id.as_str() == "antigravity";
                     if !is_archived
-                        && !topic_automation_paused
                         && let Some(goal) = thread.goal.as_mut()
                         && goal.status == ThreadGoalStatus::Active
                     {
@@ -4171,16 +4176,41 @@ impl Orchestrator {
                         } else if check_text.contains("<!-- GOAL_CANCELLED -->") {
                             goal.status = ThreadGoalStatus::Cancelled;
                             goal.updated_at = completed_at.clone();
-                        } else if !ProjectionStore::expects_delegated_wake(tx, &thread_id)? {
-                            // Waiting for a child neither consumes the goal budget nor
-                            // schedules a competing turn. User queue promotion stays independent.
-                            goal.iterations = goal.iterations.saturating_add(1);
-                            goal.updated_at = completed_at.clone();
-                            if !is_antigravity
-                                && goal.iterations < 20
-                                && !thread.queue_held
-                                && !has_queued_runs
+                        } else if !topic_automation_paused
+                            && !ProjectionStore::expects_delegated_wake(tx, &thread_id)?
+                        {
+                            // Enforce max_auto_turns_per_human_turn on /goal continuations too.
+                            let budget_exhausted = if let Some(mut topic) = topic_for_settled.clone()
+                                && topic.max_auto_turns_per_human_turn > 0
+                                && consecutive_auto_turns_since_human(
+                                    tx,
+                                    &topic.id,
+                                    &topic.lead_thread_id,
+                                )? >= u64::from(topic.max_auto_turns_per_human_turn)
                             {
+                                topic.automation_paused = true;
+                                topic.revision += 1;
+                                topic.updated_at = completed_at.clone();
+                                topic_automation_paused = true;
+                                events.push(PendingEvent {
+                                    aggregate_kind: AggregateKind::Topic,
+                                    stream_id: topic.id.to_string(),
+                                    event: OrchestrationEvent::TopicUpdated { topic },
+                                });
+                                true
+                            } else {
+                                false
+                            };
+                            if !budget_exhausted {
+                                // Waiting for a child neither consumes the goal budget nor
+                                // schedules a competing turn. User queue promotion stays independent.
+                                goal.iterations = goal.iterations.saturating_add(1);
+                                goal.updated_at = completed_at.clone();
+                                if !is_antigravity
+                                    && goal.iterations < 20
+                                    && !thread.queue_held
+                                    && !has_queued_runs
+                                {
                                 let objective = goal.objective.clone();
                                 let continuation_text = format!(
                                     "Continue working toward the goal: {objective}. Emit <!-- GOAL_COMPLETE --> when verified."
@@ -4240,6 +4270,7 @@ impl Orchestrator {
                                 ));
                                 thread.item_count = thread.item_count.saturating_add(1);
                                 continuation = Some((cont_run, continuation_text));
+                                }
                             }
                         }
                     }
@@ -5633,6 +5664,13 @@ fn delete_single_thread(
     {
         task.status = RunStatus::Cancelled;
         task.work_state = DelegatedTaskWorkState::Cancelled;
+        release_coalesced_delegated_deliveries_if_cohort_settled(
+            tx,
+            &task.parent_thread_id,
+            &task.parent_run_id,
+            &task.task_id,
+            now,
+        )?;
         task.summary = Some("Child thread deleted.".to_owned());
         task.has_pending_approval = false;
         task.has_pending_question = false;
@@ -8805,7 +8843,11 @@ fn build_command(
                     .iter()
                     .any(|r| r.status == RunStatus::Running);
             if !has_running_run
-                && let Some(mut next_run) = find_next_queued_run(tx, &thread_id)?
+                && let Some(mut next_run) = find_next_queued_run_filtered(
+                    tx,
+                    &thread_id,
+                    is_thread_topic_automation_paused(tx, &thread)?,
+                )?
             {
                 let Some(prompt) = latest_user_prompt_for_run(tx, &thread_id, &next_run.id)?
                 else {
@@ -10350,6 +10392,17 @@ fn build_command(
 
             // Enforce Topic Lead delegation_grant (with live revocation check) vs normal parent narrowing.
             let (effective_mode, child_delegation_grant) = if let Some(ref topic) = topic_for_lead {
+                if topic.automation_paused {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: parent_thread_id.to_string(),
+                        command_type,
+                        error: format!(
+                            "cannot delegate task while Topic {} automation is paused",
+                            topic.id
+                        ),
+                    });
+                }
                 let Some(grant) = parent_run.delegation_grant.as_ref() else {
                     return Ok(CommandDecision::Reject {
                         aggregate_kind: AggregateKind::Thread,
@@ -11364,13 +11417,96 @@ fn build_command(
         | OrchestrationCommand::TopicMemoryRestore { .. }
         | OrchestrationCommand::TopicAttachThread { .. }
         | OrchestrationCommand::TopicDetachThread { .. }) => {
-            crate::topic_commands::build_topic_command(
+            let resume_topic_id = match &cmd {
+                OrchestrationCommand::TopicUpdate {
+                    topic_id,
+                    automation_paused: Some(false),
+                    ..
+                } => ProjectionStore::get_topic_shell(tx, topic_id)?
+                    .filter(|t| t.automation_paused)
+                    .map(|t| (t.id, t.lead_thread_id)),
+                _ => None,
+            };
+            let mut decision = crate::topic_commands::build_topic_command(
                 tx,
                 cmd,
                 fencing_origin,
                 topic_scratch_root,
-                now,
-            )
+                now.clone(),
+            )?;
+            if let (Some((_tid, lead_thread_id)), CommandDecision::Commit(commit)) =
+                (resume_topic_id, &mut decision)
+            {
+                let resumed_active = commit.events.iter().any(|ev| {
+                    matches!(
+                        &ev.event,
+                        OrchestrationEvent::TopicUpdated { topic }
+                            if !topic.automation_paused
+                                && topic.status == cgear_contracts::TopicStatus::Active
+                    )
+                });
+                if resumed_active
+                    && let Some(mut lead_thread) =
+                        ProjectionStore::get_thread_shell(tx, &lead_thread_id)?
+                    && lead_thread.archived_at.is_none()
+                    && !lead_thread.queue_held
+                    && lead_thread.active_run_id.is_none()
+                    && lead_thread.status == ThreadStatus::Idle
+                    && let Some(mut next_run) = find_next_queued_run(tx, &lead_thread_id)?
+                    && validate_topic_queued_run_start_inner(
+                        tx,
+                        &lead_thread,
+                        &next_run,
+                        max_mode,
+                        None,
+                        session_active_check,
+                        true,
+                    )?
+                    .is_none()
+                    && let Some(prompt) =
+                        latest_user_prompt_for_run(tx, &lead_thread_id, &next_run.id)?
+                {
+                    let effective_selection = queued_run_model_selection(&lead_thread, &next_run);
+                    let effective_mode = effective_queued_runtime_mode(
+                        tx,
+                        &lead_thread,
+                        &next_run,
+                        max_mode,
+                    )?;
+                    next_run.provider_instance_id = effective_selection.instance_id.clone();
+                    next_run.model_selection = effective_selection.clone();
+                    next_run.queue_order = None;
+                    next_run.runtime_mode = effective_mode;
+                    lead_thread.active_run_id = Some(next_run.id.clone());
+                    lead_thread.latest_run_id = Some(next_run.id.clone());
+                    lead_thread.provider_instance_id = effective_selection.instance_id.clone();
+                    lead_thread.model_selection = effective_selection;
+                    lead_thread.runtime_mode = effective_mode;
+                    lead_thread.status = ThreadStatus::Running;
+                    lead_thread.updated_at = now.clone();
+                    commit.events.push(thread_event(
+                        &lead_thread_id,
+                        OrchestrationEvent::RunUpdated {
+                            run: next_run.clone(),
+                        },
+                    ));
+                    commit.events.push(thread_event(
+                        &lead_thread_id,
+                        OrchestrationEvent::ThreadUpdated {
+                            thread: lead_thread,
+                        },
+                    ));
+                    commit.effects.push(PendingEffect::new(
+                        lead_thread_id.clone(),
+                        OutboxEffect::StartTurn {
+                            thread_id: lead_thread_id,
+                            run_id: next_run.id,
+                            prompt,
+                        },
+                    ));
+                }
+            }
+            Ok(decision)
         }
     }
 }
@@ -11532,6 +11668,13 @@ fn stop_delegated_task(
     task.has_pending_question = false;
     task.updated_at = now.clone();
     task.completed_at = Some(now.clone());
+    release_coalesced_delegated_deliveries_if_cohort_settled(
+        tx,
+        &task.parent_thread_id,
+        &task.parent_run_id,
+        &task.task_id,
+        now,
+    )?;
     cancel_queued_question_wakes(
         tx,
         &task.parent_thread_id,
@@ -11754,9 +11897,35 @@ fn validate_topic_queued_run_start(
     caller_session_id: Option<&str>,
     session_active_check: Option<&SessionActiveCheck>,
 ) -> Result<Option<String>> {
+    validate_topic_queued_run_start_inner(
+        tx,
+        thread,
+        queued_run,
+        max_mode,
+        caller_session_id,
+        session_active_check,
+        false,
+    )
+}
+
+fn validate_topic_queued_run_start_inner(
+    tx: &Transaction<'_>,
+    thread: &ThreadShell,
+    queued_run: &RunRecord,
+    max_mode: RuntimeMode,
+    caller_session_id: Option<&str>,
+    session_active_check: Option<&SessionActiveCheck>,
+    ignore_paused: bool,
+) -> Result<Option<String>> {
     let Some(topic) = topic_for_thread(tx, thread)? else {
         return Ok(None);
     };
+    if !ignore_paused && topic.automation_paused && queued_run.created_by == Actor::Agent {
+        return Ok(Some(format!(
+            "cannot start queued automatic run while Topic {} automation is paused",
+            topic.id
+        )));
+    }
     if thread.id != topic.lead_thread_id
         && !topic
             .projects
@@ -12148,17 +12317,7 @@ fn merge_waiting_completion(
 }
 
 fn is_thread_topic_automation_paused(tx: &Transaction<'_>, thread: &ThreadShell) -> Result<bool> {
-    if ProjectionStore::get_topic_by_lead_thread_id(tx, &thread.id)?
-        .is_some_and(|t| t.automation_paused)
-    {
-        return Ok(true);
-    }
-    if let Some(ref topic_id) = thread.attached_topic_id
-        && ProjectionStore::get_topic_shell(tx, topic_id)?.is_some_and(|t| t.automation_paused)
-    {
-        return Ok(true);
-    }
-    Ok(false)
+    Ok(topic_for_thread(tx, thread)?.is_some_and(|t| t.automation_paused))
 }
 
 fn consecutive_auto_turns_since_human(
@@ -12183,9 +12342,14 @@ fn consecutive_auto_turns_since_human(
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
     let floor = user_floor.max(resume_floor);
+    // Count only started/settled auto turns; queued wake runs that have not started yet
+    // (or are accumulating merged sibling completions) must not trip the circuit breaker.
     let count: u64 = tx.query_row(
         "SELECT COUNT(*) FROM runs
-         WHERE thread_id = ?1 AND ordinal > ?2 AND created_by = 'agent' AND status != 'cancelled'",
+         WHERE thread_id = ?1
+           AND ordinal > ?2
+           AND created_by = 'agent'
+           AND status IN ('running', 'completed', 'failed', 'interrupted')",
         params![lead_thread_id.as_str(), floor],
         |row| row.get(0),
     )?;
@@ -12251,6 +12415,42 @@ fn find_ready_sibling_delegated_notifications(
     Ok(out)
 }
 
+fn release_coalesced_delegated_deliveries_if_cohort_settled(
+    tx: &Transaction<'_>,
+    parent_thread_id: &ThreadId,
+    parent_run_id: &RunId,
+    settled_task_id: &DelegatedTaskId,
+    now: &IsoDateTime,
+) -> Result<i64> {
+    let active_siblings: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM delegated_tasks
+         WHERE parent_thread_id = ?1
+           AND parent_run_id = ?2
+           AND task_id != ?3
+           AND work_state IN ('working', 'waiting_for_children')
+           AND status IN ('queued', 'running')",
+        params![
+            parent_thread_id.as_str(),
+            parent_run_id.as_str(),
+            settled_task_id.as_str(),
+        ],
+        |row| row.get(0),
+    )?;
+    if active_siblings == 0 {
+        tx.execute(
+            "UPDATE effect_outbox
+             SET available_at = ?1, updated_at = ?1
+             WHERE thread_id = ?2
+               AND effect_type = 'deliverDelegatedResult'
+               AND status = 'pending'
+               AND available_at > ?1
+               AND json_extract(payload_json, '$.parentRunId') = ?3",
+            params![now.as_str(), parent_thread_id.as_str(), parent_run_id.as_str()],
+        )?;
+    }
+    Ok(active_siblings)
+}
+
 fn build_delegated_delivery_effect(
     tx: &Transaction<'_>,
     task: &DelegatedTaskRecord,
@@ -12266,19 +12466,12 @@ fn build_delegated_delivery_effect(
     if !is_topic_lead {
         return Ok(PendingEffect::new(task.parent_thread_id.clone(), effect));
     }
-    let active_siblings: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM delegated_tasks
-         WHERE parent_thread_id = ?1
-           AND parent_run_id = ?2
-           AND task_id != ?3
-           AND work_state IN ('working', 'waiting_for_children')
-           AND status IN ('queued', 'running')",
-        params![
-            task.parent_thread_id.as_str(),
-            task.parent_run_id.as_str(),
-            task.task_id.as_str(),
-        ],
-        |row| row.get(0),
+    let active_siblings = release_coalesced_delegated_deliveries_if_cohort_settled(
+        tx,
+        &task.parent_thread_id,
+        &task.parent_run_id,
+        &task.task_id,
+        now,
     )?;
     if active_siblings > 0 {
         let base_dt = chrono::DateTime::parse_from_rfc3339(now.as_str())
@@ -12293,17 +12486,6 @@ fn build_delegated_delivery_effect(
             IsoDateTime::new(delayed),
         ))
     } else {
-        // Last sibling in the cohort just settled: release any previously delayed pending
-        // delivery effects for this Lead thread so the batch wakes immediately.
-        tx.execute(
-            "UPDATE effect_outbox
-             SET available_at = ?1, updated_at = ?1
-             WHERE thread_id = ?2
-               AND effect_type = 'deliverDelegatedResult'
-               AND status = 'pending'
-               AND available_at > ?1",
-            params![now.as_str(), task.parent_thread_id.as_str()],
-        )?;
         Ok(PendingEffect::new(task.parent_thread_id.clone(), effect))
     }
 }

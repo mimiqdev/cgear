@@ -347,6 +347,8 @@ impl ProjectionStore {
         // Build fast lookup maps for topic ownership and thread titles.
         let mut topic_by_lead: std::collections::HashMap<String, TopicId> =
             std::collections::HashMap::new();
+        let mut archived_topic_ids: std::collections::HashSet<TopicId> =
+            std::collections::HashSet::new();
         let mut paused_topics: Vec<(TopicId, ThreadId, String, String)> = Vec::new();
         {
             let mut stmt = conn.prepare_cached(
@@ -367,7 +369,9 @@ impl ProjectionStore {
                 let (tid_str, lead_str, title, status, paused, updated_at) = row?;
                 let tid = TopicId::new(tid_str);
                 topic_by_lead.insert(lead_str.clone(), tid.clone());
-                if status == "active" && paused {
+                if status == "archived" {
+                    archived_topic_ids.insert(tid);
+                } else if status == "active" && paused {
                     paused_topics.push((tid, ThreadId::new(lead_str), title, updated_at));
                 }
             }
@@ -453,8 +457,15 @@ impl ProjectionStore {
                 let summary = prompt
                     .filter(|s| !s.trim().is_empty())
                     .or_else(|| reason.filter(|s| !s.trim().is_empty()));
+                let topic_id = resolve_topic_id(&thread_id);
+                if topic_id
+                    .as_ref()
+                    .is_some_and(|tid| archived_topic_ids.contains(tid))
+                {
+                    continue;
+                }
                 items.push(PendingAttentionItem {
-                    topic_id: resolve_topic_id(&thread_id),
+                    topic_id,
                     thread_id: ThreadId::new(thread_id),
                     request_kind,
                     request_id: req_id,
@@ -494,8 +505,15 @@ impl ProjectionStore {
                 let Some(request_id) = req_id.filter(|s| !s.trim().is_empty()) else {
                     continue;
                 };
+                let topic_id = resolve_topic_id(&thread_id);
+                if topic_id
+                    .as_ref()
+                    .is_some_and(|tid| archived_topic_ids.contains(tid))
+                {
+                    continue;
+                }
                 items.push(PendingAttentionItem {
-                    topic_id: resolve_topic_id(&thread_id),
+                    topic_id,
                     thread_id: ThreadId::new(thread_id),
                     request_kind: AttentionRequestKind::SecretRequest,
                     request_id,
@@ -523,18 +541,25 @@ impl ProjectionStore {
             });
         }
 
-        // 4. Interrupted Lead summaries (terminal child task whose observing Lead run ended abnormally
-        //    before completion was acknowledged).
+        // 4. Interrupted Lead summaries (terminal child task whose observing Lead run ended
+        //    abnormally — including after Lead already read/acknowledged the result — and has not
+        //    yet been superseded by a subsequent completed Lead run).
         {
             let mut stmt = conn.prepare_cached(
                 "SELECT dt.task_id, dt.parent_thread_id, dt.title, dt.updated_at
                  FROM delegated_tasks dt
                  JOIN runs r ON r.id = dt.observed_by_parent_run_id
-                 LEFT JOIN delegated_completion_delivery d ON d.task_id = dt.task_id
+                 JOIN threads t ON t.id = dt.parent_thread_id
                  WHERE dt.status IN ('completed', 'failed')
                    AND dt.notification_disposed_at IS NULL
+                   AND t.archived_at IS NULL
                    AND r.status IN ('failed', 'interrupted', 'cancelled')
-                   AND (d.delivery_json IS NULL OR json_extract(d.delivery_json, '$.state') != 'acknowledged')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM runs r2
+                       WHERE r2.thread_id = dt.parent_thread_id
+                         AND r2.ordinal > r.ordinal
+                         AND r2.status = 'completed'
+                   )
                  ORDER BY dt.updated_at ASC",
             )?;
             let rows = stmt.query_map([], |row| {
@@ -547,8 +572,15 @@ impl ProjectionStore {
             })?;
             for row in rows {
                 let (task_id, parent_thread_id, title, updated_at) = row?;
+                let topic_id = resolve_topic_id(&parent_thread_id);
+                if topic_id
+                    .as_ref()
+                    .is_some_and(|tid| archived_topic_ids.contains(tid))
+                {
+                    continue;
+                }
                 items.push(PendingAttentionItem {
-                    topic_id: resolve_topic_id(&parent_thread_id),
+                    topic_id,
                     thread_id: ThreadId::new(parent_thread_id),
                     request_kind: AttentionRequestKind::SummaryInterrupted,
                     request_id: task_id,

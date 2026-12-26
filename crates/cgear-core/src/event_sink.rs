@@ -586,6 +586,7 @@ fn events_may_change_attention(events: &[StoredEvent]) -> bool {
                 | OrchestrationEvent::TopicCreated { .. }
                 | OrchestrationEvent::TopicUpdated { .. }
                 | OrchestrationEvent::DelegatedTaskUpdated { .. }
+                | OrchestrationEvent::ProjectDeleted { .. }
                 | OrchestrationEvent::ThreadDeleted { .. }
                 | OrchestrationEvent::ThreadUpdated { .. }
                 | OrchestrationEvent::TurnItemUpserted {
@@ -593,7 +594,8 @@ fn events_may_change_attention(events: &[StoredEvent]) -> bool {
                 }
                 | OrchestrationEvent::RunUpdated {
                     run: cgear_contracts::RunRecord {
-                        status: cgear_contracts::RunStatus::Failed
+                        status: cgear_contracts::RunStatus::Completed
+                            | cgear_contracts::RunStatus::Failed
                             | cgear_contracts::RunStatus::Interrupted
                             | cgear_contracts::RunStatus::Cancelled,
                         ..

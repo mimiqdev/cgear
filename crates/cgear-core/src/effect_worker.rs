@@ -2418,6 +2418,12 @@ async fn continue_interrupted_threads_on_startup(orchestrator: &Orchestrator) ->
             {
                 continue;
             }
+            if let Some(ref parent_id) = thread.lineage.parent_thread_id
+                && ProjectionStore::get_topic_by_lead_thread_id(conn, parent_id)?
+                    .is_some_and(|t| t.automation_paused)
+            {
+                continue;
+            }
             if let Some(ref topic_id) = thread.attached_topic_id
                 && ProjectionStore::get_topic_shell(conn, topic_id)?
                     .is_some_and(|t| t.automation_paused)

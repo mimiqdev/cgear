@@ -772,3 +772,327 @@ async fn merged_and_withdrawn_completions_enforce_24kb_budget_for_large_cohorts(
         rebuilt_text.len()
     );
 }
+
+#[tokio::test]
+async fn summary_interrupted_after_ack_reconnect_attention_and_project_delete_cleanup() {
+    let (orch, dir) = new_orchestrator();
+    let proj = create_user_project(&orch, "proj_sum", dir.path()).await;
+    let (topic_id, lead_tid, _) = create_topic(
+        &orch,
+        "topic_sum",
+        "th_lead_sum",
+        "proj_scratch_sum",
+        vec![TopicProjectLinkInput {
+            project_id: proj.clone(),
+            note: "main".to_owned(),
+            is_primary: true,
+        }],
+        15,
+    )
+    .await;
+
+    let lead_run = start_human_lead_run(&orch, &lead_tid, "Launch worker").await;
+    let (task_id, worker_tid, worker_run) =
+        spawn_worker(&orch, &lead_tid, &lead_run, &proj, "Acked Worker").await;
+
+    // Worker completes, Lead explicitly reads & acknowledges the task during lead_run,
+    // and then lead_run fails before producing a final summary.
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: worker_tid.clone(),
+        run_id: worker_run,
+        native_turn_id: None,
+        summary: Some("All tests green".to_owned()),
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .expect("settle worker");
+
+    orch.mark_delegated_task_delivered_by(&task_id, Some(&lead_run))
+        .await
+        .expect("ack task");
+
+    orch.ingest_provider_event(ProviderEvent::TurnFailed {
+        thread_id: lead_tid.clone(),
+        run_id: lead_run,
+        native_turn_id: None,
+        message: "provider disconnected".to_owned(),
+        code: None,
+        retryable: true,
+        failed_at: IsoDateTime::now(),
+    })
+    .await
+    .expect("fail lead");
+
+    // 1. SummaryInterrupted MUST appear even though task was acknowledged!
+    let items = {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::list_pending_attention(db.connection()).unwrap()
+    };
+    assert!(
+        items.iter().any(|i| {
+            i.request_kind == AttentionRequestKind::SummaryInterrupted
+                && i.thread_id == lead_tid
+                && i.request_id == task_id.as_str()
+                && i.topic_id.as_ref() == Some(&topic_id)
+        }),
+        "expected SummaryInterrupted after acknowledged task + TurnFailed, got: {items:?}"
+    );
+
+    // 2. Reconnecting at exact head seq (UpToDate) MUST emit AttentionUpdated before Synchronized!
+    let head_seq = {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::latest_seq(db.connection()).unwrap() as i64
+    };
+    let mut sub = orch.subscribe_shell(Some(head_seq)).expect("reconnect at head");
+    let first = sub.try_recv().expect("expected AttentionUpdated on UpToDate reconnect");
+    assert!(matches!(first, ShellStreamMessage::AttentionUpdated { .. }));
+    let second = sub.try_recv().expect("expected Synchronized");
+    assert!(matches!(second, ShellStreamMessage::Synchronized { .. }));
+
+    // 3. Subsequent completed Lead run clears SummaryInterrupted.
+    let recovery_run = start_human_lead_run(&orch, &lead_tid, "Please summarize").await;
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: lead_tid.clone(),
+        run_id: recovery_run,
+        native_turn_id: None,
+        summary: Some("Done".to_owned()),
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .expect("settle recovery");
+    let items_after = {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::list_pending_attention(db.connection()).unwrap()
+    };
+    assert!(
+        !items_after
+            .iter()
+            .any(|i| i.request_kind == AttentionRequestKind::SummaryInterrupted),
+        "expected SummaryInterrupted cleared after subsequent completed Lead run"
+    );
+
+    // 4. Deleting a plain project with a pending RuntimeRequest broadcasts live AttentionUpdated!
+    let plain_proj = create_user_project(&orch, "proj_plain_del", dir.path()).await;
+    let plain_tid = ThreadId::new("th_plain_del");
+    let create_th = orch
+        .dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: plain_tid.clone(),
+            project_id: plain_proj.clone(),
+            title: "Plain".to_owned(),
+            model_selection: test_model(),
+            runtime_mode: RuntimeMode::ApprovalRequired,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: None,
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: None,
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .expect("create plain thread");
+    assert_eq!(create_th.status, CommandReceiptStatus::Accepted);
+    let plain_run = start_human_lead_run(&orch, &plain_tid, "Run cmd").await;
+    orch.ingest_provider_event(ProviderEvent::RuntimeRequestOpened {
+        thread_id: plain_tid.clone(),
+        run_id: plain_run,
+        request_id: RequestId::new("req_plain_del"),
+        native_request_id: None,
+        kind: RuntimeRequestKind::Command,
+        prompt: Some("ls".to_owned()),
+        reason: None,
+        tool_name: Some("bash".to_owned()),
+        input: None,
+        questions: Vec::new(),
+        created_at: IsoDateTime::now(),
+    })
+    .await
+    .expect("open req");
+
+    let mut live_sub = orch.subscribe_shell(None).expect("live sub");
+    while live_sub.try_recv().is_some() {}
+
+    let del = orch
+        .dispatch(OrchestrationCommand::ProjectDelete {
+            command_id: CommandId::generate(),
+            project_id: plain_proj,
+        })
+        .await
+        .expect("delete project");
+    assert_eq!(del.status, CommandReceiptStatus::Accepted);
+
+    let mut saw_cleared = false;
+    while let Some(msg) = live_sub.try_recv() {
+        if let ShellStreamMessage::AttentionUpdated { items, .. } = msg
+            && !items.iter().any(|i| i.request_id == "req_plain_del")
+        {
+            saw_cleared = true;
+        }
+    }
+    assert!(saw_cleared, "expected live AttentionUpdated clearing deleted project's pending request");
+}
+
+#[tokio::test]
+async fn paused_topic_blocks_delegation_and_queue_resume_and_unpause_promotes_queued_wake() {
+    let (orch, dir) = new_orchestrator();
+    let proj = create_user_project(&orch, "proj_qres", dir.path()).await;
+    let (topic_id, lead_tid, _) = create_topic(
+        &orch,
+        "topic_qres",
+        "th_lead_qres",
+        "proj_scratch_qres",
+        vec![TopicProjectLinkInput {
+            project_id: proj.clone(),
+            note: "main".to_owned(),
+            is_primary: true,
+        }],
+        1, // max_auto_turns_per_human_turn = 1
+    )
+    .await;
+
+    // Lead is running; spawn 2 workers and deliver BOTH while Lead is busy -> they merge into
+    // 1 single queued wake run WITHOUT prematurely tripping max_auto_turns == 1!
+    let lead_run = start_human_lead_run(&orch, &lead_tid, "Start 2 workers").await;
+    let (t1, w1_tid, w1_run) = spawn_worker(&orch, &lead_tid, &lead_run, &proj, "W1").await;
+    let (t2, w2_tid, w2_run) = spawn_worker(&orch, &lead_tid, &lead_run, &proj, "W2").await;
+
+    for (tid, rid, tsk) in [(w1_tid, w1_run, &t1), (w2_tid, w2_run, &t2)] {
+        orch.ingest_provider_event(ProviderEvent::TurnSettled {
+            thread_id: tid,
+            run_id: rid,
+            native_turn_id: None,
+            summary: Some("done".to_owned()),
+            usage: None,
+            completed_at: IsoDateTime::now(),
+        })
+        .await
+        .expect("settle w");
+        let out = orch
+            .deliver_delegated_result(&lead_tid, tsk, None)
+            .await
+            .expect("deliver merged");
+        assert_eq!(out, DelegatedResultDeliveryOutcome::Delivered);
+    }
+
+    // Topic must NOT be paused after merging two results into one queued wake.
+    let topic_now = {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::get_topic_shell(db.connection(), &topic_id)
+            .unwrap()
+            .unwrap()
+    };
+    assert!(!topic_now.automation_paused);
+
+    // Pause Topic while Lead is still running and wake run is queued.
+    let pause = orch
+        .dispatch(OrchestrationCommand::TopicUpdate {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            expected_revision: None,
+            title: None,
+            strict_enforcement: None,
+            worker_runtime_ceiling: None,
+            automation_paused: Some(true),
+            max_auto_turns_per_human_turn: None,
+            default_model_selection: None,
+            clear_default_model: false,
+            status: None,
+        })
+        .await
+        .expect("pause");
+    assert_eq!(pause.status, CommandReceiptStatus::Accepted);
+
+    // Delegating a new worker while paused MUST be rejected.
+    let rejected_deleg = orch
+        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: DelegatedTaskId::generate(),
+            parent_thread_id: lead_tid.clone(),
+            parent_run_id: lead_run.clone(),
+            child_thread_id: ThreadId::generate(),
+            child_run_id: RunId::generate(),
+            title: "Blocked while paused".to_owned(),
+            task: "nope".to_owned(),
+            role: None,
+            model_selection: test_model(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            isolation: Some(WorkspaceMode::Shared),
+            wake_policy: DelegatedWakePolicy::OnComplete,
+            target_project_id: Some(proj.clone()),
+            target_thread_id: None,
+        })
+        .await
+        .expect("deleg while paused");
+    assert_eq!(rejected_deleg.status, CommandReceiptStatus::Rejected);
+
+    // Settle Lead while paused -> queued automatic wake stays Queued (Lead goes Idle).
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: lead_tid.clone(),
+        run_id: lead_run,
+        native_turn_id: None,
+        summary: Some("lead done".to_owned()),
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .expect("settle lead");
+
+    // QueueResume while paused MUST NOT promote the queued automatic wake run.
+    let qres = orch
+        .dispatch(OrchestrationCommand::QueueResume {
+            command_id: CommandId::generate(),
+            thread_id: lead_tid.clone(),
+        })
+        .await
+        .expect("queue resume while paused");
+    assert_eq!(qres.status, CommandReceiptStatus::Accepted);
+    let lead_after_qres = {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::get_thread_shell(db.connection(), &lead_tid)
+            .unwrap()
+            .unwrap()
+    };
+    assert!(
+        lead_after_qres.active_run_id.is_none(),
+        "QueueResume must not start automatic wake while Topic is paused"
+    );
+
+    // Unpausing Topic MUST immediately promote the already-queued wake run!
+    let unpause = orch
+        .dispatch(OrchestrationCommand::TopicUpdate {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            expected_revision: None,
+            title: None,
+            strict_enforcement: None,
+            worker_runtime_ceiling: None,
+            automation_paused: Some(false),
+            max_auto_turns_per_human_turn: None,
+            default_model_selection: None,
+            clear_default_model: false,
+            status: None,
+        })
+        .await
+        .expect("unpause");
+    assert_eq!(unpause.status, CommandReceiptStatus::Accepted);
+
+    let lead_after_unpause = {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::get_thread_shell(db.connection(), &lead_tid)
+            .unwrap()
+            .unwrap()
+    };
+    assert!(
+        lead_after_unpause.active_run_id.is_some(),
+        "TopicUpdate unpause must promote already-queued wake run when Lead is idle"
+    );
+}

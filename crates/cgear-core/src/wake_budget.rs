@@ -79,7 +79,7 @@ fn compact_ref_line(task: &DelegatedTaskRecord) -> String {
 
 fn pagination_footer(remaining: usize) -> String {
     format!(
-        "\n... 另有 {remaining} 项已完成任务，请调用 cgear_topic_get 或 task_status 分页查看"
+        "\n... 另有 {remaining} 项已完成任务，请调用 cgear_thread_list 或 task_status 分页查看"
     )
 }
 
