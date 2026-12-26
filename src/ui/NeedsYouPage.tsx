@@ -1,0 +1,208 @@
+import { Scroll, Text, View, computed, signal } from "nsh";
+import { Alert, AlertDescription, Badge, Button } from "nsh-shadcn";
+
+import type { EnvironmentId, TopicId } from "../contracts";
+import type { ClientRegistry } from "../runtime/registry";
+import { UiIcon } from "./icons";
+import {
+  filterAttentionByTopic,
+  formatAttentionKindLabel,
+  isHighAttentionKind,
+  type AttentionKey,
+  type ScopedAttentionItem,
+} from "./needsYouLogic";
+
+export interface NeedsYouPageProps {
+  registry: ClientRegistry;
+  topicFilter?: { environmentId: EnvironmentId; topicId: TopicId; title?: string } | null;
+  onClearTopicFilter?: () => void;
+  onOpenAttentionItem: (entry: ScopedAttentionItem, anchorKey: AttentionKey) => void;
+  onBackToChat: () => void;
+  titleBarLeftInset?: number;
+  titleBarRightInset?: number;
+}
+
+export function NeedsYouPage(props: NeedsYouPageProps) {
+  const resumingKey = signal<string | null>(null);
+  const errorMessage = signal<string | null>(null);
+
+  const allItems = computed<ScopedAttentionItem[]>(() => props.registry.getAllPendingAttention());
+  const visibleItems = computed<ScopedAttentionItem[]>(() =>
+    filterAttentionByTopic(
+      allItems(),
+      props.topicFilter
+        ? { environmentId: props.topicFilter.environmentId, topicId: props.topicFilter.topicId }
+        : null,
+    ),
+  );
+  const hasStaleItems = computed(() => visibleItems().some((entry) => entry.stale));
+
+  async function handleResumePausedTopic(entry: ScopedAttentionItem): Promise<void> {
+    if (entry.item.topicId === undefined || resumingKey() !== null) return;
+    resumingKey.set(entry.key);
+    errorMessage.set(null);
+    try {
+      const store = props.registry.getStore(entry.environmentId);
+      const topic = store?.topics().find((t) => t.id === entry.item.topicId);
+      await props.registry.dispatchCommand(entry.environmentId, {
+        type: "topicUpdate",
+        commandId: `cmd_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        topicId: entry.item.topicId,
+        ...(topic !== undefined ? { expectedRevision: topic.revision } : {}),
+        automationPaused: false,
+      });
+    } catch (err) {
+      errorMessage.set(err instanceof Error ? err.message : String(err));
+    } finally {
+      resumingKey.set(null);
+    }
+  }
+
+  return (
+    <View testID="needs-you-page" class="flex-1 min-h-0 flex-col bg-background">
+      {/* Compact desktop IDE pane header (h-11) */}
+      <View
+        class="h-11 shrink-0 flex-row items-center justify-between gap-2 border-b border-border/70 px-4"
+        style={{
+          paddingLeft: (props.titleBarLeftInset ?? 0) + 16,
+          paddingRight: (props.titleBarRightInset ?? 0) + 16,
+        }}
+      >
+        <View class="flex-row items-center gap-2 min-w-0">
+          <UiIcon name="bell" class="size-4 shrink-0 tint-destructive" />
+          <Text class="text-sm font-semibold text-foreground">Needs You</Text>
+          <Badge
+            variant={visibleItems().length > 0 ? "destructive" : "secondary"}
+            label={`${visibleItems().length}`}
+          />
+          <If when={props.topicFilter !== null && props.topicFilter !== undefined}>
+            <View class="flex-row items-center gap-1 rounded-md border border-border bg-muted/40 px-2 py-0.5">
+              <Text class="text-[11px] text-muted-foreground">
+                {`Topic: ${props.topicFilter?.title ?? props.topicFilter?.topicId ?? ""}`}
+              </Text>
+              <Button
+                variant="ghost"
+                size="xs"
+                label="Clear"
+                class="h-4 px-1 text-[10px]"
+                testID="needs-you-clear-filter"
+                onPress={() => props.onClearTopicFilter?.()}
+              />
+            </View>
+          </If>
+        </View>
+        <Button
+          variant="ghost"
+          size="xs"
+          label="Back to Chat"
+          testID="needs-you-back-to-chat"
+          onPress={() => props.onBackToChat()}
+        />
+      </View>
+
+      <If when={hasStaleItems()}>
+        <Alert
+          testID="needs-you-stale-banner"
+          class="shrink-0 rounded-none border-x-0 border-t-0 border-b border-border bg-muted/50 px-4 py-1.5"
+        >
+          <AlertDescription
+            description="One or more servers are disconnected; items marked Stale may already be resolved."
+            class="text-xs text-muted-foreground"
+          />
+        </Alert>
+      </If>
+
+      <If when={errorMessage() !== null}>
+        <Alert
+          variant="destructive"
+          class="shrink-0 rounded-none border-x-0 border-t-0 border-b border-destructive/30 bg-destructive/10 px-4 py-1.5"
+        >
+          <AlertDescription description={errorMessage() ?? ""} class="text-xs" />
+        </Alert>
+      </If>
+
+      <Scroll class="flex-1 min-h-0" contentStyle={{ padding: 16 }}>
+        <View class="mx-auto w-full max-w-[780px] flex-col gap-2">
+          <If when={visibleItems().length === 0}>
+            <View
+              testID="needs-you-empty"
+              class="flex-col items-center justify-center gap-2 rounded-lg border border-border/60 bg-card/40 px-6 py-10"
+            >
+              <Text class="text-sm font-medium text-foreground">All caught up</Text>
+              <Text class="text-xs text-muted-foreground">
+                No approvals, secrets, paused Topics, or interrupted summaries need your attention.
+              </Text>
+            </View>
+          </If>
+
+          <Each of={visibleItems()} key={(entry) => entry.key}>
+            {(entry) => (
+              <View
+                testID={`needs-you-item-${entry().item.requestId}`}
+                class="flex-row items-center gap-2 rounded-lg border border-border/70 bg-card px-3.5 py-2.5 hover:border-border hover:bg-accent/30"
+              >
+                <View
+                  role="button"
+                  focusable
+                  testID={`needs-you-open-${entry().item.requestId}`}
+                  onPress={() => props.onOpenAttentionItem(entry(), entry().key)}
+                  class="flex-1 min-w-0 flex-col gap-1.5"
+                >
+                  <View class="flex-row items-center gap-1.5 min-w-0">
+                    <Badge
+                      variant={
+                        isHighAttentionKind(entry().item.requestKind) ? "destructive" : "secondary"
+                      }
+                      label={formatAttentionKindLabel(entry().item.requestKind)}
+                    />
+                    <If when={entry().topicTitle !== undefined}>
+                      <Badge variant="outline" label={entry().topicTitle ?? ""} />
+                    </If>
+                    <If when={entry().stale}>
+                      <Badge variant="outline" label="Stale" />
+                    </If>
+                    <Text class="truncate text-xs font-medium text-foreground">
+                      {entry().item.title}
+                    </Text>
+                  </View>
+
+                  <If when={(entry().item.summary ?? "").trim() !== ""}>
+                    <Text class="text-xs text-muted-foreground">
+                      {entry().item.summary ?? ""}
+                    </Text>
+                  </If>
+
+                  <View class="flex-row items-center justify-between gap-2">
+                    <Text class="truncate text-[11px] text-muted-foreground/75">
+                      {`${entry().threadTitle ?? entry().item.threadId} · ${entry().environmentName}`}
+                    </Text>
+                    <Text class="text-[11px] text-muted-foreground/65">
+                      Open in Chat →
+                    </Text>
+                  </View>
+                </View>
+
+                <If
+                  when={
+                    entry().item.requestKind === "automation_paused" &&
+                    entry().item.topicId !== undefined &&
+                    !entry().stale
+                  }
+                >
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    label="Resume"
+                    disabled={resumingKey() === entry().key}
+                    testID={`needs-you-resume-${entry().item.topicId ?? ""}`}
+                    onPress={() => void handleResumePausedTopic(entry())}
+                  />
+                </If>
+              </View>
+            )}
+          </Each>
+        </View>
+      </Scroll>
+    </View>
+  );
+}

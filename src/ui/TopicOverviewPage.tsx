@@ -560,7 +560,54 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     }
   };
 
-  const workers = computed(() => leadThreadDetail()?.delegatedTasks ?? []);
+  const workers = computed(() => {
+    const delegated = leadThreadDetail()?.delegatedTasks ?? [];
+    if (delegated.length > 0) return delegated;
+    // Cold-start fallback when Overview is opened directly from a Worker thread before
+    // Lead detail has streamed in: project active child threads from the shell store.
+    const s = store();
+    if (!s) return [];
+    const leadId = liveTopic().leadThreadId;
+    return s
+      .threads()
+      .filter(
+        (t) =>
+          (t.archivedAt === undefined || t.archivedAt === null) &&
+          t.id !== leadId &&
+          t.lineage.parentThreadId === leadId,
+      )
+      .map((t) => {
+        const isActive = t.status === "running" || t.status === "waiting_approval";
+        const isFailed = t.status === "error" || t.status === "interrupted";
+        return {
+          taskId: t.id,
+          parentThreadId: leadId,
+          parentRunId: t.latestRunId ?? "",
+          childThreadId: t.id,
+          childRunId: t.latestRunId ?? null,
+          title: t.title,
+          role: "worker",
+          modelSelection: t.modelSelection,
+          runtimeMode: t.runtimeMode,
+          interactionMode: t.interactionMode,
+          status: isActive
+            ? ("running" as const)
+            : isFailed
+              ? ("failed" as const)
+              : ("completed" as const),
+          workState: isActive
+            ? ("working" as const)
+            : isFailed
+              ? ("failed" as const)
+              : ("completed" as const),
+          hasPendingApproval: t.pendingRequestCount > 0 || t.status === "waiting_approval",
+          hasPendingQuestion: false,
+          createdAt: t.createdAt,
+          updatedAt: t.updatedAt,
+          completedAt: null,
+        };
+      });
+  });
 
   return (
     <Scroll class="flex-1 bg-background" testID="topic-overview-page">

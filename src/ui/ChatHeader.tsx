@@ -164,7 +164,39 @@ export function ChatHeader(props: ChatHeaderProps) {
   const createPrBody = signal("");
   const createPrBase = signal("");
   const createPrDraft = signal(false);
-  const activeTopicInfo = computed(() => props.registry.getActiveTopic());
+  const activeTopicCtx = computed(() => props.registry.getActiveTopicContext());
+  const activeTopicInfo = computed(() => {
+    const ctx = activeTopicCtx();
+    return ctx !== null ? { environmentId: ctx.environmentId, topic: ctx.topic } : null;
+  });
+  const activeTopicAttentionCount = computed(() => {
+    const ctx = activeTopicCtx();
+    if (ctx === null) return 0;
+    return props.registry.getTopicPendingAttention(ctx.environmentId, ctx.topic.id).length;
+  });
+  const activeTopicConnectionStale = computed(() => {
+    const ctx = activeTopicCtx();
+    if (ctx === null) return false;
+    const store = props.registry.getStore(ctx.environmentId);
+    return store !== null && store.connectionState() !== "connected";
+  });
+  const activeTopicIsRunning = computed(() => {
+    const ctx = activeTopicCtx();
+    if (ctx === null) return false;
+    const store = props.registry.getStore(ctx.environmentId);
+    if (store === null) return false;
+    return store.threads().some((t) => {
+      const belongs =
+        t.id === ctx.topic.leadThreadId ||
+        t.lineage.parentThreadId === ctx.topic.leadThreadId ||
+        t.attachedTopicId === ctx.topic.id;
+      return (
+        belongs &&
+        (t.archivedAt === undefined || t.archivedAt === null) &&
+        (t.status === "running" || t.status === "waiting_approval")
+      );
+    });
+  });
   const topicPauseBusy = signal(false);
 
   const activeTopicEnforcement = computed(() => {
@@ -1545,6 +1577,23 @@ export function ChatHeader(props: ChatHeaderProps) {
           <If when={activeTopicInfo()}>
             {(info) => (
               <View class="mr-1.5 shrink-0 flex-row items-center gap-1.5" testID="header-topic-controls">
+                <If when={activeTopicCtx()?.isViewingWorker === true}>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    label={`← ${info().topic.title}`}
+                    testID="topic-worker-breadcrumb"
+                    class="h-6 px-2 text-[11px] font-medium text-muted-foreground hover:text-foreground"
+                    onPress={() => {
+                      props.registry.selectEnvironmentProjectThread(
+                        info().environmentId,
+                        info().topic.scratchProjectId,
+                        info().topic.leadThreadId,
+                      );
+                      props.onChangeTopicViewMode?.("chat");
+                    }}
+                  />
+                </If>
                 <View class="flex-row items-center rounded-md border border-border/70 bg-muted/40 p-0.5">
                   <Button
                     variant={(props.topicViewMode?.() ?? "chat") === "chat" ? "secondary" : "ghost"}
@@ -1563,6 +1612,21 @@ export function ChatHeader(props: ChatHeaderProps) {
                     onPress={() => props.onChangeTopicViewMode?.("overview")}
                   />
                 </View>
+
+                <If when={activeTopicIsRunning()}>
+                  <Badge variant="secondary" label="Running" />
+                </If>
+
+                <If when={activeTopicAttentionCount() > 0}>
+                  <Badge
+                    variant="destructive"
+                    label={`${activeTopicAttentionCount()} Needs You`}
+                  />
+                </If>
+
+                <If when={activeTopicConnectionStale()}>
+                  <Badge variant="outline" label="Stale" />
+                </If>
 
                 <If when={(info().topic.projects?.length ?? 0) > 0}>
                   <Badge

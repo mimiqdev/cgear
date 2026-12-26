@@ -76,6 +76,7 @@ import {
   type MediaPreviewItem,
 } from "./AttachmentPreviewDialog";
 import { classifyMarkdownLinkUrl } from "./chatMarkdownLinks";
+import { parseCgearThreadLink, resolveCgearThreadLink } from "./needsYouLogic";
 import {
   FileQuickPreviewDialog,
   type FileQuickPreviewTarget,
@@ -820,6 +821,18 @@ export function Timeline(props: TimelineProps) {
     });
   };
   const handleChatLinkPress = (url: string, modifiers?: Modifiers) => {
+    // Anti-hallucination cgear://thread/<id> deep links: only navigate if the thread exists
+    // and is non-archived in the active environment store.
+    if (parseCgearThreadLink(url) !== null) {
+      const envId = props.registry.activeEnvironmentId();
+      if (envId !== null) {
+        const resolved = resolveCgearThreadLink(url, store()?.threads() ?? []);
+        if (resolved !== null) {
+          props.registry.selectEnvironmentProjectThread(envId, resolved.projectId, resolved.id);
+        }
+      }
+      return;
+    }
     const target = classifyMarkdownLinkUrl(url);
     if (target === null) return;
     const externalMod = Boolean(modifiers?.platform || modifiers?.control);

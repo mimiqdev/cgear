@@ -19,7 +19,7 @@ import {
   Spinner,
 } from "nsh-shadcn";
 
-import type { EnvironmentId, ProjectId, ThreadId, ThreadIssueLink, ThreadShell, TurnItemId } from "../contracts";
+import type { EnvironmentId, ProjectId, ThreadId, ThreadIssueLink, ThreadShell, TopicId, TurnItemId } from "../contracts";
 import type { ClientRegistry, DesktopUpdater, LocalBackendManager } from "../runtime";
 import { clientRegistry, desktopUpdater as defaultDesktopUpdater } from "../runtime";
 import {
@@ -76,6 +76,12 @@ import type { RequestedIssueTarget } from "./IssueDetailPanel";
 import { SettingsDialog } from "./SettingsDialog";
 import { IssuesPage } from "./IssuesPage";
 import { PullRequestsPage } from "./PullRequestsPage";
+import { NeedsYouPage } from "./NeedsYouPage";
+import {
+  reconcileAttentionFocus,
+  type AttentionKey,
+  type ScopedAttentionItem,
+} from "./needsYouLogic";
 import { TopicOverviewPage } from "./TopicOverviewPage";
 import type { TopicViewMode } from "./topicUiLogic";
 import { Sidebar, type SidebarMainPage, type SidebarVimController } from "./Sidebar";
@@ -171,6 +177,88 @@ export function Workspace(props: WorkspaceProps) {
   const activeMainPage = signal<SidebarMainPage>("chat");
   const topicViewMode = signal<TopicViewMode>("chat");
   const activeTopicInfo = computed(() => registry.getActiveTopic());
+  const activeTopicCtx = computed(() => registry.getActiveTopicContext());
+  const anchoredAttentionKey = signal<AttentionKey | null>(null);
+  const needsYouTopicFilter = signal<{
+    environmentId: EnvironmentId;
+    topicId: TopicId;
+    title?: string;
+  } | null>(null);
+
+  function openAttentionItemInChat(entry: ScopedAttentionItem, anchorKey: AttentionKey): void {
+    const store = registry.getStore(entry.environmentId);
+    const targetThread = store?.threads().find((t) => t.id === entry.item.threadId);
+    const projectId =
+      targetThread?.projectId ??
+      (entry.item.topicId !== undefined
+        ? store?.topics().find((t) => t.id === entry.item.topicId)?.scratchProjectId
+        : undefined);
+    anchoredAttentionKey.set(anchorKey);
+    if (projectId !== undefined) {
+      registry.selectEnvironmentProjectThread(entry.environmentId, projectId, entry.item.threadId);
+    } else if (registry.activeEnvironmentId() === entry.environmentId) {
+      registry.selectThread(entry.item.threadId);
+    }
+    topicViewMode.set("chat");
+    activeMainPage.set("chat");
+  }
+
+  // Re-align or clear anchoredAttentionKey when the user manually switches to another thread
+  // so ApprovalBar never stays stuck on an item belonging to a previously viewed Worker.
+  effect(() => {
+    const ctx = activeTopicCtx();
+    const anchor = untracked(anchoredAttentionKey);
+    if (ctx === null) {
+      if (anchor !== null) anchoredAttentionKey.set(null);
+      return;
+    }
+    const topicItems = registry.getTopicPendingAttention(ctx.environmentId, ctx.topic.id);
+    if (anchor === null) {
+      if (ctx.isViewingWorker) {
+        const sameThreadItem = topicItems.find(
+          (entry) => entry.item.threadId === ctx.activeThread.id,
+        );
+        if (sameThreadItem !== undefined) {
+          anchoredAttentionKey.set(sameThreadItem.key);
+        }
+      }
+      return;
+    }
+    const currentAnchored = topicItems.find((entry) => entry.key === anchor);
+    if (currentAnchored !== undefined && currentAnchored.item.threadId !== ctx.activeThread.id) {
+      const sameThreadItem = topicItems.find(
+        (entry) => entry.item.threadId === ctx.activeThread.id,
+      );
+      anchoredAttentionKey.set(sameThreadItem?.key ?? null);
+    }
+  });
+
+  // Identity-anchored focus reconciliation + auto-return to Lead (with draft restoration)
+  // when a Topic's pending attention drains to 0 while viewing a Worker for attention.
+  effect(() => {
+    const ctx = activeTopicCtx();
+    const anchor = anchoredAttentionKey();
+    if (ctx === null || anchor === null) return;
+    const topicItems = registry.getTopicPendingAttention(ctx.environmentId, ctx.topic.id);
+    const resolution = reconcileAttentionFocus(topicItems, anchor);
+    if (resolution.shouldReturnToLead) {
+      anchoredAttentionKey.set(null);
+      if (ctx.isViewingWorker) {
+        registry.selectEnvironmentProjectThread(
+          ctx.environmentId,
+          ctx.topic.scratchProjectId,
+          ctx.topic.leadThreadId,
+        );
+      }
+      return;
+    }
+    if (resolution.focused !== null && resolution.focusedKey !== null && resolution.focusedKey !== anchor) {
+      anchoredAttentionKey.set(resolution.focusedKey);
+      if (ctx.isViewingWorker && resolution.focused.item.threadId !== ctx.activeThread.id) {
+        openAttentionItemInChat(resolution.focused, resolution.focusedKey);
+      }
+    }
+  });
   effect(() => {
     // Reset to Chat view when switching environments or threads/topics.
     const _envId = registry.activeEnvironmentId();
@@ -1791,6 +1879,7 @@ export function Workspace(props: WorkspaceProps) {
                 onOpenProjectSettings={openProjectSettings}
                 activePage={activeMainPage}
                 onOpenPage={(page) => activeMainPage.set(page)}
+                topicViewMode={topicViewMode}
                 openAddProjectSignal={openAddProjectCounter}
                 onCollapseSidebar={() => setSidebarOpen(false)}
                 onResetSidebarWidth={resetSidebarWidth}
@@ -1842,6 +1931,24 @@ export function Workspace(props: WorkspaceProps) {
                   testID="workspace-show-sidebar"
                 />
               </View>
+            </If>
+
+            <If when={activeMainPage() === "needs-you"}>
+              <NeedsYouPage
+                registry={registry}
+                topicFilter={needsYouTopicFilter()}
+                onClearTopicFilter={() => needsYouTopicFilter.set(null)}
+                onOpenAttentionItem={openAttentionItemInChat}
+                onBackToChat={() => activeMainPage.set("chat")}
+                titleBarLeftInset={
+                  titleBarInsets().headerLeftInset > 0
+                    ? titleBarInsets().headerLeftInset + (!sidebarOpen() ? 36 : 0)
+                    : !sidebarOpen()
+                      ? 44
+                      : 0
+                }
+                titleBarRightInset={titleBarInsets().headerRightInset}
+              />
             </If>
 
             <If when={activeMainPage() === "pull-requests"}>
@@ -2000,8 +2107,36 @@ export function Workspace(props: WorkspaceProps) {
                 registry={registry}
                 environmentId={activeTopicInfo()!.environmentId}
                 topic={activeTopicInfo()!.topic}
-                onOpenWorkerThread={(tid) => openSubagentInInspector(tid)}
-                onBackToChat={() => topicViewMode.set("chat")}
+                onOpenWorkerThread={(tid) => {
+                  const info = activeTopicInfo();
+                  if (info !== null) {
+                    const worker = registry
+                      .getStore(info.environmentId)
+                      ?.threads()
+                      .find((t) => t.id === tid);
+                    if (worker !== undefined) {
+                      registry.selectEnvironmentProjectThread(
+                        info.environmentId,
+                        worker.projectId,
+                        tid,
+                      );
+                      topicViewMode.set("chat");
+                      return;
+                    }
+                  }
+                  openSubagentInInspector(tid);
+                }}
+                onBackToChat={() => {
+                  const info = activeTopicInfo();
+                  if (info !== null) {
+                    registry.selectEnvironmentProjectThread(
+                      info.environmentId,
+                      info.topic.scratchProjectId,
+                      info.topic.leadThreadId,
+                    );
+                  }
+                  topicViewMode.set("chat");
+                }}
               />
             </If>
 
@@ -2076,7 +2211,11 @@ export function Workspace(props: WorkspaceProps) {
                   <If when={activeThread()?.lineage.relationshipToParent === "subagent"}>
                     <MainSubagentStatus registry={registry} />
                   </If>
-                  <ApprovalBar registry={registry} />
+                  <ApprovalBar
+                    registry={registry}
+                    anchoredAttentionKey={anchoredAttentionKey}
+                    onSelectAttentionItem={(entry) => openAttentionItemInChat(entry, entry.key)}
+                  />
                   <ChatComposer
                     registry={registry}
                     onOpenFile={openFileInInspector}
@@ -2269,6 +2408,7 @@ export function Workspace(props: WorkspaceProps) {
                 activeMainPage.set(page);
                 closeMobileSidebar(false);
               }}
+              topicViewMode={topicViewMode}
               openAddProjectSignal={openAddProjectCounter}
               onCollapseSidebar={() => closeMobileSidebar(true)}
               onResetSidebarWidth={resetSidebarWidth}

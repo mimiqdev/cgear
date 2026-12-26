@@ -42,6 +42,13 @@ import type {
 } from "../contracts";
 import { CommandRejectedError, RpcHttpError, type ClientRegistry } from "../runtime";
 import { UiIcon } from "./icons";
+import {
+  formatAttentionKindLabel,
+  reconcileAttentionFocus,
+  stepAttentionFocus,
+  type AttentionKey,
+  type ScopedAttentionItem,
+} from "./needsYouLogic";
 import { SecretRequestCard } from "./SecretRequestCard";
 import { extractPendingSecretRequests } from "./secretRequest";
 import {
@@ -451,6 +458,8 @@ function RequestErrorRow(props: RequestErrorRowProps) {
 export interface ApprovalBarProps {
   registry: ClientRegistry;
   threadId?: ThreadId | null;
+  anchoredAttentionKey?: Accessor<AttentionKey | null>;
+  onSelectAttentionItem?: (entry: ScopedAttentionItem) => void;
 }
 
 export function ApprovalBar(props: ApprovalBarProps) {
@@ -535,8 +544,43 @@ export function ApprovalBar(props: ApprovalBarProps) {
     if (currentDetail === null) return [];
     return extractPendingSecretRequests(currentDetail.items);
   });
+  const activeTopicCtx = computed(() =>
+    props.threadId === undefined ? props.registry.getActiveTopicContext() : null,
+  );
+  const topicAttentionItems = computed<ScopedAttentionItem[]>(() => {
+    const ctx = activeTopicCtx();
+    if (ctx === null) return [];
+    return props.registry.getTopicPendingAttention(ctx.environmentId, ctx.topic.id);
+  });
+  const topicAttentionFocus = computed(() =>
+    reconcileAttentionFocus(topicAttentionItems(), props.anchoredAttentionKey?.() ?? null),
+  );
+  const showTopicSwitcher = computed(
+    () =>
+      props.threadId === undefined &&
+      activeTopicCtx() !== null &&
+      topicAttentionItems().length > 0,
+  );
+  const resumingTopicFromBar = signal(false);
+  async function handleResumeTopicFromBar(): Promise<void> {
+    const ctx = activeTopicCtx();
+    if (ctx === null || resumingTopicFromBar()) return;
+    resumingTopicFromBar.set(true);
+    try {
+      await props.registry.dispatchCommand(ctx.environmentId, {
+        type: "topicUpdate",
+        commandId: `cmd_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        topicId: ctx.topic.id,
+        expectedRevision: ctx.topic.revision,
+        automationPaused: false,
+      });
+    } finally {
+      resumingTopicFromBar.set(false);
+    }
+  }
   const hasAny = computed(
     () =>
+      showTopicSwitcher() ||
       currentEntries().length > 0 ||
       childEntries().length > 0 ||
       unloadedChildTasks().length > 0 ||
@@ -558,6 +602,13 @@ export function ApprovalBar(props: ApprovalBarProps) {
     }
     return () => {
       for (const childThreadId of wanted) {
+        // Never unsubscribe a thread that just became the active main canvas thread.
+        if (
+          props.registry.activeEnvironmentId() === environmentId &&
+          props.registry.activeThreadId() === childThreadId
+        ) {
+          continue;
+        }
         connection?.supervisor.unsubscribeThread(childThreadId);
       }
     };
@@ -626,9 +677,50 @@ export function ApprovalBar(props: ApprovalBarProps) {
     });
   });
 
+  // When the Topic attention switcher is anchored on a specific item in the currently
+  // displayed thread, scope visible cards and shortcut ownership to that exact item.
+  const anchoredSameThreadItem = computed(() => {
+    if (!showTopicSwitcher()) return null;
+    const focused = topicAttentionFocus().focused;
+    const currentDetail = detail();
+    if (focused === null || currentDetail === null) return null;
+    if (focused.item.threadId !== currentDetail.thread.id) return null;
+    return focused.item;
+  });
+  const visibleCurrentEntries = computed<CardEntry[]>(() => {
+    const anchored = anchoredSameThreadItem();
+    const all = currentEntries();
+    if (anchored === null) return all;
+    if (anchored.requestKind === "secret_request") return [];
+    // Never fall back to unrelated cards during the transient window between
+    // thread requestUpdated and shell attentionUpdated; wait for attention reconciliation.
+    return all.filter((entry) => entry.request.id === anchored.requestId);
+  });
+  const visiblePendingSecretRequests = computed(() => {
+    const anchored = anchoredSameThreadItem();
+    const all = pendingSecretRequests();
+    if (anchored === null) return all;
+    if (anchored.requestKind !== "secret_request") return [];
+    return all.filter((item) => item.requestId === anchored.requestId);
+  });
+
   const activeShortcutCardKey = computed<string | null>(() => {
+    const anchored = anchoredSameThreadItem();
+    const envId = activeEnvId();
+    if (anchored !== null && envId !== null) {
+      if (anchored.requestKind === "secret_request") return null;
+      const anchoredKey = requestTargetKey(envId, anchored.threadId, anchored.requestId);
+      const matchingMain = visibleCurrentEntries().find(
+        (entry) =>
+          entry.key === anchoredKey &&
+          isQuestionRequest(entry.request) &&
+          entry.request.status === "pending" &&
+          (entry.request.questions?.length ?? 0) > 0,
+      );
+      return matchingMain !== undefined ? anchoredKey : null;
+    }
     const candidates: string[] = [];
-    for (const entry of currentEntries()) {
+    for (const entry of visibleCurrentEntries()) {
       if (
         isQuestionRequest(entry.request) &&
         entry.request.status === "pending" &&
@@ -675,8 +767,115 @@ export function ApprovalBar(props: ApprovalBarProps) {
     <If when={hasAny()}>
       <View class="shrink-0 bg-background px-4 pt-2 pb-1">
         <View class="w-full self-center gap-1.5" style={{ maxWidth: 736 }}>
+          <If when={showTopicSwitcher()}>
+            <View
+              testID="approval-topic-switcher"
+              class="flex-row items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/40 px-2.5 py-1.5"
+            >
+              <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
+                <Badge
+                  variant="destructive"
+                  label={
+                    topicAttentionFocus().focused !== null
+                      ? formatAttentionKindLabel(topicAttentionFocus().focused!.item.requestKind)
+                      : "Needs You"
+                  }
+                />
+                <Text class="truncate text-xs font-medium text-foreground">
+                  {topicAttentionFocus().focused?.threadTitle ??
+                    topicAttentionFocus().focused?.item.title ??
+                    "Topic attention"}
+                </Text>
+                <If when={topicAttentionFocus().focused?.stale === true}>
+                  <Badge variant="outline" label="Stale" />
+                </If>
+              </View>
+              <View class="shrink-0 flex-row items-center gap-1">
+                <If
+                  when={
+                    topicAttentionFocus().focused?.item.requestKind === "automation_paused" &&
+                    topicAttentionFocus().focused?.stale !== true
+                  }
+                >
+                  <Button
+                    variant="default"
+                    size="xs"
+                    label="Resume"
+                    disabled={resumingTopicFromBar()}
+                    testID="approval-bar-resume-topic"
+                    class="h-6 px-2 text-[11px]"
+                    onPress={() => void handleResumeTopicFromBar()}
+                  />
+                </If>
+                <If when={topicAttentionItems().length > 1}>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    label="‹"
+                    testID="approval-switcher-prev"
+                    class="h-6 w-6 px-0 text-xs"
+                    onPress={() => {
+                      const next = stepAttentionFocus(
+                        topicAttentionItems(),
+                        props.anchoredAttentionKey?.() ?? topicAttentionFocus().focusedKey,
+                        -1,
+                      );
+                      if (next.focused !== null) {
+                        props.onSelectAttentionItem?.(next.focused);
+                      }
+                    }}
+                  />
+                </If>
+                <Text
+                  testID="approval-switcher-counter"
+                  class="px-1 font-mono text-[11px] tabular-nums text-muted-foreground"
+                >
+                  {`${topicAttentionFocus().focusedIndex + 1} / ${topicAttentionItems().length}`}
+                </Text>
+                <If when={topicAttentionItems().length > 1}>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    label="›"
+                    testID="approval-switcher-next"
+                    class="h-6 w-6 px-0 text-xs"
+                    onPress={() => {
+                      const next = stepAttentionFocus(
+                        topicAttentionItems(),
+                        props.anchoredAttentionKey?.() ?? topicAttentionFocus().focusedKey,
+                        1,
+                      );
+                      if (next.focused !== null) {
+                        props.onSelectAttentionItem?.(next.focused);
+                      }
+                    }}
+                  />
+                </If>
+                <If
+                  when={
+                    topicAttentionFocus().focused !== null &&
+                    topicAttentionFocus().focused!.item.threadId !== detail()?.thread.id
+                  }
+                >
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    label="View context"
+                    testID="approval-switcher-open-context"
+                    class="h-6 px-2 text-[11px]"
+                    onPress={() => {
+                      const focused = topicAttentionFocus().focused;
+                      if (focused !== null) {
+                        props.onSelectAttentionItem?.(focused);
+                      }
+                    }}
+                  />
+                </If>
+              </View>
+            </View>
+          </If>
           <Scroll style={{ maxHeight: 280 }} contentClass="gap-1.5">
-            <Each of={pendingSecretRequests()} key={(item) => `${activeEnvId() ?? ""}\0secret\0${item.requestId}`}>
+            <Each of={visiblePendingSecretRequests()} key={(item) => `${activeEnvId() ?? ""}\0secret\0${item.requestId}`}>
               {(item) => (
                 <SecretRequestCard
                   registry={props.registry}
@@ -686,7 +885,7 @@ export function ApprovalBar(props: ApprovalBarProps) {
                 />
               )}
             </Each>
-            <Each of={currentEntries()} key={(entry) => entry.key}>
+            <Each of={visibleCurrentEntries()} key={(entry) => entry.key}>
               {(entry) => (
                 <RequestCard
                   registry={props.registry}

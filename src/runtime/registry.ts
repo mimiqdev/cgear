@@ -122,6 +122,7 @@ import type {
   TopicId,
   TopicMemoryEntryId,
   TopicMemoryHistoryRecord,
+  PendingAttentionItem,
   TopicShell,
   TurnItem,
   TurnItemId,
@@ -4354,16 +4355,114 @@ export class ClientRegistry {
     return this.connections.get(environmentId)?.store.getTopicByLeadThreadId(threadId) ?? null;
   }
 
+  getTopicForThread(environmentId: EnvironmentId, threadId: ThreadId): TopicShell | null {
+    const store = this.connections.get(environmentId)?.store;
+    if (store === undefined) return null;
+    const asLead = store.getTopicByLeadThreadId(threadId);
+    if (asLead !== null) return asLead;
+    const thread = store.threads().find((t) => t.id === threadId);
+    if (thread === undefined) return null;
+    if (thread.attachedTopicId !== undefined) {
+      const attached = store.topics().find((topic) => topic.id === thread.attachedTopicId);
+      if (attached !== undefined) return attached;
+    }
+    const parentId = thread.lineage.parentThreadId;
+    if (parentId !== undefined && parentId !== null) {
+      return store.getTopicByLeadThreadId(parentId);
+    }
+    return null;
+  }
+
   getActiveTopic(): { environmentId: EnvironmentId; topic: TopicShell } | null {
+    const ctx = this.getActiveTopicContext();
+    if (ctx === null) return null;
+    return { environmentId: ctx.environmentId, topic: ctx.topic };
+  }
+
+  getActiveTopicContext(): {
+    environmentId: EnvironmentId;
+    topic: TopicShell;
+    activeThread: ThreadShell;
+    isViewingWorker: boolean;
+  } | null {
     const envId = this.activeEnvironmentId();
     if (envId === null) return null;
     const store = this.connections.get(envId)?.store;
     if (store === undefined) return null;
     const threadId = store.activeThreadId();
     if (threadId === null) return null;
-    const topic = store.getTopicByLeadThreadId(threadId);
+    const activeThread = store.threads().find((t) => t.id === threadId);
+    if (activeThread === undefined) return null;
+    const topic = this.getTopicForThread(envId, threadId);
     if (topic === null) return null;
-    return { environmentId: envId, topic };
+    return {
+      environmentId: envId,
+      topic,
+      activeThread,
+      isViewingWorker: threadId !== topic.leadThreadId,
+    };
+  }
+
+  getAllPendingAttention(): Array<{
+    key: string;
+    environmentId: EnvironmentId;
+    environmentName: string;
+    stale: boolean;
+    item: PendingAttentionItem;
+    topicTitle?: string;
+    threadTitle?: string;
+  }> {
+    this.environments();
+    const out: Array<{
+      key: string;
+      environmentId: EnvironmentId;
+      environmentName: string;
+      stale: boolean;
+      item: PendingAttentionItem;
+      topicTitle?: string;
+      threadTitle?: string;
+    }> = [];
+    for (const [envId, conn] of this.connections) {
+      const store = conn.store;
+      const items = store.pendingAttention();
+      if (items.length === 0) continue;
+      const stale = store.connectionState() !== "connected";
+      const envName = conn.saved.displayName || conn.saved.host;
+      const topicsById = new Map(store.topics().map((t) => [t.id, t]));
+      const threadsById = new Map(store.threads().map((t) => [t.id, t]));
+      for (const item of items) {
+        const topic = item.topicId !== undefined ? topicsById.get(item.topicId) : undefined;
+        const thread = threadsById.get(item.threadId);
+        out.push({
+          key: `${envId}\0${item.threadId}\0${item.requestKind}\0${item.requestId}`,
+          environmentId: envId,
+          environmentName: envName,
+          stale,
+          item,
+          ...(topic !== undefined ? { topicTitle: topic.title } : {}),
+          ...(thread !== undefined ? { threadTitle: thread.title } : {}),
+        });
+      }
+    }
+    out.sort((a, b) => a.item.createdAt.localeCompare(b.item.createdAt));
+    return out;
+  }
+
+  getTopicPendingAttention(
+    environmentId: EnvironmentId,
+    topicId: TopicId,
+  ): Array<{
+    key: string;
+    environmentId: EnvironmentId;
+    environmentName: string;
+    stale: boolean;
+    item: PendingAttentionItem;
+    topicTitle?: string;
+    threadTitle?: string;
+  }> {
+    return this.getAllPendingAttention().filter(
+      (entry) => entry.environmentId === environmentId && entry.item.topicId === topicId,
+    );
   }
 
   async listTopics(environmentId: EnvironmentId): Promise<TopicShell[]> {

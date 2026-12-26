@@ -186,7 +186,7 @@ import {
   type ThreadSnoozeRecord,
 } from "./sidebarSnooze";
 
-export type SidebarMainPage = "chat" | "pull-requests" | "issues";
+export type SidebarMainPage = "chat" | "needs-you" | "pull-requests" | "issues";
 
 export interface SidebarVimController {
   moveCursor: (delta: number) => string | null;
@@ -210,6 +210,7 @@ export interface SidebarProps {
   }) => void;
   activePage?: Accessor<SidebarMainPage>;
   onOpenPage?: (page: SidebarMainPage) => void;
+  topicViewMode?: Accessor<"chat" | "overview">;
   openAddProjectSignal?: Accessor<number>;
   onCollapseSidebar?: () => void;
   onResetSidebarWidth?: () => void;
@@ -688,6 +689,9 @@ export function Sidebar(props: SidebarProps) {
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
     if (envId === null || threadId === null) return null;
+    // Topic Workers are shown exclusively via Scheme 3's ephemeral ↳ Worker row under Topics,
+    // never duplicated inside the Projects thread list.
+    if (props.registry.getTopicForThread(envId, threadId) !== null) return null;
     const entry = entries().find((item) => item.environmentId === envId);
     const thread = entry?.store.threads().find((item) => item.id === threadId);
     if (thread === undefined || !isSubagentChildThread(thread)) return null;
@@ -3079,6 +3083,39 @@ export function Sidebar(props: SidebarProps) {
         </View>
       </If>
 
+      {/* Conditional Needs You entry — appears only when attention items exist or page is active */}
+      <If
+        when={
+          props.onOpenPage !== undefined &&
+          (props.registry.getAllPendingAttention().length > 0 ||
+            props.activePage?.() === "needs-you")
+        }
+      >
+        <View class="shrink-0 border-b border-border/60 px-2 py-1.5">
+          <View
+            role="button"
+            focusable
+            testID="sidebar-nav-needs-you"
+            onPress={() =>
+              props.onOpenPage?.(props.activePage?.() === "needs-you" ? "chat" : "needs-you")
+            }
+            class="flex-row items-center justify-between gap-2 rounded-md px-2 py-1.5 hover:bg-accent/60"
+            classList={{
+              "bg-accent text-accent-foreground": props.activePage?.() === "needs-you",
+            }}
+          >
+            <View class="flex-row items-center gap-1.5 min-w-0">
+              <UiIcon name="bell" class="size-3.5 shrink-0 tint-destructive" />
+              <Text class="truncate text-xs font-medium text-foreground">Needs You</Text>
+            </View>
+            <Badge
+              variant="destructive"
+              label={`${props.registry.getAllPendingAttention().length}`}
+            />
+          </View>
+        </View>
+      </If>
+
       {/* Scheme A: Topics primary section above Projects */}
       <View testID="sidebar-topics-section" class="shrink-0 border-b border-border/60 px-2 py-1.5">
         <View class="flex-row items-center justify-between px-1 pb-1">
@@ -3122,43 +3159,115 @@ export function Sidebar(props: SidebarProps) {
               <View class="flex flex-col gap-0.5">
                 <Each of={sidebarTopics()} key={(entry) => `${entry.environmentId}:${entry.topic.id}`}>
                   {(entry) => {
-                    const isActiveTopic = computed(
+                    const activeCtx = computed(() => props.registry.getActiveTopicContext());
+                    const isActiveTopicLead = computed(
                       () =>
                         props.registry.activeEnvironmentId() === entry().environmentId &&
                         props.registry.activeThreadId() === entry().topic.leadThreadId &&
                         (props.activePage?.() ?? "chat") === "chat",
                     );
+                    const ephemeralWorker = computed(() => {
+                      const ctx = activeCtx();
+                      if (
+                        ctx === null ||
+                        !ctx.isViewingWorker ||
+                        ctx.environmentId !== entry().environmentId ||
+                        ctx.topic.id !== entry().topic.id ||
+                        (props.activePage?.() ?? "chat") !== "chat" ||
+                        (props.topicViewMode?.() ?? "chat") === "overview"
+                      ) {
+                        return null;
+                      }
+                      return ctx.activeThread;
+                    });
+                    const topicAttentionCount = computed(
+                      () =>
+                        props.registry.getTopicPendingAttention(
+                          entry().environmentId,
+                          entry().topic.id,
+                        ).length,
+                    );
+                    const topicIsRunning = computed(() => {
+                      const envStore = props.registry.getStore(entry().environmentId);
+                      if (envStore === null) return false;
+                      return envStore.threads().some((t) => {
+                        const belongs =
+                          t.id === entry().topic.leadThreadId ||
+                          t.lineage.parentThreadId === entry().topic.leadThreadId ||
+                          t.attachedTopicId === entry().topic.id;
+                        return (
+                          belongs &&
+                          (t.archivedAt === undefined || t.archivedAt === null) &&
+                          (t.status === "running" || t.status === "waiting_approval")
+                        );
+                      });
+                    });
+                    const topicIsStale = computed(() => {
+                      const envStore = props.registry.getStore(entry().environmentId);
+                      return envStore !== null && envStore.connectionState() !== "connected";
+                    });
                     return (
-                      <View
-                        role="button"
-                        focusable
-                        testID={`sidebar-topic-${entry().topic.id}`}
-                        onPress={() => {
-                          props.registry.selectEnvironmentProjectThread(
-                            entry().environmentId,
-                            entry().topic.scratchProjectId,
-                            entry().topic.leadThreadId,
-                          );
-                          props.onOpenPage?.("chat");
-                        }}
-                        class="flex-row items-center justify-between gap-1.5 rounded-md px-2 py-1.5 hover:bg-accent/60"
-                        classList={{
-                          "bg-accent text-accent-foreground": isActiveTopic(),
-                        }}
-                      >
-                        <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
-                          <Text class="truncate text-xs font-medium text-foreground">
-                            {entry().topic.title}
-                          </Text>
+                      <View class="flex-col gap-0.5">
+                        <View
+                          role="button"
+                          focusable
+                          testID={`sidebar-topic-${entry().topic.id}`}
+                          onPress={() => {
+                            props.registry.selectEnvironmentProjectThread(
+                              entry().environmentId,
+                              entry().topic.scratchProjectId,
+                              entry().topic.leadThreadId,
+                            );
+                            props.onOpenPage?.("chat");
+                          }}
+                          class="flex-row items-center justify-between gap-1.5 rounded-md px-2 py-1.5 hover:bg-accent/60"
+                          classList={{
+                            "bg-accent text-accent-foreground": isActiveTopicLead(),
+                          }}
+                        >
+                          <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
+                            <If when={topicIsRunning()}>
+                              <Spinner
+                                class="size-3 shrink-0 text-primary"
+                                accessibilityLabel="Topic running"
+                              />
+                            </If>
+                            <Text class="truncate text-xs font-medium text-foreground">
+                              {entry().topic.title}
+                            </Text>
+                          </View>
+                          <View class="shrink-0 flex-row items-center gap-1">
+                            <If when={topicAttentionCount() > 0}>
+                              <Badge variant="destructive" label={`${topicAttentionCount()}`} />
+                            </If>
+                            <If when={entry().topic.automationPaused}>
+                              <Badge variant="secondary" label="Paused" />
+                            </If>
+                            <If when={topicIsStale()}>
+                              <Badge variant="outline" label="Stale" />
+                            </If>
+                            <If when={(entry().topic.projects?.length ?? 0) > 0}>
+                              <Badge
+                                variant="outline"
+                                label={`${entry().topic.projects?.length ?? 0}p`}
+                              />
+                            </If>
+                          </View>
                         </View>
-                        <View class="shrink-0 flex-row items-center gap-1">
-                          <If when={(entry().topic.projects?.length ?? 0) > 0}>
-                            <Badge variant="outline" label={`${entry().topic.projects?.length ?? 0}p`} />
-                          </If>
-                          <If when={entry().topic.automationPaused}>
-                            <Badge variant="secondary" label="Paused" />
-                          </If>
-                        </View>
+                        {/* Scheme 3: Ephemeral 1-row Worker indent (disappears when returning to Lead) */}
+                        <If when={ephemeralWorker()}>
+                          {(worker) => (
+                            <View
+                              testID={`sidebar-ephemeral-worker-${worker().id}`}
+                              class="ml-3 flex-row items-center gap-1.5 rounded-md bg-accent/70 px-2 py-1"
+                            >
+                              <Text class="text-[11px] text-muted-foreground">↳</Text>
+                              <Text class="flex-1 min-w-0 truncate text-[11px] font-medium text-accent-foreground">
+                                {worker().title || worker().id}
+                              </Text>
+                            </View>
+                          )}
+                        </If>
                       </View>
                     );
                   }}
