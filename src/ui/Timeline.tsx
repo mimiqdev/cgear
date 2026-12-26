@@ -3743,8 +3743,13 @@ function UserMessageRow(props: {
               onPreviewAttachment={props.onPreviewAttachment}
             />
           </If>
-          <MessageFooter class="min-h-6 gap-1 px-0.5">
-            <If when={hovered()}>
+          <MessageFooter
+            class="h-6 shrink-0 gap-1 px-0.5 transition-opacity duration-150"
+            classList={{
+              "opacity-100": hovered(),
+              "opacity-0 pointer-events-none": !hovered(),
+            }}
+          >
             <If when={timestampText() !== ""}>
               <Text class="pr-0.5 text-[11px] font-normal text-muted-foreground">
                 {timestampText()}
@@ -3815,7 +3820,6 @@ function UserMessageRow(props: {
             >
               <TooltipContent text="Copy message" />
             </Tooltip>
-            </If>
           </MessageFooter>
         </MessageContent>
       </Message>
@@ -4103,9 +4107,14 @@ function AssistantMessageRow(props: {
               </Each>
             </BubbleContent>
           </Bubble>
-          <If when={!streaming()}>
-            <MessageFooter class="min-h-6 gap-1 pt-0.5">
-              <If when={props.isLatest() || hovered()}>
+          <MessageFooter
+            class="mt-0.5 h-6 shrink-0 gap-1 transition-opacity duration-150"
+            classList={{
+              "opacity-100": !streaming() && (props.isLatest() || hovered()),
+              "opacity-0 pointer-events-none": streaming() || (!props.isLatest() && !hovered()),
+            }}
+          >
+            <If when={!streaming()}>
               <Tooltip
                 side="top"
                 delayDuration={400}
@@ -4183,16 +4192,15 @@ function AssistantMessageRow(props: {
                           variant="outline"
                           testID={`assistant-usage-${props.item().runId ?? ""}`}
                           label={usage().label}
-                          class="rounded px-1.5 py-0 font-mono text-[10px] font-normal text-muted-foreground"
+                          class="h-5 rounded px-1.5 py-0 font-mono text-[10px] font-normal text-muted-foreground"
                         />
                       </View>
                     }
                   />
                 )}
               </If>
-              </If>
-            </MessageFooter>
-          </If>
+            </If>
+          </MessageFooter>
         </MessageContent>
       </Message>
     </View>
