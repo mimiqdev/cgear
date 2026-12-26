@@ -6,6 +6,7 @@ import type { SecretRequestItem } from "./secretRequest";
 import type { Accessor, Bounds, ListRef, Modifiers, ScrollEvent, ScrollRef, ViewRef, ViewToken } from "nsh";
 import { batch, cleanup, computed, effect, Image, keymap, List, Scroll, signal, Text, untracked, View } from "nsh";
 import {
+  Button as BaseButton,
   Dialog,
   TextView,
   type TextViewRange,
@@ -148,6 +149,7 @@ import {
   extractToolCallPaths,
   extractToolCommandPreview,
   extractToolSummary,
+  formatDisplayFilePath,
   resolveToolCallPresentation,
   type ToolCallCategory,
 } from "./toolCallPresentation";
@@ -3534,10 +3536,10 @@ function NonUserPromptRow(props: {
             class="size-3 shrink-0 tint-muted-foreground"
           />
         </CollapsibleTrigger>
-        <CollapsibleContent contentClass="pl-6 pt-1 pb-0.5">
-          <Card
+        <CollapsibleContent contentClass="ml-2.5 mb-1.5 mt-0.5 border-l border-border/50 pl-3.5 py-0.5">
+          <View
             testID={`timeline-system-prompt-body-${props.item().id}`}
-            class="gap-2 rounded-lg border-border/60 bg-muted/25 px-3 py-2 shadow-none"
+            class="min-w-0 gap-2"
           >
             <If when={props.item().text !== ""}>
               <Text class="text-xs leading-relaxed font-mono text-muted-foreground select-text">
@@ -3552,7 +3554,7 @@ function NonUserPromptRow(props: {
                 onPreviewAttachment={props.onPreviewAttachment}
               />
             </If>
-          </Card>
+          </View>
         </CollapsibleContent>
       </Collapsible>
     </View>
@@ -4184,8 +4186,8 @@ function ReasoningRow(props: {
             class="size-3 shrink-0 tint-muted-foreground"
           />
         </CollapsibleTrigger>
-        <CollapsibleContent contentClass="ml-5 mb-1 mt-0.5">
-          <Card class="rounded-lg border-border/50 bg-muted/35 px-3 py-2 shadow-none">
+        <CollapsibleContent contentClass="ml-2.5 mb-1.5 mt-0.5 border-l border-border/50 pl-3.5 py-0.5">
+          <View class="min-w-0">
             <TimelineMarkdown
               markdown={props.item().text}
               streaming={streaming()}
@@ -4196,7 +4198,7 @@ function ReasoningRow(props: {
               onOpenHtmlPreview={props.onOpenHtmlPreview}
               onCopyText={writeTextToBrowserClipboard}
             />
-          </Card>
+          </View>
         </CollapsibleContent>
       </Collapsible>
     </View>
@@ -4272,7 +4274,7 @@ function ToolCallRow(props: {
       formatPayload(props.item().output),
   );
   const detectedPaths = computed(() => extractToolCallPaths(props.item().input));
-  const presentation = computed(() => resolveToolCallPresentation(props.item()));
+  const presentation = computed(() => resolveToolCallPresentation(props.item(), props.root()));
   const extraInputText = computed(() => {
     const extra = presentation().extraInput;
     return extra !== null ? formatPayload(extra) : "";
@@ -4352,7 +4354,7 @@ function ToolCallRow(props: {
             class="size-3 shrink-0 tint-muted-foreground"
           />
         </CollapsibleTrigger>
-        <CollapsibleContent contentClass="ml-5 mb-1 mt-0.5">
+        <CollapsibleContent contentClass="ml-2.5 mb-1.5 mt-0.5 border-l border-border/50 pl-3.5 py-0.5">
           <If when={htmlRenderCard() !== null}>
             <HtmlRenderFrame
               registry={props.registry}
@@ -4360,40 +4362,73 @@ function ToolCallRow(props: {
               card={htmlRenderCard()!}
             />
           </If>
-          <Card class="gap-2 rounded-lg border-border/50 bg-muted/35 px-3 py-2 shadow-none">
+          <View class="min-w-0 gap-2">
             <If when={excerpt() !== null}>
               <FileReadResult excerpt={excerpt()!} root={props.root()} onOpenFile={props.onOpenFile} />
             </If>
             <If when={!excerpt() && detectedPaths().length > 0}>
-              <View class="flex-row flex-wrap items-center gap-x-3 gap-y-1">
+              <View class="min-w-0 gap-1">
                 <Each of={detectedPaths()} key={(path) => path}>
-                  {(path) => (
-                    <If when={props.onOpenFile !== undefined}>
-                      <Button
-                        variant="ghost"
-                        size="xs"
-                        icon="file-code"
-                        label={path()}
-                        onPress={() => props.onOpenFile?.(path())}
-                        class="h-6 rounded-md px-1 font-mono text-xs text-foreground/85 hover:bg-accent/60 hover:text-foreground"
-                      />
-                    </If>
-                  )}
-                </Each>
-                <Each of={detectedPaths()} key={(path) => `plain:${path}`}>
-                  {(path) => (
-                    <If when={props.onOpenFile === undefined}>
-                      <View class="flex-row items-center gap-1.5 px-1">
-                        <UiIcon name="fileCode" class="size-3 shrink-0 tint-muted-foreground" />
-                        <Text class="font-mono text-xs text-muted-foreground">{path()}</Text>
+                  {(path) => {
+                    const displayPath = computed(() =>
+                      formatDisplayFilePath(path(), props.root(), 72),
+                    );
+                    return (
+                      <View class="min-w-0 flex-row items-center gap-1">
+                        <If when={props.onOpenFile !== undefined}>
+                          <UiTooltip
+                            text={path()}
+                            side="top"
+                            trigger={
+                              <BaseButton
+                                onPress={() => props.onOpenFile?.(path())}
+                                accessibilityLabel={`Open ${path()}`}
+                                class="min-w-0 max-w-full flex-row items-center gap-1.5 rounded-md px-1 py-0.5 text-left transition hover:bg-accent/60 active:opacity-80"
+                              >
+                                <UiIcon
+                                  name="fileCode"
+                                  class="size-3.5 shrink-0 tint-muted-foreground"
+                                />
+                                <Text class="min-w-0 flex-1 truncate font-mono text-xs text-foreground/85">
+                                  {displayPath()}
+                                </Text>
+                              </BaseButton>
+                            }
+                          />
+                        </If>
+                        <If when={props.onOpenFile === undefined}>
+                          <UiTooltip
+                            text={path()}
+                            side="top"
+                            trigger={
+                              <View class="min-w-0 max-w-full flex-row items-center gap-1.5 px-1 py-0.5">
+                                <UiIcon
+                                  name="fileCode"
+                                  class="size-3.5 shrink-0 tint-muted-foreground"
+                                />
+                                <Text class="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground">
+                                  {displayPath()}
+                                </Text>
+                              </View>
+                            }
+                          />
+                        </If>
+                        <Button
+                          variant="ghost"
+                          size="icon-xs"
+                          icon="copy"
+                          accessibilityLabel="Copy file path"
+                          onPress={() => copySectionText(path(), "Path")}
+                          class="size-5 shrink-0 rounded text-muted-foreground"
+                        />
                       </View>
-                    </If>
-                  )}
+                    );
+                  }}
                 </Each>
               </View>
             </If>
             <If when={!excerpt() && presentation().rawCommand !== null}>
-              <View class="gap-1" selectable>
+              <View class="min-w-0 gap-1" selectable>
                 <View class="flex-row items-center justify-between gap-2">
                   <Text class="text-xs text-muted-foreground">
                     {presentation().commandLineCount > 1
@@ -4420,7 +4455,7 @@ function ToolCallRow(props: {
               </View>
             </If>
             <If when={!excerpt() && presentation().rawCommand !== null && extraInputText().trim() !== ""}>
-              <View class="gap-0.5" selectable>
+              <View class="min-w-0 gap-0.5" selectable>
                 <Text class="text-xs text-muted-foreground">Arguments</Text>
                 <Scroll style={{ maxHeight: 160 }}>
                   <Text class="text-xs font-mono leading-relaxed text-foreground">
@@ -4429,8 +4464,15 @@ function ToolCallRow(props: {
                 </Scroll>
               </View>
             </If>
-            <If when={!excerpt() && presentation().rawCommand === null && inputText().trim() !== ""}>
-              <View class="gap-1" selectable>
+            <If
+              when={
+                !excerpt() &&
+                presentation().rawCommand === null &&
+                !presentation().hideRedundantInput &&
+                inputText().trim() !== ""
+              }
+            >
+              <View class="min-w-0 gap-1" selectable>
                 <View class="flex-row items-center justify-between gap-2">
                   <Text class="text-xs text-muted-foreground">Input</Text>
                   <Button
@@ -4448,7 +4490,7 @@ function ToolCallRow(props: {
               </View>
             </If>
             <If when={!excerpt() && outputText().trim() !== ""}>
-              <View class="gap-1" selectable>
+              <View class="min-w-0 gap-1" selectable>
                 <View class="flex-row items-center justify-between gap-2">
                   <Text class="text-xs text-muted-foreground">
                     {stream()?.truncated ? "Output · earlier lines omitted" : "Output"}
@@ -4499,7 +4541,7 @@ function ToolCallRow(props: {
                 No arguments or output recorded.
               </Text>
             </If>
-          </Card>
+          </View>
         </CollapsibleContent>
       </Collapsible>
     </View>

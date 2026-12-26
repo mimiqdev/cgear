@@ -19,6 +19,8 @@ export interface ToolCallHeaderPresentation {
   readonly commandLineCount: number;
   /** Extra JSON-serializable input fields worth displaying after omitting the command itself. */
   readonly extraInput: Record<string, unknown> | null;
+  /** True when `input` only repeats path/line metadata already shown in the header & file link. */
+  readonly hideRedundantInput: boolean;
 }
 
 const PATH_KEY_NAMES = [
@@ -43,6 +45,24 @@ const COMMAND_META_SKIP_KEYS = new Set<string>([
   "WaitMsBeforeAsync",
   "NotificationTimeoutSeconds",
   "IsDaemon",
+]);
+
+const PATH_ONLY_INPUT_KEYS = new Set<string>([
+  "path",
+  "Path",
+  "filePath",
+  "file_path",
+  "target_file",
+  "filename",
+  "file",
+  "StartLine",
+  "startLine",
+  "start_line",
+  "EndLine",
+  "endLine",
+  "end_line",
+  "ByteOffset",
+  "byteOffset",
 ]);
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -221,15 +241,71 @@ function formatLineRangeSuffix(record: Record<string, unknown> | null): string {
   return "";
 }
 
-function formatCleanPathDetail(rawPath: string, lineSuffix: string): string {
-  const trimmed = rawPath.trim();
-  // Strip noisy relative parent prefixes like "../../../../../tmp/t3code/..." while keeping readable tail.
-  const withoutDotDot = trimmed.replace(/^(?:\.\.\/)+/, "");
-  return `${withoutDotDot}${lineSuffix}`;
+function isOpaqueHashSegment(segment: string): boolean {
+  if (segment.length >= 24 && /^[0-9a-f-]+$/i.test(segment)) return true;
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(segment)) return true;
+  return false;
+}
+
+/**
+ * Formats a file path for compact display:
+ * - Strips `workspaceRoot` when the file is inside the active workspace.
+ * - Replaces `/home/<user>/` or `/Users/<user>/` with `~/`.
+ * - Middle-elides long external paths on segment boundaries so the filename
+ *   (and a short meaningful parent directory) always stays visible.
+ */
+export function formatDisplayFilePath(
+  rawPath: string,
+  workspaceRoot?: string | null,
+  maxLen = 60,
+): string {
+  let normalized = rawPath.trim().replace(/\\/g, "/");
+  if (normalized === "") return "";
+  if (normalized.length > 1) normalized = normalized.replace(/\/+$/, "");
+
+  const root = workspaceRoot?.trim().replace(/\\/g, "/").replace(/\/+$/, "") ?? "";
+  if (root !== "" && normalized.startsWith(`${root}/`)) {
+    normalized = normalized.slice(root.length + 1);
+  } else {
+    normalized = normalized.replace(/^(?:\.\.\/)+/, "");
+    normalized = normalized.replace(/^\/(?:home|Users)\/[^/]+\//, "~/");
+  }
+
+  if (normalized.length <= maxLen) return normalized;
+
+  const prefix = normalized.startsWith("~/") ? "~/" : normalized.startsWith("/") ? "/" : "";
+  const body = prefix !== "" ? normalized.slice(prefix.length) : normalized;
+  const segments = body.split("/").filter((s) => s !== "");
+  if (segments.length <= 1) {
+    const half = Math.max(8, Math.floor((maxLen - 1) / 2));
+    return `${normalized.slice(0, half)}…${normalized.slice(-(maxLen - 1 - half))}`;
+  }
+
+  const file = segments[segments.length - 1]!;
+  const parent = segments.length >= 2 ? segments[segments.length - 2]! : null;
+  if (parent !== null && parent.length <= 24 && !isOpaqueHashSegment(parent)) {
+    const withParent = `${prefix}…/${parent}/${file}`;
+    if (withParent.length <= maxLen) return withParent;
+  }
+
+  const tailOnly = `${prefix}…/${file}`;
+  if (tailOnly.length <= maxLen) return tailOnly;
+
+  const budget = Math.max(12, maxLen - prefix.length - 2);
+  const headLen = Math.max(6, Math.floor(budget * 0.55));
+  const tailLen = Math.max(4, budget - headLen - 1);
+  return `${prefix}…/${file.slice(0, headLen)}…${file.slice(-tailLen)}`;
+}
+
+function isPathOnlyInput(record: Record<string, unknown> | null): boolean {
+  if (record === null) return false;
+  const keys = Object.keys(record).filter((k) => record[k] !== undefined && record[k] !== null);
+  return keys.length > 0 && keys.every((k) => PATH_ONLY_INPUT_KEYS.has(k));
 }
 
 export function resolveToolCallPresentation(
   item: Pick<ToolCallItem, "toolName" | "input" | "status">,
+  workspaceRoot?: string | null,
 ): ToolCallHeaderPresentation {
   const record = asRecord(item.input);
   const paths = extractToolCallPaths(item.input);
@@ -266,6 +342,7 @@ export function resolveToolCallPresentation(
       rawCommand,
       commandLineCount: lineCount,
       extraInput: rawCommand !== null ? buildExtraCommandInput(item.input) : null,
+      hideRedundantInput: false,
     };
   }
 
@@ -276,12 +353,13 @@ export function resolveToolCallPresentation(
     const rangeSuffix = formatLineRangeSuffix(record);
     return {
       label: isEdit ? "Edit" : "Read",
-      detail: formatCleanPathDetail(filePath, rangeSuffix),
+      detail: `${formatDisplayFilePath(filePath, workspaceRoot)}${rangeSuffix}`,
       detailMono: true,
       lineCountHint: null,
       rawCommand: null,
       commandLineCount: 0,
       extraInput: null,
+      hideRedundantInput: !isEdit && paths.length > 0 && isPathOnlyInput(record),
     };
   }
 
@@ -305,6 +383,7 @@ export function resolveToolCallPresentation(
       rawCommand: null,
       commandLineCount: 0,
       extraInput: null,
+      hideRedundantInput: false,
     };
   }
 
@@ -315,7 +394,7 @@ export function resolveToolCallPresentation(
     summary !== null
       ? summary
       : paths[0] !== undefined
-        ? formatCleanPathDetail(paths[0], rangeSuffix)
+        ? `${formatDisplayFilePath(paths[0], workspaceRoot)}${rangeSuffix}`
         : item.status === "inProgress"
           ? "Running…"
           : item.status === "pending"
@@ -330,6 +409,7 @@ export function resolveToolCallPresentation(
     rawCommand: null,
     commandLineCount: 0,
     extraInput: null,
+    hideRedundantInput: category === "read" && paths.length > 0 && isPathOnlyInput(record),
   };
 }
 
