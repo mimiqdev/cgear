@@ -12504,7 +12504,15 @@ fn merge_waiting_completion(
 }
 
 fn is_thread_topic_automation_paused(tx: &Transaction<'_>, thread: &ThreadShell) -> Result<bool> {
-    Ok(topic_for_thread(tx, thread)?.is_some_and(|t| t.automation_paused))
+    if topic_for_thread(tx, thread)?.is_some_and(|t| t.automation_paused) {
+        return Ok(true);
+    }
+    if let Some(ref topic_id) = thread.attached_topic_id
+        && ProjectionStore::get_topic_shell(tx, topic_id)?.is_some_and(|t| t.automation_paused)
+    {
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn read_topic_auto_turns_used(tx: &Transaction<'_>, topic_id: &TopicId) -> Result<u64> {

@@ -3414,12 +3414,36 @@ async fn execute_effect(
                         .await;
                     return Ok::<_, anyhow::Error>(EffectOutcome::StartSkipped);
                 }
-                if paused_auto_run
-                    && orchestrator
+                if paused_auto_run {
+                    if orchestrator
                         .requeue_paused_auto_run(thread_id, run_id)
                         .await?
-                {
-                    return Ok::<_, anyhow::Error>(EffectOutcome::StartSkipped);
+                    {
+                        return Ok::<_, anyhow::Error>(EffectOutcome::StartSkipped);
+                    }
+                    // Topic was resumed before requeue acquired command_lock: re-verify run
+                    // eligibility and record provider_turn_bindings before starting the turn.
+                    let still_eligible = {
+                        let db = orchestrator.db().lock().expect("database mutex poisoned");
+                        let conn = db.connection();
+                        let thread = ProjectionStore::get_thread_shell(conn, thread_id)?;
+                        let open = thread.as_ref().is_some_and(|t| t.archived_at.is_none());
+                        let active = thread.as_ref().and_then(|t| t.active_run_id.as_ref())
+                            == Some(run_id)
+                            && ProjectionStore::get_run(conn, run_id)?
+                                .is_some_and(|r| &r.thread_id == thread_id && r.status.is_active());
+                        if open && active {
+                            conn.execute(
+                                "INSERT INTO provider_turn_bindings(run_id, session_id) VALUES (?1, ?2)
+                                 ON CONFLICT(run_id) DO NOTHING",
+                                params![run_id.as_str(), acquisition.session_id.as_str()],
+                            )?;
+                        }
+                        open && active
+                    };
+                    if !still_eligible {
+                        return Ok::<_, anyhow::Error>(EffectOutcome::StartSkipped);
+                    }
                 }
                 if !run_active {
                     return Ok::<_, anyhow::Error>(EffectOutcome::StartSkipped);
