@@ -1426,12 +1426,12 @@ export function ChatHeader(props: ChatHeaderProps) {
               const ciText = computed(() => prCiSummary(pr()));
               return (
                 <Button
-                  variant="outline"
+                  variant="ghost"
                   size="xs"
                   onPress={() => props.onOpenPullRequest?.()}
                   accessibilityLabel={`Inspect pull request #${pr().number}: ${pr().title}`}
                   testID="header-pr-link"
-                  class="h-6 shrink-0 gap-1 rounded-full border-border/60 bg-muted/40 px-2 hover:bg-accent/70"
+                  class="h-6 shrink-0 gap-1 rounded-md px-1.5 hover:bg-accent/70"
                 >
                   <View class="flex-row items-center gap-1">
                     <UiIcon
@@ -1472,12 +1472,12 @@ export function ChatHeader(props: ChatHeaderProps) {
                   side="bottom"
                   trigger={
                     <Button
-                      variant="outline"
+                      variant="ghost"
                       size="xs"
                       onPress={() => props.onOpenIssue?.(issue())}
                       accessibilityLabel={`Inspect issue ${formatIssueChipLabel(issue())}: ${issue().title}`}
                       testID={`header-issue-chip-${issue().number}`}
-                      class="h-6 shrink-0 gap-1 rounded-full border-border/60 bg-muted/40 px-2 hover:bg-accent/70"
+                      class="h-6 shrink-0 gap-1 rounded-md px-1.5 hover:bg-accent/70"
                     >
                       <View class="flex-row items-center gap-1">
                         <View class={`size-1.5 shrink-0 rounded-full ${issueStateDotClass(issue().state)}`} />

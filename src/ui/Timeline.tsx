@@ -23,7 +23,6 @@ import {
   AttachmentMedia,
   AttachmentTitle,
   AttachmentTrigger,
-  Badge,
   Bubble,
   BubbleContent,
   Button,
@@ -2803,12 +2802,12 @@ export function Timeline(props: TimelineProps) {
           >
             <Text class="shrink-0 text-xs font-medium text-foreground">Quote selection</Text>
             <If when={selectionQuote()?.citation !== null}>
-              <Badge
-                variant="secondary"
-                label="Assistant"
+              <Text
                 testID="timeline-quote-source-badge"
-                class="rounded-full px-1.5 py-0 text-[10px]"
-              />
+                class="shrink-0 text-[11px] text-muted-foreground"
+              >
+                · Assistant
+              </Text>
             </If>
             <Text class="max-w-64 truncate text-xs text-muted-foreground">
               {selectionPreview()}
@@ -3512,11 +3511,9 @@ function NonUserPromptRow(props: {
           class="min-h-6 w-full flex-row items-center gap-2 rounded-md px-1 py-0.5 hover:bg-accent/35 active:opacity-70"
         >
           <If when={props.meta().badge !== null}>
-            <Badge
-              variant="outline"
-              label={props.meta().badge!}
-              class="shrink-0 rounded px-1.5 py-0 font-mono text-[10px] font-semibold tracking-tight text-muted-foreground"
-            />
+            <Text class="shrink-0 font-mono text-[10px] font-semibold tracking-tight text-muted-foreground/80">
+              {props.meta().badge!}
+            </Text>
           </If>
           <If when={props.meta().badge === null && props.meta().icon !== null}>
             <UiIcon
@@ -4120,13 +4117,14 @@ function AssistantMessageRow(props: {
                     lines={usage().lines}
                     side="top"
                     trigger={
-                      <View focusable class="ml-1 rounded">
-                        <Badge
-                          variant="outline"
+                      <View focusable class="flex-row items-center gap-1 rounded px-0.5">
+                        <Text class="text-[11px] text-muted-foreground/50">·</Text>
+                        <Text
                           testID={`assistant-usage-${props.item().runId ?? ""}`}
-                          label={usage().label}
-                          class="h-5 rounded px-1.5 py-0 font-mono text-[10px] font-normal text-muted-foreground"
-                        />
+                          class="font-mono text-[11px] tabular-nums text-muted-foreground/80"
+                        >
+                          {usage().label}
+                        </Text>
                       </View>
                     }
                   />
@@ -4338,11 +4336,9 @@ function ToolCallRow(props: {
             </Text>
           </If>
           <If when={props.item().exitCode !== undefined && props.item().exitCode !== 0}>
-            <Badge
-              variant="destructive"
-              label={`exit ${props.item().exitCode}`}
-              class="shrink-0 rounded px-1.5 py-0 font-mono text-[10px]"
-            />
+            <Text class="shrink-0 font-mono text-[11px] font-medium text-red-600 dark:text-red-400">
+              {`exit ${props.item().exitCode}`}
+            </Text>
           </If>
           <If when={props.item().status !== "inProgress"}>
             <View
@@ -4369,17 +4365,17 @@ function ToolCallRow(props: {
               <FileReadResult excerpt={excerpt()!} root={props.root()} onOpenFile={props.onOpenFile} />
             </If>
             <If when={!excerpt() && detectedPaths().length > 0}>
-              <View class="flex-row flex-wrap items-center gap-1.5">
+              <View class="flex-row flex-wrap items-center gap-x-3 gap-y-1">
                 <Each of={detectedPaths()} key={(path) => path}>
                   {(path) => (
                     <If when={props.onOpenFile !== undefined}>
                       <Button
-                        variant="outline"
+                        variant="ghost"
                         size="xs"
                         icon="file-code"
                         label={path()}
                         onPress={() => props.onOpenFile?.(path())}
-                        class="h-6 rounded-md bg-background/70 px-2 font-mono text-xs"
+                        class="h-6 rounded-md px-1 font-mono text-xs text-foreground/85 hover:bg-accent/60 hover:text-foreground"
                       />
                     </If>
                   )}
@@ -4387,12 +4383,10 @@ function ToolCallRow(props: {
                 <Each of={detectedPaths()} key={(path) => `plain:${path}`}>
                   {(path) => (
                     <If when={props.onOpenFile === undefined}>
-                      <Badge
-                        variant="secondary"
-                        icon="file-code"
-                        label={path()}
-                        class="rounded-md px-2 py-0.5 font-mono text-xs"
-                      />
+                      <View class="flex-row items-center gap-1.5 px-1">
+                        <UiIcon name="fileCode" class="size-3 shrink-0 tint-muted-foreground" />
+                        <Text class="font-mono text-xs text-muted-foreground">{path()}</Text>
+                      </View>
                     </If>
                   )}
                 </Each>
@@ -4597,11 +4591,9 @@ function ErrorRow(props: { item: Accessor<ErrorItem> }) {
         />
         <If when={props.item().code}>
           {(code) => (
-            <Badge
-              variant="outline"
-              label={code()}
-              class="rounded px-1.5 py-0 font-mono text-[10px] text-muted-foreground"
-            />
+            <Text class="font-mono text-[11px] text-red-700/80 dark:text-red-300/80">
+              {code()}
+            </Text>
           )}
         </If>
         <Text class="flex-1 text-xs font-mono font-normal text-muted-foreground">

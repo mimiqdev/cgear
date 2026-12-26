@@ -28,7 +28,6 @@ import {
   formatIssueChipLabel,
   formatIssueTimestamp,
   issueLinkKey,
-  issueStateBadgeClass,
   issueStateIconClass,
   issueStateLabel,
 } from "./threadIssues";
@@ -304,11 +303,24 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
               <View class="gap-2">
                 <View class="flex-row flex-wrap items-center justify-between gap-2">
                   <View class="flex-row items-center gap-1.5 min-w-0">
-                    <Badge
-                      variant="outline"
-                      label={issueStateLabel(d().state)}
-                      class={`h-5 px-1.5 py-0 text-[11px] font-medium ${issueStateBadgeClass(d().state)}`}
-                    />
+                    <View class="flex-row items-center gap-1 shrink-0">
+                      <View
+                        class="size-1.5 shrink-0 rounded-full"
+                        classList={{
+                          "bg-emerald-500": d().state === "open",
+                          "bg-muted-foreground/50": d().state !== "open",
+                        }}
+                      />
+                      <Text
+                        class="text-xs font-medium"
+                        classList={{
+                          "text-emerald-600 dark:text-emerald-400": d().state === "open",
+                          "text-muted-foreground": d().state !== "open",
+                        }}
+                      >
+                        {issueStateLabel(d().state)}
+                      </Text>
+                    </View>
                     <Text class="font-mono text-xs font-medium text-foreground">
                       {d().displayKey}
                     </Text>
@@ -414,11 +426,9 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
                     </Each>
                     <Each of={d().assignees} key={(assignee) => `assignee:${assignee}`}>
                       {(assignee) => (
-                        <Badge
-                          variant="outline"
-                          label={`@${assignee()}`}
-                          class="h-5 px-1.5 py-0 font-mono text-[11px] font-normal text-muted-foreground"
-                        />
+                        <Text class="font-mono text-[11px] text-muted-foreground">
+                          {`@${assignee()}`}
+                        </Text>
                       )}
                     </Each>
                   </View>
@@ -463,11 +473,7 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
                     {`Comments (${d().commentCount})`}
                   </Text>
                   <If when={d().commentsTruncated}>
-                    <Badge
-                      variant="outline"
-                      label="Truncated"
-                      class="h-4 px-1.5 py-0 text-[10px] text-muted-foreground"
-                    />
+                    <Text class="text-[11px] text-muted-foreground/80">· truncated</Text>
                   </If>
                 </View>
 

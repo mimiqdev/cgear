@@ -19,7 +19,6 @@ import { ContextMenu, Menu, MenuItem, MenuSeparator, Tabs } from "nsh/base";
 import {
   Alert,
   AlertDescription,
-  Badge,
   Button,
   Card,
   ContextMenuItem,
@@ -1220,33 +1219,34 @@ export function RightPanel(props: RightPanelProps) {
                             {label()}
                           </Text>
                           <If when={surface().kind === "changes" && changedFileCount() > 0}>
-                            <Badge
-                              variant="secondary"
-                              label={changedFileCount() > 99 ? "99+" : String(changedFileCount())}
-                              class="h-4 min-w-4 shrink-0 px-1 py-0 font-mono text-[10px] leading-none text-muted-foreground"
+                            <Text
+                              class="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground/80"
                               testID="inspector-changes-count"
-                            />
+                            >
+                              {changedFileCount() > 99 ? "99+" : String(changedFileCount())}
+                            </Text>
                           </If>
                           <If
                             when={
                               surface().kind === "subagents" && subagentBadgeCount() > 0
                             }
                           >
-                            <Badge
-                              variant={subagentBadgeRunning() ? "outline" : "secondary"}
-                              label={
-                                subagentBadgeCount() > 99
+                            <View class="shrink-0 flex-row items-center gap-1" testID="inspector-subagents-count">
+                              <If when={subagentBadgeRunning()}>
+                                <View class="size-1.5 shrink-0 rounded-full bg-sky-500" />
+                              </If>
+                              <Text
+                                class="font-mono text-[11px] tabular-nums"
+                                classList={{
+                                  "font-medium text-sky-600 dark:text-sky-400": subagentBadgeRunning(),
+                                  "text-muted-foreground/80": !subagentBadgeRunning(),
+                                }}
+                              >
+                                {subagentBadgeCount() > 99
                                   ? "99+"
-                                  : String(subagentBadgeCount())
-                              }
-                              class="h-4 min-w-4 shrink-0 px-1 py-0 font-mono text-[10px] leading-none"
-                              classList={{
-                                "border-sky-500/30 bg-sky-500/15 text-sky-700 dark:text-sky-300":
-                                  subagentBadgeRunning(),
-                                "text-muted-foreground": !subagentBadgeRunning(),
-                              }}
-                              testID="inspector-subagents-count"
-                            />
+                                  : String(subagentBadgeCount())}
+                              </Text>
+                            </View>
                           </If>
                         </View>
                         <Button
@@ -1882,15 +1882,15 @@ function PeersPanel(props: { registry: ClientRegistry }) {
                 <Text class="flex-1 min-w-0 truncate text-xs font-medium text-foreground">
                   {link().peerName}
                 </Text>
-                <Badge
-                  variant={link().revokedAt === undefined ? "outline" : "secondary"}
-                  label={link().revokedAt === undefined ? "Active" : "Revoked"}
-                  class="h-4 shrink-0 px-1.5 py-0 text-[10px]"
+                <Text
+                  class="shrink-0 text-[11px] font-medium"
                   classList={{
-                    "border-emerald-500/30 text-emerald-700 dark:text-emerald-300":
-                      link().revokedAt === undefined,
+                    "text-emerald-600 dark:text-emerald-400": link().revokedAt === undefined,
+                    "text-muted-foreground": link().revokedAt !== undefined,
                   }}
-                />
+                >
+                  {link().revokedAt === undefined ? "Active" : "Revoked"}
+                </Text>
               </View>
               <Text class="pl-3.5 truncate text-xs font-mono text-muted-foreground/70">
                 {link().peerBaseUrl}
