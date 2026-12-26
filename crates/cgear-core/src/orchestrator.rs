@@ -692,22 +692,68 @@ impl Orchestrator {
             None,
             None,
             caller_session_id,
+            None,
         )
         .await
     }
 
-    /// Dispatches a command with an explicit runtime-mode ceiling and optional peer
-    /// `LinkOrigin`. When `caller_link_origin` has `fenced == true`, project mutations
-    /// and cross-origin thread mutations are rejected, and newly created threads and
-    /// delegated children are stamped with that origin.
+    pub async fn dispatch_with_origin_and_session(
+        &self,
+        command: OrchestrationCommand,
+        caller_max_mode: RuntimeMode,
+        caller_link_origin: Option<LinkOrigin>,
+        caller_session_id: Option<String>,
+    ) -> Result<CommandReceipt> {
+        self.dispatch_internal(
+            command,
+            caller_max_mode,
+            caller_link_origin,
+            None,
+            None,
+            caller_session_id,
+            None,
+        )
+        .await
+    }
+
     pub async fn dispatch_with_origin(
         &self,
         command: OrchestrationCommand,
         caller_max_mode: RuntimeMode,
         caller_link_origin: Option<LinkOrigin>,
     ) -> Result<CommandReceipt> {
-        self.dispatch_internal(command, caller_max_mode, caller_link_origin, None, None, None)
-            .await
+        self.dispatch_internal(
+            command,
+            caller_max_mode,
+            caller_link_origin,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn dispatch_steer_fallback(
+        &self,
+        command: OrchestrationCommand,
+        caller_max_mode: RuntimeMode,
+        inherited_grant: Option<cgear_contracts::DelegationGrant>,
+        notification: Option<DelegatedNotification>,
+    ) -> Result<CommandReceipt> {
+        let session_id = inherited_grant
+            .as_ref()
+            .and_then(|g| g.granted_by_session_id.clone());
+        self.dispatch_internal(
+            command,
+            caller_max_mode,
+            None,
+            None,
+            notification,
+            session_id,
+            inherited_grant,
+        )
+        .await
     }
 
     pub async fn resume_after_usage_limit(
@@ -730,7 +776,7 @@ impl Orchestrator {
             attachments: Vec::new(),
             output_schema: None,
         };
-        self.dispatch_internal(command, self.config.host_max_runtime_mode, None, Some(failed_run_id), None, None).await
+        self.dispatch_internal(command, self.config.host_max_runtime_mode, None, Some(failed_run_id), None, None, None).await
     }
 
     /// On-demand context compaction for `thread_id`.
@@ -903,7 +949,7 @@ impl Orchestrator {
         command: OrchestrationCommand,
         notification: Option<DelegatedNotification>,
     ) -> Result<CommandReceipt> {
-        self.dispatch_internal(command, self.config.host_max_runtime_mode, None, None, notification, None).await
+        self.dispatch_internal(command, self.config.host_max_runtime_mode, None, None, notification, None, None).await
     }
 
     async fn dispatch_internal(
@@ -914,6 +960,7 @@ impl Orchestrator {
         usage_limit_run: Option<&RunId>,
         notification: Option<DelegatedNotification>,
         caller_session_id: Option<String>,
+        explicit_grant: Option<cgear_contracts::DelegationGrant>,
     ) -> Result<CommandReceipt> {
         match &mut command {
             OrchestrationCommand::RunSendMessage { attachments, .. } if !attachments.is_empty() => {
@@ -1060,6 +1107,7 @@ impl Orchestrator {
             }
         };
 
+        let prepared_workspace_for_cleanup = prepared_workspace.clone();
         let prepared = prepared_workspace.is_some() && fencing_origin.is_none();
         let mut setup_owner = None;
         let settlement_owner = match &command {
@@ -1106,6 +1154,7 @@ impl Orchestrator {
                     scratch_root.as_deref(),
                     caller_session_id.as_deref(),
                     session_active.as_deref(),
+                    explicit_grant,
                 )?;
                 if prepared && let CommandDecision::Commit(commit) = &decision {
                     for event in &commit.events {
@@ -1165,6 +1214,15 @@ impl Orchestrator {
         // Release command_lock before awaiting provider interrupt/close so slow CLIs
         // never stall unrelated threads.
         drop(_guard);
+        if outcome.receipt.status == CommandReceiptStatus::Rejected
+            && let Some(ws) = prepared_workspace_for_cleanup
+            && ws.mode == WorkspaceMode::Worktree
+            && let Some(backend) = self.workspace_backend()
+        {
+            if let Err(err) = backend.remove_worktree(&ws).await {
+                tracing::warn!(worktree = %ws.root_path, error = %err, "failed to clean up rejected worktree");
+            }
+        }
         if let (Some(owner), Some(setup)) = (setup_owner, self.worktree_setup()) {
             tokio::spawn(async move {
                 if let Err(error) = setup.prepare(&owner).await {
@@ -1336,13 +1394,13 @@ impl Orchestrator {
                     if check_link_origin_for_thread(fencing_origin, &parent).is_some() {
                         return Ok(None);
                     }
-                    if ProjectionStore::get_run(conn, parent_run_id)
+                    let Some(parent_run) = ProjectionStore::get_run(conn, parent_run_id)
                         .ok()
                         .flatten()
-                        .is_none_or(|run| &run.thread_id != parent_thread_id)
-                    {
+                        .filter(|run| &run.thread_id == parent_thread_id)
+                    else {
                         return Ok(None);
-                    }
+                    };
                     if ProjectionStore::get_thread_shell(conn, child_thread_id)
                         .ok()
                         .flatten()
@@ -1350,6 +1408,7 @@ impl Orchestrator {
                     {
                         return Ok(None);
                     }
+                    let session_active = self.session_active_check();
                     let effective_project_id =
                         if let Some(topic) = ProjectionStore::get_topic_by_lead_thread_id(
                             conn,
@@ -1358,6 +1417,16 @@ impl Orchestrator {
                         .ok()
                         .flatten()
                         {
+                            // Pre-check delegation grant & live session revocation before creating a git worktree.
+                            let Some(ref grant) = parent_run.delegation_grant else {
+                                return Ok(None);
+                            };
+                            if let Some(ref sid) = grant.granted_by_session_id
+                                && is_session_revoked_in_conn(conn, session_active.as_deref(), sid)
+                                    .unwrap_or(true)
+                            {
+                                return Ok(None);
+                            }
                             match resolve_topic_delegation_project(&topic, target_project_id.as_ref()) {
                                 Ok(pid) => pid,
                                 Err(_) => return Ok(None),
@@ -2779,6 +2848,7 @@ impl Orchestrator {
                     scratch_root.as_deref(),
                     None,
                     session_active.as_deref(),
+                    None,
                 )
             })?;
 
@@ -3100,11 +3170,12 @@ impl Orchestrator {
                 if let Some(ref active_run_id) = parent_thread.active_run_id
                     && let Some(active_run) = ProjectionStore::get_run(tx, active_run_id)?
                 {
-                    grant_allows_steering_into(
+                    grant_allows_steering_into_in_tx(
+                        tx,
                         inherited_grant.as_ref(),
                         active_run.delegation_grant.as_ref(),
                         session_active.as_deref(),
-                    )
+                    )?
                 } else {
                     false
                 }
@@ -3124,11 +3195,12 @@ impl Orchestrator {
                 if topic_for_parent.is_some()
                     && let Some(mut queued_run) = ProjectionStore::get_run(tx, &run_id)?
                 {
-                    let narrowed = intersect_delegation_grants(
+                    let narrowed = intersect_delegation_grants_in_tx(
+                        tx,
                         queued_run.delegation_grant.as_ref(),
                         inherited_grant.as_ref(),
                         session_active.as_deref(),
-                    );
+                    )?;
                     if queued_run.delegation_grant != narrowed {
                         queued_run.delegation_grant = narrowed;
                         events.push(thread_event(
@@ -3575,21 +3647,25 @@ impl Orchestrator {
                             started_at,
                             completed_at,
                             ..
-                        }) => TurnItem::ToolCall {
-                            id,
-                            thread_id: tid,
-                            run_id: rid.or(Some(run_id)),
-                            native_item_id,
-                            tool_name,
-                            input,
-                            output: output.or(prev_out),
-                            status,
-                            exit_code,
-                            details_truncated: false,
-                            started_at,
-                            completed_at,
-                            updated_at,
-                        },
+                        }) => {
+                            let sanitized_output =
+                                redact_secret_tool_output(&tool_name, &input, output.or(prev_out));
+                            TurnItem::ToolCall {
+                                id,
+                                thread_id: tid,
+                                run_id: rid.or(Some(run_id)),
+                                native_item_id,
+                                tool_name,
+                                input,
+                                output: sanitized_output,
+                                status,
+                                exit_code,
+                                details_truncated: false,
+                                started_at,
+                                completed_at,
+                                updated_at,
+                            }
+                        }
                         _ => TurnItem::ToolCall {
                             id: item_id,
                             thread_id: thread_id.clone(),
@@ -3597,7 +3673,7 @@ impl Orchestrator {
                             native_item_id: None,
                             tool_name: "tool".to_owned(),
                             input: json!({}),
-                            output,
+                            output: redact_secret_tool_output("tool", &json!({}), output),
                             status,
                             exit_code: None,
                             details_truncated: false,
@@ -3644,7 +3720,7 @@ impl Orchestrator {
                             ..
                         }) => {
                             let sanitized_output =
-                                redact_secret_tool_output(&tool_name, output.or(prev_out));
+                                redact_secret_tool_output(&tool_name, &input, output.or(prev_out));
                             TurnItem::ToolCall {
                                 id,
                                 thread_id: tid,
@@ -3668,7 +3744,7 @@ impl Orchestrator {
                             native_item_id: None,
                             tool_name: "tool".to_owned(),
                             input: json!({}),
-                            output: redact_secret_tool_output("tool", output),
+                            output: redact_secret_tool_output("tool", &json!({}), output),
                             status,
                             exit_code,
                             details_truncated: false,
@@ -5983,6 +6059,7 @@ fn build_command(
     topic_scratch_root: Option<&std::path::Path>,
     caller_session_id: Option<&str>,
     session_active_check: Option<&SessionActiveCheck>,
+    explicit_grant: Option<cgear_contracts::DelegationGrant>,
 ) -> Result<CommandDecision> {
     let now = IsoDateTime::now();
     let command_type = command.command_type().to_owned();
@@ -7857,15 +7934,27 @@ fn build_command(
             }
             let effective_mode = narrow_runtime_mode(ceiling, thread.runtime_mode);
             let ordinal = ProjectionStore::next_run_ordinal(tx, &thread_id)?;
-            let delegation_grant = if let Some(ref topic) = topic_for_lead
-                && created_by == Actor::User
-            {
-                Some(cgear_contracts::DelegationGrant {
-                    runtime_ceiling: narrow_runtime_mode(max_mode, topic.worker_runtime_ceiling),
-                    granted_by_session_id: caller_session_id.map(ToOwned::to_owned),
-                    peer_ceiling: None,
-                    topic_revision: Some(topic.revision),
-                })
+            let delegation_grant = if let Some(ref topic) = topic_for_lead {
+                if let Some(mut grant) = explicit_grant {
+                    grant.runtime_ceiling = narrow_runtime_mode(
+                        narrow_runtime_mode(max_mode, grant.runtime_ceiling),
+                        topic.worker_runtime_ceiling,
+                    );
+                    grant.topic_revision = Some(topic.revision);
+                    Some(grant)
+                } else if created_by == Actor::User {
+                    Some(cgear_contracts::DelegationGrant {
+                        runtime_ceiling: narrow_runtime_mode(
+                            max_mode,
+                            topic.worker_runtime_ceiling,
+                        ),
+                        granted_by_session_id: caller_session_id.map(ToOwned::to_owned),
+                        peer_ceiling: None,
+                        topic_revision: Some(topic.revision),
+                    })
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -8101,16 +8190,19 @@ fn build_command(
                     error: format!("run {target_run_id} is not active"),
                 });
             }
-            // Prevent cross-privilege or cross-session human Steer into a running Topic Lead.
-            if created_by == Actor::User
-                && let Some(topic) = ProjectionStore::get_topic_by_lead_thread_id(tx, &thread_id)?
-            {
+            // Prevent cross-privilege or cross-session Steer into a running Topic Lead
+            // regardless of client-declared `created_by`.
+            if let Some(topic) = ProjectionStore::get_topic_by_lead_thread_id(tx, &thread_id)? {
                 let caller_ceiling = narrow_runtime_mode(max_mode, topic.worker_runtime_ceiling);
                 let grant_matches = run.delegation_grant.as_ref().is_some_and(|grant| {
                     grant.runtime_ceiling == caller_ceiling
                         && grant.granted_by_session_id.as_deref() == caller_session_id
                 });
-                if !grant_matches {
+                let revoked = caller_session_id
+                    .map(|sid| is_session_revoked_in_tx(tx, session_active_check, sid))
+                    .transpose()?
+                    .unwrap_or(false);
+                if !grant_matches || revoked {
                     return Ok(CommandDecision::Reject {
                         aggregate_kind: AggregateKind::Thread,
                         aggregate_id: thread_id.to_string(),
@@ -8994,6 +9086,32 @@ fn build_command(
                         error: err,
                     });
                 }
+                // Prevent promoting a narrower/different-session queued run as a Steer into a Topic Lead run.
+                if ProjectionStore::get_topic_by_lead_thread_id(tx, &thread_id)?.is_some() {
+                    let compatible = match (&queued_run.delegation_grant, &target_run.delegation_grant) {
+                        (Some(q), Some(t)) => {
+                            let q_revoked = q
+                                .granted_by_session_id
+                                .as_deref()
+                                .map(|sid| is_session_revoked_in_tx(tx, session_active_check, sid))
+                                .transpose()?
+                                .unwrap_or(false);
+                            !q_revoked
+                                && q.runtime_ceiling == t.runtime_ceiling
+                                && q.granted_by_session_id == t.granted_by_session_id
+                        }
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if !compatible {
+                        return Ok(CommandDecision::Reject {
+                            aggregate_kind: AggregateKind::Thread,
+                            aggregate_id,
+                            command_type,
+                            error: "cannot promote queued message with a different permission ceiling or session into a running Topic Lead turn".to_owned(),
+                        });
+                    }
+                }
 
                 // SteerTurn carries only text. Keep the original queued run intact.
                 if !queued_run.attachments.is_empty() {
@@ -9188,6 +9306,21 @@ fn build_command(
                     error: format!("no user message item found for queued run {run_id}"),
                 });
             };
+            if let Some(topic) = ProjectionStore::get_topic_by_lead_thread_id(tx, &thread_id)?
+                && let Some(ref grant) = run.delegation_grant
+            {
+                let caller_ceiling = narrow_runtime_mode(max_mode, topic.worker_runtime_ceiling);
+                if grant.runtime_ceiling.is_above(caller_ceiling)
+                    || grant.granted_by_session_id.as_deref() != caller_session_id
+                {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: thread_id.to_string(),
+                        command_type,
+                        error: "cannot edit a queued Topic Lead message owned by a higher-privilege or different session".to_owned(),
+                    });
+                }
+            }
             if let TurnItem::UserMessage {
                 text: item_text,
                 attachments: item_attachments,
@@ -9389,25 +9522,15 @@ fn build_command(
                     error: format!("runtime request {request_id} is already resolved"),
                 });
             }
-            // Human approval guard: agents may answer clarifying UserInput questions,
-            // never approve high-risk command/file/permission/elicitation requests.
-            if answered_by == Actor::Agent
-                && req.kind != RuntimeRequestKind::UserInput
-                && matches!(
-                    decision,
-                    Some(
-                        ApprovalDecision::Accept
-                            | ApprovalDecision::AcceptForSession
-                            | ApprovalDecision::AcceptAlways
-                    )
-                )
-            {
+            // Human approval guard: agents may ONLY answer clarifying UserInput questions,
+            // never approve, deny, cancel, or answer high-risk command/file/permission/elicitation requests.
+            if answered_by == Actor::Agent && req.kind != RuntimeRequestKind::UserInput {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
                     aggregate_id: thread_id.to_string(),
                     command_type,
                     error: format!(
-                        "agents cannot approve high-risk runtime request {request_id} ({:?}); human approval is required",
+                        "agents cannot respond to high-risk runtime request {request_id} ({:?}); human action is required",
                         req.kind
                     ),
                 });
@@ -11357,15 +11480,15 @@ fn is_session_revoked(check: Option<&SessionActiveCheck>, session_id: &str) -> b
     check.is_some_and(|is_active| !is_active(session_id))
 }
 
-fn is_session_revoked_in_tx(
-    tx: &Transaction<'_>,
+fn is_session_revoked_in_conn(
+    conn: &Connection,
     check: Option<&SessionActiveCheck>,
     session_id: &str,
 ) -> Result<bool> {
     if is_session_revoked(check, session_id) {
         return Ok(true);
     }
-    let row: Option<(String, Option<String>)> = tx
+    let row: Option<(String, Option<String>)> = conn
         .query_row(
             "SELECT expires_at, revoked_at FROM auth_sessions WHERE session_id = ?1",
             [session_id],
@@ -11389,12 +11512,23 @@ fn is_session_revoked_in_tx(
     Ok(expires_at.as_str() <= now.as_str())
 }
 
-fn intersect_delegation_grants(
+fn is_session_revoked_in_tx(
+    tx: &Transaction<'_>,
+    check: Option<&SessionActiveCheck>,
+    session_id: &str,
+) -> Result<bool> {
+    is_session_revoked_in_conn(tx, check, session_id)
+}
+
+fn intersect_delegation_grants_in_tx(
+    tx: &Transaction<'_>,
     left: Option<&cgear_contracts::DelegationGrant>,
     right: Option<&cgear_contracts::DelegationGrant>,
     session_active: Option<&SessionActiveCheck>,
-) -> Option<cgear_contracts::DelegationGrant> {
-    let (a, b) = (left?, right?);
+) -> Result<Option<cgear_contracts::DelegationGrant>> {
+    let (Some(a), Some(b)) = (left, right) else {
+        return Ok(None);
+    };
     let runtime_ceiling = narrow_runtime_mode(a.runtime_ceiling, b.runtime_ceiling);
     let peer_ceiling = match (a.peer_ceiling, b.peer_ceiling) {
         (Some(x), Some(y)) => Some(narrow_runtime_mode(x, y)),
@@ -11404,11 +11538,15 @@ fn intersect_delegation_grants(
     let a_revoked = a
         .granted_by_session_id
         .as_deref()
-        .is_some_and(|sid| is_session_revoked(session_active, sid));
+        .map(|sid| is_session_revoked_in_tx(tx, session_active, sid))
+        .transpose()?
+        .unwrap_or(false);
     let b_revoked = b
         .granted_by_session_id
         .as_deref()
-        .is_some_and(|sid| is_session_revoked(session_active, sid));
+        .map(|sid| is_session_revoked_in_tx(tx, session_active, sid))
+        .transpose()?
+        .unwrap_or(false);
     let granted_by_session_id = if a_revoked {
         a.granted_by_session_id.clone()
     } else if b_revoked {
@@ -11422,35 +11560,50 @@ fn intersect_delegation_grants(
             .clone()
             .or_else(|| b.granted_by_session_id.clone())
     };
-    Some(cgear_contracts::DelegationGrant {
+    Ok(Some(cgear_contracts::DelegationGrant {
         runtime_ceiling,
         granted_by_session_id,
         peer_ceiling,
         topic_revision: a.topic_revision.or(b.topic_revision),
-    })
+    }))
 }
 
-fn grant_allows_steering_into(
+fn grant_allows_steering_into_in_tx(
+    tx: &Transaction<'_>,
     incoming: Option<&cgear_contracts::DelegationGrant>,
     active: Option<&cgear_contracts::DelegationGrant>,
     session_active: Option<&SessionActiveCheck>,
-) -> bool {
+) -> Result<bool> {
     let Some(active_grant) = active else {
         // Active run already has no delegation grant, so steering cannot escalate it.
-        return true;
+        return Ok(true);
     };
     let Some(incoming_grant) = incoming else {
-        return false;
+        return Ok(false);
     };
     if let Some(ref sid) = incoming_grant.granted_by_session_id
-        && is_session_revoked(session_active, sid)
+        && is_session_revoked_in_tx(tx, session_active, sid)?
     {
-        return false;
+        return Ok(false);
     }
     // Never steer a narrower-privilege completion into a broader-privilege active Lead run.
-    !active_grant
+    Ok(!active_grant
         .runtime_ceiling
-        .is_above(incoming_grant.runtime_ceiling)
+        .is_above(incoming_grant.runtime_ceiling))
+}
+
+fn is_secret_tool_call(tool_name: &str, input: &serde_json::Value) -> bool {
+    if tool_name.to_ascii_lowercase().contains("request_secret") {
+        return true;
+    }
+    if tool_name.to_ascii_lowercase().contains("tool_call") {
+        if let Some(inner_name) = input.get("name").and_then(serde_json::Value::as_str)
+            && inner_name.to_ascii_lowercase().contains("request_secret")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn redact_json_secret_values(value: &mut serde_json::Value) {
@@ -11484,10 +11637,11 @@ fn redact_json_secret_values(value: &mut serde_json::Value) {
 
 fn redact_secret_tool_output(
     tool_name: &str,
+    input: &serde_json::Value,
     output: Option<serde_json::Value>,
 ) -> Option<serde_json::Value> {
     let mut out = output?;
-    if tool_name.to_ascii_lowercase().contains("request_secret") {
+    if is_secret_tool_call(tool_name, input) {
         redact_json_secret_values(&mut out);
     }
     Some(out)

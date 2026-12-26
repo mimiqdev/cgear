@@ -832,6 +832,10 @@ const TOPIC_WORKER_BLOCKED_TOOLS: &[&str] = &[
     "create_threads",
     "cgear_thread_launch",
     "cgear_pending_request_respond",
+    "schedule_task",
+    "list_scheduled_tasks",
+    "delete_scheduled_task",
+    "run_scheduled_task_now",
 ];
 
 const TOPIC_READ_TOOL_NAMES: &[&str] = &[
@@ -3358,11 +3362,19 @@ impl OrchestratorMcpService {
                 .db()
                 .lock()
                 .map_err(|_| McpToolError::internal("database lock poisoned"))?;
-            ProjectionStore::list_threads(db.connection(), include_archived)
+            let conn = db.connection();
+            let mut out = Vec::new();
+            for thread in ProjectionStore::list_threads(conn, include_archived)
                 .map_err(|e| McpToolError::internal(e.to_string()))?
-                .into_iter()
-                .filter(|thread| thread.project_id.as_str() == project_id.as_str())
-                .collect()
+            {
+                if thread.project_id.as_str() != project_id.as_str() {
+                    continue;
+                }
+                if self.is_thread_visible_to_caller(conn, &parent, &thread)? {
+                    out.push(thread);
+                }
+            }
+            out
         };
         let threads: Vec<ThreadShell> = match limit {
             Some(n) => threads.into_iter().take(n as usize).collect(),
@@ -3391,33 +3403,84 @@ impl OrchestratorMcpService {
         }
         // Only the returned suffix counts. Reading the shell, a live stream,
         // or a follow-up on the same child thread cannot acknowledge a result.
+        // Resolve each returned terminal item's run_id -> delegated_task_id so follow-up
+        // runs on a reused Worker thread still acknowledge earlier completed tasks accurately.
         if !detail.items.is_empty() && thread_id != self.scope.parent_thread_id {
-            let task = {
-                let db = self.orchestrator.db().lock()
+            let mut candidate_run_ids = std::collections::BTreeSet::new();
+            for item in &detail.items {
+                match item {
+                    TurnItem::AssistantMessage {
+                        run_id: Some(id),
+                        text,
+                        streaming: false,
+                        ..
+                    } if !text.trim().is_empty() => {
+                        candidate_run_ids.insert(id.clone());
+                    }
+                    TurnItem::Error {
+                        run_id: Some(id),
+                        message,
+                        ..
+                    } if !message.trim().is_empty() => {
+                        candidate_run_ids.insert(id.clone());
+                    }
+                    _ => {}
+                }
+            }
+            let matching_tasks: Vec<cgear_contracts::DelegatedTaskRecord> = {
+                let db = self
+                    .orchestrator
+                    .db()
+                    .lock()
                     .map_err(|_| McpToolError::internal("database lock poisoned"))?;
-                ProjectionStore::find_delegated_task_by_child_thread(db.connection(), &thread_id)
-                    .map_err(|e| McpToolError::internal(e.to_string()))?
+                let conn = db.connection();
+                let mut found = Vec::new();
+                for rid in &candidate_run_ids {
+                    if let Some(task) =
+                        ProjectionStore::find_delegated_task_by_child_run_id(conn, rid)
+                            .map_err(|e| McpToolError::internal(e.to_string()))?
+                    {
+                        found.push(task);
+                    }
+                }
+                found
             };
-            if let Some(task) = task
-                && task.parent_thread_id == self.scope.parent_thread_id
-                && task.status.is_terminal()
-                && task.notification_disposed_at.is_none()
-                && let Some(run_id) = &task.child_run_id
-                && detail.runs.iter().any(|r| r.id == *run_id && r.status == task.status)
-                && detail.items.iter().any(|item| match item {
-                    TurnItem::AssistantMessage { run_id: Some(id), text, streaming: false, .. }
-                        if task.status == cgear_contracts::RunStatus::Completed =>
-                            id == run_id && !text.trim().is_empty(),
-                    TurnItem::Error { run_id: Some(id), message, .. }
-                        if task.status == cgear_contracts::RunStatus::Failed =>
-                            id == run_id && !message.trim().is_empty(),
-                    _ => false,
-                })
-            {
-                self.orchestrator
-                    .mark_delegated_task_delivered_by(&task.task_id, Some(&self.scope.parent_run_id))
-                    .await
-                    .map_err(|e| McpToolError::internal(e.to_string()))?;
+            for task in matching_tasks {
+                if task.parent_thread_id == self.scope.parent_thread_id
+                    && task.status.is_terminal()
+                    && task.notification_disposed_at.is_none()
+                    && let Some(run_id) = &task.child_run_id
+                    && detail
+                        .runs
+                        .iter()
+                        .any(|r| r.id == *run_id && r.status == task.status)
+                    && detail.items.iter().any(|item| match item {
+                        TurnItem::AssistantMessage {
+                            run_id: Some(id),
+                            text,
+                            streaming: false,
+                            ..
+                        } if task.status == cgear_contracts::RunStatus::Completed => {
+                            id == run_id && !text.trim().is_empty()
+                        }
+                        TurnItem::Error {
+                            run_id: Some(id),
+                            message,
+                            ..
+                        } if task.status == cgear_contracts::RunStatus::Failed => {
+                            id == run_id && !message.trim().is_empty()
+                        }
+                        _ => false,
+                    })
+                {
+                    self.orchestrator
+                        .mark_delegated_task_delivered_by(
+                            &task.task_id,
+                            Some(&self.scope.parent_run_id),
+                        )
+                        .await
+                        .map_err(|e| McpToolError::internal(e.to_string()))?;
+                }
             }
         }
         serde_json::to_value(&detail).map_err(|e| McpToolError::internal(e.to_string()))
@@ -3444,11 +3507,17 @@ impl OrchestratorMcpService {
         let access = self.resolve_tool_access()?;
         if matches!(access.role, ThreadToolRole::TopicLead { .. })
             && target.lineage.parent_thread_id.as_ref() == Some(&self.scope.parent_thread_id)
-            && active_run.is_none()
         {
-            return Err(McpToolError::invalid(
-                "Worker thread is idle; use `delegate_task` with `targetThreadId` so the follow-up creates a tracked DelegatedTask and reports back to the Lead.",
-            ));
+            if active_run.is_none() {
+                return Err(McpToolError::invalid(
+                    "Worker thread is idle; use `delegate_task` with `targetThreadId` so the follow-up creates a tracked DelegatedTask and reports back to the Lead.",
+                ));
+            }
+            if mode != "steer" {
+                return Err(McpToolError::invalid(
+                    "For a running Topic Worker, `cgear_thread_send` only supports lightweight `mode: \"steer\"`; wait for completion and use `delegate_task` with `targetThreadId` for tracked follow-ups.",
+                ));
+            }
         }
         let ceiling = if matches!(access.role, ThreadToolRole::TopicLead { .. }) {
             let db = self
@@ -3701,18 +3770,9 @@ impl OrchestratorMcpService {
                     self.scope.parent_thread_id
                 )));
             }
-            if req.kind != cgear_contracts::RuntimeRequestKind::UserInput
-                && matches!(
-                    decision,
-                    Some(
-                        ApprovalDecision::Accept
-                            | ApprovalDecision::AcceptForSession
-                            | ApprovalDecision::AcceptAlways
-                    )
-                )
-            {
+            if req.kind != cgear_contracts::RuntimeRequestKind::UserInput {
                 return Err(McpToolError::forbidden(format!(
-                    "Agents cannot approve high-risk runtime request {request_id} ({:?}); human approval is required.",
+                    "Agents cannot respond to high-risk runtime request {request_id} ({:?}); human action is required.",
                     req.kind
                 )));
             }
@@ -3759,28 +3819,18 @@ impl OrchestratorMcpService {
         }))
     }
 
-    fn ensure_thread_in_project(&self, thread_id: &ThreadId) -> Result<ThreadShell, McpToolError> {
-        let parent = self.parent_thread()?;
-        let target = self
-            .orchestrator
-            .get_thread_shell(thread_id)
-            .map_err(|e| McpToolError::internal(e.to_string()))?
-            .ok_or_else(|| McpToolError::not_found(format!("Thread {thread_id} not found.")))?;
-
-        let db = self
-            .orchestrator
-            .db()
-            .lock()
-            .map_err(|_| McpToolError::internal("database lock poisoned"))?;
-        let conn = db.connection();
-
+    pub(super) fn is_thread_visible_to_caller(
+        &self,
+        conn: &rusqlite::Connection,
+        parent: &ThreadShell,
+        target: &ThreadShell,
+    ) -> Result<bool, McpToolError> {
         let caller_topic = ProjectionStore::get_topic_by_lead_thread_id(
             conn,
             &self.scope.parent_thread_id,
         )
         .map_err(|e| McpToolError::internal(e.to_string()))?;
 
-        // Detect whether target belongs to a Topic (as Lead or as Worker).
         let target_topic_id = if let Some(t) =
             ProjectionStore::get_topic_by_lead_thread_id(conn, &target.id)
                 .map_err(|e| McpToolError::internal(e.to_string()))?
@@ -3795,49 +3845,56 @@ impl OrchestratorMcpService {
         };
 
         if let Some(topic) = caller_topic {
-            // Topic Lead can access itself, its own Topic Workers, and regular threads in bound projects.
-            if target.id == self.scope.parent_thread_id
-                || target.lineage.parent_thread_id.as_ref() == Some(&self.scope.parent_thread_id)
-            {
-                return Ok(target);
+            if target.id == self.scope.parent_thread_id {
+                return Ok(true);
             }
             if let Some(ref other_topic_id) = target_topic_id
                 && other_topic_id != &topic.id
             {
-                return Err(McpToolError::forbidden(
-                    "Thread belongs to a different Topic.",
-                ));
+                return Ok(false);
             }
-            if topic
+            // Enforce live project binding even for Lead's own former Workers (post-unlink revokes access).
+            return Ok(topic
                 .projects
                 .iter()
-                .any(|b| b.project_id == target.project_id)
-            {
-                return Ok(target);
-            }
-            return Err(McpToolError::forbidden(
-                "Thread belongs to a project not bound to this Topic.",
-            ));
+                .any(|b| b.project_id == target.project_id));
         }
 
-        // Bidirectional boundary: external non-Topic agents cannot read, steer, or control Topic Lead/Worker threads.
         if let Some(ref t_topic_id) = target_topic_id {
             let caller_is_same_topic_worker = parent
                 .lineage
                 .parent_thread_id
                 .as_ref()
-                .and_then(|pid| ProjectionStore::get_topic_by_lead_thread_id(conn, pid).ok().flatten())
+                .and_then(|pid| {
+                    ProjectionStore::get_topic_by_lead_thread_id(conn, pid)
+                        .ok()
+                        .flatten()
+                })
                 .is_some_and(|t| &t.id == t_topic_id);
             if !caller_is_same_topic_worker && target.id != self.scope.parent_thread_id {
-                return Err(McpToolError::forbidden(
-                    "External agents cannot access or control Topic Lead/Worker threads.",
-                ));
+                return Ok(false);
             }
         }
 
-        if target.project_id != parent.project_id {
+        Ok(target.project_id == parent.project_id)
+    }
+
+    fn ensure_thread_in_project(&self, thread_id: &ThreadId) -> Result<ThreadShell, McpToolError> {
+        let parent = self.parent_thread()?;
+        let target = self
+            .orchestrator
+            .get_thread_shell(thread_id)
+            .map_err(|e| McpToolError::internal(e.to_string()))?
+            .ok_or_else(|| McpToolError::not_found(format!("Thread {thread_id} not found.")))?;
+
+        let db = self
+            .orchestrator
+            .db()
+            .lock()
+            .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+        if !self.is_thread_visible_to_caller(db.connection(), &parent, &target)? {
             return Err(McpToolError::forbidden(
-                "Thread belongs to a different project.",
+                "Caller is not authorized to access this thread.",
             ));
         }
         Ok(target)

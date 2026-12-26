@@ -3502,28 +3502,66 @@ async fn execute_effect(
                 }
             };
             if let Err(err) = steer_result {
+                let (is_topic_worker_agent_steer, fallback_max_mode, fallback_grant) = {
+                    let db = orchestrator.db().lock().expect("database mutex poisoned");
+                    let conn = db.connection();
+                    let thread = ProjectionStore::get_thread_shell(conn, thread_id)?;
+                    let target_run = ProjectionStore::get_run(conn, run_id)?;
+                    let is_topic_worker = thread
+                        .as_ref()
+                        .and_then(|t| t.lineage.parent_thread_id.as_ref())
+                        .and_then(|pid| {
+                            ProjectionStore::get_topic_by_lead_thread_id(conn, pid)
+                                .ok()
+                                .flatten()
+                        })
+                        .is_some();
+                    let max_mode = target_run
+                        .as_ref()
+                        .map(|r| r.runtime_mode)
+                        .or_else(|| thread.as_ref().map(|t| t.runtime_mode))
+                        .unwrap_or(RuntimeMode::ApprovalRequired);
+                    let grant = target_run.and_then(|r| r.delegation_grant);
+                    (is_topic_worker && created_by == Actor::Agent, max_mode, grant)
+                };
+                if is_topic_worker_agent_steer {
+                    warn!(
+                        thread_id = %thread_id,
+                        run_id = %run_id,
+                        error = %err,
+                        "lightweight steer to Topic Worker failed; refusing to fall back to untracked plain Run"
+                    );
+                    return Ok(EffectOutcome::Completed);
+                }
                 warn!(
                     thread_id = %thread_id,
                     run_id = %run_id,
                     error = %err,
-                    "steer failed or unsupported; falling back to queued follow-up turn"
+                    "steer failed or unsupported; falling back to queued follow-up turn with preserved delegation grant"
                 );
                 let receipt = orchestrator
-                    .dispatch_worker_message(OrchestrationCommand::RunSendMessage {
-                        command_id: cgear_contracts::CommandId::new(format!("steer-fallback:{item_id}")),
-                        thread_id: thread_id.clone(),
-                        run_id: RunId::generate(),
-                        text,
-                        created_by,
-                        creation_source: CreationSource::Server,
-                        sender_thread_id,
-                        model_selection: None,
-                        queue_if_running: true,
-                        fresh_context: false,
-                        restart_active: false,
-                        attachments: Vec::new(),
-                        output_schema: None,
-                    }, notification)
+                    .dispatch_steer_fallback(
+                        OrchestrationCommand::RunSendMessage {
+                            command_id: cgear_contracts::CommandId::new(format!(
+                                "steer-fallback:{item_id}"
+                            )),
+                            thread_id: thread_id.clone(),
+                            run_id: RunId::generate(),
+                            text,
+                            created_by,
+                            creation_source: CreationSource::Server,
+                            sender_thread_id,
+                            model_selection: None,
+                            queue_if_running: true,
+                            fresh_context: false,
+                            restart_active: false,
+                            attachments: Vec::new(),
+                            output_schema: None,
+                        },
+                        fallback_max_mode,
+                        fallback_grant,
+                        notification,
+                    )
                     .await?;
                 if receipt.status == CommandReceiptStatus::Rejected {
                     anyhow::bail!(

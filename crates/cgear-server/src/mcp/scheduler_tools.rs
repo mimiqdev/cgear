@@ -225,9 +225,9 @@ impl OrchestratorMcpService {
                                 .ok_or_else(|| {
                                     McpToolError::not_found(format!("Thread {tid} not found."))
                                 })?;
-                            if target.project_id != current_thread.project_id {
+                            if !self.is_thread_visible_to_caller(conn, &current_thread, &target)? {
                                 return Err(McpToolError::forbidden(
-                                    "Scheduled task target thread belongs to a different project.",
+                                    "Scheduled task target thread is not accessible to this caller.",
                                 ));
                             }
                             if tid != self.scope.parent_thread_id
@@ -288,9 +288,9 @@ impl OrchestratorMcpService {
                             .ok_or_else(|| {
                                 McpToolError::not_found(format!("Thread {tid} not found."))
                             })?;
-                        if target.project_id != current_thread.project_id {
+                        if !self.is_thread_visible_to_caller(conn, &current_thread, &target)? {
                             return Err(McpToolError::forbidden(
-                                "Scheduled task target thread belongs to a different project.",
+                                "Scheduled task target thread is not accessible to this caller.",
                             ));
                         }
                         if tid != self.scope.parent_thread_id
@@ -437,6 +437,15 @@ impl OrchestratorMcpService {
                     "Scheduled task belongs to a different project.",
                 ));
             }
+            if let Some(ref tid) = existing.thread_id
+                && let Some(target) = ProjectionStore::get_thread_shell(conn, tid)
+                    .map_err(|e| McpToolError::internal(e.to_string()))?
+                && !self.is_thread_visible_to_caller(conn, &parent, &target)?
+            {
+                return Err(McpToolError::forbidden(
+                    "Scheduled task target thread is not accessible to this caller.",
+                ));
+            }
             SettingsStore::delete_scheduled_task(conn, &task_id)
                 .map_err(|e| McpToolError::internal(e.to_string()))?
         };
@@ -465,6 +474,15 @@ impl OrchestratorMcpService {
             if existing.project_id != parent.project_id {
                 return Err(McpToolError::forbidden(
                     "Scheduled task belongs to a different project.",
+                ));
+            }
+            if let Some(ref tid) = existing.thread_id
+                && let Some(target) = ProjectionStore::get_thread_shell(conn, tid)
+                    .map_err(|e| McpToolError::internal(e.to_string()))?
+                && !self.is_thread_visible_to_caller(conn, &parent, &target)?
+            {
+                return Err(McpToolError::forbidden(
+                    "Scheduled task target thread is not accessible to this caller.",
                 ));
             }
             if let Some(mode) = existing.runtime_mode

@@ -350,7 +350,8 @@ async fn delegation_grant_prevents_escalation_on_auto_wake_steer_and_revocation(
     .await;
     let lead_sid = seed_active_session(&orch, &lead_tid);
 
-    // High-privilege device trying to inline-steer the running low-priv Lead run must be rejected.
+    // High-privilege device trying to inline-steer the running low-priv Lead run must be rejected,
+    // even if the caller declares `created_by: Actor::Agent`.
     let cross_steer = orch
         .dispatch_with_session(
             OrchestrationCommand::RunSteer {
@@ -358,7 +359,7 @@ async fn delegation_grant_prevents_escalation_on_auto_wake_steer_and_revocation(
                 thread_id: lead_tid.clone(),
                 target_run_id: low_lead_run.clone(),
                 text: "Escalate!".to_owned(),
-                created_by: Actor::User,
+                created_by: Actor::Agent,
                 creation_source: CreationSource::Client,
             },
             RuntimeMode::FullAccess,
@@ -367,6 +368,57 @@ async fn delegation_grant_prevents_escalation_on_auto_wake_steer_and_revocation(
         .await
         .unwrap();
     assert_eq!(cross_steer.status, CommandReceiptStatus::Rejected);
+
+    // Queue a high-privilege message on Lead; low-privilege session must NOT be able to edit it.
+    let high_queued_run = send_human_turn(
+        &orch,
+        &lead_tid,
+        "High queued",
+        RuntimeMode::FullAccess,
+        Some("sess_high"),
+    )
+    .await;
+    let low_edit_high = orch
+        .dispatch_with_session(
+            OrchestrationCommand::RunEditQueued {
+                command_id: CommandId::generate(),
+                thread_id: lead_tid.clone(),
+                run_id: high_queued_run.clone(),
+                text: "Hijacked prompt".to_owned(),
+                attachments: None,
+                model_selection: None,
+            },
+            RuntimeMode::AutoAcceptEdits,
+            Some("sess_low".to_owned()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(low_edit_high.status, CommandReceiptStatus::Rejected);
+
+    // Promoting the high-privilege queued run into the low-privilege active run must be rejected.
+    let cross_promote = orch
+        .dispatch_with_session(
+            OrchestrationCommand::RunStartQueued {
+                command_id: CommandId::generate(),
+                thread_id: lead_tid.clone(),
+                run_id: high_queued_run.clone(),
+            },
+            RuntimeMode::FullAccess,
+            Some("sess_high".to_owned()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_promote.status, CommandReceiptStatus::Rejected);
+
+    // Cancel the queued high run so the rest of the test proceeds cleanly.
+    let _ = orch
+        .dispatch(OrchestrationCommand::RunCancelQueued {
+            command_id: CommandId::generate(),
+            thread_id: lead_tid.clone(),
+            run_id: high_queued_run,
+        })
+        .await
+        .unwrap();
 
     // Low-priv Lead delegates Worker (requesting FullAccess, narrowed to AutoAcceptEdits).
     let low_task_id = DelegatedTaskId::generate();
@@ -699,7 +751,7 @@ async fn high_risk_approval_guard_blocks_agent_accept_skips_lead_wake_and_redact
         assert_eq!(pending_wakes, 0, "high-risk approval must not wake Topic Lead");
     }
 
-    // Agent attempting to approve high-risk Command request is REJECTED.
+    // Agent attempting to approve OR answer high-risk Command request is REJECTED.
     let agent_approve = orch
         .dispatch(OrchestrationCommand::RuntimeRequestRespond {
             command_id: CommandId::generate(),
@@ -713,6 +765,20 @@ async fn high_risk_approval_guard_blocks_agent_accept_skips_lead_wake_and_redact
         .await
         .unwrap();
     assert_eq!(agent_approve.status, CommandReceiptStatus::Rejected);
+
+    let agent_answers = orch
+        .dispatch(OrchestrationCommand::RuntimeRequestRespond {
+            command_id: CommandId::generate(),
+            thread_id: worker_tid.clone(),
+            request_id: req_id.clone(),
+            decision: None,
+            feedback: None,
+            answers: Some(json!({"confirm": "yes"})),
+            answered_by: Actor::Agent,
+        })
+        .await
+        .unwrap();
+    assert_eq!(agent_answers.status, CommandReceiptStatus::Rejected);
 
     // Human approval succeeds; second response is rejected as already resolved.
     let human_approve = orch
@@ -758,12 +824,36 @@ async fn high_risk_approval_guard_blocks_agent_accept_skips_lead_wake_and_redact
     .unwrap();
     orch.ingest_provider_event(ProviderEvent::ToolCallCompleted {
         thread_id: worker_tid.clone(),
-        run_id: worker_run,
+        run_id: worker_run.clone(),
         item_id: secret_item_id.clone(),
         output: Some(json!({ "status": "saved", "delivery": "inline", "value": "sk-super-secret-123" })),
         exit_code: Some(0),
         status: ToolCallStatus::Completed,
         completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+
+    // Proxied tool_call -> request_secret output must also be redacted on ToolCallUpdated & ToolCallCompleted.
+    let proxy_secret_item_id = TurnItemId::generate();
+    orch.ingest_provider_event(ProviderEvent::ToolCallStarted {
+        thread_id: worker_tid.clone(),
+        run_id: worker_run.clone(),
+        item_id: proxy_secret_item_id.clone(),
+        native_item_id: None,
+        tool_name: "cgear.tool_call".to_owned(),
+        input: json!({ "name": "request_secret", "arguments": { "label": "Token" } }),
+        started_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+    orch.ingest_provider_event(ProviderEvent::ToolCallUpdated {
+        thread_id: worker_tid.clone(),
+        run_id: worker_run,
+        item_id: proxy_secret_item_id.clone(),
+        output: Some(json!({ "status": "saved", "value": "proxied-secret-xyz" })),
+        status: ToolCallStatus::InProgress,
+        updated_at: IsoDateTime::now(),
     })
     .await
     .unwrap();
@@ -778,4 +868,14 @@ async fn high_risk_approval_guard_blocks_agent_accept_skips_lead_wake_and_redact
     let serialized = serde_json::to_string(&output).unwrap();
     assert!(!serialized.contains("sk-super-secret-123"));
     assert!(serialized.contains("[REDACTED]"));
+
+    let stored_proxy = ProjectionStore::get_turn_item(db.connection(), &proxy_secret_item_id)
+        .unwrap()
+        .unwrap();
+    let TurnItem::ToolCall { output: proxy_out, .. } = stored_proxy else {
+        panic!("expected proxied ToolCall item");
+    };
+    let proxy_serialized = serde_json::to_string(&proxy_out).unwrap();
+    assert!(!proxy_serialized.contains("proxied-secret-xyz"));
+    assert!(proxy_serialized.contains("[REDACTED]"));
 }

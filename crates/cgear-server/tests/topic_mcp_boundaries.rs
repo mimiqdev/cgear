@@ -283,7 +283,7 @@ async fn topic_mcp_bidirectional_boundaries_worker_restrictions_and_inline_secre
     .await;
     assert!(!is_mcp_tool_error(&lead_read), "Lead must read own worker: {lead_read}");
 
-    // 2. External normal agent in SAME user_proj CANNOT read or steer the Topic Worker!
+    // 2. External normal agent in SAME user_proj CANNOT read, list, search, schedule, or steer the Topic Worker!
     let (_, ext_read) = mcp_call(
         &app,
         &ext_token,
@@ -292,6 +292,37 @@ async fn topic_mcp_bidirectional_boundaries_worker_restrictions_and_inline_secre
     )
     .await;
     assert!(is_mcp_tool_error(&ext_read), "External agent must not read Topic Worker: {ext_read}");
+
+    let (_, ext_list) = mcp_call(
+        &app,
+        &ext_token,
+        "cgear_thread_list",
+        json!({}),
+    )
+    .await;
+    assert!(!ext_list.to_string().contains(worker_tid.as_str()), "External thread_list must hide Topic Worker: {ext_list}");
+
+    let (_, ext_search) = mcp_call(
+        &app,
+        &ext_token,
+        "cgear_thread_search",
+        json!({ "query": "do work" }),
+    )
+    .await;
+    assert!(!ext_search.to_string().contains(worker_tid.as_str()), "External thread_search must hide Topic Worker: {ext_search}");
+
+    let (_, ext_schedule) = mcp_call(
+        &app,
+        &ext_token,
+        "schedule_task",
+        json!({
+            "prompt": "hijack worker",
+            "threadId": worker_tid,
+            "runAt": "2027-01-01T00:00:00Z"
+        }),
+    )
+    .await;
+    assert!(is_mcp_tool_error(&ext_schedule), "External agent must not schedule task on Topic Worker: {ext_schedule}");
 
     let (_, ext_send) = mcp_call(
         &app,
@@ -302,7 +333,7 @@ async fn topic_mcp_bidirectional_boundaries_worker_restrictions_and_inline_secre
     .await;
     assert!(is_mcp_tool_error(&ext_send), "External agent must not steer Topic Worker: {ext_send}");
 
-    // 3. Topic Worker CANNOT call delegate_task, create_threads, or cgear_topic_memory_upsert;
+    // 3. Topic Worker CANNOT call delegate_task, schedule_task, create_threads, or cgear_topic_memory_upsert;
     //    CAN call cgear_topic_get.
     let (_, worker_delegate) = mcp_call(
         &app,
@@ -312,6 +343,28 @@ async fn topic_mcp_bidirectional_boundaries_worker_restrictions_and_inline_secre
     )
     .await;
     assert!(is_mcp_tool_error(&worker_delegate), "Topic Worker nested delegate_task must be blocked");
+
+    let (_, worker_schedule) = mcp_call(
+        &app,
+        &worker_token,
+        "schedule_task",
+        json!({ "prompt": "escape", "threadStrategy": "new_thread", "runAt": "2027-01-01T00:00:00Z" }),
+    )
+    .await;
+    assert!(is_mcp_tool_error(&worker_schedule), "Topic Worker schedule_task must be blocked");
+
+    // Lead cgear_thread_send(mode="auto") to running Topic Worker must be rejected (only mode="steer" allowed).
+    let (_, lead_auto_running) = mcp_call(
+        &app,
+        &lead_token,
+        "cgear_thread_send",
+        json!({ "threadId": worker_tid, "text": "queue plain run", "mode": "auto" }),
+    )
+    .await;
+    assert!(
+        is_mcp_tool_error(&lead_auto_running),
+        "Lead cgear_thread_send(mode=auto) to running Topic Worker must be rejected: {lead_auto_running}"
+    );
 
     let (_, worker_mem_write) = mcp_call(
         &app,
@@ -404,5 +457,28 @@ async fn topic_mcp_bidirectional_boundaries_worker_restrictions_and_inline_secre
     assert!(
         is_mcp_tool_error(&lead_send_idle),
         "Lead cgear_thread_send to idle Worker must be rejected: {lead_send_idle}"
+    );
+
+    // 7. After unlinking user_proj from Topic, Lead can no longer read the former Worker.
+    let unlink = orch
+        .dispatch(OrchestrationCommand::TopicUnlinkProject {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            project_id: ProjectId::new("proj_user_repo"),
+        })
+        .await
+        .unwrap();
+    assert_eq!(unlink.status, CommandReceiptStatus::Accepted);
+
+    let (_, lead_read_after_unlink) = mcp_call(
+        &app,
+        &lead_token,
+        "cgear_thread_read",
+        json!({ "threadId": worker_tid }),
+    )
+    .await;
+    assert!(
+        is_mcp_tool_error(&lead_read_after_unlink),
+        "Lead must not read former Worker after project unlink: {lead_read_after_unlink}"
     );
 }

@@ -867,7 +867,12 @@ async fn post_rpc_dispatch(
         Some(origin) => {
             state
                 .orchestrator
-                .dispatch_with_origin(command, effective_ceiling, Some(origin))
+                .dispatch_with_origin_and_session(
+                    command,
+                    effective_ceiling,
+                    Some(origin),
+                    Some(session.session_id.to_string()),
+                )
                 .await
         }
         None => {
