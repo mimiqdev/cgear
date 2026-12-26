@@ -219,18 +219,20 @@ END;
 
 ## 3. 权限模型、全生命周期委派授权与人类审批守卫
 
-### 3.1 四 Provider 真实门控矩阵（首版 Lead 固定为协调者 · 2026-12-26 Phase 0 实测验证）
+### 3.1 四 Provider 真实门控矩阵（首版 Lead 固定为协调者 · 2026-12-26 Phase 0 协议探针基线）
 ```text
 strictEnforcement  : boolean (持久化在 topics.strict_enforcement)
 enforcement        : 'enforced' | 'advisory' | 'unsupported'
 ```
 
-| Provider（实测版本） | 协调者只读门控实测结论 | 实测级别 | Prompt 注入渠道（实测） | 会话恢复与 `SessionOpenDisposition`（实测） |
+> **重要区分**：本表区分**已验证的协议/CLI 握手能力**与**目标门控级别**；所有标注「目标 `enforced`」的引擎，均须在 **PR-1B** 通过真实写文件、写命令、额外 MCP 拦截与 compact 后恢复的端到端拒绝测试后，方可对 UI 正式宣称 `enforced`。
+
+| Provider（实测版本） | 已验证协议/CLI 能力 & PR-1B 必须补齐的门控约束 | 目标级别（PR-1B 实测定级） | Prompt 注入渠道（实测） | 会话恢复与 `SessionOpenDisposition`（实测） |
 | :--- | :--- | :--- | :--- | :--- |
-| **Codex**（`codex-cli 0.179.0`） | `thread/start` 实测接受 `sandbox: "read-only"` + `approvalPolicy: "never"`（现网 `adapter.rs:277` 仍把非 `FullAccess` 映成 `workspace-write`，PR-1B 须显式接入 `read-only`） | `enforced` | `developerInstructions` + `turn/start` `additionalContext`（单条 `< 4,000` 字节分片） | `thread/resume` 缺 rollout 时明确返回 `-32600: no rollout found`，可精确区分 `Resumed` / `Created` |
-| **Claude Code**（`2.1.353`） | 实测接受 `--tools Read,Grep,Glob --strict-mcp-config`（另提供 `--restricted`），`initialize` 控制帧正常返回；PR-1B 配合 `can_use_tool` 兜底 | `enforced` | `--append-system-prompt` | `open_session` 仅登记本地 UUID，真实 `--resume` 延后至 `start_turn` → 须返回 `Unconfirmed`（保守重注权威快照） |
-| **Pi**（`1.10.0`） | 实测接受 `--tools read,grep,find,ls`（另支持 `--no-builtin-tools` / `--exclude-tools`），外加现有 `mcp_extension.rs:490` 的 `tool_call` Hook 双重拦截 | `enforced` | `--append-system-prompt` + `before_agent_start` `systemPromptOptions.sections` | 依据 `sessionFile` 与 `get_state` 精确区分 `Resumed` / `Created` |
-| **Antigravity**（`agy 1.6.1`） | `session/new` 仅返回 `default` / `accept-edits` / `plan` 三种 mode，无原生 `read-only` 沙箱，依赖 ACP `session/request_permission` + 行为契约 | `advisory`（UI 明示「软约束」） | `initialize` 实测声明 `_meta.antigravity.systemPrompt.append: true`（PR-1B 升级走原生 `_meta`，不再拼进首条用户消息） | `session/load` 缺失明确返回 `-32002: Session not found`，可精确区分 `Resumed` / `Created` |
+| **Codex**（`codex-cli 0.179.0`） | `thread/start` 接受 `sandbox: "read-only"` + `approvalPolicy: "never"`；但 `turn/start` 可覆盖回 `workspace-write`，且只读态仍暴露额外 MCP。PR-1B 须在 `thread/start`、`thread/resume`、`turn/start` **三处同时锁定** `read-only` 并过滤非白名单外部 MCP | 目标 `enforced`（待 PR-1B 写入拒绝实测） | `developerInstructions`（现网已接）；`turn/start` `additionalContext` 为实验性接口且现网未接入，未来若接入可按 4,000 字节作保守分片策略（`0.179.0` 本机未复现该硬上限） | `thread/resume` 缺 rollout 时明确返回 `-32600: no rollout found`，据此区分 `Resumed` / `Created` |
+| **Claude Code**（`2.1.353`） | 接受 `--tools Read,Grep,Glob --strict-mcp-config`（另提供 `--restricted`）并正常返回 `initialize`；但严格配置下仍可通过 `mcp_set_servers` 控制帧动态注入额外 MCP，且 `can_use_tool` 仅处理实际发出的权限请求。PR-1B 须在发 `mcp_set_servers` 前主动过滤外部 MCP 并配合 `can_use_tool` 兜底 | 目标 `enforced`（待 PR-1B 写入拒绝实测） | `--append-system-prompt`（现网已接） | `open_session` 仅登记本地 UUID，真实 `--resume` 延后至 `start_turn` 且缺失会话报执行错误 → `open_session` 须保守返回 `Unconfirmed` |
+| **Pi**（`1.10.0`） | 接受 `--tools` / `--exclude-tools` 与 `tool_call` Hook；但实测仅传 `--tools read,grep,find,ls` **会一并排除 C-Gear 扩展注册的 MCP 工具**，且现有 `mcp_extension.rs:490` 在 `auto/full-access` 下直接放行、其他模式允许人工批准。PR-1B 须使用 `--exclude-tools`（或显式保留 C-Gear MCP 工具）+ **独立于 `runtime_mode` 的 Lead 硬拒绝 `tool_call` 拦截** | 目标 `enforced`（待 PR-1B 写入拒绝实测） | `--append-system-prompt` + `before_agent_start` `systemPromptOptions.sections` | **实测反例**：缺失会话文件时 Pi 仍返回相同 `sessionFile` 路径但生成全新 `sessionId`，仅比对路径会误判恢复！PR-1B 须持久化并核验 `sessionId`，无法证明一致时一律返回 `Unconfirmed` |
+| **Antigravity**（`agy 1.6.1`） | `session/new` 仅返回 `default` / `accept-edits` / `plan` 三态 mode（`--sandbox` 仅限终端约束，不能证明全面只读），依赖 ACP `session/request_permission` + 行为契约 | `advisory`（UI 明示「软约束」，`strict_enforcement=1` 时拒绝启动） | `initialize` 实测声明 `_meta.antigravity.systemPrompt.append: true`（PR-1B 升级走原生 `_meta`，替代首条用户消息拼接） | 须区分 `-32002`（Session not found → 仅在 `session/new` 实际成功后返回 `Created`）、`-32000`（未认证）与通信异常，避免对所有加载错误盲目新建 |
 
 ### 3.2 启动校验、全生命周期委派授权与 MCP 统一白名单
 1. **启动与切换校验**：`unsupported` 一律拒绝启动 Lead；当 `strict_enforcement = 1` 时，`advisory` 也拒绝启动（禁止静默降级）。在**切换模型/Provider、恢复会话、Session 轮换**时全部重新校验。
