@@ -2638,41 +2638,6 @@ impl Orchestrator {
                     error: "Restart requires explicit user action for this thread.".to_owned(),
                 });
             }
-            if let Some(topic) = topic_for_thread(tx, &thread)? {
-                if topic.automation_paused {
-                    return Ok(CommandDecision::Reject {
-                        aggregate_kind: AggregateKind::Thread,
-                        aggregate_id: thread_id.to_string(),
-                        command_type: "runRestartContinue".to_owned(),
-                        error: format!("Topic {} automation is paused", topic.id),
-                    });
-                }
-                if thread.id == topic.lead_thread_id && topic.max_auto_turns_per_human_turn > 0 {
-                    let used = read_topic_auto_turns_used(tx, &topic.id)?;
-                    if used >= u64::from(topic.max_auto_turns_per_human_turn) {
-                        let mut paused_topic = topic;
-                        paused_topic.automation_paused = true;
-                        paused_topic.revision += 1;
-                        paused_topic.updated_at = now.clone();
-                        return Ok(CommandDecision::Commit(CommandCommit {
-                            command_id: commit_command_id,
-                            aggregate_kind: AggregateKind::Topic,
-                            aggregate_id: paused_topic.id.to_string(),
-                            command_type: "runRestartContinue".to_owned(),
-                            events: vec![PendingEvent {
-                                aggregate_kind: AggregateKind::Topic,
-                                stream_id: paused_topic.id.to_string(),
-                                event: OrchestrationEvent::TopicUpdated {
-                                    topic: paused_topic,
-                                },
-                            }],
-                            effects: Vec::new(),
-                            notifications: Vec::new(),
-                        }));
-                    }
-                    set_topic_auto_turns_used(tx, &topic.id, used + 1, &now)?;
-                }
-            }
             let has_active = thread.active_run_id.is_some()
                 && matches!(
                     thread.status,
@@ -2734,6 +2699,41 @@ impl Orchestrator {
             } else {
                 None
             };
+            if let Some(topic) = topic_for_thread(tx, &thread)? {
+                if topic.automation_paused {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: thread_id.to_string(),
+                        command_type: "runRestartContinue".to_owned(),
+                        error: format!("Topic {} automation is paused", topic.id),
+                    });
+                }
+                if thread.id == topic.lead_thread_id && topic.max_auto_turns_per_human_turn > 0 {
+                    let used = read_topic_auto_turns_used(tx, &topic.id)?;
+                    if used >= u64::from(topic.max_auto_turns_per_human_turn) {
+                        let mut paused_topic = topic;
+                        paused_topic.automation_paused = true;
+                        paused_topic.revision += 1;
+                        paused_topic.updated_at = now.clone();
+                        return Ok(CommandDecision::Commit(CommandCommit {
+                            command_id: commit_command_id,
+                            aggregate_kind: AggregateKind::Topic,
+                            aggregate_id: paused_topic.id.to_string(),
+                            command_type: "runRestartContinue".to_owned(),
+                            events: vec![PendingEvent {
+                                aggregate_kind: AggregateKind::Topic,
+                                stream_id: paused_topic.id.to_string(),
+                                event: OrchestrationEvent::TopicUpdated {
+                                    topic: paused_topic,
+                                },
+                            }],
+                            effects: Vec::new(),
+                            notifications: Vec::new(),
+                        }));
+                    }
+                    set_topic_auto_turns_used(tx, &topic.id, used + 1, &now)?;
+                }
+            }
 
             let effective_selection = thread.model_selection.clone();
             let mut ceiling = max_mode;
@@ -3103,14 +3103,17 @@ impl Orchestrator {
     }
 
     /// Returns an unstarted automatic run back to `Queued` and transitions its thread to `Idle`
-    /// when its Topic was paused before the provider actually started the turn.
+    /// if its Topic is STILL paused under `command_lock`. Returns `Ok(true)` if requeued, or
+    /// `Ok(false)` if the Topic was already resumed before acquiring `command_lock` (caller
+    /// should proceed with starting the turn).
     pub async fn requeue_paused_auto_run(
         &self,
         thread_id: &ThreadId,
         run_id: &RunId,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let _guard = self.command_lock.lock().await;
         let now = IsoDateTime::now();
+        let mut requeued = false;
         self.sink.write_internal_with(|tx| {
             let Some(mut thread) = ProjectionStore::get_thread_shell(tx, thread_id)? else {
                 return Ok(InternalWrite::default());
@@ -3119,6 +3122,9 @@ impl Orchestrator {
                 return Ok(InternalWrite::default());
             };
             if thread.active_run_id.as_ref() != Some(run_id) || !run.status.is_active() {
+                return Ok(InternalWrite::default());
+            }
+            if !is_thread_topic_automation_paused(tx, &thread)? {
                 return Ok(InternalWrite::default());
             }
             run.status = RunStatus::Queued;
@@ -3134,6 +3140,7 @@ impl Orchestrator {
                     set_topic_auto_turns_used(tx, &topic.id, used - 1, &now)?;
                 }
             }
+            requeued = true;
             Ok(InternalWrite {
                 events: vec![
                     thread_event(thread_id, OrchestrationEvent::RunUpdated { run }),
@@ -3142,7 +3149,7 @@ impl Orchestrator {
                 ..Default::default()
             })
         })?;
-        Ok(())
+        Ok(requeued)
     }
 
     /// Atomically delivers at most one pending/claimed delegated-task completion or failure
@@ -4415,6 +4422,12 @@ impl Orchestrator {
 
                     // Promote next queued run if any, otherwise a goal continuation.
                     if let Some(mut next_run) = promotable_next {
+                        if next_run.created_by == Actor::User
+                            && let Some(ref topic) = topic_for_settled
+                            && thread.id == topic.lead_thread_id
+                        {
+                            set_topic_auto_turns_used(tx, &topic.id, 0, &completed_at)?;
+                        }
                         let effective_selection = queued_run_model_selection(&thread, &next_run);
                         let effective_mode = effective_queued_runtime_mode(
                             tx,
@@ -8260,12 +8273,6 @@ fn build_command(
             let mut effects = pre_effects;
             let mut events = pre_events;
             let topic_for_send = topic_for_thread(tx, &thread)?;
-            if created_by == Actor::User
-                && let Some(ref topic) = topic_for_send
-                && thread.id == topic.lead_thread_id
-            {
-                set_topic_auto_turns_used(tx, &topic.id, 0, &now)?;
-            }
             let paused_auto_send = created_by == Actor::Agent
                 && topic_for_send.as_ref().is_some_and(|t| t.automation_paused);
             let mut should_start_now =
@@ -8279,6 +8286,14 @@ fn build_command(
                 should_start_now = false;
             }
             if should_start_now {
+                // Only reset the Topic auto-turn budget when a human Lead turn actually starts
+                // (never when merely queued, since a queued human message might be cancelled).
+                if created_by == Actor::User
+                    && let Some(ref topic) = topic_for_send
+                    && thread.id == topic.lead_thread_id
+                {
+                    set_topic_auto_turns_used(tx, &topic.id, 0, &now)?;
+                }
                 thread.status = ThreadStatus::Running;
                 thread.active_run_id = Some(run_id.clone());
                 thread.model_selection = effective_selection.clone();
@@ -11562,73 +11577,120 @@ fn build_command(
                     }
                     _ => None,
                 });
-                if let Some(ref topic) = resumed_topic
-                    && let Some(mut lead_thread) =
-                        ProjectionStore::get_thread_shell(tx, &lead_thread_id)?
-                    && lead_thread.archived_at.is_none()
-                    && !lead_thread.queue_held
-                    && lead_thread.active_run_id.is_none()
-                    && lead_thread.status == ThreadStatus::Idle
-                    && let Some(mut next_run) = find_next_queued_run(tx, &lead_thread_id)?
-                    && validate_topic_queued_run_start_inner(
-                        tx,
-                        &lead_thread,
-                        &next_run,
-                        max_mode,
-                        None,
-                        session_active_check,
-                        true,
-                    )?
-                    .is_none()
-                    && let Some(prompt) =
-                        latest_user_prompt_for_run(tx, &lead_thread_id, &next_run.id)?
-                {
-                    if next_run.created_by == Actor::Agent {
-                        let _ = try_consume_topic_auto_turn_budget(
-                            tx,
-                            topic,
-                            &now,
-                            &mut commit.events,
+                if let Some(ref topic) = resumed_topic {
+                    // Promote eligible queued runs on BOTH the Lead thread and any Topic Worker
+                    // threads (including threads that were requeued during pause or settled in Error).
+                    let mut candidate_thread_ids = vec![lead_thread_id.clone()];
+                    {
+                        let mut stmt = tx.prepare(
+                            "SELECT id FROM threads
+                             WHERE archived_at IS NULL
+                               AND id != ?1
+                               AND (parent_thread_id = ?1 OR attached_topic_id = ?2)",
                         )?;
+                        let worker_ids = stmt
+                            .query_map(
+                                params![lead_thread_id.as_str(), topic.id.as_str()],
+                                |row| row.get::<_, String>(0),
+                            )?
+                            .collect::<rusqlite::Result<Vec<_>>>()?;
+                        for wid in worker_ids {
+                            candidate_thread_ids.push(ThreadId::new(wid));
+                        }
                     }
-                    let effective_selection = queued_run_model_selection(&lead_thread, &next_run);
-                    let effective_mode = effective_queued_runtime_mode(
-                        tx,
-                        &lead_thread,
-                        &next_run,
-                        max_mode,
-                    )?;
-                    next_run.provider_instance_id = effective_selection.instance_id.clone();
-                    next_run.model_selection = effective_selection.clone();
-                    next_run.queue_order = None;
-                    next_run.runtime_mode = effective_mode;
-                    lead_thread.active_run_id = Some(next_run.id.clone());
-                    lead_thread.latest_run_id = Some(next_run.id.clone());
-                    lead_thread.provider_instance_id = effective_selection.instance_id.clone();
-                    lead_thread.model_selection = effective_selection;
-                    lead_thread.runtime_mode = effective_mode;
-                    lead_thread.status = ThreadStatus::Running;
-                    lead_thread.updated_at = now.clone();
-                    commit.events.push(thread_event(
-                        &lead_thread_id,
-                        OrchestrationEvent::RunUpdated {
-                            run: next_run.clone(),
-                        },
-                    ));
-                    commit.events.push(thread_event(
-                        &lead_thread_id,
-                        OrchestrationEvent::ThreadUpdated {
-                            thread: lead_thread,
-                        },
-                    ));
-                    commit.effects.push(PendingEffect::new(
-                        lead_thread_id.clone(),
-                        OutboxEffect::StartTurn {
-                            thread_id: lead_thread_id,
-                            run_id: next_run.id,
-                            prompt,
-                        },
-                    ));
+                    for cand_tid in candidate_thread_ids {
+                        let Some(mut cand_thread) =
+                            ProjectionStore::get_thread_shell(tx, &cand_tid)?
+                        else {
+                            continue;
+                        };
+                        if cand_thread.archived_at.is_some()
+                            || cand_thread.queue_held
+                            || cand_thread.active_run_id.is_some()
+                            || !matches!(
+                                cand_thread.status,
+                                ThreadStatus::Idle
+                                    | ThreadStatus::Error
+                                    | ThreadStatus::Interrupted
+                            )
+                        {
+                            continue;
+                        }
+                        let Some(mut next_run) = find_next_queued_run(tx, &cand_tid)? else {
+                            continue;
+                        };
+                        if validate_topic_queued_run_start_inner(
+                            tx,
+                            &cand_thread,
+                            &next_run,
+                            max_mode,
+                            None,
+                            session_active_check,
+                            true,
+                        )?
+                        .is_some()
+                        {
+                            continue;
+                        }
+                        let Some(prompt) =
+                            latest_user_prompt_for_run(tx, &cand_tid, &next_run.id)?
+                        else {
+                            continue;
+                        };
+                        if cand_tid == lead_thread_id {
+                            if next_run.created_by == Actor::Agent {
+                                let _ = try_consume_topic_auto_turn_budget(
+                                    tx,
+                                    topic,
+                                    &now,
+                                    &mut commit.events,
+                                )?;
+                            } else if next_run.created_by == Actor::User {
+                                set_topic_auto_turns_used(tx, &topic.id, 0, &now)?;
+                            }
+                        }
+                        let effective_selection =
+                            queued_run_model_selection(&cand_thread, &next_run);
+                        let effective_mode = effective_queued_runtime_mode(
+                            tx,
+                            &cand_thread,
+                            &next_run,
+                            max_mode,
+                        )?;
+                        next_run.provider_instance_id = effective_selection.instance_id.clone();
+                        next_run.model_selection = effective_selection.clone();
+                        next_run.queue_order = None;
+                        next_run.runtime_mode = effective_mode;
+                        cand_thread.active_run_id = Some(next_run.id.clone());
+                        cand_thread.latest_run_id = Some(next_run.id.clone());
+                        cand_thread.provider_instance_id =
+                            effective_selection.instance_id.clone();
+                        cand_thread.model_selection = effective_selection;
+                        cand_thread.runtime_mode = effective_mode;
+                        cand_thread.status = ThreadStatus::Running;
+                        cand_thread.last_error = None;
+                        cand_thread.updated_at = now.clone();
+                        commit.events.push(thread_event(
+                            &cand_tid,
+                            OrchestrationEvent::RunUpdated {
+                                run: next_run.clone(),
+                            },
+                        ));
+                        commit.events.push(thread_event(
+                            &cand_tid,
+                            OrchestrationEvent::ThreadUpdated {
+                                thread: cand_thread,
+                            },
+                        ));
+                        commit.effects.push(PendingEffect::new(
+                            cand_tid.clone(),
+                            OutboxEffect::StartTurn {
+                                thread_id: cand_tid,
+                                run_id: next_run.id,
+                                prompt,
+                            },
+                        ));
+                    }
                 }
             }
             Ok(decision)

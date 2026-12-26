@@ -3414,10 +3414,11 @@ async fn execute_effect(
                         .await;
                     return Ok::<_, anyhow::Error>(EffectOutcome::StartSkipped);
                 }
-                if paused_auto_run {
-                    orchestrator
+                if paused_auto_run
+                    && orchestrator
                         .requeue_paused_auto_run(thread_id, run_id)
-                        .await?;
+                        .await?
+                {
                     return Ok::<_, anyhow::Error>(EffectOutcome::StartSkipped);
                 }
                 if !run_active {
