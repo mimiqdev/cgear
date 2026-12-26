@@ -84,6 +84,8 @@ export interface ProviderApprovalCapabilities {
   supportsStructuredQuestions: boolean;
 }
 
+export type LeadEnforcementLevel = "enforced" | "advisory" | "unsupported";
+
 export interface ProviderCapabilities {
   sessions: ProviderSessionCapabilities;
   turns: ProviderTurnCapabilities;
@@ -91,6 +93,7 @@ export interface ProviderCapabilities {
   tools: ProviderToolCapabilities;
   approvals: ProviderApprovalCapabilities;
   runtimePolicyEnforcement: RuntimePolicyEnforcement;
+  leadEnforcement?: LeadEnforcementLevel;
 }
 
 export type ProviderOptionValue = string | boolean;

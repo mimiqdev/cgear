@@ -25,6 +25,9 @@ pub(super) fn servers(
             ));
         }
     }
+    if policy.lead_gating == Some(LeadGatingPolicy::CoordinatorReadOnly) {
+        return Ok(servers);
+    }
     for s in extra.iter().filter(|s| s.enabled) {
         let key: String = s
             .name
@@ -130,6 +133,7 @@ mod tests {
             cwd: None,
             max_runtime_mode: None,
             env: Default::default(),
+            lead_gating: None,
         };
         let mut extra = McpServerConfig {
             id: "fixture".into(),

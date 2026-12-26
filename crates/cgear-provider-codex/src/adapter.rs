@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use cgear_contracts::adapter::{
-    ProviderAdapter, ProviderAdapterError, ProviderEvent, ProviderInterruptTurnInput,
-    ProviderOpenSessionInput, ProviderRespondRequestInput, ProviderStartTurnInput,
-    ProviderSteerTurnInput,
+    LeadGatingPolicy, ProviderAdapter, ProviderAdapterError, ProviderEvent,
+    ProviderInterruptTurnInput, ProviderOpenSessionInput, ProviderOpenSessionOutput,
+    ProviderRespondRequestInput, ProviderStartTurnInput, ProviderSteerTurnInput,
+    SessionOpenDisposition,
 };
 use cgear_contracts::ids::{
     IsoDateTime, ProviderInstanceId, RequestId, RunId, SessionId, ThreadId, TurnItemId,
@@ -274,6 +275,50 @@ fn is_missing_codex_rollout_error(message: &str) -> bool {
         || lower.contains("not found for thread")
 }
 
+/// Verifies that Codex did not silently retain a writable sandbox or interactive approval policy
+/// when operating in Topic Lead read-only coordination mode.
+fn verify_codex_lead_effective_policy(response: &Value) -> Result<(), String> {
+    let sandbox_str = response
+        .pointer("/thread/sandbox")
+        .and_then(Value::as_str)
+        .or_else(|| response.get("sandbox").and_then(Value::as_str));
+    if let Some(sb) = sandbox_str
+        && sb != "read-only"
+    {
+        return Err(format!(
+            "Codex Lead effective sandbox violation: expected 'read-only', got '{sb}'"
+        ));
+    }
+
+    let sandbox_policy_type = response
+        .pointer("/turn/sandboxPolicy/type")
+        .and_then(Value::as_str)
+        .or_else(|| response.pointer("/sandboxPolicy/type").and_then(Value::as_str))
+        .or_else(|| response.pointer("/thread/sandboxPolicy/type").and_then(Value::as_str));
+    if let Some(sp) = sandbox_policy_type
+        && sp != "readOnly"
+    {
+        return Err(format!(
+            "Codex Lead effective sandboxPolicy violation: expected 'readOnly', got '{sp}'"
+        ));
+    }
+
+    let approval_policy = response
+        .pointer("/turn/approvalPolicy")
+        .and_then(Value::as_str)
+        .or_else(|| response.pointer("/thread/approvalPolicy").and_then(Value::as_str))
+        .or_else(|| response.get("approvalPolicy").and_then(Value::as_str));
+    if let Some(ap) = approval_policy
+        && ap != "never"
+    {
+        return Err(format!(
+            "Codex Lead effective approvalPolicy violation: expected 'never', got '{ap}'"
+        ));
+    }
+
+    Ok(())
+}
+
 fn runtime_mode_to_codex_policy(mode: RuntimeMode) -> (&'static str, &'static str, Value) {
     match mode {
         RuntimeMode::ApprovalRequired | RuntimeMode::AutoAcceptEdits | RuntimeMode::Auto => (
@@ -354,6 +399,7 @@ struct SessionState {
     session_id: SessionId,
     thread_id: ThreadId,
     native_thread_id: String,
+    lead_gating: Option<LeadGatingPolicy>,
     active_turn: Option<ActiveTurnState>,
     pending_requests: HashMap<RequestId, PendingServerRequest>,
     rollback_in_flight: Arc<AtomicBool>,
@@ -849,7 +895,8 @@ impl ProviderAdapter for CodexProviderAdapter {
         &self,
         input: ProviderOpenSessionInput,
         events: mpsc::UnboundedSender<ProviderEvent>,
-    ) -> Result<String, ProviderAdapterError> {
+    ) -> Result<ProviderOpenSessionOutput, ProviderAdapterError> {
+        let is_lead = input.runtime_policy.lead_gating == Some(LeadGatingPolicy::CoordinatorReadOnly);
         let mut merged_env = self.config.env.clone();
         for (k, v) in &input.runtime_policy.env {
             merged_env.insert(k.clone(), v.clone());
@@ -858,7 +905,9 @@ impl ProviderAdapter for CodexProviderAdapter {
         let mut args = vec!["app-server".to_owned()];
         args.extend(self.config.extra_args.iter().cloned());
         args.extend(build_mcp_config_args(&merged_env));
-        args.extend(build_extra_mcp_config_args(&input.extra_mcp_servers));
+        if !is_lead {
+            args.extend(build_extra_mcp_config_args(&input.extra_mcp_servers));
+        }
 
         let mut opts = CodexRpcSpawnOptions::new(&self.config.binary_path, args);
         opts.cwd = input.runtime_policy.cwd.as_deref().map(PathBuf::from);
@@ -874,8 +923,12 @@ impl ProviderAdapter for CodexProviderAdapter {
             return Err(ProviderAdapterError::SessionOpenFailed(err.to_string()));
         }
 
-        let (approval_policy, sandbox, _) =
-            runtime_mode_to_codex_policy(input.runtime_policy.runtime_mode);
+        let (approval_policy, sandbox) = if is_lead {
+            ("never", "read-only")
+        } else {
+            let (ap, sb, _) = runtime_mode_to_codex_policy(input.runtime_policy.runtime_mode);
+            (ap, sb)
+        };
 
         let mut thread_params = Map::new();
         thread_params.insert("approvalPolicy".to_owned(), json!(approval_policy));
@@ -897,7 +950,7 @@ impl ProviderAdapter for CodexProviderAdapter {
             thread_params.insert("developerInstructions".to_owned(), json!(instructions));
         }
 
-        let thread_result = if let Some(existing_id) = input.native_thread_id.as_deref() {
+        let (thread_result, disposition) = if let Some(existing_id) = input.native_thread_id.as_deref() {
             let mut resume_params = thread_params.clone();
             resume_params.insert("threadId".to_owned(), json!(existing_id));
             match conn
@@ -908,7 +961,7 @@ impl ProviderAdapter for CodexProviderAdapter {
                 )
                 .await
             {
-                Ok(resp) => Ok(resp),
+                Ok(resp) => (Ok(resp), SessionOpenDisposition::Resumed),
                 Err(err) if is_missing_codex_rollout_error(&err.to_string()) => {
                     tracing::warn!(
                         thread_id = %input.thread_id,
@@ -916,22 +969,26 @@ impl ProviderAdapter for CodexProviderAdapter {
                         error = %err,
                         "Codex thread/resume rollout missing; falling back to thread/start"
                     );
-                    conn.request_with_timeout(
-                        "thread/start",
-                        Value::Object(thread_params),
-                        self.config.request_timeout,
-                    )
-                    .await
+                    let res = conn
+                        .request_with_timeout(
+                            "thread/start",
+                            Value::Object(thread_params),
+                            self.config.request_timeout,
+                        )
+                        .await;
+                    (res, SessionOpenDisposition::Created)
                 }
-                Err(err) => Err(err),
+                Err(err) => (Err(err), SessionOpenDisposition::Created),
             }
         } else {
-            conn.request_with_timeout(
-                "thread/start",
-                Value::Object(thread_params),
-                self.config.request_timeout,
-            )
-            .await
+            let res = conn
+                .request_with_timeout(
+                    "thread/start",
+                    Value::Object(thread_params),
+                    self.config.request_timeout,
+                )
+                .await;
+            (res, SessionOpenDisposition::Created)
         };
 
         let thread_response = match thread_result {
@@ -941,6 +998,13 @@ impl ProviderAdapter for CodexProviderAdapter {
                 return Err(ProviderAdapterError::SessionOpenFailed(err.to_string()));
             }
         };
+
+        if is_lead {
+            if let Err(msg) = verify_codex_lead_effective_policy(&thread_response) {
+                conn.terminate().await;
+                return Err(ProviderAdapterError::SessionOpenFailed(msg));
+            }
+        }
 
         let native_thread_id = thread_response
             .pointer("/thread/id")
@@ -954,6 +1018,7 @@ impl ProviderAdapter for CodexProviderAdapter {
             session_id: input.session_id.clone(),
             thread_id: input.thread_id,
             native_thread_id: native_thread_id.clone(),
+            lead_gating: input.runtime_policy.lead_gating,
             active_turn: None,
             pending_requests: HashMap::new(),
             rollback_in_flight: Arc::new(AtomicBool::new(false)),
@@ -977,7 +1042,10 @@ impl ProviderAdapter for CodexProviderAdapter {
             run_event_pump(pump_handle, incoming_rx, sessions_ref).await;
         });
 
-        Ok(native_thread_id)
+        Ok(ProviderOpenSessionOutput {
+            native_thread_id,
+            disposition,
+        })
     }
 
     async fn start_turn(&self, input: ProviderStartTurnInput) -> Result<(), ProviderAdapterError> {
@@ -999,7 +1067,7 @@ impl ProviderAdapter for CodexProviderAdapter {
             input.runtime_policy.cwd.as_deref(),
         )?;
 
-        let native_thread_id = {
+        let (native_thread_id, session_lead_gating) = {
             let mut st = handle.state.lock().await;
             if st.rollback_in_flight.load(Ordering::SeqCst) {
                 return Err(ProviderAdapterError::TurnStartFailed(
@@ -1015,11 +1083,17 @@ impl ProviderAdapter for CodexProviderAdapter {
                 input.thread_id.clone(),
                 input.run_id.clone(),
             ));
-            st.native_thread_id.clone()
+            (st.native_thread_id.clone(), st.lead_gating)
         };
 
-        let (approval_policy, _, sandbox_policy) =
-            runtime_mode_to_codex_policy(input.runtime_policy.runtime_mode);
+        let is_lead = session_lead_gating == Some(LeadGatingPolicy::CoordinatorReadOnly)
+            || input.runtime_policy.lead_gating == Some(LeadGatingPolicy::CoordinatorReadOnly);
+        let (approval_policy, sandbox_policy) = if is_lead {
+            ("never", json!({ "type": "readOnly" }))
+        } else {
+            let (ap, _, sp) = runtime_mode_to_codex_policy(input.runtime_policy.runtime_mode);
+            (ap, sp)
+        };
 
         let mut params = Map::new();
         params.insert("threadId".to_owned(), json!(native_thread_id));
@@ -1055,6 +1129,15 @@ impl ProviderAdapter for CodexProviderAdapter {
                 return Err(ProviderAdapterError::TurnStartFailed(err.to_string()));
             }
         };
+
+        if is_lead {
+            if let Err(msg) = verify_codex_lead_effective_policy(&response) {
+                handle
+                    .settle_active_turn(Some((msg.clone(), None)), false, None, false)
+                    .await;
+                return Err(ProviderAdapterError::TurnStartFailed(msg));
+            }
+        }
 
         let native_turn_id = response
             .pointer("/turn/id")

@@ -1,9 +1,11 @@
+use cgear_contracts::adapter::LeadGatingPolicy;
 use cgear_contracts::orchestration::{ApprovalDecision, UserInputOption, UserInputQuestion};
 use cgear_contracts::permissions::RuntimeMode;
 use cgear_contracts::provider::{
-    ProviderApprovalCapabilities, ProviderCapabilities, ProviderModelInfo, ProviderModelOption,
-    ProviderOptionValue, ProviderSessionCapabilities, ProviderStreamingCapabilities,
-    ProviderToolCapabilities, ProviderTurnCapabilities, RuntimePolicyEnforcement,
+    LeadEnforcementLevel, ProviderApprovalCapabilities, ProviderCapabilities, ProviderModelInfo,
+    ProviderModelOption, ProviderOptionValue, ProviderSessionCapabilities,
+    ProviderStreamingCapabilities, ProviderToolCapabilities, ProviderTurnCapabilities,
+    RuntimePolicyEnforcement,
 };
 use serde_json::{Value, json};
 
@@ -54,6 +56,7 @@ pub fn antigravity_capabilities_for_version(version: Option<&str>) -> ProviderCa
             supports_structured_questions: true,
         },
         runtime_policy_enforcement: RuntimePolicyEnforcement::Native,
+        lead_enforcement: LeadEnforcementLevel::Advisory,
     }
 }
 
@@ -97,8 +100,12 @@ pub enum PermissionDisposition {
 
 /// Evaluates whether an incoming `session/request_permission` should be auto-allowed, denied, or
 /// surfaced to the user, matching T3 Code's `antigravityPermissionDisposition`.
+///
+/// When `lead_gating == Some(LeadGatingPolicy::CoordinatorReadOnly)`, all non-read-only tool
+/// permission requests are denied directly, overriding `FullAccess` and `AutoAcceptEdits`.
 pub fn antigravity_permission_disposition(
     runtime_mode: RuntimeMode,
+    lead_gating: Option<LeadGatingPolicy>,
     request_params: &Value,
 ) -> PermissionDisposition {
     let tool_call = request_params.get("toolCall").unwrap_or(&Value::Null);
@@ -116,6 +123,10 @@ pub fn antigravity_permission_disposition(
 
     if matches!(kind, "read" | "search" | "think") {
         return PermissionDisposition::Allow;
+    }
+
+    if lead_gating == Some(LeadGatingPolicy::CoordinatorReadOnly) {
+        return PermissionDisposition::Deny;
     }
 
     match runtime_mode {

@@ -116,6 +116,7 @@ impl ProviderAdapter for StubAdapter {
                 supports_structured_questions: false,
             },
             runtime_policy_enforcement: RuntimePolicyEnforcement::ClientBoundary,
+            lead_enforcement: Default::default(),
         }
     }
 
@@ -133,11 +134,9 @@ impl ProviderAdapter for StubAdapter {
         Ok(self.models.read().expect("models lock poisoned").clone())
     }
 
-    async fn open_session(
-        &self,
-        _input: ProviderOpenSessionInput,
+    async fn open_session(&self, _input: ProviderOpenSessionInput,
         _events: UnboundedSender<ProviderEvent>,
-    ) -> Result<String, ProviderAdapterError> {
+    ) -> Result<cgear_contracts::ProviderOpenSessionOutput, ProviderAdapterError> {
         unimplemented!()
     }
 

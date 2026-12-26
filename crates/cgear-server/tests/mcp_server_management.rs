@@ -61,6 +61,7 @@ fn capabilities(can_resume: bool) -> ProviderCapabilities {
             supports_structured_questions: false,
         },
         runtime_policy_enforcement: RuntimePolicyEnforcement::ClientBoundary,
+            lead_enforcement: Default::default(),
     }
 }
 
@@ -129,11 +130,9 @@ impl ProviderAdapter for RecordingAdapter {
         }])
     }
 
-    async fn open_session(
-        &self,
-        input: ProviderOpenSessionInput,
+    async fn open_session(&self, input: ProviderOpenSessionInput,
         events: mpsc::UnboundedSender<ProviderEvent>,
-    ) -> Result<String, ProviderAdapterError> {
+    ) -> Result<cgear_contracts::ProviderOpenSessionOutput, ProviderAdapterError> {
         let mut st = self.state.lock().unwrap();
         let names = input
             .extra_mcp_servers
@@ -154,7 +153,7 @@ impl ProviderAdapter for RecordingAdapter {
             native_thread_id: input.native_thread_id.clone(),
         });
         st.sender = Some(events);
-        Ok("native-hot-reload-thread".to_owned())
+        Ok(cgear_contracts::ProviderOpenSessionOutput::created("native-hot-reload-thread".to_owned()))
     }
 
     async fn start_turn(&self, input: ProviderStartTurnInput) -> Result<(), ProviderAdapterError> {

@@ -42,13 +42,14 @@ impl Lab {
                 interaction_mode: InteractionMode::Default,
                 cwd: Some(dir.display().to_string()),
                 env: Default::default(),
+            lead_gating: None,
             },
             native_thread_id: None,
             extra_mcp_servers: vec![],
             developer_instructions: None,
         };
         let (tx, events) = mpsc::unbounded_channel();
-        let native = adapter.open_session(open.clone(), tx).await.unwrap();
+        let native = adapter.open_session(open.clone(), tx).await.unwrap().native_thread_id;
         Self {
             dir,
             adapter,
@@ -265,7 +266,8 @@ async fn plan_question_resume_after_reopen() {
         lab.adapter
             .open_session(lab.open.clone(), tx)
             .await
-            .unwrap(),
+            .unwrap()
+            .native_thread_id,
         lab.native
     );
     lab.adapter.start_turn(lab.turn("resume")).await.unwrap();

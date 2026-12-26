@@ -4245,6 +4245,7 @@ impl Orchestrator {
                 })?;
                 Ok(())
             }
+            ProviderEvent::ContextCompacted { .. } => Ok(()),
             ProviderEvent::SessionClosed {
                 session_id,
                 thread_id,

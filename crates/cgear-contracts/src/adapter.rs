@@ -20,6 +20,50 @@ use crate::provider::{
 use crate::settings::McpServerConfig;
 use crate::orchestration::TokenUsage;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LeadGatingPolicy {
+    CoordinatorReadOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SessionOpenDisposition {
+    Resumed,
+    Created,
+    Unconfirmed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderOpenSessionOutput {
+    pub native_thread_id: String,
+    pub disposition: SessionOpenDisposition,
+}
+
+impl ProviderOpenSessionOutput {
+    pub fn resumed(native_thread_id: impl Into<String>) -> Self {
+        Self {
+            native_thread_id: native_thread_id.into(),
+            disposition: SessionOpenDisposition::Resumed,
+        }
+    }
+
+    pub fn created(native_thread_id: impl Into<String>) -> Self {
+        Self {
+            native_thread_id: native_thread_id.into(),
+            disposition: SessionOpenDisposition::Created,
+        }
+    }
+
+    pub fn unconfirmed(native_thread_id: impl Into<String>) -> Self {
+        Self {
+            native_thread_id: native_thread_id.into(),
+            disposition: SessionOpenDisposition::Unconfirmed,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderRuntimePolicy {
@@ -30,6 +74,8 @@ pub struct ProviderRuntimePolicy {
     pub max_runtime_mode: Option<RuntimeMode>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_gating: Option<LeadGatingPolicy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,6 +252,16 @@ pub enum ProviderEvent {
         failed_at: IsoDateTime,
     },
     #[serde(rename_all = "camelCase")]
+    ContextCompacted {
+        session_id: SessionId,
+        thread_id: ThreadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<RunId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        compacted_at: IsoDateTime,
+    },
+    #[serde(rename_all = "camelCase")]
     SessionClosed {
         session_id: SessionId,
         thread_id: ThreadId,
@@ -272,12 +328,12 @@ pub trait ProviderAdapter: Send + Sync {
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>, ProviderAdapterError>;
 
     /// Opens or resumes a provider session and streams normalized events to `events`.
-    /// Returns the provider's native thread/session identifier.
+    /// Returns the provider's native thread/session identifier and open disposition.
     async fn open_session(
         &self,
         input: ProviderOpenSessionInput,
         events: UnboundedSender<ProviderEvent>,
-    ) -> Result<String, ProviderAdapterError>;
+    ) -> Result<ProviderOpenSessionOutput, ProviderAdapterError>;
 
     async fn start_turn(&self, input: ProviderStartTurnInput) -> Result<(), ProviderAdapterError>;
 

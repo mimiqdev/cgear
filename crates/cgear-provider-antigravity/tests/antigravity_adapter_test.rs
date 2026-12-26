@@ -576,6 +576,7 @@ fn test_policy(runtime_mode: RuntimeMode, env: BTreeMap<String, String>) -> Prov
         cwd: Some(std::env::temp_dir().to_string_lossy().into_owned()),
         max_runtime_mode: None,
         env,
+            lead_gating: None,
     }
 }
 
@@ -705,7 +706,7 @@ async fn open_session_injects_mcp_falls_back_from_load_and_streams_turn() {
         )
         .await
         .unwrap();
-    assert_eq!(native_id, "acp-session-123");
+    assert_eq!(native_id.native_thread_id, "acp-session-123");
 
     adapter
         .start_turn(ProviderStartTurnInput {
@@ -1528,7 +1529,7 @@ async fn open_session_wires_extra_mcp_servers_and_emits_token_usage() {
         )
         .await
         .unwrap();
-    assert_eq!(native_id, "acp-session-123");
+    assert_eq!(native_id.native_thread_id, "acp-session-123");
 
     let entries = read_log(&log);
     let session_new = entries

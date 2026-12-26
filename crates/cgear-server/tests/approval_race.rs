@@ -279,13 +279,11 @@ impl ProviderAdapter for FailingRespondAdapter {
         }])
     }
 
-    async fn open_session(
-        &self,
-        input: ProviderOpenSessionInput,
+    async fn open_session(&self, input: ProviderOpenSessionInput,
         events: UnboundedSender<ProviderEvent>,
-    ) -> Result<String, ProviderAdapterError> {
+    ) -> Result<cgear_contracts::ProviderOpenSessionOutput, ProviderAdapterError> {
         *self.events.lock().await = Some(events);
-        Ok(format!("failing-native-{}", input.session_id))
+        Ok(cgear_contracts::ProviderOpenSessionOutput::created(format!("failing-native-{}", input.session_id)))
     }
 
     async fn start_turn(&self, input: ProviderStartTurnInput) -> Result<(), ProviderAdapterError> {

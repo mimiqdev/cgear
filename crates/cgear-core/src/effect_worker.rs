@@ -443,6 +443,8 @@ fn active_session_matches_request(
     target_instance_id: &ProviderInstanceId,
     model_selection: &ModelSelection,
     runtime_mode: RuntimeMode,
+    lead_gating: Option<cgear_contracts::LeadGatingPolicy>,
+    session_epoch: u64,
     cwd: Option<&str>,
     mcp_fingerprint: &str,
 ) -> bool {
@@ -450,6 +452,8 @@ fn active_session_matches_request(
         && active.provider_instance_id == *target_instance_id
         && model_selections_equal(&active.model_selection, model_selection)
         && active.runtime_mode == runtime_mode
+        && active.lead_gating == lead_gating
+        && active.session_epoch == session_epoch
         && active.cwd.as_deref() == cwd
         && active.extra_mcp_fingerprint == mcp_fingerprint
 }
@@ -1044,13 +1048,17 @@ async fn descriptor_for_registered(entry: RegisteredProvider) -> ProviderInstanc
 
 struct ActiveSession {
     session_id: SessionId,
+    session_epoch: u64,
     driver: ProviderDriverKind,
     provider_instance_id: ProviderInstanceId,
     native_thread_id: Option<String>,
     model_selection: ModelSelection,
     runtime_mode: RuntimeMode,
+    lead_gating: Option<cgear_contracts::LeadGatingPolicy>,
     cwd: Option<String>,
     extra_mcp_fingerprint: String,
+    last_injected_topic_revision: Option<u64>,
+    needs_topic_snapshot_reinject: bool,
     adapter: Arc<dyn ProviderAdapter>,
     ingestor: JoinHandle<()>,
 }
@@ -1066,6 +1074,9 @@ pub struct SessionAcquisition {
     pub resume_native_thread_id: Option<String>,
     pub pending_compaction_note: Option<String>,
     pub reused_existing: bool,
+    pub open_disposition: Option<cgear_contracts::SessionOpenDisposition>,
+    pub last_injected_topic_revision: Option<u64>,
+    pub needs_topic_snapshot_reinject: bool,
 }
 
 struct TurnTransitionContext<'a> {
@@ -1219,6 +1230,21 @@ impl ProviderSessionManager {
             .map(|s| (s.session_id.clone(), Arc::clone(&s.adapter)))
     }
 
+    pub async fn mark_topic_snapshot_injected(
+        &self,
+        thread_id: &ThreadId,
+        session_id: &SessionId,
+        topic_revision: u64,
+    ) {
+        let mut map = self.sessions.lock().await;
+        if let Some(active) = map.get_mut(thread_id)
+            && &active.session_id == session_id
+        {
+            active.last_injected_topic_revision = Some(topic_revision);
+            active.needs_topic_snapshot_reinject = false;
+        }
+    }
+
     pub async fn ensure_session(
         &self,
         thread_id: &ThreadId,
@@ -1283,16 +1309,17 @@ impl ProviderSessionManager {
             "session request does not match thread or registered provider"
         );
         let requested_runtime_mode = input.runtime_policy.runtime_mode;
+        let requested_lead_gating = input.runtime_policy.lead_gating;
         let requested_cwd = input.runtime_policy.cwd.clone();
         let requested_model_selection = input.model_selection.clone();
         let requested_mcp_fingerprint = extra_mcp_fingerprint(&input.extra_mcp_servers);
         let target_available = target_registered.as_ref().is_some_and(|r| r.enabled);
         let target_driver_hint = target_registered.as_ref().map(|r| r.adapter.driver());
 
-        let (stale, stale_session_id, transition, is_provider_switch, previous_provider_instance_id, resume_native_thread_id, pending_compaction_note, force_fresh, target_driver) = {
+        let (stale, stale_session_id, transition, is_provider_switch, previous_provider_instance_id, resume_native_thread_id, pending_compaction_note, force_fresh, target_driver, current_session_epoch) = {
             let mut map = self.sessions.lock().await;
             let live_exists = map.contains_key(thread_id);
-            let (thread_check, run_active, latest_db_session, pending_compaction_note) = {
+            let (thread_check, current_session_epoch, run_active, latest_db_session, pending_compaction_note) = {
                 let db = self
                     .orchestrator
                     .db()
@@ -1300,6 +1327,9 @@ impl ProviderSessionManager {
                     .expect("database mutex poisoned");
                 let conn = db.connection();
                 let thread_check = check_thread_accepts_session(conn, thread_id);
+                let current_session_epoch = ProjectionStore::get_thread_shell(conn, thread_id)?
+                    .map(|t| t.session_epoch)
+                    .unwrap_or(1);
                 let run_active = match (&thread_check, turn_context.as_ref()) {
                     (Ok(active), Some(ctx)) => active.as_ref() == Some(ctx.run_id)
                         && ProjectionStore::get_run(conn, ctx.run_id)?
@@ -1332,7 +1362,7 @@ impl ProviderSessionManager {
                     }
                     _ => None,
                 };
-                (thread_check, run_active, latest_db_session, pending_compaction_note)
+                (thread_check, current_session_epoch, run_active, latest_db_session, pending_compaction_note)
             };
             if let Err(err) = thread_check {
                 let stale = map.remove(thread_id);
@@ -1347,7 +1377,12 @@ impl ProviderSessionManager {
             }
 
             let has_pending_compaction = pending_compaction_note.is_some();
+            let live_epoch_or_gating_changed = map.get(thread_id).is_some_and(|existing| {
+                existing.session_epoch != current_session_epoch
+                    || existing.lead_gating != requested_lead_gating
+            });
             let force_fresh = has_pending_compaction
+                || live_epoch_or_gating_changed
                 || turn_context.as_ref().is_some_and(|ctx| ctx.fresh_context);
             let (transition, is_provider_switch, previous_provider_instance_id, resume_native_thread_id, target_driver) =
                 if let Some(existing) = map.get(thread_id) {
@@ -1479,14 +1514,22 @@ impl ProviderSessionManager {
                         resume_native_thread_id,
                         pending_compaction_note: None,
                         reused_existing: true,
+                        open_disposition: None,
+                        last_injected_topic_revision: existing.last_injected_topic_revision,
+                        needs_topic_snapshot_reinject: existing.needs_topic_snapshot_reinject,
                     }));
                 }
                 ProviderSessionTransition::SwitchModelInSession
                     if live_exists && !force_fresh && !mcp_changed =>
                 {
-                    let (session_id, adapter) = {
+                    let (session_id, adapter, last_injected_topic_revision, needs_topic_snapshot_reinject) = {
                         let existing = map.get(thread_id).expect("live session checked above");
-                        (existing.session_id.clone(), Arc::clone(&existing.adapter))
+                        (
+                            existing.session_id.clone(),
+                            Arc::clone(&existing.adapter),
+                            existing.last_injected_topic_revision,
+                            existing.needs_topic_snapshot_reinject,
+                        )
                     };
                     {
                         let mut db = self
@@ -1514,6 +1557,9 @@ impl ProviderSessionManager {
                         resume_native_thread_id,
                         pending_compaction_note: None,
                         reused_existing: true,
+                        open_disposition: None,
+                        last_injected_topic_revision,
+                        needs_topic_snapshot_reinject,
                     }));
                 }
                 ProviderSessionTransition::Reuse
@@ -1534,6 +1580,7 @@ impl ProviderSessionManager {
                 pending_compaction_note,
                 force_fresh,
                 target_driver,
+                current_session_epoch,
             )
         };
 
@@ -1569,9 +1616,9 @@ impl ProviderSessionManager {
         let interaction_mode = input.runtime_policy.interaction_mode;
 
         let (tx, rx) = mpsc::unbounded_channel();
-        let native_thread_id = normalize_native_thread_id(Some(
-            adapter.open_session(input, tx).await?.as_str(),
-        ));
+        let open_output = adapter.open_session(input, tx).await?;
+        let open_disposition = open_output.disposition;
+        let native_thread_id = normalize_native_thread_id(Some(open_output.native_thread_id.as_str()));
 
         let mut map = self.sessions.lock().await;
         if let Some(existing) = map.get(thread_id) {
@@ -1583,6 +1630,8 @@ impl ProviderSessionManager {
                     provider_instance_id,
                     &requested_model_selection,
                     runtime_mode,
+                    requested_lead_gating,
+                    current_session_epoch,
                     requested_cwd.as_deref(),
                     &requested_mcp_fingerprint,
                 );
@@ -1596,6 +1645,9 @@ impl ProviderSessionManager {
                     resume_native_thread_id: existing.native_thread_id.clone(),
                     pending_compaction_note: None,
                     reused_existing: true,
+                    open_disposition: None,
+                    last_injected_topic_revision: existing.last_injected_topic_revision,
+                    needs_topic_snapshot_reinject: existing.needs_topic_snapshot_reinject,
                 };
                 drop(map);
                 let _ = tokio::time::timeout(
@@ -1696,13 +1748,17 @@ impl ProviderSessionManager {
             thread_id.clone(),
             ActiveSession {
                 session_id: session_id.clone(),
+                session_epoch: current_session_epoch,
                 driver: adapter.driver(),
                 provider_instance_id: provider_instance_id.clone(),
                 native_thread_id,
                 model_selection: requested_model_selection,
                 runtime_mode,
+                lead_gating: requested_lead_gating,
                 cwd: requested_cwd,
                 extra_mcp_fingerprint: requested_mcp_fingerprint,
+                last_injected_topic_revision: None,
+                needs_topic_snapshot_reinject: false,
                 adapter: Arc::clone(&adapter),
                 ingestor,
             },
@@ -1717,6 +1773,9 @@ impl ProviderSessionManager {
             resume_native_thread_id,
             pending_compaction_note,
             reused_existing: false,
+            open_disposition: Some(open_disposition),
+            last_injected_topic_revision: None,
+            needs_topic_snapshot_reinject: false,
         }))
     }
 
@@ -1850,6 +1909,7 @@ impl ProviderEventIngestor {
                     _ => None,
                 };
                 let is_closed = matches!(&event, ProviderEvent::SessionClosed { .. });
+                let is_compacted = matches!(&event, ProviderEvent::ContextCompacted { .. });
 
                 if let Err(err) = orchestrator.ingest_provider_event(event).await {
                     error!(
@@ -1862,6 +1922,15 @@ impl ProviderEventIngestor {
 
                 if orchestrator.is_shutting_down() {
                     break;
+                }
+
+                if is_compacted {
+                    let mut map = sessions.lock().await;
+                    if let Some(active) = map.get_mut(&thread_id)
+                        && active.session_id == session_id
+                    {
+                        active.needs_topic_snapshot_reinject = true;
+                    }
                 }
 
                 if let Some((failed_thread_id, failed_run_id, message, code)) =
@@ -2649,7 +2718,8 @@ async fn execute_effect(
                     run,
                     project,
                     custom_instructions,
-                    extra_mcp_servers,
+                    mut extra_mcp_servers,
+                    lead_topic_context,
                 ) = {
                     let db = orchestrator.db().lock().expect("database mutex poisoned");
                     let conn = db.connection();
@@ -2671,12 +2741,45 @@ async fn execute_effect(
                                 .collect::<Vec<_>>()
                         })
                         .unwrap_or_default();
+                    let lead_topic_context =
+                        if let Some(topic_shell) =
+                            ProjectionStore::get_topic_by_lead_thread_id(conn, thread_id)?
+                        {
+                            let detail =
+                                ProjectionStore::get_topic_detail(conn, &topic_shell.id)?;
+                            detail.map(|detail| {
+                                let bound_projects = detail
+                                    .topic
+                                    .projects
+                                    .iter()
+                                    .map(|binding| {
+                                        let name = ProjectionStore::get_project_shell(
+                                            conn,
+                                            &binding.project_id,
+                                        )
+                                        .ok()
+                                        .flatten()
+                                        .map(|p| p.title)
+                                        .unwrap_or_else(|| binding.project_id.as_str().to_owned());
+                                        crate::topic_prompt::LeadPromptProjectSummary {
+                                            project_id: binding.project_id.clone(),
+                                            name,
+                                            is_primary: binding.is_primary,
+                                        }
+                                    })
+                                    .collect::<Vec<_>>();
+                                (detail, bound_projects)
+                            })
+                        } else {
+                            None
+                        };
                     (
                         thread,
                         run,
                         project,
                         custom_instructions,
                         extra_mcp_servers,
+                        lead_topic_context,
                     )
                 };
 
@@ -2690,6 +2793,52 @@ async fn execute_effect(
                 // start_turn cannot observe conflicting provider refreshes.
                 let target_registered = registry.get(&run.provider_instance_id);
                 let target_enabled = target_registered.as_ref().is_some_and(|reg| reg.enabled);
+
+                // Topic Lead enforcement check (covers startup, switch, resume, rollover).
+                let assembled_lead_prompt = if let Some((ref detail, ref bound_projects)) =
+                    lead_topic_context
+                {
+                    let enforcement_level = target_registered
+                        .as_ref()
+                        .map(|reg| reg.adapter.capabilities().lead_enforcement)
+                        .unwrap_or(cgear_contracts::LeadEnforcementLevel::Unsupported);
+                    if enforcement_level == cgear_contracts::LeadEnforcementLevel::Unsupported {
+                        anyhow::bail!(
+                            "Provider `{}` does not support Topic Lead coordination mode",
+                            run.provider_instance_id
+                        );
+                    }
+                    if detail.topic.strict_enforcement
+                        && enforcement_level != cgear_contracts::LeadEnforcementLevel::Enforced
+                    {
+                        anyhow::bail!(
+                            "Topic `{}` requires strict Lead enforcement, but provider `{}` only supports {:?} mode",
+                            detail.topic.title,
+                            run.provider_instance_id,
+                            enforcement_level
+                        );
+                    }
+                    // Lead sessions never mount external user-configured MCP servers.
+                    extra_mcp_servers.clear();
+                    let facts = crate::topic_prompt::LeadPromptFacts {
+                        topic_id: detail.topic.id.clone(),
+                        topic_title: detail.topic.title.clone(),
+                        topic_revision: detail.topic.revision,
+                        strict_enforcement: detail.topic.strict_enforcement,
+                        enforcement_level,
+                        brief_markdown: detail.topic.brief_md.clone(),
+                        bound_projects: bound_projects.clone(),
+                        memory_entries: detail.memory_entries.clone(),
+                        custom_instructions: custom_instructions.clone(),
+                        budgets: crate::topic_prompt::LeadPromptBudgets::default(),
+                    };
+                    Some((
+                        detail.topic.revision,
+                        crate::topic_prompt::assemble_lead_prompt(&facts),
+                    ))
+                } else {
+                    None
+                };
 
                 let mut env = BTreeMap::new();
                 if target_enabled
@@ -2721,14 +2870,23 @@ async fn execute_effect(
                     cwd,
                     max_runtime_mode: Some(orchestrator.config().host_max_runtime_mode),
                     env,
+                    lead_gating: if assembled_lead_prompt.is_some() {
+                        Some(cgear_contracts::LeadGatingPolicy::CoordinatorReadOnly)
+                    } else {
+                        None
+                    },
                 };
 
                 let is_child_thread = thread.lineage.parent_thread_id.is_some()
                     && thread.lineage.relationship_to_parent != Some(ThreadRelationship::Fork);
-                let developer_instructions = Some(build_orchestration_instructions(
-                    is_child_thread,
-                    custom_instructions.as_deref(),
-                ));
+                let developer_instructions = if let Some((_, ref assembled)) = assembled_lead_prompt {
+                    Some(assembled.static_instructions.clone())
+                } else {
+                    Some(build_orchestration_instructions(
+                        is_child_thread,
+                        custom_instructions.as_deref(),
+                    ))
+                };
 
                 if target_enabled
                     && !is_topic_scratch
@@ -2995,6 +3153,25 @@ async fn execute_effect(
 
                 let mut sections: Vec<String> = Vec::new();
                 let mut has_labeled_context = false;
+                let mut injected_topic_revision: Option<u64> = None;
+                if let Some((topic_rev, ref assembled)) = assembled_lead_prompt {
+                    let should_inject_l2 = (!acquisition.reused_existing
+                        && matches!(
+                            acquisition.open_disposition,
+                            Some(
+                                cgear_contracts::SessionOpenDisposition::Created
+                                    | cgear_contracts::SessionOpenDisposition::Unconfirmed
+                            )
+                        ))
+                        || acquisition.needs_topic_snapshot_reinject
+                        || pending_compaction_note.is_some()
+                        || acquisition.last_injected_topic_revision != Some(topic_rev);
+                    if should_inject_l2 {
+                        sections.push(assembled.authoritative_snapshot.clone());
+                        has_labeled_context = true;
+                        injected_topic_revision = Some(topic_rev);
+                    }
+                }
                 if let Some(context) = side_chat_context {
                     sections.push(context);
                 }
@@ -3073,6 +3250,7 @@ async fn execute_effect(
                     return Ok::<_, anyhow::Error>(EffectOutcome::StartSkipped);
                 }
 
+                let session_id_for_mark = acquisition.session_id.clone();
                 let start_input = ProviderStartTurnInput {
                     session_id: acquisition.session_id,
                     thread_id: thread_id.clone(),
@@ -3088,6 +3266,11 @@ async fn execute_effect(
                     attachments,
                 };
                 acquisition.adapter.start_turn(start_input).await?;
+                if let Some(topic_rev) = injected_topic_revision {
+                    session_manager
+                        .mark_topic_snapshot_injected(thread_id, &session_id_for_mark, topic_rev)
+                        .await;
+                }
                 if let Some(cgear_contracts::DelegatedNotification::DelegatedTask { task_ids, .. }) = notification {
                     return Ok(EffectOutcome::CompletionAccepted(run_id.clone(), task_ids));
                 }

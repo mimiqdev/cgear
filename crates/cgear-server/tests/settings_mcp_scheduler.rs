@@ -82,6 +82,7 @@ fn capabilities() -> ProviderCapabilities {
             supports_structured_questions: false,
         },
         runtime_policy_enforcement: RuntimePolicyEnforcement::ClientBoundary,
+            lead_enforcement: Default::default(),
     }
 }
 
@@ -135,11 +136,9 @@ impl ProviderAdapter for MockAdapter {
         }])
     }
 
-    async fn open_session(
-        &self,
-        input: ProviderOpenSessionInput,
+    async fn open_session(&self, input: ProviderOpenSessionInput,
         _events: tokio::sync::mpsc::UnboundedSender<cgear_contracts::ProviderEvent>,
-    ) -> Result<String, ProviderAdapterError> {
+    ) -> Result<cgear_contracts::ProviderOpenSessionOutput, ProviderAdapterError> {
         let mut state = self.state.lock().unwrap();
         if let Some(token) = input.runtime_policy.env.get(CGEAR_MCP_BEARER_TOKEN_ENV) {
             state.mcp_token = Some(token.clone());
@@ -149,7 +148,7 @@ impl ProviderAdapter for MockAdapter {
             .iter()
             .map(|server| server.name.clone())
             .collect();
-        Ok("native_mock_thread".to_owned())
+        Ok(cgear_contracts::ProviderOpenSessionOutput::created("native_mock_thread".to_owned()))
     }
 
     async fn start_turn(&self, _input: ProviderStartTurnInput) -> Result<(), ProviderAdapterError> {

@@ -1,9 +1,10 @@
 use std::collections::HashSet;
 
 use cgear_contracts::provider::{
-    ProviderApprovalCapabilities, ProviderCapabilities, ProviderModelInfo, ProviderModelOption,
-    ProviderOptionValue, ProviderSessionCapabilities, ProviderStreamingCapabilities,
-    ProviderToolCapabilities, ProviderTurnCapabilities, RuntimePolicyEnforcement,
+    LeadEnforcementLevel, ProviderApprovalCapabilities, ProviderCapabilities, ProviderModelInfo,
+    ProviderModelOption, ProviderOptionValue, ProviderSessionCapabilities,
+    ProviderStreamingCapabilities, ProviderToolCapabilities, ProviderTurnCapabilities,
+    RuntimePolicyEnforcement,
 };
 use serde_json::{Map, Value};
 
@@ -264,5 +265,6 @@ pub fn pi_capabilities() -> ProviderCapabilities {
             supports_structured_questions: true,
         },
         runtime_policy_enforcement: RuntimePolicyEnforcement::ClientBoundary,
+        lead_enforcement: LeadEnforcementLevel::Enforced,
     }
 }
