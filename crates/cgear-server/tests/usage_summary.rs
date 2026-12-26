@@ -154,6 +154,7 @@ fn seed_project_and_thread(
                     id: pid.clone(),
                     title: project_title.to_owned(),
                     workspace_root: format!("/tmp/{project_id}"),
+                    project_kind: cgear_contracts::ProjectKind::User,
                     default_model_selection: None,
                     created_at: ts.clone(),
                     updated_at: ts.clone(),
@@ -211,6 +212,9 @@ fn seed_project_and_thread(
                 limit_recovery: None,
                 issues: Vec::new(),
                 pull_requests: Vec::new(),
+                session_epoch: 1,
+                attached_topic_id: None,
+                context_policy: cgear_contracts::ThreadContextPolicy::Normal,
             },
         )?;
         Ok(())
@@ -263,6 +267,7 @@ fn seed_run(
                 output_schema: None,
                 structured_output: None,
                 fresh_context: false,
+                delegation_grant: None,
             },
         )?;
         Ok(())

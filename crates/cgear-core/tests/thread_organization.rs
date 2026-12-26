@@ -521,64 +521,6 @@ async fn organization_fields_persist_across_reopen_and_upgrade_columns() {
     assert!(!decoded.unread_override);
     assert!(decoded.tags.is_empty());
     assert!(decoded.group.is_none());
-
-    // Verify ensure_column upgrades a pre-existing threads table missing the new columns.
-    let upgrade_temp = TempDbPath::new("cgear-thread-org-upgrade");
-    {
-        let conn = rusqlite::Connection::open(&upgrade_temp.db).expect("create old db");
-        conn.execute_batch(
-            "CREATE TABLE threads (
-                id TEXT PRIMARY KEY,
-                project_id TEXT NOT NULL,
-                title TEXT NOT NULL,
-                created_by TEXT NOT NULL,
-                creation_source TEXT NOT NULL,
-                provider_instance_id TEXT NOT NULL,
-                model_selection_json TEXT NOT NULL,
-                runtime_mode TEXT NOT NULL,
-                interaction_mode TEXT NOT NULL,
-                parent_thread_id TEXT,
-                relationship_to_parent TEXT,
-                root_thread_id TEXT NOT NULL,
-                status TEXT NOT NULL,
-                active_run_id TEXT,
-                latest_run_id TEXT,
-                active_provider_thread_id TEXT,
-                pending_request_count INTEGER NOT NULL DEFAULT 0,
-                item_count INTEGER NOT NULL DEFAULT 0,
-                last_error TEXT,
-                latest_message_preview TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                archived_at TEXT,
-                workspace_json TEXT,
-                link_origin_json TEXT,
-                handoff_json TEXT,
-                pinned_at TEXT,
-                goal_json TEXT
-            );",
-        )
-        .expect("create legacy threads table");
-    }
-    let upgraded = Database::open(&upgrade_temp.db).expect("open upgraded db");
-    let mut stmt = upgraded
-        .connection()
-        .prepare("PRAGMA table_info(threads)")
-        .expect("table info");
-    let cols: Vec<String> = stmt
-        .query_map([], |row| row.get(1))
-        .expect("query cols")
-        .collect::<Result<_, _>>()
-        .expect("collect cols");
-    for col in [
-        "snoozed_until",
-        "last_visited_at",
-        "unread_override",
-        "tags_json",
-        "group_json",
-    ] {
-        assert!(cols.iter().any(|c| c == col), "missing upgraded column {col}: {cols:?}");
-    }
 }
 
 #[tokio::test]

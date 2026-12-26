@@ -237,6 +237,7 @@ async fn run_serve(data_dir: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
             ..Default::default()
         },
     );
+    orchestrator.set_topic_scratch_root(data_dir.join("topic-scratch"));
     let _meta = orchestrator.get_or_init_environment_meta()?;
     if let Some(ref name) = args.name {
         let now = cgear_contracts::IsoDateTime::now();

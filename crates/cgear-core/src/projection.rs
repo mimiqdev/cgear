@@ -2,16 +2,19 @@ use anyhow::{Context, Result};
 use cgear_contracts::{
     Actor, AggregateKind, ChatAttachment, CheckpointRecord, CheckpointStatus, CommandId,
     CommandReceipt, CommandReceiptStatus, CreationSource, DelegatedTaskId, DelegatedTaskRecord,
-    DelegatedTaskWorkState, DelegatedWakePolicy, EffectLane, EnvironmentId, ForgeKind,
-    InboxLinkedThread, InteractionMode, IsoDateTime, IssueLinkSource, IssueState,
-    LimitRecoveryState, LinkOrigin,
-    ModelSelection, OrchestrationEvent, OutboxEffect, ProjectId, ProjectShell, ProviderDriverKind,
-    ProviderInstanceId, PullRequestInfo, PullRequestLinkSource, PullRequestState, RequestId, RunId,
-    RunRecord, RunStatus, RuntimeMode, RuntimeRequest, SessionId, ThreadGroup, ThreadHandoffRecord,
-    ThreadId, ThreadIssueLink, ThreadItemsPage, ThreadLineage, ThreadPullRequestLink,
-    ThreadPullRequestWatch, ThreadRelationship, ThreadSearchResult, ThreadShell, ThreadStatus,
-    TokenUsage, TurnItem, TurnItemId, UsageDailyBucket, UsageModelBucket, UsageProjectBucket,
-    UsageSummaryResponse, UsageTotals, WorkspaceBinding,
+    DelegatedTaskWorkState, DelegatedWakePolicy, DelegationGrant, EffectLane, EnvironmentId,
+    ForgeKind, InboxLinkedThread, InteractionMode, IsoDateTime, IssueLinkSource, IssueState,
+    LimitRecoveryState, LinkOrigin, ModelSelection, OrchestrationEvent, OutboxEffect, ProjectId,
+    ProjectKind, ProjectShell, ProviderDriverKind, ProviderInstanceId, PullRequestInfo,
+    PullRequestLinkSource, PullRequestState, RequestId, RunId, RunRecord, RunStatus, RuntimeMode,
+    RuntimeRequest, SessionId, ThreadContextPolicy, ThreadGroup, ThreadHandoffRecord, ThreadId,
+    ThreadIssueLink, ThreadItemsPage, ThreadLineage, ThreadPullRequestLink, ThreadPullRequestWatch,
+    ThreadRelationship, ThreadSearchResult, ThreadShell, ThreadStatus, TokenUsage, TopicDetail,
+    TopicId, TopicMemoryAuthor, TopicMemoryEntry, TopicMemoryEntryId, TopicMemoryHistoryAction,
+    TopicMemoryHistoryId, TopicMemoryHistoryRecord, TopicMemoryKind, TopicMemorySourceAnchor,
+    TopicMemoryStatus, TopicProjectBinding, TopicShell, TopicStatus, TurnItem, TurnItemId,
+    UsageDailyBucket, UsageModelBucket, UsageProjectBucket, UsageSummaryResponse, UsageTotals,
+    WorkspaceBinding,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Serialize;
@@ -43,6 +46,7 @@ fn execute_cached<P: rusqlite::Params>(
 }
 
 pub const DEFAULT_EVENT_RETENTION: i64 = 2_000;
+pub const INITIAL_THREAD_RUN_LIMIT: usize = 200;
 pub const DEFAULT_INITIAL_THREAD_ITEMS_LIMIT: usize = 150;
 
 /// Byte-budget and turn-bounded thread history paging policy, aligned with T3 Code's
@@ -119,6 +123,7 @@ pub struct RestartRecoveryState {
 pub struct ProviderSessionRecord {
     pub session_id: SessionId,
     pub thread_id: ThreadId,
+    pub session_epoch: u64,
     pub provider_instance_id: ProviderInstanceId,
     pub driver: ProviderDriverKind,
     pub native_thread_id: Option<String>,
@@ -167,6 +172,7 @@ pub struct ShellSnapshotData {
     pub seq: u64,
     pub projects: Vec<ProjectShell>,
     pub threads: Vec<ThreadShell>,
+    pub topics: Vec<TopicShell>,
 }
 
 /// Stateless SQLite projection reader and writer.
@@ -318,20 +324,22 @@ impl ProjectionStore {
         let seq = Self::latest_seq(conn)?;
         let projects = Self::list_projects(conn, false)?;
         let threads = Self::list_threads(conn, true)?;
+        let topics = Self::list_topics(conn, true)?;
         Ok(ShellSnapshotData {
             seq,
             projects,
             threads,
+            topics,
         })
     }
 
     pub fn list_projects(conn: &Connection, include_archived: bool) -> Result<Vec<ProjectShell>> {
         let sql = if include_archived {
-            "SELECT id, title, workspace_root, default_model_selection_json, created_at, updated_at, archived_at
-             FROM projects ORDER BY updated_at DESC"
+            "SELECT id, title, workspace_root, default_model_selection_json, created_at, updated_at, archived_at, project_kind
+             FROM projects WHERE project_kind = 'user' ORDER BY updated_at DESC"
         } else {
-            "SELECT id, title, workspace_root, default_model_selection_json, created_at, updated_at, archived_at
-             FROM projects WHERE archived_at IS NULL ORDER BY updated_at DESC"
+            "SELECT id, title, workspace_root, default_model_selection_json, created_at, updated_at, archived_at, project_kind
+             FROM projects WHERE project_kind = 'user' AND archived_at IS NULL ORDER BY updated_at DESC"
         };
         let mut stmt = conn.prepare_cached(sql)?;
         let rows = stmt.query_map([], map_project_row)?;
@@ -348,7 +356,7 @@ impl ProjectionStore {
     ) -> Result<Option<ProjectShell>> {
         query_row_cached(
             conn,
-            "SELECT id, title, workspace_root, default_model_selection_json, created_at, updated_at, archived_at
+            "SELECT id, title, workspace_root, default_model_selection_json, created_at, updated_at, archived_at, project_kind
              FROM projects WHERE id = ?1",
             [project_id.as_str()],
             map_project_row,
@@ -364,8 +372,8 @@ impl ProjectionStore {
             .map(serde_json::to_string)
             .transpose()?;
         tx.execute(
-            "INSERT INTO projects (id, title, workspace_root, default_model_selection_json, created_at, updated_at, archived_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO projects (id, title, workspace_root, project_kind, default_model_selection_json, created_at, updated_at, archived_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(id) DO UPDATE SET
                title = excluded.title,
                workspace_root = excluded.workspace_root,
@@ -376,6 +384,7 @@ impl ProjectionStore {
                 project.id.as_str(),
                 project.title,
                 project.workspace_root,
+                project.project_kind.as_str(),
                 model_json,
                 project.created_at.as_str(),
                 project.updated_at.as_str(),
@@ -413,7 +422,8 @@ impl ProjectionStore {
                     workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
                     queue_held, limit_recovery_json, settled_override, settled_at, unsettled_at,
                     snoozed_until, last_visited_at, unread_override, tags_json, group_json, side_chat,
-                    side_chat_context_thread_id, forked_from_thread_id, forked_from_run_id
+                    side_chat_context_thread_id, forked_from_thread_id, forked_from_run_id,
+                    session_epoch, attached_topic_id, context_policy
              FROM threads LEFT JOIN thread_settlements ON thread_settlements.thread_id = threads.id ORDER BY updated_at DESC"
         } else {
             "SELECT id, project_id, title, created_by, creation_source, provider_instance_id,
@@ -425,7 +435,8 @@ impl ProjectionStore {
                     workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
                     queue_held, limit_recovery_json, settled_override, settled_at, unsettled_at,
                     snoozed_until, last_visited_at, unread_override, tags_json, group_json, side_chat,
-                    side_chat_context_thread_id, forked_from_thread_id, forked_from_run_id
+                    side_chat_context_thread_id, forked_from_thread_id, forked_from_run_id,
+                    session_epoch, attached_topic_id, context_policy
              FROM threads LEFT JOIN thread_settlements ON thread_settlements.thread_id = threads.id WHERE archived_at IS NULL ORDER BY updated_at DESC"
         };
         let mut stmt = conn.prepare_cached(sql)?;
@@ -466,7 +477,8 @@ impl ProjectionStore {
                     workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
                     queue_held, limit_recovery_json, settled_override, settled_at, unsettled_at,
                     snoozed_until, last_visited_at, unread_override, tags_json, group_json, side_chat,
-                    side_chat_context_thread_id, forked_from_thread_id, forked_from_run_id
+                    side_chat_context_thread_id, forked_from_thread_id, forked_from_run_id,
+                    session_epoch, attached_topic_id, context_policy
              FROM threads LEFT JOIN thread_settlements ON thread_settlements.thread_id = threads.id WHERE id = ?1",
                 [thread_id.as_str()],
                 map_thread_row,
@@ -492,7 +504,8 @@ impl ProjectionStore {
                     workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
                     queue_held, limit_recovery_json, settled_override, settled_at, unsettled_at,
                     snoozed_until, last_visited_at, unread_override, tags_json, group_json, side_chat,
-                    side_chat_context_thread_id, forked_from_thread_id, forked_from_run_id
+                    side_chat_context_thread_id, forked_from_thread_id, forked_from_run_id,
+                    session_epoch, attached_topic_id, context_policy
              FROM threads LEFT JOIN thread_settlements ON thread_settlements.thread_id = threads.id
              WHERE limit_recovery_json IS NOT NULL
              ORDER BY updated_at ASC",
@@ -567,8 +580,9 @@ impl ProjectionStore {
                 workspace_json, link_origin_json, handoff_json, pinned_at, goal_json,
                 queue_held, limit_recovery_json,
                 snoozed_until, last_visited_at, unread_override, tags_json, group_json, side_chat,
-                side_chat_context_thread_id, forked_from_thread_id, forked_from_run_id
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39)
+                side_chat_context_thread_id, forked_from_thread_id, forked_from_run_id,
+                session_epoch, attached_topic_id, context_policy
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 provider_instance_id = excluded.provider_instance_id,
@@ -600,7 +614,10 @@ impl ProjectionStore {
                 side_chat = excluded.side_chat,
                 side_chat_context_thread_id = excluded.side_chat_context_thread_id,
                 forked_from_thread_id = excluded.forked_from_thread_id,
-                forked_from_run_id = excluded.forked_from_run_id",
+                forked_from_run_id = excluded.forked_from_run_id,
+                session_epoch = excluded.session_epoch,
+                attached_topic_id = excluded.attached_topic_id,
+                context_policy = excluded.context_policy",
             params![
                 thread.id.as_str(),
                 thread.project_id.as_str(),
@@ -648,6 +665,9 @@ impl ProjectionStore {
                     .as_ref()
                     .map(ThreadId::as_str),
                 thread.forked_from_run_id.as_ref().map(RunId::as_str),
+                thread.session_epoch.max(1) as i64,
+                thread.attached_topic_id.as_ref().map(TopicId::as_str),
+                thread.context_policy.as_str(),
             ],
         )?;
         if thread.settled_at.is_none() || thread.archived_at.is_some() {
@@ -802,7 +822,7 @@ impl ProjectionStore {
         let Some(thread) = Self::get_thread_shell(conn, thread_id)? else {
             return Ok(None);
         };
-        let runs = Self::list_runs(conn, thread_id)?;
+        let runs = Self::list_recent_runs(conn, thread_id, INITIAL_THREAD_RUN_LIMIT)?;
         let page = Self::list_turn_items_with_policy(
             conn,
             thread_id,
@@ -909,7 +929,7 @@ impl ProjectionStore {
                     runtime_mode, interaction_mode, created_by, creation_source,
                     parent_run_id, delegated_task_id, requested_at, started_at, completed_at, error,
                     attachments_json, usage_json, queue_order, follows_thread_selection,
-                    output_schema_json, structured_output_json, fresh_context
+                    output_schema_json, structured_output_json, fresh_context, delegation_grant_json
              FROM runs WHERE thread_id = ?1 ORDER BY ordinal ASC",
         )?;
         let rows = stmt.query_map([thread_id.as_str()], map_run_row)?;
@@ -920,13 +940,91 @@ impl ProjectionStore {
         Ok(out)
     }
 
+    pub fn list_recent_runs(
+        conn: &Connection,
+        thread_id: &ThreadId,
+        limit: usize,
+    ) -> Result<Vec<RunRecord>> {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, thread_id, ordinal, status, provider_instance_id, model_selection_json,
+                    runtime_mode, interaction_mode, created_by, creation_source,
+                    parent_run_id, delegated_task_id, requested_at, started_at, completed_at, error,
+                    attachments_json, usage_json, queue_order, follows_thread_selection,
+                    output_schema_json, structured_output_json, fresh_context, delegation_grant_json
+             FROM runs WHERE thread_id = ?1 ORDER BY ordinal DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![thread_id.as_str(), limit as i64], map_run_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    pub fn has_prior_completed_started_run(
+        conn: &Connection,
+        thread_id: &ThreadId,
+        exclude_run_id: &RunId,
+    ) -> Result<bool> {
+        let found: Option<i64> = query_row_cached(
+            conn,
+            "SELECT 1 FROM runs r
+             WHERE r.thread_id = ?1
+               AND r.id != ?2
+               AND r.status = 'completed'
+               AND EXISTS (
+                   SELECT 1 FROM effect_outbox e
+                   WHERE e.thread_id = ?1
+                     AND e.effect_type = 'startTurn'
+                     AND e.status = 'succeeded'
+                     AND json_extract(e.payload_json, '$.runId') = r.id
+               )
+             LIMIT 1",
+            params![thread_id.as_str(), exclude_run_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn has_pending_import_items(conn: &Connection, thread_id: &ThreadId) -> Result<bool> {
+        let found: Option<i64> = query_row_cached(
+            conn,
+            "SELECT 1 FROM pending_import_items WHERE thread_id = ?1 LIMIT 1",
+            [thread_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn has_system_note_with_prefix(
+        conn: &Connection,
+        thread_id: &ThreadId,
+        prefix: &str,
+    ) -> Result<bool> {
+        let pattern = format!("{prefix}%");
+        let found: Option<i64> = query_row_cached(
+            conn,
+            "SELECT 1 FROM turn_items
+             WHERE thread_id = ?1 AND item_type = 'system_note'
+               AND json_extract(payload_json, '$.message') LIKE ?2
+             LIMIT 1",
+            params![thread_id.as_str(), pattern],
+            |row| row.get(0),
+        )
+        .optional()?;
+        Ok(found.is_some())
+    }
+
     pub fn list_active_runs(conn: &Connection) -> Result<Vec<RunRecord>> {
         let mut stmt = conn.prepare(
             "SELECT id, thread_id, ordinal, status, provider_instance_id, model_selection_json,
                     runtime_mode, interaction_mode, created_by, creation_source,
                     parent_run_id, delegated_task_id, requested_at, started_at, completed_at, error,
                     attachments_json, usage_json, queue_order, follows_thread_selection,
-                    output_schema_json, structured_output_json, fresh_context
+                    output_schema_json, structured_output_json, fresh_context, delegation_grant_json
              FROM runs WHERE status IN ('queued', 'running') ORDER BY requested_at ASC",
         )?;
         let rows = stmt.query_map([], map_run_row)?;
@@ -944,7 +1042,7 @@ impl ProjectionStore {
                     runtime_mode, interaction_mode, created_by, creation_source,
                     parent_run_id, delegated_task_id, requested_at, started_at, completed_at, error,
                     attachments_json, usage_json, queue_order, follows_thread_selection,
-                    output_schema_json, structured_output_json, fresh_context
+                    output_schema_json, structured_output_json, fresh_context, delegation_grant_json
              FROM runs WHERE id = ?1",
             [run_id.as_str()],
             map_run_row,
@@ -980,6 +1078,11 @@ impl ProjectionStore {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
+        let delegation_grant_json = run
+            .delegation_grant
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
 
         execute_cached(
             tx,
@@ -988,8 +1091,8 @@ impl ProjectionStore {
                 runtime_mode, interaction_mode, created_by, creation_source,
                 parent_run_id, delegated_task_id, requested_at, started_at, completed_at, error,
                 attachments_json, usage_json, queue_order, follows_thread_selection,
-                output_schema_json, structured_output_json, fresh_context
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+                output_schema_json, structured_output_json, fresh_context, delegation_grant_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
              ON CONFLICT(id) DO UPDATE SET
                 status = excluded.status,
                 provider_instance_id = excluded.provider_instance_id,
@@ -1005,7 +1108,8 @@ impl ProjectionStore {
                 follows_thread_selection = excluded.follows_thread_selection,
                 output_schema_json = excluded.output_schema_json,
                 structured_output_json = excluded.structured_output_json,
-                fresh_context = excluded.fresh_context",
+                fresh_context = excluded.fresh_context,
+                delegation_grant_json = excluded.delegation_grant_json",
             params![
                 run.id.as_str(),
                 run.thread_id.as_str(),
@@ -1030,6 +1134,7 @@ impl ProjectionStore {
                 output_schema_json,
                 structured_output_json,
                 if run.fresh_context { 1i64 } else { 0i64 },
+                delegation_grant_json,
             ],
         )?;
         Ok(())
@@ -1940,11 +2045,12 @@ impl ProjectionStore {
             .transpose()?;
         tx.execute(
             "INSERT INTO provider_sessions (
-                session_id, thread_id, provider_instance_id, driver, native_thread_id,
+                session_id, thread_id, session_epoch, provider_instance_id, driver, native_thread_id,
                 status, runtime_mode, interaction_mode, model_selection_json, cwd,
                 created_at, updated_at, closed_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(session_id) DO UPDATE SET
+                session_epoch = excluded.session_epoch,
                 native_thread_id = excluded.native_thread_id,
                 status = excluded.status,
                 runtime_mode = excluded.runtime_mode,
@@ -1956,6 +2062,7 @@ impl ProjectionStore {
             params![
                 session.session_id.as_str(),
                 session.thread_id.as_str(),
+                session.session_epoch.max(1) as i64,
                 session.provider_instance_id.as_str(),
                 driver,
                 session.native_thread_id,
@@ -1998,7 +2105,7 @@ impl ProjectionStore {
         conn.query_row(
             "SELECT session_id, thread_id, provider_instance_id, driver, native_thread_id,
                     status, runtime_mode, interaction_mode, model_selection_json, cwd,
-                    created_at, updated_at, closed_at
+                    created_at, updated_at, closed_at, session_epoch
              FROM provider_sessions
              WHERE thread_id = ?1 AND status IN ('starting', 'ready', 'running', 'waiting')
              ORDER BY updated_at DESC LIMIT 1",
@@ -2014,12 +2121,13 @@ impl ProjectionStore {
         thread_id: &ThreadId,
     ) -> Result<Option<ProviderSessionRecord>> {
         conn.query_row(
-            "SELECT session_id, thread_id, provider_instance_id, driver, native_thread_id,
-                    status, runtime_mode, interaction_mode, model_selection_json, cwd,
-                    created_at, updated_at, closed_at
-             FROM provider_sessions
-             WHERE thread_id = ?1
-             ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            "SELECT ps.session_id, ps.thread_id, ps.provider_instance_id, ps.driver, ps.native_thread_id,
+                    ps.status, ps.runtime_mode, ps.interaction_mode, ps.model_selection_json, ps.cwd,
+                    ps.created_at, ps.updated_at, ps.closed_at, ps.session_epoch
+             FROM provider_sessions ps
+             JOIN threads t ON t.id = ps.thread_id
+             WHERE ps.thread_id = ?1 AND ps.session_epoch = t.session_epoch
+             ORDER BY ps.created_at DESC, ps.rowid DESC LIMIT 1",
             [thread_id.as_str()],
             map_provider_session_row,
         )
@@ -2123,7 +2231,507 @@ impl ProjectionStore {
             OrchestrationEvent::DelegatedTaskUpdated { task } => {
                 Self::upsert_delegated_task(tx, task)
             }
+            OrchestrationEvent::TopicCreated { topic } => {
+                Self::upsert_topic(tx, topic)?;
+                for binding in &topic.projects {
+                    Self::upsert_topic_project(tx, binding)?;
+                }
+                Ok(())
+            }
+            OrchestrationEvent::TopicUpdated { topic } => Self::upsert_topic(tx, topic),
+            OrchestrationEvent::TopicProjectLinked { topic, binding } => {
+                Self::upsert_topic(tx, topic)?;
+                Self::upsert_topic_project(tx, binding)
+            }
+            OrchestrationEvent::TopicProjectUnlinked { topic, project_id } => {
+                Self::delete_topic_project(tx, &topic.id, project_id)?;
+                Self::upsert_topic(tx, topic)
+            }
+            OrchestrationEvent::TopicMemoryChanged {
+                topic_id,
+                topic_revision,
+                entry,
+                history,
+            } => {
+                Self::bump_topic_revision(tx, topic_id, *topic_revision, &entry.updated_at)?;
+                Self::upsert_topic_memory_entry(tx, entry)?;
+                Self::insert_topic_memory_history(tx, history)
+            }
+            OrchestrationEvent::TopicThreadAttachmentChanged { thread, .. } => {
+                Self::upsert_thread(tx, thread)
+            }
         }
+    }
+
+    pub fn upsert_topic(tx: &Transaction<'_>, topic: &TopicShell) -> Result<()> {
+        let model_json = topic
+            .default_model_selection
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let worker_ceiling = enum_to_str(&topic.worker_runtime_ceiling)?;
+        execute_cached(
+            tx,
+            "INSERT INTO topics (
+                id, slug, title, brief_md, brief_revision, lead_thread_id, scratch_project_id,
+                strict_enforcement, worker_runtime_ceiling, automation_paused,
+                max_auto_turns_per_human_turn, default_model_selection_json,
+                status, revision, created_at, updated_at, archived_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+             ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                brief_md = excluded.brief_md,
+                brief_revision = excluded.brief_revision,
+                strict_enforcement = excluded.strict_enforcement,
+                worker_runtime_ceiling = excluded.worker_runtime_ceiling,
+                automation_paused = excluded.automation_paused,
+                max_auto_turns_per_human_turn = excluded.max_auto_turns_per_human_turn,
+                default_model_selection_json = excluded.default_model_selection_json,
+                status = excluded.status,
+                revision = excluded.revision,
+                updated_at = excluded.updated_at,
+                archived_at = excluded.archived_at",
+            params![
+                topic.id.as_str(),
+                topic.slug,
+                topic.title,
+                topic.brief_md,
+                topic.brief_revision as i64,
+                topic.lead_thread_id.as_str(),
+                topic.scratch_project_id.as_str(),
+                if topic.strict_enforcement { 1i64 } else { 0i64 },
+                worker_ceiling,
+                if topic.automation_paused { 1i64 } else { 0i64 },
+                topic.max_auto_turns_per_human_turn as i64,
+                model_json,
+                topic.status.as_str(),
+                topic.revision as i64,
+                topic.created_at.as_str(),
+                topic.updated_at.as_str(),
+                topic.archived_at.as_ref().map(IsoDateTime::as_str),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn bump_topic_revision(
+        tx: &Transaction<'_>,
+        topic_id: &TopicId,
+        revision: u64,
+        updated_at: &IsoDateTime,
+    ) -> Result<()> {
+        execute_cached(
+            tx,
+            "UPDATE topics SET revision = ?2, updated_at = ?3 WHERE id = ?1",
+            params![topic_id.as_str(), revision as i64, updated_at.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_topics(conn: &Connection, include_archived: bool) -> Result<Vec<TopicShell>> {
+        let sql = if include_archived {
+            "SELECT id, slug, title, brief_md, brief_revision, lead_thread_id, scratch_project_id,
+                    strict_enforcement, worker_runtime_ceiling, automation_paused,
+                    max_auto_turns_per_human_turn, default_model_selection_json,
+                    status, revision, created_at, updated_at, archived_at
+             FROM topics ORDER BY updated_at DESC"
+        } else {
+            "SELECT id, slug, title, brief_md, brief_revision, lead_thread_id, scratch_project_id,
+                    strict_enforcement, worker_runtime_ceiling, automation_paused,
+                    max_auto_turns_per_human_turn, default_model_selection_json,
+                    status, revision, created_at, updated_at, archived_at
+             FROM topics WHERE status != 'archived' ORDER BY updated_at DESC"
+        };
+        let mut stmt = conn.prepare_cached(sql)?;
+        let rows = stmt.query_map([], map_topic_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let mut topic = row?;
+            topic.projects = Self::list_topic_projects(conn, &topic.id)?;
+            out.push(topic);
+        }
+        Ok(out)
+    }
+
+    pub fn get_topic_shell(conn: &Connection, topic_id: &TopicId) -> Result<Option<TopicShell>> {
+        let Some(mut topic) = query_row_cached(
+            conn,
+            "SELECT id, slug, title, brief_md, brief_revision, lead_thread_id, scratch_project_id,
+                    strict_enforcement, worker_runtime_ceiling, automation_paused,
+                    max_auto_turns_per_human_turn, default_model_selection_json,
+                    status, revision, created_at, updated_at, archived_at
+             FROM topics WHERE id = ?1",
+            [topic_id.as_str()],
+            map_topic_row,
+        )
+        .optional()
+        .context("failed to query topic shell")?
+        else {
+            return Ok(None);
+        };
+        topic.projects = Self::list_topic_projects(conn, &topic.id)?;
+        Ok(Some(topic))
+    }
+
+    pub fn get_topic_by_slug(conn: &Connection, slug: &str) -> Result<Option<TopicShell>> {
+        let Some(mut topic) = query_row_cached(
+            conn,
+            "SELECT id, slug, title, brief_md, brief_revision, lead_thread_id, scratch_project_id,
+                    strict_enforcement, worker_runtime_ceiling, automation_paused,
+                    max_auto_turns_per_human_turn, default_model_selection_json,
+                    status, revision, created_at, updated_at, archived_at
+             FROM topics WHERE slug = ?1",
+            [slug],
+            map_topic_row,
+        )
+        .optional()
+        .context("failed to query topic by slug")?
+        else {
+            return Ok(None);
+        };
+        topic.projects = Self::list_topic_projects(conn, &topic.id)?;
+        Ok(Some(topic))
+    }
+
+    pub fn get_topic_by_scratch_project_id(
+        conn: &Connection,
+        project_id: &ProjectId,
+    ) -> Result<Option<TopicShell>> {
+        let Some(mut topic) = query_row_cached(
+            conn,
+            "SELECT id, slug, title, brief_md, brief_revision, lead_thread_id, scratch_project_id,
+                    strict_enforcement, worker_runtime_ceiling, automation_paused,
+                    max_auto_turns_per_human_turn, default_model_selection_json,
+                    status, revision, created_at, updated_at, archived_at
+             FROM topics WHERE scratch_project_id = ?1",
+            [project_id.as_str()],
+            map_topic_row,
+        )
+        .optional()
+        .context("failed to query topic by scratch project id")?
+        else {
+            return Ok(None);
+        };
+        topic.projects = Self::list_topic_projects(conn, &topic.id)?;
+        Ok(Some(topic))
+    }
+
+    pub fn get_topic_by_lead_thread_id(
+        conn: &Connection,
+        thread_id: &ThreadId,
+    ) -> Result<Option<TopicShell>> {
+        let Some(mut topic) = query_row_cached(
+            conn,
+            "SELECT id, slug, title, brief_md, brief_revision, lead_thread_id, scratch_project_id,
+                    strict_enforcement, worker_runtime_ceiling, automation_paused,
+                    max_auto_turns_per_human_turn, default_model_selection_json,
+                    status, revision, created_at, updated_at, archived_at
+             FROM topics WHERE lead_thread_id = ?1",
+            [thread_id.as_str()],
+            map_topic_row,
+        )
+        .optional()
+        .context("failed to query topic by lead thread id")?
+        else {
+            return Ok(None);
+        };
+        topic.projects = Self::list_topic_projects(conn, &topic.id)?;
+        Ok(Some(topic))
+    }
+
+    pub fn get_topic_detail(conn: &Connection, topic_id: &TopicId) -> Result<Option<TopicDetail>> {
+        let Some(topic) = Self::get_topic_shell(conn, topic_id)? else {
+            return Ok(None);
+        };
+        let memory_entries = Self::list_topic_memory_entries(conn, topic_id, true)?;
+        Ok(Some(TopicDetail {
+            topic,
+            memory_entries,
+        }))
+    }
+
+    pub fn list_topic_projects(
+        conn: &Connection,
+        topic_id: &TopicId,
+    ) -> Result<Vec<TopicProjectBinding>> {
+        let mut stmt = conn.prepare_cached(
+            "SELECT topic_id, project_id, is_primary, note, added_at
+             FROM topic_projects
+             WHERE topic_id = ?1
+             ORDER BY is_primary DESC, added_at ASC",
+        )?;
+        let rows = stmt.query_map([topic_id.as_str()], |row| {
+            Ok(TopicProjectBinding {
+                topic_id: TopicId::new(row.get::<_, String>(0)?),
+                project_id: ProjectId::new(row.get::<_, String>(1)?),
+                is_primary: row.get::<_, i64>(2)? != 0,
+                note: row.get(3)?,
+                added_at: IsoDateTime::new(row.get::<_, String>(4)?),
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_topics_for_project(
+        conn: &Connection,
+        project_id: &ProjectId,
+    ) -> Result<Vec<(TopicId, String)>> {
+        let mut stmt = conn.prepare_cached(
+            "SELECT t.id, t.title
+             FROM topic_projects tp
+             JOIN topics t ON t.id = tp.topic_id
+             WHERE tp.project_id = ?1
+             ORDER BY t.updated_at DESC",
+        )?;
+        let rows = stmt.query_map([project_id.as_str()], |row| {
+            Ok((TopicId::new(row.get::<_, String>(0)?), row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_topic_project(
+        tx: &Transaction<'_>,
+        binding: &TopicProjectBinding,
+    ) -> Result<()> {
+        if binding.is_primary {
+            execute_cached(
+                tx,
+                "UPDATE topic_projects SET is_primary = 0 WHERE topic_id = ?1 AND project_id != ?2 AND is_primary = 1",
+                params![binding.topic_id.as_str(), binding.project_id.as_str()],
+            )?;
+        }
+        execute_cached(
+            tx,
+            "INSERT INTO topic_projects (topic_id, project_id, is_primary, note, added_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(topic_id, project_id) DO UPDATE SET
+                is_primary = excluded.is_primary,
+                note = excluded.note",
+            params![
+                binding.topic_id.as_str(),
+                binding.project_id.as_str(),
+                if binding.is_primary { 1i64 } else { 0i64 },
+                binding.note,
+                binding.added_at.as_str(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_topic_project(
+        tx: &Transaction<'_>,
+        topic_id: &TopicId,
+        project_id: &ProjectId,
+    ) -> Result<()> {
+        execute_cached(
+            tx,
+            "DELETE FROM topic_projects WHERE topic_id = ?1 AND project_id = ?2",
+            params![topic_id.as_str(), project_id.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn has_active_topic_workers_in_project(
+        conn: &Connection,
+        lead_thread_id: &ThreadId,
+        project_id: &ProjectId,
+    ) -> Result<bool> {
+        let found: Option<i64> = query_row_cached(
+            conn,
+            "SELECT 1
+             FROM delegated_tasks dt
+             JOIN threads t ON t.id = dt.child_thread_id
+             WHERE dt.parent_thread_id = ?1
+               AND t.project_id = ?2
+               AND (
+                   dt.status IN ('queued', 'running')
+                   OR dt.work_state IN ('working', 'waiting_for_children')
+                   OR t.status IN ('running', 'waiting_approval')
+               )
+             LIMIT 1",
+            params![lead_thread_id.as_str(), project_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn is_thread_member_of_topic(
+        conn: &Connection,
+        thread_id: &ThreadId,
+        topic_id: &TopicId,
+    ) -> Result<bool> {
+        let found: Option<i64> = query_row_cached(
+            conn,
+            "SELECT 1
+             FROM topics tp
+             WHERE tp.id = ?2
+               AND (
+                   tp.lead_thread_id = ?1
+                   OR EXISTS (SELECT 1 FROM threads t WHERE t.id = ?1 AND t.attached_topic_id = ?2)
+                   OR EXISTS (
+                       SELECT 1 FROM delegated_tasks dt
+                       WHERE dt.parent_thread_id = tp.lead_thread_id AND dt.child_thread_id = ?1
+                   )
+               )
+             LIMIT 1",
+            params![thread_id.as_str(), topic_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn list_topic_memory_entries(
+        conn: &Connection,
+        topic_id: &TopicId,
+        include_superseded: bool,
+    ) -> Result<Vec<TopicMemoryEntry>> {
+        let sql = if include_superseded {
+            "SELECT id, topic_id, slug, kind, content, status, locked, author, revision,
+                    source_anchors_json, event_date, review_after, created_at, updated_at
+             FROM topic_memory_entries
+             WHERE topic_id = ?1
+             ORDER BY locked DESC, status ASC, updated_at DESC"
+        } else {
+            "SELECT id, topic_id, slug, kind, content, status, locked, author, revision,
+                    source_anchors_json, event_date, review_after, created_at, updated_at
+             FROM topic_memory_entries
+             WHERE topic_id = ?1 AND status = 'active'
+             ORDER BY locked DESC, updated_at DESC"
+        };
+        let mut stmt = conn.prepare_cached(sql)?;
+        let rows = stmt.query_map([topic_id.as_str()], map_topic_memory_entry_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_topic_memory_entry(
+        conn: &Connection,
+        entry_id: &TopicMemoryEntryId,
+    ) -> Result<Option<TopicMemoryEntry>> {
+        query_row_cached(
+            conn,
+            "SELECT id, topic_id, slug, kind, content, status, locked, author, revision,
+                    source_anchors_json, event_date, review_after, created_at, updated_at
+             FROM topic_memory_entries WHERE id = ?1",
+            [entry_id.as_str()],
+            map_topic_memory_entry_row,
+        )
+        .optional()
+        .context("failed to query topic memory entry")
+    }
+
+    pub fn get_topic_memory_entry_by_slug(
+        conn: &Connection,
+        topic_id: &TopicId,
+        slug: &str,
+    ) -> Result<Option<TopicMemoryEntry>> {
+        query_row_cached(
+            conn,
+            "SELECT id, topic_id, slug, kind, content, status, locked, author, revision,
+                    source_anchors_json, event_date, review_after, created_at, updated_at
+             FROM topic_memory_entries WHERE topic_id = ?1 AND slug = ?2",
+            params![topic_id.as_str(), slug],
+            map_topic_memory_entry_row,
+        )
+        .optional()
+        .context("failed to query topic memory entry by slug")
+    }
+
+    pub fn upsert_topic_memory_entry(
+        tx: &Transaction<'_>,
+        entry: &TopicMemoryEntry,
+    ) -> Result<()> {
+        let anchors_json = serde_json::to_string(&entry.source_anchors)?;
+        execute_cached(
+            tx,
+            "INSERT INTO topic_memory_entries (
+                id, topic_id, slug, kind, content, status, locked, author, revision,
+                source_anchors_json, event_date, review_after, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ON CONFLICT(id) DO UPDATE SET
+                kind = excluded.kind,
+                content = excluded.content,
+                status = excluded.status,
+                locked = excluded.locked,
+                author = excluded.author,
+                revision = excluded.revision,
+                source_anchors_json = excluded.source_anchors_json,
+                event_date = excluded.event_date,
+                review_after = excluded.review_after,
+                updated_at = excluded.updated_at",
+            params![
+                entry.id.as_str(),
+                entry.topic_id.as_str(),
+                entry.slug,
+                entry.kind.as_str(),
+                entry.content,
+                entry.status.as_str(),
+                if entry.locked { 1i64 } else { 0i64 },
+                entry.author.as_str(),
+                entry.revision as i64,
+                anchors_json,
+                entry.event_date,
+                entry.review_after,
+                entry.created_at.as_str(),
+                entry.updated_at.as_str(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_topic_memory_history(
+        tx: &Transaction<'_>,
+        history: &TopicMemoryHistoryRecord,
+    ) -> Result<()> {
+        let snapshot_json = serde_json::to_string(&history.snapshot)?;
+        execute_cached(
+            tx,
+            "INSERT INTO topic_memory_history (
+                id, entry_id, revision, topic_revision, action, snapshot_json, author, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                history.id.as_str(),
+                history.entry_id.as_str(),
+                history.revision as i64,
+                history.topic_revision as i64,
+                history.action.as_str(),
+                snapshot_json,
+                history.author.as_str(),
+                history.created_at.as_str(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_topic_memory_history(
+        conn: &Connection,
+        entry_id: &TopicMemoryEntryId,
+    ) -> Result<Vec<TopicMemoryHistoryRecord>> {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, entry_id, revision, topic_revision, action, snapshot_json, author, created_at
+             FROM topic_memory_history
+             WHERE entry_id = ?1
+             ORDER BY revision ASC",
+        )?;
+        let rows = stmt.query_map([entry_id.as_str()], map_topic_memory_history_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     pub fn read_replay_stats(
@@ -2152,7 +2760,7 @@ impl ProjectionStore {
                 "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0)
                  FROM events
                  WHERE sequence > ?1 AND sequence <= ?2
-                   AND event_type IN ('projectUpserted', 'projectDeleted', 'threadCreated', 'threadUpdated', 'threadDeleted')",
+                   AND event_type IN ('projectUpserted', 'projectDeleted', 'threadCreated', 'threadUpdated', 'threadDeleted', 'topicCreated', 'topicUpdated', 'topicProjectLinked', 'topicProjectUnlinked', 'topicThreadAttachmentChanged')",
                 params![after_seq as i64, through_seq as i64],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?
@@ -2181,7 +2789,7 @@ impl ProjectionStore {
             "SELECT sequence, event_id, aggregate_kind, stream_id, stream_version, payload_json, command_id, occurred_at
              FROM events
              WHERE sequence > ?1 AND sequence <= ?2
-               AND event_type IN ('projectUpserted', 'projectDeleted', 'threadCreated', 'threadUpdated', 'threadDeleted')
+               AND event_type IN ('projectUpserted', 'projectDeleted', 'threadCreated', 'threadUpdated', 'threadDeleted', 'topicCreated', 'topicUpdated', 'topicProjectLinked', 'topicProjectUnlinked', 'topicThreadAttachmentChanged')
              ORDER BY sequence ASC",
         )?;
         let rows = stmt.query_map(
@@ -3328,14 +3936,99 @@ fn map_project_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectShell> {
         .transpose()
         .map_err(|e| from_sql_err(e.into()))?;
     let archived_at: Option<String> = row.get(6)?;
+    let project_kind: ProjectKind =
+        enum_from_str(&row.get::<_, String>(7)?).map_err(from_sql_err)?;
     Ok(ProjectShell {
         id: ProjectId::new(row.get::<_, String>(0)?),
         title: row.get(1)?,
         workspace_root: row.get(2)?,
+        project_kind,
         default_model_selection,
         created_at: IsoDateTime::new(row.get::<_, String>(4)?),
         updated_at: IsoDateTime::new(row.get::<_, String>(5)?),
         archived_at: archived_at.map(IsoDateTime::new),
+    })
+}
+
+fn map_topic_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TopicShell> {
+    let worker_runtime_ceiling: RuntimeMode =
+        enum_from_str(&row.get::<_, String>(8)?).map_err(from_sql_err)?;
+    let model_json: Option<String> = row.get(11)?;
+    let default_model_selection: Option<ModelSelection> = model_json
+        .map(|s| serde_json::from_str(&s))
+        .transpose()
+        .map_err(|e| from_sql_err(e.into()))?;
+    let status: TopicStatus =
+        enum_from_str(&row.get::<_, String>(12)?).map_err(from_sql_err)?;
+    let archived_at: Option<String> = row.get(16)?;
+    Ok(TopicShell {
+        id: TopicId::new(row.get::<_, String>(0)?),
+        slug: row.get(1)?,
+        title: row.get(2)?,
+        brief_md: row.get(3)?,
+        brief_revision: row.get::<_, i64>(4)?.max(1) as u64,
+        lead_thread_id: ThreadId::new(row.get::<_, String>(5)?),
+        scratch_project_id: ProjectId::new(row.get::<_, String>(6)?),
+        strict_enforcement: row.get::<_, i64>(7)? != 0,
+        worker_runtime_ceiling,
+        automation_paused: row.get::<_, i64>(9)? != 0,
+        max_auto_turns_per_human_turn: row.get::<_, i64>(10)?.max(0) as u32,
+        default_model_selection,
+        status,
+        revision: row.get::<_, i64>(13)?.max(1) as u64,
+        projects: Vec::new(),
+        created_at: IsoDateTime::new(row.get::<_, String>(14)?),
+        updated_at: IsoDateTime::new(row.get::<_, String>(15)?),
+        archived_at: archived_at.map(IsoDateTime::new),
+    })
+}
+
+fn map_topic_memory_entry_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TopicMemoryEntry> {
+    let kind: TopicMemoryKind =
+        enum_from_str(&row.get::<_, String>(3)?).map_err(from_sql_err)?;
+    let status: TopicMemoryStatus =
+        enum_from_str(&row.get::<_, String>(5)?).map_err(from_sql_err)?;
+    let author: TopicMemoryAuthor =
+        enum_from_str(&row.get::<_, String>(7)?).map_err(from_sql_err)?;
+    let anchors_json: String = row.get(9)?;
+    let source_anchors: Vec<TopicMemorySourceAnchor> = serde_json::from_str(&anchors_json)
+        .map_err(|e| from_sql_err(e.into()))?;
+    Ok(TopicMemoryEntry {
+        id: TopicMemoryEntryId::new(row.get::<_, String>(0)?),
+        topic_id: TopicId::new(row.get::<_, String>(1)?),
+        slug: row.get(2)?,
+        kind,
+        content: row.get(4)?,
+        status,
+        locked: row.get::<_, i64>(6)? != 0,
+        author,
+        revision: row.get::<_, i64>(8)?.max(1) as u64,
+        source_anchors,
+        event_date: row.get(10)?,
+        review_after: row.get(11)?,
+        created_at: IsoDateTime::new(row.get::<_, String>(12)?),
+        updated_at: IsoDateTime::new(row.get::<_, String>(13)?),
+    })
+}
+
+fn map_topic_memory_history_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<TopicMemoryHistoryRecord> {
+    let action: TopicMemoryHistoryAction =
+        enum_from_str(&row.get::<_, String>(4)?).map_err(from_sql_err)?;
+    let snapshot: TopicMemoryEntry =
+        serde_json::from_str(&row.get::<_, String>(5)?).map_err(|e| from_sql_err(e.into()))?;
+    let author: TopicMemoryAuthor =
+        enum_from_str(&row.get::<_, String>(6)?).map_err(from_sql_err)?;
+    Ok(TopicMemoryHistoryRecord {
+        id: TopicMemoryHistoryId::new(row.get::<_, String>(0)?),
+        entry_id: TopicMemoryEntryId::new(row.get::<_, String>(1)?),
+        revision: row.get::<_, i64>(2)?.max(1) as u64,
+        topic_revision: row.get::<_, i64>(3)?.max(1) as u64,
+        action,
+        snapshot,
+        author,
+        created_at: IsoDateTime::new(row.get::<_, String>(7)?),
     })
 }
 
@@ -3413,6 +4106,10 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadShell> {
     let side_chat_context_thread_id = row.get::<_, Option<String>>(39)?.map(ThreadId::new);
     let forked_from_thread_id = row.get::<_, Option<String>>(40)?.map(ThreadId::new);
     let forked_from_run_id = row.get::<_, Option<String>>(41)?.map(RunId::new);
+    let session_epoch = row.get::<_, i64>(42)?.max(1) as u64;
+    let attached_topic_id = row.get::<_, Option<String>>(43)?.map(TopicId::new);
+    let context_policy: ThreadContextPolicy =
+        enum_from_str(&row.get::<_, String>(44)?).map_err(from_sql_err)?;
 
     Ok(ThreadShell {
         id: ThreadId::new(row.get::<_, String>(0)?),
@@ -3461,6 +4158,9 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadShell> {
         limit_recovery,
         issues: Vec::new(),
         pull_requests: Vec::new(),
+        session_epoch,
+        attached_topic_id,
+        context_policy,
     })
 }
 
@@ -3520,6 +4220,11 @@ fn map_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         .transpose()
         .map_err(|error| from_sql_err(error.into()))?;
     let fresh_context = row.get::<_, i64>(22)? != 0;
+    let delegation_grant_json: Option<String> = row.get(23)?;
+    let delegation_grant: Option<DelegationGrant> = delegation_grant_json
+        .map(|raw| serde_json::from_str(&raw))
+        .transpose()
+        .map_err(|error| from_sql_err(error.into()))?;
 
     Ok(RunRecord {
         id: RunId::new(row.get::<_, String>(0)?),
@@ -3545,6 +4250,7 @@ fn map_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         fresh_context,
         output_schema,
         structured_output,
+        delegation_grant,
     })
 }
 
@@ -3644,6 +4350,7 @@ fn map_provider_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Provide
     Ok(ProviderSessionRecord {
         session_id: SessionId::new(row.get::<_, String>(0)?),
         thread_id: ThreadId::new(row.get::<_, String>(1)?),
+        session_epoch: row.get::<_, i64>(13)?.max(1) as u64,
         provider_instance_id: ProviderInstanceId::new(row.get::<_, String>(2)?),
         driver,
         native_thread_id: row.get(4)?,
@@ -4035,6 +4742,12 @@ pub fn orchestration_event_type(event: &OrchestrationEvent) -> &'static str {
         OrchestrationEvent::TurnItemUpserted { .. } => "turnItemUpserted",
         OrchestrationEvent::RuntimeRequestUpdated { .. } => "runtimeRequestUpdated",
         OrchestrationEvent::DelegatedTaskUpdated { .. } => "delegatedTaskUpdated",
+        OrchestrationEvent::TopicCreated { .. } => "topicCreated",
+        OrchestrationEvent::TopicUpdated { .. } => "topicUpdated",
+        OrchestrationEvent::TopicProjectLinked { .. } => "topicProjectLinked",
+        OrchestrationEvent::TopicProjectUnlinked { .. } => "topicProjectUnlinked",
+        OrchestrationEvent::TopicMemoryChanged { .. } => "topicMemoryChanged",
+        OrchestrationEvent::TopicThreadAttachmentChanged { .. } => "topicThreadAttachmentChanged",
     }
 }
 
@@ -4056,10 +4769,14 @@ pub fn shell_message_from_event(stored: &StoredEvent) -> Option<cgear_contracts:
     let seq = stored.seq;
     match &stored.event {
         OrchestrationEvent::ProjectUpserted { project } => {
-            Some(cgear_contracts::ShellStreamMessage::ProjectUpserted {
-                seq,
-                project: project.clone(),
-            })
+            if project.project_kind == ProjectKind::TopicScratch {
+                None
+            } else {
+                Some(cgear_contracts::ShellStreamMessage::ProjectUpserted {
+                    seq,
+                    project: project.clone(),
+                })
+            }
         }
         OrchestrationEvent::ProjectDeleted { project_id } => {
             Some(cgear_contracts::ShellStreamMessage::ProjectRemoved {
@@ -4068,7 +4785,8 @@ pub fn shell_message_from_event(stored: &StoredEvent) -> Option<cgear_contracts:
             })
         }
         OrchestrationEvent::ThreadCreated { thread }
-        | OrchestrationEvent::ThreadUpdated { thread } => {
+        | OrchestrationEvent::ThreadUpdated { thread }
+        | OrchestrationEvent::TopicThreadAttachmentChanged { thread, .. } => {
             Some(cgear_contracts::ShellStreamMessage::ThreadUpserted {
                 seq,
                 thread: thread.clone(),
@@ -4078,6 +4796,15 @@ pub fn shell_message_from_event(stored: &StoredEvent) -> Option<cgear_contracts:
             Some(cgear_contracts::ShellStreamMessage::ThreadRemoved {
                 seq,
                 thread_id: thread_id.clone(),
+            })
+        }
+        OrchestrationEvent::TopicCreated { topic }
+        | OrchestrationEvent::TopicUpdated { topic }
+        | OrchestrationEvent::TopicProjectLinked { topic, .. }
+        | OrchestrationEvent::TopicProjectUnlinked { topic, .. } => {
+            Some(cgear_contracts::ShellStreamMessage::TopicUpserted {
+                seq,
+                topic: topic.clone(),
             })
         }
         _ => None,
@@ -4312,7 +5039,19 @@ pub fn thread_message_from_event(
         )),
         OrchestrationEvent::ProjectUpserted { .. }
         | OrchestrationEvent::ProjectDeleted { .. }
-        | OrchestrationEvent::ThreadDeleted { .. } => None,
+        | OrchestrationEvent::ThreadDeleted { .. }
+        | OrchestrationEvent::TopicCreated { .. }
+        | OrchestrationEvent::TopicUpdated { .. }
+        | OrchestrationEvent::TopicProjectLinked { .. }
+        | OrchestrationEvent::TopicProjectUnlinked { .. }
+        | OrchestrationEvent::TopicMemoryChanged { .. } => None,
+        OrchestrationEvent::TopicThreadAttachmentChanged { thread, .. } => Some((
+            thread.id.clone(),
+            cgear_contracts::ThreadStreamMessage::ThreadUpdated {
+                seq,
+                thread: thread.clone(),
+            },
+        )),
     }
 }
 
@@ -4509,6 +5248,7 @@ mod tests {
                     id: project_id.clone(),
                     title: "Compact".to_owned(),
                     workspace_root: "/tmp/compact".to_owned(),
+                    project_kind: ProjectKind::User,
                     default_model_selection: None,
                     created_at: ts.clone(),
                     updated_at: ts.clone(),
@@ -4563,6 +5303,9 @@ mod tests {
                     limit_recovery: None,
                     issues: Vec::new(),
                     pull_requests: Vec::new(),
+                    session_epoch: 1,
+                    attached_topic_id: None,
+                    context_policy: ThreadContextPolicy::Normal,
                 },
             )?;
             for i in 1..=3 {

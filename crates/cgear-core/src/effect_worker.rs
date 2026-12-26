@@ -1640,6 +1640,7 @@ impl ProviderSessionManager {
                     &ProviderSessionRecord {
                         session_id: session_id.clone(),
                         thread_id: thread_id.clone(),
+                        session_epoch: thread.session_epoch,
                         provider_instance_id: provider_instance_id.clone(),
                         driver: adapter.driver(),
                         native_thread_id: native_thread_id.clone(),
@@ -2643,8 +2644,7 @@ async fn execute_effect(
                     thread,
                     run,
                     project,
-                    prior_runs,
-                    succeeded_start_runs,
+                    has_prior_completed_run,
                     custom_instructions,
                     extra_mcp_servers,
                 ) = {
@@ -2657,9 +2657,8 @@ async fn execute_effect(
                         return Ok(EffectOutcome::StartSkipped);
                     };
                     let project = ProjectionStore::get_project_shell(conn, &thread.project_id)?;
-                    let prior_runs = ProjectionStore::list_runs(conn, thread_id)?;
-                    let succeeded_start_runs =
-                        crate::orchestrator::list_succeeded_start_turn_run_ids(conn, thread_id)?;
+                    let has_prior_completed_run =
+                        ProjectionStore::has_prior_completed_started_run(conn, thread_id, run_id)?;
                     let custom_instructions = SettingsStore::get_server_settings(conn)
                         .ok()
                         .and_then(|s| s.custom_instructions);
@@ -2675,8 +2674,7 @@ async fn execute_effect(
                         thread,
                         run,
                         project,
-                        prior_runs,
-                        succeeded_start_runs,
+                        has_prior_completed_run,
                         custom_instructions,
                         extra_mcp_servers,
                     )
@@ -2776,12 +2774,6 @@ async fn execute_effect(
                     return Ok::<_, anyhow::Error>(EffectOutcome::StartSkipped);
                 };
 
-                // Cloned runs from a forked source thread have no succeeded startTurn effect here.
-                let has_prior_completed_run = prior_runs.iter().any(|r| {
-                    r.id != *run_id
-                        && r.status == RunStatus::Completed
-                        && succeeded_start_runs.contains(&r.id)
-                });
                 let is_side_chat_first_turn = thread.side_chat
                     && acquisition.resume_native_thread_id.is_none()
                     && !has_prior_completed_run;
@@ -2802,10 +2794,23 @@ async fn execute_effect(
                 let (digest, side_chat_context, pending_merge_fork_note, handoff_provider_pair) = {
                     let db = orchestrator.db().lock().expect("database mutex poisoned");
                     let conn = db.connection();
-                    let all_items = ProjectionStore::list_context_items(conn, thread_id)?;
-                    let imported = ProjectionStore::bind_import_items(
-                        conn, thread_id, &stored.effect_id, &all_items,
-                    )?;
+                    let need_context_items = acquisition.is_provider_switch
+                        || is_fork_first_turn
+                        || ProjectionStore::has_pending_import_items(conn, thread_id)?
+                        || ProjectionStore::has_system_note_with_prefix(
+                            conn,
+                            thread_id,
+                            crate::orchestrator::MERGE_FORK_NOTE_PREFIX,
+                        )?;
+                    let (all_items, imported) = if need_context_items {
+                        let all_items = ProjectionStore::list_context_items(conn, thread_id)?;
+                        let imported = ProjectionStore::bind_import_items(
+                            conn, thread_id, &stored.effect_id, &all_items,
+                        )?;
+                        (all_items, imported)
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
                     // Provider switches and first fork turns already include imported history.
                     let (digest, handoff_provider_pair) = if acquisition.is_provider_switch {
                         let prior_items: Vec<TurnItem> = all_items
@@ -2886,6 +2891,7 @@ async fn execute_effect(
                                 if message.starts_with(crate::orchestrator::MERGE_FORK_NOTE_PREFIX)
                         )
                     }) {
+                        let prior_runs = ProjectionStore::list_runs(conn, thread_id)?;
                         let completed_starts =
                             crate::orchestrator::list_succeeded_start_turn_run_ids(
                                 conn, thread_id,

@@ -1224,6 +1224,7 @@ async fn side_chat_fork_has_clean_timeline_inherits_workspace_and_preserves_cont
             fresh_context: false,
             output_schema: None,
             structured_output: None,
+            delegation_grant: None,
             attachments: Vec::new(),
             usage: None,
             follows_thread_selection: true,

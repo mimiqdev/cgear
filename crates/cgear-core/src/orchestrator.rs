@@ -7,13 +7,15 @@ use cgear_contracts::{
     CommandReceipt, CommandReceiptStatus, CreationSource, CompletionDelivery, DelegatedNotification, DelegatedTaskId, DelegatedTaskRecord,
     DelegatedTaskWorkState, DelegatedWakePolicy, EnvironmentId, HandoffId, HandoffTransferPayload,
     HandoffWorkspaceSummary, InteractionMode, IsoDateTime, LinkOrigin, ModelSelection,
-    OrchestrationCommand, OrchestrationEvent, OutboxEffect, PeerLinkId, ProjectId, ProjectShell,
-    ProviderEvent, RequestStatus, RunId, RunRecord, RunStatus, RuntimeMode, RuntimeRequest,
-    RuntimeRequestKind, SecretRequestStatus, SessionId, SettlementOverride, SystemNoteLevel, ThreadDetail, ThreadGoal, ThreadGoalAction,
+    OrchestrationCommand, OrchestrationEvent, OutboxEffect, PeerLinkId, ProjectId, ProjectKind,
+    ProjectShell, ProviderEvent, RequestStatus, RunId, RunRecord, RunStatus, RuntimeMode,
+    RuntimeRequest, RuntimeRequestKind, SecretRequestStatus, SessionId, SettlementOverride,
+    SystemNoteLevel, ThreadContextPolicy, ThreadDetail, ThreadGoal, ThreadGoalAction,
     ThreadGoalStatus, ThreadHandoffMode, ThreadHandoffRecord, ThreadHandoffStatus, ThreadId,
     ThreadItemsPage, ThreadLineage, ThreadRelationship, ThreadSearchResult, ThreadShell,
-    ThreadStatus, ToolCallStatus, TurnItem, TurnItemId, WorkspaceBackend, WorkspaceBackendKind,
-    WorkspaceBinding, WorkspaceMode, WorktreeBranch, narrow_runtime_mode,
+    ThreadStatus, ToolCallStatus, TopicDetail, TopicId, TopicMemoryEntryId,
+    TopicMemoryHistoryRecord, TopicShell, TurnItem, TurnItemId, WorkspaceBackend,
+    WorkspaceBackendKind, WorkspaceBinding, WorkspaceMode, WorktreeBranch, narrow_runtime_mode,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::json;
@@ -118,6 +120,7 @@ pub struct Orchestrator {
     terminal_settlement: Arc<RwLock<Option<Arc<TerminalSettlement>>>>,
     terminal_cleanup: Arc<RwLock<Option<Arc<TerminalCleanup>>>>,
     session_closer: Arc<RwLock<Option<crate::effect_worker::ThreadSessionCloser>>>,
+    topic_scratch_root: Arc<RwLock<Option<std::path::PathBuf>>>,
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -152,8 +155,23 @@ impl Orchestrator {
             terminal_settlement: Arc::new(RwLock::new(None)),
             terminal_cleanup: Arc::new(RwLock::new(None)),
             session_closer: Arc::new(RwLock::new(None)),
+            topic_scratch_root: Arc::new(RwLock::new(None)),
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    pub fn set_topic_scratch_root(&self, root: std::path::PathBuf) {
+        *self
+            .topic_scratch_root
+            .write()
+            .expect("topic_scratch_root lock poisoned") = Some(root);
+    }
+
+    pub fn topic_scratch_root(&self) -> Option<std::path::PathBuf> {
+        self.topic_scratch_root
+            .read()
+            .expect("topic_scratch_root lock poisoned")
+            .clone()
     }
 
     /// Freezes provider event ingestion during graceful shutdown so late callbacks
@@ -316,6 +334,44 @@ impl Orchestrator {
 
     pub fn get_thread_shell(&self, thread_id: &ThreadId) -> Result<Option<ThreadShell>> {
         self.with_read_connection(|conn| ProjectionStore::get_thread_shell(conn, thread_id))
+    }
+
+    pub fn list_topics(&self, include_archived: bool) -> Result<Vec<TopicShell>> {
+        self.with_read_connection(|conn| ProjectionStore::list_topics(conn, include_archived))
+    }
+
+    pub fn get_topic_shell(&self, topic_id: &TopicId) -> Result<Option<TopicShell>> {
+        self.with_read_connection(|conn| ProjectionStore::get_topic_shell(conn, topic_id))
+    }
+
+    pub fn get_topic_detail(&self, topic_id: &TopicId) -> Result<Option<TopicDetail>> {
+        self.with_read_connection(|conn| ProjectionStore::get_topic_detail(conn, topic_id))
+    }
+
+    pub fn list_topic_memory_history(
+        &self,
+        entry_id: &TopicMemoryEntryId,
+    ) -> Result<Vec<TopicMemoryHistoryRecord>> {
+        self.with_read_connection(|conn| ProjectionStore::list_topic_memory_history(conn, entry_id))
+    }
+
+    pub fn get_topic_by_scratch_project_id(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<Option<TopicShell>> {
+        self.with_read_connection(|conn| {
+            ProjectionStore::get_topic_by_scratch_project_id(conn, project_id)
+        })
+    }
+
+    pub fn is_thread_member_of_topic(
+        &self,
+        thread_id: &ThreadId,
+        topic_id: &TopicId,
+    ) -> Result<bool> {
+        self.with_read_connection(|conn| {
+            ProjectionStore::is_thread_member_of_topic(conn, thread_id, topic_id)
+        })
     }
 
     /// Idempotently links an issue to a thread and broadcasts `ThreadUpdated`.
@@ -994,6 +1050,7 @@ impl Orchestrator {
                         });
                     }
                 }
+                let scratch_root = self.topic_scratch_root();
                 let decision = build_command(
                     tx,
                     command,
@@ -1002,6 +1059,7 @@ impl Orchestrator {
                     prepared_workspace,
                     &mut lifecycle_cleanup,
                     notification,
+                    scratch_root.as_deref(),
                 )?;
                 if prepared && let CommandDecision::Commit(commit) = &decision {
                     for event in &commit.events {
@@ -2251,6 +2309,9 @@ impl Orchestrator {
                     limit_recovery: None,
                     issues: Vec::new(),
                     pull_requests: Vec::new(),
+                session_epoch: 1,
+                attached_topic_id: None,
+                context_policy: ThreadContextPolicy::Normal,
                 };
 
                 // Insert thread row before handoff and turn items for FK constraints.
@@ -2465,6 +2526,7 @@ impl Orchestrator {
                 fresh_context: false,
                 output_schema: None,
                 structured_output: None,
+                delegation_grant: None,
             };
             let user_item = TurnItem::UserMessage {
                 id: TurnItemId::generate(),
@@ -2600,7 +2662,17 @@ impl Orchestrator {
         let outcome = self
             .sink
             .commit_command_with(&command_id, |tx| {
-                build_command(tx, cmd, max_mode, None, None, &mut _lifecycle_cleanup, None)
+                let scratch_root = self.topic_scratch_root();
+                build_command(
+                    tx,
+                    cmd,
+                    max_mode,
+                    None,
+                    None,
+                    &mut _lifecycle_cleanup,
+                    None,
+                    scratch_root.as_deref(),
+                )
             })?;
 
         let task = self
@@ -2999,6 +3071,7 @@ impl Orchestrator {
                     fresh_context: false,
                     output_schema: None,
                     structured_output: None,
+                delegation_grant: None,
                 };
                 let user_item = TurnItem::UserMessage {
                     id: TurnItemId::generate(),
@@ -3772,6 +3845,7 @@ impl Orchestrator {
                                     fresh_context: false,
                                     output_schema: None,
                                     structured_output: None,
+                delegation_grant: None,
                                 };
                                 let cont_item = TurnItem::UserMessage {
                                     id: TurnItemId::generate(),
@@ -5260,6 +5334,23 @@ impl CommandReceiptExpectation {
                 },
                 None,
             ),
+            OrchestrationCommand::TopicCreate { topic_id, .. }
+            | OrchestrationCommand::TopicUpdate { topic_id, .. }
+            | OrchestrationCommand::TopicArchive { topic_id, .. }
+            | OrchestrationCommand::TopicBriefUpdate { topic_id, .. }
+            | OrchestrationCommand::TopicLinkProject { topic_id, .. }
+            | OrchestrationCommand::TopicUnlinkProject { topic_id, .. }
+            | OrchestrationCommand::TopicMemoryUpsert { topic_id, .. }
+            | OrchestrationCommand::TopicMemorySupersede { topic_id, .. }
+            | OrchestrationCommand::TopicMemoryRestore { topic_id, .. }
+            | OrchestrationCommand::TopicAttachThread { topic_id, .. }
+            | OrchestrationCommand::TopicDetachThread { topic_id, .. } => (
+                ExpectedAggregate::Exact {
+                    kind: AggregateKind::Topic,
+                    id: topic_id.to_string(),
+                },
+                None,
+            ),
             OrchestrationCommand::ThreadCreate { thread_id, .. }
             | OrchestrationCommand::ThreadUpdate { thread_id, .. }
             | OrchestrationCommand::ThreadSettle { thread_id, .. }
@@ -5369,6 +5460,7 @@ fn aggregate_kind_label(kind: AggregateKind) -> &'static str {
     match kind {
         AggregateKind::Project => "project",
         AggregateKind::Thread => "thread",
+        AggregateKind::Topic => "topic",
     }
 }
 
@@ -5602,6 +5694,7 @@ fn append_initial_turn(
         fresh_context: false,
         output_schema,
         structured_output: None,
+                delegation_grant: None,
     };
     let user_item = TurnItem::UserMessage {
         id: message_id,
@@ -5704,6 +5797,7 @@ fn build_command(
     prepared_workspace: Option<WorkspaceBinding>,
     lifecycle_cleanup: &mut Vec<ThreadLifecycleCleanup>,
     notification: Option<DelegatedNotification>,
+    topic_scratch_root: Option<&std::path::Path>,
 ) -> Result<CommandDecision> {
     let now = IsoDateTime::now();
     let command_type = command.command_type().to_owned();
@@ -5771,6 +5865,7 @@ fn build_command(
                 id: project_id.clone(),
                 title,
                 workspace_root,
+                project_kind: ProjectKind::User,
                 default_model_selection,
                 created_at: now.clone(),
                 updated_at: now,
@@ -5852,12 +5947,38 @@ fn build_command(
                     ),
                 });
             }
-            if ProjectionStore::get_project_shell(tx, &project_id)?.is_none() {
+            let Some(project) = ProjectionStore::get_project_shell(tx, &project_id)? else {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Project,
                     aggregate_id: project_id.to_string(),
                     command_type,
                     error: format!("project {project_id} not found"),
+                });
+            };
+            if project.project_kind == ProjectKind::TopicScratch {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Project,
+                    aggregate_id: project_id.to_string(),
+                    command_type,
+                    error: format!(
+                        "cannot delete topic scratch project {project_id}; archive the owning topic instead"
+                    ),
+                });
+            }
+            let bound_topics = ProjectionStore::list_topics_for_project(tx, &project_id)?;
+            if !bound_topics.is_empty() {
+                let summary = bound_topics
+                    .iter()
+                    .map(|(id, title)| format!("{title} ({id})"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Project,
+                    aggregate_id: project_id.to_string(),
+                    command_type,
+                    error: format!(
+                        "cannot delete project {project_id} while bound to topics: {summary}; unlink it first"
+                    ),
                 });
             }
             Ok(CommandDecision::Commit(CommandCommit {
@@ -6013,6 +6134,9 @@ fn build_command(
                 limit_recovery: None,
                 issues: Vec::new(),
                 pull_requests: Vec::new(),
+                session_epoch: 1,
+                attached_topic_id: None,
+                context_policy: ThreadContextPolicy::Normal,
             };
 
             let mut events = vec![thread_event(
@@ -7102,6 +7226,16 @@ fn build_command(
                     error: format!("thread {thread_id} not found"),
                 });
             };
+            if ProjectionStore::get_topic_by_lead_thread_id(tx, &thread_id)?.is_some() {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!(
+                        "cannot delete topic lead thread {thread_id}; archive the owning topic instead"
+                    ),
+                });
+            }
             if let Some(err) = check_link_origin_for_thread(fencing_origin, &thread) {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
@@ -7514,6 +7648,7 @@ fn build_command(
                 fresh_context,
                 output_schema,
                 structured_output: None,
+                delegation_grant: None,
             };
             let user_item = TurnItem::UserMessage {
                 id: TurnItemId::generate(),
@@ -9644,6 +9779,9 @@ fn build_command(
                 limit_recovery: None,
                 issues: Vec::new(),
                 pull_requests: Vec::new(),
+                session_epoch: 1,
+                attached_topic_id: None,
+                context_policy: ThreadContextPolicy::Normal,
             };
             let child_run = RunRecord {
                 id: child_run_id.clone(),
@@ -9669,6 +9807,7 @@ fn build_command(
                 fresh_context: false,
                 output_schema: None,
                 structured_output: None,
+                delegation_grant: None,
             };
             let child_prompt_item = TurnItem::UserMessage {
                 id: TurnItemId::generate(),
@@ -10257,6 +10396,25 @@ fn build_command(
                 effects: Vec::new(),
                 notifications: Vec::new(),
             }))
+        }
+        cmd @ (OrchestrationCommand::TopicCreate { .. }
+        | OrchestrationCommand::TopicUpdate { .. }
+        | OrchestrationCommand::TopicArchive { .. }
+        | OrchestrationCommand::TopicBriefUpdate { .. }
+        | OrchestrationCommand::TopicLinkProject { .. }
+        | OrchestrationCommand::TopicUnlinkProject { .. }
+        | OrchestrationCommand::TopicMemoryUpsert { .. }
+        | OrchestrationCommand::TopicMemorySupersede { .. }
+        | OrchestrationCommand::TopicMemoryRestore { .. }
+        | OrchestrationCommand::TopicAttachThread { .. }
+        | OrchestrationCommand::TopicDetachThread { .. }) => {
+            crate::topic_commands::build_topic_command(
+                tx,
+                cmd,
+                fencing_origin,
+                topic_scratch_root,
+                now,
+            )
         }
     }
 }

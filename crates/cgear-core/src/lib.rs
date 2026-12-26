@@ -15,6 +15,7 @@ pub mod streams;
 pub mod thread_fork;
 mod thread_search;
 mod thread_title;
+pub mod topic_commands;
 pub mod workspace_hooks;
 
 pub use assistant_citations::{

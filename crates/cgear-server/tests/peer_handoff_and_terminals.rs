@@ -630,6 +630,7 @@ async fn workspace_vcs_checkpoint_fs_and_pty() -> Result<()> {
                 fresh_context: false,
                 output_schema: None,
                 structured_output: None,
+                delegation_grant: None,
             },
         )?;
         ProjectionStore::upsert_checkpoint(

@@ -800,15 +800,33 @@ pub(crate) async fn get_vcs_branches(
     list_branches_for_root(root, query).await
 }
 
+fn require_user_project(
+    state: &AppState,
+    project_id: &ProjectId,
+) -> Result<cgear_contracts::ProjectShell, ApiError> {
+    let project = state
+        .orchestrator
+        .get_project_shell(project_id)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .ok_or_else(|| ApiError::not_found("Project not found.".to_owned()))?;
+    if project.project_kind == cgear_contracts::ProjectKind::TopicScratch {
+        return Err(ApiError::new(
+            axum::http::StatusCode::FORBIDDEN,
+            "forbidden",
+            "Topic scratch projects cannot be accessed directly via project endpoints.",
+            false,
+        ));
+    }
+    Ok(project)
+}
+
 pub(crate) async fn get_project_folders(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(project_id): Path<String>,
 ) -> ApiResult<cgear_contracts::WorkspaceScanFoldersResult> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let project = state.orchestrator.get_project_shell(&ProjectId::new(project_id))
-        .map_err(|err| ApiError::internal(err.to_string()))?
-        .ok_or_else(|| ApiError::not_found("Project not found.".to_owned()))?;
+    let project = require_user_project(&state, &ProjectId::new(project_id))?;
     let result = tokio::task::spawn_blocking(move || {
         cgear_workspace::folders::scan_project_folders(&project.workspace_root)
     })
@@ -830,9 +848,7 @@ pub(crate) async fn get_project_pull_request(
     Query(query): Query<ProjectPullRequestQuery>,
 ) -> ApiResult<PullRequestInfo> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let project = state.orchestrator.get_project_shell(&ProjectId::new(project_id))
-        .map_err(|err| ApiError::internal(err.to_string()))?
-        .ok_or_else(|| ApiError::not_found("Project not found.".to_owned()))?;
+    let project = require_user_project(&state, &ProjectId::new(project_id))?;
     let pr = tokio::task::spawn_blocking(move || {
         forge::resolve_pull_request(std::path::Path::new(&project.workspace_root), &query.reference)
     })
@@ -849,9 +865,7 @@ pub(crate) async fn get_project_branches(
     Query(query): Query<BranchesQuery>,
 ) -> ApiResult<GitBranchesSnapshot> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
-    let project = state.orchestrator.get_project_shell(&ProjectId::new(project_id))
-        .map_err(|err| ApiError::internal(err.to_string()))?
-        .ok_or_else(|| ApiError::not_found("Project not found.".to_owned()))?;
+    let project = require_user_project(&state, &ProjectId::new(project_id))?;
     list_branches_for_root(project.workspace_root, query).await
 }
 
@@ -3603,11 +3617,7 @@ pub(crate) async fn get_project_issues(
 ) -> ApiResult<cgear_contracts::IssueListResponse> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
     let pid = ProjectId::new(project_id);
-    let project = state
-        .orchestrator
-        .get_project_shell(&pid)
-        .map_err(|err| ApiError::internal(err.to_string()))?
-        .ok_or_else(|| ApiError::not_found(format!("Project {pid} not found.")))?;
+    let project = require_user_project(&state, &pid)?;
     let list_state = match query.state.as_deref() {
         Some(raw) if !raw.trim().is_empty() => cgear_workspace::forge_issues::IssueListState::parse(raw)
             .map_err(|err| ApiError::bad_request(err.to_string()))?,

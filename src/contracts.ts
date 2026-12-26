@@ -17,6 +17,9 @@ export type CommandId = string;
 export type ProviderInstanceId = string;
 export type DelegatedTaskId = string;
 export type SessionId = string;
+export type TopicId = string;
+export type TopicMemoryEntryId = string;
+export type TopicMemoryHistoryId = string;
 export type TerminalId = string;
 export type PeerLinkId = string;
 export type HandoffId = string;
@@ -1181,10 +1184,101 @@ export interface TokenUsage {
   totalTokens: number;
 }
 
+export type ProjectKind = "user" | "topic_scratch";
+export type ThreadContextPolicy = "normal" | "blind";
+export type TopicStatus = "active" | "done" | "archived";
+export type TopicMemoryKind = "decision" | "constraint" | "fact" | "open_question";
+export type TopicMemoryStatus = "active" | "superseded";
+export type TopicMemoryAuthor = "user" | "lead";
+export type TopicMemoryHistoryAction = "create" | "update" | "supersede" | "restore";
+
+export interface DelegationGrant {
+  runtimeCeiling: RuntimeMode;
+  grantedBySessionId?: string;
+  peerCeiling?: RuntimeMode;
+  topicRevision?: number;
+}
+
+export interface TopicProjectBinding {
+  topicId: TopicId;
+  projectId: ProjectId;
+  isPrimary: boolean;
+  note: string;
+  addedAt: IsoDateTime;
+}
+
+export interface TopicMemorySourceAnchor {
+  threadId: ThreadId;
+  messageId?: string;
+  sentAt: IsoDateTime;
+  timeZone?: string;
+}
+
+export interface TopicMemoryEntry {
+  id: TopicMemoryEntryId;
+  topicId: TopicId;
+  slug: string;
+  kind: TopicMemoryKind;
+  content: string;
+  status: TopicMemoryStatus;
+  locked: boolean;
+  author: TopicMemoryAuthor;
+  revision: number;
+  sourceAnchors?: TopicMemorySourceAnchor[];
+  eventDate?: string;
+  reviewAfter?: string;
+  createdAt: IsoDateTime;
+  updatedAt: IsoDateTime;
+}
+
+export interface TopicMemoryHistoryRecord {
+  id: TopicMemoryHistoryId;
+  entryId: TopicMemoryEntryId;
+  revision: number;
+  topicRevision: number;
+  action: TopicMemoryHistoryAction;
+  snapshot: TopicMemoryEntry;
+  author: TopicMemoryAuthor;
+  createdAt: IsoDateTime;
+}
+
+export interface TopicShell {
+  id: TopicId;
+  slug: string;
+  title: string;
+  briefMd: string;
+  briefRevision: number;
+  leadThreadId: ThreadId;
+  scratchProjectId: ProjectId;
+  strictEnforcement: boolean;
+  workerRuntimeCeiling: RuntimeMode;
+  automationPaused: boolean;
+  maxAutoTurnsPerHumanTurn: number;
+  defaultModelSelection?: ModelSelection;
+  status: TopicStatus;
+  revision: number;
+  projects?: TopicProjectBinding[];
+  createdAt: IsoDateTime;
+  updatedAt: IsoDateTime;
+  archivedAt?: IsoDateTime;
+}
+
+export interface TopicDetail {
+  topic: TopicShell;
+  memoryEntries: TopicMemoryEntry[];
+}
+
+export interface TopicProjectLinkInput {
+  projectId: ProjectId;
+  isPrimary?: boolean;
+  note?: string;
+}
+
 export interface ProjectShell {
   id: ProjectId;
   title: string;
   workspaceRoot: string;
+  projectKind?: ProjectKind;
   defaultModelSelection: ModelSelection | null;
   createdAt: IsoDateTime;
   updatedAt: IsoDateTime;
@@ -1302,6 +1396,9 @@ export interface ThreadShell {
   limitRecovery?: LimitRecoveryState;
   issues?: ThreadIssueLink[];
   pullRequests?: ThreadPullRequestLink[];
+  sessionEpoch?: number;
+  attachedTopicId?: TopicId;
+  contextPolicy?: ThreadContextPolicy;
 }
 
 export interface RunRecord {
@@ -1328,6 +1425,7 @@ export interface RunRecord {
   freshContext?: boolean;
   outputSchema?: unknown;
   structuredOutput?: unknown;
+  delegationGrant?: DelegationGrant;
 }
 
 export type DelegatedNotification =
@@ -1516,7 +1614,7 @@ export interface ThreadDetail {
   seq: number;
 }
 
-export type AggregateKind = "project" | "thread";
+export type AggregateKind = "project" | "thread" | "topic";
 
 export type CommandReceiptStatus = "accepted" | "rejected";
 
@@ -1839,6 +1937,104 @@ export type OrchestrationCommand =
       ttlSeconds: number;
       status: SecretRequestStatus;
       resolvedAt?: IsoDateTime | null;
+    }
+  | {
+      type: "topicCreate";
+      commandId: CommandId;
+      topicId: TopicId;
+      slug: string;
+      title: string;
+      briefMd?: string;
+      leadThreadId: ThreadId;
+      scratchProjectId: ProjectId;
+      providerInstanceId: ProviderInstanceId;
+      modelSelection: ModelSelection;
+      strictEnforcement?: boolean;
+      workerRuntimeCeiling?: RuntimeMode;
+      maxAutoTurnsPerHumanTurn?: number;
+      projects?: TopicProjectLinkInput[];
+    }
+  | {
+      type: "topicUpdate";
+      commandId: CommandId;
+      topicId: TopicId;
+      expectedRevision?: number;
+      title?: string;
+      strictEnforcement?: boolean;
+      workerRuntimeCeiling?: RuntimeMode;
+      automationPaused?: boolean;
+      maxAutoTurnsPerHumanTurn?: number;
+      defaultModelSelection?: ModelSelection;
+      clearDefaultModel?: boolean;
+      status?: TopicStatus;
+    }
+  | {
+      type: "topicArchive";
+      commandId: CommandId;
+      topicId: TopicId;
+    }
+  | {
+      type: "topicBriefUpdate";
+      commandId: CommandId;
+      topicId: TopicId;
+      briefMd: string;
+      expectedBriefRevision: number;
+    }
+  | {
+      type: "topicLinkProject";
+      commandId: CommandId;
+      topicId: TopicId;
+      projectId: ProjectId;
+      isPrimary?: boolean;
+      note?: string;
+    }
+  | {
+      type: "topicUnlinkProject";
+      commandId: CommandId;
+      topicId: TopicId;
+      projectId: ProjectId;
+    }
+  | {
+      type: "topicMemoryUpsert";
+      commandId: CommandId;
+      topicId: TopicId;
+      slug: string;
+      kind: TopicMemoryKind;
+      content: string;
+      author: TopicMemoryAuthor;
+      locked?: boolean;
+      expectedRevision?: number;
+      sourceAnchors?: TopicMemorySourceAnchor[];
+      eventDate?: string;
+      reviewAfter?: string;
+    }
+  | {
+      type: "topicMemorySupersede";
+      commandId: CommandId;
+      topicId: TopicId;
+      entryId: TopicMemoryEntryId;
+      author: TopicMemoryAuthor;
+      expectedRevision: number;
+    }
+  | {
+      type: "topicMemoryRestore";
+      commandId: CommandId;
+      topicId: TopicId;
+      entryId: TopicMemoryEntryId;
+      author: TopicMemoryAuthor;
+      expectedRevision: number;
+    }
+  | {
+      type: "topicAttachThread";
+      commandId: CommandId;
+      topicId: TopicId;
+      threadId: ThreadId;
+    }
+  | {
+      type: "topicDetachThread";
+      commandId: CommandId;
+      topicId: TopicId;
+      threadId: ThreadId;
     };
 
 export type OrchestrationEvent =
@@ -1850,7 +2046,19 @@ export type OrchestrationEvent =
   | { type: "runUpdated"; run: RunRecord }
   | { type: "turnItemUpserted"; item: TurnItem }
   | { type: "runtimeRequestUpdated"; request: RuntimeRequest }
-  | { type: "delegatedTaskUpdated"; task: DelegatedTaskRecord };
+  | { type: "delegatedTaskUpdated"; task: DelegatedTaskRecord }
+  | { type: "topicCreated"; topic: TopicShell }
+  | { type: "topicUpdated"; topic: TopicShell }
+  | { type: "topicProjectLinked"; topic: TopicShell; binding: TopicProjectBinding }
+  | { type: "topicProjectUnlinked"; topic: TopicShell; projectId: ProjectId }
+  | {
+      type: "topicMemoryChanged";
+      topicId: TopicId;
+      topicRevision: number;
+      entry: TopicMemoryEntry;
+      history: TopicMemoryHistoryRecord;
+    }
+  | { type: "topicThreadAttachmentChanged"; topicId: TopicId; thread: ThreadShell };
 
 export type EffectLane = "turnStart" | "control" | "notification";
 
@@ -1912,6 +2120,7 @@ export type ShellStreamMessage =
       seq: number;
       projects: ProjectShell[];
       threads: ThreadShell[];
+      topics?: TopicShell[];
     }
   | {
       type: "projectUpserted";
@@ -1932,6 +2141,11 @@ export type ShellStreamMessage =
       type: "threadRemoved";
       seq: number;
       threadId: ThreadId;
+    }
+  | {
+      type: "topicUpserted";
+      seq: number;
+      topic: TopicShell;
     }
   | {
       type: "synchronized";

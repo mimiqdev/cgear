@@ -3,7 +3,7 @@ use serde_json::Value;
 
 use crate::ids::{
     CommandId, DelegatedTaskId, IsoDateTime, ProjectId, ProviderInstanceId, RequestId, RunId,
-    SessionId, ThreadId, TurnItemId,
+    SessionId, ThreadId, TopicId, TopicMemoryEntryId, TopicMemoryHistoryId, TurnItemId,
 };
 
 use crate::peer::{LinkOrigin, ThreadHandoffRecord};
@@ -373,12 +373,258 @@ pub struct TokenUsage {
     pub total_tokens: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectKind {
+    #[default]
+    User,
+    TopicScratch,
+}
+
+impl ProjectKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::TopicScratch => "topic_scratch",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadContextPolicy {
+    #[default]
+    Normal,
+    Blind,
+}
+
+impl ThreadContextPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Blind => "blind",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TopicStatus {
+    #[default]
+    Active,
+    Done,
+    Archived,
+}
+
+impl TopicStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Done => "done",
+            Self::Archived => "archived",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TopicMemoryKind {
+    Decision,
+    Constraint,
+    Fact,
+    OpenQuestion,
+}
+
+impl TopicMemoryKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Decision => "decision",
+            Self::Constraint => "constraint",
+            Self::Fact => "fact",
+            Self::OpenQuestion => "open_question",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TopicMemoryStatus {
+    #[default]
+    Active,
+    Superseded,
+}
+
+impl TopicMemoryStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Superseded => "superseded",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TopicMemoryAuthor {
+    User,
+    Lead,
+}
+
+impl TopicMemoryAuthor {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Lead => "lead",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TopicMemoryHistoryAction {
+    Create,
+    Update,
+    Supersede,
+    Restore,
+}
+
+impl TopicMemoryHistoryAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Update => "update",
+            Self::Supersede => "supersede",
+            Self::Restore => "restore",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegationGrant {
+    pub runtime_ceiling: RuntimeMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granted_by_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_ceiling: Option<RuntimeMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_revision: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicProjectBinding {
+    pub topic_id: TopicId,
+    pub project_id: ProjectId,
+    #[serde(default)]
+    pub is_primary: bool,
+    #[serde(default)]
+    pub note: String,
+    pub added_at: IsoDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicMemorySourceAnchor {
+    pub thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    pub sent_at: IsoDateTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicMemoryEntry {
+    pub id: TopicMemoryEntryId,
+    pub topic_id: TopicId,
+    pub slug: String,
+    pub kind: TopicMemoryKind,
+    pub content: String,
+    pub status: TopicMemoryStatus,
+    #[serde(default)]
+    pub locked: bool,
+    pub author: TopicMemoryAuthor,
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_anchors: Vec<TopicMemorySourceAnchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_after: Option<String>,
+    pub created_at: IsoDateTime,
+    pub updated_at: IsoDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicMemoryHistoryRecord {
+    pub id: TopicMemoryHistoryId,
+    pub entry_id: TopicMemoryEntryId,
+    pub revision: u64,
+    pub topic_revision: u64,
+    pub action: TopicMemoryHistoryAction,
+    pub snapshot: TopicMemoryEntry,
+    pub author: TopicMemoryAuthor,
+    pub created_at: IsoDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicShell {
+    pub id: TopicId,
+    pub slug: String,
+    pub title: String,
+    #[serde(default)]
+    pub brief_md: String,
+    pub brief_revision: u64,
+    pub lead_thread_id: ThreadId,
+    pub scratch_project_id: ProjectId,
+    #[serde(default)]
+    pub strict_enforcement: bool,
+    pub worker_runtime_ceiling: RuntimeMode,
+    #[serde(default)]
+    pub automation_paused: bool,
+    pub max_auto_turns_per_human_turn: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model_selection: Option<ModelSelection>,
+    pub status: TopicStatus,
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<TopicProjectBinding>,
+    pub created_at: IsoDateTime,
+    pub updated_at: IsoDateTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<IsoDateTime>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicDetail {
+    pub topic: TopicShell,
+    #[serde(default)]
+    pub memory_entries: Vec<TopicMemoryEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicProjectLinkInput {
+    pub project_id: ProjectId,
+    #[serde(default)]
+    pub is_primary: bool,
+    #[serde(default)]
+    pub note: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectShell {
     pub id: ProjectId,
     pub title: String,
     pub workspace_root: String,
+    #[serde(default)]
+    pub project_kind: ProjectKind,
     pub default_model_selection: Option<ModelSelection>,
     pub created_at: IsoDateTime,
     pub updated_at: IsoDateTime,
@@ -476,6 +722,16 @@ pub struct ThreadShell {
     pub issues: Vec<crate::workspace::ThreadIssueLink>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pull_requests: Vec<crate::workspace::ThreadPullRequestLink>,
+    #[serde(default = "default_session_epoch")]
+    pub session_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attached_topic_id: Option<TopicId>,
+    #[serde(default)]
+    pub context_policy: ThreadContextPolicy,
+}
+
+const fn default_session_epoch() -> u64 {
+    1
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -513,6 +769,8 @@ pub struct RunRecord {
     pub output_schema: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structured_output: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_grant: Option<DelegationGrant>,
 }
 
 /// Server-authored facts for projecting a provider input as a timeline notification.
@@ -785,6 +1043,7 @@ pub struct ThreadDetail {
 pub enum AggregateKind {
     Project,
     Thread,
+    Topic,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1176,6 +1435,125 @@ pub enum OrchestrationCommand {
         #[serde(default)]
         summary: Option<String>,
     },
+    #[serde(rename_all = "camelCase")]
+    TopicCreate {
+        command_id: CommandId,
+        topic_id: TopicId,
+        slug: String,
+        title: String,
+        #[serde(default)]
+        brief_md: String,
+        lead_thread_id: ThreadId,
+        scratch_project_id: ProjectId,
+        provider_instance_id: ProviderInstanceId,
+        model_selection: ModelSelection,
+        #[serde(default)]
+        strict_enforcement: bool,
+        #[serde(default)]
+        worker_runtime_ceiling: Option<RuntimeMode>,
+        #[serde(default)]
+        max_auto_turns_per_human_turn: Option<u32>,
+        #[serde(default)]
+        projects: Vec<TopicProjectLinkInput>,
+    },
+    #[serde(rename_all = "camelCase")]
+    TopicUpdate {
+        command_id: CommandId,
+        topic_id: TopicId,
+        #[serde(default)]
+        expected_revision: Option<u64>,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        strict_enforcement: Option<bool>,
+        #[serde(default)]
+        worker_runtime_ceiling: Option<RuntimeMode>,
+        #[serde(default)]
+        automation_paused: Option<bool>,
+        #[serde(default)]
+        max_auto_turns_per_human_turn: Option<u32>,
+        #[serde(default)]
+        default_model_selection: Option<ModelSelection>,
+        #[serde(default)]
+        clear_default_model: bool,
+        #[serde(default)]
+        status: Option<TopicStatus>,
+    },
+    #[serde(rename_all = "camelCase")]
+    TopicArchive {
+        command_id: CommandId,
+        topic_id: TopicId,
+    },
+    #[serde(rename_all = "camelCase")]
+    TopicBriefUpdate {
+        command_id: CommandId,
+        topic_id: TopicId,
+        brief_md: String,
+        expected_brief_revision: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    TopicLinkProject {
+        command_id: CommandId,
+        topic_id: TopicId,
+        project_id: ProjectId,
+        #[serde(default)]
+        is_primary: bool,
+        #[serde(default)]
+        note: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    TopicUnlinkProject {
+        command_id: CommandId,
+        topic_id: TopicId,
+        project_id: ProjectId,
+    },
+    #[serde(rename_all = "camelCase")]
+    TopicMemoryUpsert {
+        command_id: CommandId,
+        topic_id: TopicId,
+        slug: String,
+        kind: TopicMemoryKind,
+        content: String,
+        author: TopicMemoryAuthor,
+        #[serde(default)]
+        locked: Option<bool>,
+        #[serde(default)]
+        expected_revision: Option<u64>,
+        #[serde(default)]
+        source_anchors: Vec<TopicMemorySourceAnchor>,
+        #[serde(default)]
+        event_date: Option<String>,
+        #[serde(default)]
+        review_after: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    TopicMemorySupersede {
+        command_id: CommandId,
+        topic_id: TopicId,
+        entry_id: TopicMemoryEntryId,
+        author: TopicMemoryAuthor,
+        expected_revision: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    TopicMemoryRestore {
+        command_id: CommandId,
+        topic_id: TopicId,
+        entry_id: TopicMemoryEntryId,
+        author: TopicMemoryAuthor,
+        expected_revision: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    TopicAttachThread {
+        command_id: CommandId,
+        topic_id: TopicId,
+        thread_id: ThreadId,
+    },
+    #[serde(rename_all = "camelCase")]
+    TopicDetachThread {
+        command_id: CommandId,
+        topic_id: TopicId,
+        thread_id: ThreadId,
+    },
 }
 
 impl OrchestrationCommand {
@@ -1220,7 +1598,18 @@ impl OrchestrationCommand {
             | Self::DelegatedTaskAcknowledgeCompletion { command_id, .. }
             | Self::CheckpointRollback { command_id, .. }
             | Self::ThreadGoalUpdate { command_id, .. }
-            | Self::ThreadCompact { command_id, .. } => command_id,
+            | Self::ThreadCompact { command_id, .. }
+            | Self::TopicCreate { command_id, .. }
+            | Self::TopicUpdate { command_id, .. }
+            | Self::TopicArchive { command_id, .. }
+            | Self::TopicBriefUpdate { command_id, .. }
+            | Self::TopicLinkProject { command_id, .. }
+            | Self::TopicUnlinkProject { command_id, .. }
+            | Self::TopicMemoryUpsert { command_id, .. }
+            | Self::TopicMemorySupersede { command_id, .. }
+            | Self::TopicMemoryRestore { command_id, .. }
+            | Self::TopicAttachThread { command_id, .. }
+            | Self::TopicDetachThread { command_id, .. } => command_id,
         }
     }
 
@@ -1266,6 +1655,17 @@ impl OrchestrationCommand {
             Self::CheckpointRollback { .. } => "checkpointRollback",
             Self::ThreadGoalUpdate { .. } => "threadGoalUpdate",
             Self::ThreadCompact { .. } => "threadCompact",
+            Self::TopicCreate { .. } => "topicCreate",
+            Self::TopicUpdate { .. } => "topicUpdate",
+            Self::TopicArchive { .. } => "topicArchive",
+            Self::TopicBriefUpdate { .. } => "topicBriefUpdate",
+            Self::TopicLinkProject { .. } => "topicLinkProject",
+            Self::TopicUnlinkProject { .. } => "topicUnlinkProject",
+            Self::TopicMemoryUpsert { .. } => "topicMemoryUpsert",
+            Self::TopicMemorySupersede { .. } => "topicMemorySupersede",
+            Self::TopicMemoryRestore { .. } => "topicMemoryRestore",
+            Self::TopicAttachThread { .. } => "topicAttachThread",
+            Self::TopicDetachThread { .. } => "topicDetachThread",
         }
     }
 }
@@ -1291,6 +1691,32 @@ pub enum OrchestrationEvent {
     RuntimeRequestUpdated { request: RuntimeRequest },
     #[serde(rename_all = "camelCase")]
     DelegatedTaskUpdated { task: DelegatedTaskRecord },
+    #[serde(rename_all = "camelCase")]
+    TopicCreated { topic: TopicShell },
+    #[serde(rename_all = "camelCase")]
+    TopicUpdated { topic: TopicShell },
+    #[serde(rename_all = "camelCase")]
+    TopicProjectLinked {
+        topic: TopicShell,
+        binding: TopicProjectBinding,
+    },
+    #[serde(rename_all = "camelCase")]
+    TopicProjectUnlinked {
+        topic: TopicShell,
+        project_id: ProjectId,
+    },
+    #[serde(rename_all = "camelCase")]
+    TopicMemoryChanged {
+        topic_id: TopicId,
+        topic_revision: u64,
+        entry: TopicMemoryEntry,
+        history: TopicMemoryHistoryRecord,
+    },
+    #[serde(rename_all = "camelCase")]
+    TopicThreadAttachmentChanged {
+        topic_id: TopicId,
+        thread: ThreadShell,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1388,6 +1814,8 @@ pub enum ShellStreamMessage {
         seq: u64,
         projects: Vec<ProjectShell>,
         threads: Vec<ThreadShell>,
+        #[serde(default)]
+        topics: Vec<TopicShell>,
     },
     #[serde(rename_all = "camelCase")]
     ProjectUpserted { seq: u64, project: ProjectShell },
@@ -1397,6 +1825,8 @@ pub enum ShellStreamMessage {
     ThreadUpserted { seq: u64, thread: ThreadShell },
     #[serde(rename_all = "camelCase")]
     ThreadRemoved { seq: u64, thread_id: ThreadId },
+    #[serde(rename_all = "camelCase")]
+    TopicUpserted { seq: u64, topic: TopicShell },
     #[serde(rename_all = "camelCase")]
     Synchronized { seq: u64 },
 }

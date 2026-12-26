@@ -10,6 +10,7 @@ fn make_project(id: &str, root: &str, ts: &str) -> ProjectShell {
         id: ProjectId::new(id),
         title: format!("Project {id}"),
         workspace_root: root.to_owned(),
+        project_kind: cgear_contracts::ProjectKind::User,
         default_model_selection: None,
         created_at: IsoDateTime::new(ts),
         updated_at: IsoDateTime::new(ts),
@@ -65,6 +66,9 @@ fn make_thread(id: &str, project_id: &str, title: &str, updated_at: &str) -> Thr
         limit_recovery: None,
         issues: Vec::new(),
         pull_requests: Vec::new(),
+        session_epoch: 1,
+        attached_topic_id: None,
+        context_policy: cgear_contracts::ThreadContextPolicy::Normal,
     }
 }
 

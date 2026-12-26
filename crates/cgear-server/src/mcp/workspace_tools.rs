@@ -223,6 +223,35 @@ impl OrchestratorMcpService {
         Ok(json!({ "projects": projects }))
     }
 
+    fn ensure_scratch_project_read_access(
+        &self,
+        conn: &rusqlite::Connection,
+        project: &cgear_contracts::ProjectShell,
+    ) -> Result<(), McpToolError> {
+        if project.project_kind != cgear_contracts::ProjectKind::TopicScratch {
+            return Ok(());
+        }
+        let allowed = ProjectionStore::get_topic_by_scratch_project_id(conn, &project.id)
+            .map_err(|e| McpToolError::internal(e.to_string()))?
+            .map(|topic| {
+                ProjectionStore::is_thread_member_of_topic(
+                    conn,
+                    &self.scope.parent_thread_id,
+                    &topic.id,
+                )
+                    .map_err(|e| McpToolError::internal(e.to_string()))
+            })
+            .transpose()?
+            .unwrap_or(false);
+        if !allowed {
+            return Err(McpToolError::forbidden(format!(
+                "Project `{}` is a private topic scratch workspace.",
+                project.id
+            )));
+        }
+        Ok(())
+    }
+
     pub(super) fn cgear_project_read(&self, args: &Value) -> Result<Value, McpToolError> {
         let project_id = ProjectId::new(required_str(args, &["projectId", "project_id"])?);
         let project = {
@@ -231,10 +260,14 @@ impl OrchestratorMcpService {
                 .db()
                 .lock()
                 .map_err(|_| McpToolError::internal("database lock poisoned"))?;
-            ProjectionStore::get_project_shell(db.connection(), &project_id)
+            let project = ProjectionStore::get_project_shell(db.connection(), &project_id)
                 .map_err(|e| McpToolError::internal(e.to_string()))?
-        }
-        .ok_or_else(|| McpToolError::not_found(format!("Project `{project_id}` not found.")))?;
+                .ok_or_else(|| {
+                    McpToolError::not_found(format!("Project `{project_id}` not found."))
+                })?;
+            self.ensure_scratch_project_read_access(db.connection(), &project)?;
+            project
+        };
         serde_json::to_value(&project).map_err(|e| McpToolError::internal(e.to_string()))
     }
 
@@ -435,6 +468,16 @@ impl OrchestratorMcpService {
     pub(super) async fn cgear_project_update(&self, args: &Value) -> Result<Value, McpToolError> {
         self.ensure_project_write_allowed()?;
         let project_id = ProjectId::new(required_str(args, &["projectId", "project_id"])?);
+        if let Some(existing) = self
+            .orchestrator
+            .get_project_shell(&project_id)
+            .map_err(|e| McpToolError::internal(e.to_string()))?
+            && existing.project_kind == cgear_contracts::ProjectKind::TopicScratch
+        {
+            return Err(McpToolError::forbidden(format!(
+                "Project `{project_id}` is a private topic scratch workspace and cannot be updated directly."
+            )));
+        }
         let title = optional_str(args, &["title"])?;
         let raw_model = args
             .as_object()
@@ -502,6 +545,11 @@ impl OrchestratorMcpService {
                 .ok_or_else(|| {
                     McpToolError::not_found(format!("Project `{project_id}` not found."))
                 })?;
+            if project.project_kind == cgear_contracts::ProjectKind::TopicScratch {
+                return Err(McpToolError::forbidden(format!(
+                    "Project `{project_id}` is a private topic scratch workspace and cannot be deleted directly."
+                )));
+            }
             let threads = ProjectionStore::list_threads(conn, false)
                 .map_err(|e| McpToolError::internal(e.to_string()))?;
             let count = threads
@@ -566,6 +614,11 @@ impl OrchestratorMcpService {
                 .ok_or_else(|| {
                     McpToolError::not_found(format!("Project `{project_id}` not found."))
                 })?;
+            if project.project_kind == cgear_contracts::ProjectKind::TopicScratch {
+                return Err(McpToolError::forbidden(format!(
+                    "Project `{project_id}` is a private topic scratch workspace and cannot be deleted directly."
+                )));
+            }
             let threads = ProjectionStore::list_threads(conn, false)
                 .map_err(|e| McpToolError::internal(e.to_string()))?;
             let worktrees: Vec<Value> = threads

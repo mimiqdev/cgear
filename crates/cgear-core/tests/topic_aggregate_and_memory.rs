@@ -1,0 +1,806 @@
+use std::time::Instant;
+
+use cgear_contracts::{
+    Actor, AggregateKind, CommandId, CommandReceiptStatus, CreationSource, DelegatedTaskId,
+    DelegatedTaskRecord, DelegatedTaskWorkState, DelegatedWakePolicy, InteractionMode, IsoDateTime,
+    ModelSelection, OrchestrationCommand, ProjectId, ProjectKind, ProviderDriverKind,
+    ProviderInstanceId, RunId, RunRecord, RunStatus, RuntimeMode, SessionId, ShellStreamMessage,
+    ThreadContextPolicy, ThreadId, ThreadLineage, ThreadShell, ThreadStatus, TopicId,
+    TopicMemoryAuthor, TopicMemoryHistoryAction, TopicMemoryKind, TopicMemoryStatus,
+    TopicProjectLinkInput, TopicStatus, TurnItem, TurnItemId,
+};
+use cgear_core::{
+    Database, Orchestrator, OrchestratorConfig, ProjectionStore, ProviderSessionRecord,
+    projection::INITIAL_THREAD_RUN_LIMIT,
+};
+
+fn test_model() -> ModelSelection {
+    ModelSelection {
+        instance_id: ProviderInstanceId::new("pi"),
+        model: "test-model".to_owned(),
+        options: Vec::new(),
+    }
+}
+
+struct TestTempDir(std::path::PathBuf);
+
+impl TestTempDir {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("cgear-topic-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn setup_orchestrator() -> (Orchestrator, TestTempDir) {
+    let tmp = TestTempDir::new();
+    let db = Database::open_in_memory().expect("in-memory db");
+    let orch = Orchestrator::new(db, OrchestratorConfig::default());
+    orch.set_topic_scratch_root(tmp.path().join("topic-scratch"));
+    (orch, tmp)
+}
+
+async fn create_user_project(orch: &Orchestrator, id: &str, title: &str, root: &str) -> ProjectId {
+    let project_id = ProjectId::new(id);
+    let receipt = orch
+        .dispatch(OrchestrationCommand::ProjectCreate {
+            command_id: CommandId::generate(),
+            project_id: project_id.clone(),
+            title: title.to_owned(),
+            workspace_root: root.to_owned(),
+            default_model_selection: None,
+        })
+        .await
+        .expect("dispatch project create");
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+    project_id
+}
+
+#[tokio::test]
+async fn topic_create_brief_and_memory_optimistic_locking_and_locked_guard() {
+    let (orch, tmp) = setup_orchestrator();
+    let user_proj = create_user_project(
+        &orch,
+        "proj_user_1",
+        "User Repo",
+        &tmp.path().join("repo-1").to_string_lossy(),
+    )
+    .await;
+
+    let mut shell_sub = orch.subscribe_shell(None).expect("subscribe shell");
+    let _initial_snap = shell_sub.recv().await.expect("initial snapshot");
+    let _initial_sync = shell_sub.recv().await.expect("initial sync");
+
+    let topic_id = TopicId::new("topic_alpha");
+    let lead_thread_id = ThreadId::new("thread_lead_alpha");
+    let scratch_project_id = ProjectId::new("proj_scratch_alpha");
+
+    let receipt = orch
+        .dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            slug: "alpha-launch".to_owned(),
+            title: "Alpha Launch".to_owned(),
+            brief_md: "# Initial Brief".to_owned(),
+            lead_thread_id: lead_thread_id.clone(),
+            scratch_project_id: scratch_project_id.clone(),
+            provider_instance_id: ProviderInstanceId::new("pi"),
+            model_selection: test_model(),
+            strict_enforcement: true,
+            worker_runtime_ceiling: Some(RuntimeMode::FullAccess),
+            max_auto_turns_per_human_turn: Some(12),
+            projects: vec![TopicProjectLinkInput {
+                project_id: user_proj.clone(),
+                is_primary: true,
+                note: "Primary repo".to_owned(),
+            }],
+        })
+        .await
+        .expect("dispatch topic create");
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+    assert_eq!(receipt.aggregate_kind, AggregateKind::Topic);
+
+    // Shell stream emits ThreadUpserted (lead) + TopicUpserted, NEVER ProjectUpserted for scratch.
+    let msg1 = shell_sub.recv().await.expect("msg1");
+    let msg2 = shell_sub.recv().await.expect("msg2");
+    assert!(matches!(msg1, ShellStreamMessage::ThreadUpserted { ref thread, .. } if thread.id == lead_thread_id));
+    assert!(matches!(msg2, ShellStreamMessage::TopicUpserted { ref topic, .. } if topic.id == topic_id));
+
+    // Dedicated scratch directory was created and Lead thread is permanently housed on it.
+    let scratch_proj = orch
+        .get_project_shell(&scratch_project_id)
+        .expect("get scratch")
+        .expect("scratch exists");
+    assert_eq!(scratch_proj.project_kind, ProjectKind::TopicScratch);
+    assert!(std::path::Path::new(&scratch_proj.workspace_root).is_dir());
+
+    let lead_thread = orch
+        .get_thread_shell(&lead_thread_id)
+        .expect("get lead")
+        .expect("lead exists");
+    assert_eq!(lead_thread.project_id, scratch_project_id);
+    assert_eq!(lead_thread.session_epoch, 1);
+
+    // Brief optimistic locking: stale revision rejected, matching revision accepted.
+    let stale_brief = orch
+        .dispatch(OrchestrationCommand::TopicBriefUpdate {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            brief_md: "stale".to_owned(),
+            expected_brief_revision: 99,
+        })
+        .await
+        .expect("dispatch stale brief");
+    assert_eq!(stale_brief.status, CommandReceiptStatus::Rejected);
+
+    let ok_brief = orch
+        .dispatch(OrchestrationCommand::TopicBriefUpdate {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            brief_md: "# Updated Brief v2".to_owned(),
+            expected_brief_revision: 1,
+        })
+        .await
+        .expect("dispatch brief v2");
+    assert_eq!(ok_brief.status, CommandReceiptStatus::Accepted);
+    let topic_after_brief = orch.get_topic_shell(&topic_id).unwrap().unwrap();
+    assert_eq!(topic_after_brief.brief_revision, 2);
+    assert_eq!(topic_after_brief.revision, 2);
+
+    // Lead CANNOT create a locked memory entry.
+    let lead_locked_create = orch
+        .dispatch(OrchestrationCommand::TopicMemoryUpsert {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            slug: "no-force-push".to_owned(),
+            kind: TopicMemoryKind::Constraint,
+            content: "Never force push main".to_owned(),
+            author: TopicMemoryAuthor::Lead,
+            locked: Some(true),
+            expected_revision: None,
+            source_anchors: Vec::new(),
+            event_date: None,
+            review_after: None,
+        })
+        .await
+        .expect("lead locked create");
+    assert_eq!(lead_locked_create.status, CommandReceiptStatus::Rejected);
+
+    // User creates a locked memory entry.
+    let user_locked_create = orch
+        .dispatch(OrchestrationCommand::TopicMemoryUpsert {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            slug: "no-force-push".to_owned(),
+            kind: TopicMemoryKind::Constraint,
+            content: "Never force push main".to_owned(),
+            author: TopicMemoryAuthor::User,
+            locked: Some(true),
+            expected_revision: None,
+            source_anchors: Vec::new(),
+            event_date: Some("2026-12-26".to_owned()),
+            review_after: None,
+        })
+        .await
+        .expect("user locked create");
+    assert_eq!(user_locked_create.status, CommandReceiptStatus::Accepted);
+
+    let detail = orch.get_topic_detail(&topic_id).unwrap().unwrap();
+    assert_eq!(detail.topic.revision, 3);
+    assert_eq!(detail.memory_entries.len(), 1);
+    let entry = &detail.memory_entries[0];
+    assert_eq!(entry.revision, 1);
+    assert!(entry.locked);
+
+    // Lead CANNOT update, supersede, or restore a locked entry.
+    let lead_update_locked = orch
+        .dispatch(OrchestrationCommand::TopicMemoryUpsert {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            slug: "no-force-push".to_owned(),
+            kind: TopicMemoryKind::Constraint,
+            content: "Bypassed".to_owned(),
+            author: TopicMemoryAuthor::Lead,
+            locked: None,
+            expected_revision: Some(1),
+            source_anchors: Vec::new(),
+            event_date: None,
+            review_after: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(lead_update_locked.status, CommandReceiptStatus::Rejected);
+
+    let lead_supersede_locked = orch
+        .dispatch(OrchestrationCommand::TopicMemorySupersede {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            entry_id: entry.id.clone(),
+            author: TopicMemoryAuthor::Lead,
+            expected_revision: 1,
+        })
+        .await
+        .unwrap();
+    assert_eq!(lead_supersede_locked.status, CommandReceiptStatus::Rejected);
+
+    // Stale expected_revision is rejected even for User.
+    let stale_mem = orch
+        .dispatch(OrchestrationCommand::TopicMemoryUpsert {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            slug: "no-force-push".to_owned(),
+            kind: TopicMemoryKind::Constraint,
+            content: "Stale update".to_owned(),
+            author: TopicMemoryAuthor::User,
+            locked: Some(true),
+            expected_revision: Some(99),
+            source_anchors: Vec::new(),
+            event_date: None,
+            review_after: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(stale_mem.status, CommandReceiptStatus::Rejected);
+
+    // User updates, supersedes, and restores with matching revision; full history snapshots recorded.
+    let u1 = orch
+        .dispatch(OrchestrationCommand::TopicMemoryUpsert {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            slug: "no-force-push".to_owned(),
+            kind: TopicMemoryKind::Constraint,
+            content: "Never force push main or release/*".to_owned(),
+            author: TopicMemoryAuthor::User,
+            locked: Some(true),
+            expected_revision: Some(1),
+            source_anchors: Vec::new(),
+            event_date: None,
+            review_after: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(u1.status, CommandReceiptStatus::Accepted);
+
+    let s1 = orch
+        .dispatch(OrchestrationCommand::TopicMemorySupersede {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            entry_id: entry.id.clone(),
+            author: TopicMemoryAuthor::User,
+            expected_revision: 2,
+        })
+        .await
+        .unwrap();
+    assert_eq!(s1.status, CommandReceiptStatus::Accepted);
+
+    // Lead still cannot restore a locked superseded entry.
+    let lead_restore_locked = orch
+        .dispatch(OrchestrationCommand::TopicMemoryRestore {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            entry_id: entry.id.clone(),
+            author: TopicMemoryAuthor::Lead,
+            expected_revision: 3,
+        })
+        .await
+        .unwrap();
+    assert_eq!(lead_restore_locked.status, CommandReceiptStatus::Rejected);
+
+    let r1 = orch
+        .dispatch(OrchestrationCommand::TopicMemoryRestore {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            entry_id: entry.id.clone(),
+            author: TopicMemoryAuthor::User,
+            expected_revision: 3,
+        })
+        .await
+        .unwrap();
+    assert_eq!(r1.status, CommandReceiptStatus::Accepted);
+
+    let history = orch.list_topic_memory_history(&entry.id).unwrap();
+    assert_eq!(history.len(), 4);
+    assert_eq!(history[0].action, TopicMemoryHistoryAction::Create);
+    assert_eq!(history[1].action, TopicMemoryHistoryAction::Update);
+    assert_eq!(history[2].action, TopicMemoryHistoryAction::Supersede);
+    assert_eq!(history[2].snapshot.status, TopicMemoryStatus::Superseded);
+    assert_eq!(history[3].action, TopicMemoryHistoryAction::Restore);
+    assert_eq!(history[3].snapshot.status, TopicMemoryStatus::Active);
+    // Monotonic topic_revision in history
+    assert!(history.windows(2).all(|w| w[0].topic_revision < w[1].topic_revision));
+}
+
+#[tokio::test]
+async fn topic_scratch_isolation_delete_guards_and_sqlite_triggers() {
+    let (orch, tmp) = setup_orchestrator();
+    let user_proj = create_user_project(
+        &orch,
+        "proj_user_guard",
+        "Guarded Repo",
+        &tmp.path().join("repo-guard").to_string_lossy(),
+    )
+    .await;
+
+    let topic_id = TopicId::new("topic_guard");
+    let lead_thread_id = ThreadId::new("thread_lead_guard");
+    let scratch_project_id = ProjectId::new("proj_scratch_guard");
+
+    let create = orch
+        .dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            slug: "guard-topic".to_owned(),
+            title: "Guard Topic".to_owned(),
+            brief_md: String::new(),
+            lead_thread_id: lead_thread_id.clone(),
+            scratch_project_id: scratch_project_id.clone(),
+            provider_instance_id: ProviderInstanceId::new("pi"),
+            model_selection: test_model(),
+            strict_enforcement: false,
+            worker_runtime_ceiling: None,
+            max_auto_turns_per_human_turn: None,
+            projects: vec![TopicProjectLinkInput {
+                project_id: user_proj.clone(),
+                is_primary: true,
+                note: String::new(),
+            }],
+        })
+        .await
+        .unwrap();
+    assert_eq!(create.status, CommandReceiptStatus::Accepted);
+
+    // 1. Project enumeration hides topic_scratch.
+    let listed = {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::list_projects(db.connection(), true).unwrap()
+    };
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, user_proj);
+
+    // 2. Direct delete of scratch project is rejected.
+    let del_scratch = orch
+        .dispatch(OrchestrationCommand::ProjectDelete {
+            command_id: CommandId::generate(),
+            project_id: scratch_project_id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(del_scratch.status, CommandReceiptStatus::Rejected);
+
+    // 3. Direct delete of lead thread is rejected.
+    let del_lead = orch
+        .dispatch(OrchestrationCommand::ThreadDelete {
+            command_id: CommandId::generate(),
+            thread_id: lead_thread_id.clone(),
+            only_if_unused: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(del_lead.status, CommandReceiptStatus::Rejected);
+
+    // 4. Direct delete of bound user project is rejected, listing the bound topic.
+    let del_bound = orch
+        .dispatch(OrchestrationCommand::ProjectDelete {
+            command_id: CommandId::generate(),
+            project_id: user_proj.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(del_bound.status, CommandReceiptStatus::Rejected);
+    assert!(del_bound.error.as_deref().unwrap_or("").contains("Guard Topic"));
+
+    // 5. Linking scratch project as a normal topic project is rejected.
+    let link_scratch = orch
+        .dispatch(OrchestrationCommand::TopicLinkProject {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            project_id: scratch_project_id.clone(),
+            is_primary: false,
+            note: String::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(link_scratch.status, CommandReceiptStatus::Rejected);
+
+    // 6. Attaching lead thread to a topic is rejected.
+    let attach_lead = orch
+        .dispatch(OrchestrationCommand::TopicAttachThread {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            thread_id: lead_thread_id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(attach_lead.status, CommandReceiptStatus::Rejected);
+
+    // 7. SQLite triggers enforce DB-level invariants directly.
+    {
+        let db = orch.db().lock().unwrap();
+        let conn = db.connection();
+        let fk_violations: Vec<String> = conn
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(fk_violations.is_empty());
+
+        let del_active_topic = conn.execute("DELETE FROM topics WHERE id = ?1", [topic_id.as_str()]);
+        assert!(del_active_topic.is_err());
+
+        let attach_lead_sql = conn.execute(
+            "UPDATE threads SET attached_topic_id = ?1 WHERE id = ?2",
+            rusqlite::params![topic_id.as_str(), lead_thread_id.as_str()],
+        );
+        assert!(attach_lead_sql.is_err());
+
+        let bind_scratch_sql = conn.execute(
+            "INSERT INTO topic_projects (topic_id, project_id, is_primary, note, added_at) VALUES (?1, ?2, 0, '', '2026-12-26T00:00:00Z')",
+            rusqlite::params![topic_id.as_str(), scratch_project_id.as_str()],
+        );
+        assert!(bind_scratch_sql.is_err());
+    }
+
+    // 8. After unlinking user project, ProjectDelete succeeds.
+    let unlink = orch
+        .dispatch(OrchestrationCommand::TopicUnlinkProject {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            project_id: user_proj.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(unlink.status, CommandReceiptStatus::Accepted);
+
+    let del_after_unlink = orch
+        .dispatch(OrchestrationCommand::ProjectDelete {
+            command_id: CommandId::generate(),
+            project_id: user_proj.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(del_after_unlink.status, CommandReceiptStatus::Accepted);
+
+    // 9. TopicArchive sets status = archived.
+    let archive = orch
+        .dispatch(OrchestrationCommand::TopicArchive {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(archive.status, CommandReceiptStatus::Accepted);
+    let archived = orch.get_topic_shell(&topic_id).unwrap().unwrap();
+    assert_eq!(archived.status, TopicStatus::Archived);
+    assert!(archived.archived_at.is_some());
+}
+
+#[tokio::test]
+async fn topic_unlink_blocks_active_worker_and_ten_thousand_turn_hot_path_is_bounded() {
+    let (orch, tmp) = setup_orchestrator();
+    let user_proj = create_user_project(
+        &orch,
+        "proj_perf",
+        "Perf Repo",
+        &tmp.path().join("repo-perf").to_string_lossy(),
+    )
+    .await;
+
+    let topic_id = TopicId::new("topic_perf");
+    let lead_thread_id = ThreadId::new("thread_lead_perf");
+    let scratch_project_id = ProjectId::new("proj_scratch_perf");
+
+    let create = orch
+        .dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            slug: "perf-topic".to_owned(),
+            title: "Perf Topic".to_owned(),
+            brief_md: String::new(),
+            lead_thread_id: lead_thread_id.clone(),
+            scratch_project_id: scratch_project_id.clone(),
+            provider_instance_id: ProviderInstanceId::new("pi"),
+            model_selection: test_model(),
+            strict_enforcement: false,
+            worker_runtime_ceiling: None,
+            max_auto_turns_per_human_turn: None,
+            projects: vec![TopicProjectLinkInput {
+                project_id: user_proj.clone(),
+                is_primary: true,
+                note: String::new(),
+            }],
+        })
+        .await
+        .unwrap();
+    assert_eq!(create.status, CommandReceiptStatus::Accepted);
+
+    // Seed an active Worker delegated from Lead into user_proj.
+    let worker_thread_id = ThreadId::new("thread_worker_active");
+    let parent_run_id = RunId::new("run_lead_parent_1");
+    let task_id = DelegatedTaskId::new("task_worker_1");
+    let now = IsoDateTime::now();
+    {
+        let mut db = orch.db().lock().unwrap();
+        db.transaction(|tx| -> anyhow::Result<()> {
+            ProjectionStore::upsert_run(
+                tx,
+                &RunRecord {
+                    id: parent_run_id.clone(),
+                    thread_id: lead_thread_id.clone(),
+                    ordinal: 1,
+                    status: RunStatus::Completed,
+                    provider_instance_id: ProviderInstanceId::new("pi"),
+                    model_selection: test_model(),
+                    runtime_mode: RuntimeMode::ApprovalRequired,
+                    interaction_mode: InteractionMode::Default,
+                    created_by: Actor::User,
+                    creation_source: CreationSource::Client,
+                    parent_run_id: None,
+                    delegated_task_id: None,
+                    requested_at: now.clone(),
+                    started_at: Some(now.clone()),
+                    completed_at: Some(now.clone()),
+                    error: None,
+                    attachments: Vec::new(),
+                    usage: None,
+                    queue_order: None,
+                    follows_thread_selection: false,
+                    fresh_context: false,
+                    output_schema: None,
+                    structured_output: None,
+                    delegation_grant: None,
+                },
+            )?;
+            ProjectionStore::upsert_thread(
+                tx,
+                &ThreadShell {
+                    id: worker_thread_id.clone(),
+                    project_id: user_proj.clone(),
+                    title: "Active Worker".to_owned(),
+                    created_by: Actor::Agent,
+                    creation_source: CreationSource::Mcp,
+                    provider_instance_id: ProviderInstanceId::new("pi"),
+                    model_selection: test_model(),
+                    runtime_mode: RuntimeMode::FullAccess,
+                    interaction_mode: InteractionMode::Default,
+                    lineage: ThreadLineage {
+                        parent_thread_id: Some(lead_thread_id.clone()),
+                        relationship_to_parent: Some(cgear_contracts::ThreadRelationship::Subagent),
+                        root_thread_id: lead_thread_id.clone(),
+                        side_chat_context_thread_id: None,
+                    },
+                    forked_from_thread_id: None,
+                    forked_from_run_id: None,
+                    status: ThreadStatus::Running,
+                    active_run_id: None,
+                    latest_run_id: None,
+                    active_provider_thread_id: None,
+                    pending_request_count: 0,
+                    item_count: 0,
+                    last_error: None,
+                    latest_message_preview: None,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                    archived_at: None,
+                    pinned_at: None,
+                    settled_override: None,
+                    settled_at: None,
+                    unsettled_at: None,
+                    snoozed_until: None,
+                    last_visited_at: None,
+                    unread_override: false,
+                    tags: Vec::new(),
+                    group: None,
+                    workspace: None,
+                    link_origin: None,
+                    handoff: None,
+                    goal: None,
+                    side_chat: false,
+                    queue_held: false,
+                    limit_recovery: None,
+                    issues: Vec::new(),
+                    pull_requests: Vec::new(),
+                    session_epoch: 1,
+                    attached_topic_id: None,
+                    context_policy: ThreadContextPolicy::Normal,
+                },
+            )?;
+            ProjectionStore::upsert_delegated_task(
+                tx,
+                &DelegatedTaskRecord {
+                    task_id: task_id.clone(),
+                    parent_thread_id: lead_thread_id.clone(),
+                    parent_run_id: parent_run_id.clone(),
+                    child_thread_id: worker_thread_id.clone(),
+                    child_run_id: None,
+                    title: "Worker Task".to_owned(),
+                    role: None,
+                    model_selection: test_model(),
+                    runtime_mode: RuntimeMode::FullAccess,
+                    interaction_mode: InteractionMode::Default,
+                    work_state: DelegatedTaskWorkState::Working,
+                    status: RunStatus::Running,
+                    summary: None,
+                    has_pending_question: false,
+                    has_pending_approval: false,
+                    client_request_id: None,
+                    wake_policy: DelegatedWakePolicy::OnComplete,
+                    observed_by_parent_run_id: None,
+                    notification_disposed_at: None,
+                    completion_delivery: None,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                    completed_at: None,
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    // Unlink MUST be rejected while Worker is active.
+    let blocked_unlink = orch
+        .dispatch(OrchestrationCommand::TopicUnlinkProject {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            project_id: user_proj.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(blocked_unlink.status, CommandReceiptStatus::Rejected);
+
+    // Mark worker completed & idle, then unlink succeeds.
+    {
+        let mut db = orch.db().lock().unwrap();
+        db.transaction(|tx| -> anyhow::Result<()> {
+            tx.execute(
+                "UPDATE delegated_tasks SET status = 'completed', work_state = 'completed' WHERE task_id = ?1",
+                [task_id.as_str()],
+            )?;
+            tx.execute(
+                "UPDATE threads SET status = 'idle' WHERE id = ?1",
+                [worker_thread_id.as_str()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+    let ok_unlink = orch
+        .dispatch(OrchestrationCommand::TopicUnlinkProject {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            project_id: user_proj.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(ok_unlink.status, CommandReceiptStatus::Accepted);
+
+    // Session epoch isolation: epoch-1 session is hidden once threads.session_epoch advances to 2.
+    {
+        let mut db = orch.db().lock().unwrap();
+        db.transaction(|tx| -> anyhow::Result<()> {
+            ProjectionStore::upsert_provider_session(
+                tx,
+                &ProviderSessionRecord {
+                    session_id: SessionId::new("sess_epoch_1"),
+                    thread_id: lead_thread_id.clone(),
+                    session_epoch: 1,
+                    provider_instance_id: ProviderInstanceId::new("pi"),
+                    driver: ProviderDriverKind::Pi,
+                    native_thread_id: Some("native_1".to_owned()),
+                    status: "stopped".to_owned(),
+                    runtime_mode: RuntimeMode::ApprovalRequired,
+                    interaction_mode: InteractionMode::Default,
+                    model_selection: Some(test_model()),
+                    cwd: None,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                    closed_at: Some(now.clone()),
+                },
+            )?;
+            assert!(
+                ProjectionStore::get_latest_provider_session(tx, &lead_thread_id)?
+                    .is_some_and(|s| s.session_epoch == 1)
+            );
+            tx.execute(
+                "UPDATE threads SET session_epoch = 2 WHERE id = ?1",
+                [lead_thread_id.as_str()],
+            )?;
+            assert!(ProjectionStore::get_latest_provider_session(tx, &lead_thread_id)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    // 10,000-turn Topic bounded hot-path benchmark.
+    {
+        let mut db = orch.db().lock().unwrap();
+        let model_json = serde_json::to_string(&test_model()).unwrap();
+        db.transaction(|tx| -> anyhow::Result<()> {
+            let mut run_stmt = tx.prepare(
+                "INSERT INTO runs (
+                    id, thread_id, ordinal, status, provider_instance_id, model_selection_json,
+                    runtime_mode, interaction_mode, created_by, creation_source,
+                    requested_at, started_at, completed_at, follows_thread_selection, fresh_context
+                 ) VALUES (?1, ?2, ?3, 'completed', 'pi', ?4, 'approval-required', 'default', 'user', 'client', ?5, ?5, ?5, 0, 0)",
+            )?;
+            let mut item_stmt = tx.prepare(
+                "INSERT INTO turn_items (id, thread_id, run_id, ordinal, item_type, payload_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 'user_message', ?5, ?6, ?6)",
+            )?;
+            for i in 2..=10_001i64 {
+                let rid = format!("run_bulk_{i}");
+                let iid = format!("item_bulk_{i}");
+                run_stmt.execute(rusqlite::params![
+                    rid,
+                    lead_thread_id.as_str(),
+                    i,
+                    model_json,
+                    now.as_str(),
+                ])?;
+                let payload = serde_json::to_string(&TurnItem::UserMessage {
+                    id: TurnItemId::new(&iid),
+                    thread_id: lead_thread_id.clone(),
+                    run_id: Some(RunId::new(&rid)),
+                    created_by: Actor::User,
+                    creation_source: CreationSource::Client,
+                    sender_thread_id: None,
+                    notification: None,
+                    text: format!("Turn {i}"),
+                    attachments: Vec::new(),
+                    created_at: now.clone(),
+                })?;
+                item_stmt.execute(rusqlite::params![
+                    iid,
+                    lead_thread_id.as_str(),
+                    rid,
+                    i,
+                    payload,
+                    now.as_str(),
+                ])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    let t0 = Instant::now();
+    let (detail, has_prior, has_imports) = {
+        let db = orch.db().lock().unwrap();
+        let conn = db.connection();
+        let detail = ProjectionStore::get_thread_detail(conn, &lead_thread_id)
+            .unwrap()
+            .unwrap();
+        let has_prior = ProjectionStore::has_prior_completed_started_run(
+            conn,
+            &lead_thread_id,
+            &RunId::new("run_new"),
+        )
+        .unwrap();
+        let has_imports =
+            ProjectionStore::has_pending_import_items(conn, &lead_thread_id).unwrap();
+        (detail, has_prior, has_imports)
+    };
+    let elapsed = t0.elapsed();
+
+    assert_eq!(detail.runs.len(), INITIAL_THREAD_RUN_LIMIT);
+    assert_eq!(detail.runs.last().unwrap().ordinal, 10_001);
+    assert!(!has_prior);
+    assert!(!has_imports);
+    assert!(
+        elapsed.as_millis() < 250,
+        "10,000-turn hot-path read should stay bounded, took {:?}",
+        elapsed
+    );
+}

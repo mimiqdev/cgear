@@ -903,6 +903,63 @@ async fn get_projects(
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListTopicsQuery {
+    #[serde(default)]
+    include_archived: bool,
+}
+
+async fn get_topics(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ListTopicsQuery>,
+) -> ApiResult<Vec<cgear_contracts::TopicShell>> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let topics = state
+        .orchestrator
+        .list_topics(query.include_archived)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    Ok(Json(topics))
+}
+
+async fn get_topic_detail(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(topic_id): Path<String>,
+) -> ApiResult<cgear_contracts::TopicDetail> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let tid = cgear_contracts::TopicId::new(topic_id);
+    let detail = state
+        .orchestrator
+        .get_topic_detail(&tid)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .ok_or_else(|| ApiError::not_found(format!("Topic {tid} not found.")))?;
+    Ok(Json(detail))
+}
+
+async fn get_topic_memory_history(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((topic_id, entry_id)): Path<(String, String)>,
+) -> ApiResult<Vec<cgear_contracts::TopicMemoryHistoryRecord>> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let tid = cgear_contracts::TopicId::new(topic_id);
+    let eid = cgear_contracts::TopicMemoryEntryId::new(entry_id);
+    let db = state.db();
+    let entry = ProjectionStore::get_topic_memory_entry(db.connection(), &eid)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .ok_or_else(|| ApiError::not_found(format!("Memory entry {eid} not found.")))?;
+    if entry.topic_id != tid {
+        return Err(ApiError::not_found(format!(
+            "Memory entry {eid} not found in topic {tid}."
+        )));
+    }
+    let history = ProjectionStore::list_topic_memory_history(db.connection(), &eid)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    Ok(Json(history))
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct CompactThreadRequest {
     summary: Option<String>,
 }
@@ -2079,6 +2136,12 @@ fn build_inner_router(state: AppState) -> Router {
         )
         .route("/api/attachments/{id}", get(get_attachment))
         .route("/api/projects", get(get_projects))
+        .route("/api/topics", get(get_topics))
+        .route("/api/topics/{topic_id}", get(get_topic_detail))
+        .route(
+            "/api/topics/{topic_id}/memory/{entry_id}/history",
+            get(get_topic_memory_history),
+        )
         .route(
             "/api/projects/scratch",
             post(workspace_api::post_scratch_project),
