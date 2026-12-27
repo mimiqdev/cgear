@@ -85,7 +85,7 @@ fn resolve_target_projects(
         if project.project_kind == cgear_contracts::ProjectKind::TopicScratch {
             return Err(ApiError::new(
                 axum::http::StatusCode::FORBIDDEN,
-                "forbidden",
+                "topic_scratch_private",
                 "Topic scratch projects cannot be queried via inbox endpoints.",
                 false,
             ));

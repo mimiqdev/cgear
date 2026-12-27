@@ -260,7 +260,7 @@ pub(crate) fn resolve_thread_workspace_root(
     if project.project_kind == cgear_contracts::ProjectKind::TopicScratch {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "forbidden",
+            "topic_scratch_private",
             "Topic scratch workspace is private and not exposed via thread file endpoints.",
             false,
         ));
@@ -820,7 +820,7 @@ fn require_user_project(
     if project.project_kind == cgear_contracts::ProjectKind::TopicScratch {
         return Err(ApiError::new(
             axum::http::StatusCode::FORBIDDEN,
-            "forbidden",
+            "topic_scratch_private",
             "Topic scratch projects cannot be accessed directly via project endpoints.",
             false,
         ));
@@ -2357,7 +2357,7 @@ fn terminal_location(
     if project.project_kind == cgear_contracts::ProjectKind::TopicScratch {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "forbidden",
+            "topic_scratch_private",
             "Topic scratch workspace is private and cannot be opened in a terminal.",
             false,
         ));
