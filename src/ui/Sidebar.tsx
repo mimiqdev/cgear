@@ -4053,6 +4053,22 @@ export function Sidebar(props: SidebarProps) {
         registry={props.registry}
         open={newTopicDialogOpen()}
         environmentId={props.registry.activeEnvironmentId()}
+        initialProject={(() => {
+          const scoped = scopedProjectTarget();
+          if (scoped !== null) return scoped;
+          const activeEnv = props.registry.activeEnvironmentId();
+          const activeProj = props.registry.activeProjectId();
+          if (activeEnv !== null && activeProj !== null) {
+            const match = props.registry
+              .getStore(activeEnv)
+              ?.projects()
+              .find((p) => p.id === activeProj && p.projectKind !== "topic_scratch");
+            if (match !== undefined) {
+              return { environmentId: activeEnv, projectId: activeProj };
+            }
+          }
+          return null;
+        })()}
         onClose={() => newTopicDialogOpen.set(false)}
         onCreated={() => {
           props.onOpenPage?.("chat");

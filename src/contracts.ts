@@ -1272,6 +1272,14 @@ export interface TopicDetail {
   memoryEntries: TopicMemoryEntry[];
 }
 
+export type TopicStarterSuggestionsSource = "generated" | "fallback";
+
+export interface TopicStarterSuggestionsResponse {
+  orientation: string;
+  suggestions: string[];
+  source: TopicStarterSuggestionsSource;
+}
+
 export interface TopicProjectLinkInput {
   projectId: ProjectId;
   isPrimary?: boolean;

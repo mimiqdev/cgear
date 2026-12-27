@@ -17,21 +17,29 @@ import {
 
 import type {
   EnvironmentId,
+  ModelSelection,
   ProjectId,
   RuntimeMode,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import {
+  decodeModelValue,
   describeError,
   dispatchChecked,
+  encodeModelValue,
   environmentById,
 } from "./logic";
 import { CompactSelect, UiErrorBanner } from "./primitives";
 import {
   allowedWorkerCeilingModes,
+  formatEnvironmentChoiceLabel,
   formatRuntimeCeilingLabel,
+  listEligibleLeadModelOptions,
+  loadLastUsedLeadModel,
   narrowRuntimeModeToCeiling,
-  selectLeadProviderAndModel,
+  reconcileLeadModelSelection,
+  resolveDefaultLeadEnvironmentId,
+  saveLastUsedLeadModel,
   slugifyTopicInput,
   visibleUserProjects,
 } from "./topicUiLogic";
@@ -40,6 +48,7 @@ export interface NewTopicDialogProps {
   registry: ClientRegistry;
   open: boolean;
   environmentId: EnvironmentId | null;
+  initialProject?: { environmentId: EnvironmentId; projectId: ProjectId } | null;
   onClose: () => void;
   onCreated?: (input: { environmentId: EnvironmentId; topicId: string; leadThreadId: string }) => void;
 }
@@ -55,6 +64,8 @@ function generateClientId(prefix: string): string {
 export function NewTopicDialog(props: NewTopicDialogProps) {
   const title = signal("");
   const briefMd = signal("");
+  const leadEnvId = signal<EnvironmentId | null>(null);
+  const leadModelSelection = signal<ModelSelection | null>(null);
   const selectedProjects = signal<Array<{ projectId: ProjectId; isPrimary: boolean; note: string }>>(
     [],
   );
@@ -63,9 +74,20 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
   const busy = signal(false);
   const error = signal<string | null>(null);
 
-  const envId = computed<EnvironmentId | null>(
-    () => props.environmentId ?? props.registry.activeEnvironmentId(),
-  );
+  const environments = computed(() => props.registry.environments());
+
+  const envId = computed<EnvironmentId | null>(() => {
+    const chosen = leadEnvId();
+    const list = environments();
+    if (chosen !== null && list.some((entry) => entry.environmentId === chosen)) {
+      return chosen;
+    }
+    return resolveDefaultLeadEnvironmentId({
+      environments: list,
+      primaryProjectEnvironmentId: props.initialProject?.environmentId ?? null,
+      activeEnvironmentId: props.environmentId ?? props.registry.activeEnvironmentId(),
+    });
+  });
 
   const store = computed(() => {
     const id = envId();
@@ -73,7 +95,7 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
   });
 
   const sessionCeiling = computed<RuntimeMode>(
-    () => environmentById(props.registry.environments(), envId())?.maxRuntimeMode ?? "full-access",
+    () => environmentById(environments(), envId())?.maxRuntimeMode ?? "full-access",
   );
 
   const allowedCeilings = computed<RuntimeMode[]>(() =>
@@ -88,18 +110,142 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
     visibleUserProjects(store()?.projects() ?? []),
   );
 
+  const primaryProjectModel = computed<ModelSelection | null>(() => {
+    const primary = selectedProjects().find((entry) => entry.isPrimary) ?? selectedProjects()[0];
+    if (!primary) return null;
+    const match = userProjects().find((p) => p.id === primary.projectId);
+    return match?.defaultModelSelection ?? null;
+  });
+
+  const leadModelOptions = computed(() => {
+    const targetStore = store();
+    if (!targetStore) return [];
+    return listEligibleLeadModelOptions(
+      targetStore.providers(),
+      targetStore.modelsByProvider(),
+      strictEnforcement(),
+    );
+  });
+
+  const resolveLeadSelection = (
+    targetEnvId: EnvironmentId | null,
+    current: ModelSelection | null,
+    strict: boolean,
+  ) => {
+    const targetStore = targetEnvId ? props.registry.getStore(targetEnvId) : null;
+    if (!targetStore) {
+      return { ok: false as const, error: "Connect to an environment before creating a Topic." };
+    }
+    const recentModels = targetEnvId ? props.registry.getRecentModels(targetEnvId) : [];
+    const lastUsedLeadModel = loadLastUsedLeadModel(targetEnvId);
+    const preferredModel = untracked(primaryProjectModel);
+    return reconcileLeadModelSelection(
+      current,
+      targetStore.providers(),
+      targetStore.modelsByProvider(),
+      strict,
+      {
+        preferredModel,
+        lastUsedLeadModel,
+        recentModels,
+      },
+    );
+  };
+
+  const effectiveLeadSelection = computed(() => {
+    const targetEnvId = envId();
+    const targetStore = store();
+    if (!targetEnvId || !targetStore) {
+      return { ok: false as const, error: "Connect to an environment before creating a Topic." };
+    }
+    return reconcileLeadModelSelection(
+      leadModelSelection(),
+      targetStore.providers(),
+      targetStore.modelsByProvider(),
+      strictEnforcement(),
+      {
+        preferredModel: primaryProjectModel(),
+        lastUsedLeadModel: loadLastUsedLeadModel(targetEnvId),
+        recentModels: props.registry.getRecentModels(targetEnvId),
+      },
+    );
+  });
+
+  const effectiveLeadModelValue = computed<string | null>(() => {
+    const resolved = effectiveLeadSelection();
+    if (!resolved.ok) return null;
+    return encodeModelValue(resolved.providerInstanceId, resolved.modelSelection.model);
+  });
+
+  const envSelectItems = computed(() =>
+    environments().map((env) => ({
+      value: env.environmentId,
+      title: formatEnvironmentChoiceLabel(env),
+    })),
+  );
+
+  const handleSelectLeadEnv = (nextEnvId: EnvironmentId) => {
+    if (nextEnvId === envId()) return;
+    leadEnvId.set(nextEnvId);
+    const nextStore = props.registry.getStore(nextEnvId);
+    const nextProjects = visibleUserProjects(nextStore?.projects() ?? []);
+    const nextProjectIds = new Set(nextProjects.map((p) => p.id));
+    const retained = selectedProjects().filter((entry) => nextProjectIds.has(entry.projectId));
+    if (retained.length === 1 && !retained[0]!.isPrimary) {
+      retained[0] = { ...retained[0]!, isPrimary: true };
+    }
+    selectedProjects.set(retained);
+
+    const nextSelection = resolveLeadSelection(nextEnvId, leadModelSelection(), strictEnforcement());
+    leadModelSelection.set(nextSelection.ok ? nextSelection.modelSelection : null);
+    workerCeiling.set(
+      narrowRuntimeModeToCeiling(
+        workerCeiling(),
+        environmentById(environments(), nextEnvId)?.maxRuntimeMode ?? "full-access",
+      ),
+    );
+    error.set(null);
+  };
+
   let wasOpen = false;
   effect(() => {
     const isOpen = props.open;
     if (isOpen && !wasOpen) {
       title.set("");
       briefMd.set("");
-      const firstProject = untracked(userProjects)[0]?.id ?? "";
-      selectedProjects.set(
-        firstProject ? [{ projectId: firstProject as ProjectId, isPrimary: true, note: "" }] : [],
-      );
+      const list = untracked(environments);
+      const initialProject = untracked(() => props.initialProject ?? null);
+      const activeEnv = untracked(() => props.environmentId ?? props.registry.activeEnvironmentId());
+      const defaultEnvId = resolveDefaultLeadEnvironmentId({
+        environments: list,
+        primaryProjectEnvironmentId: initialProject?.environmentId ?? null,
+        activeEnvironmentId: activeEnv,
+      });
+      leadEnvId.set(defaultEnvId);
+
+      const defaultStore = defaultEnvId ? props.registry.getStore(defaultEnvId) : null;
+      const available = visibleUserProjects(defaultStore?.projects() ?? []);
+      const matchInitial =
+        initialProject !== null &&
+        initialProject.environmentId === defaultEnvId &&
+        available.some((p) => p.id === initialProject.projectId);
+      if (matchInitial) {
+        selectedProjects.set([
+          { projectId: initialProject!.projectId, isPrimary: true, note: "" },
+        ]);
+      } else {
+        const firstProject = available[0]?.id ?? "";
+        selectedProjects.set(
+          firstProject ? [{ projectId: firstProject as ProjectId, isPrimary: true, note: "" }] : [],
+        );
+      }
+
       strictEnforcement.set(false);
-      workerCeiling.set(narrowRuntimeModeToCeiling("full-access", untracked(sessionCeiling)));
+      const defaultCeiling =
+        environmentById(list, defaultEnvId)?.maxRuntimeMode ?? "full-access";
+      workerCeiling.set(narrowRuntimeModeToCeiling("full-access", defaultCeiling));
+      const initialSelection = resolveLeadSelection(defaultEnvId, null, false);
+      leadModelSelection.set(initialSelection.ok ? initialSelection.modelSelection : null);
       error.set(null);
       busy.set(false);
     }
@@ -119,11 +265,7 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
       return;
     }
 
-    const selection = selectLeadProviderAndModel(
-      targetStore.providers(),
-      targetStore.modelsByProvider(),
-      strictEnforcement(),
-    );
+    const selection = effectiveLeadSelection();
     if (!selection.ok) {
       error.set(selection.error);
       return;
@@ -135,11 +277,14 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
       const topicId = generateClientId("topic");
       const leadThreadId = generateClientId("thread");
       const scratchProjectId = generateClientId("proj");
-      const projectsPayload = selectedProjects().map((p) => ({
-        projectId: p.projectId,
-        isPrimary: p.isPrimary,
-        note: p.note.trim(),
-      }));
+      const validIds = new Set(userProjects().map((p) => p.id));
+      const projectsPayload = selectedProjects()
+        .filter((p) => validIds.has(p.projectId))
+        .map((p) => ({
+          projectId: p.projectId,
+          isPrimary: p.isPrimary,
+          note: p.note.trim(),
+        }));
       await dispatchChecked(props.registry, targetEnvId, {
         type: "topicCreate",
         topicId,
@@ -155,6 +300,7 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
         maxAutoTurnsPerHumanTurn: 15,
         projects: projectsPayload,
       });
+      saveLastUsedLeadModel(targetEnvId, selection.modelSelection);
       props.registry.selectEnvironmentProjectThread(
         targetEnvId,
         scratchProjectId,
@@ -183,7 +329,7 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
           <DialogDescription text="Create a persistent Topic with a read-only Lead Coordinator, shared Brief, and versioned Memory." />
         </DialogHeader>
 
-        <Scroll style={{ maxHeight: 280 }} contentClass="flex flex-col gap-4 pr-1">
+        <Scroll style={{ maxHeight: 360 }} contentClass="flex flex-col gap-4 pr-1">
           <If when={error() !== null}>
             <UiErrorBanner message={error()} />
           </If>
@@ -210,6 +356,67 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
               testID="new-topic-brief-input"
             />
           </Field>
+
+          <View class="flex flex-col gap-1.5 rounded-md border border-border/80 bg-muted/20 p-2.5">
+            <View class="flex-row items-start gap-2.5">
+              <View class="flex-1 min-w-0 flex-col gap-1">
+                <Text class="text-[11px] font-medium text-foreground">
+                  Lead Runtime Environment
+                </Text>
+                <CompactSelect
+                  size="sm"
+                  class="w-full"
+                  value={envId()}
+                  placeholder="No environment"
+                  disabled={envSelectItems().length === 0}
+                  accessibilityLabel="Lead Runtime Environment"
+                  testID="new-topic-lead-env-select"
+                  items={envSelectItems()}
+                  onValueChange={({ value }) => {
+                    if (value) handleSelectLeadEnv(value as EnvironmentId);
+                  }}
+                />
+              </View>
+
+              <View class="flex-1 min-w-0 flex-col gap-1">
+                <Text class="text-[11px] font-medium text-foreground">
+                  Lead Model (optional)
+                </Text>
+                <CompactSelect
+                  size="sm"
+                  class="w-full"
+                  value={effectiveLeadModelValue()}
+                  placeholder="No eligible model"
+                  disabled={leadModelOptions().length === 0}
+                  accessibilityLabel="Lead Model"
+                  testID="new-topic-lead-model-select"
+                  items={leadModelOptions().map((option) => ({
+                    value: option.value,
+                    title: option.title,
+                  }))}
+                  onValueChange={({ value }) => {
+                    if (!value) return;
+                    const decoded = decodeModelValue(value);
+                    if (!decoded) return;
+                    leadModelSelection.set({
+                      instanceId: decoded.instanceId,
+                      model: decoded.model,
+                      options: [],
+                    });
+                    error.set(null);
+                  }}
+                />
+              </View>
+            </View>
+            <Text class="text-[11px] text-muted-foreground">
+              Sets where the Lead session runs. Delegated Workers can still target other machines.
+            </Text>
+            <If when={!effectiveLeadSelection().ok}>
+              <Text class="text-[11px] text-destructive" testID="new-topic-lead-model-warning">
+                {!effectiveLeadSelection().ok ? (effectiveLeadSelection() as { ok: false; error: string }).error : ""}
+              </Text>
+            </If>
+          </View>
 
           <Field>
             <FieldLabel
@@ -328,7 +535,15 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
             </View>
             <Switch
               checked={strictEnforcement()}
-              onCheckedChange={({ checked }) => strictEnforcement.set(checked)}
+              onCheckedChange={({ checked }) => {
+                strictEnforcement.set(checked);
+                const nextSelection = resolveLeadSelection(
+                  envId(),
+                  leadModelSelection(),
+                  checked,
+                );
+                leadModelSelection.set(nextSelection.ok ? nextSelection.modelSelection : null);
+              }}
             />
           </View>
         </Scroll>

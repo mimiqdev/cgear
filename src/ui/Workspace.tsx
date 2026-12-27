@@ -181,6 +181,39 @@ export function Workspace(props: WorkspaceProps) {
   const topicViewMode = signal<TopicViewMode>("chat");
   const activeTopicInfo = computed(() => registry.getActiveTopic());
   const activeTopicCtx = computed(() => registry.getActiveTopicContext());
+  const sendingStarterPrompt = signal(false);
+
+  const handleSendTopicStarterPrompt = async (prompt: string) => {
+    const text = prompt.trim();
+    if (!text || sendingStarterPrompt()) return;
+    const envId = registry.activeEnvironmentId();
+    const thread = activeThread();
+    if (envId === null || thread === null) return;
+    const existingDraft = registry.getDraft(envId, thread.id).trim();
+    if (existingDraft.length > 0) {
+      toast.info("Send or clear your current draft before using a starter prompt.");
+      focusedEditor?.focus();
+      return;
+    }
+    sendingStarterPrompt.set(true);
+    try {
+      await dispatchChecked(registry, envId, {
+        type: "runSendMessage",
+        threadId: thread.id,
+        runId: crypto.randomUUID(),
+        text,
+        createdBy: "user",
+        creationSource: "client",
+        queueIfRunning: false,
+      });
+    } catch (err) {
+      await registry.setDraft(envId, thread.id, text).catch(() => undefined);
+      toast.error(describeError(err));
+      focusedEditor?.focus();
+    } finally {
+      sendingStarterPrompt.set(false);
+    }
+  };
   const anchoredAttentionKey = signal<AttentionKey | null>(null);
   const needsYouTopicFilter = signal<{
     environmentId: EnvironmentId;
@@ -2283,6 +2316,8 @@ export function Workspace(props: WorkspaceProps) {
                     onVimController={(controller) => {
                       timelineVimController = controller;
                     }}
+                    sendingStarterPrompt={sendingStarterPrompt()}
+                    onSelectStarterPrompt={(prompt) => void handleSendTopicStarterPrompt(prompt)}
                   />
                   <If when={activeThread()?.lineage.relationshipToParent === "subagent"}>
                     <MainSubagentStatus registry={registry} />

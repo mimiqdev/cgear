@@ -124,6 +124,7 @@ import type {
   TopicMemoryHistoryRecord,
   PendingAttentionItem,
   TopicShell,
+  TopicStarterSuggestionsResponse,
   TurnItem,
   TurnItemId,
   UsageSummaryQuery,
@@ -276,6 +277,7 @@ import {
   fetchWorkspaceRawFileBytes as fetchWorkspaceRawFileBytesHttp,
   listTopicsHttp,
   exportTopicMarkdownHttp,
+  fetchTopicStarterSuggestionsHttp,
   getTopicDetailHttp,
   listTopicMemoryHistoryHttp,
   type TopicMarkdownExportResponse,
@@ -4505,6 +4507,20 @@ export class ClientRegistry {
       return connection.store.getTopicDetail(topicId) ?? detail;
     }
     return detail;
+  }
+
+  async fetchTopicStarterSuggestions(
+    environmentId: EnvironmentId,
+    topicId: TopicId,
+    signal?: AbortSignal,
+  ): Promise<TopicStarterSuggestionsResponse> {
+    const connection = this.requireConnection(environmentId);
+    return fetchTopicStarterSuggestionsHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      topicId,
+      signal,
+    );
   }
 
   async exportTopicMarkdown(

@@ -145,6 +145,7 @@ import type {
   TopicMemoryEntryId,
   TopicMemoryHistoryRecord,
   TopicShell,
+  TopicStarterSuggestionsResponse,
   TurnItem,
   TurnItemId,
   UsageSummaryQuery,
@@ -791,6 +792,23 @@ export async function getTopicDetailHttp(
     {
       method: "GET",
       headers: authGetHeaders(token),
+    },
+  );
+}
+
+export async function fetchTopicStarterSuggestionsHttp(
+  baseUrl: string,
+  token: string,
+  topicId: TopicId,
+  signal?: AbortSignal,
+): Promise<TopicStarterSuggestionsResponse> {
+  return requestJson<TopicStarterSuggestionsResponse>(
+    joinUrl(baseUrl, `/api/topics/${encodeURIComponent(topicId)}/starter-suggestions`),
+    {
+      method: "POST",
+      headers: authJsonHeaders(token),
+      body: JSON.stringify({}),
+      ...(signal !== undefined ? { signal } : {}),
     },
   );
 }

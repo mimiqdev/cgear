@@ -256,6 +256,32 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].snapshot.slug, "api-style");
 
+    // 5b. POST /api/topics/{id}/starter-suggestions returns graceful fallback when no fast provider is ready.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/topics/{topic_id}/starter-suggestions"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let starters: cgear_contracts::TopicStarterSuggestionsResponse =
+        serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        starters.source,
+        cgear_contracts::TopicStarterSuggestionsSource::Fallback
+    );
+    assert_eq!(starters.suggestions.len(), 3);
+
     // 6. MCP cgear_project_read on scratch_project_id:
     //    - Allowed for owning Topic's Lead thread
     //    - Forbidden for an unrelated thread

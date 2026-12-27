@@ -72,6 +72,7 @@ pub struct AppState {
     pub saved_secrets_key: crate::saved_secrets::SavedSecretsKey,
     pub secret_requests: crate::secret_requests::SecretRequestManager,
     pub pr_watcher: PrWatcher,
+    pub topic_starter_cache: crate::topic_onboarding::TopicStarterCache,
     pub resource_telemetry: Arc<std::sync::RwLock<crate::resource_telemetry::ResourceTelemetryStore>>,
     pub(crate) keep_awake_notify: Arc<tokio::sync::Notify>,
     pub(crate) tailscale_cache: crate::exposure::TailscaleCache,
@@ -205,6 +206,7 @@ impl AppState {
             saved_secrets_key: crate::saved_secrets::SavedSecretsKey::new(),
             secret_requests,
             pr_watcher: PrWatcher::new(),
+            topic_starter_cache: crate::topic_onboarding::TopicStarterCache::new(),
             resource_telemetry: Arc::new(std::sync::RwLock::new(
                 crate::resource_telemetry::ResourceTelemetryStore::new(),
             )),
@@ -952,6 +954,51 @@ async fn get_topic_detail(
         .map_err(|err| ApiError::internal(err.to_string()))?
         .ok_or_else(|| ApiError::not_found(format!("Topic {tid} not found.")))?;
     Ok(Json(detail))
+}
+
+async fn post_topic_starter_suggestions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(topic_id): Path<String>,
+) -> ApiResult<cgear_contracts::TopicStarterSuggestionsResponse> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let tid = cgear_contracts::TopicId::new(topic_id);
+    let detail = state
+        .orchestrator
+        .get_topic_detail(&tid)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .ok_or_else(|| ApiError::not_found(format!("Topic {tid} not found.")))?;
+    let (bound_project_names, lead_item_count) = {
+        let db = state.db();
+        let conn = db.connection();
+        let projects = ProjectionStore::list_projects(conn, true)
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        let names: Vec<String> = detail
+            .topic
+            .projects
+            .iter()
+            .filter_map(|binding| {
+                projects
+                    .iter()
+                    .find(|p| p.id == binding.project_id)
+                    .map(|p| p.title.clone())
+            })
+            .collect();
+        let item_count = ProjectionStore::get_thread_shell(conn, &detail.topic.lead_thread_id)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+            .map(|thread| thread.item_count)
+            .unwrap_or(0);
+        (names, item_count)
+    };
+    let response = crate::topic_onboarding::generate_topic_starter_suggestions(
+        &state.registry,
+        &state.topic_starter_cache,
+        &detail.topic,
+        &bound_project_names,
+        lead_item_count as usize,
+    )
+    .await;
+    Ok(Json(response))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -2305,6 +2352,10 @@ fn build_inner_router(state: AppState) -> Router {
         .route("/api/projects", get(get_projects))
         .route("/api/topics", get(get_topics))
         .route("/api/topics/{topic_id}", get(get_topic_detail))
+        .route(
+            "/api/topics/{topic_id}/starter-suggestions",
+            post(post_topic_starter_suggestions),
+        )
         .route("/api/topics/{topic_id}/export", post(export_topic_markdown))
         .route(
             "/api/topics/{topic_id}/memory/{entry_id}/history",

@@ -1,4 +1,5 @@
 import type {
+  EnvironmentId,
   LeadEnforcementLevel,
   ModelSelection,
   ProjectShell,
@@ -10,7 +11,9 @@ import type {
   TopicMemoryKind,
   TopicShell,
 } from "../contracts";
-import { RUNTIME_MODES, runtimeModeAllowed } from "./logic";
+import type { RecentModelEntry, SavedEnvironment } from "../runtime/storage";
+import { encodeModelValue, RUNTIME_MODES, runtimeModeAllowed } from "./logic";
+import { isLoopbackHost } from "./peerLinkPairing";
 
 export type TopicViewMode = "chat" | "overview";
 
@@ -36,34 +39,213 @@ export type LeadProviderSelectionResult =
       error: string;
     };
 
+export interface LeadModelOption {
+  value: string;
+  instanceId: ProviderInstanceId;
+  providerName: string;
+  modelId: string;
+  label: string;
+  title: string;
+  isDefault: boolean;
+  enforcement: LeadEnforcementLevel;
+}
+
+export interface LeadModelSelectionPreferences {
+  preferredModel?: ModelSelection | null;
+  lastUsedLeadModel?: ModelSelection | null;
+  recentModels?: readonly RecentModelEntry[];
+}
+
+interface WebStorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+const LAST_USED_LEAD_MODEL_KEY_PREFIX = "cgear.ui.lastLeadModel.";
+const lastUsedLeadModelMemory = new Map<string, ModelSelection>();
+
+function lastUsedLeadModelStorageKey(environmentId: string): string {
+  return `${LAST_USED_LEAD_MODEL_KEY_PREFIX}${encodeURIComponent(environmentId)}`;
+}
+
+function resolveDefaultStorage(): WebStorageLike | undefined {
+  try {
+    const storage = (globalThis as { localStorage?: WebStorageLike | null }).localStorage;
+    if (
+      storage !== undefined &&
+      storage !== null &&
+      typeof storage.getItem === "function" &&
+      typeof storage.setItem === "function"
+    ) {
+      return storage;
+    }
+  } catch {
+    // Blocked by privacy settings; use memory fallback.
+  }
+  return undefined;
+}
+
+export function loadLastUsedLeadModel(
+  environmentId: EnvironmentId | null,
+  storage?: WebStorageLike | null,
+): ModelSelection | null {
+  if (environmentId === null) return null;
+  const resolved = storage === undefined ? resolveDefaultStorage() : storage;
+  if (resolved !== undefined && resolved !== null) {
+    try {
+      const raw = resolved.getItem(lastUsedLeadModelStorageKey(environmentId));
+      if (raw !== null) {
+        const parsed: unknown = JSON.parse(raw);
+        if (
+          typeof parsed === "object" &&
+          parsed !== null &&
+          typeof (parsed as { instanceId?: unknown }).instanceId === "string" &&
+          typeof (parsed as { model?: unknown }).model === "string"
+        ) {
+          const selection: ModelSelection = {
+            instanceId: (parsed as { instanceId: string }).instanceId as ProviderInstanceId,
+            model: (parsed as { model: string }).model,
+            options: [],
+          };
+          lastUsedLeadModelMemory.set(environmentId, selection);
+          return selection;
+        }
+      }
+      return null;
+    } catch {
+      // Ignore malformed storage payload.
+    }
+  }
+  return lastUsedLeadModelMemory.get(environmentId) ?? null;
+}
+
+export function saveLastUsedLeadModel(
+  environmentId: EnvironmentId,
+  selection: ModelSelection,
+  storage?: WebStorageLike | null,
+): void {
+  const snapshot: ModelSelection = {
+    instanceId: selection.instanceId,
+    model: selection.model,
+    options: [],
+  };
+  lastUsedLeadModelMemory.set(environmentId, snapshot);
+  const resolved = storage === undefined ? resolveDefaultStorage() : storage;
+  if (resolved === undefined || resolved === null) return;
+  try {
+    resolved.setItem(lastUsedLeadModelStorageKey(environmentId), JSON.stringify(snapshot));
+  } catch {
+    // Ignore quota or privacy errors.
+  }
+}
+
+export function resolveDefaultLeadEnvironmentId(input: {
+  environments: readonly Pick<SavedEnvironment, "environmentId" | "host">[];
+  primaryProjectEnvironmentId?: EnvironmentId | null;
+  activeEnvironmentId?: EnvironmentId | null;
+}): EnvironmentId | null {
+  const { environments, primaryProjectEnvironmentId, activeEnvironmentId } = input;
+  if (environments.length === 0) return null;
+  const has = (id: EnvironmentId | null | undefined): id is EnvironmentId =>
+    Boolean(id && environments.some((env) => env.environmentId === id));
+
+  if (has(primaryProjectEnvironmentId)) {
+    return primaryProjectEnvironmentId;
+  }
+  if (has(activeEnvironmentId)) {
+    const activeEnv = environments.find((env) => env.environmentId === activeEnvironmentId);
+    if (activeEnv && isLoopbackHost(activeEnv.host)) {
+      return activeEnv.environmentId;
+    }
+  }
+  const localEnv = environments.find((env) => isLoopbackHost(env.host));
+  if (localEnv) {
+    return localEnv.environmentId;
+  }
+  if (has(activeEnvironmentId)) {
+    return activeEnvironmentId;
+  }
+  return environments[0]!.environmentId;
+}
+
+export function formatEnvironmentChoiceLabel(
+  env: Pick<SavedEnvironment, "displayName" | "host">,
+): string {
+  const name = env.displayName.trim() || env.host;
+  return isLoopbackHost(env.host) ? `${name} (Local)` : name;
+}
+
+function modelsForLeadProvider(
+  provider: ProviderInstanceDescriptor,
+  modelsByProvider: Readonly<Record<string, readonly ProviderModelInfo[]>>,
+): readonly ProviderModelInfo[] {
+  const dynamicModels = modelsByProvider[provider.instanceId];
+  if (dynamicModels !== undefined && dynamicModels.length > 0) {
+    return dynamicModels;
+  }
+  return provider.models ?? [];
+}
+
+function isEligibleLeadProvider(
+  provider: ProviderInstanceDescriptor,
+  modelsByProvider: Readonly<Record<string, readonly ProviderModelInfo[]>>,
+  strictEnforcement: boolean,
+): boolean {
+  if (!provider.enabled) return false;
+  if (provider.status.type !== "ready") return false;
+  if (modelsForLeadProvider(provider, modelsByProvider).length === 0) return false;
+  if (strictEnforcement) {
+    return provider.capabilities.leadEnforcement === "enforced";
+  }
+  return provider.capabilities.leadEnforcement !== "unsupported";
+}
+
+export function listEligibleLeadModelOptions(
+  providers: readonly ProviderInstanceDescriptor[],
+  modelsByProvider: Readonly<Record<string, readonly ProviderModelInfo[]>>,
+  strictEnforcement: boolean,
+): LeadModelOption[] {
+  const eligible = providers.filter((provider) =>
+    isEligibleLeadProvider(provider, modelsByProvider, strictEnforcement),
+  );
+  const showProviderPrefix = eligible.length > 1;
+  const options: LeadModelOption[] = [];
+  for (const provider of eligible) {
+    const models = modelsForLeadProvider(provider, modelsByProvider);
+    for (const model of models) {
+      const label = model.label?.trim() || model.id;
+      const suffix =
+        !strictEnforcement && provider.capabilities.leadEnforcement === "advisory"
+          ? " · Advisory"
+          : "";
+      options.push({
+        value: encodeModelValue(provider.instanceId, model.id),
+        instanceId: provider.instanceId,
+        providerName: provider.displayName,
+        modelId: model.id,
+        label,
+        title: showProviderPrefix
+          ? `${provider.displayName} · ${label}${suffix}`
+          : `${label}${suffix}`,
+        isDefault: model.isDefault === true,
+        enforcement: provider.capabilities.leadEnforcement ?? "unsupported",
+      });
+    }
+  }
+  return options;
+}
+
 export function selectLeadProviderAndModel(
   providers: readonly ProviderInstanceDescriptor[],
   modelsByProvider: Readonly<Record<string, readonly ProviderModelInfo[]>>,
   strictEnforcement: boolean,
+  preferences?: LeadModelSelectionPreferences,
 ): LeadProviderSelectionResult {
-  const modelsFor = (provider: ProviderInstanceDescriptor): readonly ProviderModelInfo[] => {
-    const dynamicModels = modelsByProvider[provider.instanceId];
-    if (dynamicModels !== undefined && dynamicModels.length > 0) {
-      return dynamicModels;
-    }
-    return provider.models ?? [];
-  };
+  const eligible = providers.filter((provider) =>
+    isEligibleLeadProvider(provider, modelsByProvider, strictEnforcement),
+  );
 
-  const eligible = providers.filter((provider) => {
-    if (!provider.enabled) return false;
-    if (provider.status.type !== "ready") return false;
-    if (modelsFor(provider).length === 0) return false;
-    if (strictEnforcement) {
-      return provider.capabilities.leadEnforcement === "enforced";
-    }
-    return provider.capabilities.leadEnforcement !== "unsupported";
-  });
-
-  const preferred =
-    eligible.find((provider) => provider.capabilities.leadEnforcement === "enforced") ??
-    eligible[0];
-
-  if (!preferred) {
+  if (eligible.length === 0) {
     return {
       ok: false,
       error: strictEnforcement
@@ -72,7 +254,43 @@ export function selectLeadProviderAndModel(
     };
   }
 
-  const models = modelsFor(preferred);
+  const findEligibleCandidate = (
+    candidate: { instanceId: ProviderInstanceId; model: string } | null | undefined,
+  ): LeadProviderSelectionResult | null => {
+    if (!candidate) return null;
+    const provider = eligible.find((p) => p.instanceId === candidate.instanceId);
+    if (!provider) return null;
+    const models = modelsForLeadProvider(provider, modelsByProvider);
+    if (!models.some((m) => m.id === candidate.model)) return null;
+    return {
+      ok: true,
+      providerInstanceId: provider.instanceId,
+      modelSelection: {
+        instanceId: provider.instanceId,
+        model: candidate.model,
+        options: [],
+      },
+    };
+  };
+
+  const fromPreferred = findEligibleCandidate(preferences?.preferredModel);
+  if (fromPreferred) return fromPreferred;
+
+  const fromLastUsed = findEligibleCandidate(preferences?.lastUsedLeadModel);
+  if (fromLastUsed) return fromLastUsed;
+
+  if (preferences?.recentModels) {
+    for (const recent of preferences.recentModels) {
+      const fromRecent = findEligibleCandidate(recent);
+      if (fromRecent) return fromRecent;
+    }
+  }
+
+  const preferred =
+    eligible.find((provider) => provider.capabilities.leadEnforcement === "enforced") ??
+    eligible[0]!;
+
+  const models = modelsForLeadProvider(preferred, modelsByProvider);
   const chosenModel =
     models.find((model) => model.isDefault)?.id ?? models[0]!.id;
 
@@ -85,6 +303,33 @@ export function selectLeadProviderAndModel(
       options: [],
     },
   };
+}
+
+export function reconcileLeadModelSelection(
+  current: ModelSelection | null,
+  providers: readonly ProviderInstanceDescriptor[],
+  modelsByProvider: Readonly<Record<string, readonly ProviderModelInfo[]>>,
+  strictEnforcement: boolean,
+  preferences?: LeadModelSelectionPreferences,
+): LeadProviderSelectionResult {
+  if (current !== null) {
+    const provider = providers.find((p) => p.instanceId === current.instanceId);
+    if (provider && isEligibleLeadProvider(provider, modelsByProvider, strictEnforcement)) {
+      const models = modelsForLeadProvider(provider, modelsByProvider);
+      if (models.some((m) => m.id === current.model)) {
+        return {
+          ok: true,
+          providerInstanceId: provider.instanceId,
+          modelSelection: {
+            instanceId: provider.instanceId,
+            model: current.model,
+            options: current.options ?? [],
+          },
+        };
+      }
+    }
+  }
+  return selectLeadProviderAndModel(providers, modelsByProvider, strictEnforcement, preferences);
 }
 
 export function sortSidebarTopics(topics: readonly TopicShell[]): TopicShell[] {
