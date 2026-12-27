@@ -4,6 +4,11 @@
 //! updated, and only ever appended. A cursor is therefore a boundary position plus the
 //! newest position that existed when pagination started (the snapshot), so appends never
 //! shift a page. Rewound items are filtered on every call.
+//!
+//! Persisted items have no size limit, and matching needs an item's whole text. So each
+//! payload's size is checked before it is loaded: a page holds at most
+//! [`PAYLOAD_ALLOWANCE_BYTES`] or one larger item on its own, and a window holds its anchor
+//! plus at most that allowance of neighbors.
 
 use super::*;
 use cgear_contracts::{Actor, TurnItem};
@@ -19,12 +24,27 @@ const READABLE_TYPES: [&str; 4] = [
 ];
 /// Most readable items one call examines.
 const SCAN_MAX_ITEMS: usize = 500;
-/// One call stops examining further items once it has loaded this much payload.
-const SCAN_MAX_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
+/// Payload one call may load beyond its first item (page) or its anchor (window).
+const PAYLOAD_ALLOWANCE_BYTES: usize = 2 * 1024 * 1024;
 /// Largest `before` / `after` window around an exact item.
 const MAX_ADJACENT: u64 = 10;
-/// A neighbor is only included when at least this much of its text fits.
+/// A neighbor is only included whole or with at least this much of its serialized text.
 const MIN_ADJACENT_TEXT_BYTES: usize = 200;
+const DEFAULT_MAX_BYTES: u64 = 16_000;
+const ELISION: &str = "\n... [truncated] ...\n";
+/// Stands in for [`ELISION`] when the budget is too tight for it.
+const SHORT_ELISION: &str = "…";
+/// `toolSummary` is display-only; Antigravity adds it to every call.
+const ARGUMENTS: [&str; 8] = [
+    "threadId",
+    "itemId",
+    "before",
+    "after",
+    "query",
+    "cursor",
+    "maxBytes",
+    "toolSummary",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Direction {
@@ -80,14 +100,20 @@ impl PageCursor {
         };
         let boundary = position()?;
         let snapshot = position()?;
-        if parts.next() != Some(thread_id.as_str()) {
-            return Err(invalid());
-        }
-        Ok(Self {
+        let cursor = Self {
             direction,
             boundary,
             snapshot,
-        })
+        };
+        // Only the exact form a response carries: a real position within its snapshot.
+        if parts.next() != Some(thread_id.as_str())
+            || boundary < 1
+            || boundary > snapshot
+            || cursor.encode(thread_id) != raw
+        {
+            return Err(invalid());
+        }
+        Ok(cursor)
     }
 }
 
@@ -147,6 +173,24 @@ fn readable_positions(
     }
     positions.truncate(limit);
     Ok(positions)
+}
+
+fn payload_size(
+    conn: &Connection,
+    thread_id: &ThreadId,
+    position: i64,
+) -> Result<usize, McpToolError> {
+    // `octet_length` reads the record header, not the payload itself.
+    conn.prepare_cached(
+        "SELECT octet_length(payload_json) FROM turn_items WHERE thread_id = ?1 AND ordinal = ?2",
+    )
+    .and_then(|mut stmt| {
+        stmt.query_row(params![thread_id.as_str(), position], |row| {
+            row.get::<_, i64>(0)
+        })
+    })
+    .map(|bytes| bytes as usize)
+    .map_err(db_error)
 }
 
 fn load_payload(
@@ -218,28 +262,91 @@ fn render(payload: &str, position: i64) -> Result<Option<Value>, McpToolError> {
     })))
 }
 
+/// Length of `entry` as serialized JSON, measured without building the string.
 fn serialized_len(entry: &Value) -> usize {
-    entry.to_string().len()
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, entry).expect("a JSON value always serializes");
+    count.0
 }
 
-/// Clips `entry.text` until the serialized entry is at most `target` bytes, and returns the
-/// resulting length. The length exceeds `target` only when the metadata alone does.
-fn clip_entry(entry: &mut Value, target: usize) -> usize {
-    let mut len = serialized_len(entry);
-    if len <= target {
-        return len;
+/// Bytes `c` occupies inside a serialized JSON string.
+fn json_cost(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        c if c < ' ' => 6,
+        c => c.len_utf8(),
     }
-    let original = entry["text"].as_str().unwrap_or_default().to_owned();
-    let mut budget = target.saturating_sub(128).min(original.len());
+}
+
+fn json_len(text: &str) -> usize {
+    text.chars().map(json_cost).sum()
+}
+
+/// UTF-8 length of the leading `chars` that fit in `budget` bytes once escaped.
+fn fitting_bytes(chars: impl Iterator<Item = char>, budget: usize) -> usize {
+    let mut used = 0;
+    chars
+        .take_while(|&c| {
+            used += json_cost(c);
+            used <= budget
+        })
+        .map(char::len_utf8)
+        .sum()
+}
+
+/// The start (a third) and end of `text`, escaping to at most `budget` bytes. `None` when not
+/// a single character of it would survive. `text` must escape to more than `budget`.
+fn excerpt(text: &str, budget: usize) -> Option<String> {
+    let elision = if budget >= 2 * json_len(ELISION) {
+        ELISION
+    } else {
+        SHORT_ELISION
+    };
+    let available = budget.checked_sub(json_len(elision))?;
+    let head = &text[..fitting_bytes(text.chars(), available / 3)];
+    let tail_budget = available - json_len(head);
+    let tail = &text[text.len() - fitting_bytes(text.chars().rev(), tail_budget)..];
+    if head.is_empty() && tail.is_empty() {
+        return None;
+    }
+    Some(format!("{head}{elision}{tail}"))
+}
+
+/// Serialized length of `entry` with its text clipped away.
+fn bare_len(entry: &mut Value) -> usize {
+    let text = std::mem::replace(&mut entry["text"], json!(""));
+    let marked = entry.get("truncated").is_some();
     entry["truncated"] = json!(true);
-    loop {
-        entry["text"] = json!(cgear_core::wake_budget::clip_ends_utf8(&original, budget));
-        len = serialized_len(entry);
-        if len <= target || budget == 0 {
-            return len;
-        }
-        budget = budget.saturating_sub((len - target).max(16));
+    let len = serialized_len(entry);
+    entry["text"] = text;
+    if !marked && let Some(map) = entry.as_object_mut() {
+        map.remove("truncated");
     }
+    len
+}
+
+/// Clips `entry.text` until the serialized entry is at most `target` bytes and returns the
+/// resulting length, or `None` when no part of the text fits beside the metadata.
+fn clip_entry(entry: &mut Value, target: usize) -> Option<usize> {
+    let len = serialized_len(entry);
+    if len <= target {
+        return Some(len);
+    }
+    let budget = target.checked_sub(bare_len(entry))?;
+    let clipped = excerpt(entry["text"].as_str()?, budget)?;
+    entry["text"] = Value::String(clipped);
+    entry["truncated"] = json!(true);
+    Some(serialized_len(entry))
 }
 
 /// One page of matching items in `cursor.direction`, returned in chronological order.
@@ -253,11 +360,13 @@ fn read_page(
     let positions = readable_positions(conn, thread_id, cursor, SCAN_MAX_ITEMS + 1)?;
     let mut returned: Vec<Value> = Vec::new();
     let mut used_bytes = 2usize; // `[]` JSON array overhead
-    let mut scanned_payload_bytes = 0usize;
+    let mut loaded_bytes = 0usize;
     let mut scanned = 0usize;
 
     for &position in positions.iter().take(SCAN_MAX_ITEMS) {
-        if scanned_payload_bytes >= SCAN_MAX_PAYLOAD_BYTES {
+        let size = payload_size(conn, thread_id, position)?;
+        // The first item is always examined, so an oversized one cannot stall the cursor.
+        if scanned > 0 && loaded_bytes + size > PAYLOAD_ALLOWANCE_BYTES {
             break;
         }
         let payload = load_payload(conn, thread_id, position)?;
@@ -275,15 +384,13 @@ fn read_page(
                 if !returned.is_empty() {
                     break;
                 }
-                len = clip_entry(&mut entry, max_bytes - used_bytes);
-                if used_bytes + len > max_bytes {
-                    return Err(budget_too_small());
-                }
+                len =
+                    clip_entry(&mut entry, max_bytes - used_bytes).ok_or_else(budget_too_small)?;
             }
             used_bytes += comma + len;
             returned.push(entry);
         }
-        scanned_payload_bytes += payload.len();
+        loaded_bytes += size;
         scanned += 1;
     }
 
@@ -314,16 +421,46 @@ fn read_page(
 }
 
 /// Shortest serialization of `entry` worth including as context.
-fn minimum_len(entry: &Value) -> usize {
-    let mut bare = entry.clone();
-    bare["text"] = json!("");
-    bare["truncated"] = json!(true);
-    serialized_len(entry).min(serialized_len(&bare) + MIN_ADJACENT_TEXT_BYTES)
+fn minimum_len(entry: &mut Value) -> usize {
+    serialized_len(entry).min(bare_len(entry) + MIN_ADJACENT_TEXT_BYTES)
+}
+
+/// Fits the selected items into `max_bytes`. Each gets its minimum and the rest is shared
+/// evenly, short items passing what they do not need on to long ones.
+fn share_budget(selected: &mut [(i64, Value)], max_bytes: usize) -> Result<(), McpToolError> {
+    let available = max_bytes - 2 - selected.len().saturating_sub(1);
+    if let [(_, anchor)] = selected {
+        clip_entry(anchor, available).ok_or_else(budget_too_small)?;
+        return Ok(());
+    }
+    // (wanted beyond the minimum, minimum, index)
+    let mut wants: Vec<(usize, usize, usize)> = selected
+        .iter_mut()
+        .enumerate()
+        .map(|(index, (_, entry))| {
+            let minimum = minimum_len(entry);
+            (serialized_len(entry) - minimum, minimum, index)
+        })
+        .collect();
+    wants.sort_unstable();
+    let minimums: usize = wants.iter().map(|&(_, minimum, _)| minimum).sum();
+    let mut spare = available
+        .checked_sub(minimums)
+        .ok_or_else(budget_too_small)?;
+    let count = wants.len();
+    for (done, (want, minimum, index)) in wants.into_iter().enumerate() {
+        let extra = want.min(spare / (count - done));
+        let len =
+            clip_entry(&mut selected[index].1, minimum + extra).ok_or_else(budget_too_small)?;
+        spare -= len.saturating_sub(minimum);
+    }
+    Ok(())
 }
 
 /// An exact item plus up to `before` / `after` readable neighbors. Neighbors are admitted
 /// nearest first (the following item before the preceding one) and share the byte budget,
-/// so a long proposal cannot push out the reply that rejected it.
+/// so a long proposal cannot push out the reply that rejected it. A neighbor that does not
+/// fit the output budget or the payload allowance stays behind that side's cursor.
 fn read_window(
     conn: &Connection,
     thread_id: &ThreadId,
@@ -352,7 +489,7 @@ fn read_window(
     let mut older_cursor = None;
     let mut newer_cursor = None;
 
-    if let Some((anchor_position, anchor_entry)) = anchor {
+    if let Some((anchor_position, mut anchor_entry)) = anchor {
         let from_anchor = |direction| PageCursor {
             direction,
             boundary: anchor_position,
@@ -361,7 +498,8 @@ fn read_window(
         let older = readable_positions(conn, thread_id, from_anchor(Direction::Older), before + 1)?;
         let newer = readable_positions(conn, thread_id, from_anchor(Direction::Newer), after + 1)?;
 
-        let mut minimum_bytes = 2 + minimum_len(&anchor_entry);
+        let mut minimum_bytes = 2 + minimum_len(&mut anchor_entry);
+        let mut neighbor_payload_bytes = 0usize;
         selected.push((anchor_position, anchor_entry));
         let (mut older_taken, mut newer_taken) = (0usize, 0usize);
         let (mut older_open, mut newer_open) = (true, true);
@@ -388,16 +526,23 @@ fn read_window(
                 let Some(&position) = positions.get(distance) else {
                     continue;
                 };
-                let payload = load_payload(conn, thread_id, position)?;
-                let Some(entry) = render(&payload, position)? else {
-                    continue;
-                };
-                let cost = 1 + minimum_len(&entry);
-                if minimum_bytes + cost > max_bytes {
-                    // Keep the window contiguous; the cursor on this side resumes here.
+                // A side closes at its first item that does not fit, which keeps the
+                // window contiguous; that side's cursor resumes there.
+                let size = payload_size(conn, thread_id, position)?;
+                if neighbor_payload_bytes + size > PAYLOAD_ALLOWANCE_BYTES {
                     *open = false;
                     continue;
                 }
+                let payload = load_payload(conn, thread_id, position)?;
+                let Some(mut entry) = render(&payload, position)? else {
+                    continue;
+                };
+                let cost = 1 + minimum_len(&mut entry);
+                if minimum_bytes + cost > max_bytes {
+                    *open = false;
+                    continue;
+                }
+                neighbor_payload_bytes += size;
                 minimum_bytes += cost;
                 *taken += 1;
                 match direction {
@@ -407,15 +552,7 @@ fn read_window(
             }
         }
 
-        // Short items keep their full text and leave the rest of the budget to long ones.
-        let mut by_length: Vec<usize> = (0..selected.len()).collect();
-        by_length.sort_by_key(|&i| serialized_len(&selected[i].1));
-        let mut available = max_bytes - 2 - (selected.len() - 1);
-        for (done, &index) in by_length.iter().enumerate() {
-            let share = available / (by_length.len() - done);
-            let len = clip_entry(&mut selected[index].1, share);
-            available = available.checked_sub(len).ok_or_else(budget_too_small)?;
-        }
+        share_budget(&mut selected, max_bytes)?;
 
         let edge_cursor = |direction, edge: Option<&(i64, Value)>| {
             edge.map(|&(boundary, _)| {
@@ -447,24 +584,38 @@ fn read_window(
     }))
 }
 
+/// A present argument must be a non-blank string; nothing is reinterpreted as absent.
 fn optional_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, McpToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.trim()).filter(|s| !s.is_empty())),
-        Some(_) => Err(McpToolError::invalid(format!("`{key}` must be a string"))),
-    }
+    let Some(value) = args.get(key) else {
+        return Ok(None);
+    };
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Some)
+        .ok_or_else(|| McpToolError::invalid(format!("`{key}` must be a non-blank string")))
 }
 
-fn adjacent_count(args: &Value, key: &str) -> Result<usize, McpToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(0),
-        Some(value) => value
-            .as_u64()
-            .map(|n| n.min(MAX_ADJACENT) as usize)
-            .ok_or_else(|| {
-                McpToolError::invalid(format!("`{key}` must be a non-negative integer"))
-            }),
-    }
+fn optional_int(
+    args: &Value,
+    key: &str,
+    range: std::ops::RangeInclusive<u64>,
+) -> Result<Option<u64>, McpToolError> {
+    let Some(value) = args.get(key) else {
+        return Ok(None);
+    };
+    value
+        .as_u64()
+        .filter(|n| range.contains(n))
+        .map(Some)
+        .ok_or_else(|| {
+            McpToolError::invalid(format!(
+                "`{key}` must be an integer from {} to {}",
+                range.start(),
+                range.end()
+            ))
+        })
 }
 
 impl OrchestratorMcpService {
@@ -474,14 +625,22 @@ impl OrchestratorMcpService {
         access: &ResolvedToolAccess,
     ) -> Result<Value, McpToolError> {
         let topic_id = require_lead_topic_id(access)?;
+        if let Some(unknown) = args
+            .as_object()
+            .and_then(|map| map.keys().find(|key| !ARGUMENTS.contains(&key.as_str())))
+        {
+            return Err(McpToolError::invalid(format!(
+                "Unknown argument `{unknown}`."
+            )));
+        }
         let thread_id_str = optional_str(args, "threadId")?
             .ok_or_else(|| McpToolError::invalid("`threadId` is required"))?;
         let target_tid = ThreadId::new(thread_id_str.to_owned());
         let item_id = optional_str(args, "itemId")?;
         let query_lower = optional_str(args, "query")?.map(str::to_lowercase);
         let cursor = optional_str(args, "cursor")?;
-        let before = adjacent_count(args, "before")?;
-        let after = adjacent_count(args, "after")?;
+        let before = optional_int(args, "before", 0..=MAX_ADJACENT)?.unwrap_or(0) as usize;
+        let after = optional_int(args, "after", 0..=MAX_ADJACENT)?.unwrap_or(0) as usize;
         if item_id.is_some() && (query_lower.is_some() || cursor.is_some()) {
             return Err(McpToolError::invalid(
                 "`itemId` cannot be combined with `query` or `cursor`.",
@@ -492,11 +651,8 @@ impl OrchestratorMcpService {
                 "`before` and `after` require `itemId`.",
             ));
         }
-        let max_bytes = args
-            .get("maxBytes")
-            .and_then(Value::as_u64)
-            .unwrap_or(16_000)
-            .clamp(256, 24_000) as usize;
+        let max_bytes =
+            optional_int(args, "maxBytes", 256..=24_000)?.unwrap_or(DEFAULT_MAX_BYTES) as usize;
 
         let db = self
             .orchestrator
@@ -546,6 +702,11 @@ impl OrchestratorMcpService {
             );
         }
         let cursor = match cursor {
+            Some(cursor) if cursor.snapshot > latest_position()? => {
+                return Err(McpToolError::invalid(
+                    "Invalid `cursor`: its snapshot is beyond this thread's history.",
+                ));
+            }
             Some(cursor) => cursor,
             None => PageCursor {
                 direction: Direction::Older,

@@ -553,24 +553,221 @@ async fn rewound_items_tool_output_and_secret_values_are_never_returned() {
 }
 
 #[tokio::test]
-async fn ambiguous_arguments_and_foreign_cursors_are_rejected() {
+async fn invalid_arguments_and_cursors_are_rejected_rather_than_adjusted() {
     let fx = fixture().await;
     fx.seed_dialog(10, |n| format!("message {n}"));
     let cursor = fx.read(json!({ "maxBytes": 256 })).await["nextCursor"].clone();
     assert!(cursor.is_string());
+    let forged = |position: &str| json!({ "cursor": format!("{position}:{}", fx.worker) });
 
     for arguments in [
         json!({ "cursor": 3 }),
         json!({ "cursor": "3" }),
+        json!({ "cursor": "" }),
+        forged("older:0:-1"),
+        forged("older:0:10"),
+        forged("older:-1:10"),
+        forged("older:11:10"),
+        forged("older:5:11"),
+        forged("older:+5:10"),
+        forged("sideways:5:10"),
         json!({ "cursor": cursor, "threadId": fx.lead }),
         json!({ "cursor": cursor, "itemId": "m0001" }),
         json!({ "query": "message", "itemId": "m0001" }),
+        json!({ "query": "  " }),
+        json!({ "query": 5 }),
+        json!({ "itemId": "" }),
+        json!({ "itemId": "   " }),
+        json!({ "itemId": null }),
         json!({ "before": 1 }),
+        json!({ "itemId": "m0001", "before": 11 }),
+        json!({ "itemId": "m0001", "after": 11 }),
         json!({ "itemId": "m0001", "after": -1 }),
+        json!({ "itemId": "m0001", "after": "1" }),
+        json!({ "maxBytes": "700" }),
+        json!({ "maxBytes": -1 }),
+        json!({ "maxBytes": 700.5 }),
+        json!({ "maxBytes": 255 }),
+        json!({ "maxBytes": 24001 }),
+        json!({ "maxBytes": null }),
+        json!({ "maxbytes": 700 }),
+        json!({ "item_id": "m0001" }),
+        json!({ "threadId": " " }),
         json!({ "threadId": "th_not_in_topic" }),
     ] {
         fx.rejected(arguments).await;
     }
+
+    // Server-issued cursors and the display-only field Antigravity adds stay valid.
+    let next = fx
+        .read(json!({ "cursor": cursor, "toolSummary": "reading history" }))
+        .await;
+    assert!(!ids(&next).is_empty());
+    let window = fx
+        .read(json!({ "itemId": "m0005", "before": 10, "after": 0, "maxBytes": 24000 }))
+        .await;
+    fx.read(json!({ "cursor": window["newerCursor"] })).await;
+    let oldest = fx.read(json!({ "itemId": "m0002" })).await;
+    let older = fx.read(json!({ "cursor": oldest["olderCursor"] })).await;
+    assert_eq!(ids(&older), ["m0001"]);
+}
+
+/// The returned item with `id`, which must be present.
+fn item<'a>(response: &'a Value, id: &str) -> &'a Value {
+    response["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["itemId"] == id)
+        .unwrap_or_else(|| panic!("{id} missing: {response}"))
+}
+
+/// The excerpt keeps both ends of the original and fills the budget it was given.
+fn assert_keeps_both_ends(response: &Value, id: &str, max_bytes: usize) {
+    let item = item(response, id);
+    let text = item["text"].as_str().unwrap();
+    assert!(text.starts_with("NO"), "{max_bytes}: {response}");
+    assert!(text.ends_with("STOP"), "{max_bytes}: {response}");
+    assert_eq!(item["truncated"], json!(true));
+    assert!(
+        items_bytes(response) <= max_bytes,
+        "{max_bytes}: {response}"
+    );
+}
+
+#[tokio::test]
+async fn escape_heavy_text_keeps_both_ends_within_the_budget() {
+    let fx = fixture().await;
+    let proposal = TurnItemId::generate().to_string();
+    let correction = TurnItemId::generate().to_string();
+    fx.seed([
+        fx.assistant(&proposal, None, "do it"),
+        fx.user(&correction, format!("NO{}STOP", "\n".repeat(30_000))),
+    ]);
+
+    for (arguments, max_bytes) in [
+        (
+            json!({ "itemId": proposal, "after": 1, "maxBytes": 700 }),
+            700,
+        ),
+        (json!({ "query": "STOP", "maxBytes": 256 }), 256),
+        (json!({ "itemId": correction, "maxBytes": 24_000 }), 24_000),
+    ] {
+        let response = fx.read(arguments).await;
+        assert_keeps_both_ends(&response, &correction, max_bytes);
+        assert!(items_bytes(&response) + 16 >= max_bytes, "{response}");
+    }
+}
+
+#[tokio::test]
+async fn excerpts_of_any_text_respect_the_budget() {
+    let units = [
+        "\n",
+        "\\",
+        "\"",
+        "\u{1}\u{1f}\u{8}\u{c}\r\t",
+        "中文内容",
+        "🙂👩‍👩‍👧",
+        "\u{7f}\u{2028}/é",
+        "a中🙂\\\"\u{0}\n",
+    ];
+    for unit in units {
+        let fx = fixture().await;
+        let text = format!("NO{}STOP", unit.repeat(40_000 / unit.len()));
+        fx.seed([fx.user("long", text)]);
+        for max_bytes in [256, 257, 258, 259, 300, 401, 997, 4096, 24_000] {
+            for arguments in [
+                json!({ "maxBytes": max_bytes }),
+                json!({ "query": "stop", "maxBytes": max_bytes }),
+                json!({ "itemId": "long", "maxBytes": max_bytes }),
+            ] {
+                let response = fx.read(arguments).await;
+                assert_keeps_both_ends(&response, "long", max_bytes);
+                assert!(items_bytes(&response) + 16 >= max_bytes, "{response}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn every_neighbor_is_either_shown_or_left_to_a_cursor() {
+    let fx = fixture().await;
+    let all: Vec<String> = (0..5).map(|_| TurnItemId::generate().to_string()).collect();
+    fx.seed(
+        all.iter()
+            .map(|id| fx.user(id, format!("NO{}STOP", "\u{1}\n".repeat(2_000)))),
+    );
+
+    for max_bytes in (256..2_000).step_by(37) {
+        let window = fx
+            .read(json!({ "itemId": all[2], "before": 2, "after": 2, "maxBytes": max_bytes }))
+            .await;
+        let shown = ids(&window);
+        for id in &shown {
+            assert_keeps_both_ends(&window, id, max_bytes);
+        }
+        let mut covered = shown;
+        if let Some(cursor) = window["olderCursor"].as_str() {
+            let mut rest = chronological_ids(&fx.pages(json!({ "cursor": cursor })).await);
+            rest.append(&mut covered);
+            covered = rest;
+        }
+        if let Some(cursor) = window["newerCursor"].as_str() {
+            let pages = fx.pages(json!({ "cursor": cursor })).await;
+            covered.extend(pages.iter().flat_map(ids));
+        }
+        assert_eq!(covered, all, "{max_bytes}");
+    }
+}
+
+#[tokio::test]
+async fn an_oversized_item_is_loaded_alone_and_never_stalls_pagination() {
+    let fx = fixture().await;
+    let huge = format!("NO{}STOP", "x".repeat(3_000_000));
+    fx.seed([
+        fx.user("first", "NEEDLE before"),
+        fx.assistant("huge", None, huge),
+        fx.user("last", "after"),
+    ]);
+
+    let pages = fx.pages(json!({})).await;
+    assert_eq!(pages.len(), 3);
+    for (page, id) in pages.iter().zip(["last", "huge", "first"]) {
+        assert_eq!(ids(page), [id]);
+        assert_eq!(page["scanned"]["itemCount"], json!(1));
+    }
+    let found = fx.pages(json!({ "query": "needle" })).await;
+    assert_eq!(chronological_ids(&found), ["first"]);
+
+    // Exact lookup still works, and short neighbors are not crowded out by the anchor.
+    let exact = fx
+        .read(json!({ "itemId": "huge", "before": 1, "after": 1, "maxBytes": 2000 }))
+        .await;
+    assert_eq!(ids(&exact), ["first", "huge", "last"]);
+    assert_keeps_both_ends(&exact, "huge", 2000);
+
+    // An oversized neighbor is left to the cursor, which returns it.
+    let window = fx.read(json!({ "itemId": "last", "before": 2 })).await;
+    assert_eq!(ids(&window), ["last"]);
+    let older = fx.read(json!({ "cursor": window["olderCursor"] })).await;
+    assert_eq!(ids(&older), ["huge"]);
+}
+
+#[tokio::test]
+async fn neighbors_share_a_bounded_payload_allowance() {
+    let fx = fixture().await;
+    let all: Vec<String> = (0..21).map(|n| format!("big{n:02}")).collect();
+    fx.seed(all.iter().map(|id| fx.user(id, "y".repeat(500_000))));
+
+    let window = fx
+        .read(json!({ "itemId": "big10", "before": 10, "after": 10, "maxBytes": 24000 }))
+        .await;
+    // Four 500 kB neighbors fit the 2 MiB allowance, the following side first.
+    assert_eq!(ids(&window), all[8..13]);
+    let older = fx.read(json!({ "cursor": window["olderCursor"] })).await;
+    assert_eq!(ids(&older), ["big07"]);
+    let newer = fx.read(json!({ "cursor": window["newerCursor"] })).await;
+    assert_eq!(ids(&newer), ["big13"]);
 }
 
 #[tokio::test]

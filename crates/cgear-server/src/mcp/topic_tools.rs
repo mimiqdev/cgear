@@ -190,7 +190,7 @@ pub(super) fn definitions() -> Vec<Value> {
                         "type": "integer",
                         "minimum": 256,
                         "maximum": 24000,
-                        "description": "Maximum total UTF-8 bytes of the returned items array (default 16000, max 24000). Clipped items carry truncated: true."
+                        "description": "Maximum serialized bytes of the returned items array (default 16000). Values outside 256-24000 are rejected. Clipped items keep their start and end and carry truncated: true."
                     }
                 },
                 "required": ["threadId"],
