@@ -197,7 +197,7 @@ export async function runStarterPromptSend(
     return "skipped";
   }
 
-  if (deps.getDraft(deps.environmentId, deps.threadId).trim().length > 0) {
+  if (deps.getDraft(deps.environmentId, deps.threadId).length > 0) {
     deps.onDraftConflict();
     if (deps.isActiveThread(deps.environmentId, deps.threadId)) {
       deps.onFocusComposer();

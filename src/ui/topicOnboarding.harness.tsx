@@ -37,10 +37,18 @@ export default function TopicOnboardingHarness() {
     "lead_3",
     "Substantial brief text to trigger async suggestion loading cleanly.",
   );
+  const topic4 = makeTopic("topic_4", "Topic Four", "lead_4", "");
+  const topic5 = makeTopic("topic_5", "Topic Five", "lead_5", "");
   const topics: Record<string, TopicShell> = {
     topic_1: topic1,
     topic_2: topic2,
     topic_3: topic3,
+    topic_4: topic4,
+    topic_5: topic5,
+  };
+  const restoredDrafts: Record<string, string> = {
+    lead_4: "Restored draft text",
+    lead_5: "   ",
   };
 
   const activeTopicId = signal<string>("topic_1");
@@ -58,10 +66,12 @@ export default function TopicOnboardingHarness() {
   let lastOpeningKey: string | null = null;
   effect(() => {
     const next = activeOpeningKey();
+    const tid = activeTopic().leadThreadId;
     if (next !== lastOpeningKey) {
       lastOpeningKey = next;
-      dismissedOpeningKey.set(null);
-      draft.set("");
+      const restored = restoredDrafts[tid] ?? "";
+      draft.set(restored);
+      dismissedOpeningKey.set(restored.length > 0 ? next : null);
     }
   });
 
@@ -106,6 +116,8 @@ export default function TopicOnboardingHarness() {
         <Button label="Open T1" testID="switch-t1" onPress={() => activeTopicId.set("topic_1")} />
         <Button label="Open T2" testID="switch-t2" onPress={() => activeTopicId.set("topic_2")} />
         <Button label="Open T3" testID="switch-t3" onPress={() => activeTopicId.set("topic_3")} />
+        <Button label="Open T4" testID="switch-t4" onPress={() => activeTopicId.set("topic_4")} />
+        <Button label="Open T5" testID="switch-t5" onPress={() => activeTopicId.set("topic_5")} />
         <Button
           label="Type"
           testID="simulate-type"

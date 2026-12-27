@@ -2603,9 +2603,10 @@ export function Timeline(props: TimelineProps) {
             const activeEnvId = props.registry.activeEnvironmentId();
             const currentThread = thread();
             if (activeEnvId === null || currentThread === null) return null;
-            // Read reactive draftRevision so typing immediately dismisses onboarding.
+            // Read reactive draftRevision so typing or restored drafts (including whitespace)
+            // immediately dismiss onboarding.
             props.registry.draftRevision();
-            const hasDraft = props.registry.getDraft(activeEnvId, currentThread.id).trim().length > 0;
+            const hasDraft = props.registry.getDraft(activeEnvId, currentThread.id).length > 0;
             const topic = props.registry.getTopicForThread(activeEnvId, currentThread.id);
             if (
               !isEmptyTopicLeadThread({

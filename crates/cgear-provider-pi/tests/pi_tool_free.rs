@@ -402,3 +402,217 @@ exit 0
         pid_alive(desc_pid),
     );
 }
+
+#[tokio::test]
+async fn pi_wrapper_exits_first_under_empty_path_still_kills_descendant() {
+    let dir = TempDir::new("cgear-pi-empty-path");
+    let empty_bin = dir.path().join("empty-bin");
+    fs::create_dir(&empty_bin).unwrap();
+    let pid_file = dir.path().join("wrapper.pid");
+    let desc_pid_file = dir.path().join("desc.pid");
+    let bin = dir.path().join("wrap-exit-no-path.sh");
+    write_executable(
+        &bin,
+        r#"#!/bin/bash
+set -euo pipefail
+echo "$$" > "$PID_OUT"
+(
+  trap '' TERM
+  /bin/sleep 60
+) &
+echo "$!" > "$DESC_PID_OUT"
+exit 0
+"#,
+    );
+
+    let orig_path = std::env::var_os("PATH");
+    struct PathGuard(Option<std::ffi::OsString>);
+    impl Drop for PathGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.0 {
+                    Some(v) => std::env::set_var("PATH", v),
+                    None => std::env::remove_var("PATH"),
+                }
+            }
+        }
+    }
+    let _path_guard = PathGuard(orig_path);
+    // SAFETY: integration tests run with `--test-threads=1` and PathGuard restores PATH on drop.
+    unsafe {
+        std::env::set_var("PATH", &empty_bin);
+    }
+
+    let adapter = PiProviderAdapter::new(
+        PiAdapterConfig::new(ProviderInstanceId::new("pi-empty-path"))
+            .with_binary_path(bin.to_string_lossy())
+            .with_extension_cache_dir(dir.path().join("ext-cache"))
+            .with_request_timeout(Duration::from_secs(30)),
+    );
+
+    let mut env = BTreeMap::new();
+    env.insert("PID_OUT".into(), pid_file.to_string_lossy().into_owned());
+    env.insert(
+        "DESC_PID_OUT".into(),
+        desc_pid_file.to_string_lossy().into_owned(),
+    );
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let open_fut = adapter.open_session(
+        ProviderOpenSessionInput {
+            session_id: SessionId::generate(),
+            thread_id: ThreadId::generate(),
+            model_selection: ModelSelection {
+                instance_id: ProviderInstanceId::new("pi-empty-path"),
+                model: "default".into(),
+                options: vec![],
+            },
+            runtime_policy: ProviderRuntimePolicy {
+                runtime_mode: RuntimeMode::ApprovalRequired,
+                interaction_mode: InteractionMode::Default,
+                cwd: Some(dir.path().to_string_lossy().into_owned()),
+                max_runtime_mode: Some(RuntimeMode::ApprovalRequired),
+                env,
+                lead_gating: Some(LeadGatingPolicy::ToolFreeInference),
+                isolate_external_mcp: true,
+            },
+            native_thread_id: None,
+            extra_mcp_servers: vec![],
+            developer_instructions: None,
+        },
+        tx,
+    );
+
+    let timed_out = tokio::time::timeout(Duration::from_millis(350), open_fut).await;
+    assert!(timed_out.is_err(), "expected caller timeout while descendant holds pipes");
+
+    let wrapper_pid: i32 = fs::read_to_string(&pid_file)
+        .expect("wrapper pid")
+        .trim()
+        .parse()
+        .expect("valid wrapper pid");
+    let desc_pid: i32 = fs::read_to_string(&desc_pid_file)
+        .expect("descendant pid")
+        .trim()
+        .parse()
+        .expect("valid desc pid");
+
+    let mut all_exited = false;
+    for _ in 0..80 {
+        if !pid_alive(wrapper_pid) && !pid_alive(desc_pid) {
+            all_exited = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        all_exited,
+        "under empty PATH both wrapper (pid={wrapper_pid}, alive={}) and descendant (pid={desc_pid}, alive={}) must exit",
+        pid_alive(wrapper_pid),
+        pid_alive(desc_pid),
+    );
+}
+
+#[tokio::test]
+async fn pi_tool_free_rejects_fifo_and_oversized_credential_files_promptly() {
+    let dir = TempDir::new("cgear-pi-fifo");
+    let src_agent_dir = dir.path().join("src-agent");
+    fs::create_dir_all(&src_agent_dir).unwrap();
+    let fifo_path = src_agent_dir.join("models.json");
+    let mkfifo_status = std::process::Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .expect("run mkfifo");
+    assert!(mkfifo_status.success(), "mkfifo failed");
+
+    let bin = dir.path().join("noop-pi.sh");
+    write_executable(&bin, "#!/usr/bin/env bash\nexit 0\n");
+    let adapter = PiProviderAdapter::new(
+        PiAdapterConfig::new(ProviderInstanceId::new("pi-fifo"))
+            .with_binary_path(bin.to_string_lossy())
+            .with_extension_cache_dir(dir.path().join("ext-cache"))
+            .with_request_timeout(Duration::from_secs(5)),
+    );
+
+    let before_dirs: std::collections::HashSet<_> = fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.file_name()))
+        .filter(|n| n.to_string_lossy().starts_with("cgear-pi-agent-"))
+        .collect();
+
+    let mut env = BTreeMap::new();
+    env.insert(
+        "PI_CODING_AGENT_DIR".into(),
+        src_agent_dir.to_string_lossy().into_owned(),
+    );
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let fifo_res = tokio::time::timeout(
+        Duration::from_secs(2),
+        adapter.open_session(
+            ProviderOpenSessionInput {
+                session_id: SessionId::generate(),
+                thread_id: ThreadId::generate(),
+                model_selection: ModelSelection {
+                    instance_id: ProviderInstanceId::new("pi-fifo"),
+                    model: "default".into(),
+                    options: vec![],
+                },
+                runtime_policy: ProviderRuntimePolicy {
+                    runtime_mode: RuntimeMode::ApprovalRequired,
+                    interaction_mode: InteractionMode::Default,
+                    cwd: Some(dir.path().to_string_lossy().into_owned()),
+                    max_runtime_mode: Some(RuntimeMode::ApprovalRequired),
+                    env: env.clone(),
+                    lead_gating: Some(LeadGatingPolicy::ToolFreeInference),
+                    isolate_external_mcp: true,
+                },
+                native_thread_id: None,
+                extra_mcp_servers: vec![],
+                developer_instructions: None,
+            },
+            tx,
+        ),
+    )
+    .await
+    .expect("FIFO credential check must not hang");
+    assert!(fifo_res.is_err(), "FIFO models.json must be rejected");
+
+    // Replace FIFO with oversized auth.json (> 1 MiB).
+    fs::remove_file(&fifo_path).unwrap();
+    fs::write(src_agent_dir.join("auth.json"), vec![b'a'; 1024 * 1024 + 1]).unwrap();
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let oversized_res = adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: SessionId::generate(),
+                thread_id: ThreadId::generate(),
+                model_selection: ModelSelection {
+                    instance_id: ProviderInstanceId::new("pi-fifo"),
+                    model: "default".into(),
+                    options: vec![],
+                },
+                runtime_policy: ProviderRuntimePolicy {
+                    runtime_mode: RuntimeMode::ApprovalRequired,
+                    interaction_mode: InteractionMode::Default,
+                    cwd: Some(dir.path().to_string_lossy().into_owned()),
+                    max_runtime_mode: Some(RuntimeMode::ApprovalRequired),
+                    env,
+                    lead_gating: Some(LeadGatingPolicy::ToolFreeInference),
+                    isolate_external_mcp: true,
+                },
+                native_thread_id: None,
+                extra_mcp_servers: vec![],
+                developer_instructions: None,
+            },
+            tx2,
+        )
+        .await;
+    assert!(oversized_res.is_err(), "oversized auth.json must be rejected");
+
+    let after_dirs: std::collections::HashSet<_> = fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.file_name()))
+        .filter(|n| n.to_string_lossy().starts_with("cgear-pi-agent-"))
+        .collect();
+    let leaked: Vec<_> = after_dirs.difference(&before_dirs).collect();
+    assert!(leaked.is_empty(), "isolated agent temp dirs must not leak: {leaked:?}");
+}

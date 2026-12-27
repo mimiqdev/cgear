@@ -59,3 +59,26 @@ test("typing dismisses onboarding permanently for the opening even after clearin
     app.dispose();
   }
 });
+
+test("reopening a thread with restored non-empty or whitespace-only draft stays dismissed after clearing", async () => {
+  const app = await open("./topicOnboarding.harness.tsx", {
+    platform: "linux",
+    width: 900,
+    height: 600,
+  });
+  try {
+    // Non-empty restored draft: dismissed immediately and stays dismissed when cleared.
+    await app.press("id:switch-t4");
+    await app.waitFor("id:topic-onboarding-empty-state", { state: "gone" });
+    await app.press("id:simulate-clear");
+    expect(app.texts()).toContain("yes");
+
+    // Whitespace-only restored draft: also dismissed immediately and stays dismissed when cleared.
+    await app.press("id:switch-t5");
+    await app.waitFor("id:topic-onboarding-empty-state", { state: "gone" });
+    await app.press("id:simulate-clear");
+    expect(app.texts()).toContain("yes");
+  } finally {
+    app.dispose();
+  }
+});

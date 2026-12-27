@@ -287,6 +287,36 @@ describe("topicOnboardingLogic", () => {
     expect(events).toEqual(["dismissed", "dispatch-started", "error"]);
   });
 
+  test("runStarterPromptSend treats whitespace-only draft as a draft conflict", async () => {
+    const busy = new Set<string>();
+    let conflicts = 0;
+    let dispatched = 0;
+    const outcome = await runStarterPromptSend({
+      environmentId: "env_1",
+      threadId: "th_ws",
+      prompt: "Inspect repo",
+      getDraft: () => "   ",
+      setDraft: async () => {},
+      dispatchSend: async () => {
+        dispatched += 1;
+      },
+      isActiveThread: () => true,
+      onDraftConflict: () => {
+        conflicts += 1;
+      },
+      onError: () => {},
+      onFocusComposer: () => {},
+      isKeyBusy: (k) => busy.has(k),
+      setKeyBusy: (k, flag) => {
+        if (flag) busy.add(k);
+        else busy.delete(k);
+      },
+    });
+    expect(outcome).toBe("conflict");
+    expect(conflicts).toBe(1);
+    expect(dispatched).toBe(0);
+  });
+
   test("runStarterPromptSend uses per-thread Set guard to prevent concurrent A->B->A duplicate sends", async () => {
     const busy = new Set<string>();
     const sentTo: string[] = [];

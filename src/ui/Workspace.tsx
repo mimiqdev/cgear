@@ -197,10 +197,21 @@ export function Workspace(props: WorkspaceProps) {
   });
   let lastOpeningKey: string | null = null;
   effect(() => {
-    const nextKey = activeOpeningKey();
-    if (nextKey !== lastOpeningKey) {
+    const envId = registry.activeEnvironmentId();
+    const threadId = registry.activeStore()?.activeThreadId() ?? null;
+    const nextKey = envId !== null && threadId !== null ? starterPromptContextKey(envId, threadId) : null;
+    // Observe draftRevision so restored drafts (including whitespace-only drafts)
+    // immediately mark the current opening dismissed and stay dismissed after clearing.
+    registry.draftRevision();
+    const openingChanged = nextKey !== lastOpeningKey;
+    if (openingChanged) {
       lastOpeningKey = nextKey;
       dismissedOnboardingOpeningKey.set(null);
+    }
+    if (envId !== null && threadId !== null && nextKey !== null) {
+      if (registry.getDraft(envId, threadId).length > 0) {
+        dismissedOnboardingOpeningKey.set(nextKey);
+      }
     }
   });
   const onboardingDismissed = computed(() => {

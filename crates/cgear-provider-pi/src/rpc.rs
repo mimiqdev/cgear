@@ -487,24 +487,24 @@ impl PiRpcConnection {
         {
             // Keep signaling the process group even if the direct child already exited,
             // so SIGTERM-ignoring descendants in the group cannot survive.
-            if !process_group_alive(pid).await {
+            if !process_group_alive(pid) {
                 return;
             }
-            let _ = signal_process_group(pid, "TERM").await;
+            let _ = signal_process_group(pid, libc::SIGTERM);
             let deadline = tokio::time::Instant::now() + TERMINATION_GRACE;
             while tokio::time::Instant::now() < deadline {
-                if !process_group_alive(pid).await {
+                if !process_group_alive(pid) {
                     return;
                 }
                 tokio::time::sleep(TERMINATION_POLL_INTERVAL).await;
             }
             // Escalate to SIGKILL for the entire process group and wait until gone (bounded).
-            if process_group_alive(pid).await {
-                let _ = signal_process_group(pid, "KILL").await;
+            if process_group_alive(pid) {
+                let _ = signal_process_group(pid, libc::SIGKILL);
                 self.kill_notify.notify_one();
                 let kill_deadline = tokio::time::Instant::now() + TERMINATION_GRACE;
                 while tokio::time::Instant::now() < kill_deadline {
-                    if !process_group_alive(pid).await {
+                    if !process_group_alive(pid) {
                         break;
                     }
                     tokio::time::sleep(TERMINATION_POLL_INTERVAL).await;
@@ -556,7 +556,7 @@ async fn watch_child_exit(
         _ = kill_notify.notified() => {
             #[cfg(unix)]
             if let Some(pid) = pgid {
-                let _ = signal_process_group(pid, "KILL").await;
+                let _ = signal_process_group(pid, libc::SIGKILL);
             }
             let _ = child.kill().await;
             let code = match child.wait().await {
@@ -578,18 +578,18 @@ async fn watch_child_exit(
     if let Some(pid) = pgid {
         if killed_early {
             let kill_deadline = tokio::time::Instant::now() + TERMINATION_GRACE;
-            while tokio::time::Instant::now() < kill_deadline && process_group_alive(pid).await {
-                let _ = signal_process_group(pid, "KILL").await;
+            while tokio::time::Instant::now() < kill_deadline && process_group_alive(pid) {
+                let _ = signal_process_group(pid, libc::SIGKILL);
                 tokio::time::sleep(TERMINATION_POLL_INTERVAL).await;
             }
         } else {
-            while process_group_alive(pid).await {
+            while process_group_alive(pid) {
                 tokio::select! {
                     _ = kill_notify.notified() => {
-                        let _ = signal_process_group(pid, "KILL").await;
+                        let _ = signal_process_group(pid, libc::SIGKILL);
                         let kill_deadline = tokio::time::Instant::now() + TERMINATION_GRACE;
-                        while tokio::time::Instant::now() < kill_deadline && process_group_alive(pid).await {
-                            let _ = signal_process_group(pid, "KILL").await;
+                        while tokio::time::Instant::now() < kill_deadline && process_group_alive(pid) {
+                            let _ = signal_process_group(pid, libc::SIGKILL);
                             tokio::time::sleep(TERMINATION_POLL_INTERVAL).await;
                         }
                         break;
@@ -750,21 +750,28 @@ pub(crate) fn summarize_pi_error(error: Option<&Value>) -> String {
 }
 
 #[cfg(unix)]
-async fn signal_process_group(pid: u32, signal: &str) -> bool {
-    Command::new("kill")
-        .arg(format!("-{signal}"))
-        .arg("--")
-        .arg(format!("-{pid}"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await
-        .map(|s| s.success())
-        .unwrap_or(false)
+fn signal_process_group(pid: u32, signal: libc::c_int) -> Result<(), i32> {
+    let Ok(pgid) = i32::try_from(pid) else {
+        return Err(libc::ESRCH);
+    };
+    if pgid <= 0 {
+        return Err(libc::ESRCH);
+    }
+    // SAFETY: kill(-pgid, signal) signals the child's own process group (created via process_group(0)).
+    if unsafe { libc::kill(-pgid, signal) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EINVAL))
+    }
 }
 
 #[cfg(unix)]
-async fn process_group_alive(pid: u32) -> bool {
-    signal_process_group(pid, "0").await
+fn process_group_alive(pid: u32) -> bool {
+    match signal_process_group(pid, 0) {
+        Ok(()) => true,
+        // Only ESRCH proves the process group no longer exists; errors like EPERM mean it is still alive.
+        Err(code) => code != libc::ESRCH,
+    }
 }

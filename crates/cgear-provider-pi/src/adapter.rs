@@ -493,6 +493,9 @@ enum LateTerminalExpectation {
     ExpectEndAndSettled,
 }
 
+/// Maximum size allowed when copying credential/model catalog files into an isolated agent dir.
+const MAX_ISOLATED_CREDENTIAL_BYTES: u64 = 1024 * 1024;
+
 /// Ephemeral isolated `PI_CODING_AGENT_DIR` containing only credential/model catalogs
 /// (excludes `SYSTEM.md`, `APPEND_SYSTEM.md`, `AGENTS.md`, `settings.json`, and extensions).
 struct IsolatedAgentDirGuard {
@@ -501,6 +504,8 @@ struct IsolatedAgentDirGuard {
 
 impl IsolatedAgentDirGuard {
     fn create(base_env: &BTreeMap<String, String>) -> Result<Self, ProviderAdapterError> {
+        use std::io::Read;
+
         let path = std::env::temp_dir().join(format!("cgear-pi-agent-{}", SessionId::generate()));
         let mut dir_builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
@@ -531,7 +536,15 @@ impl IsolatedAgentDirGuard {
         if let Some(src) = source_dir {
             for filename in ["auth.json", "models.json"] {
                 let from = src.join(filename);
-                let mut reader = match std::fs::File::open(&from) {
+                let mut reader_opts = std::fs::OpenOptions::new();
+                reader_opts.read(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    // O_NONBLOCK prevents indefinite blocking if a FIFO/device sits at the path.
+                    reader_opts.custom_flags(libc::O_NONBLOCK);
+                }
+                let reader = match reader_opts.open(&from) {
                     Ok(file) => file,
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                     Err(err) => {
@@ -540,6 +553,21 @@ impl IsolatedAgentDirGuard {
                         )));
                     }
                 };
+                let meta = reader.metadata().map_err(|err| {
+                    ProviderAdapterError::SessionOpenFailed(format!(
+                        "failed to stat Pi credential file '{filename}': {err}"
+                    ))
+                })?;
+                if !meta.is_file() {
+                    return Err(ProviderAdapterError::SessionOpenFailed(format!(
+                        "Pi credential source '{filename}' must be a regular file"
+                    )));
+                }
+                if meta.len() > MAX_ISOLATED_CREDENTIAL_BYTES {
+                    return Err(ProviderAdapterError::SessionOpenFailed(format!(
+                        "Pi credential file '{filename}' exceeds {MAX_ISOLATED_CREDENTIAL_BYTES}-byte limit"
+                    )));
+                }
                 let to = guard.path.join(filename);
                 let mut open_opts = std::fs::OpenOptions::new();
                 open_opts.write(true).create_new(true);
@@ -553,11 +581,17 @@ impl IsolatedAgentDirGuard {
                         "failed to create isolated Pi file '{filename}': {err}"
                     ))
                 })?;
-                std::io::copy(&mut reader, &mut writer).map_err(|err| {
+                let mut bounded = reader.take(MAX_ISOLATED_CREDENTIAL_BYTES + 1);
+                let copied = std::io::copy(&mut bounded, &mut writer).map_err(|err| {
                     ProviderAdapterError::SessionOpenFailed(format!(
                         "failed to copy Pi credential file '{filename}': {err}"
                     ))
                 })?;
+                if copied > MAX_ISOLATED_CREDENTIAL_BYTES {
+                    return Err(ProviderAdapterError::SessionOpenFailed(format!(
+                        "Pi credential file '{filename}' exceeds {MAX_ISOLATED_CREDENTIAL_BYTES}-byte limit"
+                    )));
+                }
             }
         }
         Ok(guard)
@@ -1063,7 +1097,17 @@ impl ProviderAdapter for PiProviderAdapter {
             )
         };
         let isolated_agent_dir = if is_tool_free {
-            Some(IsolatedAgentDirGuard::create(&base_env)?)
+            let env_for_agent_dir = base_env.clone();
+            let guard = tokio::task::spawn_blocking(move || {
+                IsolatedAgentDirGuard::create(&env_for_agent_dir)
+            })
+            .await
+            .map_err(|err| {
+                ProviderAdapterError::SessionOpenFailed(format!(
+                    "isolated Pi agent dir task failed: {err}"
+                ))
+            })??;
+            Some(guard)
         } else {
             None
         };
