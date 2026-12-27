@@ -1434,7 +1434,14 @@ export interface RunRecord {
 
 export type DelegatedNotification =
   | { kind: "delegated_task"; title: string; taskIds: DelegatedTaskId[]; parentRunId: RunId; status: RunStatus }
-  | { kind: "delegated_question"; title: string; taskId: DelegatedTaskId; requestId: RequestId; requestKind: RuntimeRequestKind };
+  | { kind: "delegated_question"; title: string; taskId: DelegatedTaskId; requestId: RequestId; requestKind: RuntimeRequestKind }
+  | { kind: "result_recovery"; results: DelegatedResultRef[] };
+
+/** Identity of one delegated result: the task and the child run that produced it. */
+export interface DelegatedResultRef {
+  taskId: DelegatedTaskId;
+  childRunId: RunId;
+}
 
 export type TurnItem =
   | {
@@ -1911,6 +1918,13 @@ export type OrchestrationCommand =
       taskId: DelegatedTaskId;
     }
   | {
+      type: "leadResummarize";
+      commandId: CommandId;
+      threadId: ThreadId;
+      runId: RunId;
+      results: DelegatedResultRef[];
+    }
+  | {
       type: "checkpointRollback";
       commandId: CommandId;
       threadId: ThreadId;
@@ -2148,6 +2162,15 @@ export interface PendingAttentionItem {
   title: string;
   summary?: string;
   createdAt: IsoDateTime;
+  /** Set only for `summary_interrupted`; `requestId` is then the task id. */
+  interruptedSummary?: InterruptedSummary;
+}
+
+export interface InterruptedSummary {
+  /** Result version to pass back in `leadResummarize`. */
+  childRunId: RunId;
+  /** Queued or running re-summarize turn that already covers this result. */
+  recoveryRunId?: RunId;
 }
 
 export type ShellStreamMessage =

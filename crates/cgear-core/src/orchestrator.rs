@@ -28,6 +28,7 @@ use crate::event_sink::{
 };
 use crate::peer_store::PeerStore;
 use crate::persistence::{Database, ReadPool};
+use crate::result_reports;
 use crate::projection::{
     EnvironmentMeta, NotificationMailboxEntry, ProjectionStore, ShellSnapshotData,
 };
@@ -1157,7 +1158,7 @@ impl Orchestrator {
                 }
                 let scratch_root = self.topic_scratch_root();
                 let session_active = self.session_active_check();
-                let decision = build_command(
+                let decision = plan_command(
                     tx,
                     command,
                     max_mode,
@@ -1430,6 +1431,9 @@ impl Orchestrator {
                     else {
                         return Ok(None);
                     };
+                    if result_reports::is_result_recovery_run(conn, parent_thread_id, parent_run_id)? {
+                        return Ok(None);
+                    }
                     if ProjectionStore::get_thread_shell(conn, child_thread_id)
                         .ok()
                         .flatten()
@@ -5911,6 +5915,7 @@ impl CommandReceiptExpectation {
             | OrchestrationCommand::CheckpointRollback { thread_id, .. }
             | OrchestrationCommand::ThreadGoalUpdate { thread_id, .. }
             | OrchestrationCommand::ThreadCompact { thread_id, .. }
+            | OrchestrationCommand::LeadResummarize { thread_id, .. }
             | OrchestrationCommand::SecretRequestRecord { thread_id, .. } => (
                 ExpectedAggregate::Exact {
                     kind: AggregateKind::Thread,
@@ -6280,6 +6285,14 @@ fn reopen_settled_thread(thread: &mut ThreadShell, now: &IsoDateTime) {
     thread.snoozed_until = None;
 }
 
+/// Results one re-summarize turn can carry without dropping to an index-only list.
+const MAX_RESUMMARIZE_RESULTS: usize = 40;
+
+const RESUMMARIZE_PREAMBLE: &str = "Re-summarize request from the user: the Worker results below \
+already finished, but the earlier summary run ended before reporting them. Report them now from \
+these persisted results. Do not re-run, re-delegate or message any Worker. If a result is \
+truncated, read it with task_status or cgear_thread_read.\n\n";
+
 fn normalize_thread_tags(tags: Vec<String>) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
@@ -6322,6 +6335,151 @@ fn normalize_thread_group(
     })
 }
 
+/// `build_command` for client commands. `LeadResummarize` is validated here and then
+/// takes the ordinary human-message path, so ceilings, grants and queueing are unchanged.
+/// A wrapper rather than recursion: `build_command`'s frame is too large to stack twice.
+#[allow(clippy::too_many_arguments)]
+fn plan_command(
+    tx: &Transaction<'_>,
+    command: OrchestrationCommand,
+    max_mode: RuntimeMode,
+    caller_link_origin: Option<&LinkOrigin>,
+    prepared_workspace: Option<WorkspaceBinding>,
+    lifecycle_cleanup: &mut Vec<ThreadLifecycleCleanup>,
+    mut notification: Option<DelegatedNotification>,
+    topic_scratch_root: Option<&std::path::Path>,
+    caller_session_id: Option<&str>,
+    session_active_check: Option<&SessionActiveCheck>,
+    explicit_grant: Option<cgear_contracts::DelegationGrant>,
+) -> Result<CommandDecision> {
+    let mut recovery = None;
+    let command = match command {
+        OrchestrationCommand::LeadResummarize {
+            command_id,
+            thread_id,
+            run_id,
+            results,
+        } => {
+            let reject = |error: String| CommandDecision::Reject {
+                aggregate_kind: AggregateKind::Thread,
+                aggregate_id: thread_id.to_string(),
+                command_type: "leadResummarize".to_owned(),
+                error,
+            };
+            let mut seen = std::collections::HashSet::new();
+            let results: Vec<_> = results
+                .into_iter()
+                .filter(|r| seen.insert(r.task_id.clone()))
+                .collect();
+            if results.is_empty() || results.len() > MAX_RESUMMARIZE_RESULTS {
+                return Ok(reject(format!(
+                    "re-summarize takes between 1 and {MAX_RESUMMARIZE_RESULTS} results"
+                )));
+            }
+            let unreported = result_reports::list_unreported(tx)?;
+            let mut pending = Vec::new();
+            for result in results {
+                let Some(found) = unreported.iter().find(|u| {
+                    u.task_id == result.task_id
+                        && u.child_run_id == result.child_run_id
+                        && u.parent_thread_id == thread_id
+                }) else {
+                    return Ok(reject(format!(
+                        "stale result: {} is already reported or has changed; refresh and retry",
+                        result.task_id
+                    )));
+                };
+                // Another click or client already scheduled this one.
+                if found.recovery_run_id.is_none() {
+                    pending.push(result);
+                }
+            }
+            if pending.is_empty() {
+                return Ok(CommandDecision::Commit(CommandCommit {
+                    command_id,
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type: "leadResummarize".to_owned(),
+                    events: Vec::new(),
+                    effects: Vec::new(),
+                    notifications: Vec::new(),
+                }));
+            }
+            if ProjectionStore::get_run(tx, &run_id)?.is_some() {
+                return Ok(reject(format!("run {run_id} already exists")));
+            }
+            let tasks = pending
+                .iter()
+                .map(|r| {
+                    ProjectionStore::get_delegated_task(tx, &r.task_id)?
+                        .context("unreported result lost its task")
+                })
+                .collect::<Result<Vec<_>>>()?;
+            // The per-turn cap above keeps every result in the detailed format.
+            let text = format!(
+                "{RESUMMARIZE_PREAMBLE}{}",
+                crate::wake_budget::format_delegated_completion_batch(
+                    &tasks,
+                    crate::wake_budget::MAX_DELEGATED_COMPLETION_BYTES
+                        - RESUMMARIZE_PREAMBLE.len(),
+                )
+            );
+            notification = Some(DelegatedNotification::ResultRecovery {
+                results: pending.clone(),
+            });
+            recovery = Some((thread_id.clone(), run_id.clone(), pending));
+            OrchestrationCommand::RunSendMessage {
+                command_id,
+                thread_id,
+                run_id,
+                text,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+                sender_thread_id: None,
+                model_selection: None,
+                queue_if_running: true,
+                fresh_context: false,
+                restart_active: false,
+                attachments: Vec::new(),
+                output_schema: None,
+            }
+        }
+        other => other,
+    };
+    let decision = build_command(
+        tx,
+        command,
+        max_mode,
+        caller_link_origin,
+        prepared_workspace,
+        lifecycle_cleanup,
+        notification,
+        topic_scratch_root,
+        caller_session_id,
+        session_active_check,
+        explicit_grant,
+    )?;
+    let Some((thread_id, run_id, results)) = recovery else {
+        return Ok(decision);
+    };
+    Ok(match decision {
+        CommandDecision::Commit(mut commit) => {
+            for result in &results {
+                result_reports::assign_recovery(tx, result, &run_id)?;
+            }
+            commit.command_type = "leadResummarize".to_owned();
+            CommandDecision::Commit(commit)
+        }
+        CommandDecision::Reject { error, .. } => CommandDecision::Reject {
+            aggregate_kind: AggregateKind::Thread,
+            aggregate_id: thread_id.to_string(),
+            command_type: "leadResummarize".to_owned(),
+            error,
+        },
+        existing => existing,
+    })
+}
+
 fn build_command(
     tx: &Transaction<'_>,
     command: OrchestrationCommand,
@@ -6358,7 +6516,14 @@ fn build_command(
         | OrchestrationCommand::RunCancelQueued { thread_id, run_id, .. }
         | OrchestrationCommand::RunEditQueued { thread_id, run_id, .. }
         | OrchestrationCommand::RunPromoteQueuedToSteer { thread_id, run_id, .. } = &command
-        && ProjectionStore::run_input_origin(tx, thread_id, run_id)?.1.is_some()
+        && let Some(origin) = ProjectionStore::run_input_origin(tx, thread_id, run_id)?.1
+        // A human-requested re-summarize may still be started or cancelled by hand.
+        && !(matches!(origin, DelegatedNotification::ResultRecovery { .. })
+            && matches!(
+                command,
+                OrchestrationCommand::RunStartQueued { .. }
+                    | OrchestrationCommand::RunCancelQueued { .. }
+            ))
     {
         return Ok(CommandDecision::Reject {
             aggregate_kind: AggregateKind::Thread,
@@ -10544,6 +10709,15 @@ fn build_command(
                     error: format!("parent run {parent_run_id} not found"),
                 });
             };
+            if result_reports::is_result_recovery_run(tx, &parent_thread_id, &parent_run_id)? {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: parent_thread_id.to_string(),
+                    command_type,
+                    error: "a re-summarize run only reports existing results and cannot delegate"
+                        .to_owned(),
+                });
+            }
             if ProjectionStore::get_run(tx, &child_run_id)?.is_some() {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
@@ -11314,6 +11488,7 @@ fn build_command(
                 "delegated_task",
                 task.task_id.as_str(),
             )?;
+            result_reports::dismiss_pending(tx, &task.task_id)?;
             events.push(thread_event(&parent_thread_id,
                 OrchestrationEvent::DelegatedTaskUpdated { task }));
             Ok(CommandDecision::Commit(CommandCommit {
@@ -11325,6 +11500,9 @@ fn build_command(
                 effects: Vec::new(),
                 notifications: Vec::new(),
             }))
+        }
+        OrchestrationCommand::LeadResummarize { .. } => {
+            anyhow::bail!("leadResummarize must be planned by plan_command")
         }
         OrchestrationCommand::DelegatedTaskAcknowledgeCompletion {
             command_id,
@@ -12450,6 +12628,7 @@ fn withdraw_waiting_completion(
         }), ..
     } = &mut item else { return Ok(false) };
     task_ids.retain(|id| id != &task.task_id);
+    result_reports::release_withdrawn(tx, &task.task_id, id)?;
     if task_ids.is_empty() {
         let mut run = ProjectionStore::get_run(tx, id)?.context("missing queued wake")?;
         run.status = RunStatus::Cancelled;

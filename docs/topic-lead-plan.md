@@ -118,6 +118,7 @@ flowchart LR
     * `topics.automation_paused`（独立于 `queue_held`，覆盖自动唤醒/排队唤醒/`/goal`/重启恢复）+ `max_auto_turns_per_human_turn` 耗尽自动暂停；
     * 投递前 8 秒持久化 `deliver_after` 合并窗口 + `merge_waiting_completion` 与 `withdraw_waiting_completion` 共用 24,000 字节总预算函数（含分页尾注）；
     * `CompletionDelivery::Acknowledged` 精确消费（普通分页不误消费）+ `observed_by_run_id` 异常终止投影；
+    * 2026-12-27 更正（#121）：异常终止投影改按结果身份记录汇报回合，并提供显式重新汇总，见 [topic-lead.md §5.2](topic-lead.md)。
     * 四维正交状态派生（自动推进 / 执行 / 待办 / 连接）。
 * **验收**：
   * 覆盖必测 **#4（Acknowledged 去重与中断兜底）**、**#5（后半：`automation_paused` 与自动推进上限）**、**#9（>10 Worker 首次合并与撤回重组均 ≤ 24 KB）**、**#11（冷启动折叠 Worker 密钥待办）**。

@@ -8,6 +8,7 @@ pub mod orchestrator;
 pub mod peer_store;
 pub mod persistence;
 pub mod projection;
+mod result_reports;
 pub mod rollover_handoff;
 pub mod run_output;
 pub mod settings_store;
@@ -69,6 +70,7 @@ pub use projection::{
     ShellSnapshotData, StoredEvent, StoredOutboxEffect, THREAD_HISTORY_MAX_RAW_TURNS,
     TOOL_CALL_COMPACT_THRESHOLD_BYTES, ThreadHistoryPagePolicy, compact_tool_call_for_page,
 };
+pub use result_reports::is_result_recovery_run;
 pub use run_output::{
     MAX_OUTPUT_SCHEMA_BYTES, output_instructions, validate_output_against_schema,
     validate_output_schema,

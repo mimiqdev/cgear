@@ -5,10 +5,12 @@ import type { EnvironmentId, TopicId } from "../contracts";
 import type { ClientRegistry } from "../runtime/registry";
 import { UiIcon } from "./icons";
 import {
+  dispatchResummarize,
   filterAttentionByTopic,
   formatAttentionKindLabel,
   isHighAttentionKind,
   remoteAttentionBlocker,
+  resummarizeAction,
   type AttentionKey,
   type ScopedAttentionItem,
 } from "./needsYouLogic";
@@ -26,6 +28,7 @@ export interface NeedsYouPageProps {
 export function NeedsYouPage(props: NeedsYouPageProps) {
   const resumingKey = signal<string | null>(null);
   const errorMessage = signal<string | null>(null);
+  const resummarizingKey = signal<string | null>(null);
 
   const allItems = computed<ScopedAttentionItem[]>(() => props.registry.getAllPendingAttention());
   const visibleItems = computed<ScopedAttentionItem[]>(() =>
@@ -57,6 +60,18 @@ export function NeedsYouPage(props: NeedsYouPageProps) {
     } finally {
       resumingKey.set(null);
     }
+  }
+
+  async function handleResummarize(entry: ScopedAttentionItem): Promise<void> {
+    if (resummarizingKey() !== null) return;
+    resummarizingKey.set(entry.key);
+    errorMessage.set(null);
+    const error = await dispatchResummarize(
+      (environmentId, command) => props.registry.dispatchCommand(environmentId, command),
+      entry,
+    );
+    errorMessage.set(error);
+    resummarizingKey.set(null);
   }
 
   return (
@@ -203,6 +218,19 @@ export function NeedsYouPage(props: NeedsYouPageProps) {
                     disabled={resumingKey() === entry().key}
                     testID={`needs-you-resume-${entry().item.topicId ?? ""}`}
                     onPress={() => void handleResumePausedTopic(entry())}
+                  />
+                </If>
+                <If when={resummarizeAction(entry()) !== null}>
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    label={resummarizeAction(entry())?.label ?? ""}
+                    disabled={
+                      resummarizeAction(entry())?.disabled === true ||
+                      resummarizingKey() === entry().key
+                    }
+                    testID={`needs-you-resummarize-${entry().item.requestId}`}
+                    onPress={() => void handleResummarize(entry())}
                   />
                 </If>
               </View>

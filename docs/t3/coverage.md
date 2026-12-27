@@ -324,6 +324,8 @@ A43 `2f4354b`、A17 `37b111b` 与 A18 `f903871` 加主线接线。Rust 全工作
 
 2026-12-23 集成复测通过。A48 裁剪恢复与空闲重试（`3b1fc7c`）和 A50 会话切换决策（`839c4a0`）已合入，核心测试 105 项通过。A18 关闭握手（`6452d9a`）与 A52、服务集成共 9 项通过。A19 按用户决定暂用明文分键保存。NSH 72 项及隔离验收 43 步通过。A45 可开始核对排队与引导，A50 适配器切换计划和 A19 原生密钥环仍未完成。
 
+2026-12-27 · #121 中断汇总恢复（基线 `a28ade5`，属 C-Gear Topic + Lead 能力，无 T3 对照项）。已实现按结果身份记录汇报回合、`leadResummarize` 命令、Needs You 与 ApprovalBar 的 Re-summarize 按钮，以及汇总回合的派发类 MCP 工具拦截。Rust 集成测试覆盖中断后无关成功、显式恢复、子集、失败与取消、重启、重复与并发、过期身份、权限与暂停、未被接收的 Steer。`needsYouLogic` 测试经 Node 临时垫片运行通过。执行机未安装 NSH，`nsh check`、`nsh test`、Web 打包和界面操作均未验证，真实服务商下的汇总回合也未验证。
+
 ### NSH 延期项
 
 **DELAY A19 · 原生凭据保护（2026-12-23）**。T3 `739704f1` 的 `packages/client-runtime/src/connection/credentialStore.ts` 将凭据与资料分离。运行 `nsh --version` 确认 0.10.1 (b799cb0)，查阅 `src/.nsh/types/nsh/index.d.ts:452-469` 及 `~/.nsh/runtime/web/nsh.js:2032-2056`，宿主只提供明文 Storage，Linux 无可用密钥环接口。按用户决定暂用明文，配对页提示风险。建议 NSH 提供系统密钥环读写、删除、能力查询及锁定错误，在 Linux 接入 Secret Service 或 KWallet。接口可用后在有、无及锁定密钥环环境复测配对、重载、轮换和撤销，确认受保护路径不写明文。见 A19 记录。

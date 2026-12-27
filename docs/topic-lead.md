@@ -297,6 +297,11 @@ enforcement        : 'enforced' | 'advisory' | 'unsupported'
   * 使用独立字段（不复用会被中断、手动排队恢复和重启恢复改写的 `threads.queue_held`）——暂停期间**用户仍可正常与 Lead 对话**，正在跑的 Worker 正常完成并保留结果与 `Needs You` 项，但服务端统一阻止**已排队唤醒、自动唤醒、`/goal` 续跑、重启自动续跑及新的自动派发**；用户显式恢复后再按合并规则统一投递积压结果。
   * **防无限烧额度**：`max_auto_turns_per_human_turn`（默认 15，0 为不限）限制单次人工触发后的连续自动推进回合数，耗尽时自动置 `automation_paused = 1` 并向 `Needs You` 发出提示等待人类确认继续。
 * **复用 `CompletionDelivery::Acknowledged` + 汇总中断兜底**（[orchestration.rs:621](../crates/cgear-contracts/src/orchestration.rs#L621)）：不引入单独 `ReportedState`。仅当 Lead 通过 `task_status` 或 `cgear_topic_thread_read` **实际读取终态结果内容**时才标记 `Acknowledged`（列表查询或普通分页不误消费）。若记录的 `observed_by_run_id` 随后以 `failed / interrupted / cancelled` 异常结束，UI 直接向用户展示「子任务已完成，Lead 汇总中断 · 重新汇总」入口，防结果漏报。
+  * **2026-12-27 更正（#121）**：上一条中“不引入单独 `ReportedState`”与“后续异常即展示”的做法已被替换。原投影按“同线程有更晚的成功回合”清除待办，无关对话也会让结果消失。现由 `delegated_result_reports` 按结果身份 `(taskId, childRunId)` 记录应汇报它的 Lead 回合，与服务商接收、结果读取分开：
+    * 仅当该回合成功结束且确实收到结果时记为已汇报。尚未被服务商接收的中途 Steer 不算。
+    * 汇总回合失败、中断或取消后（含在唤醒确认前手动停止），结果保留在 `Needs You`。无关的成功回合、打开 Chat、`task_status`、补读历史和 `cgear_task_dispose` 都不能清除它。
+    * `Needs You` 与 `ApprovalBar` 的 `Re-summarize` 发送 `leadResummarize`。它按持久化结果生成一条人类消息，沿用普通消息的权限上限、授权快照和排队规则，暂停自动推进时仍可用；该回合不能派发或向 Worker 发消息。重复点击与多客户端只生成一个回合，身份过期时拒绝并刷新。单次最多 40 个结果，只清除本次覆盖的结果。
+    * 用量限额续跑和重启续跑不视为汇报，结果仍需显式重新汇总。跨机 Peer 委派（`remote_delegations`）不在本投影内。
 * **投递前持久化合并窗口（8 秒）**：
   * 在 `notification_mailbox` 投递给 Lead **之前**设置持久化 `deliver_after` 合并窗口（最大 **8 秒**），避免空闲 Lead 收到第 1 个结果就立刻开回合、或运行中 Lead 被逐条 Steer；若该批次所有并发子任务提前全部完成则立刻投递；人类 `Ask` / 密钥请求立即呈现不等待。
   * **统一预算函数（覆盖首次合并与撤回重组）**：`merge_waiting_completion` 与 [withdraw_waiting_completion](../crates/cgear-core/src/orchestrator.rs#L10614) 必须共用同一个预算格式化函数，严格执行**总字节上限 `24,000` bytes**（远低于现有 [orchestrator.rs:10685](../crates/cgear-core/src/orchestrator.rs#L10685) 的 96,000 字节拆分阈值），且**省略引用索引计入总预算**；单条按头尾截断，若连紧凑引用索引自身也超出总预算，则只输出可容纳的前 K 条 `threadId / taskId / status` 并附带分页尾注（`... 另有 M 项已完成任务，请调用 cgear_topic_get 或 task_status 分页查看`）。

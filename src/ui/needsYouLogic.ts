@@ -1,6 +1,8 @@
 import type {
   AttentionRequestKind,
+  CommandReceipt,
   EnvironmentId,
+  OrchestrationCommand,
   PendingAttentionItem,
   ThreadId,
   ThreadShell,
@@ -168,6 +170,49 @@ export function computeFourDimTopicStatus(input: {
     attentionCount: Math.max(0, input.attentionCount),
     connection: input.isConnected ? "live" : "stale",
   };
+}
+
+/**
+ * Re-summarize button for an interrupted-summary item, or null when it has none.
+ * A queued or running re-summarize keeps the item visible with the button disabled.
+ */
+export function resummarizeAction(
+  entry: Pick<ScopedAttentionItem, "item" | "stale">,
+): { label: string; disabled: boolean } | null {
+  const summary = entry.item.interruptedSummary;
+  if (entry.item.requestKind !== "summary_interrupted" || summary === undefined || entry.stale) {
+    return null;
+  }
+  return summary.recoveryRunId === undefined
+    ? { label: "Re-summarize", disabled: false }
+    : { label: "Re-summarizing…", disabled: true };
+}
+
+/**
+ * Schedules a Lead summary of this item's persisted result. Resolves to the reason when
+ * the server refuses (for example a stale result); the attention stream then refreshes.
+ */
+export async function dispatchResummarize(
+  dispatch: (
+    environmentId: EnvironmentId,
+    command: Extract<OrchestrationCommand, { type: "leadResummarize" }>,
+  ) => Promise<CommandReceipt>,
+  entry: Pick<ScopedAttentionItem, "environmentId" | "item">,
+): Promise<string | null> {
+  const summary = entry.item.interruptedSummary;
+  if (summary === undefined) return null;
+  try {
+    const receipt = await dispatch(entry.environmentId, {
+      type: "leadResummarize",
+      commandId: crypto.randomUUID(),
+      threadId: entry.item.threadId,
+      runId: crypto.randomUUID(),
+      results: [{ taskId: entry.item.requestId, childRunId: summary.childRunId }],
+    });
+    return receipt.status === "rejected" ? (receipt.error ?? "Re-summarize was rejected.") : null;
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
 }
 
 export function formatAttentionKindLabel(kind: AttentionRequestKind): string {

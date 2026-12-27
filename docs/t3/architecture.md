@@ -92,6 +92,8 @@
 
 2026-12-24 A24 在当前 schema.sql 增加 delegated_completion_delivery，任务删除时级联清理。启动时建表，doctor 检查表是否存在。适配器接受结果后，任务投递事件与出箱成功同事务提交。
 
+2026-12-27 #121 在当前 schema.sql 增加 delegated_result_reports（主键 task_id + child_run_id，任务删除时级联清理），记录应汇报该结果的父线程运行，仅在其成功结束后写入 reported_at。新表启动时自动创建；本变更前中断的汇总没有记录，不回填。
+
 2026-12-23 命令输出走 subscribeCommandOutput / unsubscribeCommandOutput，按 threadId 与 itemId 隔离。commandOutput 携带 seq、kind、text、truncated、running。使用 64 KiB 尾部，截断与结束时整段替换。NSH 仅在展开时订阅。计划保存的首次文件写入使用 createOnly，目标已存在时返回冲突。确认覆盖改用 ifRevisions，仅传已预览版本。
 
 2026-12-23 A54 回退通过 provider_turn_bindings 记录派发顺序、会话和原生回合，checkpoint_recovery 记录原生调用及文件恢复之间的进度。两张表由当前 schema.sql 创建。doctor 检查两表。共享适配器接口只在 Rust 内部使用。

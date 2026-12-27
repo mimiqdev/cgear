@@ -664,3 +664,166 @@ async fn topic_lead_mcp_tools_are_eager_enforced_and_block_mutating_tools() {
         assert_eq!(via_proxy.code, "tool_unavailable", "proxy {blocked}: {via_proxy:?}");
     }
 }
+
+#[tokio::test]
+async fn resummarize_run_cannot_delegate_or_message_workers() {
+    let dir = TempDir::new("cgear-resummarize-mcp");
+    let db = Database::open(&dir.path().join("cgear.db")).expect("db");
+    let orch = Orchestrator::new(db, OrchestratorConfig::default());
+    let registry = ProviderRegistry::new();
+    registry.register(
+        Arc::new(RecordingLeadAdapter::new(
+            "codex-enforced",
+            LeadEnforcementLevel::Enforced,
+            SessionOpenDisposition::Created,
+        )),
+        "Codex Enforced",
+        true,
+    );
+    let model = ModelSelection {
+        instance_id: ProviderInstanceId::new("codex-enforced"),
+        model: "default".into(),
+        options: vec![],
+    };
+    let project_id = ProjectId::generate();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    orch.dispatch(OrchestrationCommand::ProjectCreate {
+        command_id: CommandId::generate(),
+        project_id: project_id.clone(),
+        title: "repo".into(),
+        workspace_root: repo.to_string_lossy().into_owned(),
+        default_model_selection: None,
+    })
+    .await
+    .unwrap();
+    let lead = ThreadId::generate();
+    orch.dispatch(OrchestrationCommand::TopicCreate {
+        command_id: CommandId::generate(),
+        topic_id: TopicId::generate(),
+        slug: "resummarize".into(),
+        title: "Resummarize".into(),
+        brief_md: String::new(),
+        lead_thread_id: lead.clone(),
+        scratch_project_id: ProjectId::generate(),
+        provider_instance_id: ProviderInstanceId::new("codex-enforced"),
+        model_selection: model.clone(),
+        strict_enforcement: false,
+        worker_runtime_ceiling: Some(RuntimeMode::FullAccess),
+        max_auto_turns_per_human_turn: Some(15),
+        projects: vec![TopicProjectLinkInput {
+            project_id: project_id.clone(),
+            is_primary: true,
+            note: String::new(),
+        }],
+    })
+    .await
+    .unwrap();
+
+    let lead_run = RunId::generate();
+    orch.dispatch(OrchestrationCommand::RunSendMessage {
+        command_id: CommandId::generate(),
+        thread_id: lead.clone(),
+        run_id: lead_run.clone(),
+        text: "Delegate".into(),
+        created_by: Actor::User,
+        creation_source: CreationSource::Client,
+        sender_thread_id: None,
+        model_selection: None,
+        queue_if_running: true,
+        fresh_context: false,
+        restart_active: false,
+        attachments: vec![],
+        output_schema: None,
+    })
+    .await
+    .unwrap();
+    let task_id = DelegatedTaskId::generate();
+    let worker = ThreadId::generate();
+    let worker_run = RunId::generate();
+    orch.dispatch(OrchestrationCommand::DelegatedTaskCreate {
+        command_id: CommandId::generate(),
+        task_id: task_id.clone(),
+        parent_thread_id: lead.clone(),
+        parent_run_id: lead_run.clone(),
+        child_thread_id: worker.clone(),
+        child_run_id: worker_run.clone(),
+        title: "Worker".into(),
+        task: "Work".into(),
+        role: None,
+        model_selection: model,
+        runtime_mode: RuntimeMode::FullAccess,
+        interaction_mode: InteractionMode::Default,
+        client_request_id: None,
+        isolation: Some(WorkspaceMode::Shared),
+        wake_policy: DelegatedWakePolicy::OnComplete,
+        target_project_id: Some(project_id),
+        target_thread_id: None,
+        context_policy: None,
+    })
+    .await
+    .unwrap();
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: worker,
+        run_id: worker_run.clone(),
+        native_turn_id: None,
+        summary: Some("done".into()),
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+    orch.mark_delegated_task_delivered_by(&task_id, Some(&lead_run))
+        .await
+        .unwrap();
+    orch.ingest_provider_event(ProviderEvent::TurnFailed {
+        thread_id: lead.clone(),
+        run_id: lead_run,
+        native_turn_id: None,
+        message: "disconnected".into(),
+        code: None,
+        retryable: true,
+        failed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+
+    let recovery = RunId::generate();
+    let receipt = orch
+        .dispatch(OrchestrationCommand::LeadResummarize {
+            command_id: CommandId::generate(),
+            thread_id: lead.clone(),
+            run_id: recovery.clone(),
+            results: vec![DelegatedResultRef {
+                task_id: task_id.clone(),
+                child_run_id: worker_run,
+            }],
+        })
+        .await
+        .unwrap();
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted, "{:?}", receipt.error);
+
+    let svc = OrchestratorMcpService::new(
+        orch.clone(),
+        registry,
+        McpRunScope {
+            parent_thread_id: lead,
+            parent_run_id: recovery,
+            session_epoch: 1,
+            effective_runtime_mode: RuntimeMode::FullAccess,
+            active: true,
+        },
+    );
+    for blocked in ["delegate_task", "cgear_thread_send", "task_cancel", "cgear_task_dispose"] {
+        let err = svc
+            .call_tool(blocked, &json!({}))
+            .await
+            .expect_err("dispatch tools are blocked while re-summarizing");
+        assert_eq!(err.code, "tool_unavailable", "{blocked}: {err:?}");
+    }
+    let status = svc
+        .call_tool("task_status", &json!({ "taskId": task_id }))
+        .await
+        .expect("persisted results stay readable");
+    assert_eq!(status["summary"], "done");
+}

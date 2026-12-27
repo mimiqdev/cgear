@@ -836,6 +836,25 @@ enum ThreadToolRole {
     },
 }
 
+/// Default-deny allowlist for a human-requested re-summarize run: reading
+/// persisted results and Topic state, never dispatching or messaging Workers.
+const RESULT_RECOVERY_ALLOWED_TOOLS: &[&str] = &[
+    "orchestrator_capabilities",
+    "tool_search",
+    "tool_call",
+    "task_status",
+    "cgear_thread_list",
+    "cgear_thread_read",
+    "cgear_thread_search",
+    "cgear_topic_get",
+    "cgear_topic_memory_list",
+    "cgear_topic_memory_get",
+    "cgear_topic_memory_upsert",
+    "cgear_topic_memory_supersede",
+    "cgear_topic_thread_read",
+    "cgear_submit_output",
+];
+
 /// Default-deny minimal MCP allowlist for `contextPolicy: "blind"` sessions.
 /// Blocks all thread listing, search, history reads, topic reads/writes, project reads,
 /// delegation, thread creation, and pending request inspection.
@@ -910,6 +929,7 @@ struct ResolvedToolAccess {
     instance_status: InstanceToolStatus,
     is_subagent: bool,
     role: ThreadToolRole,
+    result_recovery: bool,
 }
 
 impl ResolvedToolAccess {
@@ -975,6 +995,12 @@ impl ResolvedToolAccess {
         {
             return Some(format!(
                 "Tool `{}` is blocked for blind context-policy sessions (default-deny).",
+                spec.name
+            ));
+        }
+        if self.result_recovery && !RESULT_RECOVERY_ALLOWED_TOOLS.contains(&spec.name) {
+            return Some(format!(
+                "Tool `{}` is blocked while re-summarizing: report the persisted results without starting or messaging Workers.",
                 spec.name
             ));
         }
@@ -1505,7 +1531,7 @@ impl OrchestratorMcpService {
     }
 
     fn resolve_tool_access(&self) -> Result<ResolvedToolAccess, McpToolError> {
-        let (instance_id, is_subagent, role) = {
+        let (instance_id, is_subagent, role, result_recovery) = {
             let db = self
                 .orchestrator
                 .db()
@@ -1562,7 +1588,13 @@ impl OrchestratorMcpService {
             let instance_id = run
                 .map(|r| r.provider_instance_id)
                 .or_else(|| thread.map(|t| t.provider_instance_id));
-            (instance_id, is_subagent, role)
+            let result_recovery = cgear_core::is_result_recovery_run(
+                conn,
+                &self.scope.parent_thread_id,
+                &self.scope.parent_run_id,
+            )
+            .map_err(|e| McpToolError::internal(e.to_string()))?;
+            (instance_id, is_subagent, role, result_recovery)
         };
         let instance_status = match instance_id
             .as_ref()
@@ -1580,6 +1612,7 @@ impl OrchestratorMcpService {
             instance_status,
             is_subagent,
             role,
+            result_recovery,
         })
     }
 
@@ -4618,6 +4651,7 @@ fn sync_remote_attention_to_local(
                 title,
                 summary,
                 created_at: req.created_at.clone(),
+                interrupted_summary: None,
             });
         }
         for item in &detail.items {
@@ -4643,6 +4677,7 @@ fn sync_remote_attention_to_local(
                     },
                     summary: (!reason.trim().is_empty()).then(|| reason.clone()),
                     created_at: created_at.clone(),
+                    interrupted_summary: None,
                 });
             }
         }
