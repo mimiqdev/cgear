@@ -148,11 +148,6 @@ impl Drop for TempDirGuard {
     }
 }
 
-/// Builds a deterministic sorted list of bound project identities and display names.
-pub fn bound_projects_fingerprint(bound_projects: &[(String, String)]) -> Vec<(String, String)> {
-    sorted_bound_projects(bound_projects)
-}
-
 /// Returns true only when the Topic carries sufficient Brief content for starter generation.
 /// Long titles alone intentionally do NOT bypass this requirement.
 pub fn has_enough_topic_context(_title: &str, brief_md: &str) -> bool {
@@ -390,7 +385,6 @@ async fn run_ephemeral_suggestion_turn(
     // Use cached snapshot descriptors only so onboarding never triggers live unisolated
     // provider discovery (which can load user extensions).
     let descriptors = registry.snapshot_descriptors();
-    let _ = deadline;
     let mut tool_free_ids = HashSet::new();
     for desc in &descriptors {
         if let Some(reg) = registry.get(&desc.instance_id)
@@ -998,11 +992,11 @@ mod tests {
     #[test]
     fn cache_key_avoids_delimiter_collisions_with_pipe_and_equals() {
         let a = sorted_bound_projects(&[
-            ("p1".to_owned(), "a=b|c=d".to_owned()),
+            ("p1".to_owned(), "a=b|p2=d".to_owned()),
         ]);
         let b = sorted_bound_projects(&[
             ("p1".to_owned(), "a=b".to_owned()),
-            ("c".to_owned(), "d".to_owned()),
+            ("p2".to_owned(), "d".to_owned()),
         ]);
         assert_ne!(a, b);
         let k1 = CacheKey {

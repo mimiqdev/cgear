@@ -1490,7 +1490,7 @@ export function ChatComposer(props: ChatComposerProps) {
     draftKey.set(key);
     activeRowSetDraft?.(value);
     if (environmentId !== null && threadId !== null) {
-      if (value.trim().length > 0) {
+      if (value.length > 0) {
         props.onUserInputActivity?.(environmentId, threadId);
       }
       void props.registry
@@ -5613,7 +5613,7 @@ export function ChatComposer(props: ChatComposerProps) {
                 const cursorOffset = selectionPosToTextOffset(doc, headPos);
                 const afterChip = isPosImmediatelyAfterContextChip(doc, headPos);
                 latestRowDraft = value;
-                if (value.trim().length > 0) {
+                if (value.length > 0) {
                   props.onUserInputActivity?.(rowEnvId, rowThreadId);
                 }
                 if (currentComposerKey() === rowKey) {

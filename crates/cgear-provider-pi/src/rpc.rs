@@ -544,30 +544,63 @@ async fn watch_child_exit(
     exit_tx: watch::Sender<Option<Option<i32>>>,
     kill_notify: Arc<tokio::sync::Notify>,
 ) {
-    let code = tokio::select! {
+    let pgid = child.id();
+    let (code, killed_early) = tokio::select! {
         res = child.wait() => match res {
-            Ok(status) => status.code(),
+            Ok(status) => (status.code(), false),
             Err(err) => {
                 debug!("pi wait error: {err}");
-                None
+                (None, false)
             }
         },
         _ = kill_notify.notified() => {
             #[cfg(unix)]
-            if let Some(pid) = child.id() {
+            if let Some(pid) = pgid {
                 let _ = signal_process_group(pid, "KILL").await;
             }
             let _ = child.kill().await;
-            match child.wait().await {
+            let code = match child.wait().await {
                 Ok(status) => status.code(),
                 Err(err) => {
                     debug!("pi wait after kill error: {err}");
                     None
                 }
-            }
+            };
+            (code, true)
         }
     };
     let _ = exit_tx.send(Some(code));
+
+    // POSIX guarantees a PGID is not recycled while any member process remains alive.
+    // Keep owning process-group cleanup even after the direct child exits so surviving
+    // SIGTERM-ignoring descendants are killed when `kill_notify` fires.
+    #[cfg(unix)]
+    if let Some(pid) = pgid {
+        if killed_early {
+            let kill_deadline = tokio::time::Instant::now() + TERMINATION_GRACE;
+            while tokio::time::Instant::now() < kill_deadline && process_group_alive(pid).await {
+                let _ = signal_process_group(pid, "KILL").await;
+                tokio::time::sleep(TERMINATION_POLL_INTERVAL).await;
+            }
+        } else {
+            while process_group_alive(pid).await {
+                tokio::select! {
+                    _ = kill_notify.notified() => {
+                        let _ = signal_process_group(pid, "KILL").await;
+                        let kill_deadline = tokio::time::Instant::now() + TERMINATION_GRACE;
+                        while tokio::time::Instant::now() < kill_deadline && process_group_alive(pid).await {
+                            let _ = signal_process_group(pid, "KILL").await;
+                            tokio::time::sleep(TERMINATION_POLL_INTERVAL).await;
+                        }
+                        break;
+                    }
+                    _ = tokio::time::sleep(TERMINATION_POLL_INTERVAL) => {}
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = killed_early;
 }
 
 async fn drain_stderr(mut stderr: tokio::process::ChildStderr) {

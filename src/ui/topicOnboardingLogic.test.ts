@@ -127,6 +127,9 @@ describe("topicOnboardingLogic", () => {
     expect(hasEnoughTopicContextForSuggestions("Auth", "Migrate direct-IP pairing tokens.")).toBe(
       true,
     );
+    // Count Unicode scalar values (surrogate pairs count as 1 char, matching Rust `.chars().count()`).
+    expect(hasEnoughTopicContextForSuggestions("Auth", "😀".repeat(11))).toBe(false);
+    expect(hasEnoughTopicContextForSuggestions("Auth", "😀".repeat(12))).toBe(true);
   });
 
   test("summarizeTopicBrief strips basic markdown markers and truncates long briefs", () => {
@@ -244,6 +247,44 @@ describe("topicOnboardingLogic", () => {
     expect(
       shouldApplyOnboardingResponse({ mySeq: 2, currentSeq: 2, aborted: false, dismissed: true }),
     ).toBe(false);
+  });
+
+  test("runStarterPromptSend dismisses immediately before dispatch resolves and preserves dismissal on failure", async () => {
+    const busy = new Set<string>();
+    const events: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+
+    const promise = runStarterPromptSend({
+      environmentId: "env_1",
+      threadId: "th_1",
+      prompt: "Start planning",
+      getDraft: () => "",
+      setDraft: async () => {},
+      dispatchSend: async () => {
+        events.push("dispatch-started");
+        await gate;
+        throw new Error("boom");
+      },
+      isActiveThread: () => true,
+      onDraftConflict: () => {},
+      onError: () => events.push("error"),
+      onFocusComposer: () => {},
+      isKeyBusy: (k) => busy.has(k),
+      setKeyBusy: (k, flag) => {
+        if (flag) busy.add(k);
+        else busy.delete(k);
+      },
+      onDismiss: () => events.push("dismissed"),
+    });
+
+    // Dismiss MUST fire synchronously before dispatch resolves.
+    expect(events).toEqual(["dismissed", "dispatch-started"]);
+    release();
+    expect(await promise).toBe("error");
+    expect(events).toEqual(["dismissed", "dispatch-started", "error"]);
   });
 
   test("runStarterPromptSend uses per-thread Set guard to prevent concurrent A->B->A duplicate sends", async () => {

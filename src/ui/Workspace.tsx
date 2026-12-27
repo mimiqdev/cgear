@@ -256,7 +256,7 @@ export function Workspace(props: WorkspaceProps) {
           queueIfRunning: false,
         });
       },
-      onSent: (e, t) => markOnboardingDismissed(e, t),
+      onDismiss: (e, t) => markOnboardingDismissed(e, t),
       isActiveThread: (e, t) =>
         registry.activeEnvironmentId() === e &&
         (registry.activeStore()?.activeThreadId() ?? null) === t,

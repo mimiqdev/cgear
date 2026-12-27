@@ -502,7 +502,13 @@ struct IsolatedAgentDirGuard {
 impl IsolatedAgentDirGuard {
     fn create(base_env: &BTreeMap<String, String>) -> Result<Self, ProviderAdapterError> {
         let path = std::env::temp_dir().join(format!("cgear-pi-agent-{}", SessionId::generate()));
-        std::fs::create_dir(&path).map_err(|err| {
+        let mut dir_builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            dir_builder.mode(0o700);
+        }
+        dir_builder.create(&path).map_err(|err| {
             ProviderAdapterError::SessionOpenFailed(format!(
                 "failed to create isolated Pi agent dir: {err}"
             ))
@@ -525,10 +531,33 @@ impl IsolatedAgentDirGuard {
         if let Some(src) = source_dir {
             for filename in ["auth.json", "models.json"] {
                 let from = src.join(filename);
-                if from.is_file() {
-                    let to = guard.path.join(filename);
-                    let _ = std::fs::copy(&from, &to);
+                let mut reader = match std::fs::File::open(&from) {
+                    Ok(file) => file,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        return Err(ProviderAdapterError::SessionOpenFailed(format!(
+                            "failed to open Pi credential file '{filename}': {err}"
+                        )));
+                    }
+                };
+                let to = guard.path.join(filename);
+                let mut open_opts = std::fs::OpenOptions::new();
+                open_opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    open_opts.mode(0o600);
                 }
+                let mut writer = open_opts.open(&to).map_err(|err| {
+                    ProviderAdapterError::SessionOpenFailed(format!(
+                        "failed to create isolated Pi file '{filename}': {err}"
+                    ))
+                })?;
+                std::io::copy(&mut reader, &mut writer).map_err(|err| {
+                    ProviderAdapterError::SessionOpenFailed(format!(
+                        "failed to copy Pi credential file '{filename}': {err}"
+                    ))
+                })?;
             }
         }
         Ok(guard)

@@ -63,13 +63,17 @@ async fn pi_tool_free_isolates_agent_dir_flags_policy_and_needs_no_session_file(
 
     let args_file = dir.path().join("args.txt");
     let agent_snapshot = dir.path().join("agent-files.txt");
+    let agent_modes = dir.path().join("agent-modes.txt");
+    let agent_dir_file = dir.path().join("agent-dir.txt");
     let bin = dir.path().join("fake-pi.sh");
     write_executable(
         &bin,
         r#"#!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$@" > "$ARGS_OUT"
+printf '%s' "$PI_CODING_AGENT_DIR" > "$AGENT_DIR_OUT"
 ls -1 "$PI_CODING_AGENT_DIR" | sort > "$AGENT_FILES_OUT"
+stat -c '%n:%a' "$PI_CODING_AGENT_DIR" "$PI_CODING_AGENT_DIR/auth.json" "$PI_CODING_AGENT_DIR/models.json" > "$AGENT_MODES_OUT"
 while IFS= read -r line; do
   if [[ "$line" == *'"get_state"'* ]]; then
     id="$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
@@ -91,8 +95,16 @@ done
     let mut env = BTreeMap::new();
     env.insert("ARGS_OUT".into(), args_file.to_string_lossy().into_owned());
     env.insert(
+        "AGENT_DIR_OUT".into(),
+        agent_dir_file.to_string_lossy().into_owned(),
+    );
+    env.insert(
         "AGENT_FILES_OUT".into(),
         agent_snapshot.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "AGENT_MODES_OUT".into(),
+        agent_modes.to_string_lossy().into_owned(),
     );
     env.insert(
         "PI_CODING_AGENT_DIR".into(),
@@ -160,6 +172,14 @@ done
         .collect();
     assert_eq!(agent_files, vec!["auth.json", "models.json"]);
 
+    let isolated_dir_path = fs::read_to_string(&agent_dir_file).expect("agent dir path");
+    let modes_text = fs::read_to_string(&agent_modes).expect("agent modes");
+    let modes: Vec<&str> = modes_text.lines().collect();
+    assert_eq!(modes.len(), 3, "expected dir + auth.json + models.json modes: {modes:?}");
+    assert!(modes[0].ends_with(":700"), "isolated agent dir must be 0700: {}", modes[0]);
+    assert!(modes[1].ends_with(":600"), "copied auth.json must be 0600: {}", modes[1]);
+    assert!(modes[2].ends_with(":600"), "copied models.json must be 0600: {}", modes[2]);
+
     // Starting a non-tool-free turn on a tool-free session must be rejected.
     let mismatch = adapter
         .start_turn(ProviderStartTurnInput {
@@ -192,6 +212,15 @@ done
     assert!(mismatch.is_err(), "tool-free session must reject non-tool-free turn");
 
     adapter.close_session(&session_id).await.expect("close");
+    let mut removed = false;
+    for _ in 0..40 {
+        if !Path::new(&isolated_dir_path).exists() {
+            removed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(removed, "isolated agent dir must be cleaned up on close: {isolated_dir_path}");
 }
 
 #[tokio::test]
@@ -278,6 +307,97 @@ sleep 60
     assert!(
         all_exited,
         "both wrapper (pid={wrapper_pid}, alive={}) and SIGTERM-ignoring descendant (pid={desc_pid}, alive={}) must exit",
+        pid_alive(wrapper_pid),
+        pid_alive(desc_pid),
+    );
+}
+
+#[tokio::test]
+async fn pi_wrapper_exits_first_cancellation_still_kills_sigterm_ignoring_descendant() {
+    let dir = TempDir::new("cgear-pi-wrap-exit");
+    let pid_file = dir.path().join("wrapper.pid");
+    let desc_pid_file = dir.path().join("desc.pid");
+    let bin = dir.path().join("wrap-exit-pi.sh");
+    write_executable(
+        &bin,
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+echo "$$" > "$PID_OUT"
+(
+  trap '' TERM
+  sleep 60
+) &
+echo "$!" > "$DESC_PID_OUT"
+# Wrapper exits immediately while the SIGTERM-ignoring descendant keeps pipes open.
+exit 0
+"#,
+    );
+
+    let adapter = PiProviderAdapter::new(
+        PiAdapterConfig::new(ProviderInstanceId::new("pi-wrap-exit"))
+            .with_binary_path(bin.to_string_lossy())
+            .with_extension_cache_dir(dir.path().join("ext-cache"))
+            .with_request_timeout(Duration::from_secs(30)),
+    );
+
+    let mut env = BTreeMap::new();
+    env.insert("PID_OUT".into(), pid_file.to_string_lossy().into_owned());
+    env.insert(
+        "DESC_PID_OUT".into(),
+        desc_pid_file.to_string_lossy().into_owned(),
+    );
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let open_fut = adapter.open_session(
+        ProviderOpenSessionInput {
+            session_id: SessionId::generate(),
+            thread_id: ThreadId::generate(),
+            model_selection: ModelSelection {
+                instance_id: ProviderInstanceId::new("pi-wrap-exit"),
+                model: "default".into(),
+                options: vec![],
+            },
+            runtime_policy: ProviderRuntimePolicy {
+                runtime_mode: RuntimeMode::ApprovalRequired,
+                interaction_mode: InteractionMode::Default,
+                cwd: Some(dir.path().to_string_lossy().into_owned()),
+                max_runtime_mode: Some(RuntimeMode::ApprovalRequired),
+                env,
+                lead_gating: Some(LeadGatingPolicy::ToolFreeInference),
+                isolate_external_mcp: true,
+            },
+            native_thread_id: None,
+            extra_mcp_servers: vec![],
+            developer_instructions: None,
+        },
+        tx,
+    );
+
+    // Wait briefly so wrapper exits FIRST while descendant remains alive.
+    let timed_out = tokio::time::timeout(Duration::from_millis(350), open_fut).await;
+    assert!(timed_out.is_err(), "expected caller timeout while descendant holds pipes");
+
+    let wrapper_pid: i32 = fs::read_to_string(&pid_file)
+        .expect("wrapper pid")
+        .trim()
+        .parse()
+        .expect("valid wrapper pid");
+    let desc_pid: i32 = fs::read_to_string(&desc_pid_file)
+        .expect("descendant pid")
+        .trim()
+        .parse()
+        .expect("valid desc pid");
+
+    let mut all_exited = false;
+    for _ in 0..80 {
+        if !pid_alive(wrapper_pid) && !pid_alive(desc_pid) {
+            all_exited = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        all_exited,
+        "after wrapper exits first (pid={wrapper_pid}, alive={}), SIGTERM-ignoring descendant (pid={desc_pid}, alive={}) must exit",
         pid_alive(wrapper_pid),
         pid_alive(desc_pid),
     );

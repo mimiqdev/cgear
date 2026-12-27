@@ -48,7 +48,8 @@ export function hasEnoughTopicContextForSuggestions(
   _title: string,
   briefMd: string,
 ): boolean {
-  return briefMd.trim().length >= MIN_TOPIC_BRIEF_CHARS;
+  // Count Unicode scalar values to match Rust's `.chars().count()`.
+  return Array.from(briefMd.trim()).length >= MIN_TOPIC_BRIEF_CHARS;
 }
 
 export function summarizeTopicBrief(briefMd: string, maxChars = 180): string | null {
@@ -174,7 +175,7 @@ export interface StarterPromptSendDeps {
   onFocusComposer: () => void;
   isKeyBusy: (originKey: string) => boolean;
   setKeyBusy: (originKey: string, busy: boolean) => void;
-  onSent?: (envId: EnvironmentId, threadId: ThreadId) => void;
+  onDismiss?: (envId: EnvironmentId, threadId: ThreadId) => void;
 }
 
 export function starterPromptContextKey(envId: EnvironmentId, threadId: ThreadId): string {
@@ -205,9 +206,10 @@ export async function runStarterPromptSend(
   }
 
   deps.setKeyBusy(originKey, true);
+  // Dismiss onboarding immediately before awaiting dispatch; preserve dismissal even on failure.
+  deps.onDismiss?.(deps.environmentId, deps.threadId);
   try {
     await deps.dispatchSend(deps.environmentId, deps.threadId, text);
-    deps.onSent?.(deps.environmentId, deps.threadId);
     return "sent";
   } catch (err) {
     // Only restore the starter prompt when the originating draft is still empty.

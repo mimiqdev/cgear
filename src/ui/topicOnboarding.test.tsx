@@ -11,14 +11,23 @@ test("switching between two empty Topics with identical fallback chips sends to 
     await app.press("id:switch-t2");
     await app.waitFor("id:topic-onboarding-title");
     await app.waitUntil(() => app.texts().includes("Topic Two"));
-    // Switch back from Topic 2 to Topic 1 (identical fallback chip text).
+    // Clicking chip directly on Topic 2 sends ONLY to Topic 2.
+    await app.press("id:topic-onboarding-chip-0");
+    await app.waitUntil(() =>
+      app.texts().some((t) => t.startsWith("env_1:lead_2:")),
+    );
+    expect(app.texts().some((t) => t.includes("env_1:lead_1:"))).toBe(false);
+    // Switch back from Topic 2 to Topic 1 (identical fallback chip text) and click again.
     await app.press("id:switch-t1");
     await app.waitUntil(() => app.texts().includes("Topic One"));
     await app.press("id:topic-onboarding-chip-0");
     await app.waitUntil(() =>
-      app.texts().some((t) => t.startsWith("env_1:lead_1:")),
+      app.texts().some((t) => t.includes("env_1:lead_2:") && t.includes("env_1:lead_1:")),
     );
-    expect(app.texts().some((t) => t.includes("env_1:lead_2:"))).toBe(false);
+    const logLine = app.texts().find((t) => t.includes("env_1:lead_2:")) ?? "";
+    const entries = logLine.split(",");
+    expect(entries.filter((e) => e.startsWith("env_1:lead_2:"))).toHaveLength(1);
+    expect(entries.filter((e) => e.startsWith("env_1:lead_1:"))).toHaveLength(1);
   } finally {
     app.dispose();
   }
