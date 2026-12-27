@@ -1361,6 +1361,9 @@ export interface ThreadGroup {
 export type ThreadActivityKind =
   | "terminal"
   | "python"
+  | "cargo"
+  | "git"
+  | "node"
   | "read"
   | "edit"
   | "search"

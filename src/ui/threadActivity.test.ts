@@ -10,6 +10,9 @@ import {
 const ALL_ACTIVITY_KINDS: readonly ThreadActivityKind[] = [
   "terminal",
   "python",
+  "cargo",
+  "git",
+  "node",
   "read",
   "edit",
   "search",
@@ -30,6 +33,12 @@ test("every activity kind maps to an icon and readable accessibility label", () 
 
   expect(resolveThreadActivityPresentation("terminal").icon).toBe("terminal");
   expect(resolveThreadActivityPresentation("python").icon).toBe("python");
+  expect(resolveThreadActivityPresentation("cargo").icon).toBe("cargo");
+  expect(resolveThreadActivityPresentation("cargo").accessibilityLabel).toBe("Running: running Cargo/Rust");
+  expect(resolveThreadActivityPresentation("git").icon).toBe("gitBranch");
+  expect(resolveThreadActivityPresentation("git").accessibilityLabel).toBe("Running: running Git");
+  expect(resolveThreadActivityPresentation("node").icon).toBe("node");
+  expect(resolveThreadActivityPresentation("node").accessibilityLabel).toBe("Running: running Node/JS");
   expect(resolveThreadActivityPresentation("tool").icon).toBe("wrench");
 });
 

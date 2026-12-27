@@ -83,6 +83,9 @@ pub struct ChatAttachment {
 pub enum ThreadActivityKind {
     Terminal,
     Python,
+    Cargo,
+    Git,
+    Node,
     Read,
     Edit,
     Search,

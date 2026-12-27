@@ -6,6 +6,25 @@ use cgear_contracts::{
 use cgear_core::{Database, Orchestrator, OrchestratorConfig, ProjectionStore};
 use serde_json::json;
 
+async fn orchestrator_complete_item(
+    orch: &Orchestrator,
+    thread_id: &ThreadId,
+    run_id: &RunId,
+    item_id: TurnItemId,
+) {
+    orch.ingest_provider_event(ProviderEvent::ToolCallCompleted {
+        thread_id: thread_id.clone(),
+        run_id: run_id.clone(),
+        item_id,
+        output: Some(json!({ "exit_code": 0 })),
+        exit_code: Some(0),
+        status: ToolCallStatus::Completed,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .expect("tool complete");
+}
+
 #[tokio::test]
 async fn shell_stream_projects_activity_transitions_without_leaking_command_args() {
     let db = Database::open_in_memory().expect("in-memory db");
@@ -107,22 +126,22 @@ async fn shell_stream_projects_activity_transitions_without_leaking_command_args
     let item_shell = TurnItemId::new("item-shell");
     let item_py = TurnItemId::new("item-py");
 
-    // 1. Start terminal command -> Terminal
+    // 1. Start Cargo command -> Cargo (not Terminal)
     orch.ingest_provider_event(ProviderEvent::ToolCallStarted {
         thread_id: thread_id.clone(),
         run_id: run_id.clone(),
         item_id: item_shell.clone(),
         native_item_id: None,
         tool_name: "bash".to_owned(),
-        input: json!({ "command": "cargo test --offline --token=TOP_SECRET_TOKEN" }),
+        input: json!({ "command": "cargo test --offline --token=TOP_SECRET_TOKEN | tail -n 20" }),
         started_at: IsoDateTime::now(),
     })
     .await
-    .expect("tool start shell");
+    .expect("tool start cargo");
     let updates = drain_thread_updates(&mut shell_sub, &thread_id).await;
     assert_eq!(
         updates.last(),
-        Some(&(ThreadStatus::Running, Some(ThreadActivityKind::Terminal)))
+        Some(&(ThreadStatus::Running, Some(ThreadActivityKind::Cargo)))
     );
 
     // 2. Shell snapshot hydrates active_activity for unselected background threads.
@@ -135,7 +154,7 @@ async fn shell_stream_projects_activity_transitions_without_leaking_command_args
         .iter()
         .find(|t| t.id == thread_id)
         .expect("thread in snapshot");
-    assert_eq!(snap_thread.active_activity, Some(ThreadActivityKind::Terminal));
+    assert_eq!(snap_thread.active_activity, Some(ThreadActivityKind::Cargo));
     let snap_wire = serde_json::to_string(snap_thread).expect("serialize");
     assert!(!snap_wire.contains("TOP_SECRET_TOKEN"));
 
@@ -157,38 +176,38 @@ async fn shell_stream_projects_activity_transitions_without_leaking_command_args
         Some(&(ThreadStatus::Running, Some(ThreadActivityKind::Python)))
     );
 
-    // 4. Complete Python command while shell is still running -> falls back to Terminal
-    orch.ingest_provider_event(ProviderEvent::ToolCallCompleted {
+    // 4. Complete Python command while Cargo is still running -> falls back to Cargo
+    orchestrator_complete_item(&orch, &thread_id, &run_id, item_py).await;
+    let updates = drain_thread_updates(&mut shell_sub, &thread_id).await;
+    assert_eq!(
+        updates.last(),
+        Some(&(ThreadStatus::Running, Some(ThreadActivityKind::Cargo)))
+    );
+
+    // 5. Complete remaining Cargo command -> clears to None (default loading ring)
+    orchestrator_complete_item(&orch, &thread_id, &run_id, item_shell).await;
+    let updates = drain_thread_updates(&mut shell_sub, &thread_id).await;
+    assert_eq!(updates.last(), Some(&(ThreadStatus::Running, None)));
+
+    // 5b. False positive guard: `echo "cargo test"` remains Terminal.
+    let item_echo = TurnItemId::new("item-echo");
+    orch.ingest_provider_event(ProviderEvent::ToolCallStarted {
         thread_id: thread_id.clone(),
         run_id: run_id.clone(),
-        item_id: item_py,
-        output: Some(json!({ "exit_code": 0 })),
-        exit_code: Some(0),
-        status: ToolCallStatus::Completed,
-        completed_at: IsoDateTime::now(),
+        item_id: item_echo.clone(),
+        native_item_id: None,
+        tool_name: "bash".to_owned(),
+        input: json!({ "command": "echo \"cargo test\"" }),
+        started_at: IsoDateTime::now(),
     })
     .await
-    .expect("tool complete python");
+    .expect("tool start echo");
     let updates = drain_thread_updates(&mut shell_sub, &thread_id).await;
     assert_eq!(
         updates.last(),
         Some(&(ThreadStatus::Running, Some(ThreadActivityKind::Terminal)))
     );
-
-    // 5. Complete remaining shell command -> clears to None (default loading ring)
-    orch.ingest_provider_event(ProviderEvent::ToolCallCompleted {
-        thread_id: thread_id.clone(),
-        run_id: run_id.clone(),
-        item_id: item_shell,
-        output: Some(json!({ "exit_code": 0 })),
-        exit_code: Some(0),
-        status: ToolCallStatus::Completed,
-        completed_at: IsoDateTime::now(),
-    })
-    .await
-    .expect("tool complete shell");
-    let updates = drain_thread_updates(&mut shell_sub, &thread_id).await;
-    assert_eq!(updates.last(), Some(&(ThreadStatus::Running, None)));
+    orchestrator_complete_item(&orch, &thread_id, &run_id, item_echo).await;
 
     // 6. Start a tool and then turn settles -> activity cleared when status leaves Running
     orch.ingest_provider_event(ProviderEvent::ToolCallStarted {

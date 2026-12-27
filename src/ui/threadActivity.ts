@@ -27,6 +27,18 @@ export const THREAD_ACTIVITY_PRESENTATION: Readonly<
     icon: "python",
     accessibilityLabel: "Running: running Python",
   },
+  cargo: {
+    icon: "cargo",
+    accessibilityLabel: "Running: running Cargo/Rust",
+  },
+  git: {
+    icon: "gitBranch",
+    accessibilityLabel: "Running: running Git",
+  },
+  node: {
+    icon: "node",
+    accessibilityLabel: "Running: running Node/JS",
+  },
   read: {
     icon: "fileText",
     accessibilityLabel: "Running: reading file",

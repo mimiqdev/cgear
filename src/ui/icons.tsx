@@ -257,6 +257,19 @@ export const ICONS = {
       "<path d='M12.1 22C17.2 22 16.9 19.8 16.9 19.8V17.5H12V16.8H18.8C18.8 16.8 22 17.2 22 12.1C22 7 19.2 7.2 19.2 7.2H17.5V9.6C17.5 9.6 17.6 12.4 14.7 12.4H10C10 12.4 7.4 12.3 7.4 15V19.2C7.4 19.2 7 22 12.1 22ZM14.8 20.45A0.95 0.95 0 1 1 14.8 18.55A0.95 0.95 0 1 1 14.8 20.45Z'/>" +
     "</svg>",
   ),
+  cargo: rawSvgDataUri(
+    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'>" +
+      "<path d='M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z'/>" +
+      "<path d='m3.3 7 8.7 5 8.7-5'/>" +
+      "<path d='M12 22V12'/>" +
+    "</svg>",
+  ),
+  node: rawSvgDataUri(
+    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.0' stroke-linecap='round' stroke-linejoin='round'>" +
+      "<path d='M12 2.5 20.2 7.25v9.5L12 21.5l-8.2-4.75v-9.5Z'/>" +
+      "<path d='M9 15.2V8.8l6 6.4V8.8'/>" +
+    "</svg>",
+  ),
 } as const;
 
 export type IconName = keyof typeof ICONS;
