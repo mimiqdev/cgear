@@ -771,6 +771,39 @@ async fn neighbors_share_a_bounded_payload_allowance() {
 }
 
 #[tokio::test]
+async fn a_neighbor_too_long_for_the_output_still_spends_the_payload_allowance() {
+    let fx = fixture().await;
+    // Large to load but short to show: `code` is stored and never rendered.
+    let bulky_metadata = TurnItem::Error {
+        id: TurnItemId::new("before"),
+        thread_id: fx.worker.clone(),
+        run_id: None,
+        message: "short".to_owned(),
+        code: Some("c".repeat(1_000_000)),
+        retryable: false,
+        created_at: IsoDateTime::now(),
+    };
+    fx.seed([
+        bulky_metadata,
+        fx.user("anchor", "do it"),
+        fx.user("after", "z".repeat(1_500_000)),
+    ]);
+
+    // The preceding neighbor would fit the output, but loading the following one has
+    // already used too much of the allowance to load it as well.
+    for max_bytes in [256, 400] {
+        let window = fx
+            .read(json!({ "itemId": "anchor", "before": 1, "after": 1, "maxBytes": max_bytes }))
+            .await;
+        assert_eq!(ids(&window), ["anchor"], "{max_bytes}");
+        for (cursor, id) in [("olderCursor", "before"), ("newerCursor", "after")] {
+            let page = fx.read(json!({ "cursor": window[cursor] })).await;
+            assert_eq!(ids(&page), [id]);
+        }
+    }
+}
+
+#[tokio::test]
 async fn reading_a_finished_worker_result_does_not_acknowledge_it() {
     let fx = fixture().await;
     fx.seed([fx.assistant("result", Some(fx.worker_run.clone()), "All done")]);

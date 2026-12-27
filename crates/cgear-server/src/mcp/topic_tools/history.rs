@@ -534,6 +534,8 @@ fn read_window(
                     continue;
                 }
                 let payload = load_payload(conn, thread_id, position)?;
+                // Loading spends the allowance, whether or not the item fits the output.
+                neighbor_payload_bytes += size;
                 let Some(mut entry) = render(&payload, position)? else {
                     continue;
                 };
@@ -542,7 +544,6 @@ fn read_window(
                     *open = false;
                     continue;
                 }
-                neighbor_payload_bytes += size;
                 minimum_bytes += cost;
                 *taken += 1;
                 match direction {
