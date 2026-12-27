@@ -2511,6 +2511,7 @@ impl Orchestrator {
                     forked_from_thread_id: None,
                     forked_from_run_id: None,
                     status: ThreadStatus::Idle,
+                    active_activity: None,
                     active_run_id: None,
                     latest_run_id: None,
                     active_provider_thread_id: None,
@@ -3804,6 +3805,11 @@ impl Orchestrator {
                             OrchestrationEvent::TurnItemUpserted { item },
                         ));
                     }
+                    let next_activity = if thread.status == ThreadStatus::Running {
+                        Some(crate::activity::classify_tool_call_activity(&tool_name, &input))
+                    } else {
+                        None
+                    };
                     let tool_item = TurnItem::ToolCall {
                         id: item_id,
                         thread_id: thread_id.clone(),
@@ -3825,6 +3831,7 @@ impl Orchestrator {
                         OrchestrationEvent::TurnItemUpserted { item: tool_item },
                     ));
                     thread.item_count = ProjectionStore::count_turn_items(tx, &thread_id)?;
+                    thread.active_activity = next_activity;
                     thread.updated_at = started_at;
                     events.push(thread_event(
                         &thread_id,
@@ -3847,9 +3854,10 @@ impl Orchestrator {
             } => {
                 let _guard = self.command_lock.lock().await;
                 self.sink.write_internal_with(|tx| {
-                    if ProjectionStore::get_thread_shell(tx, &thread_id)?.is_none() {
+                    let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)?
+                    else {
                         return Ok(InternalWrite::default());
-                    }
+                    };
                     let existing = ProjectionStore::get_turn_item(tx, &item_id)?;
                     let updated = match existing {
                         Some(TurnItem::ToolCall {
@@ -3880,11 +3888,11 @@ impl Orchestrator {
                                 details_truncated: false,
                                 started_at,
                                 completed_at,
-                                updated_at,
+                                updated_at: updated_at.clone(),
                             }
                         }
                         _ => TurnItem::ToolCall {
-                            id: item_id,
+                            id: item_id.clone(),
                             thread_id: thread_id.clone(),
                             run_id: Some(run_id),
                             native_item_id: None,
@@ -3896,14 +3904,47 @@ impl Orchestrator {
                             details_truncated: false,
                             started_at: Some(updated_at.clone()),
                             completed_at: None,
-                            updated_at,
+                            updated_at: updated_at.clone(),
                         },
                     };
-                    Ok(InternalWrite {
-                        events: vec![thread_event(
+                    let next_activity = if thread.status == ThreadStatus::Running {
+                        if crate::activity::is_active_tool_status(status) {
+                            match &updated {
+                                TurnItem::ToolCall {
+                                    tool_name, input, ..
+                                } => Some(crate::activity::classify_tool_call_activity(
+                                    tool_name, input,
+                                )),
+                                _ => None,
+                            }
+                        } else {
+                            crate::activity::derive_thread_active_activity(
+                                tx,
+                                &thread_id,
+                                thread.status,
+                                thread.active_run_id.as_ref(),
+                                Some(item_id.as_str()),
+                            )?
+                        }
+                    } else {
+                        None
+                    };
+                    let mut events = vec![thread_event(
+                        &thread_id,
+                        OrchestrationEvent::TurnItemUpserted { item: updated },
+                    )];
+                    if next_activity != thread.active_activity {
+                        thread.active_activity = next_activity;
+                        if updated_at > thread.updated_at {
+                            thread.updated_at = updated_at;
+                        }
+                        events.push(thread_event(
                             &thread_id,
-                            OrchestrationEvent::TurnItemUpserted { item: updated },
-                        )],
+                            OrchestrationEvent::ThreadUpdated { thread },
+                        ));
+                    }
+                    Ok(InternalWrite {
+                        events,
                         ..Default::default()
                     })
                 })?;
@@ -3920,9 +3961,10 @@ impl Orchestrator {
             } => {
                 let _guard = self.command_lock.lock().await;
                 self.sink.write_internal_with(|tx| {
-                    if ProjectionStore::get_thread_shell(tx, &thread_id)?.is_none() {
+                    let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)?
+                    else {
                         return Ok(InternalWrite::default());
-                    }
+                    };
                     let existing = ProjectionStore::get_turn_item(tx, &item_id)?;
                     let updated = match existing {
                         Some(TurnItem::ToolCall {
@@ -3951,11 +3993,11 @@ impl Orchestrator {
                                 details_truncated: false,
                                 started_at,
                                 completed_at: Some(completed_at.clone()),
-                                updated_at: completed_at,
+                                updated_at: completed_at.clone(),
                             }
                         }
                         _ => TurnItem::ToolCall {
-                            id: item_id,
+                            id: item_id.clone(),
                             thread_id: thread_id.clone(),
                             run_id: Some(run_id),
                             native_item_id: None,
@@ -3967,14 +4009,47 @@ impl Orchestrator {
                             details_truncated: false,
                             started_at: Some(completed_at.clone()),
                             completed_at: Some(completed_at.clone()),
-                            updated_at: completed_at,
+                            updated_at: completed_at.clone(),
                         },
                     };
-                    Ok(InternalWrite {
-                        events: vec![thread_event(
+                    let next_activity = if thread.status == ThreadStatus::Running {
+                        if crate::activity::is_active_tool_status(status) {
+                            match &updated {
+                                TurnItem::ToolCall {
+                                    tool_name, input, ..
+                                } => Some(crate::activity::classify_tool_call_activity(
+                                    tool_name, input,
+                                )),
+                                _ => None,
+                            }
+                        } else {
+                            crate::activity::derive_thread_active_activity(
+                                tx,
+                                &thread_id,
+                                thread.status,
+                                thread.active_run_id.as_ref(),
+                                Some(item_id.as_str()),
+                            )?
+                        }
+                    } else {
+                        None
+                    };
+                    let mut events = vec![thread_event(
+                        &thread_id,
+                        OrchestrationEvent::TurnItemUpserted { item: updated },
+                    )];
+                    if next_activity != thread.active_activity {
+                        thread.active_activity = next_activity;
+                        if completed_at > thread.updated_at {
+                            thread.updated_at = completed_at;
+                        }
+                        events.push(thread_event(
                             &thread_id,
-                            OrchestrationEvent::TurnItemUpserted { item: updated },
-                        )],
+                            OrchestrationEvent::ThreadUpdated { thread },
+                        ));
+                    }
+                    Ok(InternalWrite {
+                        events,
                         ..Default::default()
                     })
                 })?;
@@ -6937,6 +7012,7 @@ fn build_command(
                 forked_from_thread_id: None,
                 forked_from_run_id: None,
                 status: ThreadStatus::Idle,
+                active_activity: None,
                 active_run_id: None,
                 latest_run_id: None,
                 active_provider_thread_id: None,
@@ -11236,6 +11312,7 @@ fn build_command(
                 forked_from_thread_id: None,
                 forked_from_run_id: None,
                 status: ThreadStatus::Running,
+                active_activity: None,
                 active_run_id: Some(child_run_id.clone()),
                 latest_run_id: Some(child_run_id.clone()),
                 active_provider_thread_id: None,

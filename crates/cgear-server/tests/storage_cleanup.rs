@@ -257,6 +257,7 @@ fn seed_thread_and_run(
                     Some(RunStatus::Running) => ThreadStatus::Running,
                     _ => ThreadStatus::Idle,
                 },
+                active_activity: None,
                 active_run_id,
                 latest_run_id: run_id.clone(),
                 active_provider_thread_id: None,

@@ -1358,6 +1358,17 @@ export interface ThreadGroup {
   color?: string;
 }
 
+export type ThreadActivityKind =
+  | "terminal"
+  | "python"
+  | "read"
+  | "edit"
+  | "search"
+  | "web"
+  | "mcp"
+  | "thinking"
+  | "tool";
+
 export interface ThreadShell {
   id: ThreadId;
   projectId: ProjectId;
@@ -1372,6 +1383,7 @@ export interface ThreadShell {
   forkedFromThreadId?: ThreadId | null;
   forkedFromRunId?: RunId | null;
   status: ThreadStatus;
+  activeActivity?: ThreadActivityKind;
   activeRunId: RunId | null;
   latestRunId: RunId | null;
   activeProviderThreadId: string | null;

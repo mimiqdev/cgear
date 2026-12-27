@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod assistant_citations;
 pub mod attachments;
 pub mod compaction;
@@ -23,6 +24,9 @@ pub mod topic_prompt;
 pub mod wake_budget;
 pub mod workspace_hooks;
 
+pub use activity::{
+    classify_tool_call_activity, derive_thread_active_activity, is_active_tool_status,
+};
 pub use assistant_citations::{
     ASSISTANT_CITATION_CONTEXT_LENGTH, ASSISTANT_CITATION_HREF_PREFIX,
     ASSISTANT_CITATION_MAX_COMMENT_LENGTH, ASSISTANT_CITATION_MAX_ID_LENGTH,
