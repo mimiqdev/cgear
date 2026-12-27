@@ -475,6 +475,17 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
             .await
             .unwrap();
         assert_eq!(inbox_resp.status(), StatusCode::FORBIDDEN, "uri={uri}");
+        let inbox_err: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(inbox_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            inbox_err["code"],
+            json!("topic_scratch_private"),
+            "uri={uri} must not emit auth-level forbidden code: {inbox_err}"
+        );
     }
 
     // 10. Thread file endpoints on Lead Thread AND absolute-path reads into topic-scratch MUST be 403 Forbidden.
@@ -490,6 +501,17 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
         .await
         .unwrap();
     assert_eq!(lead_files_resp.status(), StatusCode::FORBIDDEN);
+    let lead_files_err: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(lead_files_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        lead_files_err["code"],
+        json!("topic_scratch_private"),
+        "thread workspace rejection must not emit auth-level forbidden code: {lead_files_err}"
+    );
 
     let scratch_root = orchestrator
         .get_project_shell(&scratch_project_id)
@@ -545,6 +567,17 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
         .await
         .unwrap();
     assert_eq!(term_resp.status(), StatusCode::FORBIDDEN);
+    let term_err: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(term_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        term_err["code"],
+        json!("topic_scratch_private"),
+        "terminal rejection must not emit auth-level forbidden code: {term_err}"
+    );
 
     // 12. MCP cgear_project_create with createWorkspaceRootIfMissing=true inside scratch MUST fail WITHOUT creating the directory.
     let sneaky_dir = std::path::Path::new(&scratch_root).join("sneaky-subdir");
