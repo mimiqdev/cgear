@@ -31,6 +31,36 @@ pub fn is_result_recovery_run(
     ))
 }
 
+/// Whether `run_id` still holds this result's delivery and report, so input it
+/// never received may be sent again. A re-summarize, report, read or dismissal ends that.
+pub(crate) fn still_owed_by(
+    conn: &Connection,
+    task: &DelegatedTaskRecord,
+    run_id: &RunId,
+) -> Result<bool> {
+    if task.notification_disposed_at.is_some()
+        || !matches!(&task.completion_delivery,
+            Some(CompletionDelivery::Claimed { run_id: owner }) if owner == run_id)
+    {
+        return Ok(false);
+    }
+    let Some(child_run_id) = task.child_run_id.as_ref() else {
+        return Ok(true);
+    };
+    let moved = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM delegated_result_reports
+         WHERE task_id = ?1 AND child_run_id = ?2
+           AND (summary_run_id != ?3 OR reported_at IS NOT NULL))",
+        params![
+            task.task_id.as_str(),
+            child_run_id.as_str(),
+            run_id.as_str()
+        ],
+        |row| row.get::<_, bool>(0),
+    )?;
+    Ok(!moved)
+}
+
 /// A finished result that no successful Lead run has reported.
 pub(crate) struct UnreportedResult {
     pub task_id: DelegatedTaskId,

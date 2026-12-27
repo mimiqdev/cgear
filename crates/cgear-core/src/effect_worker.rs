@@ -3725,6 +3725,7 @@ async fn execute_effect(
                         fallback_max_mode,
                         fallback_grant,
                         notification,
+                        run_id,
                     )
                     .await?;
                 if receipt.status == CommandReceiptStatus::Rejected {

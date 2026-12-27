@@ -741,6 +741,7 @@ impl Orchestrator {
         caller_max_mode: RuntimeMode,
         inherited_grant: Option<cgear_contracts::DelegationGrant>,
         notification: Option<DelegatedNotification>,
+        target_run_id: &RunId,
     ) -> Result<CommandReceipt> {
         let session_id = inherited_grant
             .as_ref()
@@ -749,7 +750,7 @@ impl Orchestrator {
             command,
             caller_max_mode,
             None,
-            None,
+            Some(Precondition::SteerFallback(target_run_id)),
             notification,
             session_id,
             inherited_grant,
@@ -777,7 +778,7 @@ impl Orchestrator {
             attachments: Vec::new(),
             output_schema: None,
         };
-        self.dispatch_internal(command, self.config.host_max_runtime_mode, None, Some(failed_run_id), None, None, None).await
+        self.dispatch_internal(command, self.config.host_max_runtime_mode, None, Some(Precondition::UsageLimit(failed_run_id)), None, None, None).await
     }
 
     /// On-demand context compaction for `thread_id`.
@@ -958,7 +959,7 @@ impl Orchestrator {
         mut command: OrchestrationCommand,
         caller_max_mode: RuntimeMode,
         caller_link_origin: Option<LinkOrigin>,
-        usage_limit_run: Option<&RunId>,
+        precondition: Option<Precondition<'_>>,
         notification: Option<DelegatedNotification>,
         caller_session_id: Option<String>,
         explicit_grant: Option<cgear_contracts::DelegationGrant>,
@@ -1142,8 +1143,26 @@ impl Orchestrator {
                         Ok(ThreadId::new(row.get::<_, String>(0)?))
                     })?.collect::<rusqlite::Result<Vec<_>>>()?;
                 }
+                let mut command = command;
+                let mut notification = notification;
+                if let Some(Precondition::SteerFallback(target)) = precondition
+                    && !retain_owed_fallback(tx, &mut command, &mut notification, target)?
+                {
+                    let OrchestrationCommand::RunSendMessage { thread_id, .. } = &command else {
+                        anyhow::bail!("steer fallback requires a message");
+                    };
+                    return Ok(CommandDecision::Commit(CommandCommit {
+                        command_id: command_id.clone(),
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: thread_id.to_string(),
+                        command_type: command.command_type().to_owned(),
+                        events: Vec::new(),
+                        effects: Vec::new(),
+                        notifications: Vec::new(),
+                    }));
+                }
                 // Check the failed run in the same transaction that would start its continuation.
-                if let Some(failed) = usage_limit_run {
+                if let Some(Precondition::UsageLimit(failed)) = precondition {
                     let OrchestrationCommand::RunSendMessage { thread_id, .. } = &command else {
                         anyhow::bail!("usage-limit continuation requires a message");
                     };
@@ -4250,7 +4269,10 @@ impl Orchestrator {
                     let mut continuation: Option<(RunRecord, String)> = None;
                     let is_antigravity =
                         thread.model_selection.instance_id.as_str() == "antigravity";
+                    // A re-summarize only quotes Worker output, so its goal markers
+                    // carry no authority and it never advances the goal.
                     if !is_archived
+                        && !result_reports::is_result_recovery_run(tx, &thread_id, &run_id)?
                         && let Some(goal) = thread.goal.as_mut()
                         && goal.status == ThreadGoalStatus::Active
                     {
@@ -4265,7 +4287,6 @@ impl Orchestrator {
                             goal.status = ThreadGoalStatus::Cancelled;
                             goal.updated_at = completed_at.clone();
                         } else if !topic_automation_paused
-                            && !result_reports::is_result_recovery_run(tx, &thread_id, &run_id)?
                             && !ProjectionStore::expects_delegated_wake(tx, &thread_id)?
                         {
                             // Waiting for a child neither consumes the goal budget nor
@@ -6349,6 +6370,71 @@ fn normalize_thread_group(
 
 /// `build_command` for client commands. `LeadResummarize` is validated here and then
 /// takes the ordinary human-message path, so ceilings, grants and queueing are unchanged.
+/// State a server-originated message depends on, re-checked where it is enqueued.
+#[derive(Clone, Copy)]
+enum Precondition<'a> {
+    UsageLimit(&'a RunId),
+    SteerFallback(&'a RunId),
+}
+
+/// Narrows a failed completion steer to the results its target run still owes,
+/// rebuilding the input when some moved on. Returns false when none remain.
+fn retain_owed_fallback(
+    tx: &Transaction<'_>,
+    command: &mut OrchestrationCommand,
+    notification: &mut Option<DelegatedNotification>,
+    target: &RunId,
+) -> Result<bool> {
+    let Some(DelegatedNotification::DelegatedTask {
+        title,
+        task_ids,
+        status,
+        ..
+    }) = notification
+    else {
+        return Ok(true);
+    };
+    let mut owed = Vec::new();
+    for id in task_ids.iter() {
+        if let Some(task) = ProjectionStore::get_delegated_task(tx, id)?
+            && result_reports::still_owed_by(tx, &task, target)?
+        {
+            owed.push(task);
+        }
+    }
+    if owed.len() == task_ids.len() {
+        return Ok(true);
+    }
+    let Some(first) = owed.first() else {
+        return Ok(false);
+    };
+    let OrchestrationCommand::RunSendMessage {
+        text,
+        sender_thread_id,
+        ..
+    } = command
+    else {
+        anyhow::bail!("steer fallback requires a message");
+    };
+    *task_ids = owed.iter().map(|task| task.task_id.clone()).collect();
+    *status = owed.iter().fold(first.status, |acc, task| {
+        combined_completion_status(acc, task.status)
+    });
+    if owed.len() == 1 {
+        *title = first.title.clone();
+        *sender_thread_id = Some(first.child_thread_id.clone());
+        *text = format_delegated_completion_wake(first);
+    } else {
+        *title = format!("{} delegated tasks", owed.len());
+        *sender_thread_id = None;
+        *text = crate::wake_budget::format_delegated_completion_batch(
+            &owed,
+            crate::wake_budget::MAX_DELEGATED_COMPLETION_BYTES,
+        );
+    }
+    Ok(true)
+}
+
 /// A wrapper rather than recursion: `build_command`'s frame is too large to stack twice.
 #[allow(clippy::too_many_arguments)]
 fn plan_command(

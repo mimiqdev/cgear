@@ -850,7 +850,6 @@ const RESULT_RECOVERY_ALLOWED_TOOLS: &[&str] = &[
     "cgear_topic_memory_list",
     "cgear_topic_memory_get",
     "cgear_topic_thread_read",
-    "cgear_submit_output",
 ];
 
 /// Default-deny minimal MCP allowlist for `contextPolicy: "blind"` sessions.

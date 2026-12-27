@@ -5,14 +5,15 @@ use cgear_contracts::{
     DelegatedResultRef, DelegatedTaskId, DelegatedWakePolicy, InteractionMode, IsoDateTime,
     LimitRecoveryState, ModelSelection, OrchestrationCommand, PendingAttentionItem, ProjectId,
     ProviderDriverKind, ProviderEvent, ProviderInstanceId, RunId, RunRecord, RunStatus,
-    RuntimeMode, SessionId, ThreadGoalAction, ThreadId, TopicId, TopicProjectLinkInput, TurnItem,
-    WorkspaceMode,
+    RuntimeMode, SessionId, ThreadGoalAction, ThreadGoalStatus, ThreadId, TopicId,
+    TopicProjectLinkInput, TurnItem, WorkspaceMode,
 };
 use cgear_core::orchestrator::DelegatedResultDeliveryOutcome;
 use cgear_core::persistence::Database;
 use cgear_core::projection::ProjectionStore;
 use cgear_core::{
-    Orchestrator, OrchestratorConfig, ProviderRuntimeRecoveryService, ProviderSessionRecord,
+    EffectWorker, Orchestrator, OrchestratorConfig, ProviderRegistry,
+    ProviderRuntimeRecoveryService, ProviderSessionRecord,
 };
 
 fn model() -> ModelSelection {
@@ -406,6 +407,92 @@ impl Fixture {
                 _ => None,
             })
             .expect("run prompt")
+    }
+
+    fn goal_status(&self) -> ThreadGoalStatus {
+        let db = self.orch.db().lock().expect("db");
+        ProjectionStore::get_thread_shell(db.connection(), &self.lead)
+            .expect("thread query")
+            .expect("lead")
+            .goal
+            .expect("goal")
+            .status
+    }
+
+    /// Lead turn with an in-flight completion steer covering these Workers.
+    async fn steered(&self, titles: &[&str]) -> (RunId, Vec<Worker>) {
+        let lead_run = self.lead_turn("Delegate").await;
+        let mut workers = Vec::new();
+        for title in titles {
+            workers.push(self.spawn(&lead_run, title).await);
+        }
+        for (worker, title) in workers.iter().zip(titles) {
+            self.settle(&worker.thread, &worker.run, &format!("{title} is done"))
+                .await;
+        }
+        let session = SessionId::generate();
+        let now = IsoDateTime::now();
+        {
+            let mut db = self.orch.db().lock().expect("db");
+            db.transaction(|tx| -> anyhow::Result<()> {
+                ProjectionStore::upsert_provider_session(
+                    tx,
+                    &ProviderSessionRecord {
+                        session_id: session.clone(),
+                        thread_id: self.lead.clone(),
+                        session_epoch: 1,
+                        provider_instance_id: ProviderInstanceId::new("pi"),
+                        driver: ProviderDriverKind::Pi,
+                        native_thread_id: None,
+                        status: "running".to_owned(),
+                        runtime_mode: RuntimeMode::FullAccess,
+                        interaction_mode: InteractionMode::Default,
+                        model_selection: Some(model()),
+                        cwd: None,
+                        created_at: now.clone(),
+                        updated_at: now.clone(),
+                        closed_at: None,
+                    },
+                )
+            })
+            .expect("session");
+        }
+        assert_eq!(self.deliver(&workers[0], Some(&session)).await, lead_run);
+        (lead_run, workers)
+    }
+
+    /// Runs only the pending steer, with no provider, so it takes the fallback path.
+    async fn fail_steer(&mut self) {
+        let execute = |sql: &str| {
+            let db = self.orch.db().lock().expect("db");
+            db.connection().execute(sql, []).expect("outbox");
+        };
+        execute(
+            "UPDATE effect_outbox SET available_at = '2099-01-01T00:00:00Z'
+             WHERE effect_type != 'steerTurn'",
+        );
+        let worker = EffectWorker::start(self.orch.clone(), ProviderRegistry::new());
+        let unsettled = || -> i64 {
+            let db = self.orch.db().lock().expect("db");
+            db.connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM effect_outbox
+                     WHERE effect_type = 'steerTurn' AND status IN ('pending', 'running')",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("outbox")
+        };
+        for _ in 0..500 {
+            if unsettled() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(unsettled(), 0, "steer did not settle");
+        worker.shutdown().await;
+        // A shut-down orchestrator ignores turn events; continue on the same database.
+        self.orch = open(&self.dir);
     }
 
     /// Delivers the pending completion wake and returns the Lead run that claimed it.
@@ -890,7 +977,9 @@ async fn goal_does_not_continue_from_a_resummarize_turn() {
 
         let recovery = fx.recover(&[a]).await;
         let before = fx.runs(&fx.lead).len();
-        fx.settle(&fx.lead, &recovery, "reported").await;
+        fx.settle(&fx.lead, &recovery, "Worker said <!-- GOAL_CANCELLED -->")
+            .await;
+        assert_eq!(fx.goal_status(), ThreadGoalStatus::Active);
         assert_eq!(fx.runs(&fx.lead).len(), before, "plain={plain}");
         assert_eq!(fx.active_run(), None);
         assert!(fx.items().is_empty());
@@ -1006,4 +1095,62 @@ async fn one_stale_identity_rejects_the_whole_batch_in_either_order() {
     assert_eq!(fx.runs(&fx.lead).len(), before + 1);
     let recovery = fx.recovery_run_of(a).expect("recovery");
     assert_eq!(fx.prompt(&recovery).matches("Worker A is done").count(), 1);
+}
+
+#[tokio::test]
+async fn late_steer_fallback_leaves_a_resummarized_result_alone() {
+    // The recovery is still running, already succeeded, or failed when the fallback fires.
+    for outcome in [None, Some(true), Some(false)] {
+        let mut fx = Fixture::new().await;
+        let (lead_run, workers) = fx.steered(&["Worker A"]).await;
+        let a = &workers[0];
+        fx.fail(&lead_run).await;
+        let recovery = fx.recover(&[a]).await;
+        match outcome {
+            Some(true) => fx.settle(&fx.lead, &recovery, "reported").await,
+            Some(false) => fx.fail(&recovery).await,
+            None => {}
+        }
+        let before = fx.runs(&fx.lead);
+        fx.fail_steer().await;
+        assert_eq!(fx.runs(&fx.lead), before, "outcome={outcome:?}");
+        match outcome {
+            None => {
+                assert_eq!(fx.recovery_run_of(a), Some(recovery.clone()));
+                fx.settle(&fx.lead, &recovery, "reported").await;
+                assert!(fx.items().is_empty());
+                assert_eq!(fx.active_run(), None);
+            }
+            Some(true) => assert!(fx.items().is_empty()),
+            Some(false) => assert_eq!(fx.recovery_run_of(a), None),
+        }
+        assert_eq!(fx.runs(&a.thread).len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn late_steer_fallback_redelivers_only_what_is_still_owed() {
+    let mut fx = Fixture::new().await;
+    let (lead_run, workers) = fx.steered(&["Worker A", "Worker B"]).await;
+    let (a, b) = (&workers[0], &workers[1]);
+    fx.fail(&lead_run).await;
+    let recovery = fx.recover(&[a]).await;
+    fx.fail_steer().await;
+
+    let added: Vec<_> = fx
+        .runs(&fx.lead)
+        .into_iter()
+        .filter(|run| run.id != lead_run && run.id != recovery)
+        .collect();
+    assert_eq!(added.len(), 1);
+    let fallback = added[0].id.clone();
+    let prompt = fx.prompt(&fallback);
+    assert!(prompt.contains("Worker B is done"), "{prompt}");
+    assert!(!prompt.contains("Worker A is done"), "{prompt}");
+    assert_eq!(fx.recovery_run_of(a), Some(recovery.clone()));
+
+    fx.settle(&fx.lead, &recovery, "A reported").await;
+    assert_eq!(fx.active_run(), Some(fallback.clone()));
+    fx.settle(&fx.lead, &fallback, "B reported").await;
+    assert!(fx.items().is_empty());
 }

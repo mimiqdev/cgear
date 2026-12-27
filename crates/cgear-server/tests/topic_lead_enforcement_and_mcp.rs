@@ -778,7 +778,25 @@ impl InterruptedSummary {
         orch.dispatch(create).await.unwrap();
 
         let parent_run = RunId::generate();
-        send(&orch, &parent, &parent_run, "Delegate").await;
+        let receipt = orch
+            .dispatch(OrchestrationCommand::RunSendMessage {
+                command_id: CommandId::generate(),
+                thread_id: parent.clone(),
+                run_id: parent_run.clone(),
+                text: "Delegate".into(),
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+                sender_thread_id: None,
+                model_selection: None,
+                queue_if_running: true,
+                fresh_context: false,
+                restart_active: false,
+                attachments: vec![],
+                output_schema: Some(json!({ "type": "string" })),
+            })
+            .await
+            .unwrap();
+        assert_eq!(receipt.status, CommandReceiptStatus::Accepted, "{:?}", receipt.error);
         let task_id = DelegatedTaskId::generate();
         let worker = ThreadId::generate();
         let worker_run = RunId::generate();
@@ -919,6 +937,19 @@ async fn send(orch: &Orchestrator, thread: &ThreadId, run: &RunId, text: &str) {
 
 async fn assert_recovery_tools_are_read_only(fx: &InterruptedSummary) {
     let svc = fx.mcp();
+    let original = fx.runs(&fx.parent)[0].id.clone();
+    let submit = json!({ "runId": original, "output": "overwritten" });
+    for (tool, args) in [
+        ("cgear_submit_output", submit.clone()),
+        ("tool_call", json!({ "name": "cgear_submit_output", "arguments": submit })),
+    ] {
+        let err = svc
+            .call_tool(tool, &args)
+            .await
+            .expect_err("an older run's output cannot be written");
+        assert_eq!(err.code, "tool_unavailable", "{tool}: {err:?}");
+    }
+    assert!(fx.runs(&fx.parent)[0].structured_output.is_none());
     for blocked in [
         "delegate_task",
         "cgear_thread_send",

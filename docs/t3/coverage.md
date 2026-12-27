@@ -330,6 +330,8 @@ A43 `2f4354b`、A17 `37b111b` 与 A18 `f903871` 加主线接线。Rust 全工作
 
 2026-12-27 · #121 独立复审修复：重新汇总回合不再触发限额、重启或 Goal 续跑（此前续跑回合丢失派发限制）；`runSendMessage` 拒绝复用已有 `runId`；批次内任一过期身份整批拒绝；MCP 移除 Topic Memory 写工具；排队请求只能开始或取消；过期冲突后重新拉取 shell 快照。普通父线程与 Topic Lead 均有 Rust 回归（含 MCP 与限额重试）。新增的 UI 逻辑测试经 Node 临时垫片运行，NSH 类型检查、打包与界面操作仍未验证。
 
+2026-12-27 · #121 二次复审修复：迟到的自动 Steer 回退只重发原回合仍欠的结果，不再覆盖重新汇总的归属；重新汇总回合移除 `cgear_submit_output`，并整体跳过 Goal 状态处理。验证为相关 Rust 集成测试，界面无改动。
+
 ### NSH 延期项
 
 **DELAY A19 · 原生凭据保护（2026-12-23）**。T3 `739704f1` 的 `packages/client-runtime/src/connection/credentialStore.ts` 将凭据与资料分离。运行 `nsh --version` 确认 0.10.1 (b799cb0)，查阅 `src/.nsh/types/nsh/index.d.ts:452-469` 及 `~/.nsh/runtime/web/nsh.js:2032-2056`，宿主只提供明文 Storage，Linux 无可用密钥环接口。按用户决定暂用明文，配对页提示风险。建议 NSH 提供系统密钥环读写、删除、能力查询及锁定错误，在 Linux 接入 Secret Service 或 KWallet。接口可用后在有、无及锁定密钥环环境复测配对、重载、轮换和撤销，确认受保护路径不写明文。见 A19 记录。
