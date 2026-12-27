@@ -789,6 +789,16 @@ pub enum DelegatedNotification {
         request_id: RequestId,
         request_kind: RuntimeRequestKind,
     },
+    /// A human-requested re-summarize turn built from persisted Worker results.
+    ResultRecovery { results: Vec<DelegatedResultRef> },
+}
+
+/// Identity of one delegated result: the task and the child run that produced it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegatedResultRef {
+    pub task_id: DelegatedTaskId,
+    pub child_run_id: RunId,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1422,6 +1432,15 @@ pub enum OrchestrationCommand {
         command_id: CommandId,
         task_id: DelegatedTaskId,
     },
+    /// Schedules a Lead turn that reports results whose summary ended abnormally.
+    /// Never re-runs a Worker.
+    #[serde(rename_all = "camelCase")]
+    LeadResummarize {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        run_id: RunId,
+        results: Vec<DelegatedResultRef>,
+    },
     #[serde(rename_all = "camelCase")]
     CheckpointRollback {
         command_id: CommandId,
@@ -1614,6 +1633,7 @@ impl OrchestrationCommand {
             | Self::DelegatedTaskUpdateWakePolicy { command_id, .. }
             | Self::DelegatedTaskDisposeNotification { command_id, .. }
             | Self::DelegatedTaskAcknowledgeCompletion { command_id, .. }
+            | Self::LeadResummarize { command_id, .. }
             | Self::CheckpointRollback { command_id, .. }
             | Self::ThreadGoalUpdate { command_id, .. }
             | Self::ThreadCompact { command_id, .. }
@@ -1671,6 +1691,7 @@ impl OrchestrationCommand {
             Self::DelegatedTaskUpdateWakePolicy { .. } => "delegatedTaskUpdateWakePolicy",
             Self::DelegatedTaskDisposeNotification { .. } => "delegatedTaskDisposeNotification",
             Self::DelegatedTaskAcknowledgeCompletion { .. } => "delegatedTaskAcknowledgeCompletion",
+            Self::LeadResummarize { .. } => "leadResummarize",
             Self::CheckpointRollback { .. } => "checkpointRollback",
             Self::ThreadGoalUpdate { .. } => "threadGoalUpdate",
             Self::ThreadCompact { .. } => "threadCompact",
@@ -1857,6 +1878,19 @@ pub struct PendingAttentionItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     pub created_at: IsoDateTime,
+    /// Set only for `SummaryInterrupted`; `request_id` is then the task id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted_summary: Option<InterruptedSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InterruptedSummary {
+    /// Result version to pass back in `LeadResummarize`.
+    pub child_run_id: RunId,
+    /// Queued or running re-summarize turn that already covers this result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_run_id: Option<RunId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

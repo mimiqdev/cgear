@@ -261,6 +261,11 @@ export class EnvironmentStore {
 
   // --- shell stream --------------------------------------------------------
 
+  /** Lets a requested snapshot replace local state even at the current sequence. */
+  expectShellSnapshot(): void {
+    this.hasShellSnapshot = false;
+  }
+
   applyShellMessage(msg: ShellStreamMessage): void {
     const currentSeq = this.shellSeq();
 

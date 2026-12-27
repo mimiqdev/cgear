@@ -4,7 +4,8 @@ type Input = Extract<TurnItem, { type: "user_message" }>;
 
 export type NotificationItem = Pick<Input, "id" | "threadId" | "runId" | "createdAt"> & {
   type: "notification";
-  source: DelegatedNotification;
+  // A re-summarize request is the user's own message, never a notification.
+  source: Exclude<DelegatedNotification, { kind: "result_recovery" }>;
   senderThreadId: string | null;
 };
 
@@ -12,7 +13,8 @@ export type NotificationItem = Pick<Input, "id" | "threadId" | "runId" | "create
 // notification from text, lineage alone, or an unrelated server-generated turn.
 export function projectDelegatedNotification(item: TurnItem): NotificationItem | null {
   if (item.type !== "user_message" || item.createdBy !== "agent" ||
-      item.creationSource !== "server" || !item.notification) return null;
+      item.creationSource !== "server" || !item.notification ||
+      item.notification.kind === "result_recovery") return null;
   const { id, threadId, runId, createdAt, senderThreadId, notification } = item;
   const combined = notification.kind === "delegated_task" && notification.taskIds.length > 1;
   if (!combined && !senderThreadId?.trim()) return null;

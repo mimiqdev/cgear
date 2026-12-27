@@ -243,6 +243,21 @@ CREATE TABLE IF NOT EXISTS delegated_completion_delivery (
             ('pending', 'claimed', 'delivered', 'acknowledged', 'disposed'))
 );
 
+-- Which Lead run owes the report for one delegated result, identified by
+-- (task_id, child_run_id). Independent of transport acceptance and result reads:
+-- reported_at is set only when summary_run_id completes successfully.
+CREATE TABLE IF NOT EXISTS delegated_result_reports (
+    task_id TEXT NOT NULL REFERENCES delegated_tasks(task_id) ON DELETE CASCADE,
+    child_run_id TEXT NOT NULL,
+    summary_run_id TEXT NOT NULL,
+    recovery INTEGER NOT NULL DEFAULT 0 CHECK (recovery IN (0, 1)),
+    reported_at TEXT,
+    PRIMARY KEY (task_id, child_run_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_delegated_result_reports_open
+    ON delegated_result_reports(summary_run_id) WHERE reported_at IS NULL;
+
 CREATE UNIQUE INDEX IF NOT EXISTS idx_delegated_tasks_client_request
     ON delegated_tasks(parent_run_id, client_request_id)
     WHERE client_request_id IS NOT NULL;

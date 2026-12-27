@@ -2401,6 +2401,11 @@ async fn continue_interrupted_threads_on_startup(orchestrator: &Orchestrator) ->
             if state.continuation_count >= MAX_RESTART_RESENDS {
                 continue;
             }
+            if let Some(ref run_id) = state.interrupted_run_id
+                && crate::result_reports::is_result_recovery_run(conn, &state.thread_id, run_id)?
+            {
+                continue;
+            }
             if !state
                 .interrupted_at
                 .is_within_age_secs(MAX_RESTART_RESUME_AGE_SECS)
@@ -3720,6 +3725,7 @@ async fn execute_effect(
                         fallback_max_mode,
                         fallback_grant,
                         notification,
+                        run_id,
                     )
                     .await?;
                 if receipt.status == CommandReceiptStatus::Rejected {
@@ -4199,6 +4205,7 @@ pub(crate) fn is_usage_limit_retry_eligible(
     if failed_run.thread_id != *thread_id
         || failed_run.status != RunStatus::Failed
         || thread.provider_instance_id != failed_run.provider_instance_id
+        || crate::result_reports::is_result_recovery_run(conn, thread_id, failed_run_id)?
     {
         return Ok(false);
     }

@@ -388,13 +388,49 @@ export function getPromptLengthValidation(
   return { level: "ok", length, excess: 0, message: null };
 }
 
+/**
+ * A queued re-summarize request is written by the server: it can be started or
+ * cancelled, but not edited, steered or reordered from its own row.
+ */
+export function isResultRecoveryInput(
+  message: { notification?: { kind: string } } | undefined,
+): boolean {
+  return message?.notification?.kind === "result_recovery";
+}
+
+/** What the queue shortcut does with the head entry, or null when it does nothing. */
+export function resolveQueuedPromotion(input: {
+  readonly head: {
+    readonly rawText: string;
+    readonly attachments: readonly unknown[];
+    readonly resultRecovery: boolean;
+  } | null;
+  readonly activeRunningRunId: string | null;
+  readonly supportsActiveSteering: boolean;
+}): "start" | "steer" | null {
+  const { head } = input;
+  if (head === null) return null;
+  if (input.activeRunningRunId === null) return "start";
+  return canSteerQueuedRun({
+    activeRunningRunId: input.activeRunningRunId,
+    supportsActiveSteering: input.supportsActiveSteering,
+    rawText: head.rawText,
+    hasAttachments: head.attachments.length > 0,
+    resultRecovery: head.resultRecovery,
+  })
+    ? "steer"
+    : null;
+}
+
 export function canSteerQueuedRun(input: {
   readonly activeRunningRunId: string | null;
   readonly supportsActiveSteering: boolean;
   readonly rawText: string;
   readonly hasAttachments?: boolean;
+  readonly resultRecovery?: boolean;
 }): boolean {
   return (
+    input.resultRecovery !== true &&
     input.activeRunningRunId !== null &&
     input.supportsActiveSteering &&
     input.hasAttachments !== true &&

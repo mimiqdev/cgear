@@ -43,8 +43,10 @@ import type {
 import { CommandRejectedError, RpcHttpError, type ClientRegistry } from "../runtime";
 import { UiIcon } from "./icons";
 import {
+  dispatchResummarize,
   formatAttentionKindLabel,
   reconcileAttentionFocus,
+  resummarizeAction,
   stepAttentionFocus,
   type AttentionKey,
   type ScopedAttentionItem,
@@ -578,6 +580,26 @@ export function ApprovalBar(props: ApprovalBarProps) {
       resumingTopicFromBar.set(false);
     }
   }
+  const resummarizingFromBar = signal(false);
+  // Keyed to the item so the reason never carries over to another card.
+  const resummarizeError = signal<{ key: AttentionKey; message: string } | null>(null);
+  const focusedResummarize = computed(() => {
+    const focused = topicAttentionFocus().focused;
+    return focused === null ? null : resummarizeAction(focused);
+  });
+  async function handleResummarizeFromBar(): Promise<void> {
+    const focused = topicAttentionFocus().focused;
+    if (focused === null || resummarizingFromBar()) return;
+    resummarizingFromBar.set(true);
+    resummarizeError.set(null);
+    const message = await dispatchResummarize(
+      (environmentId, command) => props.registry.dispatchCommand(environmentId, command),
+      focused,
+      (environmentId) => props.registry.refreshShell(environmentId),
+    );
+    resummarizeError.set(message === null ? null : { key: focused.key, message });
+    resummarizingFromBar.set(false);
+  }
   const hasAny = computed(
     () =>
       showTopicSwitcher() ||
@@ -807,6 +829,17 @@ export function ApprovalBar(props: ApprovalBarProps) {
                     onPress={() => void handleResumeTopicFromBar()}
                   />
                 </If>
+                <If when={focusedResummarize() !== null}>
+                  <Button
+                    variant="default"
+                    size="xs"
+                    label={focusedResummarize()?.label ?? ""}
+                    disabled={focusedResummarize()?.disabled === true || resummarizingFromBar()}
+                    testID="approval-bar-resummarize"
+                    class="h-6 px-2 text-[11px]"
+                    onPress={() => void handleResummarizeFromBar()}
+                  />
+                </If>
                 <If when={topicAttentionItems().length > 1}>
                   <Button
                     variant="ghost"
@@ -873,6 +906,11 @@ export function ApprovalBar(props: ApprovalBarProps) {
                 </If>
               </View>
             </View>
+          </If>
+          <If when={resummarizeError()?.key === topicAttentionFocus().focusedKey}>
+            <Text testID="approval-bar-resummarize-error" class="px-2.5 text-[11px] text-destructive">
+              {resummarizeError()?.message ?? ""}
+            </Text>
           </If>
           <Scroll style={{ maxHeight: 280 }} contentClass="gap-1.5">
             <Each of={visiblePendingSecretRequests()} key={(item) => `${activeEnvId() ?? ""}\0secret\0${item.requestId}`}>

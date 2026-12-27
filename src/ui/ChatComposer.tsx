@@ -140,6 +140,8 @@ import {
   appendRecoveredEditToDraft,
   buildQueuedImagePreviewItems,
   canSteerQueuedRun,
+  isResultRecoveryInput,
+  resolveQueuedPromotion,
   computeVisibleQueuedRows,
   getPromptLengthValidation,
   getQueuedContextState,
@@ -1230,7 +1232,9 @@ export function ChatComposer(props: ChatComposerProps) {
               ? `${collapsed.slice(0, 117)}…`
               : collapsed;
         const attachments = run.attachments ?? [];
-        return { run, rawText, preview, attachments };
+        const resultRecovery =
+          message?.type === "user_message" && isResultRecoveryInput(message);
+        return { run, rawText, preview, attachments, resultRecovery };
       });
   });
   const queuedEntries = computed(() => getUserQueuedEntries(allQueuedEntries()));
@@ -1269,15 +1273,14 @@ export function ChatComposer(props: ChatComposerProps) {
 
   const headQueuedEntry = computed(() => queuedEntries()[0] ?? null);
   const canPromoteHeadQueued = computed(() => {
-    const head = headQueuedEntry();
-    if (head === null || busyQueuedRunId() !== null) return false;
-    if (activeRunningRunId() === null) return true;
-    return canSteerQueuedRun({
-      activeRunningRunId: activeRunningRunId(),
-      supportsActiveSteering: supportsActiveSteering(),
-      rawText: head.rawText,
-      hasAttachments: head.attachments.length > 0,
-    });
+    if (busyQueuedRunId() !== null) return false;
+    return (
+      resolveQueuedPromotion({
+        head: headQueuedEntry(),
+        activeRunningRunId: activeRunningRunId(),
+        supportsActiveSteering: supportsActiveSteering(),
+      }) !== null
+    );
   });
 
   const sendHint = computed(() =>
@@ -3530,8 +3533,14 @@ export function ChatComposer(props: ChatComposerProps) {
     }
   };
 
+  const isResultRecoveryRunId = (runId: string) =>
+    untracked(() => queuedEntries()).some(
+      (entry) => entry.run.id === runId && entry.resultRecovery,
+    );
+
   const steerQueuedNow = async (runId: string) => {
     if (busyQueuedRunId() !== null || isAutomaticRunId(runId)) return;
+    if (isResultRecoveryRunId(runId)) return;
     const environmentId = props.registry.activeEnvironmentId();
     const thread = activeThread();
     if (environmentId === null || thread === null) return;
@@ -3571,6 +3580,7 @@ export function ChatComposer(props: ChatComposerProps) {
     if (busyQueuedRunId() !== null) return;
     if (
       isAutomaticRunId(runId) ||
+      isResultRecoveryRunId(runId) ||
       !untracked(() => queuedEntries()).some((entry) => entry.run.id === runId)
     ) {
       return;
@@ -3866,16 +3876,14 @@ export function ChatComposer(props: ChatComposerProps) {
   const promoteHeadQueuedFromKeyboard = () => {
     const head = untracked(() => headQueuedEntry());
     if (head === null || busyQueuedRunId() !== null || isAutomaticQueuedRun(head.run)) return;
-    if (untracked(() => activeRunningRunId()) === null) {
+    const promotion = resolveQueuedPromotion({
+      head,
+      activeRunningRunId: untracked(() => activeRunningRunId()),
+      supportsActiveSteering: untracked(() => supportsActiveSteering()),
+    });
+    if (promotion === "start") {
       void startQueuedNow(head.run.id);
-    } else if (
-      canSteerQueuedRun({
-        activeRunningRunId: untracked(() => activeRunningRunId()),
-        supportsActiveSteering: untracked(() => supportsActiveSteering()),
-        rawText: head.rawText,
-        hasAttachments: head.attachments.length > 0,
-      })
-    ) {
+    } else if (promotion === "steer") {
       void steerQueuedNow(head.run.id);
     }
   };
@@ -4608,7 +4616,7 @@ export function ChatComposer(props: ChatComposerProps) {
                             <Text class="text-xs text-muted-foreground">Working…</Text>
                           </View>
                         </If>
-                        <If when={queuedEntries().length >= 2}>
+                        <If when={queuedEntries().length >= 2 && !entry().resultRecovery}>
                           <ButtonGroup accessibilityLabel="Reorder queued message">
                             <Tooltip
                               side="top"
@@ -4671,6 +4679,7 @@ export function ChatComposer(props: ChatComposerProps) {
                             supportsActiveSteering: supportsActiveSteering(),
                             rawText: entry().rawText,
                             hasAttachments: entry().attachments.length > 0,
+                            resultRecovery: entry().resultRecovery,
                           })}
                         >
                           <Button
@@ -4690,24 +4699,26 @@ export function ChatComposer(props: ChatComposerProps) {
                             class="h-6 shrink-0 gap-1 rounded-md border border-border/60 px-2 text-xs font-medium text-foreground hover:bg-accent"
                           />
                         </If>
-                        <Tooltip
-                          side="top"
-                          delayDuration={400}
-                          trigger={
-                            <UiIconButton
-                              icon="pencil"
-                              size="xs"
-                              accessibilityLabel="Edit queued message"
-                              disabled={busyQueuedRunId() !== null}
-                              testID={`queued-edit-${entry().run.id}`}
-                              onPress={() =>
-                                startEditQueuedRun(entry().run.id, entry().rawText)
-                              }
-                            />
-                          }
-                        >
-                          <TooltipContent text="Edit" />
-                        </Tooltip>
+                        <If when={!entry().resultRecovery}>
+                          <Tooltip
+                            side="top"
+                            delayDuration={400}
+                            trigger={
+                              <UiIconButton
+                                icon="pencil"
+                                size="xs"
+                                accessibilityLabel="Edit queued message"
+                                disabled={busyQueuedRunId() !== null}
+                                testID={`queued-edit-${entry().run.id}`}
+                                onPress={() =>
+                                  startEditQueuedRun(entry().run.id, entry().rawText)
+                                }
+                              />
+                            }
+                          >
+                            <TooltipContent text="Edit" />
+                          </Tooltip>
+                        </If>
                         <Tooltip
                           side="top"
                           delayDuration={400}

@@ -851,7 +851,7 @@ async fn summary_interrupted_after_ack_reconnect_attention_and_project_delete_cl
     let second = sub.try_recv().expect("expected Synchronized");
     assert!(matches!(second, ShellStreamMessage::Synchronized { .. }));
 
-    // 3. Subsequent completed Lead run clears SummaryInterrupted.
+    // 3. An unrelated completed Lead run keeps it (recovery is covered in summary_recovery.rs).
     let recovery_run = start_human_lead_run(&orch, &lead_tid, "Please summarize").await;
     orch.ingest_provider_event(ProviderEvent::TurnSettled {
         thread_id: lead_tid.clone(),
@@ -868,10 +868,10 @@ async fn summary_interrupted_after_ack_reconnect_attention_and_project_delete_cl
         ProjectionStore::list_pending_attention(db.connection()).unwrap()
     };
     assert!(
-        !items_after
+        items_after
             .iter()
             .any(|i| i.request_kind == AttentionRequestKind::SummaryInterrupted),
-        "expected SummaryInterrupted cleared after subsequent completed Lead run"
+        "an unrelated completed Lead run must not clear SummaryInterrupted"
     );
 
     // 4. Deleting a plain project with a pending RuntimeRequest broadcasts live AttentionUpdated!

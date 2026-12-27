@@ -482,6 +482,7 @@ impl ProjectionStore {
                     title,
                     summary,
                     created_at: IsoDateTime::new(created_at),
+                    interrupted_summary: None,
                 });
             }
         }
@@ -529,6 +530,7 @@ impl ProjectionStore {
                         .unwrap_or_else(|| "Secret requested".to_owned()),
                     summary: reason.filter(|s| !s.trim().is_empty()),
                     created_at: IsoDateTime::new(created_at),
+                    interrupted_summary: None,
                 });
             }
         }
@@ -546,60 +548,38 @@ impl ProjectionStore {
                     "Automatic wakeups are paused; resume automation when ready.".to_owned(),
                 ),
                 created_at: IsoDateTime::new(updated_at),
+                interrupted_summary: None,
             });
         }
 
-        // 4. Interrupted Lead summaries (terminal child task whose observing Lead run ended
-        //    abnormally — including after Lead already read/acknowledged the result — and has not
-        //    yet been superseded by a subsequent completed Lead run).
-        {
-            let mut stmt = conn.prepare_cached(
-                "SELECT dt.task_id, dt.parent_thread_id, dt.title, dt.updated_at
-                 FROM delegated_tasks dt
-                 JOIN runs r ON r.id = dt.observed_by_parent_run_id
-                 JOIN threads t ON t.id = dt.parent_thread_id
-                 WHERE dt.status IN ('completed', 'failed')
-                   AND dt.notification_disposed_at IS NULL
-                   AND t.archived_at IS NULL
-                   AND r.status IN ('failed', 'interrupted', 'cancelled')
-                   AND NOT EXISTS (
-                       SELECT 1 FROM runs r2
-                       WHERE r2.thread_id = dt.parent_thread_id
-                         AND r2.ordinal > r.ordinal
-                         AND r2.status = 'completed'
-                   )
-                 ORDER BY dt.updated_at ASC",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })?;
-            for row in rows {
-                let (task_id, parent_thread_id, title, updated_at) = row?;
-                let topic_id = resolve_topic_id(&parent_thread_id);
-                if topic_id
-                    .as_ref()
-                    .is_some_and(|tid| archived_topic_ids.contains(tid))
-                {
-                    continue;
-                }
-                items.push(PendingAttentionItem {
-                    topic_id,
-                    target_environment_id: None,
-                    thread_id: ThreadId::new(parent_thread_id),
-                    request_kind: AttentionRequestKind::SummaryInterrupted,
-                    request_id: task_id,
-                    title: format!("Summary interrupted: {title}"),
-                    summary: Some(
-                        "Worker finished, but the Lead summary run ended abnormally.".to_owned(),
-                    ),
-                    created_at: IsoDateTime::new(updated_at),
-                });
+        // 4. Finished results no successful Lead run has reported.
+        for result in crate::result_reports::list_unreported(conn)? {
+            let topic_id = resolve_topic_id(result.parent_thread_id.as_str());
+            if topic_id
+                .as_ref()
+                .is_some_and(|tid| archived_topic_ids.contains(tid))
+            {
+                continue;
             }
+            let summary = if result.recovery_run_id.is_some() {
+                "A re-summarize turn for this result is queued or running."
+            } else {
+                "Worker finished, but the Lead summary run ended abnormally."
+            };
+            items.push(PendingAttentionItem {
+                topic_id,
+                target_environment_id: None,
+                thread_id: result.parent_thread_id,
+                request_kind: AttentionRequestKind::SummaryInterrupted,
+                request_id: result.task_id.to_string(),
+                title: format!("Summary interrupted: {}", result.title),
+                summary: Some(summary.to_owned()),
+                created_at: result.updated_at,
+                interrupted_summary: Some(cgear_contracts::InterruptedSummary {
+                    child_run_id: result.child_run_id,
+                    recovery_run_id: result.recovery_run_id,
+                }),
+            });
         }
 
         // 5. Synced pending attention items from active cross-machine Peer remote delegations.
@@ -1583,6 +1563,9 @@ impl ProjectionStore {
                 delegation_grant_json,
             ],
         )?;
+        if run.status == cgear_contracts::RunStatus::Completed {
+            crate::result_reports::record_reported(tx, &run.id)?;
+        }
         Ok(())
     }
 
@@ -2401,6 +2384,15 @@ impl ProjectionStore {
         let work_state = enum_to_str(&task.work_state)?;
         let status = enum_to_str(&task.status)?;
         let wake_policy = enum_to_str(&task.wake_policy)?;
+        let previous_delivery = tx
+            .query_row(
+                "SELECT delivery_json FROM delegated_completion_delivery WHERE task_id = ?1",
+                [task.task_id.as_str()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|json| serde_json::from_str(&json))
+            .transpose()?;
 
         tx.execute(
             "INSERT INTO delegated_tasks (
@@ -2457,7 +2449,7 @@ impl ProjectionStore {
             tx.execute("DELETE FROM delegated_completion_delivery WHERE task_id = ?1",
                 [task.task_id.as_str()])?;
         }
-        Ok(())
+        crate::result_reports::record_consumer(tx, task, previous_delivery.as_ref())
     }
 
     pub fn insert_notification_mailbox(
