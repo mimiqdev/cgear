@@ -1132,7 +1132,7 @@ async fn late_steer_fallback_leaves_a_resummarized_result_alone() {
 async fn late_steer_fallback_redelivers_only_what_is_still_owed() {
     let mut fx = Fixture::new().await;
     let (lead_run, workers) = fx.steered(&["Worker A", "Worker B"]).await;
-    let (a, b) = (&workers[0], &workers[1]);
+    let a = &workers[0];
     fx.fail(&lead_run).await;
     let recovery = fx.recover(&[a]).await;
     fx.fail_steer().await;
