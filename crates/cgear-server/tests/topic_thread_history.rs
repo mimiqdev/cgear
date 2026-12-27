@@ -1,0 +1,623 @@
+//! `cgear_topic_thread_read`: paging the whole history of a Topic thread in bounded reads.
+
+use axum::body::Body;
+use axum::http::Request;
+use cgear_contracts::{
+    Actor, CommandId, CommandReceiptStatus, CreationSource, DelegatedTaskId, DelegatedWakePolicy,
+    InteractionMode, IsoDateTime, ModelSelection, OrchestrationCommand, ProjectId, ProviderEvent,
+    ProviderInstanceId, RunId, RuntimeMode, SecretDeliveryMode, SecretRequestStatus, ThreadId,
+    ToolCallStatus, TopicId, TopicProjectLinkInput, TurnItem, TurnItemId, WorkspaceMode,
+};
+use cgear_core::{
+    Database, McpSessionFactory, Orchestrator, OrchestratorConfig, ProjectionStore,
+    ProviderRegistry,
+};
+use cgear_server::{AppState, build_router};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+const TOOL: &str = "cgear_topic_thread_read";
+
+struct Fixture {
+    orch: Orchestrator,
+    app: axum::Router,
+    lead_token: String,
+    lead: ThreadId,
+    worker: ThreadId,
+    worker_run: RunId,
+    task_id: DelegatedTaskId,
+    scratch: std::path::PathBuf,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.scratch);
+    }
+}
+
+/// An in-memory server with a Topic Lead and one Worker whose history starts empty.
+async fn fixture() -> Fixture {
+    let scratch =
+        std::env::temp_dir().join(format!("cgear-topic-history-{}", uuid::Uuid::new_v4()));
+    let repo = scratch.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+
+    let orch = Orchestrator::new(
+        Database::open_in_memory().unwrap(),
+        OrchestratorConfig::default(),
+    );
+    orch.set_topic_scratch_root(scratch.join("topic-scratch"));
+    let registry = ProviderRegistry::new();
+    let pi = cgear_provider_pi::PiAdapterConfig::new(ProviderInstanceId::new("pi"))
+        .with_binary_path("/bin/false".to_owned());
+    registry.register(
+        std::sync::Arc::new(cgear_provider_pi::PiProviderAdapter::new(pi)),
+        "Pi",
+        true,
+    );
+    let state = AppState::new(orch.clone(), registry, "127.0.0.1:0".parse().unwrap());
+    let app = build_router(state.clone());
+    let model = ModelSelection {
+        instance_id: ProviderInstanceId::new("pi"),
+        model: "test-model".to_owned(),
+        options: Vec::new(),
+    };
+
+    let project = ProjectId::new("proj_history");
+    let accepted = |status| assert_eq!(status, CommandReceiptStatus::Accepted);
+    accepted(
+        orch.dispatch(OrchestrationCommand::ProjectCreate {
+            command_id: CommandId::generate(),
+            project_id: project.clone(),
+            title: "History".to_owned(),
+            workspace_root: repo.to_string_lossy().to_string(),
+            default_model_selection: None,
+        })
+        .await
+        .unwrap()
+        .status,
+    );
+    let lead = ThreadId::new("th_history_lead");
+    accepted(
+        orch.dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id: TopicId::new("topic_history"),
+            slug: "history".to_owned(),
+            title: "History".to_owned(),
+            brief_md: "Brief".to_owned(),
+            lead_thread_id: lead.clone(),
+            scratch_project_id: ProjectId::new("proj_scratch_history"),
+            provider_instance_id: ProviderInstanceId::new("pi"),
+            model_selection: model.clone(),
+            strict_enforcement: false,
+            worker_runtime_ceiling: Some(RuntimeMode::FullAccess),
+            max_auto_turns_per_human_turn: Some(15),
+            projects: vec![TopicProjectLinkInput {
+                project_id: project.clone(),
+                is_primary: true,
+                note: String::new(),
+            }],
+        })
+        .await
+        .unwrap()
+        .status,
+    );
+    let lead_run = RunId::generate();
+    accepted(
+        orch.dispatch_with_session(
+            OrchestrationCommand::RunSendMessage {
+                command_id: CommandId::generate(),
+                thread_id: lead.clone(),
+                run_id: lead_run.clone(),
+                text: "Delegate work".to_owned(),
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+                sender_thread_id: None,
+                model_selection: None,
+                queue_if_running: true,
+                fresh_context: false,
+                restart_active: false,
+                attachments: Vec::new(),
+                output_schema: None,
+            },
+            RuntimeMode::FullAccess,
+            None,
+        )
+        .await
+        .unwrap()
+        .status,
+    );
+    let worker = ThreadId::new("th_history_worker");
+    let worker_run = RunId::generate();
+    let task_id = DelegatedTaskId::generate();
+    accepted(
+        orch.dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: task_id.clone(),
+            parent_thread_id: lead.clone(),
+            parent_run_id: lead_run.clone(),
+            child_thread_id: worker.clone(),
+            child_run_id: worker_run.clone(),
+            title: "Worker".to_owned(),
+            task: "work".to_owned(),
+            role: None,
+            model_selection: model,
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            isolation: Some(WorkspaceMode::Shared),
+            wake_policy: DelegatedWakePolicy::OnComplete,
+            target_project_id: Some(project),
+            target_thread_id: None,
+            context_policy: None,
+        })
+        .await
+        .unwrap()
+        .status,
+    );
+    orch.db()
+        .lock()
+        .unwrap()
+        .connection()
+        .execute(
+            "DELETE FROM turn_items WHERE thread_id = ?1",
+            [worker.as_str()],
+        )
+        .unwrap();
+    let lead_token = state
+        .mcp_registry
+        .prepare_run(&lead, &lead_run)
+        .await
+        .unwrap()
+        .env
+        .get(cgear_provider_pi::mcp_extension::CGEAR_MCP_BEARER_TOKEN_ENV)
+        .cloned()
+        .unwrap();
+
+    Fixture {
+        orch,
+        app,
+        lead_token,
+        lead,
+        worker,
+        worker_run,
+        task_id,
+        scratch,
+    }
+}
+
+impl Fixture {
+    fn seed(&self, items: impl IntoIterator<Item = TurnItem>) {
+        let db = self.orch.db().lock().unwrap();
+        let tx = db.connection().unchecked_transaction().unwrap();
+        for item in items {
+            ProjectionStore::upsert_turn_item(&tx, &item).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    fn user(&self, id: &str, text: impl Into<String>) -> TurnItem {
+        TurnItem::UserMessage {
+            id: TurnItemId::new(id),
+            thread_id: self.worker.clone(),
+            run_id: None,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            notification: None,
+            text: text.into(),
+            attachments: Vec::new(),
+            created_at: IsoDateTime::now(),
+        }
+    }
+
+    fn assistant(&self, id: &str, run_id: Option<RunId>, text: impl Into<String>) -> TurnItem {
+        TurnItem::AssistantMessage {
+            id: TurnItemId::new(id),
+            thread_id: self.worker.clone(),
+            run_id,
+            text: text.into(),
+            streaming: false,
+            created_at: IsoDateTime::now(),
+            updated_at: IsoDateTime::now(),
+        }
+    }
+
+    fn tool_call(&self, id: &str, secret: &str) -> TurnItem {
+        TurnItem::ToolCall {
+            id: TurnItemId::new(id),
+            thread_id: self.worker.clone(),
+            run_id: None,
+            native_item_id: None,
+            tool_name: "bash".to_owned(),
+            input: json!({ "command": format!("echo {secret}") }),
+            output: Some(json!({ "value": secret })),
+            status: ToolCallStatus::Completed,
+            exit_code: Some(0),
+            details_truncated: false,
+            started_at: None,
+            completed_at: None,
+            updated_at: IsoDateTime::now(),
+        }
+    }
+
+    /// `m001..` alternating user and assistant messages; `text` is given the 1-based index.
+    fn seed_dialog(&self, count: usize, text: impl Fn(usize) -> String) -> Vec<String> {
+        let ids: Vec<String> = (1..=count).map(|n| format!("m{n:04}")).collect();
+        self.seed(ids.iter().enumerate().map(|(index, id)| {
+            if index % 2 == 0 {
+                self.user(id, text(index + 1))
+            } else {
+                self.assistant(id, None, text(index + 1))
+            }
+        }));
+        ids
+    }
+
+    async fn call(&self, mut arguments: Value) -> Value {
+        if arguments.get("threadId").is_none() {
+            arguments["threadId"] = json!(self.worker);
+        }
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": TOOL, "arguments": arguments }
+        });
+        let response = self
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {}", self.lead_token))
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice::<Value>(&bytes).unwrap()["result"].clone()
+    }
+
+    async fn read(&self, arguments: Value) -> Value {
+        let result = self.call(arguments.clone()).await;
+        assert_ne!(result["isError"], json!(true), "{arguments} -> {result}");
+        result["structuredContent"].clone()
+    }
+
+    async fn rejected(&self, arguments: Value) {
+        let result = self.call(arguments.clone()).await;
+        assert_eq!(result["isError"], json!(true), "{arguments} -> {result}");
+    }
+
+    /// Follows `nextCursor` to exhaustion and returns every page.
+    async fn pages(&self, mut arguments: Value) -> Vec<Value> {
+        let mut pages = Vec::new();
+        loop {
+            let page = self.read(arguments.clone()).await;
+            let next = page["nextCursor"].clone();
+            assert_eq!(page["hasMore"], json!(!next.is_null()), "{page}");
+            pages.push(page);
+            if next.is_null() {
+                return pages;
+            }
+            arguments["cursor"] = next;
+            assert!(pages.len() < 2_000, "pagination did not terminate");
+        }
+    }
+}
+
+fn ids(response: &Value) -> Vec<String> {
+    response["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["itemId"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Pages arrive newest first and each is chronological.
+fn chronological_ids(pages: &[Value]) -> Vec<String> {
+    pages.iter().rev().flat_map(ids).collect()
+}
+
+fn items_bytes(response: &Value) -> usize {
+    response["items"].to_string().len()
+}
+
+#[tokio::test]
+async fn query_and_browsing_reach_items_older_than_one_scan() {
+    let fx = fixture().await;
+    let all = fx.seed_dialog(502, |n| {
+        if n == 1 {
+            "Keep the NEEDLE constraint".to_owned()
+        } else {
+            format!("message {n}")
+        }
+    });
+
+    let first = fx.read(json!({ "query": "needle" })).await;
+    assert_eq!(first["items"], json!([]));
+    assert_eq!(first["hasMore"], json!(true));
+    assert!(first["nextCursor"].is_string());
+    assert_eq!(
+        first["scanned"],
+        json!({ "itemCount": 500, "oldestPosition": 3, "newestPosition": 502 })
+    );
+    assert!(first.get("totalMatched").is_none());
+
+    let pages = fx.pages(json!({ "query": "needle" })).await;
+    assert_eq!(pages.len(), 2);
+    assert_eq!(chronological_ids(&pages), ["m0001"]);
+    assert_eq!(pages[1]["scanned"]["itemCount"], json!(2));
+
+    let browsed = fx.pages(json!({ "maxBytes": 24000 })).await;
+    assert!(browsed.iter().all(|page| items_bytes(page) <= 24000));
+    assert_eq!(chronological_ids(&browsed), all);
+}
+
+#[tokio::test]
+async fn tool_calls_do_not_consume_the_scan_and_matching_stays_unicode_aware() {
+    let fx = fixture().await;
+    fx.seed([fx.user("keyword", "Never use the ÉCLAIR cache")]);
+    fx.seed((0..500).map(|n| fx.tool_call(&format!("tool{n}"), "output")));
+
+    let page = fx.read(json!({ "query": "éclair" })).await;
+    assert_eq!(ids(&page), ["keyword"]);
+    assert_eq!(page["hasMore"], json!(false));
+    assert_eq!(page["scanned"]["itemCount"], json!(1));
+}
+
+#[tokio::test]
+async fn one_call_loads_a_bounded_amount_of_payload() {
+    let fx = fixture().await;
+    let filler = "x".repeat(100_000);
+    fx.seed_dialog(30, |n| {
+        if n == 1 {
+            format!("NEEDLE {filler}")
+        } else {
+            filler.clone()
+        }
+    });
+
+    let first = fx.read(json!({ "query": "needle" })).await;
+    assert_eq!(first["items"], json!([]));
+    assert_eq!(first["hasMore"], json!(true));
+    assert!(first["scanned"]["itemCount"].as_u64().unwrap() < 30);
+
+    let pages = fx.pages(json!({ "query": "needle" })).await;
+    assert_eq!(chronological_ids(&pages), ["m0001"]);
+    let hit = &pages.last().unwrap()["items"][0];
+    assert_eq!(hit["truncated"], json!(true));
+}
+
+#[tokio::test]
+async fn appends_during_pagination_neither_duplicate_nor_skip_items() {
+    let fx = fixture().await;
+    let original = fx.seed_dialog(40, |n| format!("message {n}"));
+    let append = |prefix: &str| {
+        fx.seed((0..5).map(|n| fx.user(&format!("{prefix}{n}"), "message appended")));
+    };
+
+    // Older direction.
+    let mut arguments = json!({ "query": "message", "maxBytes": 700 });
+    let mut pages = vec![fx.read(arguments.clone()).await];
+    while let Some(cursor) = pages.last().unwrap()["nextCursor"].as_str() {
+        arguments["cursor"] = json!(cursor);
+        append(&format!("older-{}-", pages.len()));
+        pages.push(fx.read(arguments.clone()).await);
+    }
+    assert!(pages.len() > 3);
+    assert_eq!(chronological_ids(&pages), original);
+    assert!(pages.iter().all(|page| page["snapshotPosition"] == 40));
+
+    // Newer direction, continuing from a window around an early item.
+    let snapshot_ids = chronological_ids(&fx.pages(json!({ "maxBytes": 24000 })).await);
+    let window = fx.read(json!({ "itemId": "m0003" })).await;
+    let mut arguments = json!({ "cursor": window["newerCursor"], "maxBytes": 700 });
+    let mut seen = ids(&window);
+    loop {
+        let page = fx.read(arguments.clone()).await;
+        assert_eq!(page["direction"], json!("newer"));
+        seen.extend(ids(&page));
+        append(&format!("newer-{}-", seen.len()));
+        let Some(cursor) = page["nextCursor"].as_str() else {
+            break;
+        };
+        arguments["cursor"] = json!(cursor);
+    }
+    assert_eq!(seen, snapshot_ids[2..]);
+}
+
+#[tokio::test]
+async fn an_exact_item_returns_its_adjacent_correction_within_the_budget() {
+    let fx = fixture().await;
+    let proposal = "提案：\"quoted\"\n".repeat(2_000);
+    fx.seed([
+        fx.user("ask", "What should we do?"),
+        fx.assistant("proposal", None, proposal.clone()),
+        fx.tool_call("tool", "output"),
+        fx.user("rejection", "不，不要这样做。Use the queue instead."),
+        fx.assistant("ack", None, "Understood."),
+    ]);
+
+    let exact = fx.read(json!({ "itemId": "rejection" })).await;
+    assert_eq!(ids(&exact), ["rejection"]);
+    assert!(exact["olderCursor"].is_string());
+    assert!(exact["newerCursor"].is_string());
+
+    let pair = fx
+        .read(json!({ "itemId": "proposal", "after": 1, "maxBytes": 2000 }))
+        .await;
+    assert_eq!(ids(&pair), ["proposal", "rejection"]);
+    assert_eq!(pair["items"][0]["truncated"], json!(true));
+    assert_eq!(
+        pair["items"][1]["text"],
+        json!("不，不要这样做。Use the queue instead.")
+    );
+    assert!(items_bytes(&pair) <= 2000, "{}", items_bytes(&pair));
+
+    let around = fx
+        .read(json!({ "itemId": "rejection", "before": 10, "after": 10 }))
+        .await;
+    assert_eq!(ids(&around), ["ask", "proposal", "rejection", "ack"]);
+    assert!(around["olderCursor"].is_null());
+    assert!(around["newerCursor"].is_null());
+    assert!(items_bytes(&around) <= 16_000);
+
+    // Too small for both: the neighbor is left to the continuation cursor.
+    let narrow = fx
+        .read(json!({ "itemId": "proposal", "after": 1, "maxBytes": 256 }))
+        .await;
+    assert_eq!(ids(&narrow), ["proposal"]);
+    assert!(items_bytes(&narrow) <= 256);
+    let next = fx.read(json!({ "cursor": narrow["newerCursor"] })).await;
+    assert_eq!(ids(&next), ["rejection", "ack"]);
+
+    for max_bytes in [256, 257, 301, 512, 999, 4096, 24_000] {
+        for arguments in [
+            json!({ "maxBytes": max_bytes }),
+            json!({ "itemId": "proposal", "before": 3, "after": 3, "maxBytes": max_bytes }),
+        ] {
+            let response = fx.read(arguments).await;
+            assert!(
+                items_bytes(&response) <= max_bytes,
+                "{max_bytes}: {response}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn rewound_items_tool_output_and_secret_values_are_never_returned() {
+    let fx = fixture().await;
+    fx.seed([
+        fx.user("kept-before", "kept before"),
+        fx.assistant("rewound", Some(fx.worker_run.clone()), "rewound RETRACTED"),
+        fx.tool_call("tool", "sk-super-secret-123"),
+        TurnItem::SecretRequest {
+            id: TurnItemId::new("secret"),
+            thread_id: fx.worker.clone(),
+            run_id: None,
+            request_id: "secret-1".to_owned(),
+            label: "API key".to_owned(),
+            reason: "deploy".to_owned(),
+            kind: None,
+            delivery: SecretDeliveryMode::File,
+            placeholder: None,
+            url: None,
+            ttl_seconds: 60,
+            status: SecretRequestStatus::Saved,
+            created_at: IsoDateTime::now(),
+            resolved_at: None,
+        },
+        fx.user("kept-after", "kept after"),
+    ]);
+    {
+        let db = fx.orch.db().lock().unwrap();
+        let conn = db.connection();
+        conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO provider_turn_bindings (run_id, session_id, rewound_to)
+             VALUES (?1, 'session-history', 'run-earlier')",
+            [fx.worker_run.as_str()],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+    }
+
+    let browsed = fx.read(json!({})).await;
+    assert_eq!(ids(&browsed), ["kept-before", "secret", "kept-after"]);
+    assert_eq!(browsed["items"][1]["kind"], json!("secret_request"));
+    assert!(!browsed.to_string().contains("sk-super-secret-123"));
+
+    for query in ["sk-super-secret", "retracted"] {
+        assert_eq!(fx.read(json!({ "query": query })).await["items"], json!([]));
+    }
+    for hidden in ["rewound", "tool", "missing"] {
+        let response = fx
+            .read(json!({ "itemId": hidden, "before": 2, "after": 2 }))
+            .await;
+        assert_eq!(response["items"], json!([]), "{hidden}");
+        assert!(response["olderCursor"].is_null() && response["newerCursor"].is_null());
+    }
+    let window = fx
+        .read(json!({ "itemId": "secret", "before": 1, "after": 1 }))
+        .await;
+    assert_eq!(ids(&window), ["kept-before", "secret", "kept-after"]);
+}
+
+#[tokio::test]
+async fn ambiguous_arguments_and_foreign_cursors_are_rejected() {
+    let fx = fixture().await;
+    fx.seed_dialog(10, |n| format!("message {n}"));
+    let cursor = fx.read(json!({ "maxBytes": 256 })).await["nextCursor"].clone();
+    assert!(cursor.is_string());
+
+    for arguments in [
+        json!({ "cursor": 3 }),
+        json!({ "cursor": "3" }),
+        json!({ "cursor": cursor, "threadId": fx.lead }),
+        json!({ "cursor": cursor, "itemId": "m0001" }),
+        json!({ "query": "message", "itemId": "m0001" }),
+        json!({ "before": 1 }),
+        json!({ "itemId": "m0001", "after": -1 }),
+        json!({ "threadId": "th_not_in_topic" }),
+    ] {
+        fx.rejected(arguments).await;
+    }
+}
+
+#[tokio::test]
+async fn reading_a_finished_worker_result_does_not_acknowledge_it() {
+    let fx = fixture().await;
+    fx.seed([fx.assistant("result", Some(fx.worker_run.clone()), "All done")]);
+    fx.orch
+        .ingest_provider_event(ProviderEvent::TurnSettled {
+            thread_id: fx.worker.clone(),
+            run_id: fx.worker_run.clone(),
+            native_turn_id: None,
+            summary: Some("done".to_owned()),
+            usage: None,
+            completed_at: IsoDateTime::now(),
+        })
+        .await
+        .unwrap();
+
+    let state = || {
+        let db = fx.orch.db().lock().unwrap();
+        db.connection()
+            .query_row(
+                "SELECT t.status, t.observed_by_parent_run_id, t.notification_disposed_at,
+                        d.delivery_json, total_changes()
+                 FROM delegated_tasks t
+                 LEFT JOIN delegated_completion_delivery d ON d.task_id = t.task_id
+                 WHERE t.task_id = ?1",
+                [fx.task_id.as_str()],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                },
+            )
+            .unwrap()
+    };
+    let before = state();
+    assert_eq!(before.0, "completed");
+
+    assert_eq!(ids(&fx.read(json!({})).await), ["result"]);
+    fx.read(json!({ "query": "done" })).await;
+    fx.read(json!({ "itemId": "result", "before": 1, "after": 1 }))
+        .await;
+
+    assert_eq!(state(), before);
+}
