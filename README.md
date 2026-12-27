@@ -19,6 +19,12 @@
 - **T3-Parity Workspace UI**: NSH Web + Desktop client with T3 Light/Dark theme tokens, collapsible `WorkGroups`, floating polymorphic composer (`Send` / `Stop` / `Steer` / `Queue`), searchable `ModelPicker` with per-environment favorites, catalog refresh and retry and docked effort panel, `BranchToolbar`, dynamic multi-surface right panel (`Changes`, `Files`, `Subagents` side-thread panes, `Terminal`, `Peers`), `CommandPalette`, and instant-apply `Settings`.
 - **Workspace & Automation**: Scan project repositories, start an isolated thread from HEAD, a local branch or a remote-tracking branch, Workspace search with nested ignore rules and literal fallback for invalid regex, bounded Git patches by literal file path, Virtualized unified and split diffs, Git worktree creation and reuse, automatic Changes panel refresh (local metadata every 1.5 seconds while visible, manual diff refresh), local-only branch refresh and paginated branch selection with Unicode search, branch switching/discard, checkpoint ranges by run ordinal with per-repository diffs, working-tree review jumps, multi-repository checkpoint preflight (range comparisons and restores require scoped checkpoint commits) & confirmed rollback (cross-turn restore requires a live matching Codex session, local transcript retained), GitHub/Forgejo host detection and PR/CI watcher (set `CGEAR_FORGEJO_URL` to the full web base URL including any mount path for a self-hosted instance), jailed filesystem API, Unix PTY terminals, and a built-in 5-field cron `TaskScheduler`.
 
+### Topic attention across hosts
+
+Open **All** in the Topics header to see each environment’s Topics. Worker totals count unarchived direct subagents of the Lead in that environment. Ordinary forks are excluded. Select a pending count to open **Needs You** for that Topic and environment.
+
+A peer link can report a pending request even if this client has no direct connection to the execution host. Pair with that host and wait for the Worker to sync before opening the request in Chat. If the host is unavailable, the request stays in **Needs You** with guidance to pair, reconnect or check access. Approval responses require a direct connection to the execution host.
+
 ### Session permissions
 
 The client reads session scopes on pairing and refreshes them with each WebSocket ticket. MCP configuration changes require `access:write`, independently of the runtime mode. Deploy the current server and Web package together.

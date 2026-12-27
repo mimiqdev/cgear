@@ -8,6 +8,7 @@ import {
   formatAttentionKindLabel,
   parseCgearThreadLink,
   reconcileAttentionFocus,
+  remoteAttentionBlocker,
   resolveCgearThreadLink,
   stepAttentionFocus,
   type ScopedAttentionItem,
@@ -38,6 +39,17 @@ function makeScoped(
 }
 
 describe("needsYouLogic", () => {
+  test("peer attention requires the execution host and a synchronized Worker", () => {
+    const item = makeScoped("A", "worker", "command", "req", "topic");
+    expect(remoteAttentionBlocker(item, null)).toBe(null);
+    item.item.targetEnvironmentId = "B";
+    expect(remoteAttentionBlocker(item, null)?.includes("Pair")).toBe(true);
+    const store = { connectionState: () => "connected", threads: () => [{ id: "worker" }] };
+    expect(remoteAttentionBlocker(item, { ...store, connectionState: () => "reconnecting" })?.includes("Reconnect")).toBe(true);
+    expect(remoteAttentionBlocker(item, { ...store, threads: () => [] })?.includes("unavailable")).toBe(true);
+    expect(remoteAttentionBlocker(item, store)).toBe(null);
+  });
+
   test("reconcileAttentionFocus anchors by stable identity across multi-device concurrent mutations", () => {
     const a = makeScoped("env_1", "th_w1", "command", "req_1", "topic_1");
     const b = makeScoped("env_1", "th_w2", "secret_request", "sec_2", "topic_1");

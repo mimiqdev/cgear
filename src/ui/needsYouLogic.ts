@@ -34,6 +34,21 @@ export interface ScopedAttentionItem {
   projectTitle?: string;
 }
 
+// Peer links relay attention summaries, but responses require a direct connection.
+export function remoteAttentionBlocker(
+  entry: ScopedAttentionItem,
+  target: { connectionState(): string; threads(): readonly Pick<ThreadShell, "id">[] } | null,
+): string | null {
+  const id = entry.item.targetEnvironmentId;
+  if (!id || id === entry.environmentId) return null;
+  if (!target) return `Pair with execution host ${id} to handle this request.`;
+  if (target.connectionState() !== "connected") return `Reconnect to execution host ${id} to handle this request.`;
+  if (!target.threads().some((thread) => thread.id === entry.item.threadId)) {
+    return `Worker unavailable on ${id}. Check access or wait for sync.`;
+  }
+  return null;
+}
+
 export interface AttentionFocusResolution {
   focused: ScopedAttentionItem | null;
   focusedIndex: number;

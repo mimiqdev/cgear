@@ -8,6 +8,7 @@ import {
   filterAttentionByTopic,
   formatAttentionKindLabel,
   isHighAttentionKind,
+  remoteAttentionBlocker,
   type AttentionKey,
   type ScopedAttentionItem,
 } from "./needsYouLogic";
@@ -180,7 +181,10 @@ export function NeedsYouPage(props: NeedsYouPageProps) {
                       {`${entry().threadTitle ?? entry().item.threadId} · ${entry().environmentName}`}
                     </Text>
                     <Text class="text-[11px] text-muted-foreground/65">
-                      Open in Chat →
+                      {remoteAttentionBlocker(
+                        entry(),
+                        props.registry.getStore(entry().item.targetEnvironmentId ?? entry().environmentId),
+                      ) ?? "Open in Chat →"}
                     </Text>
                   </View>
                 </View>

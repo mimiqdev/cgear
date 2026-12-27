@@ -96,6 +96,32 @@ function makeWorker(id: string, leadId: string, status: ThreadShell["status"]): 
 }
 
 describe("allTopicsLogic", () => {
+  test("scopes remote attention to its owning environment and excludes ordinary forks", () => {
+    const topic = makeTopic("shared", "Build", "active", "2026-12-26T00:00:00Z");
+    const fork = makeWorker("fork", "lead_shared", "running");
+    const envs = ["A", "B"].map((environmentId) => ({
+      environmentId,
+      environmentName: environmentId,
+      topics: [topic],
+      threads: [{ ...fork, lineage: { ...fork.lineage, relationshipToParent: "fork" as const } }],
+      projects: [],
+    }));
+    const request: ScopedAttentionItem = {
+      key: "command", environmentId: "A", environmentName: "A", stale: false,
+      item: {
+        topicId: topic.id, targetEnvironmentId: "remote", threadId: "worker",
+        requestKind: "command", requestId: "same", title: "Build", createdAt: topic.updatedAt,
+      },
+    };
+    const rows = buildAllTopicRows(envs, [
+      request, request,
+      { ...request, key: "secret", item: { ...request.item, requestKind: "secret_request" } },
+    ]);
+    expect(rows.map((row) => [row.environmentId, row.needsYouCount])).toEqual([["A", 2], ["B", 0]]);
+    expect(rows[0]!.runningWorkers).toBe(0);
+    expect(rows[0]!.totalWorkers).toBe(0);
+  });
+
   test("projects topics across environments, prioritizes Needs You, and filters cleanly", () => {
     const env1 = "env_local" as EnvironmentId;
     const env2 = "env_peer" as EnvironmentId;

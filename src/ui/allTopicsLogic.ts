@@ -4,7 +4,7 @@ import type {
   ThreadShell,
   TopicShell,
 } from "../contracts";
-import { isHighAttentionKind, type ScopedAttentionItem } from "./needsYouLogic";
+import { attentionItemKey, isHighAttentionKind, type ScopedAttentionItem } from "./needsYouLogic";
 
 export type AllTopicsFilter = "active" | "archived" | "all";
 
@@ -38,18 +38,21 @@ export function buildAllTopicRows(
   attentionItems: readonly ScopedAttentionItem[],
 ): AllTopicRow[] {
   const attentionByTopicId = new Map<string, { count: number; high: boolean }>();
-  const seenRemoteKeys = new Set<string>();
+  const seenRequests = new Set<string>();
   for (const entry of attentionItems) {
     if (!entry.item.topicId) continue;
-    const dedupKey = `${entry.item.targetEnvironmentId ?? entry.environmentId}:${entry.item.threadId}:${entry.item.requestId}`;
-    if (seenRemoteKeys.has(dedupKey)) continue;
-    seenRemoteKeys.add(dedupKey);
-    const prev = attentionByTopicId.get(entry.item.topicId) ?? { count: 0, high: false };
+    // The source owns the Topic, while the execution host owns the request.
+    const owner = `${entry.environmentId}:${entry.item.topicId}`;
+    const request = attentionItemKey(entry.item.targetEnvironmentId ?? entry.environmentId, entry.item);
+    const dedupKey = `${owner}\0${request}`;
+    if (seenRequests.has(dedupKey)) continue;
+    seenRequests.add(dedupKey);
+    const prev = attentionByTopicId.get(owner) ?? { count: 0, high: false };
     prev.count += 1;
     if (isHighAttentionKind(entry.item.requestKind)) {
       prev.high = true;
     }
-    attentionByTopicId.set(entry.item.topicId, prev);
+    attentionByTopicId.set(owner, prev);
   }
 
   const rows: AllTopicRow[] = [];
@@ -68,7 +71,7 @@ export function buildAllTopicRows(
     for (const t of env.threads) {
       if (t.archivedAt !== undefined && t.archivedAt !== null) continue;
       const parentId = t.lineage.parentThreadId;
-      if (!parentId || parentId === t.id) continue;
+      if (t.lineage.relationshipToParent !== "subagent" || !parentId || parentId === t.id) continue;
       const stats = workersByLead.get(parentId) ?? { total: 0, running: 0, waiting: 0 };
       stats.total += 1;
       if (t.status === "running") stats.running += 1;
@@ -78,7 +81,7 @@ export function buildAllTopicRows(
 
     for (const topic of env.topics) {
       const key = `${env.environmentId}:${topic.id}`;
-      const att = attentionByTopicId.get(topic.id) ?? { count: 0, high: false };
+      const att = attentionByTopicId.get(key) ?? { count: 0, high: false };
       const workerStats = workersByLead.get(topic.leadThreadId) ?? {
         total: 0,
         running: 0,

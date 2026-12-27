@@ -17,6 +17,7 @@ import {
   EmptyMedia,
   EmptyTitle,
   Spinner,
+  toast,
 } from "nsh-shadcn";
 
 import type { EnvironmentId, ProjectId, ThreadId, ThreadIssueLink, ThreadShell, TopicId, TurnItemId } from "../contracts";
@@ -80,6 +81,7 @@ import { NeedsYouPage } from "./NeedsYouPage";
 import { AllTopicsPage } from "./AllTopicsPage";
 import {
   reconcileAttentionFocus,
+  remoteAttentionBlocker,
   type AttentionKey,
   type ScopedAttentionItem,
 } from "./needsYouLogic";
@@ -189,6 +191,16 @@ export function Workspace(props: WorkspaceProps) {
   function openAttentionItemInChat(entry: ScopedAttentionItem, anchorKey: AttentionKey): void {
     const targetEnvId = entry.item.targetEnvironmentId ?? entry.environmentId;
     const store = registry.getStore(targetEnvId);
+    const blocker = remoteAttentionBlocker(entry, store);
+    if (blocker) {
+      anchoredAttentionKey.set(null);
+      if (activeMainPage() !== "needs-you") {
+        needsYouTopicFilter.set(null);
+      }
+      activeMainPage.set("needs-you");
+      toast.error(blocker);
+      return;
+    }
     const targetThread = store?.threads().find((t) => t.id === entry.item.threadId);
     const projectId =
       targetThread?.projectId ??
@@ -255,9 +267,10 @@ export function Workspace(props: WorkspaceProps) {
       return;
     }
     if (resolution.focused !== null && resolution.focusedKey !== null && resolution.focusedKey !== anchor) {
-      anchoredAttentionKey.set(resolution.focusedKey);
       if (ctx.isViewingWorker && resolution.focused.item.threadId !== ctx.activeThread.id) {
         openAttentionItemInChat(resolution.focused, resolution.focusedKey);
+      } else {
+        anchoredAttentionKey.set(resolution.focusedKey);
       }
     }
   });
