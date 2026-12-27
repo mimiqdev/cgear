@@ -551,3 +551,148 @@ rl.on("line", (line) => {
         "blind worker must retain normal worker sandbox (not read-only Lead lock): {log_text}"
     );
 }
+
+#[tokio::test]
+async fn codex_rejected_tool_free_turn_leaves_session_usable_for_normal_turn() {
+    let dir = TempDir::new("cgear-codex-tf-recover");
+    let log_path = dir.path().join("rpc.log");
+    let bin = dir.path().join("fake-codex-tf.py");
+    fs::write(
+        &bin,
+        r#"#!/usr/bin/env python3
+import json, os, sys
+log_path = os.environ["FAKE_CODEX_LOG"]
+def write(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    with open(log_path, "a") as fh:
+        fh.write(line + "\n")
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        write({"id": mid, "result": {"userAgent": "fake-codex"}})
+    elif method == "mcpServerStatus/list":
+        write({"id": mid, "result": {"data": [], "nextCursor": None}})
+    elif method == "thread/start":
+        write({"id": mid, "result": {"thread": {"id": "codex-tf-1"}}})
+    elif method == "turn/start":
+        write({"id": mid, "result": {"turn": {"id": "turn-1"}}})
+        write({"method": "turn/completed", "params": {"threadId": "codex-tf-1", "turn": {"id": "turn-1", "status": "completed"}}})
+"#,
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&bin, perms).unwrap();
+
+    let mut base_env = BTreeMap::new();
+    base_env.insert("FAKE_CODEX_LOG".into(), log_path.to_string_lossy().into_owned());
+    let adapter = CodexProviderAdapter::new(
+        CodexAdapterConfig::new(ProviderInstanceId::new("codex-tf"))
+            .with_binary_path(bin.to_string_lossy())
+            .with_env(base_env)
+            .with_request_timeout(Duration::from_secs(5)),
+    );
+
+    let session_id = SessionId::generate();
+    let thread_id = ThreadId::generate();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    adapter
+        .open_session(
+            ProviderOpenSessionInput {
+                session_id: session_id.clone(),
+                thread_id: thread_id.clone(),
+                model_selection: ModelSelection {
+                    instance_id: ProviderInstanceId::new("codex-tf"),
+                    model: "default".into(),
+                    options: vec![],
+                },
+                runtime_policy: ProviderRuntimePolicy {
+                    runtime_mode: RuntimeMode::ApprovalRequired,
+                    interaction_mode: InteractionMode::Default,
+                    cwd: Some(dir.path().to_string_lossy().into_owned()),
+                    max_runtime_mode: None,
+                    env: BTreeMap::new(),
+                    lead_gating: None,
+                    isolate_external_mcp: true,
+                },
+                native_thread_id: None,
+                extra_mcp_servers: vec![],
+                developer_instructions: None,
+            },
+            tx,
+        )
+        .await
+        .expect("open normal codex session");
+
+    // 1. ToolFreeInference turn must be rejected WITHOUT marking session busy.
+    let rejected = adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: session_id.clone(),
+            thread_id: thread_id.clone(),
+            run_id: RunId::generate(),
+            model_selection: ModelSelection {
+                instance_id: ProviderInstanceId::new("codex-tf"),
+                model: "default".into(),
+                options: vec![],
+            },
+            runtime_policy: ProviderRuntimePolicy {
+                runtime_mode: RuntimeMode::ApprovalRequired,
+                interaction_mode: InteractionMode::Default,
+                cwd: Some(dir.path().to_string_lossy().into_owned()),
+                max_runtime_mode: None,
+                env: BTreeMap::new(),
+                lead_gating: Some(LeadGatingPolicy::ToolFreeInference),
+                isolate_external_mcp: true,
+            },
+            message: ProviderTurnMessage {
+                text: "rejected".into(),
+                sender_thread_id: None,
+                created_by: Actor::System,
+                creation_source: CreationSource::Server,
+            },
+            attachments: vec![],
+        })
+        .await;
+    assert!(rejected.is_err(), "ToolFreeInference turn must be rejected");
+
+    // 2. Subsequent normal turn must succeed cleanly (session not stuck busy).
+    let normal = adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: session_id.clone(),
+            thread_id,
+            run_id: RunId::generate(),
+            model_selection: ModelSelection {
+                instance_id: ProviderInstanceId::new("codex-tf"),
+                model: "default".into(),
+                options: vec![],
+            },
+            runtime_policy: ProviderRuntimePolicy {
+                runtime_mode: RuntimeMode::ApprovalRequired,
+                interaction_mode: InteractionMode::Default,
+                cwd: Some(dir.path().to_string_lossy().into_owned()),
+                max_runtime_mode: None,
+                env: BTreeMap::new(),
+                lead_gating: None,
+                isolate_external_mcp: true,
+            },
+            message: ProviderTurnMessage {
+                text: "normal turn".into(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: vec![],
+        })
+        .await;
+    assert!(
+        normal.is_ok(),
+        "normal turn after rejected ToolFreeInference must succeed: {normal:?}"
+    );
+    let _ = adapter.close_session(&session_id).await;
+}

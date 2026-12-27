@@ -1,0 +1,52 @@
+import { expect, open, test } from "nsh/test";
+
+test("switching between two empty Topics with identical fallback chips sends to the active Lead only", async () => {
+  const app = await open("./topicOnboarding.harness.tsx", {
+    platform: "linux",
+    width: 900,
+    height: 600,
+  });
+  try {
+    await app.waitFor("id:topic-onboarding-chip-0");
+    await app.press("id:switch-t2");
+    await app.waitFor("id:topic-onboarding-title");
+    await app.waitUntil(() => app.texts().includes("Topic Two"));
+    // Switch back from Topic 2 to Topic 1 (identical fallback chip text).
+    await app.press("id:switch-t1");
+    await app.waitUntil(() => app.texts().includes("Topic One"));
+    await app.press("id:topic-onboarding-chip-0");
+    await app.waitUntil(() =>
+      app.texts().some((t) => t.startsWith("env_1:lead_1:")),
+    );
+    expect(app.texts().some((t) => t.includes("env_1:lead_2:"))).toBe(false);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("typing dismisses onboarding permanently for the opening even after clearing draft and late response", async () => {
+  const app = await open("./topicOnboarding.harness.tsx", {
+    platform: "linux",
+    width: 900,
+    height: 600,
+  });
+  try {
+    await app.press("id:switch-t3");
+    await app.waitFor("id:topic-onboarding-skeleton");
+    // User types -> clears draft -> late response arrives: onboarding MUST stay dismissed.
+    await app.press("id:simulate-type");
+    await app.waitFor("id:topic-onboarding-empty-state", { state: "gone" });
+    await app.press("id:simulate-clear");
+    await app.press("id:resolve-late");
+    expect(app.texts()).toContain("yes");
+    expect(app.texts().includes("Late chip A")).toBe(false);
+    // Navigating away and back resets the opening dismissal cleanly.
+    await app.press("id:switch-t1");
+    await app.waitFor("id:topic-onboarding-title");
+    await app.press("id:switch-t3");
+    await app.waitFor("id:topic-onboarding-empty-state");
+    expect(app.texts()).toContain("no");
+  } finally {
+    app.dispose();
+  }
+});

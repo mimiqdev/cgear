@@ -493,9 +493,62 @@ enum LateTerminalExpectation {
     ExpectEndAndSettled,
 }
 
+/// Ephemeral isolated `PI_CODING_AGENT_DIR` containing only credential/model catalogs
+/// (excludes `SYSTEM.md`, `APPEND_SYSTEM.md`, `AGENTS.md`, `settings.json`, and extensions).
+struct IsolatedAgentDirGuard {
+    path: PathBuf,
+}
+
+impl IsolatedAgentDirGuard {
+    fn create(base_env: &BTreeMap<String, String>) -> Result<Self, ProviderAdapterError> {
+        let path = std::env::temp_dir().join(format!("cgear-pi-agent-{}", SessionId::generate()));
+        std::fs::create_dir(&path).map_err(|err| {
+            ProviderAdapterError::SessionOpenFailed(format!(
+                "failed to create isolated Pi agent dir: {err}"
+            ))
+        })?;
+        let guard = Self { path };
+        let source_dir = base_env
+            .get("PI_CODING_AGENT_DIR")
+            .cloned()
+            .or_else(|| std::env::var("PI_CODING_AGENT_DIR").ok())
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                base_env
+                    .get("HOME")
+                    .cloned()
+                    .or_else(|| std::env::var("HOME").ok())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|home| PathBuf::from(home).join(".pi").join("agent"))
+            });
+        if let Some(src) = source_dir {
+            for filename in ["auth.json", "models.json"] {
+                let from = src.join(filename);
+                if from.is_file() {
+                    let to = guard.path.join(filename);
+                    let _ = std::fs::copy(&from, &to);
+                }
+            }
+        }
+        Ok(guard)
+    }
+
+    fn path_str(&self) -> String {
+        self.path.to_string_lossy().into_owned()
+    }
+}
+
+impl Drop for IsolatedAgentDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 struct SessionState {
     session_id: SessionId,
     thread_id: ThreadId,
+    tool_free: bool,
     applied_model: Option<String>,
     applied_thinking: Option<String>,
     next_prompt_id: u64,
@@ -521,6 +574,7 @@ struct PiSessionHandle {
     events: mpsc::UnboundedSender<ProviderEvent>,
     compacting: Arc<AtomicBool>,
     compaction_notify: Arc<Notify>,
+    _isolated_agent_dir: Option<IsolatedAgentDirGuard>,
 }
 
 impl PiSessionHandle {
@@ -979,6 +1033,31 @@ impl ProviderAdapter for PiProviderAdapter {
                 input.runtime_policy.runtime_mode,
             )
         };
+        let isolated_agent_dir = if is_tool_free {
+            Some(IsolatedAgentDirGuard::create(&base_env)?)
+        } else {
+            None
+        };
+        if let Some(ref agent_dir) = isolated_agent_dir {
+            let agent_dir_str = agent_dir.path_str();
+            launch.args.push("--agent-dir".to_owned());
+            launch.args.push(agent_dir_str.clone());
+            launch
+                .args
+                .push("--system-prompt".to_owned());
+            launch.args.push(
+                input
+                    .developer_instructions
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Respond with valid JSON only. Do not call any tools.")
+                    .to_owned(),
+            );
+            launch
+                .env
+                .insert("PI_CODING_AGENT_DIR".to_owned(), agent_dir_str);
+        }
         if is_tool_free {
             launch.args.push("--no-session".to_owned());
             launch.args.push("--no-tools".to_owned());
@@ -1079,6 +1158,7 @@ impl ProviderAdapter for PiProviderAdapter {
         let session_state = Arc::new(Mutex::new(SessionState {
             session_id: input.session_id.clone(),
             thread_id: input.thread_id,
+            tool_free: is_tool_free,
             applied_model,
             applied_thinking,
             next_prompt_id: 0,
@@ -1097,6 +1177,7 @@ impl ProviderAdapter for PiProviderAdapter {
             events,
             compacting: Arc::new(AtomicBool::new(false)),
             compaction_notify: Arc::new(Notify::new()),
+            _isolated_agent_dir: isolated_agent_dir,
         });
 
         {
@@ -1158,6 +1239,18 @@ impl ProviderAdapter for PiProviderAdapter {
                     "Pi session '{}' is closed",
                     input.session_id
                 )));
+            }
+            let turn_tool_free =
+                input.runtime_policy.lead_gating == Some(LeadGatingPolicy::ToolFreeInference);
+            if st.tool_free && !turn_tool_free {
+                return Err(ProviderAdapterError::TurnStartFailed(
+                    "cannot start a non-tool-free turn on a Pi tool-free session".to_owned(),
+                ));
+            }
+            if !st.tool_free && turn_tool_free {
+                return Err(ProviderAdapterError::TurnStartFailed(
+                    "cannot start a tool-free turn on a non-tool-free Pi session".to_owned(),
+                ));
             }
             if st.active_turn.is_some() {
                 return Err(ProviderAdapterError::TurnStartFailed(

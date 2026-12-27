@@ -188,32 +188,33 @@ export function TopicOnboardingEmptyState(props: TopicOnboardingEmptyStateProps)
 
           <If when={!loading() && chips().length > 0}>
             <View class="flex flex-row flex-wrap items-center justify-center gap-2">
-              <Each of={chips()} key={(item) => item}>
-                {(item, index) => {
-                  const chipEnvId = untracked(() => props.environmentId);
-                  const chipThreadId = untracked(() => props.topic.leadThreadId);
-                  return (
-                    <View
-                      role="button"
-                      focusable={!props.sending}
-                      testID={`topic-onboarding-chip-${index()}`}
-                      accessibilityState={{ disabled: props.sending === true }}
-                      onPress={() => {
-                        if (props.sending) return;
-                        props.onSelectPrompt({
-                          environmentId: chipEnvId,
-                          threadId: chipThreadId,
-                          prompt: item(),
-                        });
-                      }}
-                      class="rounded-lg border border-border/80 bg-muted/40 px-3 py-1.5 transition hover:border-foreground/30 hover:bg-accent/70 active:opacity-80"
-                    >
-                      <Text class="text-xs font-medium text-foreground/90">
-                        {item()}
-                      </Text>
-                    </View>
-                  );
-                }}
+              <Each
+                of={chips()}
+                key={(item) =>
+                  JSON.stringify([props.environmentId, props.topic.leadThreadId, item])
+                }
+              >
+                {(item, index) => (
+                  <View
+                    role="button"
+                    focusable={!props.sending}
+                    testID={`topic-onboarding-chip-${index()}`}
+                    accessibilityState={{ disabled: props.sending === true }}
+                    onPress={() => {
+                      if (props.sending) return;
+                      props.onSelectPrompt({
+                        environmentId: props.environmentId,
+                        threadId: props.topic.leadThreadId,
+                        prompt: item(),
+                      });
+                    }}
+                    class="rounded-lg border border-border/80 bg-muted/40 px-3 py-1.5 transition hover:border-foreground/30 hover:bg-accent/70 active:opacity-80"
+                  >
+                    <Text class="text-xs font-medium text-foreground/90">
+                      {item()}
+                    </Text>
+                  </View>
+                )}
               </Each>
             </View>
           </If>

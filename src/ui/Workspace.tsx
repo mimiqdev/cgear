@@ -226,6 +226,12 @@ export function Workspace(props: WorkspaceProps) {
       getDraft: (e, t) => registry.getDraft(e, t),
       setDraft: (e, t, text) => registry.setDraft(e, t, text),
       canSend: (e, t) => {
+        if (
+          registry.activeEnvironmentId() !== e ||
+          (registry.activeStore()?.activeThreadId() ?? null) !== t
+        ) {
+          return false;
+        }
         const store = registry.getStore(e);
         const thread = store?.threads().find((item) => item.id === t) ?? null;
         const topic = store?.getTopicByLeadThreadId(t) ?? null;

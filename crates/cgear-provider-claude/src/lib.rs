@@ -272,23 +272,16 @@ impl ProviderAdapter for ClaudeAdapter {
             == Some(LeadGatingPolicy::CoordinatorReadOnly)
             || input.runtime_policy.lead_gating == Some(LeadGatingPolicy::CoordinatorReadOnly);
         let isolate_mcp = is_lead
-            || is_tool_free
             || s.open.runtime_policy.isolate_external_mcp
             || input.runtime_policy.isolate_external_mcp;
         let mut mcp_policy = input.runtime_policy.clone();
-        if is_tool_free {
-            mcp_policy.lead_gating = Some(LeadGatingPolicy::ToolFreeInference);
-        } else if is_lead {
+        if is_lead {
             mcp_policy.lead_gating = Some(LeadGatingPolicy::CoordinatorReadOnly);
         }
         if isolate_mcp {
             mcp_policy.isolate_external_mcp = true;
         }
-        let servers = if is_tool_free {
-            Default::default()
-        } else {
-            mcp::servers(&mcp_policy, &s.open.extra_mcp_servers)?
-        };
+        let servers = mcp::servers(&mcp_policy, &s.open.extra_mcp_servers)?;
         let mut child = self.launch(s, &input)?;
         let mut stdin = child.stdin.take().unwrap();
         let (tx, rx) = mpsc::unbounded_channel();

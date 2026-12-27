@@ -1271,6 +1271,13 @@ impl ProviderAdapter for CodexProviderAdapter {
 
         let (native_thread_id, session_lead_gating) = {
             let mut st = handle.state.lock().await;
+            if st.lead_gating == Some(LeadGatingPolicy::ToolFreeInference)
+                || input.runtime_policy.lead_gating == Some(LeadGatingPolicy::ToolFreeInference)
+            {
+                return Err(ProviderAdapterError::TurnStartFailed(
+                    "Codex adapter does not support guaranteed tool-free inference mode".to_owned(),
+                ));
+            }
             if st.rollback_in_flight.load(Ordering::SeqCst) {
                 return Err(ProviderAdapterError::TurnStartFailed(
                     "a Codex rollback is already in flight on this session".to_owned(),
@@ -1288,13 +1295,6 @@ impl ProviderAdapter for CodexProviderAdapter {
             (st.native_thread_id.clone(), st.lead_gating)
         };
 
-        if session_lead_gating == Some(LeadGatingPolicy::ToolFreeInference)
-            || input.runtime_policy.lead_gating == Some(LeadGatingPolicy::ToolFreeInference)
-        {
-            return Err(ProviderAdapterError::TurnStartFailed(
-                "Codex adapter does not support guaranteed tool-free inference mode".to_owned(),
-            ));
-        }
         let is_lead = session_lead_gating == Some(LeadGatingPolicy::CoordinatorReadOnly)
             || input.runtime_policy.lead_gating == Some(LeadGatingPolicy::CoordinatorReadOnly);
         let (approval_policy, sandbox_policy) = if is_lead {

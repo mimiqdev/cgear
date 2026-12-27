@@ -181,12 +181,13 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
     return encodeModelValue(resolved.providerInstanceId, resolved.modelSelection.model);
   });
 
-  const envSelectItems = computed(() =>
-    environments().map((env) => ({
+  const envSelectItems = computed(() => {
+    const list = environments();
+    return list.map((env) => ({
       value: env.environmentId,
-      title: formatEnvironmentChoiceLabel(env),
-    })),
-  );
+      title: formatEnvironmentChoiceLabel(env, list),
+    }));
+  });
 
   const handleSelectLeadEnv = (nextEnvId: EnvironmentId) => {
     if (nextEnvId === envId()) return;

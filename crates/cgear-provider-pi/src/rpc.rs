@@ -483,25 +483,34 @@ impl PiRpcConnection {
             return;
         };
 
-        if self.exit_rx.borrow().is_some() {
-            return;
-        }
-
         #[cfg(unix)]
         {
+            // Keep signaling the process group even if the direct child already exited,
+            // so SIGTERM-ignoring descendants in the group cannot survive.
+            if !process_group_alive(pid).await {
+                return;
+            }
             let _ = signal_process_group(pid, "TERM").await;
             let deadline = tokio::time::Instant::now() + TERMINATION_GRACE;
             while tokio::time::Instant::now() < deadline {
-                if self.exit_rx.borrow().is_some() {
+                if !process_group_alive(pid).await {
                     return;
                 }
                 tokio::time::sleep(TERMINATION_POLL_INTERVAL).await;
             }
-            // Re-check exit state before SIGKILL via watcher task.
-            if self.exit_rx.borrow().is_none() {
+            // Escalate to SIGKILL for the entire process group and wait until gone (bounded).
+            if process_group_alive(pid).await {
+                let _ = signal_process_group(pid, "KILL").await;
                 self.kill_notify.notify_one();
+                let kill_deadline = tokio::time::Instant::now() + TERMINATION_GRACE;
+                while tokio::time::Instant::now() < kill_deadline {
+                    if !process_group_alive(pid).await {
+                        break;
+                    }
+                    tokio::time::sleep(TERMINATION_POLL_INTERVAL).await;
+                }
                 let mut exit_rx = self.exit_rx.clone();
-                let _ = tokio::time::timeout(TERMINATION_GRACE, exit_rx.changed()).await;
+                let _ = tokio::time::timeout(STDOUT_CLOSE_EXIT_WAIT, exit_rx.changed()).await;
             }
         }
 
@@ -522,7 +531,8 @@ impl Drop for PiRpcConnection {
         }
         // Only terminate if the connection was not already explicitly terminated;
         // watcher task receives `kill_notify` and reaps the child immediately.
-        if self.exit_rx.borrow().is_none() {
+        if let Some(pid) = self.pid {
+            let _ = pid;
             // Watcher task wakes immediately, kills the entire process group, and reaps `child`.
             self.kill_notify.notify_one();
         }
@@ -719,4 +729,9 @@ async fn signal_process_group(pid: u32, signal: &str) -> bool {
         .await
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+#[cfg(unix)]
+async fn process_group_alive(pid: u32) -> bool {
+    signal_process_group(pid, "0").await
 }

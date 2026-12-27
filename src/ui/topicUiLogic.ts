@@ -169,10 +169,17 @@ export function resolveDefaultLeadEnvironmentId(input: {
 }
 
 export function formatEnvironmentChoiceLabel(
-  env: Pick<SavedEnvironment, "displayName" | "host">,
+  env: Pick<SavedEnvironment, "displayName" | "host"> & { port?: number },
+  allEnvironments?: readonly (Pick<SavedEnvironment, "displayName" | "host"> & { port?: number })[],
 ): string {
   const name = env.displayName.trim() || env.host;
-  return isLoopbackHost(env.host) ? `${name} (Local)` : name;
+  const hasCollision =
+    allEnvironments !== undefined &&
+    allEnvironments.filter((other) => (other.displayName.trim() || other.host) === name).length > 1;
+  const endpoint =
+    env.port !== undefined ? `${env.host}:${env.port}` : env.host;
+  const disambiguated = hasCollision ? `${name} (${endpoint})` : name;
+  return isLoopbackHost(env.host) ? `${disambiguated} (Local)` : disambiguated;
 }
 
 function modelsForLeadProvider(
@@ -235,6 +242,17 @@ export function listEligibleLeadModelOptions(
   return options;
 }
 
+function filterCompatibleModelOptions(
+  modelInfo: ProviderModelInfo,
+  options: ModelSelection["options"] | undefined,
+): ModelSelection["options"] {
+  return (options ?? []).filter((opt) => {
+    const spec = modelInfo.options?.find((entry) => entry.id === opt.id);
+    if (!spec) return false;
+    return spec.values.some((allowed) => allowed === opt.value);
+  });
+}
+
 export function selectLeadProviderAndModel(
   providers: readonly ProviderInstanceDescriptor[],
   modelsByProvider: Readonly<Record<string, readonly ProviderModelInfo[]>>,
@@ -267,18 +285,13 @@ export function selectLeadProviderAndModel(
       (m) => m.id === candidate.model,
     );
     if (!modelInfo) return null;
-    const compatibleOptions = (candidate.options ?? []).filter((opt) => {
-      const spec = modelInfo.options?.find((entry) => entry.id === opt.id);
-      if (!spec) return false;
-      return spec.values.some((allowed) => allowed === opt.value);
-    });
     return {
       ok: true,
       providerInstanceId: provider.instanceId,
       modelSelection: {
         instanceId: provider.instanceId,
         model: candidate.model,
-        options: compatibleOptions,
+        options: filterCompatibleModelOptions(modelInfo, candidate.options),
       },
     };
   };
@@ -325,15 +338,17 @@ export function reconcileLeadModelSelection(
   if (current !== null) {
     const provider = providers.find((p) => p.instanceId === current.instanceId);
     if (provider && isEligibleLeadProvider(provider, modelsByProvider, strictEnforcement)) {
-      const models = modelsForLeadProvider(provider, modelsByProvider);
-      if (models.some((m) => m.id === current.model)) {
+      const modelInfo = modelsForLeadProvider(provider, modelsByProvider).find(
+        (m) => m.id === current.model,
+      );
+      if (modelInfo) {
         return {
           ok: true,
           providerInstanceId: provider.instanceId,
           modelSelection: {
             instanceId: provider.instanceId,
             model: current.model,
-            options: current.options ?? [],
+            options: filterCompatibleModelOptions(modelInfo, current.options),
           },
         };
       }

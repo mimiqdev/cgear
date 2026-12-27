@@ -5613,6 +5613,9 @@ export function ChatComposer(props: ChatComposerProps) {
                 const cursorOffset = selectionPosToTextOffset(doc, headPos);
                 const afterChip = isPosImmediatelyAfterContextChip(doc, headPos);
                 latestRowDraft = value;
+                if (value.trim().length > 0) {
+                  props.onUserInputActivity?.(rowEnvId, rowThreadId);
+                }
                 if (currentComposerKey() === rowKey) {
                   if (untracked(() => stashPanelOpen())) {
                     stashPanelOpen.set(false);

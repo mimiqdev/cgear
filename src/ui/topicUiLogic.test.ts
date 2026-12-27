@@ -282,6 +282,13 @@ describe("topicUiLogic", () => {
     expect(formatEnvironmentChoiceLabel({ displayName: "Build", host: "10.0.0.12" })).toBe(
       "Build",
     );
+    // Colliding display names include host:port for disambiguation.
+    const dupEnvs = [
+      { displayName: "Build", host: "10.0.0.12", port: 7319 },
+      { displayName: "Build", host: "10.0.0.13", port: 7320 },
+    ];
+    expect(formatEnvironmentChoiceLabel(dupEnvs[0]!, dupEnvs)).toBe("Build (10.0.0.12:7319)");
+    expect(formatEnvironmentChoiceLabel(dupEnvs[1]!, dupEnvs)).toBe("Build (10.0.0.13:7320)");
   });
 
   test("lead model options, preferences, and reconciliation handle env switch and strict mode", () => {
@@ -388,6 +395,25 @@ describe("topicUiLogic", () => {
       },
     });
     expect(withInvalidValue.ok && withInvalidValue.modelSelection.options).toEqual([]);
+
+    // Explicit current selection in reconcileLeadModelSelection uses the same option-value validation.
+    const reconciledInvalid = reconcileLeadModelSelection(
+      {
+        instanceId: "codex",
+        model: "gpt-5.4",
+        options: [
+          { id: "effort", value: "high" },
+          { id: "effort", value: "invalid" },
+          { id: "unknown", value: true },
+        ],
+      },
+      [codexWithOpt],
+      {},
+      true,
+    );
+    expect(reconciledInvalid.ok && reconciledInvalid.modelSelection.options).toEqual([
+      { id: "effort", value: "high" },
+    ]);
 
     // Preferred model overrides default when eligible; last-used overrides recent.
     const preferred = selectLeadProviderAndModel([codex, agy], {}, false, {

@@ -51,15 +51,25 @@ fn pid_alive(pid: i32) -> bool {
 }
 
 #[tokio::test]
-async fn pi_tool_free_passes_isolation_flags_and_needs_no_session_file() {
+async fn pi_tool_free_isolates_agent_dir_flags_policy_and_needs_no_session_file() {
     let dir = TempDir::new("cgear-pi-tool-free");
+    let src_agent_dir = dir.path().join("src-agent");
+    fs::create_dir_all(&src_agent_dir).unwrap();
+    fs::write(src_agent_dir.join("auth.json"), r#"{"ok":true}"#).unwrap();
+    fs::write(src_agent_dir.join("models.json"), r#"{"models":[]}"#).unwrap();
+    fs::write(src_agent_dir.join("SYSTEM.md"), "SENTINEL_SYSTEM").unwrap();
+    fs::write(src_agent_dir.join("APPEND_SYSTEM.md"), "SENTINEL_APPEND").unwrap();
+    fs::write(src_agent_dir.join("settings.json"), r#"{"extensions":["bad.mjs"]}"#).unwrap();
+
     let args_file = dir.path().join("args.txt");
+    let agent_snapshot = dir.path().join("agent-files.txt");
     let bin = dir.path().join("fake-pi.sh");
     write_executable(
         &bin,
         r#"#!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$@" > "$ARGS_OUT"
+ls -1 "$PI_CODING_AGENT_DIR" | sort > "$AGENT_FILES_OUT"
 while IFS= read -r line; do
   if [[ "$line" == *'"get_state"'* ]]; then
     id="$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
@@ -80,13 +90,22 @@ done
 
     let mut env = BTreeMap::new();
     env.insert("ARGS_OUT".into(), args_file.to_string_lossy().into_owned());
+    env.insert(
+        "AGENT_FILES_OUT".into(),
+        agent_snapshot.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "PI_CODING_AGENT_DIR".into(),
+        src_agent_dir.to_string_lossy().into_owned(),
+    );
     let session_id = SessionId::generate();
+    let thread_id = ThreadId::generate();
     let (tx, _rx) = mpsc::unbounded_channel();
     let out = adapter
         .open_session(
             ProviderOpenSessionInput {
                 session_id: session_id.clone(),
-                thread_id: ThreadId::generate(),
+                thread_id: thread_id.clone(),
                 model_selection: ModelSelection {
                     instance_id: ProviderInstanceId::new("pi-tf"),
                     model: "default".into(),
@@ -103,7 +122,7 @@ done
                 },
                 native_thread_id: None,
                 extra_mcp_servers: vec![],
-                developer_instructions: Some("ignored in tool-free".into()),
+                developer_instructions: Some("JSON only.".into()),
             },
             tx,
         )
@@ -116,6 +135,9 @@ done
     for required in [
         "--mode",
         "rpc",
+        "--agent-dir",
+        "--system-prompt",
+        "JSON only.",
         "--no-session",
         "--no-tools",
         "--no-extensions",
@@ -131,20 +153,63 @@ done
     assert!(!args.contains(&"--extension"), "must not pass --extension in {args:?}");
     assert!(!args.contains(&"--tools"), "must strip extra_args --tools in {args:?}");
 
+    let agent_files: Vec<String> = fs::read_to_string(&agent_snapshot)
+        .expect("agent files")
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect();
+    assert_eq!(agent_files, vec!["auth.json", "models.json"]);
+
+    // Starting a non-tool-free turn on a tool-free session must be rejected.
+    let mismatch = adapter
+        .start_turn(ProviderStartTurnInput {
+            session_id: session_id.clone(),
+            thread_id,
+            run_id: RunId::generate(),
+            model_selection: ModelSelection {
+                instance_id: ProviderInstanceId::new("pi-tf"),
+                model: "default".into(),
+                options: vec![],
+            },
+            runtime_policy: ProviderRuntimePolicy {
+                runtime_mode: RuntimeMode::ApprovalRequired,
+                interaction_mode: InteractionMode::Default,
+                cwd: Some(dir.path().to_string_lossy().into_owned()),
+                max_runtime_mode: Some(RuntimeMode::ApprovalRequired),
+                env: BTreeMap::new(),
+                lead_gating: None,
+                isolate_external_mcp: true,
+            },
+            message: ProviderTurnMessage {
+                text: "try weaken".into(),
+                sender_thread_id: None,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+            },
+            attachments: vec![],
+        })
+        .await;
+    assert!(mismatch.is_err(), "tool-free session must reject non-tool-free turn");
+
     adapter.close_session(&session_id).await.expect("close");
 }
 
 #[tokio::test]
-async fn pi_open_session_cancellation_during_stalled_get_state_kills_child_pid() {
+async fn pi_open_session_cancellation_kills_wrapper_and_sigterm_ignoring_descendant() {
     let dir = TempDir::new("cgear-pi-stall");
     let pid_file = dir.path().join("child.pid");
+    let desc_pid_file = dir.path().join("desc.pid");
     let bin = dir.path().join("stalled-pi.sh");
     write_executable(
         &bin,
         r#"#!/usr/bin/env bash
 set -euo pipefail
 echo "$$" > "$PID_OUT"
-# Ignore get_state and sleep forever until killed.
+(
+  trap '' TERM
+  sleep 60
+) &
+echo "$!" > "$DESC_PID_OUT"
 sleep 60
 "#,
     );
@@ -158,6 +223,10 @@ sleep 60
 
     let mut env = BTreeMap::new();
     env.insert("PID_OUT".into(), pid_file.to_string_lossy().into_owned());
+    env.insert(
+        "DESC_PID_OUT".into(),
+        desc_pid_file.to_string_lossy().into_owned(),
+    );
     let (tx, _rx) = mpsc::unbounded_channel();
     let open_fut = adapter.open_session(
         ProviderOpenSessionInput {
@@ -184,19 +253,32 @@ sleep 60
         tx,
     );
 
-    let timed_out = tokio::time::timeout(Duration::from_millis(250), open_fut).await;
+    let timed_out = tokio::time::timeout(Duration::from_millis(300), open_fut).await;
     assert!(timed_out.is_err(), "expected caller timeout during stalled get_state");
 
-    let pid_text = fs::read_to_string(&pid_file).expect("fake pi should have written PID");
-    let pid: i32 = pid_text.trim().parse().expect("valid pid");
+    let wrapper_pid: i32 = fs::read_to_string(&pid_file)
+        .expect("wrapper pid")
+        .trim()
+        .parse()
+        .expect("valid wrapper pid");
+    let desc_pid: i32 = fs::read_to_string(&desc_pid_file)
+        .expect("descendant pid")
+        .trim()
+        .parse()
+        .expect("valid desc pid");
 
-    let mut exited = false;
-    for _ in 0..40 {
-        if !pid_alive(pid) {
-            exited = true;
+    let mut all_exited = false;
+    for _ in 0..60 {
+        if !pid_alive(wrapper_pid) && !pid_alive(desc_pid) {
+            all_exited = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    assert!(exited, "stalled Pi child process (pid={pid}) must exit when open_session is dropped");
+    assert!(
+        all_exited,
+        "both wrapper (pid={wrapper_pid}, alive={}) and SIGTERM-ignoring descendant (pid={desc_pid}, alive={}) must exit",
+        pid_alive(wrapper_pid),
+        pid_alive(desc_pid),
+    );
 }

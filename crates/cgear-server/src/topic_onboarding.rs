@@ -46,7 +46,14 @@ struct CacheKey {
     topic_id: TopicId,
     brief_revision: u64,
     title: String,
-    projects_fingerprint: String,
+    /// Structured sorted `(project_id, project_title)` pairs avoid delimiter collisions.
+    projects: Vec<(String, String)>,
+}
+
+fn sorted_bound_projects(bound_projects: &[(String, String)]) -> Vec<(String, String)> {
+    let mut projects = bound_projects.to_vec();
+    projects.sort();
+    projects
 }
 
 #[derive(Debug, Clone)]
@@ -141,14 +148,9 @@ impl Drop for TempDirGuard {
     }
 }
 
-/// Builds a deterministic fingerprint of bound project identities and display names.
-pub fn bound_projects_fingerprint(bound_projects: &[(String, String)]) -> String {
-    let mut parts: Vec<String> = bound_projects
-        .iter()
-        .map(|(id, name)| format!("{id}={name}"))
-        .collect();
-    parts.sort();
-    parts.join("|")
+/// Builds a deterministic sorted list of bound project identities and display names.
+pub fn bound_projects_fingerprint(bound_projects: &[(String, String)]) -> Vec<(String, String)> {
+    sorted_bound_projects(bound_projects)
 }
 
 /// Returns true only when the Topic carries sufficient Brief content for starter generation.
@@ -385,9 +387,10 @@ async fn run_ephemeral_suggestion_turn(
     timeout: Duration,
 ) -> Option<TopicStarterSuggestionsResponse> {
     let deadline = tokio::time::Instant::now() + timeout;
-    let descriptors = tokio::time::timeout_at(deadline, registry.list_descriptors())
-        .await
-        .ok()?;
+    // Use cached snapshot descriptors only so onboarding never triggers live unisolated
+    // provider discovery (which can load user extensions).
+    let descriptors = registry.snapshot_descriptors();
+    let _ = deadline;
     let mut tool_free_ids = HashSet::new();
     for desc in &descriptors {
         if let Some(reg) = registry.get(&desc.instance_id)
@@ -568,7 +571,7 @@ pub async fn generate_topic_starter_suggestions_with_timeout(
         topic_id: topic.id.clone(),
         brief_revision: topic.brief_revision,
         title: topic.title.trim().to_owned(),
-        projects_fingerprint: bound_projects_fingerprint(bound_projects),
+        projects: sorted_bound_projects(bound_projects),
     };
 
     let mut rx = {
@@ -964,6 +967,7 @@ mod tests {
         );
         let registry = ProviderRegistry::new();
         registry.register(Arc::new(adapter.clone()), "Pi", true);
+        registry.warm_descriptors().await;
 
         let cache = TopicStarterCache::new();
         let topic = make_topic("Auth Migration", "Migrate pairing auth tokens cleanly.");
@@ -991,6 +995,31 @@ mod tests {
         assert_eq!(adapter.open_count.load(Ordering::SeqCst), 2);
     }
 
+    #[test]
+    fn cache_key_avoids_delimiter_collisions_with_pipe_and_equals() {
+        let a = sorted_bound_projects(&[
+            ("p1".to_owned(), "a=b|c=d".to_owned()),
+        ]);
+        let b = sorted_bound_projects(&[
+            ("p1".to_owned(), "a=b".to_owned()),
+            ("c".to_owned(), "d".to_owned()),
+        ]);
+        assert_ne!(a, b);
+        let k1 = CacheKey {
+            topic_id: TopicId::new("t1"),
+            brief_revision: 1,
+            title: "Topic".to_owned(),
+            projects: a,
+        };
+        let k2 = CacheKey {
+            topic_id: TopicId::new("t1"),
+            brief_revision: 1,
+            title: "Topic".to_owned(),
+            projects: b,
+        };
+        assert_ne!(k1, k2);
+    }
+
     #[tokio::test]
     async fn coalesces_concurrent_requests_into_single_provider_call() {
         let mut adapter = StubSuggestionAdapter::new(
@@ -1001,6 +1030,7 @@ mod tests {
         adapter.turn_delay = Duration::from_millis(80);
         let registry = ProviderRegistry::new();
         registry.register(Arc::new(adapter.clone()), "Pi", true);
+        registry.warm_descriptors().await;
         let cache = TopicStarterCache::new();
         let topic = make_topic("Auth Migration", "Migrate pairing auth tokens cleanly.");
         let projects = vec![("proj_1".to_owned(), "cgear".to_owned())];
@@ -1037,6 +1067,7 @@ mod tests {
         adapter.turn_delay = Duration::from_millis(120);
         let registry = ProviderRegistry::new();
         registry.register(Arc::new(adapter.clone()), "Pi", true);
+        registry.warm_descriptors().await;
         let cache = TopicStarterCache::new();
         let topic = make_topic("Auth Migration", "Migrate pairing auth tokens cleanly.");
         let projects = vec![("proj_1".to_owned(), "cgear".to_owned())];
@@ -1080,6 +1111,7 @@ mod tests {
         adapter.turn_delay = Duration::from_millis(400);
         let registry = ProviderRegistry::new();
         registry.register(Arc::new(adapter.clone()), "Pi", true);
+        registry.warm_descriptors().await;
         let cache = TopicStarterCache::new();
         let topic = make_topic("Auth Migration", "Migrate pairing auth tokens cleanly.");
 
@@ -1108,6 +1140,7 @@ mod tests {
         non_tool_free.tool_free = false;
         let registry = ProviderRegistry::new();
         registry.register(Arc::new(non_tool_free.clone()), "Codex", true);
+        registry.warm_descriptors().await;
         let cache = TopicStarterCache::new();
         let topic = make_topic("Auth Migration", "Migrate pairing auth tokens cleanly.");
 
@@ -1122,6 +1155,7 @@ mod tests {
         let mut fail_adapter = StubSuggestionAdapter::new("pi", "deepseek-flash", "not json");
         fail_adapter.fail_open = true;
         registry.register(Arc::new(fail_adapter.clone()), "Pi", true);
+        registry.warm_descriptors().await;
         let res2 = generate_topic_starter_suggestions(&registry, &cache, &topic, &[], 2).await;
         assert_eq!(res2.source, TopicStarterSuggestionsSource::Fallback);
         assert_eq!(fail_adapter.open_count.load(Ordering::SeqCst), 0);
