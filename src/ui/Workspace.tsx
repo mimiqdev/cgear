@@ -279,6 +279,29 @@ export function Workspace(props: WorkspaceProps) {
     threadId: ThreadId;
     mode: "overview";
   } | null = null;
+  const openTopicOverview = (environmentId: EnvironmentId, topicId: TopicId) => {
+    const s = registry.getStore(environmentId);
+    const topic = s?.topics().find((t) => t.id === topicId);
+    if (topic) {
+      const alreadyActive =
+        registry.activeEnvironmentId() === environmentId &&
+        registry.activeThreadId() === topic.leadThreadId;
+      if (!alreadyActive) {
+        pendingTopicViewTarget = {
+          environmentId,
+          threadId: topic.leadThreadId,
+          mode: "overview",
+        };
+        registry.selectEnvironmentProjectThread(
+          environmentId,
+          topic.scratchProjectId,
+          topic.leadThreadId,
+        );
+      }
+      topicViewMode.set("overview");
+      activeMainPage.set("chat");
+    }
+  };
   effect(() => {
     // Reset to Chat view when switching environments or threads/topics unless
     // an explicit navigation (e.g. All Topics row click) requested Overview for this exact target.
@@ -1913,7 +1936,7 @@ export function Workspace(props: WorkspaceProps) {
                   }
                   activeMainPage.set(page);
                 }}
-                topicViewMode={topicViewMode}
+                onOpenTopicOverview={openTopicOverview}
                 openAddProjectSignal={openAddProjectCounter}
                 onCollapseSidebar={() => setSidebarOpen(false)}
                 onResetSidebarWidth={resetSidebarWidth}
@@ -1970,29 +1993,7 @@ export function Workspace(props: WorkspaceProps) {
             <If when={activeMainPage() === "all-topics"}>
               <AllTopicsPage
                 registry={registry}
-                onOpenTopicOverview={(environmentId, topicId) => {
-                  const s = registry.getStore(environmentId);
-                  const topic = s?.topics().find((t) => t.id === topicId);
-                  if (topic) {
-                    const alreadyActive =
-                      registry.activeEnvironmentId() === environmentId &&
-                      registry.activeThreadId() === topic.leadThreadId;
-                    if (!alreadyActive) {
-                      pendingTopicViewTarget = {
-                        environmentId,
-                        threadId: topic.leadThreadId,
-                        mode: "overview",
-                      };
-                      registry.selectEnvironmentProjectThread(
-                        environmentId,
-                        topic.scratchProjectId,
-                        topic.leadThreadId,
-                      );
-                    }
-                    topicViewMode.set("overview");
-                    activeMainPage.set("chat");
-                  }
-                }}
+                onOpenTopicOverview={openTopicOverview}
                 onOpenTopicNeedsYou={(environmentId, topicId, title) => {
                   needsYouTopicFilter.set({ environmentId, topicId, title });
                   activeMainPage.set("needs-you");
@@ -2488,7 +2489,10 @@ export function Workspace(props: WorkspaceProps) {
                 activeMainPage.set(page);
                 closeMobileSidebar(false);
               }}
-              topicViewMode={topicViewMode}
+              onOpenTopicOverview={(environmentId, topicId) => {
+                openTopicOverview(environmentId, topicId);
+                closeMobileSidebar(false);
+              }}
               openAddProjectSignal={openAddProjectCounter}
               onCollapseSidebar={() => closeMobileSidebar(true)}
               onResetSidebarWidth={resetSidebarWidth}

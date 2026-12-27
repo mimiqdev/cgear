@@ -213,6 +213,60 @@ export function buildThreadMenuEntries(input: SidebarThreadMenuInput): SidebarMe
   return entries;
 }
 
+export interface SidebarTopicLeadMenuInput {
+  pinned: boolean;
+  archived: boolean;
+  unread?: boolean;
+  onOpenOverview: () => void;
+  onTogglePin: () => void;
+  onMarkUnread?: () => void;
+  onToggleArchive: () => void;
+  onCopyThreadId: () => void;
+}
+
+export function buildTopicLeadMenuEntries(
+  input: SidebarTopicLeadMenuInput,
+): SidebarMenuEntry[] {
+  const entries: SidebarMenuEntry[] = [
+    {
+      kind: "action",
+      id: "topic-open-overview",
+      label: "Open Overview",
+      onSelect: input.onOpenOverview,
+    },
+    { kind: "separator", id: "topic-sep-1" },
+    {
+      kind: "action",
+      id: input.pinned ? "thread-unpin" : "thread-pin",
+      label: input.pinned ? "Unpin" : "Pin",
+      onSelect: input.onTogglePin,
+    },
+  ];
+  if (!input.unread && input.onMarkUnread !== undefined) {
+    entries.push({
+      kind: "action",
+      id: "thread-mark-unread",
+      label: "Mark as unread",
+      onSelect: input.onMarkUnread,
+    });
+  }
+  entries.push(
+    {
+      kind: "action",
+      id: input.archived ? "topic-restore" : "topic-archive",
+      label: input.archived ? "Restore Topic" : "Archive Topic",
+      onSelect: input.onToggleArchive,
+    },
+    {
+      kind: "action",
+      id: "thread-copy-id",
+      label: "Copy Thread ID",
+      onSelect: input.onCopyThreadId,
+    },
+  );
+  return entries;
+}
+
 export interface SidebarBulkMenuSummary {
   total: number;
   settleCount: number;
