@@ -130,6 +130,7 @@ export interface RightPanelProps {
   onTerminalFocusChange?: (focused: boolean) => void;
   onCreatePullRequest?: () => void;
   onOpenFile?: (path: string, line?: number) => void;
+  onOpenTopicOverview?: () => void;
   onAttachTerminalContext?: (chip: TerminalContextChip) => void;
   autoFocusOnMount?: boolean;
   storage?: WebStorageLike;
@@ -1659,6 +1660,7 @@ export function RightPanel(props: RightPanelProps) {
               registry={props.registry}
               onChangedFileCount={(count) => changedFileCount.set(count)}
               onOpenFile={props.onOpenFile === undefined ? undefined : openPanelFile}
+              onOpenTopicOverview={props.onOpenTopicOverview}
             />
           </If>
           <If when={activeSurface().kind === "files"}>
@@ -1667,6 +1669,7 @@ export function RightPanel(props: RightPanelProps) {
               requestedFilePath={props.requestedFilePath ?? null}
               requestedFileLine={props.requestedFileLine}
               onFileOpened={() => props.onClearRequestedFile?.()}
+              onOpenTopicOverview={props.onOpenTopicOverview}
             />
           </If>
           <If when={activeSurface().kind === "subagents"}>
@@ -1691,7 +1694,8 @@ export function RightPanel(props: RightPanelProps) {
               onOpenFile={props.onOpenFile === undefined ? undefined : openPanelFile}
               requestedTerminalId={props.requestedTerminalId} onTerminalOpened={props.onTerminalOpened}
               onAttachTerminalContext={props.onAttachTerminalContext}
-              onTerminalFocusChange={props.onTerminalFocusChange} />
+              onTerminalFocusChange={props.onTerminalFocusChange}
+              onOpenTopicOverview={props.onOpenTopicOverview} />
           </If>
           <If when={activeSurface().kind === "peers"}>
             <PeersPanel registry={props.registry} />

@@ -1,6 +1,7 @@
 import type {
   LeadEnforcementLevel,
   ModelSelection,
+  ProjectKind,
   ProjectShell,
   ProviderInstanceDescriptor,
   ProviderInstanceId,
@@ -126,6 +127,18 @@ export function filterVisibleTopics(
 
 export function visibleUserProjects(projects: readonly ProjectShell[]): ProjectShell[] {
   return projects.filter((p) => p.projectKind !== "topic_scratch");
+}
+
+export function isTopicLeadScratchThread(input: {
+  threadId: string | null | undefined;
+  project?: { projectKind?: ProjectKind } | null;
+  topicByLeadThread?: TopicShell | null;
+}): boolean {
+  if (!input.threadId) return false;
+  if (input.topicByLeadThread !== undefined && input.topicByLeadThread !== null) {
+    return true;
+  }
+  return input.project?.projectKind === "topic_scratch";
 }
 
 export interface TopicEnforcementBadge {

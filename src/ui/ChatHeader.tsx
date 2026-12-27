@@ -309,7 +309,8 @@ export function ChatHeader(props: ChatHeaderProps) {
   const activeProject = computed(() => {
     const projectId = activeThread()?.projectId ?? props.registry.activeProjectId();
     if (projectId === null) return null;
-    return projects().find((project) => project.id === projectId) ?? null;
+    const project = projects().find((entry) => entry.id === projectId) ?? null;
+    return project?.projectKind === "topic_scratch" ? null : project;
   });
   const parentId = computed(() => activeThread()?.lineage.parentThreadId ?? null);
   const isForkThread = computed(
@@ -1383,15 +1384,15 @@ export function ChatHeader(props: ChatHeaderProps) {
   return (
     <View class="shrink-0 border-b border-border/60 bg-background">
       <HeaderRow>
-        <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
+        <View class="flex-1 min-w-0 flex-row items-center gap-1.5 overflow-hidden">
           <If when={activeProject()}>
             {(project) => (
-              <View class="shrink flex-row items-center gap-1.5 min-w-0">
-                <View class="min-w-0 shrink flex-row items-center gap-1.5">
+              <View class="shrink min-w-0 max-w-[160px] flex-row items-center gap-1.5 overflow-hidden">
+                <View class="min-w-0 shrink flex-row items-center gap-1.5 overflow-hidden">
                   <UiIcon name="folder" class="size-3.5 shrink-0 tint-muted-foreground" />
                   <Text
                     testID="header-project-name"
-                    class="truncate text-xs text-muted-foreground"
+                    class="min-w-0 shrink truncate text-xs text-muted-foreground"
                   >
                     {project().title}
                   </Text>
@@ -1462,7 +1463,7 @@ export function ChatHeader(props: ChatHeaderProps) {
                       onContextMenu={() => menuOpen.set(true)}
                       onMouseEnter={() => titleHovered.set(true)}
                       onMouseLeave={() => titleHovered.set(false)}
-                      class="h-7 min-w-0 shrink flex-row items-center gap-1 rounded-sm px-1.5 hover:bg-accent/60 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                      class="h-7 min-w-0 shrink flex-row items-center gap-1 overflow-hidden rounded-sm px-1.5 hover:bg-accent/60 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                     >
                       <If when={thread().status === "running"}>
                         <UiIcon
@@ -1471,7 +1472,7 @@ export function ChatHeader(props: ChatHeaderProps) {
                           class="size-3 shrink-0 tint-sky-500"
                         />
                       </If>
-                      <Text class="truncate text-xs font-medium text-foreground">
+                      <Text class="min-w-0 shrink truncate text-xs font-medium text-foreground">
                         {thread().title}
                       </Text>
                       <UiIcon
@@ -1589,90 +1590,24 @@ export function ChatHeader(props: ChatHeaderProps) {
           </If>
 
           <If when={activeTopicInfo()}>
-            {(info) => (
-              <View class="mr-1.5 shrink-0 flex-row items-center gap-1.5" testID="header-topic-controls">
-                <If when={activeTopicCtx()?.isViewingWorker === true}>
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    label={`← ${info().topic.title}`}
-                    testID="topic-worker-breadcrumb"
-                    class="h-6 px-2 text-[11px] font-medium text-muted-foreground hover:text-foreground"
-                    onPress={() => {
-                      props.registry.selectEnvironmentProjectThread(
-                        info().environmentId,
-                        info().topic.scratchProjectId,
-                        info().topic.leadThreadId,
-                      );
-                      props.onChangeTopicViewMode?.("chat");
-                    }}
-                  />
-                </If>
-                <View class="flex-row items-center rounded-md border border-border/70 bg-muted/40 p-0.5">
-                  <Button
-                    variant={(props.topicViewMode?.() ?? "chat") === "chat" ? "secondary" : "ghost"}
-                    size="xs"
-                    label="Chat"
-                    testID="topic-view-toggle-chat"
-                    class="h-5 px-2 text-[11px]"
-                    onPress={() => props.onChangeTopicViewMode?.("chat")}
-                  />
-                  <Button
-                    variant={(props.topicViewMode?.() ?? "chat") === "overview" ? "secondary" : "ghost"}
-                    size="xs"
-                    label="Overview"
-                    testID="topic-view-toggle-overview"
-                    class="h-5 px-2 text-[11px]"
-                    onPress={() => props.onChangeTopicViewMode?.("overview")}
-                  />
-                </View>
-
-                <If when={activeTopicIsRunning()}>
-                  <Badge variant="secondary" label="Running" />
-                </If>
-
-                <If when={activeTopicAttentionCount() > 0}>
-                  <Badge
-                    variant="destructive"
-                    label={`${activeTopicAttentionCount()} Needs You`}
-                  />
-                </If>
-
-                <If when={activeTopicConnectionStale()}>
-                  <Badge variant="outline" label="Stale" />
-                </If>
-
-                <If when={(info().topic.projects?.length ?? 0) > 0}>
-                  <Badge
-                    variant="outline"
-                    label={
-                      (info().topic.projects?.length ?? 0) === 1
-                        ? "1 project"
-                        : `${info().topic.projects?.length ?? 0} projects`
-                    }
-                  />
-                </If>
-
-                <If when={activeTopicEnforcement()}>
-                  {(enf) => (
-                    <Badge
-                      variant={enf().strictConflict ? "destructive" : "secondary"}
-                      label={enf().label}
-                    />
-                  )}
-                </If>
-
-                <Button
-                  variant={info().topic.automationPaused ? "default" : "outline"}
-                  size="xs"
-                  label={info().topic.automationPaused ? "Resume" : "Pause"}
-                  disabled={topicPauseBusy()}
-                  testID="topic-pause-toggle"
-                  class="h-6 px-2 text-[11px]"
-                  onPress={() => void toggleTopicAutomationPaused()}
-                />
-              </View>
-            )}
+            <View class="mr-1 shrink-0 flex-row items-center rounded-md border border-border/70 bg-muted/40 p-0.5">
+              <Button
+                variant={(props.topicViewMode?.() ?? "chat") === "chat" ? "secondary" : "ghost"}
+                size="xs"
+                label="Chat"
+                testID="topic-view-toggle-chat"
+                class="h-5 shrink-0 px-2 text-[11px]"
+                onPress={() => props.onChangeTopicViewMode?.("chat")}
+              />
+              <Button
+                variant={(props.topicViewMode?.() ?? "chat") === "overview" ? "secondary" : "ghost"}
+                size="xs"
+                label="Overview"
+                testID="topic-view-toggle-overview"
+                class="h-5 shrink-0 px-2 text-[11px]"
+                onPress={() => props.onChangeTopicViewMode?.("overview")}
+              />
+            </View>
           </If>
 
           <If when={latestUsage()}>
@@ -1892,6 +1827,83 @@ export function ChatHeader(props: ChatHeaderProps) {
           />
         </View>
       </HeaderRow>
+
+      <If when={activeTopicInfo()}>
+        {(info) => (
+          <View
+            testID="header-topic-controls"
+            class="flex-row flex-wrap items-center gap-1.5 border-t border-border/50 bg-muted/20 px-3 py-1"
+          >
+            <If when={activeTopicCtx()?.isViewingWorker === true}>
+              <Button
+                variant="ghost"
+                size="xs"
+                label={`← ${info().topic.title}`}
+                testID="topic-worker-breadcrumb"
+                class="h-6 max-w-[200px] min-w-0 shrink truncate px-2 text-[11px] font-medium text-muted-foreground hover:text-foreground"
+                onPress={() => {
+                  props.registry.selectEnvironmentProjectThread(
+                    info().environmentId,
+                    info().topic.scratchProjectId,
+                    info().topic.leadThreadId,
+                  );
+                  props.onChangeTopicViewMode?.("chat");
+                }}
+              />
+            </If>
+
+            <If when={activeTopicIsRunning()}>
+              <Badge variant="secondary" label="Running" class="shrink-0" />
+            </If>
+
+            <If when={activeTopicAttentionCount() > 0}>
+              <Badge
+                variant="destructive"
+                label={`${activeTopicAttentionCount()} Needs You`}
+                class="shrink-0"
+              />
+            </If>
+
+            <If when={activeTopicConnectionStale()}>
+              <Badge variant="outline" label="Stale" class="shrink-0" />
+            </If>
+
+            <If when={(info().topic.projects?.length ?? 0) > 0}>
+              <Badge
+                variant="outline"
+                label={
+                  (info().topic.projects?.length ?? 0) === 1
+                    ? "1 project"
+                    : `${info().topic.projects?.length ?? 0} projects`
+                }
+                class="shrink-0"
+              />
+            </If>
+
+            <If when={activeTopicEnforcement()}>
+              {(enf) => (
+                <Badge
+                  variant={enf().strictConflict ? "destructive" : "secondary"}
+                  label={enf().label}
+                  class="shrink-0"
+                />
+              )}
+            </If>
+
+            <View class="flex-1" />
+
+            <Button
+              variant={info().topic.automationPaused ? "default" : "outline"}
+              size="xs"
+              label={info().topic.automationPaused ? "Resume" : "Pause"}
+              disabled={topicPauseBusy()}
+              testID="topic-pause-toggle"
+              class="h-6 shrink-0 px-2 text-[11px]"
+              onPress={() => void toggleTopicAutomationPaused()}
+            />
+          </View>
+        )}
+      </If>
 
       <If when={goal()}>
         {(currentGoal) => (

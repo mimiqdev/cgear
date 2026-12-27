@@ -29,6 +29,7 @@ import {
   createTerminalContextChip,
   type TerminalContextChip,
 } from "./terminalContextChips";
+import { isTopicLeadScratchThread } from "./topicUiLogic";
 
 export interface TerminalTabProps {
   registry: ClientRegistry;
@@ -37,6 +38,7 @@ export interface TerminalTabProps {
   onTerminalOpened?: ((terminalId: TerminalId) => void) | undefined;
   onAttachTerminalContext?: ((chip: TerminalContextChip) => void) | undefined;
   onTerminalFocusChange?: ((focused: boolean) => void) | undefined;
+  onOpenTopicOverview?: (() => void) | undefined;
 }
 
 const RESIZE_DEBOUNCE_MS = 50;
@@ -49,6 +51,21 @@ export function TerminalTab(props: TerminalTabProps) {
   const store = computed(() => props.registry.activeStore());
   const environmentId = computed(() => props.registry.activeEnvironmentId());
   const threadId = computed(() => props.registry.activeThreadId());
+  const isTopicLead = computed(() => {
+    const tid = threadId();
+    const currentStore = store();
+    if (tid === null || currentStore === null) return false;
+    const thread = currentStore.threads().find((entry) => entry.id === tid) ?? null;
+    const project =
+      thread !== null
+        ? (currentStore.projects().find((entry) => entry.id === thread.projectId) ?? null)
+        : null;
+    return isTopicLeadScratchThread({
+      threadId: tid,
+      project,
+      topicByLeadThread: currentStore.getTopicByLeadThreadId(tid),
+    });
+  });
   const canOperate = computed(() =>
     props.registry.hasSessionScope(environmentId(), "orchestration:operate"),
   );
@@ -168,6 +185,12 @@ export function TerminalTab(props: TerminalTabProps) {
   });
 
   const refresh = async () => {
+    if (isTopicLead()) {
+      terminals.set([]);
+      activeId.set(null);
+      error.set(null);
+      return;
+    }
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null) {
@@ -192,7 +215,8 @@ export function TerminalTab(props: TerminalTabProps) {
   effect(() => {
     const env = environmentId();
     const tid = threadId();
-    const key = `${env ?? ""}:${tid ?? ""}`;
+    const topicLead = isTopicLead();
+    const key = `${env ?? ""}:${tid ?? ""}:${topicLead ? "lead" : "work"}`;
     if (key !== lastScopeKey) {
       lastScopeKey = key;
       error.set(null);
@@ -200,6 +224,10 @@ export function TerminalTab(props: TerminalTabProps) {
       pendingResize = null;
       lastSentResizeKey = null;
       clearResizeTimer();
+      if (topicLead) {
+        terminals.set([]);
+        return;
+      }
       void refresh();
     }
   });
@@ -208,7 +236,7 @@ export function TerminalTab(props: TerminalTabProps) {
     const req = props.requestedTerminalId ?? null;
     const env = environmentId();
     const tid = threadId();
-    if (req === null || env === null || tid === null) return;
+    if (req === null || env === null || tid === null || isTopicLead()) return;
     activeId.set(req);
     void props.registry.attachTerminal(env, tid, req);
     props.onTerminalOpened?.(req);
@@ -233,6 +261,7 @@ export function TerminalTab(props: TerminalTabProps) {
   };
 
   const spawnTerminal = async () => {
+    if (isTopicLead()) return;
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null || busy()) return;
@@ -293,6 +322,29 @@ export function TerminalTab(props: TerminalTabProps) {
 
   return (
     <View testID="terminal-tab" class="flex-1 min-h-0 flex-col bg-background">
+      <If
+        when={!isTopicLead()}
+        else={
+          <Empty testID="terminal-topic-lead-empty" class="flex-1 p-6">
+            <EmptyHeader>
+              <EmptyMedia variant="icon" icon="terminal" />
+              <EmptyTitle title="No workspace terminal in Topic Lead" />
+              <EmptyDescription description="Topic Lead runs in read-only coordination mode with no local shell. Open Overview or a Worker thread to run commands." />
+            </EmptyHeader>
+            <If when={props.onOpenTopicOverview !== undefined}>
+              <EmptyContent>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  label="Open Overview"
+                  onPress={() => props.onOpenTopicOverview?.()}
+                  testID="terminal-topic-lead-open-overview"
+                />
+              </EmptyContent>
+            </If>
+          </Empty>
+        }
+      >
       <View class="shrink-0 flex-row items-center gap-1.5 border-b border-border/60 px-2.5 py-1.5">
         <Scroll horizontal scrollbar={false} class="flex-1 min-w-0">
           <View class="flex-row items-center gap-1">
@@ -481,6 +533,7 @@ export function TerminalTab(props: TerminalTabProps) {
           </View>
         )
       }
+      </If>
     </View>
   );
 }

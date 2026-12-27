@@ -64,6 +64,7 @@ import {
   updatePendingWorktreeBaseRef,
 } from "./pendingWorktree";
 import { UiBadge, UiButton, UiErrorBanner } from "./primitives";
+import { isTopicLeadScratchThread } from "./topicUiLogic";
 import { WorktreeBaseDialog, type WorktreeTarget } from "./WorktreeBaseDialog";
 
 interface BranchWorktreeTarget extends WorktreeTarget {
@@ -177,6 +178,21 @@ export function BranchToolbar(props: BranchToolbarProps) {
       return currentDetail.thread;
     }
     return threads().find((thread) => thread.id === tid) ?? null;
+  });
+  const isTopicLead = computed(() => {
+    const tid = threadId();
+    const currentStore = store();
+    if (tid === null || currentStore === null) return false;
+    const thread = activeThread();
+    const project =
+      thread !== null
+        ? (currentStore.projects().find((entry) => entry.id === thread.projectId) ?? null)
+        : null;
+    return isTopicLeadScratchThread({
+      threadId: tid,
+      project,
+      topicByLeadThread: currentStore.getTopicByLeadThreadId(tid),
+    });
   });
 
   const machineLabel = computed(() => {
@@ -409,6 +425,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
       append?: boolean;
     },
   ) => {
+    if (isTopicLead()) return;
     const epoch = contextEpoch;
     if (!isCurrentContext(env, tid, epoch)) return;
     if (untracked(() => occupied()) !== null) {
@@ -462,19 +479,20 @@ export function BranchToolbar(props: BranchToolbarProps) {
   effect(() => {
     const env = environmentId();
     const tid = threadId();
+    const topicLead = isTopicLead();
     contextEpoch += 1;
     actionGeneration += 1;
     generation += 1;
     keepOpenForPendingSelect = false;
     clearSearchTimer();
     const thread = activeThread();
-    const nextRoot = thread?.workspace?.rootPath;
+    const nextRoot = topicLead ? undefined : thread?.workspace?.rootPath;
     const projectRoot =
-      thread !== null && (nextRoot === undefined || nextRoot === "")
+      !topicLead && thread !== null && (nextRoot === undefined || nextRoot === "")
         ? untracked(() => store())?.projects().find((p) => p.id === thread.projectId)?.workspaceRoot
         : undefined;
     const resolvedRoot = typeof nextRoot === "string" && nextRoot !== "" ? nextRoot : (projectRoot ?? "");
-    const nextRepoKey = env !== null && resolvedRoot !== "" ? JSON.stringify([env, resolvedRoot]) : null;
+    const nextRepoKey = !topicLead && env !== null && resolvedRoot !== "" ? JSON.stringify([env, resolvedRoot]) : null;
     const sameRepo =
       nextRepoKey !== null &&
       lastBranchRepoKey !== null &&
@@ -502,7 +520,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
       }
       if (untracked(busy)) busy.set(false);
     });
-    if (env === null || tid === null) {
+    if (env === null || tid === null || topicLead) {
       return;
     }
     const epoch = contextEpoch;
@@ -521,7 +539,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
     const env = environmentId();
     const tid = threadId();
     const current = store();
-    if (!env || !tid || !current || !open() || busy() || newBranchOpen()) return;
+    if (!env || !tid || !current || isTopicLead() || !open() || busy() || newBranchOpen()) return;
     const epoch = contextEpoch;
     return current.vcsStatusStreams.observeRefs(tid, (revision) => {
       if (
@@ -547,7 +565,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
     const env = environmentId();
     const tid = threadId();
     const current = store();
-    if (!env || !tid || !current || !initialized() || busy() || lifecycle() === "background") {
+    if (!env || !tid || !current || isTopicLead() || !initialized() || busy() || lifecycle() === "background") {
       return;
     }
     const epoch = contextEpoch;
@@ -921,7 +939,7 @@ export function BranchToolbar(props: BranchToolbarProps) {
   };
 
   return (
-    <If when={machineLabel() !== null || activeThread() !== null}>
+    <If when={!isTopicLead() && (machineLabel() !== null || activeThread() !== null)}>
       <View
         testID="branch-toolbar"
         class="w-full self-center flex-row items-center justify-between gap-2 px-2 pt-1.5"

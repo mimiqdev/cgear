@@ -11,6 +11,7 @@ import {
   filterVisibleTopics,
   formatRuntimeCeilingLabel,
   isOptimisticLockConflict,
+  isTopicLeadScratchThread,
   narrowRuntimeModeToCeiling,
   resolveTopicEnforcementBadge,
   selectLeadProviderAndModel,
@@ -235,5 +236,32 @@ describe("topicUiLogic", () => {
       "topic_new",
       "topic_old",
     ]);
+  });
+
+  test("isTopicLeadScratchThread matches lead threads and topic_scratch projects only", () => {
+    const topic = makeTopic({ leadThreadId: "th_lead_1", scratchProjectId: "proj_scratch_1" });
+    expect(isTopicLeadScratchThread({ threadId: null, topicByLeadThread: topic })).toBe(false);
+    expect(isTopicLeadScratchThread({ threadId: "th_lead_1", topicByLeadThread: topic })).toBe(true);
+    expect(
+      isTopicLeadScratchThread({
+        threadId: "th_lead_1",
+        project: { projectKind: "topic_scratch" },
+        topicByLeadThread: null,
+      }),
+    ).toBe(true);
+    expect(
+      isTopicLeadScratchThread({
+        threadId: "th_worker_1",
+        project: { projectKind: "user" },
+        topicByLeadThread: null,
+      }),
+    ).toBe(false);
+    expect(
+      isTopicLeadScratchThread({
+        threadId: "th_normal_1",
+        project: null,
+        topicByLeadThread: null,
+      }),
+    ).toBe(false);
   });
 });
