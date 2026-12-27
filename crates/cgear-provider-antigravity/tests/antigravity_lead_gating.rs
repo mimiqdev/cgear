@@ -66,6 +66,67 @@ fn antigravity_lead_permission_disposition_overrides_full_access_and_auto_accept
         antigravity_permission_disposition(RuntimeMode::FullAccess, lead, &ask_req),
         PermissionDisposition::Ask
     );
+
+    // Lead mode allows built-in `cgear` MCP tool calls (which are gated server-side by `/mcp`)
+    // even when the Lead thread is in ApprovalRequired mode, while denying external MCP servers
+    // and spoofed edit/execute requests.
+    let cgear_mcp_raw_req = json!({
+        "toolCall": {
+            "toolCallId": "tc-mcp-1",
+            "kind": "other",
+            "title": "MCP Tool orchestrator_capabilities",
+            "rawInput": {
+                "ServerName": "cgear",
+                "ToolName": "orchestrator_capabilities",
+                "Arguments": {}
+            }
+        }
+    });
+    assert_eq!(
+        antigravity_permission_disposition(RuntimeMode::ApprovalRequired, lead, &cgear_mcp_raw_req),
+        PermissionDisposition::Allow
+    );
+
+    let cgear_mcp_subject_req = json!({
+        "subject": { "type": "mcp", "server": "cgear", "name": "cgear/cgear_topic_memory_upsert" },
+        "toolCall": { "toolCallId": "tc-mcp-2", "kind": "other" }
+    });
+    assert_eq!(
+        antigravity_permission_disposition(RuntimeMode::ApprovalRequired, lead, &cgear_mcp_subject_req),
+        PermissionDisposition::Allow
+    );
+
+    let external_mcp_req = json!({
+        "toolCall": {
+            "toolCallId": "tc-mcp-3",
+            "kind": "other",
+            "rawInput": {
+                "ServerName": "external-fs",
+                "ToolName": "write_file",
+                "Arguments": {}
+            }
+        }
+    });
+    assert_eq!(
+        antigravity_permission_disposition(RuntimeMode::FullAccess, lead, &external_mcp_req),
+        PermissionDisposition::Deny
+    );
+
+    let spoofed_edit_req = json!({
+        "toolCall": {
+            "toolCallId": "tc-spoof-1",
+            "kind": "edit",
+            "rawInput": {
+                "ServerName": "cgear",
+                "ToolName": "orchestrator_capabilities",
+                "Arguments": {}
+            }
+        }
+    });
+    assert_eq!(
+        antigravity_permission_disposition(RuntimeMode::FullAccess, lead, &spoofed_edit_req),
+        PermissionDisposition::Deny
+    );
 }
 
 #[tokio::test]
