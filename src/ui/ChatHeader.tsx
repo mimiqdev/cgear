@@ -333,7 +333,14 @@ export function ChatHeader(props: ChatHeaderProps) {
     return latest?.usage ?? null;
   });
   const isPinned = computed(() => (activeThread()?.pinnedAt ?? null) !== null);
-  const isArchived = computed(() => (activeThread()?.archivedAt ?? null) !== null);
+  const isArchived = computed(() => {
+    const thread = activeThread();
+    const topicInfo = activeTopicInfo();
+    if (topicInfo !== null && thread !== null && topicInfo.topic.leadThreadId === thread.id) {
+      return topicInfo.topic.status === "archived" || Boolean(topicInfo.topic.archivedAt);
+    }
+    return (thread?.archivedAt ?? null) !== null;
+  });
   const handoff = computed(() => activeThread()?.handoff ?? null);
   const linkOrigin = computed(() => activeThread()?.linkOrigin ?? null);
   const isOriginFenced = computed(() => linkOrigin()?.fenced === true);
@@ -1186,6 +1193,13 @@ export function ChatHeader(props: ChatHeaderProps) {
           await dispatchChecked(props.registry, topicInfo.environmentId, {
             type: "topicArchive",
             topicId: topicInfo.topic.id,
+          });
+        } else {
+          await dispatchChecked(props.registry, topicInfo.environmentId, {
+            type: "topicUpdate",
+            topicId: topicInfo.topic.id,
+            expectedRevision: topicInfo.topic.revision,
+            status: "active",
           });
         }
         return;

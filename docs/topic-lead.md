@@ -333,6 +333,8 @@ enforcement        : 'enforced' | 'advisory' | 'unsupported'
 
 遵循 [nsh.json](../nsh.json) 真实 Dark/Light 色板与 [primitives.tsx](../src/ui/primitives.tsx) 紧凑桌面密度（`h-11` 顶栏、`h-6`/`h-7` 控件、`COMPACT_TABS` 分段标签），**不为了 Topic 强行常驻第三个右边栏**：
 
+**2026-12-27 · 跨机待办实现边界（PR #120）**：All Topics 按来源环境与 Topic 聚合待办，同一 Topic 内按执行环境、线程、请求种类及请求 ID 去重。Worker 数仅统计本环境未归档的 Lead 直属 subagent，排除普通 fork。PeerLink 可同步远程待办摘要。处理请求仍需客户端直连执行主机，未配对、断线或目标线程尚不可见时，保留 Needs You 并提示原因。远程审批通过 PeerLink 回传仍未实现。
+
 ### 6.1 左边栏（[Sidebar.tsx](../src/ui/Sidebar.tsx) — 方案 A 垂直分层）
 * **条件 `Needs You` 入口**：扩展现有 `SidebarMainPage` 新增 `"needs-you"`（与 `Pull Requests`、`Issues` 平级），仅在全局存在待处理项时展示（带珊瑚红 `#EA5D49` 徽标），清零后彻底隐身；点开进入全宽收件箱，支持直接处理或跳入所属 Worker 上下文原地处理。
 * **`Topics` 主区（视觉重心）**：

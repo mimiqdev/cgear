@@ -349,6 +349,7 @@ async fn mcp_and_http_issue_lifecycle_and_guards() {
         link_id: PeerLinkId::new("lnk_fenced"),
         source_environment_id: EnvironmentId::new("env_remote"),
         fenced: true,
+        source_topic_id: None,
     };
     let (_fenced_pid, fenced_tid) =
         setup_thread(&orchestrator, &repo_dir, Some(fenced_origin)).await;

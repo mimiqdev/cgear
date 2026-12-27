@@ -1849,6 +1849,8 @@ pub struct PendingAttentionItem {
     pub thread_id: ThreadId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topic_id: Option<TopicId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_environment_id: Option<crate::EnvironmentId>,
     pub request_kind: AttentionRequestKind,
     pub request_id: String,
     pub title: String,

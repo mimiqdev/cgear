@@ -611,6 +611,7 @@ async fn attachment_tools_prepare_upload_discard_and_send() {
             source_environment_id: EnvironmentId::new("env-peer"),
             link_id: PeerLinkId::new("link-1"),
             fenced: true,
+            source_topic_id: None,
         }),
     )
     .await;
