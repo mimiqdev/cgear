@@ -3,9 +3,10 @@
 use cgear_contracts::{
     Actor, AttentionRequestKind, CommandId, CommandReceipt, CommandReceiptStatus, CreationSource,
     DelegatedResultRef, DelegatedTaskId, DelegatedWakePolicy, InteractionMode, IsoDateTime,
-    ModelSelection, OrchestrationCommand, PendingAttentionItem, ProjectId, ProviderDriverKind,
-    ProviderEvent, ProviderInstanceId, RunId, RunRecord, RunStatus, RuntimeMode, SessionId,
-    ThreadId, TopicId, TopicProjectLinkInput, TurnItem, WorkspaceMode,
+    LimitRecoveryState, ModelSelection, OrchestrationCommand, PendingAttentionItem, ProjectId,
+    ProviderDriverKind, ProviderEvent, ProviderInstanceId, RunId, RunRecord, RunStatus,
+    RuntimeMode, SessionId, ThreadGoalAction, ThreadId, TopicId, TopicProjectLinkInput, TurnItem,
+    WorkspaceMode,
 };
 use cgear_core::orchestrator::DelegatedResultDeliveryOutcome;
 use cgear_core::persistence::Database;
@@ -152,6 +153,82 @@ impl Fixture {
         let run = RunId::generate();
         self.send(&run, text).await;
         run
+    }
+
+    /// Same fixture, but the parent is an ordinary thread rather than a Topic Lead.
+    async fn plain_parent() -> Self {
+        let mut fx = Self::new().await;
+        let thread_id = ThreadId::new("parent");
+        let receipt = fx
+            .orch
+            .dispatch(OrchestrationCommand::ThreadCreate {
+                command_id: CommandId::generate(),
+                thread_id: thread_id.clone(),
+                project_id: fx.project.clone(),
+                title: "Parent".to_owned(),
+                model_selection: model(),
+                runtime_mode: RuntimeMode::FullAccess,
+                interaction_mode: InteractionMode::Default,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+                initial_text: None,
+                worktree_base_ref: None,
+                worktree_branch: None,
+                worktree_pull_request: None,
+                worktree_repositories: Vec::new(),
+                workspace_mode: None,
+                link_origin: None,
+                output_schema: None,
+            })
+            .await
+            .expect("thread");
+        accepted(&receipt);
+        fx.lead = thread_id;
+        fx
+    }
+
+    async fn either(plain: bool) -> Self {
+        if plain {
+            Self::plain_parent().await
+        } else {
+            Self::new().await
+        }
+    }
+
+    async fn started(&self, run: &RunId) {
+        self.orch
+            .ingest_provider_event(ProviderEvent::TurnStarted {
+                thread_id: self.lead.clone(),
+                run_id: run.clone(),
+                native_turn_id: None,
+                started_at: IsoDateTime::now(),
+            })
+            .await
+            .expect("turn started");
+    }
+
+    fn set_limit_recovery(&self, failed_run: &RunId) {
+        let mut db = self.orch.db().lock().expect("db");
+        db.transaction(|tx| -> anyhow::Result<()> {
+            let mut thread = ProjectionStore::get_thread_shell(tx, &self.lead)?.expect("parent");
+            thread.limit_recovery = Some(LimitRecoveryState {
+                failed_run_id: failed_run.clone(),
+                resume_at: IsoDateTime::now(),
+                retry_count: 1,
+                reason: "HTTP 429".to_owned(),
+            });
+            ProjectionStore::upsert_thread(tx, &thread)
+        })
+        .expect("limit recovery");
+    }
+
+    fn pending_limit_recovery(&self) -> bool {
+        let db = self.orch.db().lock().expect("db");
+        ProjectionStore::get_thread_shell(db.connection(), &self.lead)
+            .expect("thread query")
+            .expect("parent")
+            .limit_recovery
+            .is_some()
     }
 
     fn delegate(&self, parent_run: &RunId, worker: &Worker, title: &str) -> OrchestrationCommand {
@@ -698,4 +775,235 @@ async fn an_unaccepted_mid_turn_steer_is_not_a_report() {
         .await
         .expect("restart recovery");
     assert!(fx.item(&a).is_some());
+}
+
+#[tokio::test]
+async fn usage_limit_never_continues_a_resummarize_turn() {
+    for plain in [false, true] {
+        let fx = Fixture::either(plain).await;
+        let workers = fx.interrupted(&["Worker A"]).await;
+        let a = &workers[0];
+        let recovery = fx.recover(&[a]).await;
+        fx.fail(&recovery).await;
+        let before = fx.runs(&fx.lead).len();
+
+        let manual = fx
+            .orch
+            .resume_after_usage_limit(fx.lead.clone(), &recovery)
+            .await
+            .expect("dispatch");
+        assert_eq!(
+            manual.status,
+            CommandReceiptStatus::Rejected,
+            "plain={plain}"
+        );
+
+        // A persisted countdown for this run is dropped by the sweep, not resumed.
+        fx.set_limit_recovery(&recovery);
+        let resumed = fx
+            .orch
+            .process_due_limit_recoveries(&IsoDateTime::now())
+            .await
+            .expect("sweep");
+        assert_eq!(resumed, 0, "plain={plain}");
+        assert!(!fx.pending_limit_recovery());
+        assert_eq!(fx.runs(&fx.lead).len(), before);
+        assert!(fx.item(a).is_some());
+
+        let ordinary = fx.lead_turn("Unrelated").await;
+        fx.fail(&ordinary).await;
+        let continued = fx
+            .orch
+            .resume_after_usage_limit(fx.lead.clone(), &ordinary)
+            .await
+            .expect("dispatch");
+        accepted(&continued);
+    }
+}
+
+#[tokio::test]
+async fn restart_never_continues_a_resummarize_turn() {
+    for (plain, goal) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut fx = Fixture::either(plain).await;
+        let workers = fx.interrupted(&["Worker A"]).await;
+        let a = &workers[0];
+        if goal {
+            let receipt = fx
+                .orch
+                .dispatch(OrchestrationCommand::ThreadGoalUpdate {
+                    command_id: CommandId::generate(),
+                    thread_id: fx.lead.clone(),
+                    action: ThreadGoalAction::Set {
+                        objective: "ship it".to_owned(),
+                    },
+                })
+                .await
+                .expect("goal");
+            accepted(&receipt);
+        }
+        let recovery = fx.recover(&[a]).await;
+        fx.started(&recovery).await;
+        let before = fx.runs(&fx.lead).len();
+
+        for _ in 0..2 {
+            fx.restart().await;
+            assert_eq!(fx.run(&recovery).status, RunStatus::Interrupted);
+            assert_eq!(fx.runs(&fx.lead).len(), before, "plain={plain} goal={goal}");
+            assert_eq!(fx.active_run(), None);
+        }
+        assert!(fx.item(a).is_some());
+        assert_eq!(fx.recovery_run_of(a), None);
+        assert_eq!(fx.runs(&a.thread).len(), 1);
+
+        // An ordinary turn interrupted the same way still continues.
+        let ordinary = fx.lead_turn("Unrelated").await;
+        fx.started(&ordinary).await;
+        fx.restart().await;
+        assert_eq!(
+            fx.runs(&fx.lead).len(),
+            before + 2,
+            "plain={plain} goal={goal}"
+        );
+        let continuation = fx.active_run().expect("continuation");
+        assert_ne!(continuation, ordinary);
+    }
+}
+
+#[tokio::test]
+async fn goal_does_not_continue_from_a_resummarize_turn() {
+    for plain in [false, true] {
+        let fx = Fixture::either(plain).await;
+        let workers = fx.interrupted(&["Worker A"]).await;
+        let a = &workers[0];
+        let receipt = fx
+            .orch
+            .dispatch(OrchestrationCommand::ThreadGoalUpdate {
+                command_id: CommandId::generate(),
+                thread_id: fx.lead.clone(),
+                action: ThreadGoalAction::Set {
+                    objective: "ship it".to_owned(),
+                },
+            })
+            .await
+            .expect("goal");
+        accepted(&receipt);
+
+        let recovery = fx.recover(&[a]).await;
+        let before = fx.runs(&fx.lead).len();
+        fx.settle(&fx.lead, &recovery, "reported").await;
+        assert_eq!(fx.runs(&fx.lead).len(), before, "plain={plain}");
+        assert_eq!(fx.active_run(), None);
+        assert!(fx.items().is_empty());
+
+        let ordinary = fx.lead_turn("Carry on").await;
+        fx.settle(&fx.lead, &ordinary, "Progress").await;
+        assert_eq!(fx.runs(&fx.lead).len(), before + 2, "plain={plain}");
+        assert!(fx.active_run().is_some_and(|run| run != ordinary));
+    }
+}
+
+#[tokio::test]
+async fn a_new_command_cannot_reuse_a_run_id() {
+    for failed_recovery in [false, true] {
+        let fx = Fixture::new().await;
+        let workers = fx.interrupted(&["Worker A"]).await;
+        let a = &workers[0];
+        let owing = if failed_recovery {
+            let run = fx.recover(&[a]).await;
+            fx.fail(&run).await;
+            run
+        } else {
+            fx.runs(&fx.lead)[0].id.clone()
+        };
+        let before = fx.runs(&fx.lead);
+
+        for restart_active in [false, true] {
+            let receipt = fx
+                .orch
+                .dispatch(OrchestrationCommand::RunSendMessage {
+                    command_id: CommandId::generate(),
+                    thread_id: fx.lead.clone(),
+                    run_id: owing.clone(),
+                    text: "What is the weather?".to_owned(),
+                    created_by: Actor::User,
+                    creation_source: CreationSource::Client,
+                    sender_thread_id: None,
+                    model_selection: None,
+                    queue_if_running: true,
+                    fresh_context: false,
+                    restart_active,
+                    attachments: Vec::new(),
+                    output_schema: None,
+                })
+                .await
+                .expect("dispatch");
+            assert_eq!(receipt.status, CommandReceiptStatus::Rejected);
+            assert!(receipt.error.unwrap_or_default().contains("already exists"));
+        }
+        assert_eq!(fx.runs(&fx.lead), before);
+        assert_eq!(fx.run(&owing).status, RunStatus::Failed);
+        fx.settle(&fx.lead, &owing, "Sunny").await;
+        assert!(fx.item(a).is_some(), "failed_recovery={failed_recovery}");
+    }
+}
+
+#[tokio::test]
+async fn replaying_a_send_command_stays_idempotent() {
+    let fx = Fixture::new().await;
+    let command = OrchestrationCommand::RunSendMessage {
+        command_id: CommandId::generate(),
+        thread_id: fx.lead.clone(),
+        run_id: RunId::generate(),
+        text: "Hello".to_owned(),
+        created_by: Actor::User,
+        creation_source: CreationSource::Client,
+        sender_thread_id: None,
+        model_selection: None,
+        queue_if_running: true,
+        fresh_context: false,
+        restart_active: false,
+        attachments: Vec::new(),
+        output_schema: None,
+    };
+    accepted(&fx.orch.dispatch(command.clone()).await.expect("first"));
+    accepted(&fx.orch.dispatch(command).await.expect("replay"));
+    assert_eq!(fx.runs(&fx.lead).len(), 1);
+}
+
+#[tokio::test]
+async fn one_stale_identity_rejects_the_whole_batch_in_either_order() {
+    let fx = Fixture::new().await;
+    let workers = fx.interrupted(&["Worker A"]).await;
+    let a = &workers[0];
+    let valid = a.result();
+    let stale = DelegatedResultRef {
+        task_id: a.task.clone(),
+        child_run_id: RunId::new("run_stale"),
+    };
+    let before = fx.runs(&fx.lead).len();
+    let request = |results: Vec<DelegatedResultRef>| OrchestrationCommand::LeadResummarize {
+        command_id: CommandId::generate(),
+        thread_id: fx.lead.clone(),
+        run_id: RunId::generate(),
+        results,
+    };
+    for results in [
+        vec![valid.clone(), stale.clone()],
+        vec![stale.clone(), valid.clone()],
+    ] {
+        let receipt = fx.orch.dispatch(request(results)).await.expect("dispatch");
+        assert_eq!(receipt.status, CommandReceiptStatus::Rejected);
+        assert!(receipt.error.unwrap_or_default().contains("stale result"));
+        assert_eq!(fx.runs(&fx.lead).len(), before);
+        assert_eq!(fx.recovery_run_of(a), None);
+    }
+    let receipt = fx
+        .orch
+        .dispatch(request(vec![valid.clone(), valid]))
+        .await
+        .expect("dispatch");
+    accepted(&receipt);
+    assert_eq!(fx.runs(&fx.lead).len(), before + 1);
+    let recovery = fx.recovery_run_of(a).expect("recovery");
+    assert_eq!(fx.prompt(&recovery).matches("Worker A is done").count(), 1);
 }

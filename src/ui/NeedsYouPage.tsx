@@ -69,6 +69,7 @@ export function NeedsYouPage(props: NeedsYouPageProps) {
     const error = await dispatchResummarize(
       (environmentId, command) => props.registry.dispatchCommand(environmentId, command),
       entry,
+      (environmentId) => props.registry.refreshShell(environmentId),
     );
     errorMessage.set(error);
     resummarizingKey.set(null);
@@ -226,8 +227,7 @@ export function NeedsYouPage(props: NeedsYouPageProps) {
                     size="xs"
                     label={resummarizeAction(entry())?.label ?? ""}
                     disabled={
-                      resummarizeAction(entry())?.disabled === true ||
-                      resummarizingKey() === entry().key
+                      resummarizeAction(entry(), resummarizingKey() !== null)?.disabled === true
                     }
                     testID={`needs-you-resummarize-${entry().item.requestId}`}
                     onPress={() => void handleResummarize(entry())}

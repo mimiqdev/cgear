@@ -300,8 +300,10 @@ enforcement        : 'enforced' | 'advisory' | 'unsupported'
   * **2026-12-27 更正（#121、#122）**：上一条原先写明 `cgear_topic_thread_read` 读取也会标记 `Acknowledged`（实际无此副作用，见 #122 的读取语义），并要求不引入单独 `ReportedState`、以“记录的回合异常结束”触发重新汇总入口，现均已更正。原投影按“同线程有更晚的成功回合”清除待办，无关对话也会让结果消失。现由 `delegated_result_reports` 按结果身份 `(taskId, childRunId)` 记录应汇报它的 Lead 回合，与服务商接收、结果读取分开：
     * 仅当该回合成功结束且确实收到结果时记为已汇报。尚未被服务商接收的中途 Steer 不算。
     * 汇总回合失败、中断或取消后（含在唤醒确认前手动停止），结果保留在 `Needs You`。无关的成功回合、打开 Chat、`task_status`、补读历史和 `cgear_task_dispose` 都不能清除它。
-    * `Needs You` 与 `ApprovalBar` 的 `Re-summarize` 发送 `leadResummarize`。它按持久化结果生成一条人类消息，沿用普通消息的权限上限、授权快照和排队规则，暂停自动推进时仍可用；该回合不能派发或向 Worker 发消息。重复点击与多客户端只生成一个回合，身份过期时拒绝并刷新。单次最多 40 个结果，只清除本次覆盖的结果。
-    * 用量限额续跑和重启续跑不视为汇报，结果仍需显式重新汇总。跨机 Peer 委派（`remote_delegations`）不在本投影内。
+    * `Needs You` 与 `ApprovalBar` 的 `Re-summarize` 发送 `leadResummarize`。它按持久化结果生成一条人类消息，沿用普通消息的权限上限、授权快照和排队规则，暂停自动推进时仍可用；该回合不能派发或向 Worker 发消息，MCP 只开放读取类工具（Topic Memory 不可写）。重复点击与多客户端只生成一个回合；批次中任一身份过期即整批拒绝，客户端随即重新拉取待办。排队中的请求只能开始或取消，不能编辑或 Steer。单次最多 40 个结果，只清除本次覆盖的结果。
+    * 限制绑定在该回合上，因此它结束后（成功、失败或中断）都不会触发用量限额续跑、重启续跑或 `/goal` 续跑；未汇报的结果保留，等待人工再次请求。普通回合的续跑不变。
+    * 新回合不能复用已有的 `runId`（同一 `commandId` 重放仍返回原回执），避免无关对话接管旧回合应汇报的结果。
+    * 跨机 Peer 委派（`remote_delegations`）不在本投影内。
 * **投递前持久化合并窗口（8 秒）**：
   * 在 `notification_mailbox` 投递给 Lead **之前**设置持久化 `deliver_after` 合并窗口（最大 **8 秒**），避免空闲 Lead 收到第 1 个结果就立刻开回合、或运行中 Lead 被逐条 Steer；若该批次所有并发子任务提前全部完成则立刻投递；人类 `Ask` / 密钥请求立即呈现不等待。
   * **统一预算函数（覆盖首次合并与撤回重组）**：`merge_waiting_completion` 与 [withdraw_waiting_completion](../crates/cgear-core/src/orchestrator.rs#L10614) 必须共用同一个预算格式化函数，严格执行**总字节上限 `24,000` bytes**（远低于现有 [orchestrator.rs:10685](../crates/cgear-core/src/orchestrator.rs#L10685) 的 96,000 字节拆分阈值），且**省略引用索引计入总预算**；单条按头尾截断，若连紧凑引用索引自身也超出总预算，则只输出可容纳的前 K 条 `threadId / taskId / status` 并附带分页尾注（`... 另有 M 项已完成任务，请调用 cgear_topic_get 或 task_status 分页查看`）。

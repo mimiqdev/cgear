@@ -431,6 +431,14 @@ export class EnvironmentSupervisor {
     }
   }
 
+  /** Refetches the shell projection. A closed socket resubscribes on reconnect anyway. */
+  async refreshShell(): Promise<void> {
+    const socket = this.socket;
+    if (socket === null || !socket.isOpen) return;
+    this.store.expectShellSnapshot();
+    await socket.subscribeShell();
+  }
+
   subscribeThread(threadId: ThreadId, afterSeq?: number): void {
     this.subscribedThreadId = threadId;
     const socket = this.socket;

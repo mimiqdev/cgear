@@ -17,7 +17,9 @@ use rusqlite::{Connection, Transaction, params};
 use crate::projection::ProjectionStore;
 
 /// Whether `run_id` is a human-requested re-summarize turn. Such a turn reports
-/// persisted results and must not start or message Workers.
+/// persisted results and must not start or message Workers. The restriction is
+/// bound to this run, so nothing may continue it automatically (usage-limit,
+/// restart or goal continuation); the results wait for another explicit request.
 pub fn is_result_recovery_run(
     conn: &Connection,
     thread_id: &ThreadId,

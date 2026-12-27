@@ -99,6 +99,25 @@ test("shell snapshot and deltas dedupe by seq", () => {
   expect(store.shellSeq()).toBe(12);
 });
 
+test("a requested snapshot replaces stale attention at the current sequence", () => {
+  const store = new EnvironmentStore("env-1");
+  const stale = {
+    threadId: "t1",
+    requestKind: "summary_interrupted" as const,
+    requestId: "task_1",
+    title: "Worker",
+    createdAt: "2026-12-27T00:00:00Z",
+  };
+  store.applyShellMessage({ type: "snapshot", seq: 3, projects: [project], threads: [], pendingAttention: [stale] });
+  const current = { type: "snapshot" as const, seq: 3, projects: [project], threads: [], pendingAttention: [] };
+  store.applyShellMessage(current);
+  expect(store.pendingAttention().length).toBe(1);
+
+  store.expectShellSnapshot();
+  store.applyShellMessage(current);
+  expect(store.pendingAttention().length).toBe(0);
+});
+
 test("thread stream applies snapshot and streaming text deltas", () => {
   const store = new EnvironmentStore("env-1");
   const t1 = makeThread("t1");

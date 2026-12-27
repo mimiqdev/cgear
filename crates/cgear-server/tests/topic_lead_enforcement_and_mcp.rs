@@ -4,7 +4,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use cgear_contracts::*;
 use cgear_core::persistence::Database;
-use cgear_core::{EffectWorker, Orchestrator, OrchestratorConfig, ProviderRegistry};
+use cgear_core::{
+    EffectWorker, Orchestrator, OrchestratorConfig, ProviderRegistry,
+    ProviderRuntimeRecoveryService, USAGE_LIMIT_RETRY_NOTE_PREFIX,
+};
 use cgear_server::mcp::{McpRunScope, McpToolExposureMode, OrchestratorMcpService};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -37,6 +40,7 @@ struct RecordingLeadAdapter {
     event_tx: Arc<Mutex<Option<mpsc::UnboundedSender<ProviderEvent>>>>,
     compact_during_next_turn: Arc<Mutex<bool>>,
     fail_next_turn_async: Arc<Mutex<bool>>,
+    rate_limit_turns_containing: Arc<Mutex<Vec<&'static str>>>,
 }
 
 impl RecordingLeadAdapter {
@@ -54,6 +58,7 @@ impl RecordingLeadAdapter {
             event_tx: Arc::new(Mutex::new(None)),
             compact_during_next_turn: Arc::new(Mutex::new(false)),
             fail_next_turn_async: Arc::new(Mutex::new(false)),
+            rate_limit_turns_containing: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -174,6 +179,26 @@ impl ProviderAdapter for RecordingLeadAdapter {
             // Deliberately sleep before returning Ok(()) to test the race where TurnFailed
             // is processed by ProviderEventIngestor BEFORE start_turn() returns.
             tokio::time::sleep(Duration::from_millis(80)).await;
+            return Ok(());
+        }
+        if self
+            .rate_limit_turns_containing
+            .lock()
+            .await
+            .iter()
+            .any(|marker| input.message.text.contains(marker))
+        {
+            if let Some(tx) = self.event_tx.lock().await.as_ref() {
+                let _ = tx.send(ProviderEvent::TurnFailed {
+                    thread_id: input.thread_id,
+                    run_id: input.run_id,
+                    native_turn_id: None,
+                    message: "HTTP 429 too many requests; retry after 1s".into(),
+                    code: Some("429".into()),
+                    retryable: true,
+                    failed_at: IsoDateTime::now(),
+                });
+            }
             return Ok(());
         }
         if let Some(tx) = self.event_tx.lock().await.as_ref() {
@@ -665,165 +690,365 @@ async fn topic_lead_mcp_tools_are_eager_enforced_and_block_mutating_tools() {
     }
 }
 
-#[tokio::test]
-async fn resummarize_run_cannot_delegate_or_message_workers() {
-    let dir = TempDir::new("cgear-resummarize-mcp");
-    let db = Database::open(&dir.path().join("cgear.db")).expect("db");
-    let orch = Orchestrator::new(db, OrchestratorConfig::default());
-    let registry = ProviderRegistry::new();
-    registry.register(
-        Arc::new(RecordingLeadAdapter::new(
+struct InterruptedSummary {
+    dir: TempDir,
+    orch: Orchestrator,
+    registry: ProviderRegistry,
+    adapter: Arc<RecordingLeadAdapter>,
+    parent: ThreadId,
+    worker: ThreadId,
+    task_id: DelegatedTaskId,
+    recovery: RunId,
+}
+
+impl InterruptedSummary {
+    /// A Topic Lead or ordinary parent whose summary failed, with a re-summarize
+    /// turn just requested.
+    async fn new(plain: bool) -> Self {
+        let dir = TempDir::new("cgear-resummarize-mcp");
+        let db = Database::open(&dir.path().join("cgear.db")).expect("db");
+        let orch = Orchestrator::new(db, OrchestratorConfig::default());
+        orch.set_topic_scratch_root(dir.path().join("topic-scratch"));
+        let registry = ProviderRegistry::new();
+        let adapter = Arc::new(RecordingLeadAdapter::new(
             "codex-enforced",
             LeadEnforcementLevel::Enforced,
             SessionOpenDisposition::Created,
-        )),
-        "Codex Enforced",
-        true,
-    );
-    let model = ModelSelection {
-        instance_id: ProviderInstanceId::new("codex-enforced"),
-        model: "default".into(),
-        options: vec![],
-    };
-    let project_id = ProjectId::generate();
-    let repo = dir.path().join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
-    orch.dispatch(OrchestrationCommand::ProjectCreate {
-        command_id: CommandId::generate(),
-        project_id: project_id.clone(),
-        title: "repo".into(),
-        workspace_root: repo.to_string_lossy().into_owned(),
-        default_model_selection: None,
-    })
-    .await
-    .unwrap();
-    let lead = ThreadId::generate();
-    orch.dispatch(OrchestrationCommand::TopicCreate {
-        command_id: CommandId::generate(),
-        topic_id: TopicId::generate(),
-        slug: "resummarize".into(),
-        title: "Resummarize".into(),
-        brief_md: String::new(),
-        lead_thread_id: lead.clone(),
-        scratch_project_id: ProjectId::generate(),
-        provider_instance_id: ProviderInstanceId::new("codex-enforced"),
-        model_selection: model.clone(),
-        strict_enforcement: false,
-        worker_runtime_ceiling: Some(RuntimeMode::FullAccess),
-        max_auto_turns_per_human_turn: Some(15),
-        projects: vec![TopicProjectLinkInput {
-            project_id: project_id.clone(),
-            is_primary: true,
-            note: String::new(),
-        }],
-    })
-    .await
-    .unwrap();
-
-    let lead_run = RunId::generate();
-    orch.dispatch(OrchestrationCommand::RunSendMessage {
-        command_id: CommandId::generate(),
-        thread_id: lead.clone(),
-        run_id: lead_run.clone(),
-        text: "Delegate".into(),
-        created_by: Actor::User,
-        creation_source: CreationSource::Client,
-        sender_thread_id: None,
-        model_selection: None,
-        queue_if_running: true,
-        fresh_context: false,
-        restart_active: false,
-        attachments: vec![],
-        output_schema: None,
-    })
-    .await
-    .unwrap();
-    let task_id = DelegatedTaskId::generate();
-    let worker = ThreadId::generate();
-    let worker_run = RunId::generate();
-    orch.dispatch(OrchestrationCommand::DelegatedTaskCreate {
-        command_id: CommandId::generate(),
-        task_id: task_id.clone(),
-        parent_thread_id: lead.clone(),
-        parent_run_id: lead_run.clone(),
-        child_thread_id: worker.clone(),
-        child_run_id: worker_run.clone(),
-        title: "Worker".into(),
-        task: "Work".into(),
-        role: None,
-        model_selection: model,
-        runtime_mode: RuntimeMode::FullAccess,
-        interaction_mode: InteractionMode::Default,
-        client_request_id: None,
-        isolation: Some(WorkspaceMode::Shared),
-        wake_policy: DelegatedWakePolicy::OnComplete,
-        target_project_id: Some(project_id),
-        target_thread_id: None,
-        context_policy: None,
-    })
-    .await
-    .unwrap();
-    orch.ingest_provider_event(ProviderEvent::TurnSettled {
-        thread_id: worker,
-        run_id: worker_run.clone(),
-        native_turn_id: None,
-        summary: Some("done".into()),
-        usage: None,
-        completed_at: IsoDateTime::now(),
-    })
-    .await
-    .unwrap();
-    orch.mark_delegated_task_delivered_by(&task_id, Some(&lead_run))
-        .await
-        .unwrap();
-    orch.ingest_provider_event(ProviderEvent::TurnFailed {
-        thread_id: lead.clone(),
-        run_id: lead_run,
-        native_turn_id: None,
-        message: "disconnected".into(),
-        code: None,
-        retryable: true,
-        failed_at: IsoDateTime::now(),
-    })
-    .await
-    .unwrap();
-
-    let recovery = RunId::generate();
-    let receipt = orch
-        .dispatch(OrchestrationCommand::LeadResummarize {
+        ));
+        registry.register(adapter.clone(), "Codex Enforced", true);
+        let model = ModelSelection {
+            instance_id: ProviderInstanceId::new("codex-enforced"),
+            model: "default".into(),
+            options: vec![],
+        };
+        let project_id = ProjectId::generate();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        orch.dispatch(OrchestrationCommand::ProjectCreate {
             command_id: CommandId::generate(),
-            thread_id: lead.clone(),
-            run_id: recovery.clone(),
-            results: vec![DelegatedResultRef {
-                task_id: task_id.clone(),
-                child_run_id: worker_run,
-            }],
+            project_id: project_id.clone(),
+            title: "repo".into(),
+            workspace_root: repo.to_string_lossy().into_owned(),
+            default_model_selection: None,
         })
         .await
         .unwrap();
-    assert_eq!(receipt.status, CommandReceiptStatus::Accepted, "{:?}", receipt.error);
+        let parent = ThreadId::generate();
+        let create = if plain {
+            OrchestrationCommand::ThreadCreate {
+                command_id: CommandId::generate(),
+                thread_id: parent.clone(),
+                project_id: project_id.clone(),
+                title: "Parent".into(),
+                model_selection: model.clone(),
+                runtime_mode: RuntimeMode::FullAccess,
+                interaction_mode: InteractionMode::Default,
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+                initial_text: None,
+                worktree_base_ref: None,
+                worktree_branch: None,
+                worktree_pull_request: None,
+                worktree_repositories: vec![],
+                workspace_mode: None,
+                link_origin: None,
+                output_schema: None,
+            }
+        } else {
+            OrchestrationCommand::TopicCreate {
+                command_id: CommandId::generate(),
+                topic_id: TopicId::generate(),
+                slug: "resummarize".into(),
+                title: "Resummarize".into(),
+                brief_md: String::new(),
+                lead_thread_id: parent.clone(),
+                scratch_project_id: ProjectId::generate(),
+                provider_instance_id: ProviderInstanceId::new("codex-enforced"),
+                model_selection: model.clone(),
+                strict_enforcement: false,
+                worker_runtime_ceiling: Some(RuntimeMode::FullAccess),
+                max_auto_turns_per_human_turn: Some(15),
+                projects: vec![TopicProjectLinkInput {
+                    project_id: project_id.clone(),
+                    is_primary: true,
+                    note: String::new(),
+                }],
+            }
+        };
+        orch.dispatch(create).await.unwrap();
 
-    let svc = OrchestratorMcpService::new(
-        orch.clone(),
-        registry,
-        McpRunScope {
-            parent_thread_id: lead,
-            parent_run_id: recovery,
-            session_epoch: 1,
-            effective_runtime_mode: RuntimeMode::FullAccess,
-            active: true,
-        },
-    );
-    for blocked in ["delegate_task", "cgear_thread_send", "task_cancel", "cgear_task_dispose"] {
-        let err = svc
-            .call_tool(blocked, &json!({}))
+        let parent_run = RunId::generate();
+        send(&orch, &parent, &parent_run, "Delegate").await;
+        let task_id = DelegatedTaskId::generate();
+        let worker = ThreadId::generate();
+        let worker_run = RunId::generate();
+        let receipt = orch
+            .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+                command_id: CommandId::generate(),
+                task_id: task_id.clone(),
+                parent_thread_id: parent.clone(),
+                parent_run_id: parent_run.clone(),
+                child_thread_id: worker.clone(),
+                child_run_id: worker_run.clone(),
+                title: "Worker".into(),
+                task: "Work".into(),
+                role: None,
+                model_selection: model,
+                runtime_mode: RuntimeMode::FullAccess,
+                interaction_mode: InteractionMode::Default,
+                client_request_id: None,
+                isolation: Some(WorkspaceMode::Shared),
+                wake_policy: DelegatedWakePolicy::OnComplete,
+                target_project_id: Some(project_id),
+                target_thread_id: None,
+                context_policy: None,
+            })
             .await
-            .expect_err("dispatch tools are blocked while re-summarizing");
+            .unwrap();
+        assert_eq!(
+            receipt.status,
+            CommandReceiptStatus::Accepted,
+            "{:?}",
+            receipt.error
+        );
+        orch.ingest_provider_event(ProviderEvent::TurnSettled {
+            thread_id: worker.clone(),
+            run_id: worker_run.clone(),
+            native_turn_id: None,
+            summary: Some("done".into()),
+            usage: None,
+            completed_at: IsoDateTime::now(),
+        })
+        .await
+        .unwrap();
+        orch.mark_delegated_task_delivered_by(&task_id, Some(&parent_run))
+            .await
+            .unwrap();
+        orch.ingest_provider_event(ProviderEvent::TurnFailed {
+            thread_id: parent.clone(),
+            run_id: parent_run,
+            native_turn_id: None,
+            message: "disconnected".into(),
+            code: None,
+            retryable: true,
+            failed_at: IsoDateTime::now(),
+        })
+        .await
+        .unwrap();
+
+        let recovery = RunId::generate();
+        let receipt = orch
+            .dispatch(OrchestrationCommand::LeadResummarize {
+                command_id: CommandId::generate(),
+                thread_id: parent.clone(),
+                run_id: recovery.clone(),
+                results: vec![DelegatedResultRef {
+                    task_id: task_id.clone(),
+                    child_run_id: worker_run,
+                }],
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            receipt.status,
+            CommandReceiptStatus::Accepted,
+            "{:?}",
+            receipt.error
+        );
+        Self {
+            dir,
+            orch,
+            registry,
+            adapter,
+            parent,
+            worker,
+            task_id,
+            recovery,
+        }
+    }
+
+    fn mcp(&self) -> OrchestratorMcpService {
+        OrchestratorMcpService::new(
+            self.orch.clone(),
+            self.registry.clone(),
+            McpRunScope {
+                parent_thread_id: self.parent.clone(),
+                parent_run_id: self.recovery.clone(),
+                session_epoch: 1,
+                effective_runtime_mode: RuntimeMode::FullAccess,
+                active: true,
+            },
+        )
+    }
+
+    fn runs(&self, thread: &ThreadId) -> Vec<RunRecord> {
+        self.orch
+            .get_thread_detail(thread)
+            .unwrap()
+            .expect("thread")
+            .runs
+    }
+}
+
+async fn send(orch: &Orchestrator, thread: &ThreadId, run: &RunId, text: &str) {
+    let receipt = orch
+        .dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: thread.clone(),
+            run_id: run.clone(),
+            text: text.into(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: None,
+            queue_if_running: true,
+            fresh_context: false,
+            restart_active: false,
+            attachments: vec![],
+            output_schema: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        receipt.status,
+        CommandReceiptStatus::Accepted,
+        "{:?}",
+        receipt.error
+    );
+}
+
+async fn assert_recovery_tools_are_read_only(fx: &InterruptedSummary) {
+    let svc = fx.mcp();
+    for blocked in [
+        "delegate_task",
+        "cgear_thread_send",
+        "task_cancel",
+        "cgear_task_dispose",
+        "cgear_topic_memory_upsert",
+        "cgear_topic_memory_supersede",
+    ] {
+        let err = svc
+            .call_tool(
+                blocked,
+                &json!({ "threadId": fx.worker, "message": "Again" }),
+            )
+            .await
+            .expect_err("write tools are blocked while re-summarizing");
         assert_eq!(err.code, "tool_unavailable", "{blocked}: {err:?}");
     }
-    let status = svc
-        .call_tool("task_status", &json!({ "taskId": task_id }))
+    let err = svc
+        .call_tool(
+            "tool_call",
+            &json!({ "name": "cgear_thread_send", "arguments": { "threadId": fx.worker, "message": "Again" } }),
+        )
         .await
-        .expect("persisted results stay readable");
-    assert_eq!(status["summary"], "done");
+        .expect_err("the proxy cannot reach a blocked tool");
+    assert_eq!(err.code, "tool_unavailable", "{err:?}");
+    assert_eq!(
+        fx.runs(&fx.worker).len(),
+        1,
+        "the Worker must not run again"
+    );
+}
+
+#[tokio::test]
+async fn resummarize_run_cannot_delegate_or_message_workers() {
+    for plain in [false, true] {
+        let fx = InterruptedSummary::new(plain).await;
+        assert_recovery_tools_are_read_only(&fx).await;
+        let status = fx
+            .mcp()
+            .call_tool("task_status", &json!({ "taskId": fx.task_id }))
+            .await
+            .expect("persisted results stay readable");
+        assert_eq!(status["summary"], "done");
+    }
+}
+
+#[tokio::test]
+async fn restarted_server_leaves_no_unrestricted_resummarize_continuation() {
+    for plain in [false, true] {
+        let mut fx = InterruptedSummary::new(plain).await;
+        fx.orch
+            .ingest_provider_event(ProviderEvent::TurnStarted {
+                thread_id: fx.parent.clone(),
+                run_id: fx.recovery.clone(),
+                native_turn_id: None,
+                started_at: IsoDateTime::now(),
+            })
+            .await
+            .unwrap();
+        let before = fx.runs(&fx.parent).len();
+        let db = Database::open(&fx.dir.path().join("cgear.db")).expect("db");
+        fx.orch = Orchestrator::new(db, OrchestratorConfig::default());
+        ProviderRuntimeRecoveryService::recover_on_startup(&fx.orch)
+            .await
+            .expect("restart recovery");
+
+        assert_eq!(fx.runs(&fx.parent).len(), before, "plain={plain}");
+        // A provider process that outlived the server keeps the restriction.
+        assert_recovery_tools_are_read_only(&fx).await;
+    }
+}
+
+#[tokio::test]
+async fn rate_limited_resummarize_turn_schedules_no_retry() {
+    for plain in [false, true] {
+        let fx = InterruptedSummary::new(plain).await;
+        fx.adapter
+            .rate_limit_turns_containing
+            .lock()
+            .await
+            .extend(["Re-summarize request", "Unrelated"]);
+        let worker = EffectWorker::start(fx.orch.clone(), fx.registry.clone());
+        wait_for_failed_run(&fx, &fx.recovery).await;
+        // Long enough for a scheduled 1s retry to have fired.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(fx.runs(&fx.parent).len(), 2, "plain={plain}");
+        assert!(retry_notes(&fx).is_empty(), "plain={plain}");
+
+        // The same failure on an ordinary turn is retried.
+        let ordinary = RunId::generate();
+        send(&fx.orch, &fx.parent, &ordinary, "Unrelated").await;
+        wait_for_failed_run(&fx, &ordinary).await;
+        for _ in 0..200 {
+            if !retry_notes(&fx).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(retry_notes(&fx), vec![Some(ordinary)], "plain={plain}");
+        worker.shutdown().await;
+    }
+}
+
+async fn wait_for_failed_run(fx: &InterruptedSummary, run: &RunId) {
+    for _ in 0..500 {
+        if fx
+            .runs(&fx.parent)
+            .iter()
+            .any(|r| &r.id == run && r.status == RunStatus::Failed)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("run {run} did not fail");
+}
+
+/// Run ids that have a scheduled usage-limit retry note.
+fn retry_notes(fx: &InterruptedSummary) -> Vec<Option<RunId>> {
+    fx.orch
+        .get_thread_detail(&fx.parent)
+        .unwrap()
+        .expect("parent")
+        .items
+        .into_iter()
+        .filter_map(|item| match item {
+            TurnItem::SystemNote {
+                run_id, message, ..
+            } if message.starts_with(USAGE_LIMIT_RETRY_NOTE_PREFIX) => Some(run_id),
+            _ => None,
+        })
+        .collect()
 }

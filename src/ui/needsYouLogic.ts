@@ -178,19 +178,21 @@ export function computeFourDimTopicStatus(input: {
  */
 export function resummarizeAction(
   entry: Pick<ScopedAttentionItem, "item" | "stale">,
+  requestInFlight = false,
 ): { label: string; disabled: boolean } | null {
   const summary = entry.item.interruptedSummary;
   if (entry.item.requestKind !== "summary_interrupted" || summary === undefined || entry.stale) {
     return null;
   }
   return summary.recoveryRunId === undefined
-    ? { label: "Re-summarize", disabled: false }
+    ? { label: "Re-summarize", disabled: requestInFlight }
     : { label: "Re-summarizing…", disabled: true };
 }
 
 /**
  * Schedules a Lead summary of this item's persisted result. Resolves to the reason when
- * the server refuses (for example a stale result); the attention stream then refreshes.
+ * the server refuses (for example a stale result), after refetching the authoritative
+ * projection: a refusal means this card may be out of date.
  */
 export async function dispatchResummarize(
   dispatch: (
@@ -198,6 +200,7 @@ export async function dispatchResummarize(
     command: Extract<OrchestrationCommand, { type: "leadResummarize" }>,
   ) => Promise<CommandReceipt>,
   entry: Pick<ScopedAttentionItem, "environmentId" | "item">,
+  refresh: (environmentId: EnvironmentId) => Promise<void>,
 ): Promise<string | null> {
   const summary = entry.item.interruptedSummary;
   if (summary === undefined) return null;
@@ -209,8 +212,11 @@ export async function dispatchResummarize(
       runId: crypto.randomUUID(),
       results: [{ taskId: entry.item.requestId, childRunId: summary.childRunId }],
     });
-    return receipt.status === "rejected" ? (receipt.error ?? "Re-summarize was rejected.") : null;
+    if (receipt.status !== "rejected") return null;
+    await refresh(entry.environmentId).catch(() => undefined);
+    return receipt.error ?? "Re-summarize was rejected.";
   } catch (error) {
+    await refresh(entry.environmentId).catch(() => undefined);
     return error instanceof Error ? error.message : String(error);
   }
 }

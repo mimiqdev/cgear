@@ -25,7 +25,7 @@ Open **All** in the Topics header to see each environment’s Topics. Worker tot
 
 A peer link can report a pending request even if this client has no direct connection to the execution host. Pair with that host and wait for the Worker to sync before opening the request in Chat. If the host is unavailable, the request stays in **Needs You** with guidance to pair, reconnect or check access. Approval responses require a direct connection to the execution host.
 
-If a Lead turn that was summarizing a Worker result fails, is stopped or is cancelled, **Needs You** keeps a **Summary interrupted** item for that result. Chatting about something else does not clear it. **Re-summarize** (also in the composer’s attention bar) asks the Lead to report the saved result without running the Worker again. Only the results included in a successful re-summarize are cleared.
+If a Lead turn that was summarizing a Worker result fails, is stopped or is cancelled, **Needs You** keeps a **Summary interrupted** item for that result. Chatting about something else does not clear it. **Re-summarize** (also in the composer’s attention bar) asks the Lead to report the saved result without running the Worker again. Only the results included in a successful re-summarize are cleared. A re-summarize turn is never retried or continued automatically (usage limit, restart or goal); request it again. While queued it can only be started or removed.
 
 ### Session permissions
 

@@ -1495,6 +1495,10 @@ export class ClientRegistry {
     return connection.supervisor.dispatchCommand(fullCommand);
   }
 
+  async refreshShell(environmentId: EnvironmentId): Promise<void> {
+    await this.connections.get(environmentId)?.supervisor.refreshShell();
+  }
+
   getModelCatalogStatus(
     environmentId: EnvironmentId,
     instanceId?: ProviderInstanceId,

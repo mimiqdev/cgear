@@ -849,8 +849,6 @@ const RESULT_RECOVERY_ALLOWED_TOOLS: &[&str] = &[
     "cgear_topic_get",
     "cgear_topic_memory_list",
     "cgear_topic_memory_get",
-    "cgear_topic_memory_upsert",
-    "cgear_topic_memory_supersede",
     "cgear_topic_thread_read",
     "cgear_submit_output",
 ];

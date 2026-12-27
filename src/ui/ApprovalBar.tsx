@@ -595,6 +595,7 @@ export function ApprovalBar(props: ApprovalBarProps) {
     const message = await dispatchResummarize(
       (environmentId, command) => props.registry.dispatchCommand(environmentId, command),
       focused,
+      (environmentId) => props.registry.refreshShell(environmentId),
     );
     resummarizeError.set(message === null ? null : { key: focused.key, message });
     resummarizingFromBar.set(false);

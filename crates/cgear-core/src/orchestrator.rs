@@ -2642,6 +2642,17 @@ impl Orchestrator {
                     error: "Restart requires explicit user action for this thread.".to_owned(),
                 });
             }
+            if let Some(run_id) = ProjectionStore::get_restart_recovery_state(tx, &thread_id)?
+                .and_then(|state| state.interrupted_run_id)
+                && result_reports::is_result_recovery_run(tx, &thread_id, &run_id)?
+            {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type: "runRestartContinue".to_owned(),
+                    error: "An interrupted re-summarize turn must be requested again.".to_owned(),
+                });
+            }
             let has_active = thread.active_run_id.is_some()
                 && matches!(
                     thread.status,
@@ -4254,6 +4265,7 @@ impl Orchestrator {
                             goal.status = ThreadGoalStatus::Cancelled;
                             goal.updated_at = completed_at.clone();
                         } else if !topic_automation_paused
+                            && !result_reports::is_result_recovery_run(tx, &thread_id, &run_id)?
                             && !ProjectionStore::expects_delegated_wake(tx, &thread_id)?
                         {
                             // Waiting for a child neither consumes the goal budget nor
@@ -6366,17 +6378,18 @@ fn plan_command(
                 command_type: "leadResummarize".to_owned(),
                 error,
             };
-            let mut seen = std::collections::HashSet::new();
-            let results: Vec<_> = results
-                .into_iter()
-                .filter(|r| seen.insert(r.task_id.clone()))
-                .collect();
-            if results.is_empty() || results.len() > MAX_RESUMMARIZE_RESULTS {
+            let distinct = results
+                .iter()
+                .map(|r| (&r.task_id, &r.child_run_id))
+                .collect::<std::collections::HashSet<_>>()
+                .len();
+            if distinct == 0 || distinct > MAX_RESUMMARIZE_RESULTS {
                 return Ok(reject(format!(
                     "re-summarize takes between 1 and {MAX_RESUMMARIZE_RESULTS} results"
                 )));
             }
             let unreported = result_reports::list_unreported(tx)?;
+            let mut seen = std::collections::HashSet::new();
             let mut pending = Vec::new();
             for result in results {
                 let Some(found) = unreported.iter().find(|u| {
@@ -6390,7 +6403,7 @@ fn plan_command(
                     )));
                 };
                 // Another click or client already scheduled this one.
-                if found.recovery_run_id.is_none() {
+                if found.recovery_run_id.is_none() && seen.insert(result.task_id.clone()) {
                     pending.push(result);
                 }
             }
@@ -8246,6 +8259,16 @@ fn build_command(
                         notifications: Vec::new(),
                     }));
                 }
+            }
+
+            // A reused id would overwrite that run and inherit the results it owes.
+            if ProjectionStore::get_run(tx, &run_id)?.is_some() {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: thread_id.to_string(),
+                    command_type,
+                    error: format!("run {run_id} already exists"),
+                });
             }
 
             let mut has_active = thread.active_run_id.is_some()

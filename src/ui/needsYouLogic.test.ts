@@ -154,6 +154,12 @@ describe("needsYouLogic", () => {
     expect(resummarizeAction({ ...entry, stale: true })).toBeNull();
 
     const sent: unknown[] = [];
+    expect(resummarizeAction(entry, true)).toEqual({ label: "Re-summarize", disabled: true });
+
+    const refreshed: string[] = [];
+    const refresh = async (environmentId: string) => {
+      refreshed.push(environmentId);
+    };
     const refused = await dispatchResummarize(async (environmentId, command) => {
       sent.push([environmentId, command.threadId, command.results]);
       return {
@@ -166,9 +172,38 @@ describe("needsYouLogic", () => {
         status: "rejected",
         error: "stale result",
       };
-    }, entry);
+    }, entry, refresh);
     expect(refused).toBe("stale result");
+    expect(refreshed).toEqual(["env_1"]);
     expect(sent).toEqual([["env_1", "th_lead", [{ taskId: "task_1", childRunId: "run_child" }]]]);
+
+    // A transport failure refreshes too, and a failing refresh keeps the original reason.
+    const failed = await dispatchResummarize(
+      async () => {
+        throw new Error("offline");
+      },
+      entry,
+      async () => {
+        throw new Error("also offline");
+      },
+    );
+    expect(failed).toBe("offline");
+
+    const accepted = await dispatchResummarize(
+      async (_environmentId, command) => ({
+        commandId: command.commandId,
+        aggregateKind: "thread",
+        aggregateId: command.threadId,
+        commandType: command.type,
+        acceptedAt: "2026-12-27T00:00:00Z",
+        resultSequence: 2,
+        status: "accepted",
+      }),
+      entry,
+      refresh,
+    );
+    expect(accepted).toBe(null);
+    expect(refreshed).toEqual(["env_1"]);
 
     entry.item.interruptedSummary = { childRunId: "run_child", recoveryRunId: "run_recovery" };
     expect(resummarizeAction(entry)).toEqual({ label: "Re-summarizing…", disabled: true });
