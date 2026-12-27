@@ -62,6 +62,7 @@ import {
 import { HostPressureIndicator } from "./HostPressureIndicator";
 import { resolveChevronRotateDeg } from "./iconMotion";
 import { CGearMark, UiIcon, UiIconButton } from "./icons";
+import { ThreadActivityIndicator } from "./ThreadActivityIndicator";
 import {
   describeError,
   dispatchChecked,
@@ -5263,21 +5264,16 @@ function ThreadRow(props: ThreadRowProps) {
               "opacity-100": !showQuickActions() || inSelectionMode(),
             }}
           >
-            <If when={statusBadge()}>
-              {(badge) => (
-                <View class="shrink-0 flex-row items-center gap-1">
-                  <If when={thread().status === "running"}>
-                    <UiIcon
-                      name="sparkles"
-                      motion="breathe"
-                      class="size-2.5 shrink-0 tint-sky-500"
-                    />
-                  </If>
-                  <Text class={`shrink-0 text-xs font-medium tabular-nums ${badge().className}`}>
-                    {badge().label}
-                  </Text>
-                </View>
-              )}
+            <If when={thread().status === "running"}>
+              <ThreadActivityIndicator
+                threadId={thread().id}
+                activity={thread().activeActivity}
+              />
+            </If>
+            <If when={thread().status !== "running" && statusBadge() !== null}>
+              <Text class={`shrink-0 text-xs font-medium tabular-nums ${statusBadge()!.className}`}>
+                {statusBadge()!.label}
+              </Text>
             </If>
             <If when={statusBadge() === null}>
               <Text class="shrink-0 text-xs tabular-nums text-muted-foreground/70">

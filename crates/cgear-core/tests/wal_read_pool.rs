@@ -79,6 +79,7 @@ fn seed_thread(orch: &Orchestrator, project_id: &str, thread_id: &str, run_id: &
                                 interaction_mode: InteractionMode::Default,
                                 lineage: ThreadLineage::root(tid.clone()),
                                 status: ThreadStatus::Idle,
+                                active_activity: None,
                                 active_run_id: None,
                                 latest_run_id: Some(rid.clone()),
                                 active_provider_thread_id: None,

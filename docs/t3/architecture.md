@@ -92,6 +92,8 @@
 
 2026-12-24 A24 在当前 schema.sql 增加 delegated_completion_delivery，任务删除时级联清理。启动时建表，doctor 检查表是否存在。适配器接受结果后，任务投递事件与出箱成功同事务提交。
 
+2026-12-27 #127 侧栏普通会话行活动摘要不新增数据库列：`ThreadShell` 携带可选 `activeActivity`（`ThreadActivityKind` 枚举，含 `terminal`/`python`/`cargo`/`git`/`node`/`read`/`edit`/`search`/`web`/`mcp`/`thinking`/`tool`，不含原始命令、参数或路径），由 `cgear-core/src/activity.rs` 的轻量静态引号感知分类器从 `turn_items` 的活跃 `tool_call`（解包最多 3 层 `bash`/`sh`/`zsh -c/-lc` 与长复合命令，忽略准备步骤，优先首个可识别主工具链，映射 `fileChange` -> `edit`）或无活跃工具时的流式 `reasoning` 即时推导，仅针对 `status == running` 的会话在 `ProjectionStore` 水合，并随 `ShellStreamMessage::ThreadUpserted` / `Snapshot` 推送给所有客户端。`ToolCallUpdated`/`ToolCallCompleted` 仅在活动类型实际变化时额外发出 `ThreadUpdated`；非 `running` 状态在投影与 `shell_message_from_event` 中一律归一化为 `None`。
+
 2026-12-27 #121 在当前 schema.sql 增加 delegated_result_reports（主键 task_id + child_run_id，任务删除时级联清理），记录应汇报该结果的父线程运行，仅在其成功结束后写入 reported_at。新表启动时自动创建；本变更前中断的汇总没有记录，不回填。
 
 2026-12-23 命令输出走 subscribeCommandOutput / unsubscribeCommandOutput，按 threadId 与 itemId 隔离。commandOutput 携带 seq、kind、text、truncated、running。使用 64 KiB 尾部，截断与结束时整段替换。NSH 仅在展开时订阅。计划保存的首次文件写入使用 createOnly，目标已存在时返回冲突。确认覆盖改用 ifRevisions，仅传已预览版本。

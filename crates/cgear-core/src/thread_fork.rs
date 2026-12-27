@@ -344,6 +344,7 @@ pub fn plan_thread_fork(input: ThreadForkPlanInput<'_>) -> Result<ThreadForkPlan
         forked_from_thread_id: Some(source.id.clone()),
         forked_from_run_id: forked_from_run_id.clone(),
         status: ThreadStatus::Idle,
+        active_activity: None,
         active_run_id: None,
         latest_run_id,
         // Fork always starts with a clean provider session.

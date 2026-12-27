@@ -361,6 +361,7 @@ async fn get_host_resources_enforces_auth_and_returns_camel_case_payload() {
                     forked_from_thread_id: None,
                     forked_from_run_id: None,
                     status: ThreadStatus::Running,
+                    active_activity: None,
                     active_run_id: Some(RunId::new("run-active-1")),
                     latest_run_id: Some(RunId::new("run-active-1")),
                     active_provider_thread_id: None,

@@ -184,6 +184,7 @@ fn seed_project_and_thread(
                 forked_from_thread_id: None,
                 forked_from_run_id: None,
                 status: ThreadStatus::Idle,
+                active_activity: None,
                 active_run_id: None,
                 latest_run_id: None,
                 active_provider_thread_id: None,

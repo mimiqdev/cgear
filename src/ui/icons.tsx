@@ -245,6 +245,31 @@ export const ICONS = {
   minimize2: svgDataUri("<polyline points='4 14 10 14 10 20'/><polyline points='20 10 14 10 14 4'/><line x1='14' x2='21' y1='10' y2='3'/><line x1='3' x2='21' y1='21' y2='14'/>"),
   code: svgDataUri("<polyline points='16 18 22 12 16 6'/><polyline points='8 6 2 12 8 18'/>"),
   workflow: svgDataUri("<rect width='8' height='8' x='3' y='3' rx='2'/><path d='M7 11v4a2 2 0 0 0 2 2h4'/><rect width='8' height='8' x='13' y='13' rx='2'/>"),
+  globe: svgDataUri(
+    "<circle cx='12' cy='12' r='10'/><path d='M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20'/><path d='M2 12h20'/>",
+  ),
+  plug: svgDataUri(
+    "<path d='M12 22v-5'/><path d='M9 8V2'/><path d='M15 8V2'/><path d='M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z'/>",
+  ),
+  python: rawSvgDataUri(
+    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='black' fill-rule='evenodd'>" +
+      "<path d='M11.9 2C6.8 2 7.1 4.2 7.1 4.2V6.5H12V7.2H5.2C5.2 7.2 2 6.8 2 11.9C2 17 4.8 16.8 4.8 16.8H6.5V14.4C6.5 14.4 6.4 11.6 9.3 11.6H14C14 11.6 16.6 11.7 16.6 9V4.8C16.6 4.8 17 2 11.9 2ZM9.2 3.55A0.95 0.95 0 1 1 9.2 5.45A0.95 0.95 0 1 1 9.2 3.55Z'/>" +
+      "<path d='M12.1 22C17.2 22 16.9 19.8 16.9 19.8V17.5H12V16.8H18.8C18.8 16.8 22 17.2 22 12.1C22 7 19.2 7.2 19.2 7.2H17.5V9.6C17.5 9.6 17.6 12.4 14.7 12.4H10C10 12.4 7.4 12.3 7.4 15V19.2C7.4 19.2 7 22 12.1 22ZM14.8 20.45A0.95 0.95 0 1 1 14.8 18.55A0.95 0.95 0 1 1 14.8 20.45Z'/>" +
+    "</svg>",
+  ),
+  cargo: rawSvgDataUri(
+    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'>" +
+      "<path d='M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z'/>" +
+      "<path d='m3.3 7 8.7 5 8.7-5'/>" +
+      "<path d='M12 22V12'/>" +
+    "</svg>",
+  ),
+  node: rawSvgDataUri(
+    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.0' stroke-linecap='round' stroke-linejoin='round'>" +
+      "<path d='M12 2.5 20.2 7.25v9.5L12 21.5l-8.2-4.75v-9.5Z'/>" +
+      "<path d='M9 15.2V8.8l6 6.4V8.8'/>" +
+    "</svg>",
+  ),
 } as const;
 
 export type IconName = keyof typeof ICONS;

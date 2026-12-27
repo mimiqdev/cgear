@@ -769,6 +769,7 @@ impl ProjectionStore {
         }
         Self::hydrate_thread_issues(conn, &mut out)?;
         Self::hydrate_thread_pull_requests(conn, &mut out)?;
+        Self::hydrate_thread_activities(conn, &mut out)?;
         Ok(out)
     }
 
@@ -812,6 +813,13 @@ impl ProjectionStore {
         };
         shell.issues = Self::list_thread_issues(conn, &shell.id)?;
         shell.pull_requests = Self::list_thread_pull_requests(conn, &shell.id, None)?;
+        shell.active_activity = crate::activity::derive_thread_active_activity(
+            conn,
+            &shell.id,
+            shell.status,
+            shell.active_run_id.as_ref(),
+            None,
+        )?;
         Ok(Some(shell))
     }
 
@@ -839,6 +847,7 @@ impl ProjectionStore {
         }
         Self::hydrate_thread_issues(conn, &mut out)?;
         Self::hydrate_thread_pull_requests(conn, &mut out)?;
+        Self::hydrate_thread_activities(conn, &mut out)?;
         Ok(out)
     }
 
@@ -3931,6 +3940,19 @@ impl ProjectionStore {
         Ok(())
     }
 
+    fn hydrate_thread_activities(conn: &Connection, threads: &mut [ThreadShell]) -> Result<()> {
+        for thread in threads {
+            thread.active_activity = crate::activity::derive_thread_active_activity(
+                conn,
+                &thread.id,
+                thread.status,
+                thread.active_run_id.as_ref(),
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Lists `(host, repository, number, InboxLinkedThread)` across all unarchived threads
     /// with linked pull requests (excluding dismissed stack links).
     pub fn list_all_thread_pull_request_links(
@@ -4699,6 +4721,7 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadShell> {
         forked_from_thread_id,
         forked_from_run_id,
         status,
+        active_activity: None,
         active_run_id: active_run_id.map(RunId::new),
         latest_run_id: latest_run_id.map(RunId::new),
         active_provider_thread_id: row.get(15)?,
@@ -5355,10 +5378,11 @@ pub fn shell_message_from_event(stored: &StoredEvent) -> Option<cgear_contracts:
         }
         OrchestrationEvent::ThreadCreated { thread }
         | OrchestrationEvent::ThreadUpdated { thread } => {
-            Some(cgear_contracts::ShellStreamMessage::ThreadUpserted {
-                seq,
-                thread: thread.clone(),
-            })
+            let mut thread = thread.clone();
+            if thread.status != ThreadStatus::Running {
+                thread.active_activity = None;
+            }
+            Some(cgear_contracts::ShellStreamMessage::ThreadUpserted { seq, thread })
         }
         OrchestrationEvent::ThreadDeleted { thread_id } => {
             Some(cgear_contracts::ShellStreamMessage::ThreadRemoved {
@@ -5837,6 +5861,7 @@ mod tests {
                     forked_from_thread_id: None,
                     forked_from_run_id: None,
                     status: ThreadStatus::Idle,
+                    active_activity: None,
                     active_run_id: None,
                     latest_run_id: None,
                     active_provider_thread_id: None,

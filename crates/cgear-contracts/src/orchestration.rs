@@ -80,6 +80,23 @@ pub struct ChatAttachment {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ThreadActivityKind {
+    Terminal,
+    Python,
+    Cargo,
+    Git,
+    Node,
+    Read,
+    Edit,
+    Search,
+    Web,
+    Mcp,
+    Thinking,
+    Tool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ThreadStatus {
     Idle,
     Running,
@@ -676,6 +693,8 @@ pub struct ThreadShell {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from_run_id: Option<RunId>,
     pub status: ThreadStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_activity: Option<ThreadActivityKind>,
     pub active_run_id: Option<RunId>,
     pub latest_run_id: Option<RunId>,
     pub active_provider_thread_id: Option<String>,
