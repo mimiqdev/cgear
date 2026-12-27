@@ -43,6 +43,7 @@ import {
   Button,
   ButtonGroup,
   Empty,
+  EmptyContent,
   EmptyDescription,
   EmptyHeader,
   EmptyMedia,
@@ -166,12 +167,14 @@ import {
   UiTooltip,
 } from "./primitives";
 import { describeError } from "./logic";
+import { isTopicLeadScratchThread } from "./topicUiLogic";
 
 export interface FilesTabProps {
   registry: ClientRegistry;
   requestedFilePath?: string | null;
   requestedFileLine?: number;
   onFileOpened?: () => void;
+  onOpenTopicOverview?: () => void;
 }
 
 interface OpenFileOptions {
@@ -387,8 +390,24 @@ function isTreeDirectoryId(
 }
 
 export function FilesTab(props: FilesTabProps) {
+  const store = computed(() => props.registry.activeStore());
   const environmentId = computed(() => props.registry.activeEnvironmentId());
   const threadId = computed(() => props.registry.activeThreadId());
+  const isTopicLead = computed(() => {
+    const tid = threadId();
+    const currentStore = store();
+    if (tid === null || currentStore === null) return false;
+    const thread = currentStore.threads().find((entry) => entry.id === tid) ?? null;
+    const project =
+      thread !== null
+        ? (currentStore.projects().find((entry) => entry.id === thread.projectId) ?? null)
+        : null;
+    return isTopicLeadScratchThread({
+      threadId: tid,
+      project,
+      topicByLeadThread: currentStore.getTopicByLeadThreadId(tid),
+    });
+  });
 
   const childrenByDir = signal<Record<string, FileEntry[]>>({});
   const expandedDirs = signal<Record<string, boolean>>({});
@@ -1043,6 +1062,7 @@ export function FilesTab(props: FilesTabProps) {
   };
 
   const loadDirectory = async (env: string, tid: string, dir: string | null) => {
+    if (isTopicLead()) return;
     const key = dir ?? "";
     const epoch = contextEpoch;
     const generation = treeGeneration;
@@ -1184,6 +1204,7 @@ export function FilesTab(props: FilesTabProps) {
   };
 
   const performSearch = async (request: FilesSearchRequest) => {
+    if (isTopicLead()) return;
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null) return;
@@ -1412,6 +1433,7 @@ export function FilesTab(props: FilesTabProps) {
     targetLine: number | null = null,
     options: OpenFileOptions = {},
   ) => {
+    if (isTopicLead()) return;
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null) return;
@@ -2139,7 +2161,8 @@ export function FilesTab(props: FilesTabProps) {
   effect(() => {
     const env = environmentId();
     const tid = threadId();
-    const contextKey = JSON.stringify([env, tid]);
+    const topicLead = isTopicLead();
+    const contextKey = JSON.stringify([env, tid, topicLead]);
     if (contextKey === lastContext) return;
     const focusWasEditor = editorFocused;
     captureCurrentFileState();
@@ -2181,7 +2204,7 @@ export function FilesTab(props: FilesTabProps) {
     hydrationKey = "";
     hydrationPromise = null;
     hasExplicitFileActivity = false;
-    if (env !== null && tid !== null) {
+    if (env !== null && tid !== null && !topicLead) {
       void loadDirectory(env, tid, null);
       const epoch = contextEpoch;
       const hydrate = hydrateContext(env, tid, epoch);
@@ -2204,6 +2227,7 @@ export function FilesTab(props: FilesTabProps) {
       lastRequestedPath = null;
       return;
     }
+    if (isTopicLead()) return;
     const env = environmentId();
     const tid = threadId();
     if (env === null || tid === null) return;
@@ -2415,6 +2439,38 @@ export function FilesTab(props: FilesTabProps) {
   };
 
   return (
+    <If
+      when={!isTopicLead()}
+      else={
+        <View
+          class="h-full min-h-0 flex-1 items-center justify-center bg-background px-6 py-8"
+          testID="files-topic-lead-empty"
+        >
+          <Empty>
+            <EmptyHeader>
+              <EmptyMedia variant="icon" icon="folder" />
+              <EmptyTitle title="No workspace files in Topic Lead" class="text-sm font-medium" />
+              <EmptyDescription
+                description="Topic Lead runs in read-only coordination mode with no local code directory. Open Overview or a Worker thread to browse and edit files."
+                class="text-xs"
+              />
+            </EmptyHeader>
+            <If when={props.onOpenTopicOverview !== undefined}>
+              <EmptyContent>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  label="Open Overview"
+                  onPress={() => props.onOpenTopicOverview?.()}
+                  testID="files-topic-lead-open-overview"
+                  class="h-7 px-3 text-xs"
+                />
+              </EmptyContent>
+            </If>
+          </Empty>
+        </View>
+      }
+    >
     <View class="h-full min-h-0 flex-col">
       <View class="shrink-0 gap-1 border-b border-border/60 px-2 py-1.5">
         <View class="flex-row items-center gap-1">
@@ -4363,5 +4419,6 @@ export function FilesTab(props: FilesTabProps) {
         onCopyText={copyTextToClipboard}
       />
     </View>
+    </If>
   );
 }

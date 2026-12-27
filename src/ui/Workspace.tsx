@@ -2434,6 +2434,7 @@ export function Workspace(props: WorkspaceProps) {
                 onTerminalFocusChange={(focused) => terminalFocused.set(focused)}
                 onCreatePullRequest={requestCreatePullRequest}
                 onOpenFile={openFileInInspector}
+                onOpenTopicOverview={() => topicViewMode.set("overview")}
                 onAttachTerminalContext={attachTerminalContext}
                 storage={storage}
                 closedViews={closedViews}
@@ -2586,6 +2587,7 @@ export function Workspace(props: WorkspaceProps) {
               onTerminalFocusChange={(focused) => terminalFocused.set(focused)}
               onCreatePullRequest={requestCreatePullRequest}
               onOpenFile={openFileInInspector}
+              onOpenTopicOverview={() => topicViewMode.set("overview")}
               onAttachTerminalContext={attachTerminalContext}
               storage={storage}
               closedViews={closedViews}
