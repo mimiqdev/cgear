@@ -3385,11 +3385,19 @@ impl Orchestrator {
                 true
             };
 
+            let waits_for_human = match parent_thread.active_run_id {
+                Some(ref active_run_id) => ProjectionStore::get_run(tx, active_run_id)?
+                    .map(|run| result_waits_for_human(tx, &run, &task))
+                    .transpose()?
+                    .unwrap_or(false),
+                None => false,
+            };
             let can_steer = !parent_thread.queue_held
                 && parent_thread.status == ThreadStatus::Running
                 && steerable_session.as_ref().is_some()
                 && parent_thread.active_run_id.as_ref().is_some()
-                && active_run_allows_steer;
+                && active_run_allows_steer
+                && !waits_for_human;
             let observer_run_id = if let Some((run_id, item)) =
                 merge_waiting_completion(tx, &parent_thread, &batch_tasks)?
             {
@@ -3478,7 +3486,22 @@ impl Orchestrator {
                 }
                 let effective_mode = narrow_runtime_mode(ceiling, parent_thread.runtime_mode);
                 let ordinal = ProjectionStore::next_run_ordinal(tx, parent_thread_id)?;
-                let start_immediately = !has_active && !parent_thread.queue_held;
+                let mut start_immediately = !has_active && !parent_thread.queue_held;
+                let mut promoted_run_id = None;
+                if start_immediately
+                    && promote_pending_human_run(
+                        tx,
+                        &mut parent_thread,
+                        max_mode,
+                        session_active.as_deref(),
+                        &now,
+                        &mut events,
+                        &mut effects,
+                    )?
+                {
+                    start_immediately = false;
+                    promoted_run_id = parent_thread.active_run_id.clone();
+                }
                 if start_immediately
                     && let Some(ref topic) = topic_for_parent
                     && !try_consume_topic_auto_turn_budget(tx, topic, &now, &mut events)?
@@ -3544,7 +3567,8 @@ impl Orchestrator {
                         },
                     ));
                 }
-                parent_thread.latest_run_id = Some(wake_run_id.clone());
+                parent_thread.latest_run_id =
+                    promoted_run_id.or_else(|| Some(wake_run_id.clone()));
                 parent_thread.latest_message_preview = Some(preview_text(&text));
                 parent_thread.item_count = parent_thread.item_count.saturating_add(1);
                 parent_thread.updated_at = now.clone();
@@ -8567,6 +8591,26 @@ fn build_command(
                 && topic_for_send.as_ref().is_some_and(|t| t.automation_paused);
             let mut should_start_now =
                 !has_active && !(delegated_return && thread.queue_held) && !paused_auto_send;
+            // Background input never overtakes a human message left on an idle thread.
+            let mut promoted_human = false;
+            if should_start_now
+                && created_by != Actor::User
+                && queue_if_running
+                && !restart_active
+                && !thread.queue_held
+                && promote_pending_human_run(
+                    tx,
+                    &mut thread,
+                    max_mode,
+                    session_active_check,
+                    &now,
+                    &mut events,
+                    &mut effects,
+                )?
+            {
+                should_start_now = false;
+                promoted_human = true;
+            }
             if should_start_now
                 && created_by == Actor::Agent
                 && let Some(ref topic) = topic_for_send
@@ -8604,7 +8648,9 @@ fn build_command(
             }
             // Queued messages keep their own selection snapshot and must not overwrite the
             // thread's active selection before the queued run actually starts.
-            thread.latest_run_id = Some(run_id);
+            if !promoted_human {
+                thread.latest_run_id = Some(run_id);
+            }
             thread.latest_message_preview = Some(preview_text(&text));
             thread.item_count = thread.item_count.saturating_add(1);
             thread.limit_recovery = None;
@@ -13072,17 +13118,25 @@ fn find_next_queued_run_filtered(
     thread_id: &ThreadId,
     user_only: bool,
 ) -> Result<Option<RunRecord>> {
-    // Only the head of each lane competes by request time. A manual reorder
-    // therefore changes the message lane without dragging automatic work along.
+    // Human input (lane 0) beats every automatic lane, keeping its manual order.
+    // A message the user explicitly ordered ahead of their own stays with it.
+    // The other lanes compete by the request time of their heads.
     let id: Option<String> = tx.query_row(
         "WITH queued AS (
             SELECT r.id, r.requested_at, r.ordinal, COALESCE(r.queue_order, r.ordinal) AS position,
-                   CASE (SELECT json_extract(i.payload_json, '$.notification.kind')
-                         FROM turn_items i WHERE i.run_id = r.id AND i.thread_id = r.thread_id
-                         AND i.item_type = 'user_message' ORDER BY i.ordinal LIMIT 1)
-                     WHEN 'delegated_task' THEN 0
-                     WHEN 'delegated_question' THEN 1
-                     ELSE 2 END AS lane
+                   CASE WHEN r.created_by = 'user'
+                          OR (r.creation_source != 'server' AND r.queue_order < (
+                              SELECT h.queue_order FROM runs h
+                              WHERE h.thread_id = ?1 AND h.status = 'queued' AND h.created_by = 'user'
+                              ORDER BY COALESCE(h.queue_order, h.ordinal), h.ordinal LIMIT 1))
+                        THEN 0
+                        ELSE CASE (SELECT json_extract(i.payload_json, '$.notification.kind')
+                                   FROM turn_items i WHERE i.run_id = r.id AND i.thread_id = r.thread_id
+                                   AND i.item_type = 'user_message' ORDER BY i.ordinal LIMIT 1)
+                            WHEN 'delegated_task' THEN 1
+                            WHEN 'delegated_question' THEN 2
+                            ELSE 3 END
+                   END AS lane
             FROM runs r
             WHERE r.thread_id = ?1
               AND r.status = 'queued'
@@ -13092,7 +13146,7 @@ fn find_next_queued_run_filtered(
                    ROW_NUMBER() OVER (PARTITION BY lane ORDER BY position, ordinal) AS pos
             FROM queued
          )
-         SELECT id FROM ranked WHERE pos = 1 ORDER BY requested_at, lane LIMIT 1",
+         SELECT id FROM ranked WHERE pos = 1 ORDER BY lane != 0, requested_at, lane LIMIT 1",
         params![thread_id.as_str(), if user_only { 1_i64 } else { 0_i64 }],
         |row| row.get(0),
     ).optional()?;
@@ -13100,6 +13154,85 @@ fn find_next_queued_run_filtered(
         Some(id) => ProjectionStore::get_run(tx, &RunId::new(id)),
         None => Ok(None),
     }
+}
+
+/// Whether a person's input is part of this run, as its prompt or a steer.
+fn run_has_human_input(tx: &Transaction<'_>, run: &RunRecord) -> Result<bool> {
+    if run.created_by == Actor::User {
+        return Ok(true);
+    }
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turn_items WHERE thread_id = ?1 AND run_id = ?2
+            AND item_type = 'user_message' AND json_extract(payload_json, '$.createdBy') = 'user')",
+        params![run.thread_id.as_str(), run.id.as_str()],
+        |row| row.get(0),
+    )?)
+}
+
+/// Whether a delegated result must wait instead of being steered into `active`.
+/// A turn serving a person only takes results it delegated itself; an automatic
+/// turn stops absorbing results once a person's message is queued.
+fn result_waits_for_human(
+    tx: &Transaction<'_>,
+    active: &RunRecord,
+    task: &DelegatedTaskRecord,
+) -> Result<bool> {
+    if run_has_human_input(tx, active)? {
+        return Ok(task.parent_run_id != active.id);
+    }
+    Ok(find_next_queued_run_filtered(tx, &active.thread_id, true)?.is_some())
+}
+
+/// A failed turn can leave human input queued on an idle, unheld thread. When
+/// automatic input would start there, start the human message instead and let the
+/// caller queue the automatic run behind it.
+fn promote_pending_human_run(
+    tx: &Transaction<'_>,
+    thread: &mut ThreadShell,
+    max_mode: RuntimeMode,
+    session_active: Option<&SessionActiveCheck>,
+    now: &IsoDateTime,
+    events: &mut Vec<PendingEvent>,
+    effects: &mut Vec<PendingEffect>,
+) -> Result<bool> {
+    if find_next_queued_run_filtered(tx, &thread.id, true)?.is_none() {
+        return Ok(false);
+    }
+    let Some(mut run) = find_next_queued_run(tx, &thread.id)? else {
+        return Ok(false);
+    };
+    if validate_topic_queued_run_start(tx, thread, &run, max_mode, None, session_active)?.is_some() {
+        return Ok(false);
+    }
+    let Some(prompt) = latest_user_prompt_for_run(tx, &thread.id, &run.id)? else {
+        return Ok(false);
+    };
+    if let Some(topic) = ProjectionStore::get_topic_by_lead_thread_id(tx, &thread.id)? {
+        set_topic_auto_turns_used(tx, &topic.id, 0, now)?;
+    }
+    let selection = queued_run_model_selection(thread, &run);
+    let mode = effective_queued_runtime_mode(tx, thread, &run, max_mode)?;
+    run.provider_instance_id = selection.instance_id.clone();
+    run.model_selection = selection.clone();
+    run.runtime_mode = mode;
+    run.queue_order = None;
+    thread.status = ThreadStatus::Running;
+    thread.active_run_id = Some(run.id.clone());
+    thread.latest_run_id = Some(run.id.clone());
+    thread.provider_instance_id = selection.instance_id.clone();
+    thread.model_selection = selection;
+    thread.runtime_mode = mode;
+    thread.last_error = None;
+    effects.push(PendingEffect::new(
+        thread.id.clone(),
+        OutboxEffect::StartTurn {
+            thread_id: thread.id.clone(),
+            run_id: run.id.clone(),
+            prompt,
+        },
+    ));
+    events.push(thread_event(&thread.id, OrchestrationEvent::RunUpdated { run }));
+    Ok(true)
 }
 
 fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> String {

@@ -49,6 +49,10 @@ Preview remembers the selected device, custom dimensions and aspect lock on this
 
 The right-panel **Terminal** tab uses NSH's native `Terminal` component backed by `PtyManager`, supporting interactive input, resize syncing, and terminal titles.
 
+### Message and background result order
+
+Your queued messages start before queued Worker results, Worker questions, scheduled tasks and other automatic messages, in the order you arranged them. A turn that is already running is not interrupted; use **Steer** to change it now. While a turn is handling your input, only results from Workers it started are added to it. Other results wait and are summarized afterwards. Approval requests still appear immediately.
+
 ### Attachment delivery and peer removal
 
 Edit a queued message and choose Undo to restore its previous text while it remains queued. Quote an assistant response to add a comment or jump back to the original before sending. The sent text includes the quote and comment as Markdown. With automatic titles enabled, the first prompt or attachment can replace a placeholder title. Renaming the thread keeps your chosen title.
