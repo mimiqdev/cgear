@@ -240,6 +240,7 @@ enforcement        : 'enforced' | 'advisory' | 'unsupported'
    * **人类回合固化**：每次由人类发起的 Lead Run，在 HTTP/命令入口计算并持久化 `delegation_grant = min(Host, PairedSession, PeerLink, topic.worker_runtime_ceiling)`（记录 `grantedBySessionId`）至 `runs.delegation_grant_json`（不在 `topics` 上存「最近一次全局授权」）。
    * **自动唤醒沿原始任务继承**：Worker 完成触发自动唤醒 Lead 时（[orchestrator.rs:3805](../crates/cgear-core/src/orchestrator.rs#L3805) 已保留原始 `parent_run_id`），新 Lead Run **沿触发任务的原始 `parent_run_id` 继承授权**，并与当前 Host 上限、当前 `topic.worker_runtime_ceiling` 以及 `grantedBySessionId` 的实时吊销状态取交集（原会话已吊销则禁止新派发）。
    * **跨授权合并与 Steer 不得提权**：多个已完成任务合并唤醒时，若来自不同权限上限的 `parent_run_id`，新 Lead Run 的有效授权取**所有合并任务授权的交集**（或按授权分组投递）；向运行中的 Lead Steer 通知同样不得放大权限，提权必须由高权限人工回合显式触发。
+   * **人工输入优先（2026-12-27，#124）**：排队的人工消息先于自动唤醒启动；含人工输入的 Lead 回合只接收它自己派发任务的结果，其他结果排队合并。完整规则与回放数据见 [orchestration.md](t3/orchestration.md#人工输入优先2026-12-27124)。
    * **覆盖全部 Worker 路径**：Worker 创建（[orchestrator.rs:9549](../crates/cgear-core/src/orchestrator.rs#L9549)）、续派（复用 Worker 线程的新 `DelegatedTask`）、排队恢复（[orchestrator.rs:10515](../crates/cgear-core/src/orchestrator.rs#L10515)）均以该 `delegation_grant` 为上限，并实时校验目标 Project 仍绑定在当前 Topic 中。
    * **从 Phase 1 即启用 Lead 门控**，人类审批守卫与首次开放委派（Phase 2）同步交付。
 3. **统一 MCP 服务端白名单（[mcp.rs:1375](../crates/cgear-server/src/mcp.rs#L1375)）**：同时覆盖直接工具调用与 `tool_call` 代理调用：

@@ -985,8 +985,15 @@ async fn settled_only_delivers_late_result_during_a_different_parent_run() {
     })
     .await;
     let task = orch.get_delegated_task(&child.task_id).unwrap().unwrap();
-    assert_eq!(task.observed_by_parent_run_id, Some(later));
     assert_eq!(task.work_state, DelegatedTaskWorkState::Completed);
+    // The follow-up is a human request that did not delegate this task, so the
+    // result waits in a queued wake and starts once that turn settles.
+    let wake = task.observed_by_parent_run_id.expect("wake run");
+    assert_ne!(wake, later);
+    let active = |id: &ThreadId| orch.get_thread_detail(id).unwrap().unwrap().thread.active_run_id;
+    assert_eq!(active(&parent), Some(later.clone()));
+    settle_run(&orch, &parent, &later, None).await;
+    assert_eq!(active(&parent), Some(wake));
     worker.shutdown().await;
 }
 
