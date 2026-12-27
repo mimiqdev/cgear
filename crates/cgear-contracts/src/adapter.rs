@@ -24,6 +24,8 @@ use crate::orchestration::TokenUsage;
 #[serde(rename_all = "kebab-case")]
 pub enum LeadGatingPolicy {
     CoordinatorReadOnly,
+    /// Strictly disables all native tools, extensions, and MCP servers for ephemeral inference.
+    ToolFreeInference,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -352,6 +354,12 @@ pub trait ProviderAdapter: Send + Sync {
     ) -> Result<(), ProviderAdapterError>;
 
     fn supports_checkpoint_rewind(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` only when the adapter enforces real tool-free execution (no native tools,
+    /// extensions, or MCP servers) for `LeadGatingPolicy::ToolFreeInference`.
+    fn supports_tool_free_mode(&self) -> bool {
         false
     }
 

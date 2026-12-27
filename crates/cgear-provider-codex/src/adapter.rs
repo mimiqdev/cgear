@@ -1046,6 +1046,11 @@ impl ProviderAdapter for CodexProviderAdapter {
         input: ProviderOpenSessionInput,
         events: mpsc::UnboundedSender<ProviderEvent>,
     ) -> Result<ProviderOpenSessionOutput, ProviderAdapterError> {
+        if input.runtime_policy.lead_gating == Some(LeadGatingPolicy::ToolFreeInference) {
+            return Err(ProviderAdapterError::SessionOpenFailed(
+                "Codex adapter does not support guaranteed tool-free inference mode".to_owned(),
+            ));
+        }
         let is_lead = input.runtime_policy.lead_gating == Some(LeadGatingPolicy::CoordinatorReadOnly);
         let isolate_mcp = is_lead || input.runtime_policy.isolate_external_mcp;
         let mut merged_env = self.config.env.clone();
@@ -1283,6 +1288,13 @@ impl ProviderAdapter for CodexProviderAdapter {
             (st.native_thread_id.clone(), st.lead_gating)
         };
 
+        if session_lead_gating == Some(LeadGatingPolicy::ToolFreeInference)
+            || input.runtime_policy.lead_gating == Some(LeadGatingPolicy::ToolFreeInference)
+        {
+            return Err(ProviderAdapterError::TurnStartFailed(
+                "Codex adapter does not support guaranteed tool-free inference mode".to_owned(),
+            ));
+        }
         let is_lead = session_lead_gating == Some(LeadGatingPolicy::CoordinatorReadOnly)
             || input.runtime_policy.lead_gating == Some(LeadGatingPolicy::CoordinatorReadOnly);
         let (approval_policy, sandbox_policy) = if is_lead {

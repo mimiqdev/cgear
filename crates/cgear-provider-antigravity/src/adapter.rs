@@ -1506,6 +1506,11 @@ impl ProviderAdapter for AntigravityProviderAdapter {
         input: ProviderOpenSessionInput,
         events: mpsc::UnboundedSender<ProviderEvent>,
     ) -> Result<ProviderOpenSessionOutput, ProviderAdapterError> {
+        if input.runtime_policy.lead_gating == Some(LeadGatingPolicy::ToolFreeInference) {
+            return Err(ProviderAdapterError::SessionOpenFailed(
+                "Antigravity adapter does not support guaranteed tool-free inference mode".to_owned(),
+            ));
+        }
         let is_lead = input.runtime_policy.lead_gating == Some(LeadGatingPolicy::CoordinatorReadOnly);
         let merged_env = self.merged_env(&input.runtime_policy.env);
         let cwd_str = input

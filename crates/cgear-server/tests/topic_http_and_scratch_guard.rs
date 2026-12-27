@@ -126,7 +126,7 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
             topic_id: topic_id.clone(),
             slug: "http-topic".to_owned(),
             title: "HTTP Topic".to_owned(),
-            brief_md: "Brief body".to_owned(),
+            brief_md: "Coordinate the HTTP security guards and direct-access boundaries across bound repositories.".to_owned(),
             lead_thread_id: lead_thread_id.clone(),
             scratch_project_id: scratch_project_id.clone(),
             provider_instance_id: ProviderInstanceId::new("pi"),
@@ -256,7 +256,8 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].snapshot.slug, "api-style");
 
-    // 5b. POST /api/topics/{id}/starter-suggestions returns graceful fallback when no fast provider is ready.
+    // 5b. POST /api/topics/{id}/starter-suggestions with a non-trivial Brief exercises the
+    //     unavailable-provider fallback path and returns 200 OK with generic starters.
     let resp = app
         .clone()
         .oneshot(
@@ -281,6 +282,10 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
         cgear_contracts::TopicStarterSuggestionsSource::Fallback
     );
     assert_eq!(starters.suggestions.len(), 3);
+    assert_eq!(
+        starters.suggestions[1],
+        "Inspect bound repositories and map key files"
+    );
 
     // 6. MCP cgear_project_read on scratch_project_id:
     //    - Allowed for owning Topic's Lead thread

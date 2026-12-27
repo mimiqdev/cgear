@@ -255,20 +255,28 @@ export function selectLeadProviderAndModel(
   }
 
   const findEligibleCandidate = (
-    candidate: { instanceId: ProviderInstanceId; model: string } | null | undefined,
+    candidate:
+      | { instanceId: ProviderInstanceId; model: string; options?: ModelSelection["options"] }
+      | null
+      | undefined,
   ): LeadProviderSelectionResult | null => {
     if (!candidate) return null;
     const provider = eligible.find((p) => p.instanceId === candidate.instanceId);
     if (!provider) return null;
-    const models = modelsForLeadProvider(provider, modelsByProvider);
-    if (!models.some((m) => m.id === candidate.model)) return null;
+    const modelInfo = modelsForLeadProvider(provider, modelsByProvider).find(
+      (m) => m.id === candidate.model,
+    );
+    if (!modelInfo) return null;
+    const compatibleOptions = (candidate.options ?? []).filter((opt) =>
+      modelInfo.options?.some((spec) => spec.id === opt.id),
+    );
     return {
       ok: true,
       providerInstanceId: provider.instanceId,
       modelSelection: {
         instanceId: provider.instanceId,
         model: candidate.model,
-        options: [],
+        options: compatibleOptions,
       },
     };
   };

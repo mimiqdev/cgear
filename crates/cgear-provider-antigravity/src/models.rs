@@ -121,6 +121,14 @@ pub fn antigravity_permission_disposition(
         .or_else(|| json_str(tool_call, "kind"))
         .unwrap_or("other");
 
+    if lead_gating == Some(LeadGatingPolicy::ToolFreeInference) {
+        return if kind == "think" {
+            PermissionDisposition::Allow
+        } else {
+            PermissionDisposition::Deny
+        };
+    }
+
     if matches!(kind, "read" | "search" | "think") {
         return PermissionDisposition::Allow;
     }
@@ -572,5 +580,32 @@ pub fn user_input_response_for_answers(
         json!({ "outcome": { "outcome": "selected", "optionId": matching[0] } })
     } else {
         json!({ "outcome": { "outcome": "cancelled" } })
+    }
+}
+
+#[cfg(test)]
+mod tool_free_tests {
+    use super::*;
+
+    #[test]
+    fn tool_free_inference_denies_all_tools_except_think() {
+        let mode = RuntimeMode::FullAccess;
+        let policy = Some(LeadGatingPolicy::ToolFreeInference);
+        let req = |kind: &str| {
+            serde_json::json!({
+                "toolCall": { "toolCallId": "tc-1", "kind": kind }
+            })
+        };
+        assert_eq!(
+            antigravity_permission_disposition(mode, policy, &req("think")),
+            PermissionDisposition::Allow
+        );
+        for blocked in ["read", "search", "edit", "delete", "move", "execute", "other"] {
+            assert_eq!(
+                antigravity_permission_disposition(mode, policy, &req(blocked)),
+                PermissionDisposition::Deny,
+                "kind={blocked} must be denied in ToolFreeInference"
+            );
+        }
     }
 }

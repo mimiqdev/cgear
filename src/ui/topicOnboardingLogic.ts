@@ -1,8 +1,14 @@
 import type {
+  EnvironmentId,
   ThreadId,
   TopicShell,
   TopicStarterSuggestionsResponse,
 } from "../contracts";
+
+export const MIN_TOPIC_BRIEF_CHARS = 12;
+export const GENERATED_SUGGESTIONS_TTL_MS = 30 * 60 * 1000;
+export const FALLBACK_SUGGESTIONS_TTL_MS = 60 * 1000;
+const MAX_CLIENT_CACHE_ENTRIES = 64;
 
 export interface EmptyLeadCheckInput {
   activeTopic: TopicShell | null;
@@ -10,22 +16,27 @@ export interface EmptyLeadCheckInput {
   itemCount: number;
   hasItems: boolean;
   hasActiveRun: boolean;
+  hasDraft?: boolean;
 }
 
 export function isEmptyTopicLeadThread(input: EmptyLeadCheckInput): boolean {
   if (input.activeTopic === null) return false;
   if (input.activeThreadId !== input.activeTopic.leadThreadId) return false;
-  if (input.itemCount > 0 || input.hasItems || input.hasActiveRun) return false;
+  if (input.itemCount > 0 || input.hasItems || input.hasActiveRun || input.hasDraft === true) {
+    return false;
+  }
   return true;
 }
 
+/**
+ * Requires non-empty, sufficient Brief content before invoking lightweight generation.
+ * Long titles alone intentionally do NOT bypass this requirement.
+ */
 export function hasEnoughTopicContextForSuggestions(
-  title: string,
+  _title: string,
   briefMd: string,
 ): boolean {
-  if (briefMd.trim().length >= 12) return true;
-  const cleanTitle = title.trim();
-  return cleanTitle.split(/\s+/).filter(Boolean).length >= 4 && cleanTitle.length >= 20;
+  return briefMd.trim().length >= MIN_TOPIC_BRIEF_CHARS;
 }
 
 export function summarizeTopicBrief(briefMd: string, maxChars = 180): string | null {
@@ -65,9 +76,129 @@ export function buildFallbackTopicOnboarding(
   };
 }
 
+export function boundProjectsFingerprint(
+  projects: readonly { projectId: string; note?: string }[] | undefined,
+): string {
+  if (!projects || projects.length === 0) return "";
+  return projects
+    .map((entry) => `${entry.projectId}:${(entry.note ?? "").trim()}`)
+    .sort()
+    .join("|");
+}
+
 export function onboardingCacheKey(
   environmentId: string,
   topic: Pick<TopicShell, "id" | "briefRevision" | "title" | "projects">,
 ): string {
-  return `${environmentId}:${topic.id}:${topic.briefRevision}:${topic.title.trim()}:${topic.projects?.length ?? 0}`;
+  return `${environmentId}:${topic.id}:${topic.briefRevision}:${topic.title.trim()}:${boundProjectsFingerprint(topic.projects)}`;
+}
+
+interface CachedOnboardingEntry {
+  value: TopicStarterSuggestionsResponse;
+  expiresAt: number;
+}
+
+export class TopicOnboardingCache {
+  private readonly entries = new Map<string, CachedOnboardingEntry>();
+
+  get(key: string, now = Date.now()): TopicStarterSuggestionsResponse | null {
+    const entry = this.entries.get(key);
+    if (!entry) return null;
+    if (entry.expiresAt <= now) {
+      this.entries.delete(key);
+      return null;
+    }
+    return entry.value;
+  }
+
+  set(key: string, value: TopicStarterSuggestionsResponse, now = Date.now()): void {
+    if (this.entries.size >= MAX_CLIENT_CACHE_ENTRIES) {
+      for (const [entryKey, entry] of this.entries) {
+        if (entry.expiresAt <= now) {
+          this.entries.delete(entryKey);
+        }
+      }
+      if (this.entries.size >= MAX_CLIENT_CACHE_ENTRIES) {
+        const oldest = this.entries.keys().next().value;
+        if (oldest !== undefined) this.entries.delete(oldest);
+      }
+    }
+    const ttl =
+      value.source === "generated"
+        ? GENERATED_SUGGESTIONS_TTL_MS
+        : FALLBACK_SUGGESTIONS_TTL_MS;
+    this.entries.set(key, { value, expiresAt: now + ttl });
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+}
+
+export interface StarterPromptSendDeps {
+  environmentId: EnvironmentId;
+  threadId: ThreadId;
+  prompt: string;
+  getDraft: (envId: EnvironmentId, threadId: ThreadId) => string;
+  setDraft: (envId: EnvironmentId, threadId: ThreadId, text: string) => Promise<void>;
+  dispatchSend: (envId: EnvironmentId, threadId: ThreadId, text: string) => Promise<void>;
+  isActiveThread: (envId: EnvironmentId, threadId: ThreadId) => boolean;
+  onDraftConflict: () => void;
+  onError: (err: unknown) => void;
+  onFocusComposer: () => void;
+  onBusyChange: (busyKey: string | null) => void;
+  getBusyKey: () => string | null;
+}
+
+export function starterPromptContextKey(envId: EnvironmentId, threadId: ThreadId): string {
+  return `${envId}:${threadId}`;
+}
+
+/**
+ * Safely dispatches a starter prompt from an empty Lead thread without clobbering
+ * any draft typed before click or while the dispatch request is in flight.
+ */
+export async function runStarterPromptSend(deps: StarterPromptSendDeps): Promise<"sent" | "conflict" | "error" | "skipped"> {
+  const text = deps.prompt.trim();
+  const originKey = starterPromptContextKey(deps.environmentId, deps.threadId);
+  if (!text || deps.getBusyKey() === originKey) return "skipped";
+
+  if (deps.getDraft(deps.environmentId, deps.threadId).trim().length > 0) {
+    deps.onDraftConflict();
+    if (deps.isActiveThread(deps.environmentId, deps.threadId)) {
+      deps.onFocusComposer();
+    }
+    return "conflict";
+  }
+
+  deps.onBusyChange(originKey);
+  try {
+    await deps.dispatchSend(deps.environmentId, deps.threadId, text);
+    return "sent";
+  } catch (err) {
+    // Only restore the starter prompt when the originating draft is still empty.
+    if (deps.getDraft(deps.environmentId, deps.threadId) === "") {
+      await deps.setDraft(deps.environmentId, deps.threadId, text).catch(() => undefined);
+    }
+    deps.onError(err);
+    if (deps.isActiveThread(deps.environmentId, deps.threadId)) {
+      deps.onFocusComposer();
+    }
+    return "error";
+  } finally {
+    if (deps.getBusyKey() === originKey) {
+      deps.onBusyChange(null);
+    }
+  }
+}
+
+export function shouldApplyOnboardingResponse(input: {
+  mySeq: number;
+  currentSeq: number;
+  aborted: boolean;
+  dismissed: boolean;
+}): boolean {
+  if (input.mySeq !== input.currentSeq) return false;
+  if (input.aborted || input.dismissed) return false;
+  return true;
 }

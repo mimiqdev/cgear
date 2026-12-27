@@ -968,33 +968,45 @@ async fn post_topic_starter_suggestions(
         .get_topic_detail(&tid)
         .map_err(|err| ApiError::internal(err.to_string()))?
         .ok_or_else(|| ApiError::not_found(format!("Topic {tid} not found.")))?;
-    let (bound_project_names, lead_item_count) = {
+    let (bound_projects, lead_item_count) = {
         let db = state.db();
         let conn = db.connection();
-        let projects = ProjectionStore::list_projects(conn, true)
-            .map_err(|err| ApiError::internal(err.to_string()))?;
-        let names: Vec<String> = detail
-            .topic
-            .projects
-            .iter()
-            .filter_map(|binding| {
-                projects
-                    .iter()
-                    .find(|p| p.id == binding.project_id)
-                    .map(|p| p.title.clone())
-            })
-            .collect();
-        let item_count = ProjectionStore::get_thread_shell(conn, &detail.topic.lead_thread_id)
+        let lead_thread = ProjectionStore::get_thread_shell(conn, &detail.topic.lead_thread_id)
             .map_err(|err| ApiError::internal(err.to_string()))?
-            .map(|thread| thread.item_count)
-            .unwrap_or(0);
-        (names, item_count)
+            .ok_or_else(|| {
+                ApiError::not_found(format!(
+                    "Lead thread {} for topic {tid} not found.",
+                    detail.topic.lead_thread_id
+                ))
+            })?;
+        if lead_thread.project_id != detail.topic.scratch_project_id
+            || lead_thread.lineage.parent_thread_id.is_some()
+        {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "invalid_lead_thread",
+                format!(
+                    "Thread {} is not an eligible Lead thread for topic {tid}.",
+                    lead_thread.id
+                ),
+                false,
+            ));
+        }
+        let mut projects = Vec::with_capacity(detail.topic.projects.len());
+        for binding in &detail.topic.projects {
+            if let Some(proj) = ProjectionStore::get_project_shell(conn, &binding.project_id)
+                .map_err(|err| ApiError::internal(err.to_string()))?
+            {
+                projects.push((proj.id.to_string(), proj.title));
+            }
+        }
+        (projects, lead_thread.item_count)
     };
     let response = crate::topic_onboarding::generate_topic_starter_suggestions(
         &state.registry,
         &state.topic_starter_cache,
         &detail.topic,
-        &bound_project_names,
+        &bound_projects,
         lead_item_count as usize,
     )
     .await;

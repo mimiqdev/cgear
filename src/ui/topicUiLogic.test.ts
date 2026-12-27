@@ -352,6 +352,33 @@ describe("topicUiLogic", () => {
       listEligibleLeadModelOptions([codex, agy, unsupported], {}, true).map((o) => o.modelId),
     ).toEqual(["gpt-5.4", "gpt-5.4-mini"]);
 
+    // Preferred model overrides default when eligible and preserves compatible options.
+    const codexWithOpt: ProviderInstanceDescriptor = {
+      ...codex,
+      models: [
+        {
+          id: "gpt-5.4",
+          label: "gpt-5.4",
+          isDefault: true,
+          options: [{ id: "effort", values: ["low", "high"], default: "low" }],
+        },
+        { id: "gpt-5.4-mini", label: "gpt-5.4-mini", options: [] },
+      ],
+    };
+    const withOptions = selectLeadProviderAndModel([codexWithOpt], {}, true, {
+      preferredModel: {
+        instanceId: "codex",
+        model: "gpt-5.4",
+        options: [
+          { id: "effort", value: "high" },
+          { id: "stale_opt", value: true },
+        ],
+      },
+    });
+    expect(withOptions.ok && withOptions.modelSelection.options).toEqual([
+      { id: "effort", value: "high" },
+    ]);
+
     // Preferred model overrides default when eligible; last-used overrides recent.
     const preferred = selectLeadProviderAndModel([codex, agy], {}, false, {
       preferredModel: { instanceId: "agy", model: "gemini-neon", options: [] },

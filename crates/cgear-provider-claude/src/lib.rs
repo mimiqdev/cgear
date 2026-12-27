@@ -97,6 +97,9 @@ impl ClaudeAdapter {
     }
     fn launch(&self, session: &Session, input: &ProviderStartTurnInput) -> Result<Child, Error> {
         let mut cmd = self.command();
+        let is_tool_free = session.open.runtime_policy.lead_gating
+            == Some(LeadGatingPolicy::ToolFreeInference)
+            || input.runtime_policy.lead_gating == Some(LeadGatingPolicy::ToolFreeInference);
         let is_lead = session.open.runtime_policy.lead_gating
             == Some(LeadGatingPolicy::CoordinatorReadOnly)
             || input.runtime_policy.lead_gating == Some(LeadGatingPolicy::CoordinatorReadOnly);
@@ -109,7 +112,10 @@ impl ClaudeAdapter {
         if opened.interaction_mode == InteractionMode::Plan {
             policy.interaction_mode = InteractionMode::Plan;
         }
-        if is_lead {
+        if is_tool_free {
+            policy.runtime_mode = RuntimeMode::ApprovalRequired;
+            cmd.args(["--tools", ""]);
+        } else if is_lead {
             policy.runtime_mode = RuntimeMode::ApprovalRequired;
             cmd.args(["--tools", "Read,Grep,Glob"]);
         }
@@ -189,6 +195,9 @@ impl ProviderAdapter for ClaudeAdapter {
             lead_enforcement: LeadEnforcementLevel::Enforced,
         }
     }
+    fn supports_tool_free_mode(&self) -> bool {
+        true
+    }
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>, Error> {
         catalog::probe(self).await
     }
@@ -250,20 +259,30 @@ impl ProviderAdapter for ClaudeAdapter {
                 "Busy or mismatched Claude session".into(),
             ));
         }
+        let is_tool_free = s.open.runtime_policy.lead_gating
+            == Some(LeadGatingPolicy::ToolFreeInference)
+            || input.runtime_policy.lead_gating == Some(LeadGatingPolicy::ToolFreeInference);
         let is_lead = s.open.runtime_policy.lead_gating
             == Some(LeadGatingPolicy::CoordinatorReadOnly)
             || input.runtime_policy.lead_gating == Some(LeadGatingPolicy::CoordinatorReadOnly);
         let isolate_mcp = is_lead
+            || is_tool_free
             || s.open.runtime_policy.isolate_external_mcp
             || input.runtime_policy.isolate_external_mcp;
         let mut mcp_policy = input.runtime_policy.clone();
-        if is_lead {
+        if is_tool_free {
+            mcp_policy.lead_gating = Some(LeadGatingPolicy::ToolFreeInference);
+        } else if is_lead {
             mcp_policy.lead_gating = Some(LeadGatingPolicy::CoordinatorReadOnly);
         }
         if isolate_mcp {
             mcp_policy.isolate_external_mcp = true;
         }
-        let servers = mcp::servers(&mcp_policy, &s.open.extra_mcp_servers)?;
+        let servers = if is_tool_free {
+            Default::default()
+        } else {
+            mcp::servers(&mcp_policy, &s.open.extra_mcp_servers)?
+        };
         let mut child = self.launch(s, &input)?;
         let mut stdin = child.stdin.take().unwrap();
         let (tx, rx) = mpsc::unbounded_channel();

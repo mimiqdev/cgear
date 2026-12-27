@@ -833,6 +833,10 @@ impl ProviderAdapter for PiProviderAdapter {
         pi_capabilities()
     }
 
+    fn supports_tool_free_mode(&self) -> bool {
+        true
+    }
+
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>, ProviderAdapterError> {
         let mut args = vec![
             "--mode".to_owned(),
@@ -883,6 +887,7 @@ impl ProviderAdapter for PiProviderAdapter {
         events: mpsc::UnboundedSender<ProviderEvent>,
     ) -> Result<ProviderOpenSessionOutput, ProviderAdapterError> {
         let is_lead = input.runtime_policy.lead_gating == Some(LeadGatingPolicy::CoordinatorReadOnly);
+        let is_tool_free = input.runtime_policy.lead_gating == Some(LeadGatingPolicy::ToolFreeInference);
         let cwd = input.runtime_policy.cwd.as_deref();
         if self.sessions.lock().await.contains_key(&input.session_id) {
             return Err(ProviderAdapterError::SessionOpenFailed(format!(
@@ -911,24 +916,33 @@ impl ProviderAdapter for PiProviderAdapter {
             base_env.insert(k.clone(), v.clone());
         }
 
-        let mcp = self
-            .config
-            .mcp
-            .clone()
-            .or_else(|| PiMcpConfig::from_env_map(&input.runtime_policy.env));
+        let mcp = if is_tool_free {
+            None
+        } else {
+            self.config
+                .mcp
+                .clone()
+                .or_else(|| PiMcpConfig::from_env_map(&input.runtime_policy.env))
+        };
 
-        let extra_mcp_env = if is_lead {
+        let extra_mcp_env = if is_lead || is_tool_free {
             None
         } else {
             extra_http_mcp_servers_json(&input.extra_mcp_servers)
         };
-        let developer_instructions_env = input
-            .developer_instructions
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-        let extension_path = if is_lead
+        let developer_instructions_env = if is_tool_free {
+            None
+        } else {
+            input
+                .developer_instructions
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        };
+        let extension_path = if is_tool_free {
+            None
+        } else if is_lead
             || mcp.is_some()
             || extra_mcp_env.is_some()
             || developer_instructions_env.is_some()
@@ -946,22 +960,39 @@ impl ProviderAdapter for PiProviderAdapter {
             None
         };
 
-        let mut launch = build_pi_rpc_launch(
-            &self.config.extra_args,
-            &base_env,
-            requested_resume.as_deref(),
-            extension_path.as_deref(),
-            mcp.as_ref(),
-            input.runtime_policy.runtime_mode,
-        );
-        let isolate_mcp = is_lead || input.runtime_policy.isolate_external_mcp;
-        if isolate_mcp
-            && !launch
-                .args
-                .iter()
-                .any(|a| a == "--no-extensions" || a == "-ne")
-        {
-            launch.args.insert(2, "--no-extensions".to_owned());
+        let mut launch = if is_tool_free {
+            build_pi_rpc_launch(
+                &[],
+                &base_env,
+                requested_resume.as_deref(),
+                None,
+                None,
+                cgear_contracts::permissions::RuntimeMode::ApprovalRequired,
+            )
+        } else {
+            build_pi_rpc_launch(
+                &self.config.extra_args,
+                &base_env,
+                requested_resume.as_deref(),
+                extension_path.as_deref(),
+                mcp.as_ref(),
+                input.runtime_policy.runtime_mode,
+            )
+        };
+        if is_tool_free {
+            launch.args.push("--no-tools".to_owned());
+            launch.args.push("--no-extensions".to_owned());
+            launch.args.push("--no-mcp".to_owned());
+        } else {
+            let isolate_mcp = is_lead || input.runtime_policy.isolate_external_mcp;
+            if isolate_mcp
+                && !launch
+                    .args
+                    .iter()
+                    .any(|a| a == "--no-extensions" || a == "-ne")
+            {
+                launch.args.insert(2, "--no-extensions".to_owned());
+            }
         }
         if is_lead {
             launch.env.insert(

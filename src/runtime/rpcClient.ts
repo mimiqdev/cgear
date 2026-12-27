@@ -502,8 +502,72 @@ function buildHttpError(status: number, statusText: string, body: string): RpcHt
 }
 
 function withTimeout(init: RequestInit): RequestInit {
-  if (init.signal !== undefined && init.signal !== null) return init;
-  return { ...init, signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) };
+  const callerSignal = init.signal;
+  if (callerSignal === undefined || callerSignal === null) {
+    return { ...init, signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) };
+  }
+  if (callerSignal.aborted) {
+    return init;
+  }
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+    timer = null;
+    if (!controller.signal.aborted) {
+      controller.abort(new DOMException("The operation timed out.", "TimeoutError"));
+    }
+  }, HTTP_TIMEOUT_MS);
+  const cleanup = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    callerSignal.removeEventListener("abort", onCallerAbort);
+  };
+  const onCallerAbort = () => {
+    cleanup();
+    if (!controller.signal.aborted) {
+      controller.abort(callerSignal.reason);
+    }
+  };
+  callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+  controller.signal.addEventListener("abort", cleanup, { once: true });
+  return { ...init, signal: controller.signal };
+}
+
+async function fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
+  const callerSignal = init.signal;
+  if (callerSignal === undefined || callerSignal === null) {
+    return fetch(url, { ...init, signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) });
+  }
+  if (callerSignal.aborted) {
+    return fetch(url, init);
+  }
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+    timer = null;
+    if (!controller.signal.aborted) {
+      controller.abort(new DOMException("The operation timed out.", "TimeoutError"));
+    }
+  }, HTTP_TIMEOUT_MS);
+  const cleanup = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    callerSignal.removeEventListener("abort", onCallerAbort);
+  };
+  const onCallerAbort = () => {
+    cleanup();
+    if (!controller.signal.aborted) {
+      controller.abort(callerSignal.reason);
+    }
+  };
+  callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    cleanup();
+  }
 }
 
 function assertSameOriginResponse(requestUrl: string, response: Response): void {
@@ -700,7 +764,7 @@ async function requestJson<T>(url: string, init: RequestInit): Promise<T> {
     }
   }
 
-  const response = await fetch(url, withTimeout({ ...init, redirect: "error" }));
+  const response = await fetchWithTimeout(url, { ...init, redirect: "error" });
   assertSameOriginResponse(url, response);
   const text = await response.text();
   if (!response.ok) {

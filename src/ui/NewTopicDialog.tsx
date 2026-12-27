@@ -65,10 +65,12 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
   const title = signal("");
   const briefMd = signal("");
   const leadEnvId = signal<EnvironmentId | null>(null);
-  const leadModelSelection = signal<ModelSelection | null>(null);
-  const selectedProjects = signal<Array<{ projectId: ProjectId; isPrimary: boolean; note: string }>>(
-    [],
-  );
+  // Explicit user choice kept separate from derived defaults so switching the primary
+  // project updates the derived Lead model until the user picks one manually.
+  const explicitLeadModel = signal<ModelSelection | null>(null);
+  const selectedProjects = signal<
+    Array<{ environmentId: EnvironmentId; projectId: ProjectId; isPrimary: boolean; note: string }>
+  >([]);
   const strictEnforcement = signal(false);
   const workerCeiling = signal<RuntimeMode>("full-access");
   const busy = signal(false);
@@ -111,7 +113,9 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
   );
 
   const primaryProjectModel = computed<ModelSelection | null>(() => {
-    const primary = selectedProjects().find((entry) => entry.isPrimary) ?? selectedProjects()[0];
+    const activeEnv = envId();
+    const scoped = selectedProjects().filter((entry) => entry.environmentId === activeEnv);
+    const primary = scoped.find((entry) => entry.isPrimary) ?? scoped[0];
     if (!primary) return null;
     const match = userProjects().find((p) => p.id === primary.projectId);
     return match?.defaultModelSelection ?? null;
@@ -159,7 +163,7 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
       return { ok: false as const, error: "Connect to an environment before creating a Topic." };
     }
     return reconcileLeadModelSelection(
-      leadModelSelection(),
+      explicitLeadModel(),
       targetStore.providers(),
       targetStore.modelsByProvider(),
       strictEnforcement(),
@@ -190,14 +194,26 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
     const nextStore = props.registry.getStore(nextEnvId);
     const nextProjects = visibleUserProjects(nextStore?.projects() ?? []);
     const nextProjectIds = new Set(nextProjects.map((p) => p.id));
-    const retained = selectedProjects().filter((entry) => nextProjectIds.has(entry.projectId));
+    // Project bindings are scoped by (environmentId, projectId); clear cross-env bindings.
+    const retained = selectedProjects().filter(
+      (entry) => entry.environmentId === nextEnvId && nextProjectIds.has(entry.projectId),
+    );
     if (retained.length === 1 && !retained[0]!.isPrimary) {
       retained[0] = { ...retained[0]!, isPrimary: true };
     }
     selectedProjects.set(retained);
 
-    const nextSelection = resolveLeadSelection(nextEnvId, leadModelSelection(), strictEnforcement());
-    leadModelSelection.set(nextSelection.ok ? nextSelection.modelSelection : null);
+    const explicit = explicitLeadModel();
+    if (explicit !== null) {
+      const reconciled = resolveLeadSelection(nextEnvId, explicit, strictEnforcement());
+      explicitLeadModel.set(
+        reconciled.ok &&
+          reconciled.modelSelection.instanceId === explicit.instanceId &&
+          reconciled.modelSelection.model === explicit.model
+          ? reconciled.modelSelection
+          : null,
+      );
+    }
     workerCeiling.set(
       narrowRuntimeModeToCeiling(
         workerCeiling(),
@@ -229,14 +245,28 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
         initialProject !== null &&
         initialProject.environmentId === defaultEnvId &&
         available.some((p) => p.id === initialProject.projectId);
-      if (matchInitial) {
+      if (matchInitial && defaultEnvId !== null) {
         selectedProjects.set([
-          { projectId: initialProject!.projectId, isPrimary: true, note: "" },
+          {
+            environmentId: defaultEnvId,
+            projectId: initialProject!.projectId,
+            isPrimary: true,
+            note: "",
+          },
         ]);
       } else {
         const firstProject = available[0]?.id ?? "";
         selectedProjects.set(
-          firstProject ? [{ projectId: firstProject as ProjectId, isPrimary: true, note: "" }] : [],
+          firstProject && defaultEnvId !== null
+            ? [
+                {
+                  environmentId: defaultEnvId,
+                  projectId: firstProject as ProjectId,
+                  isPrimary: true,
+                  note: "",
+                },
+              ]
+            : [],
         );
       }
 
@@ -244,8 +274,7 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
       const defaultCeiling =
         environmentById(list, defaultEnvId)?.maxRuntimeMode ?? "full-access";
       workerCeiling.set(narrowRuntimeModeToCeiling("full-access", defaultCeiling));
-      const initialSelection = resolveLeadSelection(defaultEnvId, null, false);
-      leadModelSelection.set(initialSelection.ok ? initialSelection.modelSelection : null);
+      explicitLeadModel.set(null);
       error.set(null);
       busy.set(false);
     }
@@ -279,7 +308,7 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
       const scratchProjectId = generateClientId("proj");
       const validIds = new Set(userProjects().map((p) => p.id));
       const projectsPayload = selectedProjects()
-        .filter((p) => validIds.has(p.projectId))
+        .filter((p) => p.environmentId === targetEnvId && validIds.has(p.projectId))
         .map((p) => ({
           projectId: p.projectId,
           isPrimary: p.isPrimary,
@@ -398,7 +427,7 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
                     if (!value) return;
                     const decoded = decodeModelValue(value);
                     if (!decoded) return;
-                    leadModelSelection.set({
+                    explicitLeadModel.set({
                       instanceId: decoded.instanceId,
                       model: decoded.model,
                       options: [],
@@ -432,9 +461,13 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
               </If>
               <Each of={userProjects()} key={(p) => p.id}>
                 {(project) => {
-                  const selected = computed(() =>
-                    selectedProjects().find((entry) => entry.projectId === project().id),
-                  );
+                  const selected = computed(() => {
+                    const activeEnv = envId();
+                    return selectedProjects().find(
+                      (entry) =>
+                        entry.environmentId === activeEnv && entry.projectId === project().id,
+                    );
+                  });
                   const isMulti = computed(() => selectedProjects().length >= 2);
                   return (
                     <View class="flex flex-col gap-1.5 rounded-md px-2 py-1.5 hover:bg-accent/40">
@@ -444,10 +477,20 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
                           focusable
                           testID={`new-topic-project-${project().id}`}
                           onPress={() => {
+                            const activeEnv = envId();
+                            if (activeEnv === null) return;
                             const cur = selectedProjects();
-                            const exists = cur.some((e) => e.projectId === project().id);
+                            const exists = cur.some(
+                              (e) =>
+                                e.environmentId === activeEnv && e.projectId === project().id,
+                            );
                             if (exists) {
-                              const next = cur.filter((e) => e.projectId !== project().id);
+                              const next = cur.filter(
+                                (e) =>
+                                  !(
+                                    e.environmentId === activeEnv && e.projectId === project().id
+                                  ),
+                              );
                               if (next.length === 1) {
                                 next[0] = { ...next[0]!, isPrimary: true };
                               }
@@ -456,6 +499,7 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
                               selectedProjects.set([
                                 ...cur,
                                 {
+                                  environmentId: activeEnv,
                                   projectId: project().id,
                                   isPrimary: cur.length === 0,
                                   note: "",
@@ -479,10 +523,12 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
                             testID={`new-topic-primary-${project().id}`}
                             class="h-6 px-2 text-[11px]"
                             onPress={() => {
+                              const activeEnv = envId();
                               selectedProjects.set(
                                 selectedProjects().map((e) => ({
                                   ...e,
-                                  isPrimary: e.projectId === project().id,
+                                  isPrimary:
+                                    e.environmentId === activeEnv && e.projectId === project().id,
                                 })),
                               );
                             }}
@@ -497,9 +543,12 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
                           value={selected()?.note ?? ""}
                           testID={`new-topic-note-${project().id}`}
                           onChange={({ value }) => {
+                            const activeEnv = envId();
                             selectedProjects.set(
                               selectedProjects().map((e) =>
-                                e.projectId === project().id ? { ...e, note: value } : e,
+                                e.environmentId === activeEnv && e.projectId === project().id
+                                  ? { ...e, note: value }
+                                  : e,
                               ),
                             );
                           }}
@@ -537,12 +586,17 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
               checked={strictEnforcement()}
               onCheckedChange={({ checked }) => {
                 strictEnforcement.set(checked);
-                const nextSelection = resolveLeadSelection(
-                  envId(),
-                  leadModelSelection(),
-                  checked,
-                );
-                leadModelSelection.set(nextSelection.ok ? nextSelection.modelSelection : null);
+                const explicit = explicitLeadModel();
+                if (explicit !== null) {
+                  const reconciled = resolveLeadSelection(envId(), explicit, checked);
+                  explicitLeadModel.set(
+                    reconciled.ok &&
+                      reconciled.modelSelection.instanceId === explicit.instanceId &&
+                      reconciled.modelSelection.model === explicit.model
+                      ? reconciled.modelSelection
+                      : null,
+                  );
+                }
               }}
             />
           </View>

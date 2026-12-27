@@ -44,6 +44,10 @@ import {
 } from "./keybindings";
 import { MainSubagentStatus } from "./SubagentsTab";
 import { ApprovalBar } from "./ApprovalBar";
+import {
+  runStarterPromptSend,
+  starterPromptContextKey,
+} from "./topicOnboardingLogic";
 import { clearComposerCache } from "./composerDraftState";
 import { ChatComposer, type CitationInsertRequest, type ComposerVimHandle } from "./ChatComposer";
 import { ChatHeader, type ChatHeaderProjectScriptActions } from "./ChatHeader";
@@ -181,38 +185,49 @@ export function Workspace(props: WorkspaceProps) {
   const topicViewMode = signal<TopicViewMode>("chat");
   const activeTopicInfo = computed(() => registry.getActiveTopic());
   const activeTopicCtx = computed(() => registry.getActiveTopicContext());
-  const sendingStarterPrompt = signal(false);
+  const sendingStarterPromptKey = signal<string | null>(null);
+  const sendingStarterPrompt = computed(() => {
+    const envId = registry.activeEnvironmentId();
+    const threadId = registry.activeStore()?.activeThreadId() ?? null;
+    if (envId === null || threadId === null) return false;
+    return sendingStarterPromptKey() === starterPromptContextKey(envId, threadId);
+  });
 
   const handleSendTopicStarterPrompt = async (prompt: string) => {
-    const text = prompt.trim();
-    if (!text || sendingStarterPrompt()) return;
     const envId = registry.activeEnvironmentId();
     const thread = activeThread();
     if (envId === null || thread === null) return;
-    const existingDraft = registry.getDraft(envId, thread.id).trim();
-    if (existingDraft.length > 0) {
-      toast.info("Send or clear your current draft before using a starter prompt.");
-      focusedEditor?.focus();
-      return;
-    }
-    sendingStarterPrompt.set(true);
-    try {
-      await dispatchChecked(registry, envId, {
-        type: "runSendMessage",
-        threadId: thread.id,
-        runId: crypto.randomUUID(),
-        text,
-        createdBy: "user",
-        creationSource: "client",
-        queueIfRunning: false,
-      });
-    } catch (err) {
-      await registry.setDraft(envId, thread.id, text).catch(() => undefined);
-      toast.error(describeError(err));
-      focusedEditor?.focus();
-    } finally {
-      sendingStarterPrompt.set(false);
-    }
+    await runStarterPromptSend({
+      environmentId: envId,
+      threadId: thread.id,
+      prompt,
+      getDraft: (e, t) => registry.getDraft(e, t),
+      setDraft: (e, t, text) => registry.setDraft(e, t, text),
+      dispatchSend: async (e, t, text) => {
+        await dispatchChecked(registry, e, {
+          type: "runSendMessage",
+          threadId: t,
+          runId: crypto.randomUUID(),
+          text,
+          createdBy: "user",
+          creationSource: "client",
+          queueIfRunning: false,
+        });
+      },
+      isActiveThread: (e, t) =>
+        registry.activeEnvironmentId() === e && activeThread()?.id === t,
+      onDraftConflict: () => {
+        toast.info("Send or clear your current draft before using a starter prompt.");
+      },
+      onError: (err) => {
+        toast.error(describeError(err));
+      },
+      onFocusComposer: () => {
+        focusedEditor?.focus();
+      },
+      onBusyChange: (busyKey) => sendingStarterPromptKey.set(busyKey),
+      getBusyKey: () => sendingStarterPromptKey(),
+    });
   };
   const anchoredAttentionKey = signal<AttentionKey | null>(null);
   const needsYouTopicFilter = signal<{
