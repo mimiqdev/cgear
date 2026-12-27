@@ -231,6 +231,7 @@ pub struct PiRpcConnection {
     state: Arc<Mutex<TransportState>>,
     down_rx: watch::Receiver<Option<PiRpcError>>,
     exit_rx: watch::Receiver<Option<Option<i32>>>,
+    kill_notify: Arc<tokio::sync::Notify>,
     terminated: Arc<Mutex<bool>>,
 }
 
@@ -292,8 +293,10 @@ impl PiRpcConnection {
             diagnosing_stdout_close: false,
         }));
 
-        // Exit watcher runs before stdout reader so immediate crashes populate exit_rx.
-        tokio::spawn(watch_child_exit(child, exit_tx));
+        let kill_notify = Arc::new(tokio::sync::Notify::new());
+
+        // Exit watcher owns `child` and actively kills + reaps it if `kill_notify` fires.
+        tokio::spawn(watch_child_exit(child, exit_tx, Arc::clone(&kill_notify)));
 
         // Stderr drain prevents pipe deadlock; log length only to avoid leaking prompts/secrets.
         tokio::spawn(drain_stderr(stderr));
@@ -351,6 +354,7 @@ impl PiRpcConnection {
                 state,
                 down_rx,
                 exit_rx,
+                kill_notify,
                 terminated: Arc::new(Mutex::new(false)),
             },
             events_rx,
@@ -485,44 +489,72 @@ impl PiRpcConnection {
 
         #[cfg(unix)]
         {
-            if !signal_process_group(pid, "TERM").await {
-                return;
-            }
+            let _ = signal_process_group(pid, "TERM").await;
             let deadline = tokio::time::Instant::now() + TERMINATION_GRACE;
             while tokio::time::Instant::now() < deadline {
-                if self.exit_rx.borrow().is_some() || !process_group_alive(pid).await {
+                if self.exit_rx.borrow().is_some() {
                     return;
                 }
                 tokio::time::sleep(TERMINATION_POLL_INTERVAL).await;
             }
-            // Re-check exit state before SIGKILL to avoid signaling a recycled pgid.
-            if self.exit_rx.borrow().is_none() && process_group_alive(pid).await {
-                let _ = signal_process_group(pid, "KILL").await;
+            // Re-check exit state before SIGKILL via watcher task.
+            if self.exit_rx.borrow().is_none() {
+                self.kill_notify.notify_one();
+                let mut exit_rx = self.exit_rx.clone();
+                let _ = tokio::time::timeout(TERMINATION_GRACE, exit_rx.changed()).await;
             }
         }
 
         #[cfg(not(unix))]
         {
             let _ = pid;
+            self.kill_notify.notify_one();
+            let mut exit_rx = self.exit_rx.clone();
+            let _ = tokio::time::timeout(TERMINATION_GRACE, exit_rx.changed()).await;
         }
     }
 }
 
 impl Drop for PiRpcConnection {
     fn drop(&mut self) {
-        // Ensure transport_down state is recorded; Tokio's `kill_on_drop(true)` reaps the child if still running.
         if let Ok(mut st) = self.state.try_lock() {
             st.fail_transport(PiRpcError::Closed("pi connection dropped".into()));
+        }
+        // Only terminate if the connection was not already explicitly terminated;
+        // watcher task receives `kill_notify` and reaps the child immediately.
+        if self.exit_rx.borrow().is_none() {
+            // Watcher task wakes immediately, kills the entire process group, and reaps `child`.
+            self.kill_notify.notify_one();
         }
     }
 }
 
-async fn watch_child_exit(mut child: Child, exit_tx: watch::Sender<Option<Option<i32>>>) {
-    let code = match child.wait().await {
-        Ok(status) => status.code(),
-        Err(err) => {
-            debug!("pi wait error: {err}");
-            None
+async fn watch_child_exit(
+    mut child: Child,
+    exit_tx: watch::Sender<Option<Option<i32>>>,
+    kill_notify: Arc<tokio::sync::Notify>,
+) {
+    let code = tokio::select! {
+        res = child.wait() => match res {
+            Ok(status) => status.code(),
+            Err(err) => {
+                debug!("pi wait error: {err}");
+                None
+            }
+        },
+        _ = kill_notify.notified() => {
+            #[cfg(unix)]
+            if let Some(pid) = child.id() {
+                let _ = signal_process_group(pid, "KILL").await;
+            }
+            let _ = child.kill().await;
+            match child.wait().await {
+                Ok(status) => status.code(),
+                Err(err) => {
+                    debug!("pi wait after kill error: {err}");
+                    None
+                }
+            }
         }
     };
     let _ = exit_tx.send(Some(code));
@@ -687,9 +719,4 @@ async fn signal_process_group(pid: u32, signal: &str) -> bool {
         .await
         .map(|s| s.success())
         .unwrap_or(false)
-}
-
-#[cfg(unix)]
-async fn process_group_alive(pid: u32) -> bool {
-    signal_process_group(pid, "0").await
 }

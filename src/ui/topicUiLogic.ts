@@ -267,9 +267,11 @@ export function selectLeadProviderAndModel(
       (m) => m.id === candidate.model,
     );
     if (!modelInfo) return null;
-    const compatibleOptions = (candidate.options ?? []).filter((opt) =>
-      modelInfo.options?.some((spec) => spec.id === opt.id),
-    );
+    const compatibleOptions = (candidate.options ?? []).filter((opt) => {
+      const spec = modelInfo.options?.find((entry) => entry.id === opt.id);
+      if (!spec) return false;
+      return spec.values.some((allowed) => allowed === opt.value);
+    });
     return {
       ok: true,
       providerInstanceId: provider.instanceId,

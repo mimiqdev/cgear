@@ -294,6 +294,7 @@ export interface ChatComposerProps {
   sendRequestNonce?: number;
   onEditorFocus?: (editor: { focus: () => void; blur?: () => void } | null) => void;
   onVimHandle?: (handle: ComposerVimHandle | null) => void;
+  onUserInputActivity?: (environmentId: EnvironmentId, threadId: ThreadId) => void;
 }
 
 function formatQuotedPrefix(text: string): string {
@@ -1489,6 +1490,9 @@ export function ChatComposer(props: ChatComposerProps) {
     draftKey.set(key);
     activeRowSetDraft?.(value);
     if (environmentId !== null && threadId !== null) {
+      if (value.trim().length > 0) {
+        props.onUserInputActivity?.(environmentId, threadId);
+      }
       void props.registry
         .setDraft(environmentId, threadId, value)
         .catch((persistError) => error.set(describeError(persistError)));
@@ -3167,6 +3171,7 @@ export function ChatComposer(props: ChatComposerProps) {
     const environmentId = props.registry.activeEnvironmentId();
     const thread = activeThread();
     if (environmentId === null || thread === null) return;
+    props.onUserInputActivity?.(environmentId, thread.id);
     const originKey = composerContextKey(environmentId, thread.id);
     const originSnapshot = getComposerSnapshot(props.registry, originKey);
 
@@ -5879,6 +5884,9 @@ export function ChatComposer(props: ChatComposerProps) {
                   onCompositionChange={({ composing }) => {
                     if (disposed) return;
                     const { ended } = rowIme.update({ composing, text: "" });
+                    if (composing && rowEnvId !== null && rowThreadId !== null) {
+                      props.onUserInputActivity?.(rowEnvId, rowThreadId);
+                    }
                     if (currentComposerKey() === rowKey) {
                       imeComposing.set(rowIme.isComposing());
                     }

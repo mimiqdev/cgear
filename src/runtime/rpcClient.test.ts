@@ -33,6 +33,7 @@ import {
   fetchCheckpointTurnDiff,
   fetchMcpServers,
   fetchProjectScripts,
+  fetchWithBodyTimeout,
   fetchScheduledTasks,
   fetchServerSettings,
   fetchThreadItemsPage,
@@ -1687,6 +1688,99 @@ test("linked PR watch and remote PR write HTTP helpers send expected routes and 
       },
       auth: "Bearer tok",
     });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("fetchWithBodyTimeout keeps timeout and caller abort active during body read and cleans up listeners", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    // 1. Delayed response body triggers timeout even after headers resolved.
+    globalThis.fetch = async (_input, init) => {
+      const sig = init?.signal as AbortSignal;
+      return {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        url: "http://127.0.0.1:7319/slow",
+        headers: new Headers(),
+        text: () =>
+          new Promise<string>((_, reject) => {
+            sig.addEventListener("abort", () => reject(new Error("body-timed-out")), {
+              once: true,
+            });
+          }),
+      } as unknown as Response;
+    };
+    await expect(
+      fetchWithBodyTimeout(
+        "http://127.0.0.1:7319/slow",
+        { method: "GET" },
+        (res) => res.text(),
+        40,
+      ),
+    ).rejects.toThrow("body-timed-out");
+
+    // 2. Caller abort mid-body cancels body reading.
+    const controller = new AbortController();
+    globalThis.fetch = async (_input, init) => {
+      const sig = init?.signal as AbortSignal;
+      return {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        url: "http://127.0.0.1:7319/mid-abort",
+        headers: new Headers(),
+        text: () =>
+          new Promise<string>((_, reject) => {
+            sig.addEventListener("abort", () => reject(new Error("body-aborted")), {
+              once: true,
+            });
+            setTimeout(() => controller.abort(), 20);
+          }),
+      } as unknown as Response;
+    };
+    await expect(
+      fetchWithBodyTimeout(
+        "http://127.0.0.1:7319/mid-abort",
+        { method: "GET", signal: controller.signal },
+        (res) => res.text(),
+        5_000,
+      ),
+    ).rejects.toThrow("body-aborted");
+
+    // 3. Abort listener is removed in finally after normal completion.
+    let added = 0;
+    let removed = 0;
+    const fakeSignal = {
+      aborted: false,
+      reason: undefined,
+      addEventListener: () => {
+        added += 1;
+      },
+      removeEventListener: () => {
+        removed += 1;
+      },
+    } as unknown as AbortSignal;
+    globalThis.fetch = async () =>
+      ({
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        url: "http://127.0.0.1:7319/ok",
+        headers: new Headers(),
+        text: async () => "ok",
+      }) as unknown as Response;
+    const body = await fetchWithBodyTimeout(
+      "http://127.0.0.1:7319/ok",
+      { method: "GET", signal: fakeSignal },
+      (res) => res.text(),
+      5_000,
+    );
+    expect(body).toBe("ok");
+    expect(added).toBe(1);
+    expect(removed).toBe(1);
   } finally {
     globalThis.fetch = originalFetch;
   }

@@ -157,7 +157,7 @@ import {
 import { ProposedPlanCard } from "./ProposedPlanCard";
 import { ThreadFindBar } from "./ThreadFindBar";
 import { TopicOnboardingEmptyState } from "./TopicOnboardingEmptyState";
-import { isEmptyTopicLeadThread } from "./topicOnboardingLogic";
+import { isEmptyTopicLeadThread, type StarterPromptSendRequest } from "./topicOnboardingLogic";
 import {
   extractTurnItemSearchText,
   findMatches,
@@ -196,7 +196,8 @@ export interface TimelineProps {
   onClearRequestedCitation?: () => void;
   onVimController?: (controller: TimelineVimController | null) => void;
   sendingStarterPrompt?: boolean;
-  onSelectStarterPrompt?: (prompt: string) => void;
+  onboardingDismissed?: boolean;
+  onSelectStarterPrompt?: (request: StarterPromptSendRequest) => void;
 }
 
 type UserMessageItem = Extract<TurnItem, { type: "user_message" }>;
@@ -2614,6 +2615,7 @@ export function Timeline(props: TimelineProps) {
                 hasItems: items().length > 0,
                 hasActiveRun: currentThread.activeRunId !== null,
                 hasDraft,
+                dismissed: props.onboardingDismissed === true,
               })
             ) {
               return null;
@@ -2631,7 +2633,8 @@ export function Timeline(props: TimelineProps) {
                   environmentId={onboardingCtx()!.environmentId}
                   topic={onboardingCtx()!.topic}
                   sending={props.sendingStarterPrompt}
-                  onSelectPrompt={(prompt) => props.onSelectStarterPrompt?.(prompt)}
+                  dismissed={props.onboardingDismissed === true}
+                  onSelectPrompt={(request) => props.onSelectStarterPrompt?.(request)}
                 />
               </If>
               <If when={onboardingCtx() === null}>

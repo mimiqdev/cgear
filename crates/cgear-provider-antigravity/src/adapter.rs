@@ -1769,10 +1769,20 @@ impl ProviderAdapter for AntigravityProviderAdapter {
     }
 
     async fn start_turn(&self, input: ProviderStartTurnInput) -> Result<(), ProviderAdapterError> {
+        if input.runtime_policy.lead_gating == Some(LeadGatingPolicy::ToolFreeInference) {
+            return Err(ProviderAdapterError::TurnStartFailed(
+                "Antigravity adapter does not support guaranteed tool-free inference mode".into(),
+            ));
+        }
         let handle = self.get_session(&input.session_id).await?;
 
         {
             let st = handle.state.lock().await;
+            if st.lead_gating == Some(LeadGatingPolicy::ToolFreeInference) {
+                return Err(ProviderAdapterError::TurnStartFailed(
+                    "Antigravity adapter does not support guaranteed tool-free inference mode".into(),
+                ));
+            }
             if st.active_turn.is_some() {
                 return Err(ProviderAdapterError::TurnStartFailed(
                     "a turn is already active on this Antigravity session".into(),

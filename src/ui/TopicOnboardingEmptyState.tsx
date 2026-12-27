@@ -15,6 +15,8 @@ import {
   shouldApplyOnboardingResponse,
   summarizeTopicBrief,
   TopicOnboardingCache,
+  type BoundProjectIdentity,
+  type StarterPromptSendRequest,
 } from "./topicOnboardingLogic";
 
 export interface TopicOnboardingEmptyStateProps {
@@ -23,7 +25,7 @@ export interface TopicOnboardingEmptyStateProps {
   topic: TopicShell;
   sending?: boolean;
   dismissed?: boolean;
-  onSelectPrompt: (prompt: string) => void;
+  onSelectPrompt: (request: StarterPromptSendRequest) => void;
 }
 
 const starterCache = new TopicOnboardingCache();
@@ -34,9 +36,25 @@ export function TopicOnboardingEmptyState(props: TopicOnboardingEmptyStateProps)
 
   const briefPreview = computed(() => summarizeTopicBrief(props.topic.briefMd, 200));
 
-  // Track only primitive key + eligibility so unrelated Topic updates (e.g. changing Lead model)
-  // never restart or re-trigger suggestion generation.
-  const requestKey = computed(() => onboardingCacheKey(props.environmentId, props.topic));
+  // Align client cache key with exact server prompt inputs (including bound project titles).
+  const boundProjects = computed<BoundProjectIdentity[]>(() => {
+    const store = props.registry.getStore(props.environmentId);
+    const projects = store?.projects() ?? [];
+    const bindings = props.topic.projects ?? [];
+    return bindings.map((binding) => {
+      const match = projects.find((p) => p.id === binding.projectId);
+      return {
+        projectId: binding.projectId,
+        title: match?.title ?? binding.projectId,
+      };
+    });
+  });
+
+  // Track only primitive key + eligibility + dismissed so unrelated Topic updates
+  // (e.g. changing Lead model) never restart or re-trigger suggestion generation.
+  const requestKey = computed(() =>
+    onboardingCacheKey(props.environmentId, props.topic, boundProjects()),
+  );
   const hasContext = computed(() =>
     hasEnoughTopicContextForSuggestions(props.topic.title, props.topic.briefMd),
   );
@@ -171,23 +189,31 @@ export function TopicOnboardingEmptyState(props: TopicOnboardingEmptyStateProps)
           <If when={!loading() && chips().length > 0}>
             <View class="flex flex-row flex-wrap items-center justify-center gap-2">
               <Each of={chips()} key={(item) => item}>
-                {(item, index) => (
-                  <View
-                    role="button"
-                    focusable={!props.sending}
-                    testID={`topic-onboarding-chip-${index()}`}
-                    accessibilityState={{ disabled: props.sending === true }}
-                    onPress={() => {
-                      if (props.sending) return;
-                      props.onSelectPrompt(item());
-                    }}
-                    class="rounded-lg border border-border/80 bg-muted/40 px-3 py-1.5 transition hover:border-foreground/30 hover:bg-accent/70 active:opacity-80"
-                  >
-                    <Text class="text-xs font-medium text-foreground/90">
-                      {item()}
-                    </Text>
-                  </View>
-                )}
+                {(item, index) => {
+                  const chipEnvId = untracked(() => props.environmentId);
+                  const chipThreadId = untracked(() => props.topic.leadThreadId);
+                  return (
+                    <View
+                      role="button"
+                      focusable={!props.sending}
+                      testID={`topic-onboarding-chip-${index()}`}
+                      accessibilityState={{ disabled: props.sending === true }}
+                      onPress={() => {
+                        if (props.sending) return;
+                        props.onSelectPrompt({
+                          environmentId: chipEnvId,
+                          threadId: chipThreadId,
+                          prompt: item(),
+                        });
+                      }}
+                      class="rounded-lg border border-border/80 bg-muted/40 px-3 py-1.5 transition hover:border-foreground/30 hover:bg-accent/70 active:opacity-80"
+                    >
+                      <Text class="text-xs font-medium text-foreground/90">
+                        {item()}
+                      </Text>
+                    </View>
+                  );
+                }}
               </Each>
             </View>
           </If>

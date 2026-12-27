@@ -37,7 +37,7 @@ function makeTopic(overrides: Partial<TopicShell> = {}): TopicShell {
 }
 
 describe("topicOnboardingLogic", () => {
-  test("isEmptyTopicLeadThread matches only empty idle Lead threads with no unsent draft", () => {
+  test("isEmptyTopicLeadThread respects unsent draft and sticky per-opening dismissal", () => {
     const topic = makeTopic();
     expect(
       isEmptyTopicLeadThread({
@@ -47,6 +47,7 @@ describe("topicOnboardingLogic", () => {
         hasItems: false,
         hasActiveRun: false,
         hasDraft: false,
+        dismissed: false,
       }),
     ).toBe(true);
 
@@ -59,10 +60,23 @@ describe("topicOnboardingLogic", () => {
         hasItems: false,
         hasActiveRun: false,
         hasDraft: true,
+        dismissed: false,
       }),
     ).toBe(false);
 
-    // Non-empty thread never triggers onboarding.
+    // Clearing the draft while `dismissed` is set for the current opening must NOT resurrect onboarding.
+    expect(
+      isEmptyTopicLeadThread({
+        activeTopic: topic,
+        activeThreadId: "th_lead_1",
+        itemCount: 0,
+        hasItems: false,
+        hasActiveRun: false,
+        hasDraft: false,
+        dismissed: true,
+      }),
+    ).toBe(false);
+
     expect(
       isEmptyTopicLeadThread({
         activeTopic: topic,
@@ -72,8 +86,6 @@ describe("topicOnboardingLogic", () => {
         hasActiveRun: false,
       }),
     ).toBe(false);
-
-    // Active run hides onboarding immediately.
     expect(
       isEmptyTopicLeadThread({
         activeTopic: topic,
@@ -83,8 +95,6 @@ describe("topicOnboardingLogic", () => {
         hasActiveRun: true,
       }),
     ).toBe(false);
-
-    // Worker or non-Topic threads never trigger Lead onboarding.
     expect(
       isEmptyTopicLeadThread({
         activeTopic: topic,
@@ -152,49 +162,50 @@ describe("topicOnboardingLogic", () => {
     expect(bound.orientation).toContain("Brief");
   });
 
-  test("onboardingCacheKey fingerprints bound project IDs/notes and ignores unrelated Topic updates", () => {
-    const base = makeTopic({
-      projects: [
-        { topicId: "topic_1", projectId: "p1", isPrimary: true, note: "api", addedAt: "2026-12-28T00:00:00Z" },
-      ],
-    });
-    const k1 = onboardingCacheKey("env_1", base);
-    expect(onboardingCacheKey("env_2", base)).not.toBe(k1);
-    expect(onboardingCacheKey("env_1", makeTopic({ ...base, briefRevision: 2 }))).not.toBe(k1);
-    expect(onboardingCacheKey("env_1", makeTopic({ ...base, title: "Renamed" }))).not.toBe(k1);
-    // Changing bound project identity/note (same count) invalidates cache key.
+  test("onboardingCacheKey aligns with server prompt inputs including bound project titles", () => {
+    const base = makeTopic();
+    const k1 = onboardingCacheKey("env_1", base, [{ projectId: "p1", title: "API Server" }]);
+    expect(onboardingCacheKey("env_2", base, [{ projectId: "p1", title: "API Server" }])).not.toBe(
+      k1,
+    );
     expect(
       onboardingCacheKey(
         "env_1",
-        makeTopic({
-          ...base,
-          projects: [
-            { topicId: "topic_1", projectId: "p2", isPrimary: true, note: "api", addedAt: "2026-12-28T00:00:00Z" },
-          ],
-        }),
+        makeTopic({ briefRevision: 2 }),
+        [{ projectId: "p1", title: "API Server" }],
       ),
     ).not.toBe(k1);
     expect(
       onboardingCacheKey(
         "env_1",
-        makeTopic({
-          ...base,
-          projects: [
-            { topicId: "topic_1", projectId: "p1", isPrimary: true, note: "web", addedAt: "2026-12-28T00:00:00Z" },
-          ],
-        }),
+        makeTopic({ title: "Renamed Topic" }),
+        [{ projectId: "p1", title: "API Server" }],
       ),
     ).not.toBe(k1);
-    // Unrelated updates (model selection, updatedAt, automationPaused) keep the key stable.
+    // Renaming a bound project MUST invalidate the client cache key.
+    expect(
+      onboardingCacheKey("env_1", base, [{ projectId: "p1", title: "Core API" }]),
+    ).not.toBe(k1);
+    // Project ordering does not change the key.
+    const multiA = onboardingCacheKey("env_1", base, [
+      { projectId: "p2", title: "Web UI" },
+      { projectId: "p1", title: "API Server" },
+    ]);
+    const multiB = onboardingCacheKey("env_1", base, [
+      { projectId: "p1", title: "API Server" },
+      { projectId: "p2", title: "Web UI" },
+    ]);
+    expect(multiA).toBe(multiB);
+    // Unrelated updates keep the key stable.
     expect(
       onboardingCacheKey(
         "env_1",
         makeTopic({
-          ...base,
           defaultModelSelection: { instanceId: "pi", model: "other", options: [] },
           updatedAt: "2026-12-28T01:00:00Z",
           automationPaused: true,
         }),
+        [{ projectId: "p1", title: "API Server" }],
       ),
     ).toBe(k1);
   });
@@ -235,15 +246,80 @@ describe("topicOnboardingLogic", () => {
     ).toBe(false);
   });
 
+  test("runStarterPromptSend uses per-thread Set guard to prevent concurrent A->B->A duplicate sends", async () => {
+    const busy = new Set<string>();
+    const sentTo: string[] = [];
+    let releaseA!: () => void;
+    let releaseB!: () => void;
+    const waitA = new Promise<void>((r) => {
+      releaseA = r;
+    });
+    const waitB = new Promise<void>((r) => {
+      releaseB = r;
+    });
+
+    const baseDeps = {
+      getDraft: () => "",
+      setDraft: async () => {},
+      isActiveThread: () => true,
+      onDraftConflict: () => {},
+      onError: () => {},
+      onFocusComposer: () => {},
+      isKeyBusy: (k: string) => busy.has(k),
+      setKeyBusy: (k: string, flag: boolean) => {
+        if (flag) busy.add(k);
+        else busy.delete(k);
+      },
+    };
+
+    const sendA1 = runStarterPromptSend({
+      ...baseDeps,
+      environmentId: "env_1",
+      threadId: "th_a",
+      prompt: "First A",
+      dispatchSend: async (_e, t) => {
+        sentTo.push(t);
+        await waitA;
+      },
+    });
+    const sendB = runStarterPromptSend({
+      ...baseDeps,
+      environmentId: "env_1",
+      threadId: "th_b",
+      prompt: "First B",
+      dispatchSend: async (_e, t) => {
+        sentTo.push(t);
+        await waitB;
+      },
+    });
+    // Switching back to A while both A and B are pending must skip duplicate send on A.
+    const sendA2 = await runStarterPromptSend({
+      ...baseDeps,
+      environmentId: "env_1",
+      threadId: "th_a",
+      prompt: "Duplicate A",
+      dispatchSend: async (_e, t) => {
+        sentTo.push(`dup:${t}`);
+      },
+    });
+    expect(sendA2).toBe("skipped");
+    expect(sentTo).toEqual(["th_a", "th_b"]);
+
+    releaseA();
+    releaseB();
+    expect(await sendA1).toBe("sent");
+    expect(await sendB).toBe("sent");
+    expect(busy.size).toBe(0);
+  });
+
   test("runStarterPromptSend never overwrites a newly typed draft on failure and scopes focus", async () => {
     const drafts = new Map<string, string>();
-    let busyKey: string | null = null;
+    const busy = new Set<string>();
     let focused = 0;
     let errors = 0;
     let activeEnv = "env_1";
     let activeThread = "th_1";
 
-    // Case 1: user types while send is in flight -> failure must NOT clobber the new draft.
     const outcome = await runStarterPromptSend({
       environmentId: "env_1",
       threadId: "th_1",
@@ -253,7 +329,6 @@ describe("topicOnboardingLogic", () => {
         drafts.set(`${e}:${t}`, text);
       },
       dispatchSend: async () => {
-        // Simulate user typing a new draft AND switching away while dispatch is pending.
         drafts.set("env_1:th_1", "My new draft");
         activeThread = "th_2";
         throw new Error("network down");
@@ -266,18 +341,18 @@ describe("topicOnboardingLogic", () => {
       onFocusComposer: () => {
         focused += 1;
       },
-      onBusyChange: (k) => {
-        busyKey = k;
+      isKeyBusy: (k) => busy.has(k),
+      setKeyBusy: (k, flag) => {
+        if (flag) busy.add(k);
+        else busy.delete(k);
       },
-      getBusyKey: () => busyKey,
     });
     expect(outcome).toBe("error");
     expect(drafts.get("env_1:th_1")).toBe("My new draft");
     expect(focused).toBe(0);
     expect(errors).toBe(1);
-    expect(busyKey).toBeNull();
+    expect(busy.size).toBe(0);
 
-    // Case 2: draft stayed empty and user stayed on originating thread -> restores starter & focuses.
     drafts.clear();
     activeEnv = "env_1";
     activeThread = "th_1";
@@ -298,10 +373,11 @@ describe("topicOnboardingLogic", () => {
       onFocusComposer: () => {
         focused += 1;
       },
-      onBusyChange: (k) => {
-        busyKey = k;
+      isKeyBusy: (k) => busy.has(k),
+      setKeyBusy: (k, flag) => {
+        if (flag) busy.add(k);
+        else busy.delete(k);
       },
-      getBusyKey: () => busyKey,
     });
     expect(outcome2).toBe("error");
     expect(drafts.get("env_1:th_1")).toBe("Draft an execution plan");

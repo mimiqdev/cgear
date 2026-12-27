@@ -963,23 +963,23 @@ async fn post_topic_starter_suggestions(
 ) -> ApiResult<cgear_contracts::TopicStarterSuggestionsResponse> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
     let tid = cgear_contracts::TopicId::new(topic_id);
-    let detail = state
+    let topic = state
         .orchestrator
-        .get_topic_detail(&tid)
+        .get_topic_shell(&tid)
         .map_err(|err| ApiError::internal(err.to_string()))?
         .ok_or_else(|| ApiError::not_found(format!("Topic {tid} not found.")))?;
     let (bound_projects, lead_item_count) = {
         let db = state.db();
         let conn = db.connection();
-        let lead_thread = ProjectionStore::get_thread_shell(conn, &detail.topic.lead_thread_id)
+        let lead_thread = ProjectionStore::get_thread_shell(conn, &topic.lead_thread_id)
             .map_err(|err| ApiError::internal(err.to_string()))?
             .ok_or_else(|| {
                 ApiError::not_found(format!(
                     "Lead thread {} for topic {tid} not found.",
-                    detail.topic.lead_thread_id
+                    topic.lead_thread_id
                 ))
             })?;
-        if lead_thread.project_id != detail.topic.scratch_project_id
+        if lead_thread.project_id != topic.scratch_project_id
             || lead_thread.lineage.parent_thread_id.is_some()
         {
             return Err(ApiError::new(
@@ -992,8 +992,8 @@ async fn post_topic_starter_suggestions(
                 false,
             ));
         }
-        let mut projects = Vec::with_capacity(detail.topic.projects.len());
-        for binding in &detail.topic.projects {
+        let mut projects = Vec::with_capacity(topic.projects.len());
+        for binding in &topic.projects {
             if let Some(proj) = ProjectionStore::get_project_shell(conn, &binding.project_id)
                 .map_err(|err| ApiError::internal(err.to_string()))?
             {
@@ -1005,7 +1005,7 @@ async fn post_topic_starter_suggestions(
     let response = crate::topic_onboarding::generate_topic_starter_suggestions(
         &state.registry,
         &state.topic_starter_cache,
-        &detail.topic,
+        &topic,
         &bound_projects,
         lead_item_count as usize,
     )

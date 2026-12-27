@@ -2583,7 +2583,7 @@ export type WsServerFrame =
 
 // --- adapter inputs ---
 
-export type LeadGatingPolicy = "coordinator-read-only";
+export type LeadGatingPolicy = "coordinator-read-only" | "tool-free-inference";
 
 export type SessionOpenDisposition = "resumed" | "created" | "unconfirmed";
 
@@ -2599,6 +2599,7 @@ export interface ProviderRuntimePolicy {
   maxRuntimeMode?: RuntimeMode;
   env: Record<string, string>;
   leadGating?: LeadGatingPolicy;
+  isolateExternalMcp?: boolean;
 }
 
 export interface ProviderOpenSessionInput {

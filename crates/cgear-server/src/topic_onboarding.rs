@@ -196,21 +196,23 @@ pub fn fallback_starter_suggestions(
     }
 }
 
-fn is_fast_model_hint(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    [
-        "flash_lite",
-        "flash-lite",
-        "flash",
-        "lite",
-        "mini",
-        "haiku",
-        "nano",
-        "small",
-        "fast",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
+/// Extracts the bare model name segment (after the last `/` and before any `:thinking` suffix)
+/// and checks conservative token-boundary matches against known lightweight model families.
+/// Never matches provider prefixes (e.g. `minimax/premium`) or arbitrary display labels.
+pub fn is_lightweight_model_id(raw_id: &str) -> bool {
+    let trimmed = raw_id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let after_provider = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    let model_segment = after_provider.split(':').next().unwrap_or(after_provider);
+    model_segment
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .any(|tok| {
+            let lower = tok.to_ascii_lowercase();
+            matches!(lower.as_str(), "flash" | "lite" | "mini" | "haiku" | "nano")
+        })
 }
 
 /// Picks a lightweight model strictly from enabled, ready providers that guarantee tool-free mode.
@@ -238,7 +240,7 @@ pub fn pick_lightweight_model(
         && let Some(fast_model) = provider
             .models
             .iter()
-            .find(|m| is_fast_model_hint(&m.id) || m.label.as_deref().is_some_and(is_fast_model_hint))
+            .find(|m| is_lightweight_model_id(&m.id))
     {
         return Some((
             provider.instance_id.clone(),
@@ -254,7 +256,7 @@ pub fn pick_lightweight_model(
         if let Some(fast_model) = provider
             .models
             .iter()
-            .find(|m| is_fast_model_hint(&m.id) || m.label.as_deref().is_some_and(is_fast_model_hint))
+            .find(|m| is_lightweight_model_id(&m.id))
         {
             return Some((
                 provider.instance_id.clone(),
@@ -894,6 +896,20 @@ mod tests {
     }
 
     #[test]
+    fn lightweight_model_matching_ignores_provider_prefixes_and_labels() {
+        assert!(!is_lightweight_model_id("minimax/premium"));
+        assert!(!is_lightweight_model_id("minimax/minimax-m1"));
+        assert!(!is_lightweight_model_id("anthropic/claude-opus-4-6"));
+        assert!(!is_lightweight_model_id("flash-provider/heavy-pro"));
+        assert!(is_lightweight_model_id("gemini-2.5-flash"));
+        assert!(is_lightweight_model_id("google/gemini-2.5-flash-lite"));
+        assert!(is_lightweight_model_id("claude-haiku-4-5"));
+        assert!(is_lightweight_model_id("openai/gpt-4o-mini"));
+        assert!(is_lightweight_model_id("deepseek/deepseek-v4.1-flash:low"));
+        assert!(is_lightweight_model_id("openai/gpt-4.1-nano"));
+    }
+
+    #[test]
     fn picks_only_lightweight_model_on_tool_free_ready_provider() {
         let descriptors = vec![
             make_descriptor("pi", true, ProviderStatus::Ready, vec![("heavy-pro", Some(true))]),
@@ -1080,8 +1096,8 @@ mod tests {
         let elapsed = start.elapsed();
         assert_eq!(res.source, TopicStarterSuggestionsSource::Fallback);
         assert!(
-            elapsed < Duration::from_millis(360),
-            "overall deadline must not multiply timeout across phases (elapsed={elapsed:?})"
+            elapsed < Duration::from_millis(240),
+            "overall deadline must not grant a second timeout after open (elapsed={elapsed:?})"
         );
         assert!(adapter.closed.load(Ordering::SeqCst));
     }

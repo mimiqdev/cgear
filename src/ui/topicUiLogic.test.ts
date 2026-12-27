@@ -379,6 +379,16 @@ describe("topicUiLogic", () => {
       { id: "effort", value: "high" },
     ]);
 
+    // Disallowed option values for a valid option ID must also be stripped.
+    const withInvalidValue = selectLeadProviderAndModel([codexWithOpt], {}, true, {
+      preferredModel: {
+        instanceId: "codex",
+        model: "gpt-5.4",
+        options: [{ id: "effort", value: "extreme" }],
+      },
+    });
+    expect(withInvalidValue.ok && withInvalidValue.modelSelection.options).toEqual([]);
+
     // Preferred model overrides default when eligible; last-used overrides recent.
     const preferred = selectLeadProviderAndModel([codex, agy], {}, false, {
       preferredModel: { instanceId: "agy", model: "gemini-neon", options: [] },

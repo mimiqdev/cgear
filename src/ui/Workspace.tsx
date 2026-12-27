@@ -45,8 +45,10 @@ import {
 import { MainSubagentStatus } from "./SubagentsTab";
 import { ApprovalBar } from "./ApprovalBar";
 import {
+  isEmptyTopicLeadThread,
   runStarterPromptSend,
   starterPromptContextKey,
+  type StarterPromptSendRequest,
 } from "./topicOnboardingLogic";
 import { clearComposerCache } from "./composerDraftState";
 import { ChatComposer, type CitationInsertRequest, type ComposerVimHandle } from "./ChatComposer";
@@ -185,24 +187,58 @@ export function Workspace(props: WorkspaceProps) {
   const topicViewMode = signal<TopicViewMode>("chat");
   const activeTopicInfo = computed(() => registry.getActiveTopic());
   const activeTopicCtx = computed(() => registry.getActiveTopicContext());
-  const sendingStarterPromptKey = signal<string | null>(null);
-  const sendingStarterPrompt = computed(() => {
+  const sendingStarterPromptKeys = signal<ReadonlySet<string>>(new Set());
+  const dismissedOnboardingOpeningKey = signal<string | null>(null);
+  const activeOpeningKey = computed<string | null>(() => {
     const envId = registry.activeEnvironmentId();
     const threadId = registry.activeStore()?.activeThreadId() ?? null;
-    if (envId === null || threadId === null) return false;
-    return sendingStarterPromptKey() === starterPromptContextKey(envId, threadId);
+    if (envId === null || threadId === null) return null;
+    return starterPromptContextKey(envId, threadId);
+  });
+  let lastOpeningKey: string | null = null;
+  effect(() => {
+    const nextKey = activeOpeningKey();
+    if (nextKey !== lastOpeningKey) {
+      lastOpeningKey = nextKey;
+      dismissedOnboardingOpeningKey.set(null);
+    }
+  });
+  const onboardingDismissed = computed(() => {
+    const opening = activeOpeningKey();
+    return opening !== null && dismissedOnboardingOpeningKey() === opening;
+  });
+  const markOnboardingDismissed = (envId: EnvironmentId, threadId: ThreadId) => {
+    const key = starterPromptContextKey(envId, threadId);
+    if (activeOpeningKey() === key) {
+      dismissedOnboardingOpeningKey.set(key);
+    }
+  };
+  const sendingStarterPrompt = computed(() => {
+    const opening = activeOpeningKey();
+    return opening !== null && sendingStarterPromptKeys().has(opening);
   });
 
-  const handleSendTopicStarterPrompt = async (prompt: string) => {
-    const envId = registry.activeEnvironmentId();
-    const thread = activeThread();
-    if (envId === null || thread === null) return;
+  const handleSendTopicStarterPrompt = async (request: StarterPromptSendRequest) => {
     await runStarterPromptSend({
-      environmentId: envId,
-      threadId: thread.id,
-      prompt,
+      environmentId: request.environmentId,
+      threadId: request.threadId,
+      prompt: request.prompt,
       getDraft: (e, t) => registry.getDraft(e, t),
       setDraft: (e, t, text) => registry.setDraft(e, t, text),
+      canSend: (e, t) => {
+        const store = registry.getStore(e);
+        const thread = store?.threads().find((item) => item.id === t) ?? null;
+        const topic = store?.getTopicByLeadThreadId(t) ?? null;
+        if (thread === null || topic === null) return false;
+        const detailItems = store?.getThreadDetail(t)?.items.length ?? 0;
+        return isEmptyTopicLeadThread({
+          activeTopic: topic,
+          activeThreadId: t,
+          itemCount: thread.itemCount,
+          hasItems: detailItems > 0,
+          hasActiveRun: thread.activeRunId !== null,
+        });
+      },
       dispatchSend: async (e, t, text) => {
         await dispatchChecked(registry, e, {
           type: "runSendMessage",
@@ -214,8 +250,10 @@ export function Workspace(props: WorkspaceProps) {
           queueIfRunning: false,
         });
       },
+      onSent: (e, t) => markOnboardingDismissed(e, t),
       isActiveThread: (e, t) =>
-        registry.activeEnvironmentId() === e && activeThread()?.id === t,
+        registry.activeEnvironmentId() === e &&
+        (registry.activeStore()?.activeThreadId() ?? null) === t,
       onDraftConflict: () => {
         toast.info("Send or clear your current draft before using a starter prompt.");
       },
@@ -225,8 +263,15 @@ export function Workspace(props: WorkspaceProps) {
       onFocusComposer: () => {
         focusedEditor?.focus();
       },
-      onBusyChange: (busyKey) => sendingStarterPromptKey.set(busyKey),
-      getBusyKey: () => sendingStarterPromptKey(),
+      isKeyBusy: (originKey) => sendingStarterPromptKeys().has(originKey),
+      setKeyBusy: (originKey, busy) => {
+        sendingStarterPromptKeys.update((prev) => {
+          const next = new Set(prev);
+          if (busy) next.add(originKey);
+          else next.delete(originKey);
+          return next;
+        });
+      },
     });
   };
   const anchoredAttentionKey = signal<AttentionKey | null>(null);
@@ -2332,7 +2377,8 @@ export function Workspace(props: WorkspaceProps) {
                       timelineVimController = controller;
                     }}
                     sendingStarterPrompt={sendingStarterPrompt()}
-                    onSelectStarterPrompt={(prompt) => void handleSendTopicStarterPrompt(prompt)}
+                    onboardingDismissed={onboardingDismissed()}
+                    onSelectStarterPrompt={(request) => void handleSendTopicStarterPrompt(request)}
                   />
                   <If when={activeThread()?.lineage.relationshipToParent === "subagent"}>
                     <MainSubagentStatus registry={registry} />
@@ -2352,6 +2398,7 @@ export function Workspace(props: WorkspaceProps) {
                     onVimHandle={(handle) => {
                       composerVimHandle = handle;
                     }}
+                    onUserInputActivity={markOnboardingDismissed}
                     pendingQuote={pendingQuote()}
                     onClearQuote={clearActiveQuote}
                     pendingTerminalContexts={pendingTerminalContexts()}

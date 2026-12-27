@@ -501,72 +501,70 @@ function buildHttpError(status: number, statusText: string, body: string): RpcHt
   return new RpcHttpError(status, fallback, null);
 }
 
-function withTimeout(init: RequestInit): RequestInit {
-  const callerSignal = init.signal;
-  if (callerSignal === undefined || callerSignal === null) {
-    return { ...init, signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) };
-  }
-  if (callerSignal.aborted) {
-    return init;
-  }
-  const controller = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
-    timer = null;
-    if (!controller.signal.aborted) {
-      controller.abort(new DOMException("The operation timed out.", "TimeoutError"));
-    }
-  }, HTTP_TIMEOUT_MS);
-  const cleanup = () => {
-    if (timer !== null) {
-      clearTimeout(timer);
-      timer = null;
-    }
-    callerSignal.removeEventListener("abort", onCallerAbort);
-  };
-  const onCallerAbort = () => {
-    cleanup();
-    if (!controller.signal.aborted) {
-      controller.abort(callerSignal.reason);
-    }
-  };
-  callerSignal.addEventListener("abort", onCallerAbort, { once: true });
-  controller.signal.addEventListener("abort", cleanup, { once: true });
-  return { ...init, signal: controller.signal };
+interface ManagedAbort {
+  signal: AbortSignal;
+  cleanup: () => void;
 }
 
-async function fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
-  const callerSignal = init.signal;
-  if (callerSignal === undefined || callerSignal === null) {
-    return fetch(url, { ...init, signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) });
-  }
-  if (callerSignal.aborted) {
-    return fetch(url, init);
-  }
+function createManagedTimeoutAbort(
+  callerSignal: AbortSignal | null | undefined,
+  timeoutMs = HTTP_TIMEOUT_MS,
+): ManagedAbort {
   const controller = new AbortController();
+  let cleaned = false;
   let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
     timer = null;
     if (!controller.signal.aborted) {
       controller.abort(new DOMException("The operation timed out.", "TimeoutError"));
     }
-  }, HTTP_TIMEOUT_MS);
+  }, timeoutMs);
+
+  const onCallerAbort = () => {
+    if (!controller.signal.aborted) {
+      controller.abort(callerSignal?.reason);
+    }
+  };
+
   const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
     if (timer !== null) {
       clearTimeout(timer);
       timer = null;
     }
-    callerSignal.removeEventListener("abort", onCallerAbort);
-  };
-  const onCallerAbort = () => {
-    cleanup();
-    if (!controller.signal.aborted) {
-      controller.abort(callerSignal.reason);
+    if (callerSignal !== undefined && callerSignal !== null) {
+      callerSignal.removeEventListener("abort", onCallerAbort);
     }
   };
-  callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+
+  if (callerSignal !== undefined && callerSignal !== null) {
+    if (callerSignal.aborted) {
+      cleanup();
+      controller.abort(callerSignal.reason);
+    } else {
+      callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+  }
+
+  return { signal: controller.signal, cleanup };
+}
+
+/**
+ * Executes `fetch` and consumes the response body while keeping both caller abort
+ * and the HTTP timeout active until body reading finishes.
+ */
+export async function fetchWithBodyTimeout<T>(
+  url: string,
+  init: RequestInit,
+  readBody: (response: Response) => Promise<T>,
+  timeoutMs = HTTP_TIMEOUT_MS,
+): Promise<T> {
+  const managed = createManagedTimeoutAbort(init.signal, timeoutMs);
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    const response = await fetch(url, { ...init, signal: managed.signal });
+    return await readBody(response);
   } finally {
-    cleanup();
+    managed.cleanup();
   }
 }
 
@@ -656,9 +654,9 @@ async function requestE2eTunnel(
   if (cachedSession !== undefined) {
     const fastTx = await cachedSession.encryptRequest(innerReq);
     if (fastTx !== null) {
-      const response = await fetch(
+      const { response, outerText } = await fetchWithBodyTimeout(
         tunnelUrl,
-        withTimeout({
+        {
           method: "POST",
           headers: {
             Accept: "application/json",
@@ -668,10 +666,12 @@ async function requestE2eTunnel(
           ...(init.signal !== undefined ? { signal: init.signal } : {}),
           ...(init.cache !== undefined ? { cache: init.cache } : {}),
           redirect: "error",
-        }),
+        },
+        async (res) => {
+          assertSameOriginResponse(tunnelUrl, res);
+          return { response: res, outerText: await res.text() };
+        },
       );
-      assertSameOriginResponse(tunnelUrl, response);
-      const outerText = await response.text();
       if (!response.ok) {
         const httpErr = buildHttpError(response.status, response.statusText, outerText);
         if (httpE2eSessionsByKey.get(cacheKey) === cachedSession) {
@@ -700,9 +700,9 @@ async function requestE2eTunnel(
   }
 
   const tx = await encryptHttpTunnelWithNewSession(serverPublicKey, innerReq);
-  const response = await fetch(
+  const { response, outerText } = await fetchWithBodyTimeout(
     tunnelUrl,
-    withTimeout({
+    {
       method: "POST",
       headers: {
         Accept: "application/json",
@@ -712,10 +712,12 @@ async function requestE2eTunnel(
       ...(init.signal !== undefined ? { signal: init.signal } : {}),
       ...(init.cache !== undefined ? { cache: init.cache } : {}),
       redirect: "error",
-    }),
+    },
+    async (res) => {
+      assertSameOriginResponse(tunnelUrl, res);
+      return { response: res, outerText: await res.text() };
+    },
   );
-  assertSameOriginResponse(tunnelUrl, response);
-  const outerText = await response.text();
   if (!response.ok) {
     throw buildHttpError(response.status, response.statusText, outerText);
   }
@@ -764,9 +766,14 @@ async function requestJson<T>(url: string, init: RequestInit): Promise<T> {
     }
   }
 
-  const response = await fetchWithTimeout(url, { ...init, redirect: "error" });
-  assertSameOriginResponse(url, response);
-  const text = await response.text();
+  const { response, text } = await fetchWithBodyTimeout(
+    url,
+    { ...init, redirect: "error" },
+    async (res) => {
+      assertSameOriginResponse(url, res);
+      return { response: res, text: await res.text() };
+    },
+  );
   if (!response.ok) {
     throw buildHttpError(response.status, response.statusText, text);
   }
@@ -1113,24 +1120,26 @@ async function fetchBinaryBytes(
       findHeaderCaseInsensitive(innerResp.headers, "content-type") ?? "application/octet-stream";
     return { bytes, contentType };
   }
-  const response = await fetch(
+  return fetchWithBodyTimeout(
     url,
-    withTimeout({
+    {
       method: "GET",
       headers,
       ...(signal !== undefined ? { signal } : {}),
       redirect: "error",
-    }),
+    },
+    async (response) => {
+      assertSameOriginResponse(url, response);
+      if (!response.ok) {
+        throw buildHttpError(response.status, response.statusText, await response.text());
+      }
+      const buffer = await response.arrayBuffer();
+      return {
+        bytes: new Uint8Array(buffer),
+        contentType: response.headers.get("content-type") ?? "application/octet-stream",
+      };
+    },
   );
-  assertSameOriginResponse(url, response);
-  if (!response.ok) {
-    throw buildHttpError(response.status, response.statusText, await response.text());
-  }
-  const buffer = await response.arrayBuffer();
-  return {
-    bytes: new Uint8Array(buffer),
-    contentType: response.headers.get("content-type") ?? "application/octet-stream",
-  };
 }
 
 /** Fetches raw attachment bytes, routing through `POST /api/e2e` when the server key is pinned. */

@@ -980,9 +980,15 @@ impl ProviderAdapter for PiProviderAdapter {
             )
         };
         if is_tool_free {
+            launch.args.push("--no-session".to_owned());
             launch.args.push("--no-tools".to_owned());
             launch.args.push("--no-extensions".to_owned());
             launch.args.push("--no-mcp".to_owned());
+            launch.args.push("--no-skills".to_owned());
+            launch.args.push("--no-prompt-templates".to_owned());
+            launch.args.push("--no-themes".to_owned());
+            launch.args.push("--no-context-files".to_owned());
+            launch.args.push("--no-approve".to_owned());
         } else {
             let isolate_mcp = is_lead || input.runtime_policy.isolate_external_mcp;
             if isolate_mcp
@@ -1033,19 +1039,23 @@ impl ProviderAdapter for PiProviderAdapter {
             }
         };
 
-        let native_thread_id = match pi_record_str(&state_data, "sessionFile")
-            .and_then(|file| resolve_session_file(cwd, file))
-        {
-            Some(file) => file,
-            None => {
-                let has_display_id = pi_record_str(&state_data, "sessionId").is_some();
-                conn.terminate().await;
-                let detail = if has_display_id {
-                    "Pi get_state returned no persisted sessionFile (display sessionId cannot be used as a resume handle)"
-                } else {
-                    "Pi get_state returned no persisted sessionFile"
-                };
-                return Err(ProviderAdapterError::SessionOpenFailed(detail.to_owned()));
+        let native_thread_id = if is_tool_free {
+            format!("ephemeral-{}", input.session_id)
+        } else {
+            match pi_record_str(&state_data, "sessionFile")
+                .and_then(|file| resolve_session_file(cwd, file))
+            {
+                Some(file) => file,
+                None => {
+                    let has_display_id = pi_record_str(&state_data, "sessionId").is_some();
+                    conn.terminate().await;
+                    let detail = if has_display_id {
+                        "Pi get_state returned no persisted sessionFile (display sessionId cannot be used as a resume handle)"
+                    } else {
+                        "Pi get_state returned no persisted sessionFile"
+                    };
+                    return Err(ProviderAdapterError::SessionOpenFailed(detail.to_owned()));
+                }
             }
         };
 

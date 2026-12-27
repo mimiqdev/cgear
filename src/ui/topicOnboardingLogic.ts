@@ -10,6 +10,11 @@ export const GENERATED_SUGGESTIONS_TTL_MS = 30 * 60 * 1000;
 export const FALLBACK_SUGGESTIONS_TTL_MS = 60 * 1000;
 const MAX_CLIENT_CACHE_ENTRIES = 64;
 
+export interface BoundProjectIdentity {
+  projectId: string;
+  title: string;
+}
+
 export interface EmptyLeadCheckInput {
   activeTopic: TopicShell | null;
   activeThreadId: ThreadId | null;
@@ -17,12 +22,19 @@ export interface EmptyLeadCheckInput {
   hasItems: boolean;
   hasActiveRun: boolean;
   hasDraft?: boolean;
+  dismissed?: boolean;
 }
 
 export function isEmptyTopicLeadThread(input: EmptyLeadCheckInput): boolean {
   if (input.activeTopic === null) return false;
   if (input.activeThreadId !== input.activeTopic.leadThreadId) return false;
-  if (input.itemCount > 0 || input.hasItems || input.hasActiveRun || input.hasDraft === true) {
+  if (
+    input.itemCount > 0 ||
+    input.hasItems ||
+    input.hasActiveRun ||
+    input.hasDraft === true ||
+    input.dismissed === true
+  ) {
     return false;
   }
   return true;
@@ -76,21 +88,28 @@ export function buildFallbackTopicOnboarding(
   };
 }
 
-export function boundProjectsFingerprint(
-  projects: readonly { projectId: string; note?: string }[] | undefined,
-): string {
-  if (!projects || projects.length === 0) return "";
-  return projects
-    .map((entry) => `${entry.projectId}:${(entry.note ?? "").trim()}`)
-    .sort()
-    .join("|");
-}
-
+/**
+ * Deterministic structured serialization of the exact prompt inputs shared with the server:
+ * `(environmentId, topicId, briefRevision, title, sorted [(projectId, title)])`.
+ */
 export function onboardingCacheKey(
   environmentId: string,
-  topic: Pick<TopicShell, "id" | "briefRevision" | "title" | "projects">,
+  topic: Pick<TopicShell, "id" | "briefRevision" | "title">,
+  boundProjects: readonly BoundProjectIdentity[],
 ): string {
-  return `${environmentId}:${topic.id}:${topic.briefRevision}:${topic.title.trim()}:${boundProjectsFingerprint(topic.projects)}`;
+  const sortedProjects = [...boundProjects]
+    .map((entry) => [entry.projectId, entry.title] as const)
+    .sort((a, b) => {
+      if (a[0] !== b[0]) return a[0].localeCompare(b[0]);
+      return a[1].localeCompare(b[1]);
+    });
+  return JSON.stringify([
+    environmentId,
+    topic.id,
+    topic.briefRevision,
+    topic.title.trim(),
+    sortedProjects,
+  ]);
 }
 
 interface CachedOnboardingEntry {
@@ -135,6 +154,12 @@ export class TopicOnboardingCache {
   }
 }
 
+export interface StarterPromptSendRequest {
+  environmentId: EnvironmentId;
+  threadId: ThreadId;
+  prompt: string;
+}
+
 export interface StarterPromptSendDeps {
   environmentId: EnvironmentId;
   threadId: ThreadId;
@@ -142,26 +167,34 @@ export interface StarterPromptSendDeps {
   getDraft: (envId: EnvironmentId, threadId: ThreadId) => string;
   setDraft: (envId: EnvironmentId, threadId: ThreadId, text: string) => Promise<void>;
   dispatchSend: (envId: EnvironmentId, threadId: ThreadId, text: string) => Promise<void>;
+  canSend?: (envId: EnvironmentId, threadId: ThreadId) => boolean;
   isActiveThread: (envId: EnvironmentId, threadId: ThreadId) => boolean;
   onDraftConflict: () => void;
   onError: (err: unknown) => void;
   onFocusComposer: () => void;
-  onBusyChange: (busyKey: string | null) => void;
-  getBusyKey: () => string | null;
+  isKeyBusy: (originKey: string) => boolean;
+  setKeyBusy: (originKey: string, busy: boolean) => void;
+  onSent?: (envId: EnvironmentId, threadId: ThreadId) => void;
 }
 
 export function starterPromptContextKey(envId: EnvironmentId, threadId: ThreadId): string {
-  return `${envId}:${threadId}`;
+  return JSON.stringify([envId, threadId]);
 }
 
 /**
- * Safely dispatches a starter prompt from an empty Lead thread without clobbering
- * any draft typed before click or while the dispatch request is in flight.
+ * Safely dispatches a starter prompt from an empty Lead thread using a per-thread
+ * busy Set so concurrent `A -> B -> A` switches can never send A twice, and never
+ * overwrites a draft typed before click or while dispatch is in flight.
  */
-export async function runStarterPromptSend(deps: StarterPromptSendDeps): Promise<"sent" | "conflict" | "error" | "skipped"> {
+export async function runStarterPromptSend(
+  deps: StarterPromptSendDeps,
+): Promise<"sent" | "conflict" | "error" | "skipped"> {
   const text = deps.prompt.trim();
   const originKey = starterPromptContextKey(deps.environmentId, deps.threadId);
-  if (!text || deps.getBusyKey() === originKey) return "skipped";
+  if (!text || deps.isKeyBusy(originKey)) return "skipped";
+  if (deps.canSend !== undefined && !deps.canSend(deps.environmentId, deps.threadId)) {
+    return "skipped";
+  }
 
   if (deps.getDraft(deps.environmentId, deps.threadId).trim().length > 0) {
     deps.onDraftConflict();
@@ -171,9 +204,10 @@ export async function runStarterPromptSend(deps: StarterPromptSendDeps): Promise
     return "conflict";
   }
 
-  deps.onBusyChange(originKey);
+  deps.setKeyBusy(originKey, true);
   try {
     await deps.dispatchSend(deps.environmentId, deps.threadId, text);
+    deps.onSent?.(deps.environmentId, deps.threadId);
     return "sent";
   } catch (err) {
     // Only restore the starter prompt when the originating draft is still empty.
@@ -186,9 +220,7 @@ export async function runStarterPromptSend(deps: StarterPromptSendDeps): Promise
     }
     return "error";
   } finally {
-    if (deps.getBusyKey() === originKey) {
-      deps.onBusyChange(null);
-    }
+    deps.setKeyBusy(originKey, false);
   }
 }
 
