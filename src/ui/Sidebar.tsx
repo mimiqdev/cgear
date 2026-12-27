@@ -34,6 +34,8 @@ import type {
   ThreadId,
   ThreadShell,
   ThreadStatus,
+  TopicId,
+  TopicShell,
 } from "../contracts";
 import type { ClientRegistry, ConnectionState, ThemePreference } from "../runtime";
 import {
@@ -116,8 +118,12 @@ import {
 import { resolveSidebarThreadPullRequest } from "./sidebarPullRequest";
 import {
   buildSidebarListRows,
+  buildTopicTreeRows,
+  collectTopicThreadIdsByEnv,
   type SidebarListEnvironmentInput,
   type SidebarListRow,
+  type SidebarTopicsSectionInput,
+  type TopicLeadMeta,
 } from "./sidebarListRows";
 import {
   getVisibleUnifiedEntries,
@@ -161,6 +167,7 @@ import {
   buildProjectMenuEntries,
   buildSidebarHeaderMenuEntries,
   buildThreadMenuEntries,
+  buildTopicLeadMenuEntries,
   resolveSidebarContextMenuOpen,
   SIDEBAR_MENU_POPUP_CLASS,
   SidebarMenuItems,
@@ -211,7 +218,7 @@ export interface SidebarProps {
   }) => void;
   activePage?: Accessor<SidebarMainPage>;
   onOpenPage?: (page: SidebarMainPage) => void;
-  topicViewMode?: Accessor<"chat" | "overview">;
+  onOpenTopicOverview?: (environmentId: EnvironmentId, topicId: TopicId) => void;
   openAddProjectSignal?: Accessor<number>;
   onCollapseSidebar?: () => void;
   onResetSidebarWidth?: () => void;
@@ -460,38 +467,139 @@ export function Sidebar(props: SidebarProps) {
   const rowMoveGuard = createRowMoveGuard();
   const sidebarError = signal<string | null>(null);
   const collapsedProjects = signal<Record<string, boolean>>({});
+  const collapsedThreads = signal<Record<string, boolean>>({});
+  const collapsedThreadKeys = computed<ReadonlySet<string>>(() => {
+    const record = collapsedThreads();
+    const set = new Set<string>();
+    for (const [key, flag] of Object.entries(record)) {
+      if (flag) set.add(key);
+    }
+    return set;
+  });
+  const toggleThreadCollapsed = (threadKey: string) => {
+    rowMoveGuard.recordUserInput();
+    const current = collapsedThreads();
+    const next = { ...current };
+    if (next[threadKey] === true) delete next[threadKey];
+    else next[threadKey] = true;
+    collapsedThreads.set(next);
+  };
   const newTopicDialogOpen = signal(false);
   const topicsCollapsed = signal(false);
 
-  const sidebarTopics = computed(() => {
-    const showArchived = threadFilter() === "archived";
-    const envs = props.registry.environments();
-    const out: { environmentId: EnvironmentId; topic: import("../contracts").TopicShell }[] = [];
-    for (const env of envs) {
-      const store = props.registry.getStore(env.environmentId);
-      if (!store) continue;
-      for (const topic of sortSidebarTopics(filterVisibleTopics(store.topics(), showArchived))) {
-        out.push({ environmentId: env.environmentId, topic });
-      }
-    }
-    return out;
-  });
-
-  const leadThreadIdsByEnv = computed(() => {
-    const map = new Map<EnvironmentId, ReadonlySet<ThreadId>>();
-    for (const entry of props.registry.allEnvironmentEntries()) {
-      const ids = new Set<ThreadId>();
-      for (const topic of entry.store.topics()) {
-        ids.add(topic.leadThreadId);
-      }
-      map.set(entry.environmentId, ids);
+  const entries = computed(() => props.registry.allEnvironmentEntries());
+  const defaultEnvId = computed<EnvironmentId | null>(
+    () => props.registry.activeEnvironmentId() ?? entries()[0]?.environmentId ?? null,
+  );
+  const threadsByEnv = computed(() => {
+    const map = new Map<EnvironmentId, readonly ThreadShell[]>();
+    for (const entry of entries()) {
+      map.set(entry.environmentId, entry.store.threads());
     }
     return map;
   });
-
-  const isListedNonLeadThread = (environmentId: EnvironmentId, thread: ThreadShell): boolean =>
+  const topicsByEnv = computed(() => {
+    const map = new Map<EnvironmentId, readonly TopicShell[]>();
+    for (const entry of entries()) {
+      map.set(entry.environmentId, entry.store.topics());
+    }
+    return map;
+  });
+  const topicThreadIdsByEnv = computed(() =>
+    collectTopicThreadIdsByEnv(topicsByEnv(), threadsByEnv()),
+  );
+  const isListedNonTopicThread = (environmentId: EnvironmentId, thread: ThreadShell): boolean =>
     isListedSidebarThread(thread) &&
-    !(leadThreadIdsByEnv().get(environmentId)?.has(thread.id) ?? false);
+    !(topicThreadIdsByEnv().get(environmentId)?.has(thread.id) ?? false);
+
+  const topicsSection = computed<SidebarTopicsSectionInput>(() => {
+    const currentEntries = entries();
+    if (currentEntries.length === 0) {
+      return {
+        collapsed: topicsCollapsed(),
+        showArchived: false,
+        totalCount: 0,
+        rows: [],
+        showHeader: false,
+        showEmptyState: false,
+      };
+    }
+    const filter = threadFilter();
+    const showArchived = filter === "archived";
+    const query = searchQuery();
+    const searching = query.trim() !== "";
+    const collapsedKeys = collapsedThreadKeys();
+    const rows: ReturnType<typeof buildTopicTreeRows> = [];
+    let visibleTopicCount = 0;
+    for (const entry of currentEntries) {
+      const envTopics = sortSidebarTopics(
+        filterVisibleTopics(entry.store.topics(), showArchived),
+      );
+      const envThreads = entry.store.threads();
+      const envName = entry.saved.displayName;
+      const connectionState = entry.store.connectionState();
+      for (const topic of envTopics) {
+        const treeRows = buildTopicTreeRows({
+          entry: {
+            environmentId: entry.environmentId,
+            environmentName: envName,
+            connectionState,
+            topic,
+            threads: envThreads,
+            attentionCount: props.registry.getTopicPendingAttention(
+              entry.environmentId,
+              topic.id,
+            ).length,
+          },
+          showArchived,
+          searchQuery: query,
+          threadFilter: filter,
+          collapsedThreadKeys: collapsedKeys,
+        });
+        if (treeRows.length > 0) {
+          visibleTopicCount += 1;
+          rows.push(...treeRows);
+        }
+      }
+    }
+    const isAllOrArchived = filter === "all" || filter === "archived";
+    const showHeader = isAllOrArchived
+      ? !searching || rows.length > 0
+      : rows.length > 0;
+    return {
+      collapsed: topicsCollapsed(),
+      showArchived,
+      totalCount: visibleTopicCount,
+      rows,
+      showHeader,
+      showEmptyState: !searching && isAllOrArchived,
+    };
+  });
+  const topicLeadThreadKeys = computed<ReadonlySet<string>>(() => {
+    const keys = new Set<string>();
+    for (const item of topicsSection().rows) {
+      if (item.topicLead !== undefined) {
+        keys.add(threadIdentityKey(item.environmentId, item.row.thread.id));
+      }
+    }
+    return keys;
+  });
+  const topicNavigableEntries = computed<SidebarVisibleThreadEntry[]>(() => {
+    const section = topicsSection();
+    if (!section.showHeader || section.collapsed) return [];
+    return section.rows.map((item) => {
+      const key = threadIdentityKey(item.environmentId, item.row.thread.id);
+      return {
+        key,
+        domId: safeDomToken(key),
+        environmentId: item.environmentId,
+        environmentName: item.environmentName,
+        projectId: item.row.thread.projectId,
+        scopeKey: item.scopeKey,
+        thread: item.row.thread,
+      };
+    });
+  });
   const notifications = props.notifications ?? createNotificationSettings(
     props.notificationCapabilities, props.notificationStorage,
   );
@@ -514,23 +622,12 @@ export function Sidebar(props: SidebarProps) {
     saveSidebarOrganizationPreferences(next, props.organizationStorage);
   };
 
-  const entries = computed(() => props.registry.allEnvironmentEntries());
-  const defaultEnvId = computed<EnvironmentId | null>(
-    () => props.registry.activeEnvironmentId() ?? entries()[0]?.environmentId ?? null,
-  );
-  const threadsByEnv = computed(() => {
-    const map = new Map<EnvironmentId, readonly ThreadShell[]>();
-    for (const entry of entries()) {
-      map.set(entry.environmentId, entry.store.threads());
-    }
-    return map;
-  });
   const listedThreadsByEnv = computed(() => {
     const map = new Map<EnvironmentId, readonly ThreadShell[]>();
     for (const entry of entries()) {
       map.set(
         entry.environmentId,
-        entry.store.threads().filter((thread) => isListedNonLeadThread(entry.environmentId, thread)),
+        entry.store.threads().filter((thread) => isListedNonTopicThread(entry.environmentId, thread)),
       );
     }
     return map;
@@ -661,6 +758,7 @@ export function Sidebar(props: SidebarProps) {
           filter,
           group.displayName,
           effectiveSnoozedKeys(),
+          collapsedThreadKeys(),
         ).length > 0
       );
     });
@@ -690,8 +788,9 @@ export function Sidebar(props: SidebarProps) {
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
     if (envId === null || threadId === null) return null;
-    // Topic Workers are shown exclusively via Scheme 3's ephemeral ↳ Worker row under Topics,
-    // never duplicated inside the Projects thread list.
+    // Topic Leads, Workers, and their descendants are shown exclusively inside the Topics
+    // section of the main list, never duplicated inside the Projects/Threads list.
+    if (topicThreadIdsByEnv().get(envId)?.has(threadId) === true) return null;
     if (props.registry.getTopicForThread(envId, threadId) !== null) return null;
     const entry = entries().find((item) => item.environmentId === envId);
     const thread = entry?.store.threads().find((item) => item.id === threadId);
@@ -720,7 +819,7 @@ export function Sidebar(props: SidebarProps) {
         projects: entry.store.projects(),
         threads: entry.store
           .threads()
-          .filter((thread) => isListedNonLeadThread(entry.environmentId, thread)),
+          .filter((thread) => isListedNonTopicThread(entry.environmentId, thread)),
       })),
       snoozedKeys: effectiveSnoozedKeys(),
       snoozeEntries: snoozeState().entries,
@@ -1187,7 +1286,7 @@ export function Sidebar(props: SidebarProps) {
     for (const entry of entries()) {
       if (scoped !== null && entry.environmentId !== scoped.environmentId) continue;
       for (const thread of entry.store.threads()) {
-        if (!isListedNonLeadThread(entry.environmentId, thread)) continue;
+        if (!isListedNonTopicThread(entry.environmentId, thread)) continue;
         if (scoped !== null && thread.projectId !== scoped.project.id) continue;
         items.push({ environmentId: entry.environmentId, thread });
       }
@@ -1217,7 +1316,7 @@ export function Sidebar(props: SidebarProps) {
         projectTitles.set(project.id, project.title);
       }
       for (const thread of entry.store.threads()) {
-        if (!isListedNonLeadThread(entry.environmentId, thread)) continue;
+        if (!isListedNonTopicThread(entry.environmentId, thread)) continue;
         if (scoped !== null && thread.projectId !== scoped.project.id) continue;
         if (thread.archivedAt !== null) continue;
         if (thread.lineage.relationshipToParent === "subagent") continue;
@@ -1267,13 +1366,19 @@ export function Sidebar(props: SidebarProps) {
   );
 
   const orderedVisibleThreads = computed<SidebarVisibleThreadEntry[]>(() => {
+    const topicWorkers = topicNavigableEntries().filter(
+      (entry) => !topicLeadThreadKeys().has(entry.key),
+    );
     if (isUnifiedMode()) {
-      return getVisibleUnifiedEntries(unifiedSections(), {
-        threadFilter: threadFilter(),
-        snoozedExpanded: unifiedSnoozedExpanded(),
-        settledExpanded: unifiedSettledExpanded(),
-        archivedExpanded: showArchivedDock() && unifiedArchivedExpanded(),
-      });
+      return [
+        ...topicWorkers,
+        ...getVisibleUnifiedEntries(unifiedSections(), {
+          threadFilter: threadFilter(),
+          snoozedExpanded: unifiedSnoozedExpanded(),
+          settledExpanded: unifiedSettledExpanded(),
+          archivedExpanded: showArchivedDock() && unifiedArchivedExpanded(),
+        }),
+      ];
     }
     const base = buildOrderedVisibleThreadEntries({
       environments: entries().map((entry) => ({
@@ -1296,6 +1401,7 @@ export function Sidebar(props: SidebarProps) {
       activeEnvironmentId: props.registry.activeEnvironmentId(),
       groupedProjects: groupedProjects(),
       snoozedKeys: effectiveSnoozedKeys(),
+      collapsedThreadKeys: collapsedThreadKeys(),
     });
     const extra: SidebarVisibleThreadEntry[] = [];
     if (showSnoozedShelf() && snoozeState().shelfExpanded) {
@@ -1304,7 +1410,22 @@ export function Sidebar(props: SidebarProps) {
     if (showArchivedDock() && unifiedArchivedExpanded()) {
       extra.push(...archivedDockEntries());
     }
-    return extra.length > 0 ? [...base, ...extra] : base;
+    return [...topicWorkers, ...base, ...extra];
+  });
+  const orderedNavigableThreads = computed<SidebarVisibleThreadEntry[]>(() => {
+    const topicRows = topicNavigableEntries();
+    if (topicRows.length === 0) return orderedVisibleThreads();
+    const topicKeySet = new Set(topicRows.map((item) => item.key));
+    const rest = orderedVisibleThreads().filter((item) => !topicKeySet.has(item.key));
+    return [...topicRows, ...rest];
+  });
+  const orderedNavigableKeys = computed<string[]>(() =>
+    orderedNavigableThreads().map((item) => item.key),
+  );
+  const navigableThreadByKey = computed<Map<string, SidebarVisibleThreadEntry>>(() => {
+    const map = new Map<string, SidebarVisibleThreadEntry>();
+    for (const item of orderedNavigableThreads()) map.set(item.key, item);
+    return map;
   });
   const orderedVisibleKeys = computed<string[]>(() =>
     orderedVisibleThreads().map((item) => item.key),
@@ -2002,6 +2123,7 @@ export function Sidebar(props: SidebarProps) {
     selectionState,
     bulkBusy: computed(() => bulkProgress() !== null),
     bulkMenuEntries,
+    activePage: props.activePage,
     vimActive: computed(() => props.vimActive?.() ?? false),
     vimCursorKey: computed(() => props.vimCursorKey?.() ?? null),
     onRecordUserInput: () => rowMoveGuard.recordUserInput(),
@@ -2029,10 +2151,17 @@ export function Sidebar(props: SidebarProps) {
   };
 
   if (props.onVimController !== undefined) {
+    const navigableOpenThreadKey = (): string | null => {
+      const envId = props.registry.activeEnvironmentId();
+      const threadId = props.registry.activeThreadId();
+      if (envId === null || threadId === null) return null;
+      const key = threadIdentityKey(envId, threadId);
+      return navigableThreadByKey().has(key) ? key : null;
+    };
     const moveCursor = (delta: number): string | null => {
-      const keys = orderedVisibleKeys();
+      const keys = orderedNavigableKeys();
       if (keys.length === 0) return null;
-      const current = props.vimCursorKey?.() ?? visibleOpenThreadKey();
+      const current = props.vimCursorKey?.() ?? navigableOpenThreadKey();
       const baseIndex = current !== null ? keys.indexOf(current) : -1;
       const startIndex = baseIndex >= 0 ? baseIndex : 0;
       const nextIndex = Math.max(0, Math.min(keys.length - 1, startIndex + delta));
@@ -2044,7 +2173,7 @@ export function Sidebar(props: SidebarProps) {
       return nextKey;
     };
     const jumpTop = (): string | null => {
-      const keys = orderedVisibleKeys();
+      const keys = orderedNavigableKeys();
       const first = keys[0] ?? null;
       if (first !== null) {
         props.onVimCursorKeyChange?.(first);
@@ -2053,7 +2182,7 @@ export function Sidebar(props: SidebarProps) {
       return first;
     };
     const jumpBottom = (): string | null => {
-      const keys = orderedVisibleKeys();
+      const keys = orderedNavigableKeys();
       const last = keys[keys.length - 1] ?? null;
       if (last !== null) {
         props.onVimCursorKeyChange?.(last);
@@ -2062,10 +2191,19 @@ export function Sidebar(props: SidebarProps) {
       return last;
     };
     const openCursor = (): boolean => {
-      const key = props.vimCursorKey?.() ?? visibleOpenThreadKey();
+      const key = props.vimCursorKey?.() ?? navigableOpenThreadKey();
       if (key === null) return false;
-      const entry = visibleThreadByKey().get(key);
+      const entry = navigableThreadByKey().get(key);
       if (entry === undefined) return false;
+      if (topicLeadThreadKeys().has(entry.key)) {
+        props.registry.selectEnvironmentProjectThread(
+          entry.environmentId,
+          entry.projectId,
+          entry.thread.id,
+        );
+        props.onOpenPage?.("chat");
+        return true;
+      }
       handleThreadPress(entry);
       return true;
     };
@@ -2185,6 +2323,8 @@ export function Sidebar(props: SidebarProps) {
       visibleGroupKeyRows: visibleGroupKeyRows(),
       threadsByEnv: listedThreadsByEnv(),
       collapsedProjects: collapsedProjects(),
+      collapsedThreadKeys: collapsedThreadKeys(),
+      topicsSection: topicsSection(),
       snoozedKeys: effectiveSnoozedKeys(),
       showBottomSnoozedShelf: showSnoozedShelf(),
       bottomSnoozedExpanded: snoozeState().shelfExpanded,
@@ -3117,180 +3257,6 @@ export function Sidebar(props: SidebarProps) {
         </View>
       </If>
 
-      {/* Scheme A: Topics primary section above Projects */}
-      <View testID="sidebar-topics-section" class="shrink-0 border-b border-border/60 px-2 py-1.5">
-        <View class="flex-row items-center justify-between px-1 pb-1">
-          <View
-            role="button"
-            focusable
-            onPress={() => topicsCollapsed.update((v) => !v)}
-            class="flex-row items-center gap-1.5"
-            testID="sidebar-topics-toggle"
-          >
-            <UiIcon
-              name={topicsCollapsed() ? "chevronRight" : "chevronDown"}
-              class="size-3 shrink-0 tint-muted-foreground"
-            />
-            <Text class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-              Topics
-            </Text>
-            <If when={sidebarTopics().length > 0}>
-              <Text class="text-[11px] text-muted-foreground/80">
-                {`${sidebarTopics().length}`}
-              </Text>
-            </If>
-          </View>
-          <View class="flex-row items-center gap-1">
-            <Button
-              variant={props.activePage?.() === "all-topics" ? "secondary" : "ghost"}
-              size="xs"
-              label="All"
-              class="h-5 px-1.5 text-[10px]"
-              onPress={() =>
-                props.onOpenPage?.(props.activePage?.() === "all-topics" ? "chat" : "all-topics")
-              }
-              testID="sidebar-all-topics"
-            />
-            <UiIconButton
-              icon="plus"
-              size="xs"
-              accessibilityLabel="New Topic"
-              onPress={() => newTopicDialogOpen.set(true)}
-              testID="sidebar-new-topic"
-            />
-          </View>
-        </View>
-
-        <If when={!topicsCollapsed()}>
-          <If when={sidebarTopics().length === 0}>
-            <Text class="px-2 py-1 text-[11px] text-muted-foreground/75">
-              {threadFilter() === "archived" ? "No archived topics" : "No topics yet"}
-            </Text>
-          </If>
-          <If when={sidebarTopics().length > 0}>
-            <Scroll style={{ maxHeight: 220 }} testID="sidebar-topics-scroll">
-              <View class="flex flex-col gap-0.5">
-                <Each of={sidebarTopics()} key={(entry) => `${entry.environmentId}:${entry.topic.id}`}>
-                  {(entry) => {
-                    const activeCtx = computed(() => props.registry.getActiveTopicContext());
-                    const isActiveTopicLead = computed(
-                      () =>
-                        props.registry.activeEnvironmentId() === entry().environmentId &&
-                        props.registry.activeThreadId() === entry().topic.leadThreadId &&
-                        (props.activePage?.() ?? "chat") === "chat",
-                    );
-                    const ephemeralWorker = computed(() => {
-                      const ctx = activeCtx();
-                      if (
-                        ctx === null ||
-                        !ctx.isViewingWorker ||
-                        ctx.environmentId !== entry().environmentId ||
-                        ctx.topic.id !== entry().topic.id ||
-                        (props.activePage?.() ?? "chat") !== "chat" ||
-                        (props.topicViewMode?.() ?? "chat") === "overview"
-                      ) {
-                        return null;
-                      }
-                      return ctx.activeThread;
-                    });
-                    const topicAttentionCount = computed(
-                      () =>
-                        props.registry.getTopicPendingAttention(
-                          entry().environmentId,
-                          entry().topic.id,
-                        ).length,
-                    );
-                    const topicIsRunning = computed(() => {
-                      const envStore = props.registry.getStore(entry().environmentId);
-                      if (envStore === null) return false;
-                      return envStore.threads().some((t) => {
-                        const belongs =
-                          t.id === entry().topic.leadThreadId ||
-                          t.lineage.parentThreadId === entry().topic.leadThreadId ||
-                          t.attachedTopicId === entry().topic.id;
-                        return (
-                          belongs &&
-                          (t.archivedAt === undefined || t.archivedAt === null) &&
-                          (t.status === "running" || t.status === "waiting_approval")
-                        );
-                      });
-                    });
-                    const topicIsStale = computed(() => {
-                      const envStore = props.registry.getStore(entry().environmentId);
-                      return envStore !== null && envStore.connectionState() !== "connected";
-                    });
-                    return (
-                      <View class="flex-col gap-0.5">
-                        <View
-                          role="button"
-                          focusable
-                          testID={`sidebar-topic-${entry().topic.id}`}
-                          onPress={() => {
-                            props.registry.selectEnvironmentProjectThread(
-                              entry().environmentId,
-                              entry().topic.scratchProjectId,
-                              entry().topic.leadThreadId,
-                            );
-                            props.onOpenPage?.("chat");
-                          }}
-                          class="flex-row items-center justify-between gap-1.5 rounded-md px-2 py-1.5 hover:bg-accent/60"
-                          classList={{
-                            "bg-accent text-accent-foreground": isActiveTopicLead(),
-                          }}
-                        >
-                          <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
-                            <If when={topicIsRunning()}>
-                              <Spinner
-                                class="size-3 shrink-0 text-primary"
-                                accessibilityLabel="Topic running"
-                              />
-                            </If>
-                            <Text class="truncate text-xs font-medium text-foreground">
-                              {entry().topic.title}
-                            </Text>
-                          </View>
-                          <View class="shrink-0 flex-row items-center gap-1">
-                            <If when={topicAttentionCount() > 0}>
-                              <Badge variant="destructive" label={`${topicAttentionCount()}`} />
-                            </If>
-                            <If when={entry().topic.automationPaused}>
-                              <Badge variant="secondary" label="Paused" />
-                            </If>
-                            <If when={topicIsStale()}>
-                              <Badge variant="outline" label="Stale" />
-                            </If>
-                            <If when={(entry().topic.projects?.length ?? 0) > 0}>
-                              <Badge
-                                variant="outline"
-                                label={`${entry().topic.projects?.length ?? 0}p`}
-                              />
-                            </If>
-                          </View>
-                        </View>
-                        {/* Scheme 3: Ephemeral 1-row Worker indent (disappears when returning to Lead) */}
-                        <If when={ephemeralWorker()}>
-                          {(worker) => (
-                            <View
-                              testID={`sidebar-ephemeral-worker-${worker().id}`}
-                              class="ml-3 flex-row items-center gap-1.5 rounded-md bg-accent/70 px-2 py-1"
-                            >
-                              <Text class="text-[11px] text-muted-foreground">↳</Text>
-                              <Text class="flex-1 min-w-0 truncate text-[11px] font-medium text-accent-foreground">
-                                {worker().title || worker().id}
-                              </Text>
-                            </View>
-                          )}
-                        </If>
-                      </View>
-                    );
-                  }}
-                </Each>
-              </View>
-            </Scroll>
-          </If>
-        </If>
-      </View>
-
       <List
         ref={(node) => {
           sidebarListRef = node;
@@ -3304,6 +3270,80 @@ export function Sidebar(props: SidebarProps) {
       >
         {(row) => (
           <View class="w-full pb-0.5">
+            <If when={row().kind === "topics_section_header"}>
+              {() => {
+                const header = computed(
+                  () => row() as Extract<SidebarListRow, { kind: "topics_section_header" }>,
+                );
+                return (
+                  <View
+                    testID="sidebar-topics-section"
+                    class="flex-row items-center justify-between px-1 py-1"
+                  >
+                    <View
+                      role="button"
+                      focusable
+                      onPress={() => topicsCollapsed.update((v) => !v)}
+                      class="flex-row items-center gap-1.5"
+                      testID="sidebar-topics-toggle"
+                    >
+                      <UiIcon
+                        name="chevronRight"
+                        rotateDeg={() => resolveChevronRotateDeg(!header().collapsed)}
+                        recycleKey={() => "sec:topics:toggle"}
+                        class="size-3 shrink-0 tint-muted-foreground"
+                      />
+                      <Text class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                        Topics
+                      </Text>
+                      <If when={header().count > 0}>
+                        <Text class="text-[11px] text-muted-foreground/80">
+                          {`${header().count}`}
+                        </Text>
+                      </If>
+                    </View>
+                    <View class="flex-row items-center gap-1">
+                      <Button
+                        variant={props.activePage?.() === "all-topics" ? "secondary" : "ghost"}
+                        size="xs"
+                        label="All"
+                        class="h-5 px-1.5 text-[10px]"
+                        onPress={() =>
+                          props.onOpenPage?.(
+                            props.activePage?.() === "all-topics" ? "chat" : "all-topics",
+                          )
+                        }
+                        testID="sidebar-all-topics"
+                      />
+                      <UiIconButton
+                        icon="plus"
+                        size="xs"
+                        accessibilityLabel="New Topic"
+                        onPress={() => newTopicDialogOpen.set(true)}
+                        testID="sidebar-new-topic"
+                      />
+                    </View>
+                  </View>
+                );
+              }}
+            </If>
+
+            <If when={row().kind === "topics_empty"}>
+              {() => {
+                const empty = computed(
+                  () => row() as Extract<SidebarListRow, { kind: "topics_empty" }>,
+                );
+                return (
+                  <Text class="px-2 py-1 text-[11px] text-muted-foreground/75">
+                    {empty().showArchived ? "No archived topics" : "No topics yet"}
+                  </Text>
+                );
+              }}
+            </If>
+
+            <If when={row().kind === "section_divider"}>
+              <View class="my-1 border-b border-border/60" />
+            </If>
             <If when={row().kind === "empty_no_server"}>
               <Empty class="border-0 px-2 py-6">
                 <EmptyHeader>
@@ -3793,16 +3833,29 @@ export function Sidebar(props: SidebarProps) {
                 const tRow = computed(
                   () => row() as Extract<SidebarListRow, { kind: "tree_thread" }>,
                 );
+                const isTopicRow = computed(
+                  () => tRow().topicLead !== undefined || tRow().key.startsWith("topic:"),
+                );
+                const tKey = computed(() =>
+                  threadIdentityKey(tRow().environmentId, tRow().row.thread.id),
+                );
                 return (
                   <ThreadRow
                     registry={props.registry}
                     environmentId={computed(() => tRow().environmentId)}
                     environmentName={computed(() => tRow().environmentName)}
                     environmentLabel={computed(() => tRow().environmentLabel)}
-                    inset={computed(() => "folder" as const)}
+                    inset={computed(() =>
+                      isTopicRow() ? ("unified" as const) : ("folder" as const),
+                    )}
                     scopeKey={computed(() => tRow().scopeKey)}
                     row={computed(() => tRow().row)}
                     runningSubagentCount={computed(() => tRow().runningSubagentCount)}
+                    topicLead={computed(() => tRow().topicLead)}
+                    collapsed={computed(() => collapsedThreadKeys().has(tKey()))}
+                    onToggleCollapse={() => toggleThreadCollapsed(tKey())}
+                    onOpenTopicOverview={props.onOpenTopicOverview}
+                    onOpenPage={props.onOpenPage}
                     selection={selectionContext}
                     snooze={snoozeContext}
                     onOpenSideChat={props.onOpenSideChat}
@@ -4176,6 +4229,7 @@ interface SidebarSelectionContext {
   readonly rangeMode: Accessor<boolean>;
   readonly selectionState: Accessor<ThreadSelectionState>;
   readonly bulkBusy: Accessor<boolean>;
+  readonly activePage?: Accessor<SidebarMainPage>;
   readonly vimActive?: Accessor<boolean>;
   readonly vimCursorKey?: Accessor<string | null>;
   readonly onThreadPress: (
@@ -4710,6 +4764,11 @@ interface ThreadRowProps {
   scopeKey: Accessor<string>;
   row: Accessor<ThreadTreeRow>;
   runningSubagentCount: Accessor<number>;
+  topicLead?: Accessor<TopicLeadMeta | undefined>;
+  collapsed?: Accessor<boolean>;
+  onToggleCollapse?: () => void;
+  onOpenTopicOverview?: (environmentId: EnvironmentId, topicId: TopicId) => void;
+  onOpenPage?: (page: SidebarMainPage) => void;
   selection: SidebarSelectionContext;
   snooze: SidebarSnoozeContext;
   onOpenSideChat?: SidebarProps["onOpenSideChat"];
@@ -4725,10 +4784,29 @@ function ThreadRow(props: ThreadRowProps) {
   let snoozeButtonRef: ViewRef | null = null;
   const showQuickActions = computed(() => hovered() || snoozeMenuOpen());
   const thread = computed(() => props.row().thread);
+  const topicLead = computed(() => props.topicLead?.());
+  const isTopicLead = computed(() => topicLead() !== undefined);
   const depth = computed(() => props.row().depth);
-  const projectBadge = computed(() => props.projectLabel?.() ?? null);
-  const environmentLabel = computed(() => props.environmentLabel?.() ?? null);
+  const childCount = computed(() => props.row().childCount);
+  const hasChildren = computed(
+    () => childCount() > 0 && props.onToggleCollapse !== undefined,
+  );
+  const isCollapsed = computed(() => props.collapsed?.() ?? false);
+  const displayTitle = computed(() => topicLead()?.topic.title ?? thread().title);
+  const projectBadge = computed(() =>
+    isTopicLead() ? null : (props.projectLabel?.() ?? null),
+  );
+  const environmentLabel = computed(() =>
+    isTopicLead() ? null : (props.environmentLabel?.() ?? null),
+  );
   const isUnifiedInset = computed(() => props.inset?.() === "unified");
+  const depthIndentPx = computed(() => Math.min(depth(), 4) * 14);
+  const rowPaddingLeft = computed(() => {
+    if (inSelectionMode()) return 8 + depthIndentPx();
+    if (isUnifiedInset()) return 14 + depthIndentPx();
+    return depth() === 0 ? 32 : 30 + depthIndentPx();
+  });
+  const unreadDotLeft = computed(() => (isUnifiedInset() ? 5 : 16) + depthIndentPx());
   const threadKey = computed(() => threadIdentityKey(props.environmentId(), thread().id));
   const threadDomId = computed(() => safeDomToken(threadKey()));
   effect(() => {
@@ -4749,28 +4827,39 @@ function ThreadRow(props: ThreadRowProps) {
     scopeKey: props.scopeKey(),
     thread: thread(),
   }));
-  const inSelectionMode = computed(() => props.selection.selectionMode());
-  const selected = computed(() => props.selection.selectionState().selectedKeys.has(threadKey()));
+  const inSelectionMode = computed(
+    () => props.selection.selectionMode() && !isTopicLead(),
+  );
+  const selected = computed(
+    () => !isTopicLead() && props.selection.selectionState().selectedKeys.has(threadKey()),
+  );
   const vimFocused = computed(
     () => (props.selection.vimActive?.() ?? false) && props.selection.vimCursorKey?.() === threadKey(),
   );
   const isAnchor = computed(() => props.selection.selectionState().anchorKey === threadKey());
   const rowBusy = computed(() => busy() || props.selection.bulkBusy());
-  const isSnoozed = computed(() => props.snooze.isKeySnoozed(threadKey()));
+  const isSnoozed = computed(() => !isTopicLead() && props.snooze.isKeySnoozed(threadKey()));
   const snoozeRecord = computed(() => props.snooze.recordForKey(threadKey()));
   const snoozeLabel = computed(() => {
     const rec = snoozeRecord();
     if (!isSnoozed() || rec === undefined) return null;
     return snoozeWakeLabel(rec.snoozedUntil, props.snooze.nowMs());
   });
-  const canSnooze = computed(() => canSnoozeLocal(thread()));
-  const wokeAt = computed(() => props.snooze.wokeAtForKey(threadKey()));
+  const canSnooze = computed(() => !isTopicLead() && canSnoozeLocal(thread()));
+  const wokeAt = computed(() => (isTopicLead() ? null : props.snooze.wokeAtForKey(threadKey())));
   const active = computed(
     () =>
       props.registry.activeEnvironmentId() === props.environmentId() &&
-      props.registry.activeThreadId() === thread().id,
+      props.registry.activeThreadId() === thread().id &&
+      (!isTopicLead() || (props.selection.activePage?.() ?? "chat") === "chat"),
   );
-  const archived = computed(() => thread().archivedAt !== null);
+  const archived = computed(() => {
+    const meta = topicLead();
+    if (meta !== undefined) {
+      return meta.topic.status === "archived" || Boolean(meta.topic.archivedAt);
+    }
+    return thread().archivedAt !== null;
+  });
   const pinned = computed(() => isPinnedThread(thread()));
   const unread = computed(() =>
     isThreadUnreadEffective(
@@ -4779,21 +4868,71 @@ function ThreadRow(props: ThreadRowProps) {
     ),
   );
   const groupPreset = computed(() => {
+    if (isTopicLead()) return null;
     const group = thread().group;
     return group !== undefined ? resolveThreadGroupColorPreset(group.color) : null;
   });
   const groupIcon = computed(() => resolveThreadGroupIcon(thread().group?.icon));
-  const forkSideChatAllowed = computed(() => canForkAsSideChat(thread()));
-  const pullRequest = computed(() =>
-    resolveSidebarThreadPullRequest(
-      thread(),
-      props.registry.getThreadPullRequest(props.environmentId(), thread().id),
-    ),
+  const forkSideChatAllowed = computed(
+    () => !isTopicLead() && canForkAsSideChat(thread()),
   );
-  const statusBadge = computed(() => threadStatusBadge(thread().status));
-  const branchLabel = computed(() => visibleBranchLabel(thread()));
+  const pullRequest = computed(() =>
+    isTopicLead()
+      ? null
+      : resolveSidebarThreadPullRequest(
+          thread(),
+          props.registry.getThreadPullRequest(props.environmentId(), thread().id),
+        ),
+  );
+  const effectiveStatus = computed<ThreadStatus>(() => {
+    const meta = topicLead();
+    if (meta === undefined) return thread().status;
+    if (meta.isRunning) return "running";
+    if (meta.isWaitingApproval) return "waiting_approval";
+    return thread().status;
+  });
+  const effectiveActivity = computed(() => {
+    const meta = topicLead();
+    return meta !== undefined ? meta.activeActivity : thread().activeActivity;
+  });
+  const statusBadge = computed(() => threadStatusBadge(effectiveStatus()));
+  const branchLabel = computed(() =>
+    isTopicLead() ? null : visibleBranchLabel(thread()),
+  );
+  const subagentCount = computed(() =>
+    isTopicLead() ? 0 : props.runningSubagentCount(),
+  );
+
+  const openTopicOverview = () => {
+    const meta = topicLead();
+    if (meta === undefined) return;
+    if (props.onOpenTopicOverview !== undefined) {
+      props.onOpenTopicOverview(meta.environmentId, meta.topic.id);
+      return;
+    }
+    props.registry.selectEnvironmentProjectThread(
+      meta.environmentId,
+      meta.topic.scratchProjectId,
+      meta.topic.leadThreadId,
+    );
+    props.onOpenPage?.("chat");
+  };
 
   const onRowPress = (event?: PressEvent) => {
+    const meta = topicLead();
+    if (meta !== undefined) {
+      props.selection.onRecordUserInput();
+      if (thread().unreadOverride === true) {
+        void props.registry.visitThread(meta.environmentId, thread().id).catch(() => {});
+      }
+      props.registry.selectEnvironmentProjectThread(
+        meta.environmentId,
+        meta.topic.scratchProjectId,
+        meta.topic.leadThreadId,
+      );
+      props.onOpenPage?.("chat");
+      return;
+    }
     props.selection.onThreadPress(selectionEntry(), event);
   };
 
@@ -4918,10 +5057,29 @@ function ThreadRow(props: ThreadRowProps) {
     const envId = props.environmentId();
     const id = thread().id;
     const key = threadKey();
-    const isArchived = thread().archivedAt !== null;
+    const meta = topicLead();
     busy.set(true);
     rowError.set(null);
     try {
+      if (meta !== undefined) {
+        const topicArchived =
+          meta.topic.status === "archived" || Boolean(meta.topic.archivedAt);
+        if (topicArchived) {
+          await dispatchChecked(props.registry, envId, {
+            type: "topicUpdate",
+            topicId: meta.topic.id,
+            expectedRevision: meta.topic.revision,
+            status: "active",
+          });
+        } else {
+          await dispatchChecked(props.registry, envId, {
+            type: "topicArchive",
+            topicId: meta.topic.id,
+          });
+        }
+        return;
+      }
+      const isArchived = thread().archivedAt !== null;
       if (isArchived) {
         await dispatchChecked(props.registry, envId, {
           type: "threadUnarchive",
@@ -4955,6 +5113,19 @@ function ThreadRow(props: ThreadRowProps) {
   };
 
   const threadMenuEntries = () => {
+    const meta = topicLead();
+    if (meta !== undefined) {
+      return buildTopicLeadMenuEntries({
+        pinned: pinned(),
+        archived: archived(),
+        unread: unread(),
+        onOpenOverview: openTopicOverview,
+        onTogglePin: () => void togglePin(),
+        onMarkUnread: () => void markUnread(),
+        onToggleArchive: () => void toggleArchive(),
+        onCopyThreadId: () => void copyThreadId(),
+      });
+    }
     const state = props.selection.selectionState();
     if (state.selectedKeys.size > 0 && state.selectedKeys.has(threadKey())) {
       return props.selection.bulkMenuEntries();
@@ -5003,10 +5174,8 @@ function ThreadRow(props: ThreadRowProps) {
       <View
         class="relative h-9 rounded-lg flex-row items-center gap-1.5 transition"
         classList={{
-          "pl-2 pr-2.5": inSelectionMode(),
-          "pl-11 pr-2.5": !inSelectionMode() && !isUnifiedInset() && depth() > 0,
-          "pl-8 pr-2.5": !inSelectionMode() && !isUnifiedInset() && depth() === 0,
-          "pl-3.5 pr-2": !inSelectionMode() && isUnifiedInset(),
+          "pr-2.5": !isUnifiedInset() || inSelectionMode(),
+          "pr-2": isUnifiedInset() && !inSelectionMode(),
           "bg-primary/12 ring-1 ring-inset ring-primary/50 text-sidebar-accent-foreground":
             selected(),
           "ring-2 ring-primary":
@@ -5016,6 +5185,7 @@ function ThreadRow(props: ThreadRowProps) {
           "bg-sidebar-accent text-sidebar-accent-foreground": !selected() && active(),
           "hover:bg-sidebar-accent/60": !selected() && !active() && !vimFocused(),
         }}
+        style={{ paddingLeft: rowPaddingLeft() }}
         onMouseEnter={() => hovered.set(true)}
         onMouseLeave={() => hovered.set(false)}
         onFocusIn={() => hovered.set(true)}
@@ -5033,8 +5203,8 @@ function ThreadRow(props: ThreadRowProps) {
             testID={`thread-select-${threadDomId()}`}
             accessibilityLabel={
               selected()
-                ? `Deselect thread ${thread().title}`
-                : `Select thread ${thread().title}`
+                ? `Deselect thread ${displayTitle()}`
+                : `Select thread ${displayTitle()}`
             }
             accessibilityState={{ checked: selected() }}
             disabled={props.selection.bulkBusy()}
@@ -5060,8 +5230,31 @@ function ThreadRow(props: ThreadRowProps) {
             testID={`thread-unread-${thread().id}`}
             accessibilityLabel="Unread thread"
             class="absolute size-1.5 shrink-0 rounded-full bg-primary"
-            style={{ left: isUnifiedInset() ? 5 : depth() > 0 ? 28 : 16 }}
+            style={{ left: unreadDotLeft() }}
           />
+        </If>
+
+        <If when={hasChildren()}>
+          <View
+            role="button"
+            focusable
+            testID={`thread-toggle-${thread().id}`}
+            accessibilityLabel={
+              isCollapsed()
+                ? `Expand ${displayTitle()} (${childCount()})`
+                : `Collapse ${displayTitle()} (${childCount()})`
+            }
+            accessibilityState={{ expanded: !isCollapsed() }}
+            onPress={() => props.onToggleCollapse?.()}
+            class="size-4 shrink-0 items-center justify-center rounded hover:bg-sidebar-accent/80 focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            <UiIcon
+              name="chevronRight"
+              rotateDeg={() => resolveChevronRotateDeg(!isCollapsed())}
+              recycleKey={() => `${threadKey()}:toggle`}
+              class="size-3 shrink-0 tint-muted-foreground"
+            />
+          </View>
         </If>
 
         <ContextMenu
@@ -5078,17 +5271,21 @@ function ThreadRow(props: ThreadRowProps) {
           trigger={
             <View
               role="button"
-              onLongPress={() => props.selection.onLongPressSelect(selectionEntry())}
+              onLongPress={() => {
+                if (!isTopicLead()) props.selection.onLongPressSelect(selectionEntry());
+              }}
               onPress={onRowPress}
               accessibilityLabel={
                 inSelectionMode()
                   ? selected()
-                    ? `Deselect thread ${thread().title}`
-                    : `Select thread ${thread().title}`
-                  : `Open thread ${thread().title}`
+                    ? `Deselect thread ${displayTitle()}`
+                    : `Select thread ${displayTitle()}`
+                  : isTopicLead()
+                    ? `Open topic ${displayTitle()}`
+                    : `Open thread ${displayTitle()}`
               }
               accessibilityState={{ selected: active() || selected() }}
-              testID={`thread-${thread().id}`}
+              testID={topicLead() ? `sidebar-topic-${topicLead()!.topic.id}` : `thread-${thread().id}`}
               class="flex-1 min-w-0 h-9 flex-row items-center gap-1.5 rounded-lg active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
             >
               <View
@@ -5098,13 +5295,34 @@ function ThreadRow(props: ThreadRowProps) {
                   <Text
                     class="flex-1 min-w-0 truncate text-[13px]"
                     classList={{
-                      "font-medium text-sidebar-accent-foreground": active(),
-                      "text-sidebar-foreground/85": !active(),
+                      "font-medium text-sidebar-accent-foreground": active() || isTopicLead(),
+                      "text-sidebar-foreground/85": !active() && !isTopicLead(),
                     }}
                   >
-                    {thread().title}
+                    {displayTitle()}
                   </Text>
-                  <If when={thread().settledOverride === "settled"}>
+                  <If when={topicLead()}>
+                    {(meta) => (
+                      <>
+                        <If when={meta().attentionCount > 0}>
+                          <Badge variant="destructive" label={`${meta().attentionCount}`} />
+                        </If>
+                        <If when={meta().topic.automationPaused}>
+                          <Badge variant="secondary" label="Paused" />
+                        </If>
+                        <If when={meta().isStale}>
+                          <Badge variant="outline" label="Stale" />
+                        </If>
+                        <If when={(meta().topic.projects?.length ?? 0) > 0}>
+                          <Badge
+                            variant="outline"
+                            label={`${meta().topic.projects?.length ?? 0}p`}
+                          />
+                        </If>
+                      </>
+                    )}
+                  </If>
+                  <If when={!isTopicLead() && thread().settledOverride === "settled"}>
                     <View testID={`thread-settled-${thread().id}`} accessibilityLabel="Settled" class="shrink-0">
                       <UiIcon name="check" class="size-3 shrink-0 tint-muted-foreground" />
                     </View>
@@ -5114,7 +5332,7 @@ function ThreadRow(props: ThreadRowProps) {
                       <UiIcon name="pin" class="size-3 shrink-0 tint-muted-foreground" />
                     </View>
                   </If>
-                  <If when={thread().sideChat === true}>
+                  <If when={!isTopicLead() && thread().sideChat === true}>
                     <Text
                       testID={`thread-side-chat-${thread().id}`}
                       accessibilityLabel="Side chat"
@@ -5196,7 +5414,7 @@ function ThreadRow(props: ThreadRowProps) {
                   when={
                     projectBadge() !== null ||
                     branchLabel() !== null ||
-                    props.runningSubagentCount() > 0 ||
+                    subagentCount() > 0 ||
                     environmentLabel() !== null
                   }
                 >
@@ -5232,7 +5450,7 @@ function ThreadRow(props: ThreadRowProps) {
                         </View>
                       )}
                     </If>
-                    <If when={props.runningSubagentCount() > 0}>
+                    <If when={subagentCount() > 0}>
                       <View class="shrink-0 flex-row items-center gap-0.5">
                         <UiIcon
                           name="bot"
@@ -5240,7 +5458,7 @@ function ThreadRow(props: ThreadRowProps) {
                           class="size-2.5 shrink-0 tint-muted-foreground"
                         />
                         <Text class="text-[11px] tabular-nums text-muted-foreground">
-                          {String(props.runningSubagentCount())}
+                          {String(subagentCount())}
                         </Text>
                       </View>
                     </If>
@@ -5264,13 +5482,13 @@ function ThreadRow(props: ThreadRowProps) {
               "opacity-100": !showQuickActions() || inSelectionMode(),
             }}
           >
-            <If when={thread().status === "running"}>
+            <If when={effectiveStatus() === "running"}>
               <ThreadActivityIndicator
                 threadId={thread().id}
-                activity={thread().activeActivity}
+                activity={effectiveActivity()}
               />
             </If>
-            <If when={thread().status !== "running" && statusBadge() !== null}>
+            <If when={effectiveStatus() !== "running" && statusBadge() !== null}>
               <Text class={`shrink-0 text-xs font-medium tabular-nums ${statusBadge()!.className}`}>
                 {statusBadge()!.label}
               </Text>
@@ -5290,6 +5508,24 @@ function ThreadRow(props: ThreadRowProps) {
                 "bg-sidebar-accent/95": !active(),
               }}
             >
+              <If when={topicLead()}>
+                {(meta) => (
+                  <UiTooltip
+                    text="Overview"
+                    side="top"
+                    trigger={
+                      <UiIconButton
+                        icon="workflow"
+                        size="xs"
+                        accessibilityLabel={`Open Topic Overview for ${meta().topic.title}`}
+                        disabled={rowBusy()}
+                        onPress={openTopicOverview}
+                        testID={`topic-overview-${meta().topic.id}`}
+                      />
+                    }
+                  />
+                )}
+              </If>
               <If when={isSnoozed()}>
                 <UiTooltip
                   text="Unsnooze"
@@ -5416,8 +5652,8 @@ function ThreadRow(props: ThreadRowProps) {
                       active={pinned()}
                       accessibilityLabel={
                         pinned()
-                          ? `Unpin thread ${thread().title}`
-                          : `Pin thread ${thread().title}`
+                          ? `Unpin ${isTopicLead() ? "topic" : "thread"} ${displayTitle()}`
+                          : `Pin ${isTopicLead() ? "topic" : "thread"} ${displayTitle()}`
                       }
                       disabled={rowBusy()}
                       onPress={() => void togglePin()}
@@ -5425,23 +5661,33 @@ function ThreadRow(props: ThreadRowProps) {
                     />
                   }
                 />
-                <UiTooltip
-                  text="Fork"
-                  side="top"
-                  trigger={
-                    <UiIconButton
-                      icon="gitFork"
-                      size="xs"
-                      accessibilityLabel={`Fork thread ${thread().title}`}
-                      disabled={rowBusy()}
-                      onPress={() => void forkThread()}
-                      testID={`fork-thread-${thread().id}`}
-                    />
-                  }
-                />
+                <If when={!isTopicLead()}>
+                  <UiTooltip
+                    text="Fork"
+                    side="top"
+                    trigger={
+                      <UiIconButton
+                        icon="gitFork"
+                        size="xs"
+                        accessibilityLabel={`Fork thread ${thread().title}`}
+                        disabled={rowBusy()}
+                        onPress={() => void forkThread()}
+                        testID={`fork-thread-${thread().id}`}
+                      />
+                    }
+                  />
+                </If>
               </If>
               <UiTooltip
-                text={archived() ? "Restore" : "Archive"}
+                text={
+                  isTopicLead()
+                    ? archived()
+                      ? "Restore Topic"
+                      : "Archive Topic"
+                    : archived()
+                      ? "Restore"
+                      : "Archive"
+                }
                 side="top"
                 align="end"
                 trigger={
@@ -5449,13 +5695,21 @@ function ThreadRow(props: ThreadRowProps) {
                     icon="archive"
                     size="xs"
                     accessibilityLabel={
-                      archived()
-                        ? `Restore thread ${thread().title}`
-                        : `Archive thread ${thread().title}`
+                      isTopicLead()
+                        ? archived()
+                          ? `Restore topic ${displayTitle()}`
+                          : `Archive topic ${displayTitle()}`
+                        : archived()
+                          ? `Restore thread ${thread().title}`
+                          : `Archive thread ${thread().title}`
                     }
                     disabled={rowBusy()}
                     onPress={() => void toggleArchive()}
-                    testID={`archive-thread-${thread().id}`}
+                    testID={
+                      topicLead()
+                        ? `archive-topic-${topicLead()!.topic.id}`
+                        : `archive-thread-${thread().id}`
+                    }
                   />
                 }
               />

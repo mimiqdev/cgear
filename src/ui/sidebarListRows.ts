@@ -1,10 +1,20 @@
-import type { EnvironmentId, ProjectShell, ThreadShell } from "../contracts";
+import type {
+  EnvironmentId,
+  ProjectShell,
+  ThreadActivityKind,
+  ThreadId,
+  ThreadShell,
+  TopicShell,
+} from "../contracts";
 import type { ConnectionState } from "../runtime";
 import { buildSameTitleProjectMap } from "./AddProjectDialog";
 import { formatHostPort, type ThreadTreeRow } from "./logic";
+import { isListedSidebarThread } from "./sideChat";
 import {
   buildGroupedThreadRows,
   buildSidebarThreadRows,
+  compareSidebarThreads,
+  isPinnedThread,
   makeSidebarProjectEntry,
   projectIdentityKey,
   safeDomToken,
@@ -23,6 +33,343 @@ import {
   type SidebarThreadSectionPartition,
   type UnifiedThreadEntry,
 } from "./sidebarThreadSections";
+
+export interface TopicLeadMeta {
+  readonly environmentId: EnvironmentId;
+  readonly topic: TopicShell;
+  readonly attentionCount: number;
+  readonly isRunning: boolean;
+  readonly isWaitingApproval: boolean;
+  readonly activeActivity: ThreadActivityKind | null;
+  readonly isStale: boolean;
+}
+
+export interface TopicSidebarEntryInput {
+  readonly environmentId: EnvironmentId;
+  readonly environmentName: string;
+  readonly connectionState: ConnectionState;
+  readonly topic: TopicShell;
+  readonly threads: readonly ThreadShell[];
+  readonly attentionCount: number;
+}
+
+export interface TopicTreeRowResult {
+  readonly environmentId: EnvironmentId;
+  readonly environmentName: string;
+  readonly topicId: string;
+  readonly scopeKey: string;
+  readonly row: ThreadTreeRow;
+  readonly topicLead?: TopicLeadMeta;
+  readonly runningSubagentCount: number;
+}
+
+export interface SidebarTopicsSectionInput {
+  readonly collapsed: boolean;
+  readonly showArchived: boolean;
+  readonly totalCount: number;
+  readonly rows: readonly TopicTreeRowResult[];
+  readonly showHeader: boolean;
+  readonly showEmptyState: boolean;
+}
+
+interface TopicTreeNode {
+  readonly thread: ThreadShell;
+  readonly children: TopicTreeNode[];
+}
+
+function synthesizeTopicLeadThread(topic: TopicShell): ThreadShell {
+  return {
+    id: topic.leadThreadId,
+    projectId: topic.scratchProjectId,
+    title: topic.title,
+    createdBy: "user",
+    creationSource: "client",
+    providerInstanceId: topic.defaultModelSelection?.instanceId ?? "",
+    modelSelection: topic.defaultModelSelection ?? { instanceId: "", model: "" },
+    runtimeMode: topic.workerRuntimeCeiling,
+    interactionMode: "default",
+    lineage: {
+      parentThreadId: null,
+      relationshipToParent: null,
+      rootThreadId: topic.leadThreadId,
+    },
+    status: "idle",
+    activeRunId: null,
+    latestRunId: null,
+    activeProviderThreadId: null,
+    pendingRequestCount: 0,
+    itemCount: 0,
+    lastError: null,
+    latestMessagePreview: null,
+    createdAt: topic.createdAt,
+    updatedAt: topic.updatedAt,
+    archivedAt: topic.archivedAt ?? null,
+  };
+}
+
+/**
+ * Computes the transitive closure of thread IDs owned by any Topic in each environment:
+ * each Topic's Lead thread, direct Workers (`parentThreadId === leadThreadId`),
+ * explicitly attached threads (`attachedTopicId === topic.id`), and any deeper
+ * descendants derived from them via `lineage.parentThreadId`.
+ */
+export function collectTopicThreadIdsByEnv(
+  topicsByEnv: ReadonlyMap<EnvironmentId, readonly TopicShell[]>,
+  threadsByEnv: ReadonlyMap<EnvironmentId, readonly ThreadShell[]>,
+): Map<EnvironmentId, ReadonlySet<ThreadId>> {
+  const result = new Map<EnvironmentId, ReadonlySet<ThreadId>>();
+  for (const [envId, topics] of topicsByEnv) {
+    if (topics.length === 0) continue;
+    const topicIds = new Set<string>();
+    const ownedIds = new Set<ThreadId>();
+    const queue: ThreadId[] = [];
+    for (const topic of topics) {
+      topicIds.add(topic.id);
+      if (!ownedIds.has(topic.leadThreadId)) {
+        ownedIds.add(topic.leadThreadId);
+        queue.push(topic.leadThreadId);
+      }
+    }
+    const threads = threadsByEnv.get(envId) ?? [];
+    const childrenByParent = new Map<ThreadId, ThreadId[]>();
+    for (const thread of threads) {
+      const parentId = thread.lineage.parentThreadId;
+      if (parentId !== null && parentId !== undefined) {
+        const list = childrenByParent.get(parentId);
+        if (list !== undefined) list.push(thread.id);
+        else childrenByParent.set(parentId, [thread.id]);
+      }
+      if (
+        thread.attachedTopicId !== undefined &&
+        topicIds.has(thread.attachedTopicId) &&
+        !ownedIds.has(thread.id)
+      ) {
+        ownedIds.add(thread.id);
+        queue.push(thread.id);
+      }
+    }
+    let head = 0;
+    while (head < queue.length) {
+      const current = queue[head++]!;
+      const children = childrenByParent.get(current);
+      if (children === undefined) continue;
+      for (const childId of children) {
+        if (!ownedIds.has(childId)) {
+          ownedIds.add(childId);
+          queue.push(childId);
+        }
+      }
+    }
+    result.set(envId, ownedIds);
+  }
+  return result;
+}
+
+/**
+ * Builds the flattened `ThreadTreeRow` list for a single Topic Lead and all
+ * its descendant Workers/attached threads (supporting arbitrary nesting depth).
+ * Aggregated running/approval state is always computed over all non-archived
+ * members regardless of collapse state or search query.
+ */
+export function buildTopicTreeRows(input: {
+  readonly entry: TopicSidebarEntryInput;
+  readonly showArchived: boolean;
+  readonly searchQuery: string;
+  readonly threadFilter: SidebarThreadFilter;
+  readonly collapsedThreadKeys?: ReadonlySet<string>;
+}): TopicTreeRowResult[] {
+  const { entry, showArchived, searchQuery, threadFilter, collapsedThreadKeys } = input;
+  const { environmentId, environmentName, connectionState, topic, threads, attentionCount } = entry;
+  const leadThread =
+    threads.find((t) => t.id === topic.leadThreadId) ?? synthesizeTopicLeadThread(topic);
+
+  // Collect all listed threads belonging to this Topic (direct + transitive descendants).
+  const byId = new Map<ThreadId, ThreadShell>();
+  const childrenByParent = new Map<ThreadId, ThreadShell[]>();
+  for (const thread of threads) {
+    if (!isListedSidebarThread(thread)) continue;
+    byId.set(thread.id, thread);
+    const parentId = thread.lineage.parentThreadId;
+    if (parentId !== null && parentId !== undefined) {
+      const list = childrenByParent.get(parentId);
+      if (list !== undefined) list.push(thread);
+      else childrenByParent.set(parentId, [thread]);
+    }
+  }
+
+  const collectedIds = new Set<ThreadId>([leadThread.id]);
+  const queue: ThreadId[] = [leadThread.id];
+  for (const thread of threads) {
+    if (!isListedSidebarThread(thread)) continue;
+    if (
+      (thread.attachedTopicId === topic.id ||
+        thread.lineage.parentThreadId === topic.leadThreadId) &&
+      !collectedIds.has(thread.id)
+    ) {
+      collectedIds.add(thread.id);
+      queue.push(thread.id);
+    }
+  }
+  let head = 0;
+  while (head < queue.length) {
+    const current = queue[head++]!;
+    const children = childrenByParent.get(current);
+    if (children === undefined) continue;
+    for (const child of children) {
+      if (!collectedIds.has(child.id)) {
+        collectedIds.add(child.id);
+        queue.push(child.id);
+      }
+    }
+  }
+
+  // Compute aggregated running/waiting/activity state across all non-archived members.
+  let isRunning = leadThread.archivedAt === null && leadThread.status === "running";
+  let isWaitingApproval =
+    !isRunning && leadThread.archivedAt === null && leadThread.status === "waiting_approval";
+  let activeActivity: ThreadActivityKind | null = isRunning
+    ? (leadThread.activeActivity ?? null)
+    : null;
+  for (const id of collectedIds) {
+    if (id === leadThread.id) continue;
+    const member = byId.get(id);
+    if (member === undefined || member.archivedAt !== null) continue;
+    if (member.status === "running") {
+      if (!isRunning) {
+        isRunning = true;
+        isWaitingApproval = false;
+        activeActivity = member.activeActivity ?? null;
+      } else if (activeActivity === null && member.activeActivity != null) {
+        activeActivity = member.activeActivity;
+      }
+    } else if (!isRunning && member.status === "waiting_approval") {
+      isWaitingApproval = true;
+    }
+  }
+
+  const topicLeadMeta: TopicLeadMeta = {
+    environmentId,
+    topic,
+    attentionCount,
+    isRunning,
+    isWaitingApproval,
+    activeActivity,
+    isStale: connectionState !== "connected",
+  };
+
+  if (threadFilter === "running" && !isRunning && !isWaitingApproval) return [];
+  if (threadFilter === "pinned" && !isPinnedThread(leadThread)) return [];
+  if (threadFilter === "snoozed" || threadFilter === "settled") return [];
+
+  // Build visible tree nodes (excluding archived workers when viewing active Topics).
+  const visibleThreads: ThreadShell[] = [leadThread];
+  for (const id of collectedIds) {
+    if (id === leadThread.id) continue;
+    const member = byId.get(id);
+    if (member === undefined) continue;
+    if (!showArchived && member.archivedAt !== null) continue;
+    visibleThreads.push(member);
+  }
+
+  const nodeById = new Map<ThreadId, TopicTreeNode>();
+  for (const thread of visibleThreads) {
+    nodeById.set(thread.id, { thread, children: [] });
+  }
+  const leadNode = nodeById.get(leadThread.id)!;
+  for (const thread of visibleThreads) {
+    if (thread.id === leadThread.id) continue;
+    const node = nodeById.get(thread.id)!;
+    const parentId = thread.lineage.parentThreadId;
+    const parent =
+      parentId !== null && parentId !== undefined && parentId !== thread.id
+        ? nodeById.get(parentId)
+        : undefined;
+    (parent ?? leadNode).children.push(node);
+  }
+
+  const sortNodes = (nodes: TopicTreeNode[], seen: Set<ThreadId>): void => {
+    nodes.sort((a, b) => compareSidebarThreads(a.thread, b.thread));
+    for (const node of nodes) {
+      if (seen.has(node.thread.id)) continue;
+      seen.add(node.thread.id);
+      sortNodes(node.children, seen);
+    }
+  };
+  sortNodes(leadNode.children, new Set([leadThread.id]));
+
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+  const leadMatches =
+    normalizedQuery === "" ||
+    topic.title.toLowerCase().includes(normalizedQuery) ||
+    leadThread.title.toLowerCase().includes(normalizedQuery) ||
+    (leadThread.latestMessagePreview ?? "").toLowerCase().includes(normalizedQuery);
+  const memberMatches = (thread: ThreadShell): boolean => {
+    if (normalizedQuery === "") return true;
+    if (thread.id === leadThread.id) return leadMatches;
+    if (thread.title.toLowerCase().includes(normalizedQuery)) return true;
+    if ((thread.latestMessagePreview ?? "").toLowerCase().includes(normalizedQuery)) return true;
+    if ((thread.workspace?.branch ?? "").toLowerCase().includes(normalizedQuery)) return true;
+    return false;
+  };
+
+  const included = new Map<TopicTreeNode, boolean>();
+  const computeIncluded = (node: TopicTreeNode, visiting: Set<ThreadId>): boolean => {
+    if (visiting.has(node.thread.id)) return false;
+    visiting.add(node.thread.id);
+    let childIncluded = false;
+    for (const child of node.children) {
+      if (computeIncluded(child, visiting)) childIncluded = true;
+    }
+    visiting.delete(node.thread.id);
+    const matches =
+      node.thread.id === leadThread.id
+        ? leadMatches || childIncluded
+        : leadMatches || memberMatches(node.thread) || childIncluded;
+    included.set(node, matches);
+    return matches;
+  };
+  computeIncluded(leadNode, new Set());
+  if (included.get(leadNode) !== true) return [];
+
+  const scopeKey = projectIdentityKey(environmentId, topic.scratchProjectId);
+  const results: TopicTreeRowResult[] = [];
+  const walk = (node: TopicTreeNode, depth: number, visited: Set<ThreadId>): void => {
+    if (visited.has(node.thread.id) || included.get(node) !== true) return;
+    visited.add(node.thread.id);
+    const visibleChildren = node.children.filter(
+      (child) => !visited.has(child.thread.id) && included.get(child) === true,
+    );
+    const runningSubagentCount =
+      depth === 0
+        ? 0
+        : node.children.filter(
+            (child) => child.thread.archivedAt === null && child.thread.status === "running",
+          ).length;
+    results.push({
+      environmentId,
+      environmentName,
+      topicId: topic.id,
+      scopeKey,
+      row: {
+        thread: node.thread,
+        depth,
+        childCount: visibleChildren.length,
+      },
+      ...(depth === 0 ? { topicLead: topicLeadMeta } : {}),
+      runningSubagentCount,
+    });
+    const isCollapsed =
+      normalizedQuery === "" &&
+      (collapsedThreadKeys?.has(threadIdentityKey(environmentId, node.thread.id)) ?? false);
+    if (!isCollapsed) {
+      for (const child of visibleChildren) {
+        walk(child, depth + 1, visited);
+      }
+    }
+  };
+  walk(leadNode, 0, new Set());
+  return results;
+}
 
 export interface SidebarListEnvironmentInput {
   readonly environmentId: EnvironmentId;
@@ -56,6 +403,22 @@ export type SidebarListRow =
       }[];
       readonly canAddProject: boolean;
       readonly loading?: boolean;
+    }
+  | {
+      readonly kind: "topics_section_header";
+      readonly key: "sec:topics";
+      readonly count: number;
+      readonly collapsed: boolean;
+      readonly showArchived: boolean;
+    }
+  | {
+      readonly kind: "topics_empty";
+      readonly key: "empty:topics";
+      readonly showArchived: boolean;
+    }
+  | {
+      readonly kind: "section_divider";
+      readonly key: string;
     }
   | {
       readonly kind: "section_header";
@@ -163,6 +526,7 @@ export type SidebarListRow =
       readonly scopeKey: string;
       readonly row: ThreadTreeRow;
       readonly runningSubagentCount: number;
+      readonly topicLead?: TopicLeadMeta;
     }
   | {
       readonly kind: "snoozed_shelf_thread";
@@ -193,6 +557,8 @@ export interface BuildSidebarListRowsInput {
   readonly visibleGroupKeyRows: readonly (readonly string[])[];
   readonly threadsByEnv: ReadonlyMap<EnvironmentId, readonly ThreadShell[]>;
   readonly collapsedProjects: Readonly<Record<string, boolean>>;
+  readonly collapsedThreadKeys?: ReadonlySet<string>;
+  readonly topicsSection?: SidebarTopicsSectionInput;
   readonly snoozedKeys: ReadonlySet<string>;
   readonly showBottomSnoozedShelf: boolean;
   readonly bottomSnoozedExpanded: boolean;
@@ -237,6 +603,47 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
   if (input.environments.length === 0) {
     rows.push({ kind: "empty_no_server", key: "empty:no-server" });
     return rows;
+  }
+
+  if (input.topicsSection !== undefined && input.topicsSection.showHeader) {
+    rows.push({
+      kind: "topics_section_header",
+      key: "sec:topics",
+      count: input.topicsSection.totalCount,
+      collapsed: input.topicsSection.collapsed,
+      showArchived: input.topicsSection.showArchived,
+    });
+    if (!input.topicsSection.collapsed) {
+      if (input.topicsSection.rows.length === 0) {
+        if (input.topicsSection.showEmptyState) {
+          rows.push({
+            kind: "topics_empty",
+            key: "empty:topics",
+            showArchived: input.topicsSection.showArchived,
+          });
+        }
+      } else {
+        for (const item of input.topicsSection.rows) {
+          rows.push({
+            kind: "tree_thread",
+            key: `topic:${item.environmentId}:${item.topicId}:${item.row.thread.id}`,
+            environmentId: item.environmentId,
+            environmentName: item.environmentName,
+            ...(showEnvLabel && item.topicLead === undefined
+              ? { environmentLabel: item.environmentName }
+              : {}),
+            scopeKey: item.scopeKey,
+            row: item.row,
+            runningSubagentCount: item.runningSubagentCount,
+            ...(item.topicLead !== undefined ? { topicLead: item.topicLead } : {}),
+          });
+        }
+      }
+    }
+    rows.push({
+      kind: "section_divider",
+      key: "div:after-topics",
+    });
   }
 
   if (input.isUnifiedMode) {
@@ -479,6 +886,12 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
                 project.title,
                 (thread) =>
                   input.snoozedKeys.has(threadIdentityKey(env.environmentId, thread.id)),
+                input.collapsedThreadKeys !== undefined
+                  ? (thread) =>
+                      input.collapsedThreadKeys!.has(
+                        threadIdentityKey(env.environmentId, thread.id),
+                      )
+                  : undefined,
               ).length > 0,
           );
 
@@ -521,6 +934,10 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
           input.threadFilter,
           project.title,
           (thread) => input.snoozedKeys.has(threadIdentityKey(env.environmentId, thread.id)),
+          input.collapsedThreadKeys !== undefined
+            ? (thread) =>
+                input.collapsedThreadKeys!.has(threadIdentityKey(env.environmentId, thread.id))
+            : undefined,
         );
         const collapsed =
           !searching &&
@@ -617,6 +1034,7 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
           input.threadFilter,
           group.displayName,
           input.snoozedKeys,
+          input.collapsedThreadKeys,
         );
         const runningSubagentsByThreadKey = new Map<string, number>();
         let totalThreadCount = 0;

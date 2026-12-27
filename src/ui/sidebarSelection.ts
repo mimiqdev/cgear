@@ -732,6 +732,7 @@ export interface BuildOrderedVisibleThreadEntriesInput {
   readonly activeEnvironmentId: EnvironmentId | null;
   readonly groupedProjects?: readonly SidebarProjectGroup[];
   readonly snoozedKeys?: ReadonlySet<string>;
+  readonly collapsedThreadKeys?: ReadonlySet<string>;
 }
 
 /**
@@ -752,6 +753,7 @@ export function buildOrderedVisibleThreadEntries(
     collapsedProjects,
     activeEnvironmentId,
     snoozedKeys,
+    collapsedThreadKeys,
   } = input;
   const trimmedQuery = searchQuery.trim();
   const searching = trimmedQuery !== "";
@@ -809,6 +811,9 @@ export function buildOrderedVisibleThreadEntries(
           threadFilter,
           project.title,
           isSnoozedInEnv,
+          collapsedThreadKeys !== undefined
+            ? (thread) => collapsedThreadKeys.has(threadIdentityKey(env.environmentId, thread.id))
+            : undefined,
         );
         const scopeKey = projectIdentityKey(env.environmentId, project.id);
         for (const row of rows) {
@@ -870,6 +875,7 @@ export function buildOrderedVisibleThreadEntries(
       threadFilter,
       group.displayName,
       snoozedKeys,
+      collapsedThreadKeys,
     );
     if (searching && rows.length === 0) continue;
     for (const row of rows) {
