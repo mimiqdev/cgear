@@ -319,7 +319,7 @@ enforcement        : 'enforced' | 'advisory' | 'unsupported'
 * 新代次会话按结构化优先顺序装载：
   1. 权威 `Topic Brief` + 活跃 `Memory`；
   2. 结构化状态引用（关联项目/Worktree、活跃任务/Thread/Run/Ask、已关联 PR/Checkpoint）；
-  3. 按字节预算（对齐现有 16,000 字节便携上下文基准）保留最近完整对话项 + 明确省略数量与 `itemId` 范围，供 `cgear_topic_thread_read(threadId, itemId?, query?, cursor?, maxBytes?)` 精准补读，并做历史斜杠命令防误触发处理。
+  3. 按字节预算（对齐现有 16,000 字节便携上下文基准）保留最近完整对话项 + 明确省略数量与 `itemId` 范围，供 `cgear_topic_thread_read(threadId, itemId?, before?, after?, query?, cursor?, maxBytes?)` 精准补读，并做历史斜杠命令防误触发处理。
 
 ### 5.4 Lead 专用 MCP 工具清单
 | 工具名 | 权限 | 说明 |
@@ -329,8 +329,19 @@ enforcement        : 'enforced' | 'advisory' | 'unsupported'
 | `cgear_topic_memory_get` | Lead / 非 blind Worker | 按 `slug` 读取完整 Memory 与来源锚点 |
 | `cgear_topic_memory_upsert` | **仅 Lead** | 按 `slug` 写入/更新（强制 `expectedRevision`，禁止触碰 `locked=1`） |
 | `cgear_topic_memory_supersede` | **仅 Lead** | 将非 `locked` 条目标记为 `superseded`（强制 `expectedRevision`） |
-| `cgear_topic_thread_read` | **仅 Lead** | `(threadId, itemId?, query?, cursor?, maxBytes?)`，支持精准分页与按需补读 |
+| `cgear_topic_thread_read` | **仅 Lead** | `(threadId, itemId?, before?, after?, query?, cursor?, maxBytes?)`，有界分页、精准与相邻补读（见下） |
 | `delegate_task`（扩展） | Lead | `isolation`、`contextPolicy`、明确 `(environmentId, projectId)`、可选 `targetThreadId`（复用原 Worker 线程续派并生成独立 `DelegatedTask` 回报闭环） |
+
+**`cgear_topic_thread_read` 读取语义（2026-12-27，#122）**：
+
+* **范围**：仅返回用户/助手消息、错误和密钥请求元数据；工具调用、推理、系统记录以及已回退轮次一律不返回。可见性沿用线程可见性检查（解绑项目后立即失效）。读取不写库，不触发结果 ACK。
+* **分页**：按 `turn_items.ordinal`（响应中的 `position`）从新到旧翻页，页内按时间正序。单次最多检查 500 条可读消息；载入前先取载荷大小，下一条会使累计超过 2 MiB 时停止。首条总是处理，因此超过 2 MiB 的单条消息独占一次调用，不会卡住游标。工具调用不占扫描额度。
+* **续查**：响应不含全局命中总数。`hasMore: true` 表示仍有未检索的历史，即使本页为空也须携带 `nextCursor` 继续；`scanned` 给出本次检查的条数与位置范围。
+* **游标与快照**：`cursor` 为字符串，绑定线程、方向、边界位置和首次读取时的最大位置（`snapshotPosition`）。翻页期间追加的消息不会造成重复或遗漏；回退过滤按每次调用的当前状态执行；流式中的消息按读到时的文本匹配。
+* **相邻读取**：`itemId` 配合 `before`/`after`（各最多 10 条）返回原文及前后消息，预算内优先纳入后一条（提案与紧随的否定同时返回），长文本截断并标记 `truncated`。邻居载荷合计上限 2 MiB（锚点不计入，始终返回）；超出的邻居（含单条超过 2 MiB 者）不进入窗口。窗口外内容用 `olderCursor`/`newerCursor` 续读。`itemId` 不可与 `query`/`cursor` 同用。
+* **预算**：`maxBytes`（256–24000，默认 16000）限定返回的 `items` 数组序列化后的 UTF-8 字节数，含 JSON 转义。截断按转义后的实际成本保留开头（约三分之一）和结尾；返回的条目总带有原文内容，放不下的邻居留给游标；首条或锚点连一个字符都放不下时报错。
+* **参数校验**：类型错误、超出范围（含 `before`/`after` 大于 10）、空白字符串、`null`、未声明字段和未通过校验的游标一律拒绝，不做钳制或忽略；仅放行 Antigravity 附带的 `toolSummary`。游标只校验格式（规范写法）、所属线程、位置关系（`1 ≤` 边界 `≤` 快照）以及快照不超过该线程当前最大位置；不校验签发真实性，手工构造但满足这些条件的游标会被接受，调用方应原样使用返回值。
+* **已知限制**：超过预算的单条消息只保留首尾，命中词位于中段时返回文本可能不含该词，且暂无按偏移分段读取。消息载荷本身没有大小上限，匹配和截断需要整条载入，单条超大消息的内存占用随其大小增长。
 
 ---
 

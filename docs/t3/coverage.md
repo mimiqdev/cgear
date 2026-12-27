@@ -1,5 +1,7 @@
 # 移植差距与验收矩阵
 
+> **2026-12-27 Topic 历史读取（#122，C-Gear 特有功能，无 T3 对照）**：`cgear_topic_thread_read` 原先只在最新 500 条原始条目内过滤和分页，现改为按位置游标的有界分页，可检索完整历史，并支持 `before`/`after` 相邻读取。复审后补齐按 JSON 转义成本截断、载荷上限和严格参数校验（语义见 [topic-lead.md](../topic-lead.md) §5.4）。已验证：`cargo test --offline -p cgear-server` 的 `topic_thread_history`（14 项，内存 SQLite + `/mcp` 路由）、`topic_mcp_boundaries`、`server_http_ws_mcp` 与 lib 测试。未做真实 Provider 会话或 live 服务验证。
+
 > **2026-12-25 现状更新**：Agent 工具链闭环 PR 1、PR 2、PR 3 & PR 4（对照 `/tmp/t3code@739704f1`）已落地：
 > - **PR 1（`request_secret` 安全密钥请求卡片）**：延迟 MCP 工具 `request_secret`（默认 `delivery="file"` 写入 `0700` 目录内 `0600` 临时文件并按 TTL 覆零删除，支持 `inline` 内存回传与 `Cancel`/超时过期）、`POST /api/threads/{thread_id}/secret-requests/{request_id}/respond`（`AuthScope::OrchestrationOperate` + E2E 保护，禁止外部 `/api/rpc/dispatch` 伪造 `secretRequestRecord`，密文零落库/零日志/零回显），前端 `SecretRequestCard` 接入 `Timeline` 与 `ApprovalBar` 遮罩密码输入、显隐切换、`Enter` 提交与 `Escape` 取消。
 > - **PR 2（`cgear_mcp_server_update` 动态 MCP Server 管理与热生效）**：延迟 MCP 工具 `cgear_mcp_servers_read` 与 `cgear_mcp_server_update`（限定 `full-access` 顶层活跃线程、遵循 handoff 锁与 fenced peer link 保护、自动脱敏并支持 `"[REDACTED]"` 保值）、`ProviderSessionManager` 新增 `extra_mcp_fingerprint` 自动回收空闲缓存会话实现免重启热生效、新增 `POST /api/mcp-servers/{id}/probe`（`AuthScope::AccessWrite`）支持 HTTP/SSE 与 stdio 真实 `initialize` + `tools/list` 连通探测，前端 `McpSettingsPanel` 补齐即改即生效说明、单条 Test 按钮、连通状态/工具数/延迟徽章与可展开工具列表。
