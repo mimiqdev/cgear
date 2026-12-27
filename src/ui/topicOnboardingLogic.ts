@@ -15,6 +15,11 @@ export interface BoundProjectIdentity {
   title: string;
 }
 
+export interface LeadModelIdentity {
+  providerInstanceId?: string | null;
+  model?: string | null;
+}
+
 export interface EmptyLeadCheckInput {
   activeTopic: TopicShell | null;
   activeThreadId: ThreadId | null;
@@ -91,12 +96,13 @@ export function buildFallbackTopicOnboarding(
 
 /**
  * Deterministic structured serialization of the exact prompt inputs shared with the server:
- * `(environmentId, topicId, briefRevision, title, sorted [(projectId, title)])`.
+ * `(environmentId, topicId, briefRevision, title, sorted [(projectId, title)], leadProviderInstanceId, leadModel)`.
  */
 export function onboardingCacheKey(
   environmentId: string,
   topic: Pick<TopicShell, "id" | "briefRevision" | "title">,
   boundProjects: readonly BoundProjectIdentity[],
+  leadModel?: LeadModelIdentity,
 ): string {
   const sortedProjects = [...boundProjects]
     .map((entry) => [entry.projectId, entry.title] as const)
@@ -110,6 +116,8 @@ export function onboardingCacheKey(
     topic.briefRevision,
     topic.title.trim(),
     sortedProjects,
+    leadModel?.providerInstanceId ?? null,
+    leadModel?.model ?? null,
   ]);
 }
 

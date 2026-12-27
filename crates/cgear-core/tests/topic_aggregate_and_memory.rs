@@ -1561,3 +1561,36 @@ async fn outbox_indexed_fork_check_and_bounded_detail_retain_active_runs() {
         elapsed
     );
 }
+
+#[tokio::test]
+async fn topic_create_rejects_mismatched_lead_provider_and_model_selection() {
+    let (orch, _tmp) = setup_orchestrator();
+    let receipt = orch
+        .dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id: TopicId::new("topic_mismatch"),
+            slug: "mismatch-topic".to_owned(),
+            title: "Mismatch Topic".to_owned(),
+            brief_md: "Should be rejected cleanly.".to_owned(),
+            lead_thread_id: ThreadId::new("thread_lead_mismatch"),
+            scratch_project_id: ProjectId::new("proj_scratch_mismatch"),
+            provider_instance_id: ProviderInstanceId::new("codex"),
+            model_selection: test_model(), // instance_id = "pi"
+            strict_enforcement: false,
+            worker_runtime_ceiling: None,
+            max_auto_turns_per_human_turn: None,
+            projects: Vec::new(),
+        })
+        .await
+        .expect("dispatch topic create");
+    assert_eq!(receipt.status, CommandReceiptStatus::Rejected);
+    assert!(
+        receipt
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("does not match model selection instance"),
+        "unexpected error: {:?}",
+        receipt.error
+    );
+}

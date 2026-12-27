@@ -672,3 +672,249 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
     assert_eq!(clone_resp.status(), StatusCode::FORBIDDEN);
     assert!(!clone_target.exists(), "rejected clone must not write into scratch");
 }
+
+#[tokio::test]
+async fn starter_suggestions_endpoint_returns_fallback_with_zero_opens_on_persisted_provider_mismatch() {
+    use async_trait::async_trait;
+    use cgear_contracts::{
+        LeadEnforcementLevel, ProviderAdapter, ProviderAdapterError,
+        ProviderApprovalCapabilities, ProviderCapabilities, ProviderDriverKind, ProviderEvent,
+        ProviderInterruptTurnInput, ProviderModelInfo, ProviderOpenSessionInput,
+        ProviderOpenSessionOutput, ProviderRespondRequestInput, ProviderSessionCapabilities,
+        ProviderStartTurnInput, ProviderSteerTurnInput, ProviderStreamingCapabilities,
+        ProviderToolCapabilities, ProviderTurnCapabilities, ResolvedModelIdentity,
+        RuntimePolicyEnforcement, SessionId,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::mpsc;
+
+    struct CountingPiAdapter {
+        id: ProviderInstanceId,
+        open_count: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ProviderAdapter for CountingPiAdapter {
+        fn instance_id(&self) -> &ProviderInstanceId {
+            &self.id
+        }
+        fn driver(&self) -> ProviderDriverKind {
+            ProviderDriverKind::Pi
+        }
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities {
+                sessions: ProviderSessionCapabilities {
+                    supports_model_switch_in_session: true,
+                    supports_runtime_mode_switch_in_session: true,
+                    can_resume_after_restart: true,
+                },
+                turns: ProviderTurnCapabilities {
+                    supports_interrupt: true,
+                    supports_active_steering: true,
+                    supports_queued_messages: true,
+                    emits_turn_started: true,
+                    emits_turn_completed: true,
+                },
+                streaming: ProviderStreamingCapabilities {
+                    streams_assistant_text: true,
+                    streams_reasoning: false,
+                    streams_tool_output: false,
+                },
+                tools: ProviderToolCapabilities {
+                    emits_tool_started: false,
+                    emits_tool_completed: false,
+                    supports_mcp_tools: true,
+                },
+                approvals: ProviderApprovalCapabilities {
+                    supports_command_approval: true,
+                    supports_file_change_approval: true,
+                    supports_structured_questions: false,
+                },
+                runtime_policy_enforcement: RuntimePolicyEnforcement::Native,
+                lead_enforcement: LeadEnforcementLevel::Enforced,
+            }
+        }
+        fn supports_tool_free_mode(&self) -> bool {
+            true
+        }
+        fn resolve_model_identity(&self, model_slug: &str) -> Option<ResolvedModelIdentity> {
+            if model_slug == "privatehost/deepseek-flash" {
+                Some(ResolvedModelIdentity {
+                    provider: "privatehost".to_owned(),
+                    model_id: "deepseek-flash".to_owned(),
+                })
+            } else {
+                None
+            }
+        }
+        async fn list_models(&self) -> Result<Vec<ProviderModelInfo>, ProviderAdapterError> {
+            Ok(vec![ProviderModelInfo {
+                id: "privatehost/deepseek-flash".to_owned(),
+                label: Some("deepseek-flash".to_owned()),
+                description: None,
+                options: Vec::new(),
+                context_window: None,
+                is_default: Some(true),
+            }])
+        }
+        async fn open_session(
+            &self,
+            _: ProviderOpenSessionInput,
+            _: mpsc::UnboundedSender<ProviderEvent>,
+        ) -> Result<ProviderOpenSessionOutput, ProviderAdapterError> {
+            self.open_count.fetch_add(1, Ordering::SeqCst);
+            Err(ProviderAdapterError::SessionOpenFailed(
+                "must never be opened on mismatched lead identity".to_owned(),
+            ))
+        }
+        async fn start_turn(&self, _: ProviderStartTurnInput) -> Result<(), ProviderAdapterError> {
+            Ok(())
+        }
+        async fn steer_turn(&self, _: ProviderSteerTurnInput) -> Result<(), ProviderAdapterError> {
+            Ok(())
+        }
+        async fn interrupt_turn(
+            &self,
+            _: ProviderInterruptTurnInput,
+        ) -> Result<(), ProviderAdapterError> {
+            Ok(())
+        }
+        async fn respond_to_request(
+            &self,
+            _: ProviderRespondRequestInput,
+        ) -> Result<(), ProviderAdapterError> {
+            Ok(())
+        }
+        async fn close_session(&self, _: &SessionId) -> Result<(), ProviderAdapterError> {
+            Ok(())
+        }
+    }
+
+    let tmp = TestTempDir::new();
+    let db = Database::open_in_memory().expect("db");
+    let orchestrator = Orchestrator::new(db, OrchestratorConfig::default());
+    orchestrator.set_topic_scratch_root(tmp.path().join("topic-scratch"));
+    let open_count = Arc::new(AtomicUsize::new(0));
+    let registry = ProviderRegistry::new();
+    registry.register(
+        Arc::new(CountingPiAdapter {
+            id: ProviderInstanceId::new("pi"),
+            open_count: open_count.clone(),
+        }),
+        "Pi",
+        true,
+    );
+    registry.warm_descriptors().await;
+
+    let state = AppState::new(
+        orchestrator.clone(),
+        registry,
+        "127.0.0.1:0".parse().unwrap(),
+    );
+    let app = build_router(state.clone());
+    let meta = orchestrator.get_or_init_environment_meta().unwrap();
+    let env_desc = EnvironmentDescriptor {
+        environment_id: meta.environment_id,
+        name: meta.display_name,
+        version: state.version.clone(),
+        protocol_version: cgear_contracts::PROTOCOL_VERSION,
+        listen_addr: state.listen_addr.clone(),
+        requires_pairing: true,
+        server_public_key: None,
+        providers: vec![],
+    };
+    let token = {
+        let mut db = state.orchestrator.db().lock().expect("db lock");
+        let invite = create_invite(
+            &mut db,
+            Some("mismatch-client".to_owned()),
+            vec![
+                AuthScope::OrchestrationRead,
+                AuthScope::OrchestrationOperate,
+            ],
+            RuntimeMode::FullAccess,
+            300,
+        )
+        .expect("invite");
+        exchange_invite(
+            &mut db,
+            &PairingExchangeRequest {
+                code: invite.code,
+                device_label: "test-device".to_owned(),
+                device_os: None,
+                device_type: None,
+            },
+            env_desc,
+        )
+        .expect("exchange")
+        .access_token
+    };
+
+    let topic_id = TopicId::new("topic_persisted_mismatch");
+    let lead_thread_id = ThreadId::new("thread_persisted_mismatch");
+    let receipt = orchestrator
+        .dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            slug: "persisted-mismatch".to_owned(),
+            title: "Persisted Mismatch".to_owned(),
+            brief_md: "Sufficient brief content to trigger onboarding inference if not blocked."
+                .to_owned(),
+            lead_thread_id: lead_thread_id.clone(),
+            scratch_project_id: ProjectId::new("proj_scratch_pm"),
+            provider_instance_id: ProviderInstanceId::new("pi"),
+            model_selection: ModelSelection {
+                instance_id: ProviderInstanceId::new("pi"),
+                model: "privatehost/deepseek-flash".to_owned(),
+                options: Vec::new(),
+            },
+            strict_enforcement: false,
+            worker_runtime_ceiling: None,
+            max_auto_turns_per_human_turn: None,
+            projects: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+
+    // Simulate a legacy/corrupted persisted Lead row where provider_instance_id disagrees
+    // with model_selection.instance_id.
+    {
+        let db = state.orchestrator.db().lock().expect("db lock");
+        db.connection()
+            .execute(
+                "UPDATE threads SET provider_instance_id = 'codex' WHERE id = ?1",
+                [lead_thread_id.as_str()],
+            )
+            .expect("update mismatched provider_instance_id");
+    }
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/topics/{topic_id}/starter-suggestions"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let starters: cgear_contracts::TopicStarterSuggestionsResponse =
+        serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        starters.source,
+        cgear_contracts::TopicStarterSuggestionsSource::Fallback
+    );
+    assert_eq!(
+        open_count.load(Ordering::SeqCst),
+        0,
+        "mismatched persisted Lead identity must never open Pi adapter"
+    );
+}

@@ -210,8 +210,39 @@ describe("topicOnboardingLogic", () => {
           automationPaused: true,
         }),
         [{ projectId: "p1", title: "API Server" }],
+        { providerInstanceId: "pi", model: "privatehost/flash" },
       ),
-    ).toBe(k1);
+    ).toBe(
+      onboardingCacheKey(
+        "env_1",
+        base,
+        [{ projectId: "p1", title: "API Server" }],
+        { providerInstanceId: "pi", model: "privatehost/flash" },
+      ),
+    );
+    // Changing the live Lead provider or model MUST invalidate the client cache key.
+    const withPi = onboardingCacheKey(
+      "env_1",
+      base,
+      [{ projectId: "p1", title: "API Server" }],
+      { providerInstanceId: "pi", model: "privatehost/flash" },
+    );
+    expect(
+      onboardingCacheKey(
+        "env_1",
+        base,
+        [{ projectId: "p1", title: "API Server" }],
+        { providerInstanceId: "codex", model: "gpt-5.4-mini" },
+      ),
+    ).not.toBe(withPi);
+    expect(
+      onboardingCacheKey(
+        "env_1",
+        base,
+        [{ projectId: "p1", title: "API Server" }],
+        { providerInstanceId: "pi", model: "otherhost/flash" },
+      ),
+    ).not.toBe(withPi);
   });
 
   test("TopicOnboardingCache expires generated and fallback entries with distinct TTLs", () => {

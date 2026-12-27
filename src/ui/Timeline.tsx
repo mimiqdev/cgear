@@ -2621,7 +2621,12 @@ export function Timeline(props: TimelineProps) {
             ) {
               return null;
             }
-            return { environmentId: activeEnvId, topic: topic! };
+            return {
+              environmentId: activeEnvId,
+              topic: topic!,
+              leadProviderInstanceId: currentThread.providerInstanceId,
+              leadModel: currentThread.modelSelection?.model ?? null,
+            };
           });
           return (
             <View
@@ -2633,6 +2638,8 @@ export function Timeline(props: TimelineProps) {
                   registry={props.registry}
                   environmentId={onboardingCtx()!.environmentId}
                   topic={onboardingCtx()!.topic}
+                  leadProviderInstanceId={onboardingCtx()!.leadProviderInstanceId}
+                  leadModel={onboardingCtx()!.leadModel}
                   sending={props.sendingStarterPrompt}
                   dismissed={props.onboardingDismissed === true}
                   onSelectPrompt={(request) => props.onSelectStarterPrompt?.(request)}

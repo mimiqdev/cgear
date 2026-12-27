@@ -306,6 +306,13 @@ impl fmt::Display for ProviderAdapterError {
 
 impl std::error::Error for ProviderAdapterError {}
 
+/// Authoritative structured identity for a provider catalog model entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedModelIdentity {
+    pub provider: String,
+    pub model_id: String,
+}
+
 #[derive(Debug)]
 pub enum ProviderRewindFailure {
     Refused(String),
@@ -361,6 +368,12 @@ pub trait ProviderAdapter: Send + Sync {
     /// extensions, or MCP servers) for `LeadGatingPolicy::ToolFreeInference`.
     fn supports_tool_free_mode(&self) -> bool {
         false
+    }
+
+    /// Resolves a catalog slug into its authoritative structured `(upstream_provider, model_id)`
+    /// identity without guessing from slash delimiters.
+    fn resolve_model_identity(&self, _model_slug: &str) -> Option<ResolvedModelIdentity> {
+        None
     }
 
     async fn rewind_checkpoint(

@@ -250,6 +250,16 @@ pub(crate) fn build_topic_command(
                     format!("lead thread {lead_thread_id} already exists"),
                 ));
             }
+            if provider_instance_id != model_selection.instance_id {
+                return Ok(reject(
+                    &topic_id,
+                    command_type,
+                    format!(
+                        "lead provider instance '{}' does not match model selection instance '{}'",
+                        provider_instance_id, model_selection.instance_id
+                    ),
+                ));
+            }
 
             let mut seen_projects = HashSet::new();
             let mut primary_count = 0usize;

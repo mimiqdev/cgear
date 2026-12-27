@@ -780,7 +780,7 @@ impl PiSessionHandle {
 
 pub struct PiProviderAdapter {
     config: PiAdapterConfig,
-    model_cache: Arc<Mutex<Vec<PiReportedModel>>>,
+    model_cache: Arc<std::sync::RwLock<Vec<PiReportedModel>>>,
     sessions: Arc<Mutex<HashMap<SessionId, Arc<PiSessionHandle>>>>,
 }
 
@@ -788,7 +788,7 @@ impl PiProviderAdapter {
     pub fn new(config: PiAdapterConfig) -> Self {
         Self {
             config,
-            model_cache: Arc::new(Mutex::new(Vec::new())),
+            model_cache: Arc::new(std::sync::RwLock::new(Vec::new())),
             sessions: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -862,7 +862,7 @@ impl PiProviderAdapter {
             )
             .await?;
         let models = parse_available_models(&data)?;
-        *self.model_cache.lock().await = models.clone();
+        *self.model_cache.write().expect("pi model cache poisoned") = models.clone();
         Ok(models)
     }
 
@@ -878,7 +878,11 @@ impl PiProviderAdapter {
                 st.applied_model.as_deref() != Some(model_slug)
             };
             if needs_switch {
-                let mut cached = self.model_cache.lock().await.clone();
+                let mut cached = self
+                    .model_cache
+                    .read()
+                    .expect("pi model cache poisoned")
+                    .clone();
                 if find_reported_pi_model(model_slug, &cached).is_none()
                     && let Ok(refreshed) = self.refresh_model_cache_via_conn(&handle.conn).await
                 {
@@ -954,6 +958,15 @@ impl ProviderAdapter for PiProviderAdapter {
         true
     }
 
+    fn resolve_model_identity(&self, model_slug: &str) -> Option<cgear_contracts::ResolvedModelIdentity> {
+        let cached = self.model_cache.read().ok()?;
+        let found = find_reported_pi_model(model_slug, &cached)?;
+        Some(cgear_contracts::ResolvedModelIdentity {
+            provider: found.provider,
+            model_id: found.model_id,
+        })
+    }
+
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>, ProviderAdapterError> {
         let mut args = vec![
             "--mode".to_owned(),
@@ -993,7 +1006,7 @@ impl ProviderAdapter for PiProviderAdapter {
             models_res.map_err(|err| ProviderAdapterError::Protocol(err.to_string()))?;
         let reported = parse_available_models(&models_data)
             .map_err(|err| ProviderAdapterError::Protocol(err.to_string()))?;
-        *self.model_cache.lock().await = reported.clone();
+        *self.model_cache.write().expect("pi model cache poisoned") = reported.clone();
 
         Ok(build_catalog(&reported, state.as_ref()))
     }

@@ -63,7 +63,6 @@ async fn pi_tool_free_isolates_agent_dir_flags_policy_and_needs_no_session_file(
 
     let args_file = dir.path().join("args.txt");
     let agent_snapshot = dir.path().join("agent-files.txt");
-    let agent_modes = dir.path().join("agent-modes.txt");
     let agent_dir_file = dir.path().join("agent-dir.txt");
     let bin = dir.path().join("fake-pi.sh");
     write_executable(
@@ -73,7 +72,6 @@ set -euo pipefail
 printf '%s\n' "$@" > "$ARGS_OUT"
 printf '%s' "$PI_CODING_AGENT_DIR" > "$AGENT_DIR_OUT"
 ls -1 "$PI_CODING_AGENT_DIR" | sort > "$AGENT_FILES_OUT"
-stat -c '%n:%a' "$PI_CODING_AGENT_DIR" "$PI_CODING_AGENT_DIR/auth.json" "$PI_CODING_AGENT_DIR/models.json" > "$AGENT_MODES_OUT"
 while IFS= read -r line; do
   if [[ "$line" == *'"get_state"'* ]]; then
     id="$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
@@ -101,10 +99,6 @@ done
     env.insert(
         "AGENT_FILES_OUT".into(),
         agent_snapshot.to_string_lossy().into_owned(),
-    );
-    env.insert(
-        "AGENT_MODES_OUT".into(),
-        agent_modes.to_string_lossy().into_owned(),
     );
     env.insert(
         "PI_CODING_AGENT_DIR".into(),
@@ -173,12 +167,25 @@ done
     assert_eq!(agent_files, vec!["auth.json", "models.json"]);
 
     let isolated_dir_path = fs::read_to_string(&agent_dir_file).expect("agent dir path");
-    let modes_text = fs::read_to_string(&agent_modes).expect("agent modes");
-    let modes: Vec<&str> = modes_text.lines().collect();
-    assert_eq!(modes.len(), 3, "expected dir + auth.json + models.json modes: {modes:?}");
-    assert!(modes[0].ends_with(":700"), "isolated agent dir must be 0700: {}", modes[0]);
-    assert!(modes[1].ends_with(":600"), "copied auth.json must be 0600: {}", modes[1]);
-    assert!(modes[2].ends_with(":600"), "copied models.json must be 0600: {}", modes[2]);
+    let isolated_path = Path::new(&isolated_dir_path);
+    let dir_mode = fs::metadata(isolated_path)
+        .expect("isolated dir metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    let auth_mode = fs::metadata(isolated_path.join("auth.json"))
+        .expect("auth.json metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    let models_mode = fs::metadata(isolated_path.join("models.json"))
+        .expect("models.json metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(dir_mode, 0o700, "isolated agent dir must be 0700, got {dir_mode:o}");
+    assert_eq!(auth_mode, 0o600, "copied auth.json must be 0600, got {auth_mode:o}");
+    assert_eq!(models_mode, 0o600, "copied models.json must be 0600, got {models_mode:o}");
 
     // Starting a non-tool-free turn on a tool-free session must be rejected.
     let mismatch = adapter

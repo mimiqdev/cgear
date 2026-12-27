@@ -82,3 +82,55 @@ test("reopening a thread with restored non-empty or whitespace-only draft stays 
     app.dispose();
   }
 });
+
+test("switching Lead provider invalidates cached suggestions and ignores in-flight stale responses", async () => {
+  const app = await open("./topicOnboarding.harness.tsx", {
+    platform: "linux",
+    width: 900,
+    height: 600,
+  });
+  try {
+    // 1. Open Topic 3 on Pi -> resolve Pi suggestions (cached for Pi).
+    await app.press("id:switch-t3");
+    await app.waitFor("id:topic-onboarding-skeleton");
+    await app.press("id:resolve-latest");
+    await app.waitUntil(() => app.texts().includes("pi chip A"));
+
+    // 2. Switch Lead to Codex -> must NOT reuse cached Pi suggestions, triggers new fetch.
+    await app.press("id:provider-codex");
+    await app.waitFor("id:topic-onboarding-skeleton");
+    expect(app.texts().includes("pi chip A")).toBe(false);
+    await app.press("id:resolve-latest");
+    await app.waitUntil(() => app.texts().includes("codex chip A"));
+
+    // 3. Switch back to Pi (cache hit) -> no extra fetch beyond 2.
+    await app.press("id:provider-pi");
+    await app.waitUntil(() => app.texts().includes("pi chip A"));
+    expect(app.texts()).toContain("2");
+  } finally {
+    app.dispose();
+  }
+});
+
+test("switching Lead provider while fetch is in flight discards stale response", async () => {
+  const app = await open("./topicOnboarding.harness.tsx", {
+    platform: "linux",
+    width: 900,
+    height: 600,
+  });
+  try {
+    await app.press("id:switch-t3");
+    await app.waitFor("id:topic-onboarding-skeleton");
+    // Switch to Codex while Pi fetch #1 is still in flight.
+    await app.press("id:provider-codex");
+    await app.waitUntil(() => app.texts().includes("2"));
+    // Attempting to resolve the aborted Pi request #1 must NOT render Pi chips.
+    await app.press("id:resolve-first");
+    expect(app.texts().includes("pi chip A")).toBe(false);
+    await app.press("id:resolve-latest");
+    await app.waitUntil(() => app.texts().includes("codex chip A"));
+    expect(app.texts().includes("pi chip A")).toBe(false);
+  } finally {
+    app.dispose();
+  }
+});

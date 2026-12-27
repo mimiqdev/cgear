@@ -52,11 +52,15 @@ export default function TopicOnboardingHarness() {
   };
 
   const activeTopicId = signal<string>("topic_1");
+  const leadProviderInstanceId = signal<string>("pi");
+  const leadModel = signal<string>("privatehost/flash");
   const draft = signal("");
   const dismissedOpeningKey = signal<string | null>(null);
   const sentLog = signal<string[]>([]);
   const fetchCount = signal(0);
   const resolvePending = signal<(() => void) | null>(null);
+  const resolveBySeq = new Map<number, (label?: string) => void>();
+  let nextFetchSeq = 0;
 
   const activeTopic = computed(() => topics[activeTopicId()]!);
   const activeOpeningKey = computed(() =>
@@ -78,31 +82,39 @@ export default function TopicOnboardingHarness() {
   const dismissed = computed(() => dismissedOpeningKey() === activeOpeningKey());
 
   const fakeRegistry = {
-    getStore: () => ({ projects: () => [] }),
+    getStore: () => ({ projects: () => [], threads: () => [] }),
     fetchTopicStarterSuggestions: (
       _envId: EnvironmentId,
       _topicId: string,
       signal?: AbortSignal,
     ): Promise<TopicStarterSuggestionsResponse> => {
+      const seq = ++nextFetchSeq;
+      const providerSnapshot = leadProviderInstanceId();
+      const modelSnapshot = leadModel();
       fetchCount.update((n) => n + 1);
       return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-          resolve({
-            orientation: "Delayed orientation",
-            suggestions: ["Late chip A", "Late chip B"],
-            source: "generated",
-          });
-        }, 5000);
-        resolvePending.set(() => {
-          clearTimeout(timer);
-          resolve({
-            orientation: "Delayed orientation",
-            suggestions: ["Late chip A", "Late chip B"],
-            source: "generated",
-          });
+        const makePayload = (label?: string): TopicStarterSuggestionsResponse => ({
+          orientation: label ?? `${providerSnapshot}:${modelSnapshot}`,
+          suggestions: [
+            label ? `${label} A` : `${providerSnapshot} chip A`,
+            label ? `${label} B` : `${providerSnapshot} chip B`,
+          ],
+          source: "generated",
         });
+        const timer = setTimeout(() => {
+          resolveBySeq.delete(seq);
+          resolve(makePayload("Late chip"));
+        }, 5000);
+        const resolver = (label?: string) => {
+          clearTimeout(timer);
+          resolveBySeq.delete(seq);
+          resolve(makePayload(label));
+        };
+        resolveBySeq.set(seq, resolver);
+        resolvePending.set(() => resolver("Late chip"));
         signal?.addEventListener("abort", () => {
           clearTimeout(timer);
+          resolveBySeq.delete(seq);
           reject(new Error("aborted"));
         });
       });
@@ -112,12 +124,28 @@ export default function TopicOnboardingHarness() {
   return (
     <Window id="main" open={true} title="Topic Onboarding Harness">
       <View class="flex flex-col gap-2 p-4">
-      <View class="flex-row gap-2">
+      <View class="flex-row flex-wrap gap-2">
         <Button label="Open T1" testID="switch-t1" onPress={() => activeTopicId.set("topic_1")} />
         <Button label="Open T2" testID="switch-t2" onPress={() => activeTopicId.set("topic_2")} />
         <Button label="Open T3" testID="switch-t3" onPress={() => activeTopicId.set("topic_3")} />
         <Button label="Open T4" testID="switch-t4" onPress={() => activeTopicId.set("topic_4")} />
         <Button label="Open T5" testID="switch-t5" onPress={() => activeTopicId.set("topic_5")} />
+        <Button
+          label="Provider Pi"
+          testID="provider-pi"
+          onPress={() => {
+            leadProviderInstanceId.set("pi");
+            leadModel.set("privatehost/flash");
+          }}
+        />
+        <Button
+          label="Provider Codex"
+          testID="provider-codex"
+          onPress={() => {
+            leadProviderInstanceId.set("codex");
+            leadModel.set("gpt-5.4-mini");
+          }}
+        />
         <Button
           label="Type"
           testID="simulate-type"
@@ -140,6 +168,20 @@ export default function TopicOnboardingHarness() {
             resolvePending()?.();
           }}
         />
+        <Button
+          label="Resolve First"
+          testID="resolve-first"
+          onPress={() => {
+            resolveBySeq.get(1)?.();
+          }}
+        />
+        <Button
+          label="Resolve Latest"
+          testID="resolve-latest"
+          onPress={() => {
+            resolveBySeq.get(nextFetchSeq)?.();
+          }}
+        />
       </View>
 
       <Text testID="sent-log">{sentLog().join(",")}</Text>
@@ -150,6 +192,8 @@ export default function TopicOnboardingHarness() {
         registry={fakeRegistry}
         environmentId="env_1"
         topic={activeTopic()}
+        leadProviderInstanceId={leadProviderInstanceId()}
+        leadModel={leadModel()}
         dismissed={dismissed()}
         onSelectPrompt={(req) => {
           sentLog.update((prev) => [...prev, `${req.environmentId}:${req.threadId}:${req.prompt}`]);

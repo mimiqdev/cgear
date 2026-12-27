@@ -21,8 +21,8 @@ use cgear_contracts::{
     Actor, ApprovalDecision, CreationSource, InteractionMode, LeadGatingPolicy, ModelSelection,
     ProviderDriverKind, ProviderEvent, ProviderInstanceDescriptor, ProviderInstanceId,
     ProviderOpenSessionInput, ProviderRespondRequestInput, ProviderRuntimePolicy,
-    ProviderStartTurnInput, ProviderStatus, ProviderTurnMessage, RuntimeMode, SessionId,
-    ThreadId, TopicId, TopicShell, TopicStarterSuggestionsResponse,
+    ProviderStartTurnInput, ProviderStatus, ProviderTurnMessage, ResolvedModelIdentity,
+    RuntimeMode, SessionId, ThreadId, TopicId, TopicShell, TopicStarterSuggestionsResponse,
     TopicStarterSuggestionsSource,
 };
 use cgear_core::ProviderRegistry;
@@ -216,47 +216,54 @@ pub fn is_lightweight_model_id(raw_id: &str) -> bool {
         })
 }
 
-/// Extracts the upstream provider prefix from a `upstream/model` identifier (if present).
-pub fn upstream_provider_prefix(raw_model_id: &str) -> Option<&str> {
-    let trimmed = raw_model_id.trim();
-    let (prefix, rest) = trimmed.rsplit_once('/')?;
-    if prefix.is_empty() || rest.is_empty() {
-        return None;
-    }
-    Some(prefix)
-}
-
 /// Picks a lightweight model strictly within the Lead's own authorized provider boundary:
+/// - Requires `lead_provider_instance_id == lead_model_selection.instance_id`.
 /// - Never falls back to another provider instance.
-/// - For multi-provider adapters like Pi (and whenever the Lead model carries an upstream
-///   `upstream/model` prefix), requires the chosen lightweight model to share the exact same
-///   upstream provider prefix.
-pub fn pick_lightweight_model(
+/// - For multi-provider adapters like Pi (and whenever a slug contains `/`), resolves both
+///   models through authoritative structured catalog metadata (`resolve_model_identity`) instead
+///   of slash-splitting, and fails closed if either identity is missing or differs in provider.
+pub fn pick_lightweight_model<F>(
     descriptors: &[ProviderInstanceDescriptor],
     tool_free_ids: &HashSet<ProviderInstanceId>,
+    lead_provider_instance_id: Option<&ProviderInstanceId>,
     lead_model_selection: Option<&ModelSelection>,
-) -> Option<(ProviderInstanceId, ModelSelection)> {
+    resolve_model_identity: F,
+) -> Option<(ProviderInstanceId, ModelSelection)>
+where
+    F: Fn(&ProviderInstanceId, &str) -> Option<ResolvedModelIdentity>,
+{
+    let lead_instance_id = lead_provider_instance_id?;
     let lead_selection = lead_model_selection?;
+    if lead_instance_id != &lead_selection.instance_id {
+        return None;
+    }
     let provider = descriptors.iter().find(|d| {
-        d.instance_id == lead_selection.instance_id
+        d.instance_id == *lead_instance_id
             && d.enabled
             && matches!(d.status, ProviderStatus::Ready)
             && !d.models.is_empty()
             && tool_free_ids.contains(&d.instance_id)
     })?;
 
-    let lead_prefix = upstream_provider_prefix(&lead_selection.model);
-    if provider.driver == ProviderDriverKind::Pi && lead_prefix.is_none() {
+    let requires_structured_identity =
+        provider.driver == ProviderDriverKind::Pi || lead_selection.model.contains('/');
+    let lead_identity = resolve_model_identity(&provider.instance_id, &lead_selection.model);
+    if requires_structured_identity && lead_identity.is_none() {
         return None;
     }
 
     let fast_model = provider.models.iter().find(|m| {
-        if !is_lightweight_model_id(&m.id) {
-            return false;
-        }
-        match lead_prefix {
-            Some(expected_prefix) => upstream_provider_prefix(&m.id) == Some(expected_prefix),
-            None => true,
+        if let Some(ref expected) = lead_identity {
+            let Some(cand_identity) = resolve_model_identity(&provider.instance_id, &m.id) else {
+                return false;
+            };
+            cand_identity.provider == expected.provider
+                && is_lightweight_model_id(&cand_identity.model_id)
+        } else {
+            if m.id.contains('/') {
+                return false;
+            }
+            is_lightweight_model_id(&m.id)
         }
     })?;
 
@@ -381,6 +388,7 @@ async fn run_ephemeral_suggestion_turn(
     registry: ProviderRegistry,
     topic: TopicShell,
     bound_project_names: Vec<String>,
+    lead_provider_instance_id: ProviderInstanceId,
     lead_model_selection: ModelSelection,
     timeout: Duration,
 ) -> Option<TopicStarterSuggestionsResponse> {
@@ -398,8 +406,13 @@ async fn run_ephemeral_suggestion_turn(
         }
     }
 
-    let (instance_id, model_selection) =
-        pick_lightweight_model(&descriptors, &tool_free_ids, Some(&lead_model_selection))?;
+    let (instance_id, model_selection) = pick_lightweight_model(
+        &descriptors,
+        &tool_free_ids,
+        Some(&lead_provider_instance_id),
+        Some(&lead_model_selection),
+        |id, slug| registry.get(id).and_then(|reg| reg.adapter.resolve_model_identity(slug)),
+    )?;
     let registered = registry.get(&instance_id)?;
     if !registered.enabled || !registered.adapter.supports_tool_free_mode() {
         return None;
@@ -535,6 +548,7 @@ pub async fn generate_topic_starter_suggestions(
     topic: &TopicShell,
     bound_projects: &[(String, String)],
     lead_item_count: usize,
+    lead_provider_instance_id: Option<&ProviderInstanceId>,
     lead_model_selection: Option<&ModelSelection>,
 ) -> TopicStarterSuggestionsResponse {
     generate_topic_starter_suggestions_with_timeout(
@@ -543,6 +557,7 @@ pub async fn generate_topic_starter_suggestions(
         topic,
         bound_projects,
         lead_item_count,
+        lead_provider_instance_id,
         lead_model_selection,
         STARTER_GENERATION_TIMEOUT,
     )
@@ -555,25 +570,32 @@ pub async fn generate_topic_starter_suggestions_with_timeout(
     topic: &TopicShell,
     bound_projects: &[(String, String)],
     lead_item_count: usize,
+    lead_provider_instance_id: Option<&ProviderInstanceId>,
     lead_model_selection: Option<&ModelSelection>,
     timeout: Duration,
 ) -> TopicStarterSuggestionsResponse {
     let bound_project_names: Vec<String> = bound_projects.iter().map(|(_, n)| n.clone()).collect();
-    let effective_lead = lead_model_selection.or(topic.default_model_selection.as_ref());
     if lead_item_count > 0 || !has_enough_topic_context(&topic.title, &topic.brief_md) {
         return fallback_starter_suggestions(&topic.title, &topic.brief_md, &bound_project_names);
     }
-    let Some(effective_lead) = effective_lead.cloned() else {
+    let (Some(lead_instance_id), Some(lead_selection)) =
+        (lead_provider_instance_id, lead_model_selection)
+    else {
         return fallback_starter_suggestions(&topic.title, &topic.brief_md, &bound_project_names);
     };
+    if lead_instance_id != &lead_selection.instance_id {
+        return fallback_starter_suggestions(&topic.title, &topic.brief_md, &bound_project_names);
+    }
+    let lead_instance_id = lead_instance_id.clone();
+    let lead_selection = lead_selection.clone();
 
     let key = CacheKey {
         topic_id: topic.id.clone(),
         brief_revision: topic.brief_revision,
         title: topic.title.trim().to_owned(),
         projects: sorted_bound_projects(bound_projects),
-        lead_instance_id: Some(effective_lead.instance_id.clone()),
-        lead_model: Some(effective_lead.model.clone()),
+        lead_instance_id: Some(lead_instance_id.clone()),
+        lead_model: Some(lead_selection.model.clone()),
     };
 
     let mut rx = {
@@ -618,7 +640,8 @@ pub async fn generate_topic_starter_suggestions_with_timeout(
                     registry_clone,
                     topic_clone,
                     names_clone,
-                    effective_lead,
+                    lead_instance_id,
+                    lead_selection,
                     timeout,
                 )
                 .await
@@ -728,6 +751,7 @@ mod tests {
     struct StubSuggestionAdapter {
         id: ProviderInstanceId,
         models: Vec<ProviderModelInfo>,
+        model_identities: HashMap<String, ResolvedModelIdentity>,
         reply: String,
         tool_free: bool,
         fail_open: bool,
@@ -752,6 +776,7 @@ mod tests {
                     context_window: None,
                     is_default: Some(true),
                 }],
+                model_identities: HashMap::new(),
                 reply: reply.into(),
                 tool_free: true,
                 fail_open: false,
@@ -763,6 +788,17 @@ mod tests {
                 observed_cwd_exists: Arc::new(AtomicBool::new(false)),
                 events_tx: Arc::new(Mutex::new(None)),
             }
+        }
+
+        fn with_model_identity(mut self, slug: &str, provider: &str, model_id: &str) -> Self {
+            self.model_identities.insert(
+                slug.to_owned(),
+                ResolvedModelIdentity {
+                    provider: provider.to_owned(),
+                    model_id: model_id.to_owned(),
+                },
+            );
+            self
         }
     }
 
@@ -782,6 +818,10 @@ mod tests {
 
         fn supports_tool_free_mode(&self) -> bool {
             self.tool_free
+        }
+
+        fn resolve_model_identity(&self, model_slug: &str) -> Option<ResolvedModelIdentity> {
+            self.model_identities.get(model_slug).cloned()
         }
 
         async fn list_models(&self) -> Result<Vec<ProviderModelInfo>, ProviderAdapterError> {
@@ -920,7 +960,7 @@ mod tests {
     }
 
     #[test]
-    fn picks_only_lightweight_model_within_lead_provider_and_upstream_prefix() {
+    fn picks_only_lightweight_model_within_lead_provider_and_structured_upstream() {
         let descriptors = vec![
             make_descriptor(
                 "pi",
@@ -930,6 +970,8 @@ mod tests {
                     ("privatehost/private-pro", Some(true)),
                     ("privatehost/sample-mini", Some(false)),
                     ("localreview/sample-mini", Some(false)),
+                    ("verify/lab/pro", Some(false)),
+                    ("verify/lab/mini", Some(false)),
                 ],
             ),
             make_descriptor(
@@ -946,43 +988,154 @@ mod tests {
         .into_iter()
         .collect();
 
+        let catalog: HashMap<String, ResolvedModelIdentity> = [
+            ("privatehost/private-pro", ("privatehost", "private-pro")),
+            ("privatehost/sample-mini", ("privatehost", "sample-mini")),
+            ("localreview/sample-mini", ("localreview", "sample-mini")),
+            // Same rsplit_once('/') prefix ("verify/lab"), DIFFERENT structured upstream providers!
+            ("verify/lab/pro", ("verify", "lab/pro")),
+            ("verify/lab/mini", ("verify/lab", "mini")),
+        ]
+        .into_iter()
+        .map(|(slug, (provider, model_id))| {
+            (
+                slug.to_owned(),
+                ResolvedModelIdentity {
+                    provider: provider.to_owned(),
+                    model_id: model_id.to_owned(),
+                },
+            )
+        })
+        .collect();
+        let resolve = |_id: &ProviderInstanceId, slug: &str| catalog.get(slug).cloned();
+
+        let pi_id = ProviderInstanceId::new("pi");
+        let codex_id = ProviderInstanceId::new("codex");
+
         // Pi Lead on privatehost/private-pro selects privatehost/sample-mini (NOT localreview/sample-mini).
         let pi_lead = ModelSelection {
-            instance_id: ProviderInstanceId::new("pi"),
+            instance_id: pi_id.clone(),
             model: "privatehost/private-pro".to_owned(),
             options: Vec::new(),
         };
-        let (_, sel) = pick_lightweight_model(&descriptors, &tool_free, Some(&pi_lead))
-            .expect("same-upstream lightweight model");
+        let (_, sel) =
+            pick_lightweight_model(&descriptors, &tool_free, Some(&pi_id), Some(&pi_lead), resolve)
+                .expect("same-upstream lightweight model");
         assert_eq!(sel.instance_id.as_str(), "pi");
         assert_eq!(sel.model, "privatehost/sample-mini");
 
+        // Cross-provider slash ambiguity: verify + lab/pro MUST reject verify/lab + mini.
+        let slash_lead = ModelSelection {
+            instance_id: pi_id.clone(),
+            model: "verify/lab/pro".to_owned(),
+            options: Vec::new(),
+        };
+        assert!(
+            pick_lightweight_model(
+                &descriptors,
+                &tool_free,
+                Some(&pi_id),
+                Some(&slash_lead),
+                resolve,
+            )
+            .is_none(),
+            "must NOT match (verify, lab/pro) with (verify/lab, mini) via rsplit_once('/')"
+        );
+
+        // When candidate truly shares provider "verify" with model_id "lab/mini", it IS allowed.
+        let mut same_verify_catalog = catalog.clone();
+        same_verify_catalog.insert(
+            "verify/lab/mini".to_owned(),
+            ResolvedModelIdentity {
+                provider: "verify".to_owned(),
+                model_id: "lab/mini".to_owned(),
+            },
+        );
+        let (_, sel_same) = pick_lightweight_model(
+            &descriptors,
+            &tool_free,
+            Some(&pi_id),
+            Some(&slash_lead),
+            |_, slug| same_verify_catalog.get(slug).cloned(),
+        )
+        .expect("same structured provider verify with nested slash model_id");
+        assert_eq!(sel_same.model, "verify/lab/mini");
+
+        // Missing structured identity for Pi Lead fails closed instead of guessing.
+        assert!(
+            pick_lightweight_model(
+                &descriptors,
+                &tool_free,
+                Some(&pi_id),
+                Some(&pi_lead),
+                |_, _| None,
+            )
+            .is_none()
+        );
+
+        // Mismatched lead_provider_instance_id vs model_selection.instance_id fails closed.
+        assert!(
+            pick_lightweight_model(
+                &descriptors,
+                &tool_free,
+                Some(&codex_id),
+                Some(&pi_lead),
+                resolve,
+            )
+            .is_none()
+        );
+
         // Pi Lead on anotherhost/pro must NOT fall back to privatehost or localreview.
         let other_upstream = ModelSelection {
-            instance_id: ProviderInstanceId::new("pi"),
+            instance_id: pi_id.clone(),
             model: "anotherhost/pro".to_owned(),
             options: Vec::new(),
         };
-        assert!(pick_lightweight_model(&descriptors, &tool_free, Some(&other_upstream)).is_none());
+        assert!(
+            pick_lightweight_model(
+                &descriptors,
+                &tool_free,
+                Some(&pi_id),
+                Some(&other_upstream),
+                resolve,
+            )
+            .is_none()
+        );
 
-        // Pi Lead without an upstream prefix fails closed instead of guessing an upstream.
+        // Pi Lead without a structured upstream fails closed instead of guessing an upstream.
         let unprefixed_pi = ModelSelection {
-            instance_id: ProviderInstanceId::new("pi"),
+            instance_id: pi_id.clone(),
             model: "default".to_owned(),
             options: Vec::new(),
         };
-        assert!(pick_lightweight_model(&descriptors, &tool_free, Some(&unprefixed_pi)).is_none());
+        assert!(
+            pick_lightweight_model(
+                &descriptors,
+                &tool_free,
+                Some(&pi_id),
+                Some(&unprefixed_pi),
+                resolve,
+            )
+            .is_none()
+        );
 
         // Codex Lead must NEVER fall back to Pi even if Codex is not in tool_free_ids.
-        let pi_only: HashSet<ProviderInstanceId> = [ProviderInstanceId::new("pi")]
-            .into_iter()
-            .collect();
+        let pi_only: HashSet<ProviderInstanceId> = [pi_id.clone()].into_iter().collect();
         let codex_lead = ModelSelection {
-            instance_id: ProviderInstanceId::new("codex"),
+            instance_id: codex_id.clone(),
             model: "gpt-5.4".to_owned(),
             options: Vec::new(),
         };
-        assert!(pick_lightweight_model(&descriptors, &pi_only, Some(&codex_lead)).is_none());
+        assert!(
+            pick_lightweight_model(
+                &descriptors,
+                &pi_only,
+                Some(&codex_id),
+                Some(&codex_lead),
+                resolve,
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -1028,15 +1181,27 @@ mod tests {
             "pi",
             "privatehost/deepseek-flash",
             r#"{"orientation":"Auth migration overview.","suggestions":["Audit token handlers","Plan rollout steps"]}"#,
-        );
+        )
+        .with_model_identity("privatehost/deepseek-flash", "privatehost", "deepseek-flash");
         let registry = ProviderRegistry::new();
         registry.register(Arc::new(adapter.clone()), "Pi", true);
         registry.warm_descriptors().await;
 
         let cache = TopicStarterCache::new();
         let topic = make_topic("Auth Migration", "Migrate pairing auth tokens cleanly.");
+        let lead_id = ProviderInstanceId::new("pi");
+        let lead_sel = topic.default_model_selection.as_ref().unwrap();
         let projects = vec![("proj_1".to_owned(), "cgear".to_owned())];
-        let first = generate_topic_starter_suggestions(&registry, &cache, &topic, &projects, 0, None).await;
+        let first = generate_topic_starter_suggestions(
+            &registry,
+            &cache,
+            &topic,
+            &projects,
+            0,
+            Some(&lead_id),
+            Some(lead_sel),
+        )
+        .await;
         assert_eq!(first.source, TopicStarterSuggestionsSource::Generated);
         assert_eq!(first.suggestions.len(), 2);
         assert!(adapter.closed.load(Ordering::SeqCst));
@@ -1049,14 +1214,62 @@ mod tests {
         let cwd = policy.cwd.expect("isolated cwd");
         assert!(!std::path::Path::new(&cwd).exists(), "isolated temp dir must be cleaned up");
 
-        let cached = generate_topic_starter_suggestions(&registry, &cache, &topic, &projects, 0, None).await;
+        let cached = generate_topic_starter_suggestions(
+            &registry,
+            &cache,
+            &topic,
+            &projects,
+            0,
+            Some(&lead_id),
+            Some(lead_sel),
+        )
+        .await;
         assert_eq!(cached, first);
         assert_eq!(adapter.open_count.load(Ordering::SeqCst), 1, "cache hit must not re-open provider");
 
         // Changing bound project identity invalidates cache key.
         let other_projects = vec![("proj_2".to_owned(), "other".to_owned())];
-        let _ = generate_topic_starter_suggestions(&registry, &cache, &topic, &other_projects, 0, None).await;
+        let _ = generate_topic_starter_suggestions(
+            &registry,
+            &cache,
+            &topic,
+            &other_projects,
+            0,
+            Some(&lead_id),
+            Some(lead_sel),
+        )
+        .await;
         assert_eq!(adapter.open_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn mismatched_lead_provider_and_model_selection_returns_fallback_with_zero_opens() {
+        let adapter = StubSuggestionAdapter::new(
+            "pi",
+            "privatehost/deepseek-flash",
+            r#"{"orientation":"Should never run.","suggestions":["One","Two"]}"#,
+        )
+        .with_model_identity("privatehost/deepseek-flash", "privatehost", "deepseek-flash");
+        let registry = ProviderRegistry::new();
+        registry.register(Arc::new(adapter.clone()), "Pi", true);
+        registry.warm_descriptors().await;
+
+        let cache = TopicStarterCache::new();
+        let topic = make_topic("Auth Migration", "Migrate pairing auth tokens cleanly.");
+        let codex_id = ProviderInstanceId::new("codex");
+        let pi_sel = topic.default_model_selection.as_ref().unwrap();
+        let res = generate_topic_starter_suggestions(
+            &registry,
+            &cache,
+            &topic,
+            &[],
+            0,
+            Some(&codex_id),
+            Some(pi_sel),
+        )
+        .await;
+        assert_eq!(res.source, TopicStarterSuggestionsSource::Fallback);
+        assert_eq!(adapter.open_count.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -1094,13 +1307,16 @@ mod tests {
             "pi",
             "privatehost/deepseek-flash",
             r#"{"orientation":"Auth overview.","suggestions":["First step","Second step"]}"#,
-        );
+        )
+        .with_model_identity("privatehost/deepseek-flash", "privatehost", "deepseek-flash");
         adapter.turn_delay = Duration::from_millis(80);
         let registry = ProviderRegistry::new();
         registry.register(Arc::new(adapter.clone()), "Pi", true);
         registry.warm_descriptors().await;
         let cache = TopicStarterCache::new();
         let topic = make_topic("Auth Migration", "Migrate pairing auth tokens cleanly.");
+        let lead_id = ProviderInstanceId::new("pi");
+        let lead_sel = topic.default_model_selection.clone().unwrap();
         let projects = vec![("proj_1".to_owned(), "cgear".to_owned())];
 
         let mut handles = Vec::new();
@@ -1109,8 +1325,11 @@ mod tests {
             let c = cache.clone();
             let t = topic.clone();
             let p = projects.clone();
+            let lid = lead_id.clone();
+            let lsel = lead_sel.clone();
             handles.push(tokio::spawn(async move {
-                generate_topic_starter_suggestions(&reg, &c, &t, &p, 0, None).await
+                generate_topic_starter_suggestions(&reg, &c, &t, &p, 0, Some(&lid), Some(&lsel))
+                    .await
             }));
         }
         for handle in handles {
@@ -1131,17 +1350,29 @@ mod tests {
             "pi",
             "privatehost/deepseek-flash",
             r#"{"orientation":"Auth overview.","suggestions":["First step","Second step"]}"#,
-        );
+        )
+        .with_model_identity("privatehost/deepseek-flash", "privatehost", "deepseek-flash");
         adapter.turn_delay = Duration::from_millis(120);
         let registry = ProviderRegistry::new();
         registry.register(Arc::new(adapter.clone()), "Pi", true);
         registry.warm_descriptors().await;
         let cache = TopicStarterCache::new();
         let topic = make_topic("Auth Migration", "Migrate pairing auth tokens cleanly.");
+        let lead_id = ProviderInstanceId::new("pi");
+        let lead_sel = topic.default_model_selection.clone().unwrap();
         let projects = vec![("proj_1".to_owned(), "cgear".to_owned())];
 
         let caller = tokio::spawn(async move {
-            generate_topic_starter_suggestions(&registry, &cache, &topic, &projects, 0, None).await
+            generate_topic_starter_suggestions(
+                &registry,
+                &cache,
+                &topic,
+                &projects,
+                0,
+                Some(&lead_id),
+                Some(&lead_sel),
+            )
+            .await
         });
         tokio::time::sleep(Duration::from_millis(30)).await;
         caller.abort();
@@ -1174,7 +1405,8 @@ mod tests {
             "pi",
             "privatehost/deepseek-flash",
             r#"{"orientation":"Auth overview.","suggestions":["First step","Second step"]}"#,
-        );
+        )
+        .with_model_identity("privatehost/deepseek-flash", "privatehost", "deepseek-flash");
         adapter.open_delay = Duration::from_millis(100);
         adapter.turn_delay = Duration::from_millis(400);
         let registry = ProviderRegistry::new();
@@ -1182,6 +1414,8 @@ mod tests {
         registry.warm_descriptors().await;
         let cache = TopicStarterCache::new();
         let topic = make_topic("Auth Migration", "Migrate pairing auth tokens cleanly.");
+        let lead_id = ProviderInstanceId::new("pi");
+        let lead_sel = topic.default_model_selection.as_ref().unwrap();
 
         let start = Instant::now();
         let res = generate_topic_starter_suggestions_with_timeout(
@@ -1190,7 +1424,8 @@ mod tests {
             &topic,
             &[],
             0,
-            None,
+            Some(&lead_id),
+            Some(lead_sel),
             Duration::from_millis(180),
         )
         .await;
@@ -1212,8 +1447,23 @@ mod tests {
         registry.warm_descriptors().await;
         let cache = TopicStarterCache::new();
         let topic = make_topic("Auth Migration", "Migrate pairing auth tokens cleanly.");
+        let codex_id = ProviderInstanceId::new("codex");
+        let codex_sel = ModelSelection {
+            instance_id: codex_id.clone(),
+            model: "gpt-5.4-mini".to_owned(),
+            options: Vec::new(),
+        };
 
-        let res = generate_topic_starter_suggestions(&registry, &cache, &topic, &[], 0, None).await;
+        let res = generate_topic_starter_suggestions(
+            &registry,
+            &cache,
+            &topic,
+            &[],
+            0,
+            Some(&codex_id),
+            Some(&codex_sel),
+        )
+        .await;
         assert_eq!(res.source, TopicStarterSuggestionsSource::Fallback);
         assert_eq!(
             non_tool_free.open_count.load(Ordering::SeqCst),
@@ -1225,7 +1475,18 @@ mod tests {
         fail_adapter.fail_open = true;
         registry.register(Arc::new(fail_adapter.clone()), "Pi", true);
         registry.warm_descriptors().await;
-        let res2 = generate_topic_starter_suggestions(&registry, &cache, &topic, &[], 2, None).await;
+        let pi_id = ProviderInstanceId::new("pi");
+        let pi_sel = topic.default_model_selection.as_ref().unwrap();
+        let res2 = generate_topic_starter_suggestions(
+            &registry,
+            &cache,
+            &topic,
+            &[],
+            2,
+            Some(&pi_id),
+            Some(pi_sel),
+        )
+        .await;
         assert_eq!(res2.source, TopicStarterSuggestionsSource::Fallback);
         assert_eq!(fail_adapter.open_count.load(Ordering::SeqCst), 0);
     }

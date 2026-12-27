@@ -24,6 +24,8 @@ export interface TopicOnboardingEmptyStateProps {
   registry: ClientRegistry;
   environmentId: EnvironmentId;
   topic: TopicShell;
+  leadProviderInstanceId?: string | null;
+  leadModel?: string | null;
   sending?: boolean;
   dismissed?: boolean;
   onSelectPrompt: (request: StarterPromptSendRequest) => void;
@@ -51,10 +53,30 @@ export function TopicOnboardingEmptyState(props: TopicOnboardingEmptyStateProps)
     });
   });
 
-  // Track only primitive key + eligibility + dismissed so unrelated Topic updates
-  // (e.g. changing Lead model) never restart or re-trigger suggestion generation.
+  const effectiveLeadIdentity = computed(() => {
+    if (props.leadProviderInstanceId !== undefined || props.leadModel !== undefined) {
+      return {
+        providerInstanceId: props.leadProviderInstanceId ?? null,
+        model: props.leadModel ?? null,
+      };
+    }
+    const store = props.registry.getStore(props.environmentId);
+    const leadThread = store?.threads?.().find((t) => t.id === props.topic.leadThreadId);
+    return {
+      providerInstanceId: leadThread?.providerInstanceId ?? null,
+      model: leadThread?.modelSelection?.model ?? null,
+    };
+  });
+
+  // Track primitive key including live Lead provider/model so switching provider/model
+  // cancels stale in-flight requests and never serves cached suggestions across providers.
   const requestKey = computed(() =>
-    onboardingCacheKey(props.environmentId, props.topic, boundProjects()),
+    onboardingCacheKey(
+      props.environmentId,
+      props.topic,
+      boundProjects(),
+      effectiveLeadIdentity(),
+    ),
   );
   const hasContext = computed(() =>
     hasEnoughTopicContextForSuggestions(props.topic.title, props.topic.briefMd),

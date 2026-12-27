@@ -359,6 +359,16 @@ describe("topicUiLogic", () => {
       listEligibleLeadModelOptions([codex, agy, unsupported], {}, true).map((o) => o.modelId),
     ).toEqual(["gpt-5.4", "gpt-5.4-mini"]);
 
+    // Colliding display labels on the same provider are disambiguated with model IDs.
+    const collidingPi = makeProvider("pi", "Pi", "enforced", [
+      { id: "verify/lab/pro", label: "Pro" },
+      { id: "other/pro", label: "Pro" },
+      { id: "unique-id", label: "Unique" },
+    ]);
+    expect(
+      listEligibleLeadModelOptions([collidingPi], {}, true).map((o) => o.label),
+    ).toEqual(["Pro (verify/lab/pro)", "Pro (other/pro)", "Unique"]);
+
     // Preferred model overrides default when eligible and preserves compatible options.
     const codexWithOpt: ProviderInstanceDescriptor = {
       ...codex,

@@ -219,8 +219,17 @@ export function listEligibleLeadModelOptions(
   const options: LeadModelOption[] = [];
   for (const provider of eligible) {
     const models = modelsForLeadProvider(provider, modelsByProvider);
+    const labelCounts = new Map<string, number>();
     for (const model of models) {
-      const label = model.label?.trim() || model.id;
+      const rawLabel = model.label?.trim() || model.id;
+      labelCounts.set(rawLabel, (labelCounts.get(rawLabel) ?? 0) + 1);
+    }
+    for (const model of models) {
+      const rawLabel = model.label?.trim() || model.id;
+      const label =
+        (labelCounts.get(rawLabel) ?? 0) > 1 && rawLabel !== model.id
+          ? `${rawLabel} (${model.id})`
+          : rawLabel;
       const suffix =
         !strictEnforcement && provider.capabilities.leadEnforcement === "advisory"
           ? " · Advisory"
