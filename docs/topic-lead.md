@@ -296,8 +296,8 @@ enforcement        : 'enforced' | 'advisory' | 'unsupported'
 * **一键暂停 Topic 自动推进（`topics.automation_paused`）与连续自动推进预算**：
   * 使用独立字段（不复用会被中断、手动排队恢复和重启恢复改写的 `threads.queue_held`）——暂停期间**用户仍可正常与 Lead 对话**，正在跑的 Worker 正常完成并保留结果与 `Needs You` 项，但服务端统一阻止**已排队唤醒、自动唤醒、`/goal` 续跑、重启自动续跑及新的自动派发**；用户显式恢复后再按合并规则统一投递积压结果。
   * **防无限烧额度**：`max_auto_turns_per_human_turn`（默认 15，0 为不限）限制单次人工触发后的连续自动推进回合数，耗尽时自动置 `automation_paused = 1` 并向 `Needs You` 发出提示等待人类确认继续。
-* **复用 `CompletionDelivery::Acknowledged` + 汇总中断兜底**（[orchestration.rs:621](../crates/cgear-contracts/src/orchestration.rs#L621)）：不引入单独 `ReportedState`。仅当 Lead 通过 `task_status` 或 `cgear_topic_thread_read` **实际读取终态结果内容**时才标记 `Acknowledged`（列表查询或普通分页不误消费）。若记录的 `observed_by_run_id` 随后以 `failed / interrupted / cancelled` 异常结束，UI 直接向用户展示「子任务已完成，Lead 汇总中断 · 重新汇总」入口，防结果漏报。
-  * **2026-12-27 更正（#121）**：上一条中“不引入单独 `ReportedState`”与“后续异常即展示”的做法已被替换。原投影按“同线程有更晚的成功回合”清除待办，无关对话也会让结果消失。现由 `delegated_result_reports` 按结果身份 `(taskId, childRunId)` 记录应汇报它的 Lead 回合，与服务商接收、结果读取分开：
+* **复用 `CompletionDelivery::Acknowledged` + 汇总中断兜底**（[orchestration.rs:621](../crates/cgear-contracts/src/orchestration.rs#L621)）：仅当 Lead 通过 `task_status` 或 `cgear_thread_read` **实际读取终态结果内容**时才标记 `Acknowledged`（列表查询不误消费）；`cgear_topic_thread_read` 历史补读只读不写，不触发 ACK。`Acknowledged` 只抑制重复唤醒，不代表结果已向用户汇报，汇报状态按下述结果身份记录判断。
+  * **2026-12-27 更正（#121、#122）**：上一条原先写明 `cgear_topic_thread_read` 读取也会标记 `Acknowledged`（实际无此副作用，见 #122 的读取语义），并要求不引入单独 `ReportedState`、以“记录的回合异常结束”触发重新汇总入口，现均已更正。原投影按“同线程有更晚的成功回合”清除待办，无关对话也会让结果消失。现由 `delegated_result_reports` 按结果身份 `(taskId, childRunId)` 记录应汇报它的 Lead 回合，与服务商接收、结果读取分开：
     * 仅当该回合成功结束且确实收到结果时记为已汇报。尚未被服务商接收的中途 Steer 不算。
     * 汇总回合失败、中断或取消后（含在唤醒确认前手动停止），结果保留在 `Needs You`。无关的成功回合、打开 Chat、`task_status`、补读历史和 `cgear_task_dispose` 都不能清除它。
     * `Needs You` 与 `ApprovalBar` 的 `Re-summarize` 发送 `leadResummarize`。它按持久化结果生成一条人类消息，沿用普通消息的权限上限、授权快照和排队规则，暂停自动推进时仍可用；该回合不能派发或向 Worker 发消息。重复点击与多客户端只生成一个回合，身份过期时拒绝并刷新。单次最多 40 个结果，只清除本次覆盖的结果。
@@ -396,7 +396,7 @@ enforcement        : 'enforced' | 'advisory' | 'unsupported'
 1. 两端以同一 `expectedRevision` 并发修改同一 Memory，一次成功，一次返回冲突；Lead 尝试改写/恢复 `locked=1` 条目被拒。
 2. Worker 运行中对空闲 Lead 执行 Provider Session 轮换（`session_epoch += 1`）并模拟轮换后立即崩溃重启：不误恢复旧原生会话，Worker 完成后通知精准投递回同一 Lead 且仅投递一次；Lead 运行中或有未决审批时轮换被拒。
 3. Worker 提问后自行取消或变更，旧 `Ask` 卡片提交返回冲突且无法批准；Lead 尝试通过 `cgear_pending_request_respond` 自动批准高危命令被拒；折叠 Worker 发起的密钥请求准确出现在 `Needs You` 安全入口中。
-4. Lead 通过 `task_status` 或 `cgear_topic_thread_read` 读取终态结果后标记 `Acknowledged`，自动合并汇报不再重复唤醒；普通分页列表查询不误消费。
+4. Lead 通过 `task_status` 或 `cgear_thread_read` 读到终态结果内容后标记 `Acknowledged`，自动合并汇报不再重复唤醒；普通分页列表查询不误消费，`cgear_topic_thread_read` 历史补读无 ACK 副作用。`Acknowledged` 本身不清除汇总待办：按 `(taskId, childRunId)`，仅应汇报该结果的回合成功结束且实际收到结果后才清除；汇总中断后可经 `leadResummarize` 显式恢复（2026-12-27 更正，#121、#122）。
 5. 低权限设备派出的任务尚未完成时，高权限设备发普通消息不得放大旧任务完成后的自动唤醒授权（沿原始 `parent_run_id` 继承并取交集，原会话吊销后禁止新派发）；Lead 通过 `delegate_task(targetThreadId)` 续派原 Worker 后必收到独立完成回报；开启 `topics.automation_paused` 后仍可正常与 Lead 对话，运行中 Worker 正常完结但暂停自动唤醒，恢复后统一收口。
 6. Lead 门控下逐一实测原生文件工具、命令执行、直接/代理 MCP 工具与子代理权限（`enforced` 引擎真拦截；普通 Topic Worker 默认无法调用建线程/嵌套委派/代答审批；单项目 Topic 下 Scratch Lead 派出的目标仓 Worker 正常按 `delegation_grant` 可写且 UI 显式展示实际生效权限）。
 7. 两个 Topic 各自持有独立 `topic_scratch` 且不出现在普通项目列表/枚举中，跨 Topic 按 ID 直查 Scratch 被拒；禁止直接删除 Scratch 或仍绑定在 Topic 中的 Project。
