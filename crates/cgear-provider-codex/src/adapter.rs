@@ -337,7 +337,13 @@ fn build_codex_disable_native_mcp_args(
 
     let mut sorted: Vec<String> = names.into_iter().collect();
     sorted.sort();
-    let mut args = Vec::with_capacity(sorted.len() * 2);
+    // Also disable Codex's built-in ChatGPT Apps (`codex_apps`) and plugin MCP servers,
+    // which are enabled via feature flags rather than `[mcp_servers]` in `config.toml`.
+    let mut args = Vec::with_capacity(4 + sorted.len() * 2);
+    args.push("-c".to_owned());
+    args.push("features.apps=false".to_owned());
+    args.push("-c".to_owned());
+    args.push("features.plugins=false".to_owned());
     for name in sorted {
         let key = if name
             .chars()
@@ -2563,5 +2569,31 @@ fn value_to_string(value: &Value) -> String {
         Value::Bool(b) => b.to_string(),
         Value::Null => String::new(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod lead_mcp_isolation_tests {
+    use super::*;
+
+    #[test]
+    fn disable_native_mcp_args_always_disables_apps_and_plugins() {
+        let missing_home = std::env::temp_dir().join("cgear-codex-nonexistent-home-test");
+        let mut env = BTreeMap::new();
+        env.insert(
+            "CODEX_HOME".to_owned(),
+            missing_home.to_string_lossy().into_owned(),
+        );
+        let args = build_codex_disable_native_mcp_args(&env, None).expect("disable args");
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "-c" && pair[1] == "features.apps=false"),
+            "expected features.apps=false in {args:?}"
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "-c" && pair[1] == "features.plugins=false"),
+            "expected features.plugins=false in {args:?}"
+        );
     }
 }
