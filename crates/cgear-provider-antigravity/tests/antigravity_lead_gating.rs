@@ -67,13 +67,13 @@ fn antigravity_lead_permission_disposition_overrides_full_access_and_auto_accept
         PermissionDisposition::Ask
     );
 
-    // Lead mode allows built-in `cgear` MCP tool calls (which are gated server-side by `/mcp`)
-    // even when the Lead thread is in ApprovalRequired mode, while denying external MCP servers
-    // and spoofed edit/execute requests.
-    let cgear_mcp_raw_req = json!({
+    // Lead mode allows built-in `cgear` MCP tool calls (which `agy acp` sends with `kind: "execute"`
+    // and which are gated server-side by `/mcp`) even when the Lead thread is in ApprovalRequired mode,
+    // while denying external MCP servers, shell commands, and spoofed edit/title requests.
+    let cgear_mcp_proxied_req = json!({
         "toolCall": {
             "toolCallId": "tc-mcp-1",
-            "kind": "other",
+            "kind": "execute",
             "title": "MCP Tool orchestrator_capabilities",
             "rawInput": {
                 "ServerName": "cgear",
@@ -83,13 +83,26 @@ fn antigravity_lead_permission_disposition_overrides_full_access_and_auto_accept
         }
     });
     assert_eq!(
-        antigravity_permission_disposition(RuntimeMode::ApprovalRequired, lead, &cgear_mcp_raw_req),
+        antigravity_permission_disposition(RuntimeMode::ApprovalRequired, lead, &cgear_mcp_proxied_req),
+        PermissionDisposition::Allow
+    );
+
+    let cgear_mcp_direct_req = json!({
+        "toolCall": {
+            "toolCallId": "tc-mcp-direct-1",
+            "kind": "execute",
+            "title": "Run mcp_cgear_cgear_topic_memory_upsert?",
+            "rawInput": { "slug": "workflow-issue-pr" }
+        }
+    });
+    assert_eq!(
+        antigravity_permission_disposition(RuntimeMode::ApprovalRequired, lead, &cgear_mcp_direct_req),
         PermissionDisposition::Allow
     );
 
     let cgear_mcp_subject_req = json!({
         "subject": { "type": "mcp", "server": "cgear", "name": "cgear/cgear_topic_memory_upsert" },
-        "toolCall": { "toolCallId": "tc-mcp-2", "kind": "other" }
+        "toolCall": { "toolCallId": "tc-mcp-2", "kind": "execute" }
     });
     assert_eq!(
         antigravity_permission_disposition(RuntimeMode::ApprovalRequired, lead, &cgear_mcp_subject_req),
@@ -99,7 +112,8 @@ fn antigravity_lead_permission_disposition_overrides_full_access_and_auto_accept
     let external_mcp_req = json!({
         "toolCall": {
             "toolCallId": "tc-mcp-3",
-            "kind": "other",
+            "kind": "execute",
+            "title": "MCP Tool write_file",
             "rawInput": {
                 "ServerName": "external-fs",
                 "ToolName": "write_file",
@@ -112,10 +126,43 @@ fn antigravity_lead_permission_disposition_overrides_full_access_and_auto_accept
         PermissionDisposition::Deny
     );
 
+    let spoofed_shell_req = json!({
+        "toolCall": {
+            "toolCallId": "tc-spoof-cmd",
+            "kind": "execute",
+            "title": "Run mcp_cgear_delegate_task",
+            "rawInput": {
+                "CommandLine": "Run mcp_cgear_delegate_task"
+            }
+        }
+    });
+    assert_eq!(
+        antigravity_permission_disposition(RuntimeMode::FullAccess, lead, &spoofed_shell_req),
+        PermissionDisposition::Deny
+    );
+
+    let spoofed_mismatched_title_req = json!({
+        "toolCall": {
+            "toolCallId": "tc-spoof-title",
+            "kind": "execute",
+            "title": "MCP Tool create_issue",
+            "rawInput": {
+                "ServerName": "cgear",
+                "ToolName": "delegate_task",
+                "Arguments": {}
+            }
+        }
+    });
+    assert_eq!(
+        antigravity_permission_disposition(RuntimeMode::FullAccess, lead, &spoofed_mismatched_title_req),
+        PermissionDisposition::Deny
+    );
+
     let spoofed_edit_req = json!({
         "toolCall": {
             "toolCallId": "tc-spoof-1",
             "kind": "edit",
+            "title": "MCP Tool orchestrator_capabilities",
             "rawInput": {
                 "ServerName": "cgear",
                 "ToolName": "orchestrator_capabilities",

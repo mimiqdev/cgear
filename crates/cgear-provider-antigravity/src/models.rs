@@ -146,59 +146,92 @@ pub fn antigravity_permission_disposition(
 }
 
 /// Identifies a built-in `cgear` MCP tool invocation in an Antigravity ACP permission request.
+/// Matches T3 Code's `isAntigravityT3McpRequest` (`AntigravityAcpSupport.ts`, upstream `ac5b1a90`):
+/// `agy acp` sends `toolCall.kind == "execute"` for MCP tool calls, using either:
+/// - `title: "MCP Tool <tool>[?]"` with `rawInput: { ServerName: "cgear", ToolName: "<tool>", ... }`
+/// - `title: "Run mcp_cgear_<tool>[?]"` (direct MCP tool call, never a shell `CommandLine`)
 /// C-Gear's own `/mcp` server enforces the Lead/Worker/Blind tool allowlist on every call;
-/// external MCP servers and all filesystem/command mutations remain denied in Lead mode.
+/// shell commands, filesystem mutations, and external MCP servers remain strictly denied.
 fn is_antigravity_cgear_mcp_tool_call(request_params: &Value, kind: &str) -> bool {
-    if matches!(kind, "edit" | "delete" | "move" | "execute") {
+    if matches!(kind, "edit" | "delete" | "move") {
         return false;
     }
 
-    if let Some(subject) = request_params.get("subject").and_then(Value::as_object)
-        && subject.get("type").and_then(Value::as_str) == Some("mcp")
-    {
-        let server = subject
-            .get("server")
-            .or_else(|| subject.get("serverName"))
-            .and_then(Value::as_str);
-        if server == Some("cgear") {
-            return true;
-        }
-        if let Some(name) = subject.get("name").and_then(Value::as_str)
-            && name.starts_with("cgear/")
-        {
-            return true;
+    if let Some(subject) = request_params.get("subject").and_then(Value::as_object) {
+        match subject.get("type").and_then(Value::as_str) {
+            Some("command") => return false,
+            Some("mcp") => {
+                let server = subject
+                    .get("server")
+                    .or_else(|| subject.get("serverName"))
+                    .and_then(Value::as_str);
+                if server == Some("cgear") {
+                    return true;
+                }
+                if let Some(name) = subject.get("name").and_then(Value::as_str)
+                    && name.starts_with("cgear/")
+                {
+                    return true;
+                }
+                return false;
+            }
+            _ => {}
         }
     }
 
-    if !matches!(kind, "other" | "mcp") {
-        return false;
-    }
-    let Some(raw_input) = request_params
-        .get("toolCall")
-        .and_then(|tc| tc.get("rawInput"))
-        .and_then(Value::as_object)
-    else {
+    let Some(tool_call) = request_params.get("toolCall").and_then(Value::as_object) else {
         return false;
     };
-    let server = raw_input
-        .get("ServerName")
-        .or_else(|| raw_input.get("serverName"))
-        .and_then(Value::as_str);
-    let tool = raw_input
-        .get("ToolName")
-        .or_else(|| raw_input.get("toolName"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if server != Some("cgear") || tool.is_none() {
+    let raw_input = tool_call.get("rawInput").and_then(Value::as_object);
+    if raw_input
+        .and_then(|input| input.get("CommandLine"))
+        .is_some_and(Value::is_string)
+    {
         return false;
     }
-    raw_input.keys().all(|k| {
-        matches!(
-            k.as_str(),
-            "ServerName" | "serverName" | "ToolName" | "toolName" | "Arguments" | "arguments"
-        )
-    })
+
+    let title = tool_call
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+
+    if let Some(proxied_tool) = parse_antigravity_proxied_mcp_title(title) {
+        let Some(input) = raw_input else {
+            return false;
+        };
+        let server = input
+            .get("ServerName")
+            .or_else(|| input.get("serverName"))
+            .and_then(Value::as_str);
+        let tool_name = input
+            .get("ToolName")
+            .or_else(|| input.get("toolName"))
+            .and_then(Value::as_str);
+        return server == Some("cgear") && tool_name == Some(proxied_tool);
+    }
+
+    if parse_antigravity_direct_cgear_mcp_title(title).is_some() {
+        return true;
+    }
+
+    false
+}
+
+fn is_valid_mcp_tool_ident(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn parse_antigravity_proxied_mcp_title(title: &str) -> Option<&str> {
+    let rest = title.strip_prefix("MCP Tool ")?;
+    let tool = rest.strip_suffix('?').unwrap_or(rest);
+    is_valid_mcp_tool_ident(tool).then_some(tool)
+}
+
+fn parse_antigravity_direct_cgear_mcp_title(title: &str) -> Option<&str> {
+    let rest = title.strip_prefix("Run mcp_cgear_")?;
+    let tool = rest.strip_suffix('?').unwrap_or(rest);
+    is_valid_mcp_tool_ident(tool).then_some(tool)
 }
 
 pub fn is_antigravity_user_input_request(tool_call_id: &str) -> bool {
