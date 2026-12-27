@@ -623,3 +623,254 @@ async fn pi_tool_free_rejects_fifo_and_oversized_credential_files_promptly() {
     let leaked: Vec<_> = after_dirs.difference(&before_dirs).collect();
     assert!(leaked.is_empty(), "isolated agent temp dirs must not leak: {leaked:?}");
 }
+
+#[tokio::test]
+async fn pi_catalog_preserves_distinct_pairs_and_rejects_ambiguous_slug_in_both_orders() {
+    use cgear_provider_pi::models::{
+        PiReportedModelLookup, find_reported_pi_model, lookup_reported_pi_model,
+        parse_available_models,
+    };
+
+    for (label, models_json) in [
+        (
+            "org_first",
+            r#"[{"provider":"org","id":"team/mini"},{"provider":"org/team","id":"mini"}]"#,
+        ),
+        (
+            "org_team_first",
+            r#"[{"provider":"org/team","id":"mini"},{"provider":"org","id":"team/mini"}]"#,
+        ),
+    ] {
+        let data: serde_json::Value =
+            serde_json::from_str(&format!(r#"{{"models":{models_json}}}"#)).unwrap();
+        let parsed = parse_available_models(&data).expect("parse available models");
+        assert_eq!(parsed.len(), 2, "{label}: both distinct (provider, id) pairs must be kept");
+        assert_eq!(
+            lookup_reported_pi_model("org/team/mini", &parsed),
+            PiReportedModelLookup::Ambiguous,
+            "{label}: ambiguous slug must be detected"
+        );
+        assert_eq!(
+            lookup_reported_pi_model("org/team/mini:low", &parsed),
+            PiReportedModelLookup::Ambiguous,
+            "{label}: ambiguous slug with :thinking suffix must be detected"
+        );
+        assert_eq!(find_reported_pi_model("org/team/mini", &parsed), None);
+
+        let dir = TempDir::new(&format!("cgear-pi-ambig-{label}"));
+        let bin = dir.path().join("fake-pi.sh");
+        write_executable(
+            &bin,
+            &format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+while IFS= read -r line; do
+  id="$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+  if [[ "$line" == *'"get_state"'* ]]; then
+    printf '{{"id":"%s","type":"response","command":"get_state","success":true,"data":{{"sessionId":"s"}}}}\n' "$id"
+  elif [[ "$line" == *'"get_available_models"'* ]]; then
+    printf '{{"id":"%s","type":"response","command":"get_available_models","success":true,"data":{{"models":{models_json}}}}}\n' "$id"
+  fi
+done
+"#
+            ),
+        );
+        let adapter = PiProviderAdapter::new(
+            PiAdapterConfig::new(ProviderInstanceId::new("pi-ambig"))
+                .with_binary_path(bin.to_string_lossy())
+                .with_extension_cache_dir(dir.path().join("ext-cache"))
+                .with_request_timeout(Duration::from_secs(5)),
+        );
+        let _ = adapter.list_models().await.expect("list_models");
+        assert_eq!(
+            adapter.resolve_model_identity("org/team/mini"),
+            None,
+            "{label}: resolve_model_identity must return None for ambiguous slug"
+        );
+        assert_eq!(
+            adapter.resolve_model_identity("org/team/mini:low"),
+            None,
+            "{label}: resolve_model_identity must return None for ambiguous slug with :low"
+        );
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let open_res = adapter
+            .open_session(
+                ProviderOpenSessionInput {
+                    session_id: SessionId::generate(),
+                    thread_id: ThreadId::generate(),
+                    model_selection: ModelSelection {
+                        instance_id: ProviderInstanceId::new("pi-ambig"),
+                        model: "org/team/mini".into(),
+                        options: vec![],
+                    },
+                    runtime_policy: ProviderRuntimePolicy {
+                        runtime_mode: RuntimeMode::ApprovalRequired,
+                        interaction_mode: InteractionMode::Default,
+                        cwd: Some(dir.path().to_string_lossy().into_owned()),
+                        max_runtime_mode: Some(RuntimeMode::ApprovalRequired),
+                        env: BTreeMap::new(),
+                        lead_gating: Some(LeadGatingPolicy::ToolFreeInference),
+                        isolate_external_mcp: true,
+                    },
+                    native_thread_id: None,
+                    extra_mcp_servers: vec![],
+                    developer_instructions: None,
+                },
+                tx,
+            )
+            .await;
+        assert!(open_res.is_err(), "{label}: ambiguous tool-free model must fail closed");
+    }
+}
+
+#[tokio::test]
+async fn pi_tool_free_compares_structured_model_ref_and_confirms_set_model() {
+    for (mode, expect_ok, expect_prompts) in [
+        ("confirm_direct", true, 1usize),
+        ("confirm_via_get_state", true, 1usize),
+        ("refuse_wrong_provider", false, 0usize),
+        ("set_model_error", false, 0usize),
+    ] {
+        let dir = TempDir::new(&format!("cgear-pi-struct-{mode}"));
+        let log_file = dir.path().join("rpc.log");
+        let bin = dir.path().join("fake-pi.sh");
+        write_executable(
+            &bin,
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+switched=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$RPC_LOG"
+  id="$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+  if [[ "$line" == *'"get_available_models"'* ]]; then
+    printf '{"id":"%s","type":"response","command":"get_available_models","success":true,"data":{"models":[{"provider":"verify","id":"team/mini"}]}}\n' "$id"
+  elif [[ "$line" == *'"get_state"'* ]]; then
+    if [[ "$switched" == "1" ]]; then
+      printf '{"id":"%s","type":"response","command":"get_state","success":true,"data":{"sessionId":"ephem","model":{"provider":"verify","id":"team/mini"}}}\n' "$id"
+    else
+      printf '{"id":"%s","type":"response","command":"get_state","success":true,"data":{"sessionId":"ephem","model":{"provider":"verify/team","id":"mini"}}}\n' "$id"
+    fi
+  elif [[ "$line" == *'"set_model"'* ]]; then
+    case "$SET_MODE" in
+      confirm_direct)
+        switched=1
+        printf '{"id":"%s","type":"response","command":"set_model","success":true,"data":{"provider":"verify","id":"team/mini"}}\n' "$id"
+        ;;
+      confirm_via_get_state)
+        switched=1
+        printf '{"id":"%s","type":"response","command":"set_model","success":true,"data":{}}\n' "$id"
+        ;;
+      refuse_wrong_provider)
+        printf '{"id":"%s","type":"response","command":"set_model","success":true,"data":{"provider":"verify/team","id":"mini"}}\n' "$id"
+        ;;
+      set_model_error)
+        printf '{"id":"%s","type":"response","command":"set_model","success":false,"error":"model denied"}\n' "$id"
+        ;;
+    esac
+  elif [[ "$line" == *'"prompt"'* ]]; then
+    printf '{"id":"%s","type":"response","command":"prompt","success":true,"data":{}}\n' "$id"
+    printf '{"type":"agent_end","messages":[]}\n'
+  fi
+done
+"#,
+        );
+
+        let adapter = PiProviderAdapter::new(
+            PiAdapterConfig::new(ProviderInstanceId::new("pi-struct"))
+                .with_binary_path(bin.to_string_lossy())
+                .with_extension_cache_dir(dir.path().join("ext-cache"))
+                .with_request_timeout(Duration::from_secs(5)),
+        );
+        let mut env = BTreeMap::new();
+        env.insert("RPC_LOG".into(), log_file.to_string_lossy().into_owned());
+        env.insert("SET_MODE".into(), mode.to_owned());
+
+        let session_id = SessionId::generate();
+        let thread_id = ThreadId::generate();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        adapter
+            .open_session(
+                ProviderOpenSessionInput {
+                    session_id: session_id.clone(),
+                    thread_id: thread_id.clone(),
+                    model_selection: ModelSelection {
+                        instance_id: ProviderInstanceId::new("pi-struct"),
+                        model: "verify/team/mini".into(),
+                        options: vec![],
+                    },
+                    runtime_policy: ProviderRuntimePolicy {
+                        runtime_mode: RuntimeMode::ApprovalRequired,
+                        interaction_mode: InteractionMode::Default,
+                        cwd: Some(dir.path().to_string_lossy().into_owned()),
+                        max_runtime_mode: Some(RuntimeMode::ApprovalRequired),
+                        env,
+                        lead_gating: Some(LeadGatingPolicy::ToolFreeInference),
+                        isolate_external_mcp: true,
+                    },
+                    native_thread_id: None,
+                    extra_mcp_servers: vec![],
+                    developer_instructions: None,
+                },
+                tx,
+            )
+            .await
+            .expect("open succeeds with unambiguous catalog entry");
+
+        let turn_res = adapter
+            .start_turn(ProviderStartTurnInput {
+                session_id: session_id.clone(),
+                thread_id,
+                run_id: RunId::generate(),
+                model_selection: ModelSelection {
+                    instance_id: ProviderInstanceId::new("pi-struct"),
+                    model: "verify/team/mini".into(),
+                    options: vec![],
+                },
+                runtime_policy: ProviderRuntimePolicy {
+                    runtime_mode: RuntimeMode::ApprovalRequired,
+                    interaction_mode: InteractionMode::Default,
+                    cwd: Some(dir.path().to_string_lossy().into_owned()),
+                    max_runtime_mode: Some(RuntimeMode::ApprovalRequired),
+                    env: BTreeMap::new(),
+                    lead_gating: Some(LeadGatingPolicy::ToolFreeInference),
+                    isolate_external_mcp: true,
+                },
+                message: ProviderTurnMessage {
+                    text: "Generate onboarding".into(),
+                    sender_thread_id: None,
+                    created_by: Actor::System,
+                    creation_source: CreationSource::Server,
+                },
+                attachments: vec![],
+            })
+            .await;
+
+        assert_eq!(turn_res.is_ok(), expect_ok, "{mode}: turn_res={turn_res:?}");
+        if expect_ok {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while let Some(ev) = rx.recv().await {
+                    if matches!(ev, ProviderEvent::TurnSettled { .. }) {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("expected TurnSettled after prompt");
+        } else {
+            // Give the subprocess a brief chance to log any erroneously sent prompt before close.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let log = fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(
+            log.contains(r#""type":"set_model""#)
+                && log.contains(r#""provider":"verify""#)
+                && log.contains(r#""modelId":"team/mini""#),
+            "{mode}: must call set_model with structured (verify, team/mini); log:\n{log}"
+        );
+        let prompt_count = log.lines().filter(|l| l.contains(r#""type":"prompt""#)).count();
+        assert_eq!(prompt_count, expect_prompts, "{mode}: unexpected prompt count; log:\n{log}");
+
+        adapter.close_session(&session_id).await.expect("close");
+    }
+}

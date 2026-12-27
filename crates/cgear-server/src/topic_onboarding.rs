@@ -418,6 +418,15 @@ async fn run_ephemeral_suggestion_turn(
         return None;
     }
     let adapter = registered.adapter;
+    // Re-verify structured identity immediately before opening the session so concurrent
+    // catalog refreshes introducing ambiguity fail closed with zero opens.
+    if model_selection.model.contains('/') || descriptors.iter().any(|d| d.instance_id == instance_id && d.driver == ProviderDriverKind::Pi) {
+        let lead_id = adapter.resolve_model_identity(&lead_model_selection.model)?;
+        let cand_id = adapter.resolve_model_identity(&model_selection.model)?;
+        if lead_id.provider != cand_id.provider || !is_lightweight_model_id(&cand_id.model_id) {
+            return None;
+        }
+    }
 
     let temp_dir = TempDirGuard::create().ok()?;
     let isolated_cwd = temp_dir.path_str();
@@ -1240,6 +1249,76 @@ mod tests {
         )
         .await;
         assert_eq!(adapter.open_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn ambiguous_lead_or_candidate_structured_identity_falls_back_with_zero_opens() {
+        // Ambiguous Lead: resolve_model_identity returns None for org/team/mini.
+        let lead_ambig_adapter = StubSuggestionAdapter::new(
+            "pi",
+            "org/team/mini",
+            r#"{"orientation":"Never run.","suggestions":["One","Two"]}"#,
+        );
+        let registry = ProviderRegistry::new();
+        registry.register(Arc::new(lead_ambig_adapter.clone()), "Pi", true);
+        registry.warm_descriptors().await;
+
+        let cache = TopicStarterCache::new();
+        let topic = make_topic("Auth Migration", "Migrate pairing auth tokens cleanly.");
+        let pi_id = ProviderInstanceId::new("pi");
+        let ambig_lead = ModelSelection {
+            instance_id: pi_id.clone(),
+            model: "org/team/mini".to_owned(),
+            options: Vec::new(),
+        };
+        let res = generate_topic_starter_suggestions(
+            &registry,
+            &cache,
+            &topic,
+            &[],
+            0,
+            Some(&pi_id),
+            Some(&ambig_lead),
+        )
+        .await;
+        assert_eq!(res.source, TopicStarterSuggestionsSource::Fallback);
+        assert_eq!(lead_ambig_adapter.open_count.load(Ordering::SeqCst), 0);
+
+        // Ambiguous lightweight candidate: Lead org/pro resolves uniquely, candidate org/team/mini returns None.
+        let mut cand_ambig_adapter = StubSuggestionAdapter::new(
+            "pi",
+            "org/pro",
+            r#"{"orientation":"Never run.","suggestions":["One","Two"]}"#,
+        )
+        .with_model_identity("org/pro", "org", "pro");
+        cand_ambig_adapter.models.push(ProviderModelInfo {
+            id: "org/team/mini".to_owned(),
+            label: Some("mini".to_owned()),
+            description: None,
+            options: Vec::new(),
+            context_window: None,
+            is_default: Some(false),
+        });
+        let registry2 = ProviderRegistry::new();
+        registry2.register(Arc::new(cand_ambig_adapter.clone()), "Pi", true);
+        registry2.warm_descriptors().await;
+        let unique_lead = ModelSelection {
+            instance_id: pi_id.clone(),
+            model: "org/pro".to_owned(),
+            options: Vec::new(),
+        };
+        let res2 = generate_topic_starter_suggestions(
+            &registry2,
+            &cache,
+            &topic,
+            &[],
+            0,
+            Some(&pi_id),
+            Some(&unique_lead),
+        )
+        .await;
+        assert_eq!(res2.source, TopicStarterSuggestionsSource::Fallback);
+        assert_eq!(cand_ambig_adapter.open_count.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

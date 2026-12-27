@@ -34,8 +34,9 @@ use crate::mcp_extension::{
     materialize_mcp_extension,
 };
 use crate::models::{
-    PI_INHERIT_MODEL_SLUG, PiReportedModel, build_catalog, find_reported_pi_model,
-    is_pi_thinking_level, parse_available_models, pi_capabilities, resolve_pi_model_slug,
+    PI_INHERIT_MODEL_SLUG, PiModelRef, PiReportedModel, PiReportedModelLookup, build_catalog,
+    find_reported_pi_model, is_pi_thinking_level, lookup_reported_pi_model, parse_available_models,
+    pi_capabilities, resolve_pi_model_slug,
 };
 use crate::rpc::{
     DEFAULT_REQUEST_TIMEOUT, PiRpcConnection, PiRpcError, PiRpcSpawnOptions, pi_record_bool,
@@ -608,11 +609,25 @@ impl Drop for IsolatedAgentDirGuard {
     }
 }
 
+fn extract_pi_model_ref(data: &Value) -> Option<PiModelRef> {
+    let model = data
+        .as_object()
+        .and_then(|o| o.get("model"))
+        .unwrap_or(data);
+    let provider = pi_record_str(model, "provider")?.to_owned();
+    let model_id = pi_record_str(model, "id")?.to_owned();
+    if provider.is_empty() || model_id.is_empty() {
+        return None;
+    }
+    Some(PiModelRef { provider, model_id })
+}
+
 struct SessionState {
     session_id: SessionId,
     thread_id: ThreadId,
     tool_free: bool,
-    applied_model: Option<String>,
+    expected_tool_free_model: Option<PiModelRef>,
+    applied_model: Option<PiModelRef>,
     applied_thinking: Option<String>,
     next_prompt_id: u64,
     active_turn: Option<ActiveTurnState>,
@@ -872,28 +887,86 @@ impl PiProviderAdapter {
         model_slug: &str,
         thinking: Option<&str>,
     ) -> Result<(), ProviderAdapterError> {
-        if model_slug != PI_INHERIT_MODEL_SLUG {
-            let needs_switch = {
-                let st = handle.state.lock().await;
-                st.applied_model.as_deref() != Some(model_slug)
-            };
-            if needs_switch {
-                let mut cached = self
-                    .model_cache
-                    .read()
-                    .expect("pi model cache poisoned")
-                    .clone();
-                if find_reported_pi_model(model_slug, &cached).is_none()
+        let (is_tool_free, locked_expected) = {
+            let st = handle.state.lock().await;
+            (st.tool_free, st.expected_tool_free_model.clone())
+        };
+
+        if model_slug == PI_INHERIT_MODEL_SLUG {
+            if is_tool_free && locked_expected.is_some() {
+                return Err(ProviderAdapterError::TurnStartFailed(
+                    "Pi tool-free session cannot downgrade from its locked model to 'default'"
+                        .to_owned(),
+                ));
+            }
+        } else {
+            let mut cached = self
+                .model_cache
+                .read()
+                .expect("pi model cache poisoned")
+                .clone();
+
+            let parsed = if is_tool_free {
+                let mut lookup = lookup_reported_pi_model(model_slug, &cached);
+                if matches!(lookup, PiReportedModelLookup::NotFound)
                     && let Ok(refreshed) = self.refresh_model_cache_via_conn(&handle.conn).await
                 {
                     cached = refreshed;
+                    lookup = lookup_reported_pi_model(model_slug, &cached);
                 }
-                let parsed = resolve_pi_model_slug(model_slug, &cached).ok_or_else(|| {
-                    ProviderAdapterError::TurnStartFailed(format!(
-                        "Pi model '{model_slug}' must use provider/model format"
-                    ))
-                })?;
-                handle
+                let resolved = match lookup {
+                    PiReportedModelLookup::Unique(model_ref) => model_ref,
+                    PiReportedModelLookup::Ambiguous => {
+                        return Err(ProviderAdapterError::TurnStartFailed(format!(
+                            "Pi tool-free model '{model_slug}' is ambiguous across distinct (provider, id) pairs"
+                        )));
+                    }
+                    PiReportedModelLookup::NotFound => {
+                        return Err(ProviderAdapterError::TurnStartFailed(format!(
+                            "Pi tool-free model '{model_slug}' has no authoritative structured catalog entry"
+                        )));
+                    }
+                };
+                if let Some(ref locked) = locked_expected
+                    && *locked != resolved
+                {
+                    return Err(ProviderAdapterError::TurnStartFailed(format!(
+                        "Pi tool-free model identity changed from ({}, {}) to ({}, {})",
+                        locked.provider, locked.model_id, resolved.provider, resolved.model_id
+                    )));
+                }
+                resolved
+            } else {
+                let mut lookup = lookup_reported_pi_model(model_slug, &cached);
+                if matches!(lookup, PiReportedModelLookup::NotFound)
+                    && let Ok(refreshed) = self.refresh_model_cache_via_conn(&handle.conn).await
+                {
+                    cached = refreshed;
+                    lookup = lookup_reported_pi_model(model_slug, &cached);
+                }
+                match lookup {
+                    PiReportedModelLookup::Unique(model_ref) => model_ref,
+                    PiReportedModelLookup::Ambiguous => {
+                        return Err(ProviderAdapterError::TurnStartFailed(format!(
+                            "Pi model '{model_slug}' is ambiguous across distinct (provider, id) pairs"
+                        )));
+                    }
+                    PiReportedModelLookup::NotFound => {
+                        resolve_pi_model_slug(model_slug, &cached).ok_or_else(|| {
+                            ProviderAdapterError::TurnStartFailed(format!(
+                                "Pi model '{model_slug}' must use provider/model format"
+                            ))
+                        })?
+                    }
+                }
+            };
+
+            let needs_switch = {
+                let st = handle.state.lock().await;
+                st.applied_model.as_ref() != Some(&parsed)
+            };
+            if needs_switch {
+                let set_resp = handle
                     .conn
                     .request_with_timeout(
                         json!({
@@ -906,8 +979,35 @@ impl PiProviderAdapter {
                     .await
                     .map_err(|err| ProviderAdapterError::TurnStartFailed(err.to_string()))?;
 
+                if is_tool_free {
+                    let confirmed = match extract_pi_model_ref(&set_resp) {
+                        Some(model_ref) => Some(model_ref),
+                        None => {
+                            let state_resp = handle
+                                .conn
+                                .request_with_timeout(
+                                    json!({ "type": "get_state" }),
+                                    self.config.request_timeout,
+                                )
+                                .await
+                                .map_err(|err| {
+                                    ProviderAdapterError::TurnStartFailed(format!(
+                                        "Pi get_state failed while confirming tool-free model: {err}"
+                                    ))
+                                })?;
+                            extract_pi_model_ref(&state_resp)
+                        }
+                    };
+                    if confirmed.as_ref() != Some(&parsed) {
+                        return Err(ProviderAdapterError::TurnStartFailed(format!(
+                            "Pi failed to confirm tool-free model ({}, {}); got {:?}",
+                            parsed.provider, parsed.model_id, confirmed
+                        )));
+                    }
+                }
+
                 let mut st = handle.state.lock().await;
-                st.applied_model = Some(model_slug.to_owned());
+                st.applied_model = Some(parsed);
                 // Pi resets thinking to the target model's default on set_model.
                 st.applied_thinking = None;
             }
@@ -1233,18 +1333,50 @@ impl ProviderAdapter for PiProviderAdapter {
             )));
         }
 
-        let applied_model = (|| {
-            let model = state_data.as_object()?.get("model")?;
-            let provider = pi_record_str(model, "provider")?;
-            let id = pi_record_str(model, "id")?;
-            Some(format!("{provider}/{id}"))
-        })();
+        let expected_tool_free_model = if is_tool_free
+            && input.model_selection.model != PI_INHERIT_MODEL_SLUG
+        {
+            let mut cached = self
+                .model_cache
+                .read()
+                .expect("pi model cache poisoned")
+                .clone();
+            let mut lookup = lookup_reported_pi_model(&input.model_selection.model, &cached);
+            if matches!(lookup, PiReportedModelLookup::NotFound)
+                && let Ok(refreshed) = self.refresh_model_cache_via_conn(&conn).await
+            {
+                cached = refreshed;
+                lookup = lookup_reported_pi_model(&input.model_selection.model, &cached);
+            }
+            match lookup {
+                PiReportedModelLookup::Unique(model_ref) => Some(model_ref),
+                PiReportedModelLookup::Ambiguous => {
+                    conn.terminate().await;
+                    return Err(ProviderAdapterError::SessionOpenFailed(format!(
+                        "Pi tool-free model '{}' is ambiguous across distinct (provider, id) pairs",
+                        input.model_selection.model
+                    )));
+                }
+                PiReportedModelLookup::NotFound => {
+                    conn.terminate().await;
+                    return Err(ProviderAdapterError::SessionOpenFailed(format!(
+                        "Pi tool-free model '{}' has no authoritative structured catalog entry",
+                        input.model_selection.model
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+
+        let applied_model = extract_pi_model_ref(&state_data);
         let applied_thinking = pi_record_str(&state_data, "thinkingLevel").map(ToOwned::to_owned);
 
         let session_state = Arc::new(Mutex::new(SessionState {
             session_id: input.session_id.clone(),
             thread_id: input.thread_id,
             tool_free: is_tool_free,
+            expected_tool_free_model,
             applied_model,
             applied_thinking,
             next_prompt_id: 0,
