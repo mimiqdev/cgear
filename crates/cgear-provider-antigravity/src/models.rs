@@ -126,6 +126,9 @@ pub fn antigravity_permission_disposition(
     }
 
     if lead_gating == Some(LeadGatingPolicy::CoordinatorReadOnly) {
+        if is_antigravity_cgear_mcp_tool_call(request_params, kind) {
+            return PermissionDisposition::Allow;
+        }
         return PermissionDisposition::Deny;
     }
 
@@ -140,6 +143,62 @@ pub fn antigravity_permission_disposition(
         }
         RuntimeMode::Auto | RuntimeMode::ApprovalRequired => PermissionDisposition::Ask,
     }
+}
+
+/// Identifies a built-in `cgear` MCP tool invocation in an Antigravity ACP permission request.
+/// C-Gear's own `/mcp` server enforces the Lead/Worker/Blind tool allowlist on every call;
+/// external MCP servers and all filesystem/command mutations remain denied in Lead mode.
+fn is_antigravity_cgear_mcp_tool_call(request_params: &Value, kind: &str) -> bool {
+    if matches!(kind, "edit" | "delete" | "move" | "execute") {
+        return false;
+    }
+
+    if let Some(subject) = request_params.get("subject").and_then(Value::as_object)
+        && subject.get("type").and_then(Value::as_str) == Some("mcp")
+    {
+        let server = subject
+            .get("server")
+            .or_else(|| subject.get("serverName"))
+            .and_then(Value::as_str);
+        if server == Some("cgear") {
+            return true;
+        }
+        if let Some(name) = subject.get("name").and_then(Value::as_str)
+            && name.starts_with("cgear/")
+        {
+            return true;
+        }
+    }
+
+    if !matches!(kind, "other" | "mcp") {
+        return false;
+    }
+    let Some(raw_input) = request_params
+        .get("toolCall")
+        .and_then(|tc| tc.get("rawInput"))
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    let server = raw_input
+        .get("ServerName")
+        .or_else(|| raw_input.get("serverName"))
+        .and_then(Value::as_str);
+    let tool = raw_input
+        .get("ToolName")
+        .or_else(|| raw_input.get("toolName"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if server != Some("cgear") || tool.is_none() {
+        return false;
+    }
+    raw_input.keys().all(|k| {
+        matches!(
+            k.as_str(),
+            "ServerName" | "serverName" | "ToolName" | "toolName" | "Arguments" | "arguments"
+        )
+    })
 }
 
 pub fn is_antigravity_user_input_request(tool_call_id: &str) -> bool {
