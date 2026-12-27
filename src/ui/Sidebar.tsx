@@ -4800,6 +4800,9 @@ function ThreadRow(props: ThreadRowProps) {
     isTopicLead() ? null : (props.environmentLabel?.() ?? null),
   );
   const isUnifiedInset = computed(() => props.inset?.() === "unified");
+  const inSelectionMode = computed(
+    () => props.selection.selectionMode() && !isTopicLead(),
+  );
   const depthIndentPx = computed(() => Math.min(depth(), 4) * 14);
   const rowPaddingLeft = computed(() => {
     if (inSelectionMode()) return 8 + depthIndentPx();
@@ -4827,9 +4830,6 @@ function ThreadRow(props: ThreadRowProps) {
     scopeKey: props.scopeKey(),
     thread: thread(),
   }));
-  const inSelectionMode = computed(
-    () => props.selection.selectionMode() && !isTopicLead(),
-  );
   const selected = computed(
     () => !isTopicLead() && props.selection.selectionState().selectedKeys.has(threadKey()),
   );
