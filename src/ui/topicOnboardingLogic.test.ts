@@ -8,6 +8,7 @@ import {
   buildFallbackTopicOnboarding,
   hasEnoughTopicContextForSuggestions,
   isEmptyTopicLeadThread,
+  isSlashCommandPrompt,
   onboardingCacheKey,
   runStarterPromptSend,
   shouldApplyOnboardingResponse,
@@ -314,6 +315,38 @@ describe("topicOnboardingLogic", () => {
     });
     expect(outcome).toBe("conflict");
     expect(conflicts).toBe(1);
+    expect(dispatched).toBe(0);
+  });
+
+  test("runStarterPromptSend and isSlashCommandPrompt reject slash-command starter prompts", async () => {
+    expect(isSlashCommandPrompt("/goal Prepare a design plan")).toBe(true);
+    expect(isSlashCommandPrompt("  /compact")).toBe(true);
+    expect(isSlashCommandPrompt("Clarify scope and break down next steps")).toBe(false);
+
+    const busy = new Set<string>();
+    let dispatched = 0;
+    for (const cmd of ["/goal Prepare a design plan", "/compact"]) {
+      const outcome = await runStarterPromptSend({
+        environmentId: "env_1",
+        threadId: "th_slash",
+        prompt: cmd,
+        getDraft: () => "",
+        setDraft: async () => {},
+        dispatchSend: async () => {
+          dispatched += 1;
+        },
+        isActiveThread: () => true,
+        onDraftConflict: () => {},
+        onError: () => {},
+        onFocusComposer: () => {},
+        isKeyBusy: (k) => busy.has(k),
+        setKeyBusy: (k, flag) => {
+          if (flag) busy.add(k);
+          else busy.delete(k);
+        },
+      });
+      expect(outcome).toBe("skipped");
+    }
     expect(dispatched).toBe(0);
   });
 

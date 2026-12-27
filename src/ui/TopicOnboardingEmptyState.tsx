@@ -11,6 +11,7 @@ import { UiIcon } from "./icons";
 import {
   buildFallbackTopicOnboarding,
   hasEnoughTopicContextForSuggestions,
+  isSlashCommandPrompt,
   onboardingCacheKey,
   shouldApplyOnboardingResponse,
   summarizeTopicBrief,
@@ -106,9 +107,13 @@ export function TopicOnboardingEmptyState(props: TopicOnboardingEmptyStateProps)
         ) {
           return;
         }
+        const safeSuggestions =
+          res && Array.isArray(res.suggestions)
+            ? res.suggestions.filter((s) => typeof s === "string" && s.trim() !== "" && !isSlashCommandPrompt(s))
+            : [];
         const valid =
-          res && Array.isArray(res.suggestions) && res.suggestions.length >= 2
-            ? res
+          safeSuggestions.length >= 2
+            ? { ...res, suggestions: safeSuggestions.slice(0, 3) }
             : buildFallbackTopicOnboarding(topic);
         starterCache.set(key, valid);
         payload.set(valid);

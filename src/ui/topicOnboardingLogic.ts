@@ -182,17 +182,22 @@ export function starterPromptContextKey(envId: EnvironmentId, threadId: ThreadId
   return JSON.stringify([envId, threadId]);
 }
 
+export function isSlashCommandPrompt(prompt: string): boolean {
+  return prompt.trim().startsWith("/");
+}
+
 /**
  * Safely dispatches a starter prompt from an empty Lead thread using a per-thread
- * busy Set so concurrent `A -> B -> A` switches can never send A twice, and never
- * overwrites a draft typed before click or while dispatch is in flight.
+ * busy Set so concurrent `A -> B -> A` switches can never send A twice, rejects
+ * slash-command-shaped suggestions, and never overwrites a draft typed before click
+ * or while dispatch is in flight.
  */
 export async function runStarterPromptSend(
   deps: StarterPromptSendDeps,
 ): Promise<"sent" | "conflict" | "error" | "skipped"> {
   const text = deps.prompt.trim();
   const originKey = starterPromptContextKey(deps.environmentId, deps.threadId);
-  if (!text || deps.isKeyBusy(originKey)) return "skipped";
+  if (!text || isSlashCommandPrompt(text) || deps.isKeyBusy(originKey)) return "skipped";
   if (deps.canSend !== undefined && !deps.canSend(deps.environmentId, deps.threadId)) {
     return "skipped";
   }

@@ -968,7 +968,7 @@ async fn post_topic_starter_suggestions(
         .get_topic_shell(&tid)
         .map_err(|err| ApiError::internal(err.to_string()))?
         .ok_or_else(|| ApiError::not_found(format!("Topic {tid} not found.")))?;
-    let (bound_projects, lead_item_count) = {
+    let (bound_projects, lead_item_count, lead_model_selection) = {
         let db = state.db();
         let conn = db.connection();
         let lead_thread = ProjectionStore::get_thread_shell(conn, &topic.lead_thread_id)
@@ -1000,7 +1000,7 @@ async fn post_topic_starter_suggestions(
                 projects.push((proj.id.to_string(), proj.title));
             }
         }
-        (projects, lead_thread.item_count)
+        (projects, lead_thread.item_count, lead_thread.model_selection)
     };
     let response = crate::topic_onboarding::generate_topic_starter_suggestions(
         &state.registry,
@@ -1008,6 +1008,7 @@ async fn post_topic_starter_suggestions(
         &topic,
         &bound_projects,
         lead_item_count as usize,
+        Some(&lead_model_selection),
     )
     .await;
     Ok(Json(response))
