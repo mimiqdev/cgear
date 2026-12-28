@@ -2292,6 +2292,9 @@ impl OrchestratorMcpService {
         } else {
             None
         };
+        if let Some(ref target) = explicit_target {
+            self.ensure_lead_remote_matches_project(&root, &target.host, &target.repository)?;
+        }
 
         let root_for_call = root.clone();
         let target_for_call = explicit_target.clone();

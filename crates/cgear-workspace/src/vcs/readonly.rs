@@ -1,7 +1,7 @@
 //! Strict read-only Git inspection helpers (`status`, `diff`, `log`) with ref/path validation
 //! and bounded UTF-8 output truncation.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use cgear_contracts::{GitChangeEntry, GitChangeStatus, GitCommitSummary};
@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use super::{
     command_failure_from_parts, current_branch, current_head, git_status, git_succeeds,
-    run_git_bounded, run_git_output, truncate_patch,
+    normalized_slash_path, run_git_bounded, run_git_output, truncate_patch,
 };
 
 pub const DEFAULT_READONLY_STATUS_MAX_FILES: usize = 50;
@@ -135,6 +135,31 @@ fn ensure_git_work_tree(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// If `root` is a subdirectory inside a larger Git work tree (e.g. a monorepo package),
+/// returns its normalized repo-relative prefix (e.g. `"frontend"`) so all read-only Git
+/// queries stay strictly scoped to `root` and never leak sibling/parent files or commits.
+fn resolve_subdir_prefix(root: &Path) -> Result<Option<String>> {
+    let output = run_git_output(root, &["rev-parse", "--show-toplevel"])?;
+    if !output.status.success() {
+        bail!("workspace root is not a git repository");
+    }
+    let toplevel = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    let toplevel_canon = std::fs::canonicalize(&toplevel).unwrap_or(toplevel);
+    let root_canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if root_canon == toplevel_canon {
+        return Ok(None);
+    }
+    let rel = root_canon
+        .strip_prefix(&toplevel_canon)
+        .map_err(|_| anyhow::anyhow!("workspace root is outside git work tree"))?;
+    let normalized = normalized_slash_path(&rel.to_string_lossy())?;
+    if normalized.is_empty() || normalized == "." {
+        Ok(None)
+    } else {
+        Ok(Some(normalized))
+    }
+}
+
 fn resolve_verified_commit_sha(root: &Path, raw_ref: &str, label: &str) -> Result<(String, String)> {
     let clean = validate_readonly_git_ref(raw_ref, label)?;
     let spec = format!("{clean}^{{commit}}");
@@ -167,12 +192,24 @@ pub fn readonly_git_status(root_path: impl AsRef<Path>, max_files: usize) -> Res
     if max_files == 0 || max_files > MAX_READONLY_STATUS_MAX_FILES {
         bail!("maxFiles must be between 1 and {MAX_READONLY_STATUS_MAX_FILES}");
     }
+    let subdir_prefix = resolve_subdir_prefix(root)?;
     let snapshot = git_status(root)?;
+    let entries: Vec<_> = match subdir_prefix {
+        Some(ref prefix) => {
+            let dir_prefix = format!("{prefix}/");
+            snapshot
+                .entries
+                .into_iter()
+                .filter(|entry| entry.path == *prefix || entry.path.starts_with(&dir_prefix))
+                .collect()
+        }
+        None => snapshot.entries,
+    };
     let mut staged = 0usize;
     let mut unstaged = 0usize;
     let mut untracked = 0usize;
     let mut conflicted = 0usize;
-    for entry in &snapshot.entries {
+    for entry in &entries {
         match entry.status {
             GitChangeStatus::Conflicted => conflicted += 1,
             GitChangeStatus::Untracked => untracked += 1,
@@ -186,9 +223,9 @@ pub fn readonly_git_status(root_path: impl AsRef<Path>, max_files: usize) -> Res
             }
         }
     }
-    let total = snapshot.entries.len();
+    let total = entries.len();
     let truncated = total > max_files;
-    let files = snapshot.entries.into_iter().take(max_files).collect();
+    let files = entries.into_iter().take(max_files).collect();
     Ok(ReadOnlyGitStatus {
         branch: snapshot.branch,
         head_commit: snapshot.head_commit,
@@ -227,6 +264,7 @@ pub fn readonly_git_diff(
         bail!("cannot combine `staged` with `baseRef` or `headRef`");
     }
 
+    let subdir_prefix = resolve_subdir_prefix(root)?;
     let path = match req.path.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => Some(validate_readonly_repo_path(raw)?),
         None => None,
@@ -297,6 +335,9 @@ pub fn readonly_git_diff(
     if let Some(ref rel) = path {
         args.push("--".to_owned());
         args.push(rel.clone());
+    } else if subdir_prefix.is_some() {
+        args.push("--".to_owned());
+        args.push(".".to_owned());
     }
 
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -340,6 +381,7 @@ pub fn readonly_git_log(
         );
     }
 
+    let subdir_prefix = resolve_subdir_prefix(root)?;
     let path = match req.path.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => Some(validate_readonly_repo_path(raw)?),
         None => None,
@@ -389,6 +431,9 @@ pub fn readonly_git_log(
     if let Some(ref rel) = path {
         args.push("--".to_owned());
         args.push(rel.clone());
+    } else if subdir_prefix.is_some() {
+        args.push("--".to_owned());
+        args.push(".".to_owned());
     }
 
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -701,5 +746,62 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn readonly_git_queries_bound_to_monorepo_subdir_never_leak_parent_content() {
+        let repo = TempRepo::new();
+        let frontend = repo.path().join("frontend");
+        fs::create_dir_all(&frontend).unwrap();
+        repo.git(&["init", "-b", "main"]);
+        repo.git(&["config", "user.email", "test@example.com"]);
+        repo.git(&["config", "user.name", "Test"]);
+        fs::write(repo.path().join("secret.txt"), "top-secret-v1\n").unwrap();
+        fs::write(frontend.join("app.ts"), "export const v = 1;\n").unwrap();
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "initial monorepo commit"]);
+
+        // Commit touching ONLY parent secret.txt (must not appear in frontend log/diff).
+        fs::write(repo.path().join("secret.txt"), "top-secret-v2\n").unwrap();
+        repo.git(&["add", "secret.txt"]);
+        repo.git(&["commit", "-m", "parent secret only commit"]);
+
+        // Dirty parent secret.txt + dirty frontend/app.ts.
+        fs::write(repo.path().join("secret.txt"), "top-secret-dirty\n").unwrap();
+        fs::write(frontend.join("app.ts"), "export const v = 2;\n").unwrap();
+
+        let status = readonly_git_status(&frontend, DEFAULT_READONLY_STATUS_MAX_FILES).unwrap();
+        assert_eq!(status.files.len(), 1);
+        assert_eq!(status.files[0].path, "frontend/app.ts");
+        assert!(!status.files.iter().any(|f| f.path.contains("secret.txt")));
+
+        let diff = readonly_git_diff(
+            &frontend,
+            &ReadOnlyGitDiffRequest {
+                stat_only: false,
+                staged: false,
+                base_ref: None,
+                head_ref: None,
+                path: None,
+                max_bytes: DEFAULT_READONLY_DIFF_MAX_BYTES,
+            },
+        )
+        .unwrap();
+        assert!(diff.output.contains("export const v = 2;"));
+        assert!(!diff.output.contains("secret.txt"));
+        assert!(!diff.output.contains("top-secret-dirty"));
+
+        let log = readonly_git_log(
+            &frontend,
+            &ReadOnlyGitLogRequest {
+                ref_name: Some("HEAD"),
+                path: None,
+                limit: 10,
+                max_bytes: DEFAULT_READONLY_LOG_MAX_BYTES,
+            },
+        )
+        .unwrap();
+        assert_eq!(log.commits.len(), 1);
+        assert_eq!(log.commits[0].subject, "initial monorepo commit");
     }
 }

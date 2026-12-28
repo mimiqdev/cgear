@@ -660,6 +660,17 @@ async fn topic_lead_readonly_git_pr_issue_mcp_enforces_boundaries_and_truncation
         assert!(is_err, "Lead must be denied mutating tool `{tool}`: {res}");
     }
 
+    // 9b. Lead must be denied issue_read / pull_request_read targeting an unbound remote repo or URL.
+    for (tool, args) in [
+        ("issue_read", json!({ "projectId": bound_proj, "repository": "acme/unbound", "number": 1 })),
+        ("issue_read", json!({ "projectId": bound_proj, "url": "https://github.com/acme/unbound/issues/1" })),
+        ("pull_request_read", json!({ "projectId": bound_proj, "url": "https://github.com/acme/unbound/pull/1" })),
+        ("pull_request_read", json!({ "projectId": bound_proj, "repository": "acme/unbound", "number": 1 })),
+    ] {
+        let (is_err, res) = mcp_call(&app, &lead_token, tool, args.clone()).await;
+        assert!(is_err, "Lead must be denied unbound remote `{tool}` ({args}): {res}");
+    }
+
     // 10. After settling Workers and unlinking the bound project, Lead can no longer inspect it or its former Worker.
     for (tid, rid) in [(&worker_tid, &worker_run), (&blind_tid, &blind_run)] {
         orch.ingest_provider_event(cgear_contracts::ProviderEvent::TurnSettled {

@@ -453,4 +453,47 @@ impl OrchestratorMcpService {
         out["threadId"] = json!(target.thread_id);
         Ok(out)
     }
+
+    /// Ensures a Topic Lead only reads issues/PRs belonging to the authorized bound project's
+    /// Git remote (preventing explicit `repository`/`url` overrides from querying unbound repos).
+    /// Non-Lead threads retain existing behavior.
+    pub(super) fn ensure_lead_remote_matches_project(
+        &self,
+        root: &str,
+        target_host: &str,
+        target_repository: &str,
+    ) -> Result<(), McpToolError> {
+        let is_lead = {
+            let db = self
+                .orchestrator
+                .db()
+                .lock()
+                .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+            ProjectionStore::get_topic_by_lead_thread_id(
+                db.connection(),
+                &self.scope.parent_thread_id,
+            )
+            .map_err(|e| McpToolError::internal(e.to_string()))?
+            .is_some()
+        };
+        if !is_lead {
+            return Ok(());
+        }
+        let Some(inferred) = cgear_workspace::forge::detect_forge_remote(std::path::Path::new(root))
+        else {
+            return Err(McpToolError::invalid(
+                "Bound project has no configured Git remote for remote issue or PR reads.",
+            ));
+        };
+        let inferred_repo = format!("{}/{}", inferred.owner, inferred.repo);
+        if !inferred.host.eq_ignore_ascii_case(target_host)
+            || !inferred_repo.eq_ignore_ascii_case(target_repository)
+        {
+            return Err(McpToolError::forbidden(format!(
+                "Topic Lead may only read issues or pull requests in the bound project repository ({}/{}), not {}/{}.",
+                inferred.host, inferred_repo, target_host, target_repository
+            )));
+        }
+        Ok(())
+    }
 }

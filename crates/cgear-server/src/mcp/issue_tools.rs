@@ -293,6 +293,7 @@ impl OrchestratorMcpService {
         let root = repo_target.root;
         let target =
             self.resolve_issue_target_for_mcp(args, &root, repo_target.thread_id.as_ref())?;
+        self.ensure_lead_remote_matches_project(&root, &target.host, &target.repository)?;
 
         let remote = target.to_remote();
         let number = target.number;
