@@ -170,183 +170,182 @@ export function AssistantCitationCommentEditor(props: AssistantCitationCommentEd
   const sendShortcutLabel = formatKeybindingLabel(
     "mod+enter",
     platform.os === "macos" ? "macos" : undefined,
-  );
+  ).replace("Enter", "↵");
 
   const renderEditorBody = (compact: boolean) => (
-    <View
-      class={compact ? "gap-2" : "gap-3 p-4"}
-      testID="citation-comment-editor"
-    >
+    <View class="gap-0" testID="citation-comment-editor">
       <If when={!compact}>
-        <View class="gap-2">
-          <View class="flex-row items-center justify-between gap-2">
-            <View class="min-w-0 flex-1 flex-row items-center gap-2">
-              <UiIcon name="quote" class="size-3.5 shrink-0 tint-muted-foreground" />
-              <Text class="truncate text-sm font-medium text-foreground">
-                {props.citation.comment ? "Edit citation comment" : "Add comment to citation"}
-              </Text>
-            </View>
-            <Tooltip
-              side="bottom"
-              delayDuration={400}
-              trigger={
-                <UiIconButton
-                  icon="x"
-                  size="xs"
-                  accessibilityLabel="Close citation comment editor"
-                  onPress={requestCancel}
-                  testID="citation-comment-close"
-                />
-              }
-            >
-              <TooltipContent text="Close" />
-            </Tooltip>
+        <View class="flex-row items-center justify-between gap-2 border-b border-border/50 px-3 py-2">
+          <View class="min-w-0 flex-1 flex-row items-center gap-2">
+            <UiIcon name="quote" class="size-3.5 shrink-0 tint-muted-foreground" />
+            <Text class="truncate text-sm font-medium text-foreground">
+              {props.citation.comment ? "Edit citation comment" : "Add comment to citation"}
+            </Text>
           </View>
-          <Separator class="bg-border/60" />
+          <Tooltip
+            side="bottom"
+            delayDuration={400}
+            trigger={
+              <UiIconButton
+                icon="x"
+                size="xs"
+                accessibilityLabel="Close citation comment editor"
+                onPress={requestCancel}
+                testID="citation-comment-close"
+              />
+            }
+          >
+            <TooltipContent text="Close" />
+          </Tooltip>
         </View>
       </If>
 
-      <Card
-        class={
-          compact
-            ? "gap-0 rounded-md border-border/60 bg-muted/40 py-0 shadow-none"
-            : "gap-0 rounded-lg border-border/60 bg-muted/40 py-0 shadow-none"
-        }
-      >
-        <CardContent class={compact ? "px-2 py-1.5" : "px-3 py-2"}>
+      <View class="border-b border-border/50 bg-muted/35 px-3 py-2">
+        <View class="border-l-2 border-foreground/25 pl-2">
           <Text
-            class={compact ? "line-clamp-2 text-xs leading-relaxed text-muted-foreground" : "text-xs leading-relaxed text-muted-foreground"}
+            class="line-clamp-2 text-[11px] leading-snug text-muted-foreground"
             testID="citation-comment-excerpt"
           >
             {excerpt()}
           </Text>
-        </CardContent>
-      </Card>
+        </View>
+      </View>
 
-      <View class="gap-1.5">
-        <Input
-          value={draft()}
-          onChange={({ value }) => {
-            confirmingDiscard.set(false);
-            draft.set(value);
-          }}
-          onSubmit={saveComment}
-          onKeyDown={(event) => {
-            if (event.isComposing) return;
-            // NSH Web blurs Input inside Popover on the first Escape before Popover.onCancel fires.
-            if (event.key === "Escape") {
-              requestCancel();
-              return;
-            }
-            if (
-              event.key === "Enter" &&
-              (event.modifiers.platform || event.modifiers.control) &&
-              props.onSaveAndSend !== undefined
-            ) {
-              saveAndSendComment();
-            }
-          }}
-          placeholder="Add an optional comment…"
-          multiline
-          submitBehavior="submit"
-          autoFocus
-          accessibilityLabel="Comment on selected text"
-          testID="citation-comment-input"
-          class={
-            compact
-              ? "min-h-16 max-h-40 w-full rounded-md border border-input bg-background px-2 py-1.5 text-sm text-foreground outline-none placeholder:text-muted-foreground focus:border-ring/60 focus:ring-1 focus:ring-ring/25"
-              : "min-h-20 max-h-48 w-full rounded-md border border-input bg-background px-2.5 py-2 text-sm text-foreground outline-none placeholder:text-muted-foreground focus:border-ring/60 focus:ring-1 focus:ring-ring/25"
+      <Input
+        value={draft()}
+        onChange={({ value }) => {
+          confirmingDiscard.set(false);
+          draft.set(value);
+        }}
+        onSubmit={saveComment}
+        onKeyDown={(event) => {
+          if (event.isComposing) return;
+          // NSH Web blurs Input inside Popover on the first Escape before Popover.onCancel fires.
+          if (event.key === "Escape") {
+            requestCancel();
+            return;
           }
-        />
+          if (
+            event.key === "Enter" &&
+            (event.modifiers.platform || event.modifiers.control) &&
+            props.onSaveAndSend !== undefined
+          ) {
+            saveAndSendComment();
+          }
+        }}
+        placeholder="Add an optional comment…"
+        multiline
+        submitBehavior="submit"
+        autoFocus
+        accessibilityLabel="Comment on selected text"
+        testID="citation-comment-input"
+        class={
+          compact
+            ? "min-h-[60px] max-h-36 w-full rounded-none border-0 bg-transparent px-3 py-2.5 text-[13px] leading-relaxed text-foreground outline-none placeholder:text-muted-foreground/80 focus:border-0 focus:ring-0 focus-visible:ring-0"
+            : "min-h-20 max-h-48 w-full rounded-none border-0 bg-transparent px-3 py-2.5 text-[13px] leading-relaxed text-foreground outline-none placeholder:text-muted-foreground/80 focus:border-0 focus:ring-0 focus-visible:ring-0"
+        }
+      />
 
-        <View class="flex-row items-center justify-between gap-2">
-          <If when={validation().error !== null}>
-            <Alert
-              variant="destructive"
-              testID="citation-comment-error"
-              class="flex-1 rounded-md border-red-500/30 bg-red-500/10 px-2 py-1"
-            >
-              <AlertDescription
-                description={validation().error ?? ""}
-                class="text-xs text-red-700 dark:text-red-300"
-              />
-            </Alert>
+      <View
+        class="flex-row items-center justify-between gap-2 border-t border-border/50 bg-muted/20 px-2.5 py-1.5"
+        classList={{ "flex-wrap": validation().error !== null }}
+      >
+        <View class="min-w-0 flex-1 flex-row items-center">
+          <If when={confirmingDiscard()}>
+            <Badge
+              variant="outline"
+              testID="citation-comment-discard-prompt"
+              label="Discard your comment?"
+              class="max-w-full border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-normal leading-tight text-amber-800 dark:text-amber-300"
+            />
           </If>
-          <If when={validation().error === null}>
-            <Text class="flex-1 text-xs text-muted-foreground">
-              {props.onSaveAndSend !== undefined
-                ? `Enter to save · ${sendShortcutLabel} to send · Esc to cancel`
-                : "Enter to save · Shift+Enter for newline · Esc to cancel"}
-            </Text>
+          <If when={!confirmingDiscard() && validation().error !== null}>
+            <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
+              <Alert
+                variant="destructive"
+                testID="citation-comment-error"
+                class="min-w-0 flex-1 border-0 bg-transparent p-0 shadow-none"
+              >
+                <AlertDescription
+                  description={validation().error ?? ""}
+                  class="text-[10px] leading-tight text-red-700 dark:text-red-300"
+                />
+              </Alert>
+              <If when={showCounter()}>
+                <Text
+                  testID="citation-comment-count"
+                  class="shrink-0 font-mono text-[10px] tabular-nums text-red-700 dark:text-red-300"
+                >
+                  {`${validation().length} / ${ASSISTANT_CITATION_MAX_COMMENT_LENGTH}`}
+                </Text>
+              </If>
+            </View>
           </If>
-          <If when={showCounter()}>
+          <If when={!confirmingDiscard() && validation().error === null && showCounter()}>
             <Text
               testID="citation-comment-count"
-              class="shrink-0 text-xs font-mono"
-              classList={{
-                "text-muted-foreground": validation().valid,
-                "text-red-700 dark:text-red-300": !validation().valid,
-              }}
+              class="truncate font-mono text-[10px] tabular-nums text-muted-foreground"
             >
               {`${validation().length} / ${ASSISTANT_CITATION_MAX_COMMENT_LENGTH}`}
             </Text>
           </If>
+          <If when={!confirmingDiscard() && validation().error === null && !showCounter()}>
+            <Text class="truncate text-[10px] text-muted-foreground/75">
+              {props.onSaveAndSend !== undefined
+                ? `↵ Save · ${sendShortcutLabel} Send`
+                : "↵ Save · Esc Cancel"}
+            </Text>
+          </If>
         </View>
-      </View>
 
-      <View class="flex-row flex-wrap items-center justify-end gap-1.5 pt-0.5">
-        <If when={confirmingDiscard()}>
-          <Badge
-            variant="outline"
-            testID="citation-comment-discard-prompt"
-            label="Discard your comment?"
-            class="mr-auto border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-xs font-normal text-amber-800 dark:text-amber-300"
-          />
-          <UiButton
-            variant="danger"
-            size="xs"
-            label="Discard"
-            onPress={discardChanges}
-            testID="citation-comment-discard"
-          />
-          <UiButton
-            variant="secondary"
-            size="xs"
-            label="Keep editing"
-            onPress={keepEditing}
-            testID="citation-comment-keep"
-          />
-        </If>
-        <If when={!confirmingDiscard()}>
-          <UiButton
-            variant="ghost"
-            size="xs"
-            label="Cancel"
-            onPress={requestCancel}
-            testID="citation-comment-cancel"
-          />
-          <UiButton
-            variant={
-              props.onSaveAndSend !== undefined && validation().valid
-                ? "secondary"
-                : "primary"
-            }
-            size="xs"
-            label={validation().valid ? "Save" : "Shorten comment"}
-            disabled={!validation().valid}
-            onPress={saveComment}
-            testID="citation-comment-save"
-          />
-          <If when={props.onSaveAndSend !== undefined && validation().valid}>
+        <View class="shrink-0 flex-row items-center gap-1">
+          <If when={confirmingDiscard()}>
             <UiButton
-              variant="primary"
+              variant="danger"
               size="xs"
-              label="Send"
-              onPress={saveAndSendComment}
-              testID="citation-comment-send"
+              label="Discard"
+              onPress={discardChanges}
+              testID="citation-comment-discard"
+            />
+            <UiButton
+              variant="secondary"
+              size="xs"
+              label="Keep editing"
+              onPress={keepEditing}
+              testID="citation-comment-keep"
             />
           </If>
-        </If>
+          <If when={!confirmingDiscard()}>
+            <UiButton
+              variant="ghost"
+              size="xs"
+              label="Cancel"
+              onPress={requestCancel}
+              testID="citation-comment-cancel"
+            />
+            <UiButton
+              variant={
+                props.onSaveAndSend !== undefined && validation().valid
+                  ? "secondary"
+                  : "primary"
+              }
+              size="xs"
+              label={validation().valid ? "Save" : "Shorten comment"}
+              disabled={!validation().valid}
+              onPress={saveComment}
+              testID="citation-comment-save"
+            />
+            <If when={props.onSaveAndSend !== undefined && validation().valid}>
+              <UiButton
+                variant="primary"
+                size="xs"
+                label="Send"
+                onPress={saveAndSendComment}
+                testID="citation-comment-send"
+              />
+            </If>
+          </If>
+        </View>
       </View>
     </View>
   );
@@ -377,7 +376,7 @@ export function AssistantCitationCommentEditor(props: AssistantCitationCommentEd
             handleOutsidePress();
           }}
           testID="citation-comment-popover"
-          popupClass="w-80 max-w-sm rounded-lg border border-border bg-popover p-2.5 text-popover-foreground shadow-lg"
+          popupClass="w-[340px] max-w-sm overflow-hidden rounded-xl border border-border/80 bg-popover p-0 text-popover-foreground shadow-xl"
         >
           {renderEditorBody(true)}
         </Popover>
@@ -393,7 +392,7 @@ export function AssistantCitationCommentEditor(props: AssistantCitationCommentEd
           >
             <View
               testID="citation-comment-overlay"
-              class="w-80 max-w-sm rounded-lg border border-border bg-popover p-2.5 text-popover-foreground shadow-lg"
+              class="w-[340px] max-w-sm overflow-hidden rounded-xl border border-border/80 bg-popover p-0 text-popover-foreground shadow-xl"
             >
               {renderEditorBody(true)}
             </View>
@@ -411,7 +410,7 @@ export function AssistantCitationCommentEditor(props: AssistantCitationCommentEd
           onCancel={requestCancel}
           backdropClass="bg-black/55"
           testID="citation-comment-dialog"
-          class="m-auto w-full max-w-lg overflow-hidden rounded-xl border border-border/80 bg-popover text-popover-foreground shadow-2xl"
+          class="m-auto w-full max-w-lg overflow-hidden rounded-xl border border-border/80 bg-popover p-0 text-popover-foreground shadow-2xl"
         >
           {renderEditorBody(false)}
         </Dialog>
