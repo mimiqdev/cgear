@@ -32,6 +32,56 @@ export interface TopicWorkerDag {
   layers: TopicDagNode[][];
 }
 
+export interface TopicWorkerWaveGroup {
+  index: number;
+  isParallel: boolean;
+  layout: "single" | "columns" | "rail";
+  nodes: TopicDagNode[];
+}
+
+export function mapWorkerStatus(
+  status: DelegatedTaskRecord["status"],
+): "running" | "completed" | "failed" {
+  if (status === "running" || status === "queued") return "running";
+  if (status === "failed" || status === "cancelled" || status === "interrupted") {
+    return "failed";
+  }
+  return "completed";
+}
+
+export function displayWorkerRole(role: string | undefined): string | null {
+  const trimmed = role?.trim() ?? "";
+  if (!trimmed || trimmed.toLowerCase() === "worker") return null;
+  return trimmed;
+}
+
+export function shouldShowStatusPill(
+  status: TopicDagNode["status"],
+  needsYou: boolean,
+): boolean {
+  return needsYou || status === "running" || status === "failed";
+}
+
+export function buildTopicWorkerWaveGroups(dag: TopicWorkerDag): {
+  lead: TopicDagNode | null;
+  waves: TopicWorkerWaveGroup[];
+} {
+  const lead = dag.layers[0]?.[0] ?? null;
+  const waves: TopicWorkerWaveGroup[] = [];
+  for (let i = 1; i < dag.layers.length; i += 1) {
+    const nodes = dag.layers[i] ?? [];
+    if (nodes.length === 0) continue;
+    const isParallel = nodes.length > 1;
+    waves.push({
+      index: waves.length + 1,
+      isParallel,
+      layout: nodes.length === 1 ? "single" : nodes.length <= 3 ? "columns" : "rail",
+      nodes,
+    });
+  }
+  return { lead, waves };
+}
+
 /**
  * Pure deterministic DAG builder from existing `delegated_tasks` + `PendingAttentionItem` projections.
  * - Layer 0: Topic Lead root node
@@ -94,12 +144,7 @@ export function buildTopicWorkerDag(input: {
     const explicitAttn = attentionByThread.get(w.childThreadId) ?? 0;
     const attnCount =
       explicitAttn > 0 ? explicitAttn : w.hasPendingApproval || w.hasPendingQuestion ? 1 : 0;
-    const status: TopicDagNode["status"] =
-      w.status === "running" || w.status === "queued"
-        ? "running"
-        : w.status === "failed" || w.status === "cancelled" || w.status === "interrupted"
-          ? "failed"
-          : "completed";
+    const status = mapWorkerStatus(w.status);
     const nodeId = `worker:${w.taskId}`;
     const projectTitle = input.projectTitlesByThread?.get(w.childThreadId);
     nodes.push({
