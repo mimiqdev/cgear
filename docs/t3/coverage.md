@@ -1,5 +1,13 @@
 # 移植差距与验收矩阵
 
+> **2026-12-28 时间线阅读位置与展开状态（#161，C-Gear 增强；本次未做 T3 对照）**：
+>
+> **已实现**：按「环境 + 线程 + 主视图/嵌入视图」在 `Timeline` 组件外保存阅读状态（`src/ui/timelineReadingState.ts`，仅内存，LRU 上限 100，不跨重载）：是否在底部、视口顶部行首个条目 ID 与行内偏移（NSH `ListRef.measureScrollPosition` / `scrollToIndex({ viewOffset })`）、工具组与委派通知展开状态（工具组按条目 ID 记录，加载更早消息导致行键变化后仍保持展开）。线程被服务端移除或环境被遗忘时清理。离开时在底部则回到底部并继续跟随；离开时在中间则恢复原位置，沿用现有「Jump to latest」按钮。指定条目、引用、深链接和用户主动操作优先于保存位置。锚点不在已加载范围内时一次性回退到底部，不自动翻页、不重试；恢复后 4 秒内若新快照丢掉锚点也回退一次。切换线程后、恢复完成前到达的滚动事件不写入状态。搜索状态仍在切换时重置。若更早条目并入锚点所在行，行内偏移作废，定位到该行顶部。
+>
+> **已验证（无头 NSH 0.11.0）**：`nsh check`、`node scripts/check-repo.mjs`；纯逻辑测试 `timelineReadingState.test.ts`、`timelineListRows.test.ts`；渲染测试 `timelineReadingState.test.tsx`（真实 `Timeline` 与无头滚动：A→B→A 位置和展开恢复、卸载后重挂载、离开期间新内容与跳到底部、底部跟随、指定目标优先、恢复前的滚动事件）。
+>
+> **未验证**：真实浏览器、原生桌面窗口和移动端的滚动行为；经 Needs You、PR、Issues、Topic Overview 页面往返（仅以同等的组件卸载/重挂载覆盖）；分页加载后的快照替换回退、侧边对话嵌入视图的渲染行为（仅纯逻辑覆盖）。
+
 > **2026-12-28 远程 Worker 只读查看与「连接后操作」（#128，对照 T3 Code `ac5b1a90` 的 `docs/user/remote-access.md#L103-L116`、`apps/web/src/state/linkedThreadView.ts#L236-L303`、`docs/internals/04_environment-auth.md#L141-L145`）**：Needs You 中执行于 B 的请求经 A 的 Peer Link 在主聊天区只读打开（`RemoteThreadView.tsx`，标注「Runs on B · viewed through A」，`Timeline` 的 `remoteDetail` 模式禁用文件、附件、分叉与历史分页），底栏提供 **Connect to act**。连接顺序（`src/runtime/linkedEnvironmentConnect.ts`）：复用已有直连 → 本机探测 B 可达与身份 → 若 A → B 为 Full access、调用者在 A 有 `access:write`，经 `POST /api/peer-links/{id}/client-pairing`（A）与 `POST /api/peer/client-pairing`（B，仅 peer-link 会话、需 Full access 且 B 设置 `allowPeerClientPairing`，默认开）取得 60 秒一次性码，范围为调用者在 A 的 scopes 与模式和 B 上限的交集 → 否则打开预填 B 地址的手动配对。区分不可达、需配对码与 Link 撤销；配对成功后定位原 Worker 与原请求，用户已切走则不抢焦点，不自动审批。与 T3 的差异：只读视图放在主聊天区而非右栏，以保留 Topic 两栏布局并适配手机。安全修正：Peer Link 会话（`deviceType=peer-server`）不再持有 `access:read`/`access:write`（读取时收窄，既有 Link 立即生效），仅可撤销自身会话。验证：`cargo test --offline -p cgear-server --test peer_client_pairing`（双隔离实例 4 项：仅配对 A、受限 Link、B 策略关闭、B 不可达、Link 撤销、普通 Agent 的 MCP 令牌被拒、无反向 Link、码单次有效、授权不超过调用者）与 `nsh check`。另一设备抢先处理与已配对 A+B 复用由 `linkedEnvironmentConnect.test.ts` 与视图逻辑覆盖；浏览器实测待补。
 > **2026-12-28 统一位置与前进后退（#157，对照 T3 Code `739704f1` 的 `apps/web/src/navigationHistory.ts`，C-Gear 扩展）**：新增 `WorkspaceLocation`（主页面、环境/项目/线程、Topic 视图、Needs You Topic 筛选），由 `ClientRegistry.navigate()` 一次更新并写入一条历史；侧栏、命令面板、Vim、Needs You、All Topics、Topic Overview、PR/Issues 页面改走该入口，移除 `pendingTopicViewTarget`。仅选择线程时保留当前页面并把 Topic 视图重置为 Chat；离开 Needs You 时清除筛选，筛选只保存在历史条目中。非 Chat 页面的条目在线程或项目被删除后仍可回到，Chat 条目照旧跳过。右侧面板标签与定位目标暂不写入位置（见 #158）。已验证：Bun 运行 `src/runtime/navigationHistory.test.ts` 的纯逻辑测试（5 项）；用 NSH 类型桩做 `tsc` 对比，无新增类型错误。未验证：`nsh check && nsh test`（含 `rpcClient.test.ts` 新增的 Registry 页面历史断言）及浏览器实测，当前 orb 未安装 NSH。
 

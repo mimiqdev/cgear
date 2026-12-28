@@ -67,6 +67,8 @@ import type {
 } from "../contracts";
 import type { OutputFrame } from "../runtime/commandOutput";
 import type { ClientRegistry } from "../runtime";
+import { onThreadRemoved } from "../runtime/environmentStore";
+import { onEnvironmentForgotten } from "../runtime/storage";
 import {
   classifyMediaKind,
   mediaKindIconName,
@@ -116,7 +118,15 @@ import {
   findTimelineRowIndexForItem,
   resolveVisibleTurnItemRange,
   verticalToViewPosition,
+  firstItemIdOfRow,
 } from "./timelineListRows";
+import {
+  readingScopeKey,
+  resolveRestore,
+  timelineReadingStore,
+  TimelineReadingSession,
+  type ReadingScope,
+} from "./timelineReadingState";
 import {
   isSafeMarkdownLinkUrl,
   resolveMarkdownImageTarget,
@@ -545,6 +555,12 @@ function citationMatchesMessageText(
   return strippedQuote.trim() !== "" && strippedMessage.includes(strippedQuote);
 }
 
+// Module level: reading state outlives the component, and so does its cleanup.
+onEnvironmentForgotten((environmentId) => timelineReadingStore.forgetEnvironment(environmentId));
+onThreadRemoved((environmentId, threadId) =>
+  timelineReadingStore.forgetThread(environmentId, threadId),
+);
+
 export function Timeline(props: TimelineProps) {
   const stickToBottom = signal(true);
   const loadingEarlier = signal(false);
@@ -559,7 +575,8 @@ export function Timeline(props: TimelineProps) {
   const toolbarSelection = signal<AssistantSelectionSnapshot | null>(null);
   const citationHighlight = signal<CitationTextHighlight | null>(null);
   const citationNotice = signal<{ tone: "warning" | "info"; message: string } | null>(null);
-  const expandedWorkGroups = signal<Record<string, boolean>>({});
+  // Keyed by item id: a work group's row key changes when earlier items are prepended.
+  const expandedWorkItems = signal<Record<TurnItemId, boolean>>({});
   const expandedDelegationNotifications = signal<Record<TurnItemId, boolean>>({});
   const highlightedItemId = signal<TurnItemId | null>(null);
   const minimapVisibleStart = signal<number | null>(null);
@@ -655,6 +672,8 @@ export function Timeline(props: TimelineProps) {
   };
   let pendingPaginationAnchor: { threadId: ThreadId; itemId: TurnItemId; prevCount: number } | null =
     null;
+  const readingSession = new TimelineReadingSession(timelineReadingStore);
+  let restoreTimer: ReturnType<typeof setTimeout> | null = null;
   let savedFocusBeforeSearch: { focus?: () => void; isConnected?: boolean } | null = null;
 
   const clearHighlightTimer = () => {
@@ -697,6 +716,18 @@ export function Timeline(props: TimelineProps) {
       clearTimeout(anchorScrollTimer);
       anchorScrollTimer = null;
     }
+  };
+
+  const clearRestoreTimer = () => {
+    if (restoreTimer !== null) {
+      clearTimeout(restoreTimer);
+      restoreTimer = null;
+    }
+  };
+
+  const cancelRestore = () => {
+    clearRestoreTimer();
+    readingSession.cancelRestore();
   };
 
   const store = computed(() => props.registry.activeStore());
@@ -1177,11 +1208,66 @@ export function Timeline(props: TimelineProps) {
     return collapsed.length > 72 ? `${collapsed.slice(0, 72)}…` : collapsed;
   });
 
-  const toggleWorkGroup = (groupKey: string) => {
-    expandedWorkGroups.update((prev) => ({
-      ...prev,
-      [groupKey]: !prev[groupKey],
-    }));
+  const readingScope = (): ReadingScope | null =>
+    untracked(() => {
+      const environmentId = props.registry.activeEnvironmentId();
+      const threadId = targetThreadId();
+      return environmentId === null || threadId === null
+        ? null
+        : { environmentId, threadId, embedded: props.embedded === true };
+    });
+
+  const recordReadingPosition = () => {
+    const scope = readingScope();
+    if (!readingSession.isTracking(scope) || untracked(items).length === 0) return;
+    if (untracked(stickToBottom)) {
+      readingSession.record(scope, { atBottom: true, hasItems: true });
+      return;
+    }
+    void listRef?.measureScrollPosition().then((position) => {
+      // Measured after layout: the thread or the reader may have moved on.
+      const current = readingScope();
+      if (
+        position === null ||
+        scope === null ||
+        current === null ||
+        readingScopeKey(current) !== readingScopeKey(scope) ||
+        untracked(stickToBottom)
+      ) {
+        return;
+      }
+      const row = untracked(segments)[position.index];
+      if (row === undefined) return;
+      readingSession.record(current, {
+        atBottom: false,
+        hasItems: untracked(items).length > 0,
+        anchor: { itemId: firstItemIdOfRow(row), offset: position.offset },
+      });
+    });
+  };
+
+  const saveExpansion = () => {
+    readingSession.saveExpansion(
+      untracked(expandedWorkItems),
+      untracked(expandedDelegationNotifications),
+    );
+  };
+
+  const isWorkGroupExpanded = (group: readonly WorkLogItem[]) => {
+    const expanded = expandedWorkItems();
+    return group.some((entry) => expanded[entry.id] === true);
+  };
+
+  const setWorkGroupExpanded = (group: readonly WorkLogItem[], open: boolean) => {
+    expandedWorkItems.update((prev) => {
+      const next = { ...prev };
+      for (const entry of group) {
+        if (open) next[entry.id] = true;
+        else delete next[entry.id];
+      }
+      return next;
+    });
+    saveExpansion();
   };
 
   const toggleDelegationNotification = (itemId: TurnItemId) => {
@@ -1189,6 +1275,7 @@ export function Timeline(props: TimelineProps) {
       ...prev,
       [itemId]: prev[itemId] !== true,
     }));
+    saveExpansion();
   };
 
   const expandDelegationNotification = (itemId: TurnItemId) => {
@@ -1197,6 +1284,7 @@ export function Timeline(props: TimelineProps) {
     expandedDelegationNotifications.update((prev) =>
       prev[itemId] === true ? prev : { ...prev, [itemId]: true },
     );
+    saveExpansion();
   };
 
   const openDelegationThread = (childThreadId: ThreadId | null) => {
@@ -1211,13 +1299,14 @@ export function Timeline(props: TimelineProps) {
     itemId: TurnItemId,
     options: { vertical: "start" | "center" | "end"; animated: boolean; highlight?: boolean },
   ) => {
+    cancelRestore();
     expandDelegationNotification(itemId);
     const owningGroup = segments().find(
       (seg): seg is Extract<TimelineSegment, { kind: "work_group" }> =>
         seg.kind === "work_group" && seg.items.some((it) => it.id === itemId),
     );
-    if (owningGroup !== undefined && expandedWorkGroups()[owningGroup.key] !== true) {
-      expandedWorkGroups.update((prev) => ({ ...prev, [owningGroup.key]: true }));
+    if (owningGroup !== undefined && !isWorkGroupExpanded(owningGroup.items)) {
+      setWorkGroupExpanded(owningGroup.items, true);
     }
     if (options.highlight === true) {
       clearHighlightTimer();
@@ -1783,6 +1872,8 @@ export function Timeline(props: TimelineProps) {
     clearRequestedScrollTimer();
     clearSearchScrollTimer();
     clearAnchorScrollTimer();
+    clearRestoreTimer();
+    readingSession.end();
     pendingPaginationAnchor = null;
     savedFocusBeforeSearch = null;
     mountedRows.clear();
@@ -1806,6 +1897,7 @@ export function Timeline(props: TimelineProps) {
       clearRequestedScrollTimer();
       clearSearchScrollTimer();
       clearAnchorScrollTimer();
+      clearRestoreTimer();
       pendingPaginationAnchor = null;
       savedFocusBeforeSearch = null;
       lastRequestedKey = null;
@@ -1813,8 +1905,15 @@ export function Timeline(props: TimelineProps) {
       lastCitationKey = null;
       lastCitationCursorId = null;
       lastScrolledSearchKey = null;
+      const { plan, saved } = readingSession.begin(
+        readingScope(),
+        untracked(
+          () => requestedItemId() !== null || requestedCitation() !== null,
+        ),
+      );
+      const followOutput = plan.kind !== "anchor";
       batch(() => {
-        if (!untracked(stickToBottom)) stickToBottom.set(true);
+        if (untracked(stickToBottom) !== followOutput) stickToBottom.set(followOutput);
         if (untracked(loadingEarlier)) loadingEarlier.set(false);
         if (untracked(loadEarlierError) !== null) loadEarlierError.set(null);
         if (untracked(forkError) !== null) forkError.set(null);
@@ -1826,17 +1925,13 @@ export function Timeline(props: TimelineProps) {
         if (untracked(toolbarSelection) !== null) toolbarSelection.set(null);
         if (untracked(citationHighlight) !== null) citationHighlight.set(null);
         if (untracked(citationNotice) !== null) citationNotice.set(null);
-        if (Object.keys(untracked(expandedWorkGroups)).length > 0) {
-          expandedWorkGroups.set({});
-        }
-        if (Object.keys(untracked(expandedDelegationNotifications)).length > 0) {
-          expandedDelegationNotifications.set({});
-        }
+        expandedWorkItems.set({ ...saved.expandedWorkItems });
+        expandedDelegationNotifications.set({ ...saved.expandedDelegations });
         if (untracked(highlightedItemId) !== null) highlightedItemId.set(null);
         if (untracked(minimapVisibleStart) !== null) minimapVisibleStart.set(null);
         if (untracked(minimapVisibleEnd) !== null) minimapVisibleEnd.set(null);
         if (untracked(minimapCurrentIndex) !== null) minimapCurrentIndex.set(null);
-        if (!untracked(minimapAtEnd)) minimapAtEnd.set(true);
+        if (untracked(minimapAtEnd) !== followOutput) minimapAtEnd.set(followOutput);
         if (untracked(previewMedia) !== null) previewMedia.set(null);
         if (untracked(quickPreviewFile) !== null) quickPreviewFile.set(null);
         if (untracked(htmlPreview) !== null) htmlPreview.set(null);
@@ -1923,6 +2018,7 @@ export function Timeline(props: TimelineProps) {
     const segs = segments();
     if (
       context === null ||
+      context !== untracked(timelineContext) ||
       requestedItemId() !== null ||
       requestedCitation() !== null ||
       pendingPaginationAnchor !== null ||
@@ -1948,6 +2044,76 @@ export function Timeline(props: TimelineProps) {
       return;
     }
     listRef?.scrollToEnd({ animated: false });
+  });
+
+  // Restore the saved reading position once the thread's items are available.
+  effect(() => {
+    const context = readyContext();
+    const segs = segments();
+    const currentDetail = detail();
+    const itemCount = items().length;
+    const hasTarget = requestedItemId() !== null || requestedCitation() !== null;
+    if (context === null || context !== untracked(timelineContext)) return;
+    const plan = readingSession.pendingRestore();
+    if (plan === null) return;
+    if (hasTarget) {
+      cancelRestore();
+      return;
+    }
+    if (restoreTimer !== null) return;
+    const step = resolveRestore(plan, {
+      detailReady: currentDetail !== null && currentDetail.thread.id === untracked(targetThreadId),
+      itemCount,
+      rowIndexOf: (itemId) => findTimelineRowIndexForItem(segs, itemId),
+    });
+    if (step.kind === "wait") return;
+    if (step.kind === "bottom" && !untracked(stickToBottom)) stickToBottom.set(true);
+    const anchorItemId = step.kind === "anchor" ? step.itemId : null;
+    // Returns false after falling back because the anchor left in the meantime.
+    const scrollToAnchor = (): boolean => {
+      if (anchorItemId === null) return true;
+      const rows = untracked(segments);
+      const index = findTimelineRowIndexForItem(rows, anchorItemId);
+      if (index < 0) {
+        readingSession.finishRestore(null, Date.now());
+        stickToBottom.set(true);
+        recordReadingPosition();
+        return false;
+      }
+      // The offset is meaningless if prepended items grew the row above the anchor.
+      const offset =
+        step.kind === "anchor" && firstItemIdOfRow(rows[index]!) === anchorItemId ? step.offset : 0;
+      listRef?.scrollToIndex({ index, viewPosition: 0, viewOffset: -offset, animated: false });
+      return true;
+    };
+    // Same two ticks as a requested item: initial layout first, then confirm.
+    restoreTimer = setTimeout(() => {
+      restoreTimer = null;
+      if (!scrollToAnchor()) return;
+      restoreTimer = setTimeout(() => {
+        restoreTimer = null;
+        if (!scrollToAnchor()) return;
+        if (anchorItemId === null && untracked(stickToBottom)) {
+          listRef?.scrollToEnd({ animated: false });
+        }
+        readingSession.finishRestore(anchorItemId, Date.now());
+        if (anchorItemId === null) recordReadingPosition();
+      }, 120);
+    }, 32);
+  });
+
+  // A fresh snapshot can replace cached history right after a restore.
+  effect(() => {
+    const segs = segments();
+    if (segs.length === 0) return;
+    const dropped = readingSession.takeDroppedAnchor(
+      readingScope(),
+      (itemId) => findTimelineRowIndexForItem(segs, itemId) >= 0,
+      Date.now(),
+    );
+    if (!dropped) return;
+    stickToBottom.set(true);
+    recordReadingPosition();
   });
 
   const handleViewableItemsChange = (info: {
@@ -1978,8 +2144,12 @@ export function Timeline(props: TimelineProps) {
     }
     const distanceFromBottom =
       event.contentSize.height - (event.offset.y + event.size.height);
-    // Opening a thread can emit a bottom scroll before the requested row is laid out.
-    if (requestedScrollTimer === null) stickToBottom.set(distanceFromBottom <= 32);
+    // Opening a thread can emit a bottom scroll before the requested row is laid out,
+    // or before the saved position is restored.
+    if (requestedScrollTimer === null && readingSession.pendingRestore() === null) {
+      stickToBottom.set(distanceFromBottom <= 32);
+    }
+    if (event.size.height > 0) recordReadingPosition();
     minimapAtEnd.set(distanceFromBottom <= 1);
     if (event.size.height > 0) {
       minimapContainerHeight.set(event.size.height);
@@ -2022,6 +2192,7 @@ export function Timeline(props: TimelineProps) {
     } else if (untilItemId !== undefined) {
       pendingPaginationAnchor = null;
     }
+    cancelRestore();
     loadEarlierError.set(null);
     stickToBottom.set(false);
     loadingEarlier.set(true);
@@ -2063,6 +2234,7 @@ export function Timeline(props: TimelineProps) {
       return;
     }
 
+    cancelRestore();
     const requestKey = `${threadId}:${reqId}`;
     if (requestKey !== lastRequestedKey) {
       lastRequestedKey = requestKey;
@@ -2077,8 +2249,8 @@ export function Timeline(props: TimelineProps) {
         (seg): seg is Extract<TimelineSegment, { kind: "work_group" }> =>
           seg.kind === "work_group" && seg.items.some((it) => it.id === reqId),
       );
-      if (owningGroup !== undefined && expandedWorkGroups()[owningGroup.key] !== true) {
-        expandedWorkGroups.update((prev) => ({ ...prev, [owningGroup.key]: true }));
+      if (owningGroup !== undefined && !untracked(() => isWorkGroupExpanded(owningGroup.items))) {
+        setWorkGroupExpanded(owningGroup.items, true);
       }
       clearHighlightTimer();
       highlightedItemId.set(reqId);
@@ -2136,6 +2308,7 @@ export function Timeline(props: TimelineProps) {
     threadId: ThreadId,
     activation: number,
   ) => {
+    cancelRestore();
     stickToBottom.set(false);
     clearCitationHighlightTimer();
     citationHighlight.set(null);
@@ -2336,8 +2509,10 @@ export function Timeline(props: TimelineProps) {
   });
 
   const jumpToLatest = () => {
+    cancelRestore();
     pendingPaginationAnchor = null;
     stickToBottom.set(true);
+    recordReadingPosition();
     minimapAtEnd.set(true);
     const turns = minimapItems();
     if (turns.length > 0) {
@@ -2349,6 +2524,7 @@ export function Timeline(props: TimelineProps) {
   if (props.onVimController !== undefined) {
     const scrollTimelineBy = (delta: number) => {
       if (listRef === undefined) return;
+      cancelRestore();
       const step = delta === 0 ? 0 : delta;
       const maxOffset = Math.max(0, lastContentHeight - lastViewportHeight);
       const nextOffset = Math.max(
@@ -2361,6 +2537,7 @@ export function Timeline(props: TimelineProps) {
     };
     const scrollTimelineToTop = () => {
       if (listRef === undefined) return;
+      cancelRestore();
       pendingPaginationAnchor = null;
       stickToBottom.set(false);
       minimapAtEnd.set(false);
@@ -2533,7 +2710,12 @@ export function Timeline(props: TimelineProps) {
         estimatedItemSize={120}
         initialScrollAtEnd={
           requestedItemId() === null &&
-          requestedCitation() === null
+          requestedCitation() === null &&
+          untracked(() => {
+            const scope = readingScope();
+            const saved = scope === null ? null : timelineReadingStore.get(scope);
+            return saved === null || saved.atBottom;
+          })
         }
         maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 48, animated: false }}
         onScroll={handleScroll}
@@ -2733,11 +2915,13 @@ export function Timeline(props: TimelineProps) {
                         environmentId={computed(() => actionEnvironmentId())}
                         registry={props.registry}
                         group={group}
-                        expanded={computed(() => expandedWorkGroups()[group().key] === true)}
+                        expanded={computed(() => isWorkGroupExpanded(group().items))}
                         highlightedItemId={highlightedItemId}
                         onItemRef={registerItemRef}
                         onItemUnref={unregisterItemRef}
-                        onToggle={() => toggleWorkGroup(group().key)}
+                        onToggle={() =>
+                          setWorkGroupExpanded(group().items, !isWorkGroupExpanded(group().items))
+                        }
                         onOpenFile={openFileFromChat}
                         onLinkPress={handleChatLinkPress}
                         onOpenHtmlPreview={(req) => htmlPreview.set(req)}

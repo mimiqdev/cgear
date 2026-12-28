@@ -143,6 +143,18 @@ function inferThreadId(msg: ThreadStreamMessage): ThreadId | null {
   }
 }
 
+const threadRemovedListeners = new Set<
+  (environmentId: EnvironmentId, threadId: ThreadId) => void
+>();
+
+/** Notifies when the server shell drops a thread, so device-side state can be released. */
+export function onThreadRemoved(
+  listener: (environmentId: EnvironmentId, threadId: ThreadId) => void,
+) {
+  threadRemovedListeners.add(listener);
+  return () => { threadRemovedListeners.delete(listener); };
+}
+
 /**
  * Reactive per-environment state store: connection metadata, shell lists, and
  * per-thread detail caches keyed by thread id so a late event for an old
@@ -566,6 +578,7 @@ export class EnvironmentStore {
       this.removedThreadShellSeq.set(threadId, shellSeq);
     }
     this.reconciledThreadShells.delete(threadId);
+    for (const listener of threadRemovedListeners) listener(this.environmentId, threadId);
   }
 
   private removeThreadFromCache(threadId: ThreadId): void {
