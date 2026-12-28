@@ -318,6 +318,54 @@ pub fn capture_checkpoint(
     Ok((git_ref, snapshots[0].1.clone()))
 }
 
+/// Whether each workspace-relative path exists in checkpoint `git_ref` and each commit
+/// exists in one of the checkpointed repositories, in request order. A path inside a
+/// nested repository is looked up in that repository's checkpoint.
+pub fn inspect_checkpoint_evidence(
+    root_path: impl AsRef<Path>,
+    git_ref: &str,
+    paths: &[String],
+    commits: &[String],
+) -> Result<(Vec<bool>, Vec<bool>)> {
+    let git_ref = git_ref.trim();
+    ensure!(!git_ref.is_empty() && !git_ref.starts_with('-'), "invalid checkpoint ref: {git_ref}");
+    let root = fs::canonicalize(root_path.as_ref())
+        .with_context(|| format!("workspace root does not exist: {}", root_path.as_ref().display()))?;
+    let repos = checkpoint_repositories(&root)?;
+    let found_paths = paths
+        .iter()
+        .map(|path| {
+            let path = path.trim_start_matches("./").trim_end_matches('/');
+            let owner = repos
+                .iter()
+                .filter_map(|(repo, label)| {
+                    let rel = if label == "." {
+                        Some(path)
+                    } else {
+                        path.strip_prefix(label.as_str()).and_then(|rest| rest.strip_prefix('/'))
+                    }?;
+                    Some((label.len(), repo, rel))
+                })
+                .max_by_key(|(len, ..)| *len);
+            owner.is_some_and(|(_, repo, rel)| {
+                !rel.is_empty()
+                    && checkpoint_ref_exists(repo, git_ref)
+                    && git_succeeds(repo, &["cat-file", "-e", &format!("{git_ref}:{rel}")])
+            })
+        })
+        .collect();
+    let found_commits = commits
+        .iter()
+        .map(|sha| {
+            !sha.starts_with('-')
+                && repos.iter().any(|(repo, _)| {
+                    git_succeeds(repo, &["cat-file", "-e", &format!("{sha}^{{commit}}")])
+                })
+        })
+        .collect();
+    Ok((found_paths, found_commits))
+}
+
 fn checkpoint_repositories(root: &Path) -> Result<Vec<(PathBuf, String)>> {
     let mut repos = discover_nested_git_repositories(root)?;
     if root.join(".git").try_exists()? || ensure_git_worktree(root).is_ok() {

@@ -230,6 +230,23 @@ impl CheckpointEngine for WorkspaceCheckpointEngine {
         tokio::task::spawn_blocking(move || checkpoint::rollback_to_checkpoint(root, &git_ref))
             .await?
     }
+
+    async fn inspect_evidence(
+        &self,
+        root_path: &str,
+        git_ref: &str,
+        paths: &[String],
+        commits: &[String],
+    ) -> Result<(Vec<bool>, Vec<bool>)> {
+        let root = root_path.to_owned();
+        let git_ref = git_ref.to_owned();
+        let paths = paths.to_vec();
+        let commits = commits.to_vec();
+        tokio::task::spawn_blocking(move || {
+            checkpoint::inspect_checkpoint_evidence(root, &git_ref, &paths, &commits)
+        })
+        .await?
+    }
 }
 
 /// Resolves the authoritative workspace root for `thread_id`.

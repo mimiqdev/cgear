@@ -642,6 +642,8 @@ async fn topic_unlink_blocks_active_worker_and_ten_thousand_turn_hot_path_is_bou
                     wake_policy: DelegatedWakePolicy::OnComplete,
                     observed_by_parent_run_id: None,
                     notification_disposed_at: None,
+                    acceptance: None,
+                    review_target: None,
                     completion_delivery: None,
                     created_at: now.clone(),
                     updated_at: now.clone(),
@@ -1056,6 +1058,8 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
             target_project_id: None,
             target_thread_id: None,
             context_policy: None,
+            acceptance: None,
+            reviews_task_id: None,
         })
         .await
         .unwrap();
@@ -1140,6 +1144,8 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
             target_project_id: Some(t1_scratch.clone()),
             target_thread_id: None,
             context_policy: None,
+            acceptance: None,
+            reviews_task_id: None,
         })
         .await
         .unwrap();
@@ -1166,6 +1172,8 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
             target_project_id: None,
             target_thread_id: None,
             context_policy: None,
+            acceptance: None,
+            reviews_task_id: None,
         })
         .await
         .unwrap();

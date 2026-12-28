@@ -5,7 +5,8 @@ use anyhow::{Context, Result};
 use cgear_contracts::{
     Actor, AggregateKind, ApprovalDecision, CheckpointRecord, CheckpointStatus, CommandId,
     CommandReceipt, CommandReceiptStatus, CreationSource, CompletionDelivery, DelegatedNotification, DelegatedTaskId, DelegatedTaskRecord,
-    DelegatedTaskWorkState, DelegatedWakePolicy, EnvironmentId, HandoffId, HandoffTransferPayload,
+    DelegatedAcceptor, DelegatedReviewTarget, DelegatedTaskWorkState, DelegatedWakePolicy,
+    EnvironmentId, HandoffId, HandoffTransferPayload,
     HandoffWorkspaceSummary, InteractionMode, IsoDateTime, LinkOrigin, ModelSelection,
     OrchestrationCommand, OrchestrationEvent, OutboxEffect, PeerLinkId, ProjectId, ProjectKind,
     ProjectShell, ProviderEvent, RequestStatus, RunId, RunRecord, RunStatus, RuntimeMode,
@@ -2936,6 +2937,8 @@ impl Orchestrator {
             target_project_id: None,
             target_thread_id: None,
             context_policy: None,
+            acceptance: None,
+            reviews_task_id: None,
         };
 
         let mut _lifecycle_cleanup: Vec<ThreadLifecycleCleanup> = Vec::new();
@@ -3075,6 +3078,52 @@ impl Orchestrator {
         })?;
 
         Ok(updated_task)
+    }
+
+    /// Paths and commits to look up in `run_id`'s checkpoint, when the run is a delegated
+    /// Worker run whose acceptance evidence is not recorded yet.
+    pub fn delegated_evidence_request(
+        &self,
+        run_id: &RunId,
+    ) -> Result<Option<(Vec<String>, Vec<String>)>> {
+        let db = self.db().lock().expect("database mutex poisoned");
+        let conn = db.connection();
+        Ok(pending_evidence_task(conn, run_id)?.map(|(run, task)| {
+            let policy = &task.acceptance.as_ref().expect("pending evidence has a policy").policy;
+            crate::acceptance::lookup_request(policy, run.structured_output.as_ref())
+        }))
+    }
+
+    /// Records the evidence for `run_id` from what its checkpoint holds. Records once per run.
+    pub async fn record_delegated_evidence(
+        &self,
+        run_id: &RunId,
+        lookup: crate::acceptance::EvidenceLookup,
+    ) -> Result<()> {
+        let _guard = self.command_lock.lock().await;
+        let now = IsoDateTime::now();
+        self.sink.write_internal_with(|tx| {
+            let Some((run, mut task)) = pending_evidence_task(tx, run_id)? else {
+                return Ok(InternalWrite::default());
+            };
+            let acc = task.acceptance.as_mut().expect("pending evidence has a policy");
+            acc.evidence = Some(crate::acceptance::build_evidence(
+                &acc.policy,
+                run_id,
+                run.structured_output.as_ref(),
+                &lookup,
+                &now,
+            ));
+            task.updated_at = now.clone();
+            Ok(InternalWrite {
+                events: vec![thread_event(
+                    &task.parent_thread_id.clone(),
+                    OrchestrationEvent::DelegatedTaskUpdated { task },
+                )],
+                ..Default::default()
+            })
+        })?;
+        Ok(())
     }
 
     /// Preserve the original prompt for explicit resume. Never loop on a
@@ -4667,6 +4716,48 @@ impl Orchestrator {
                         task.has_pending_question = false;
                         task.updated_at = completed_at.clone();
                         task.completed_at = Some(completed_at.clone());
+                        // Evidence is normally checked after the checkpoint capture below;
+                        // a workspace without checkpoints records it now as unverifiable.
+                        if is_topic_scratch
+                            && let Some(acc) = task.acceptance.as_mut()
+                            && acc.evidence.is_none()
+                        {
+                            acc.evidence = Some(crate::acceptance::build_evidence(
+                                &acc.policy,
+                                &run_id,
+                                run.structured_output.as_ref(),
+                                &crate::acceptance::EvidenceLookup::Unavailable(
+                                    "the Topic scratch workspace has no checkpoint".to_owned(),
+                                ),
+                                &completed_at,
+                            ));
+                        }
+                        if let Some(target) = task.review_target.clone()
+                            && let Some((verdict, note)) = crate::acceptance::parse_review_verdict(
+                                run.structured_output.as_ref(),
+                            )
+                            && let Some(mut reviewed) =
+                                ProjectionStore::get_delegated_task(tx, &target.task_id)?
+                            && reviewed.acceptance.as_ref().is_some_and(|a| {
+                                a.reviewer_task_id.as_ref() == Some(&task.task_id)
+                            })
+                            && crate::acceptance::apply_decision(
+                                &mut reviewed,
+                                DelegatedAcceptor::Reviewer,
+                                &target.child_run_id,
+                                target.revision.as_deref(),
+                                verdict,
+                                note,
+                                &completed_at,
+                            )
+                            .is_ok()
+                        {
+                            reviewed.updated_at = completed_at.clone();
+                            events.push(thread_event(
+                                &reviewed.parent_thread_id.clone(),
+                                OrchestrationEvent::DelegatedTaskUpdated { task: reviewed },
+                            ));
+                        }
                         cancel_queued_question_wakes(
                             tx,
                             &task.parent_thread_id,
@@ -6089,7 +6180,8 @@ impl CommandReceiptExpectation {
                 },
                 None,
             ),
-            OrchestrationCommand::DelegatedTaskAcknowledgeCompletion { task_id, .. } => (
+            OrchestrationCommand::DelegatedTaskAcknowledgeCompletion { task_id, .. }
+            | OrchestrationCommand::DelegatedTaskRecordAcceptance { task_id, .. } => (
                 ExpectedAggregate::DelegatedTask {
                     task_id: task_id.to_string(),
                 },
@@ -10866,6 +10958,8 @@ fn build_command(
             target_project_id,
             target_thread_id,
             context_policy,
+            acceptance,
+            reviews_task_id,
         } => {
             if let Some(ref req_id) = client_request_id
                 && let Some(existing_task) = ProjectionStore::find_delegated_task_by_client_request(
@@ -10965,6 +11059,25 @@ fn build_command(
                     error: format!("delegated task {task_id} already exists"),
                 });
             }
+            let setup = match prepare_delegated_acceptance(
+                tx,
+                &parent_thread_id,
+                &task_id,
+                acceptance,
+                reviews_task_id,
+                context_policy,
+                &now,
+            )? {
+                Ok(setup) => setup,
+                Err(error) => {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: parent_thread_id.to_string(),
+                        command_type,
+                        error,
+                    });
+                }
+            };
 
             let topic_for_lead =
                 ProjectionStore::get_topic_by_lead_thread_id(tx, &parent_thread_id)?;
@@ -11149,7 +11262,7 @@ fn build_command(
                     queue_order: None,
                     follows_thread_selection: false,
                     fresh_context: false,
-                    output_schema: None,
+                    output_schema: setup.output_schema.clone(),
                     structured_output: None,
                     delegation_grant: child_delegation_grant,
                 };
@@ -11197,6 +11310,8 @@ fn build_command(
                     completion_delivery: None,
                     observed_by_parent_run_id: None,
                     notification_disposed_at: None,
+                    acceptance: setup.acceptance.clone(),
+                    review_target: setup.review_target.clone(),
                     created_at: now.clone(),
                     updated_at: now,
                     completed_at: None,
@@ -11413,7 +11528,7 @@ fn build_command(
                 queue_order: None,
                 follows_thread_selection: false,
                 fresh_context: context_policy == Some(ThreadContextPolicy::Blind),
-                output_schema: None,
+                output_schema: setup.output_schema.clone(),
                 structured_output: None,
                 delegation_grant: child_delegation_grant,
             };
@@ -11450,41 +11565,47 @@ fn build_command(
                 completion_delivery: None,
                 observed_by_parent_run_id: None,
                 notification_disposed_at: None,
+                acceptance: setup.acceptance.clone(),
+                review_target: setup.review_target.clone(),
                 created_at: now.clone(),
                 updated_at: now,
                 completed_at: None,
             };
 
+            // Ordering matters for FK constraints: child_thread -> child_run -> turn_item -> delegated_task.
+            let mut events = vec![
+                thread_event(
+                    &child_thread_id,
+                    OrchestrationEvent::ThreadCreated {
+                        thread: child_thread,
+                    },
+                ),
+                thread_event(
+                    &child_thread_id,
+                    OrchestrationEvent::RunUpdated { run: child_run },
+                ),
+                thread_event(
+                    &child_thread_id,
+                    OrchestrationEvent::TurnItemUpserted {
+                        item: child_prompt_item,
+                    },
+                ),
+                thread_event(
+                    &parent_thread_id,
+                    OrchestrationEvent::DelegatedTaskUpdated {
+                        task: delegated_task,
+                    },
+                ),
+            ];
+            if let Some(task) = setup.reviewed_task {
+                events.push(thread_event(&parent_thread_id, OrchestrationEvent::DelegatedTaskUpdated { task: *task }));
+            }
             Ok(CommandDecision::Commit(CommandCommit {
                 command_id,
                 aggregate_kind: AggregateKind::Thread,
                 aggregate_id: parent_thread_id.to_string(),
                 command_type,
-                // Ordering matters for FK constraints: child_thread -> child_run -> turn_item -> delegated_task.
-                events: vec![
-                    thread_event(
-                        &child_thread_id,
-                        OrchestrationEvent::ThreadCreated {
-                            thread: child_thread,
-                        },
-                    ),
-                    thread_event(
-                        &child_thread_id,
-                        OrchestrationEvent::RunUpdated { run: child_run },
-                    ),
-                    thread_event(
-                        &child_thread_id,
-                        OrchestrationEvent::TurnItemUpserted {
-                            item: child_prompt_item,
-                        },
-                    ),
-                    thread_event(
-                        &parent_thread_id,
-                        OrchestrationEvent::DelegatedTaskUpdated {
-                            task: delegated_task,
-                        },
-                    ),
-                ],
+                events,
                 effects: vec![PendingEffect::new(
                     child_thread_id.clone(),
                     OutboxEffect::StartTurn {
@@ -11805,6 +11926,29 @@ fn build_command(
                 notifications: Vec::new(),
             }))
         }
+        OrchestrationCommand::DelegatedTaskRecordAcceptance {
+            command_id,
+            task_id,
+            child_run_id,
+            revision,
+            state,
+            actor,
+            actor_thread_id,
+            note,
+        } => decide_record_acceptance(
+            tx,
+            fencing_origin,
+            command_id,
+            command_type,
+            task_id,
+            child_run_id,
+            revision,
+            state,
+            actor,
+            actor_thread_id,
+            note,
+            now,
+        ),
         OrchestrationCommand::ThreadGoalUpdate {
             command_id,
             thread_id,
@@ -12837,6 +12981,176 @@ fn waiting_completion(
         |row| row.get(0),
     ).optional()?;
     Ok(payload.map(|json| serde_json::from_str(&json)).transpose()?)
+}
+
+/// What a new delegated task records for acceptance: its Worker's output schema, its own
+/// pending acceptance, and, for a blind review task, the result it judges together with
+/// the reviewed task updated to name it as the only acceptor.
+struct DelegatedAcceptanceSetup {
+    output_schema: Option<serde_json::Value>,
+    acceptance: Option<Box<cgear_contracts::DelegatedAcceptance>>,
+    review_target: Option<Box<DelegatedReviewTarget>>,
+    reviewed_task: Option<Box<DelegatedTaskRecord>>,
+}
+
+/// Validates a delegation's acceptance arguments. `Err` holds a rejection message. Kept
+/// out of `build_command` so its locals do not grow that function's stack frame.
+#[inline(never)]
+fn prepare_delegated_acceptance(
+    tx: &Transaction<'_>,
+    parent_thread_id: &ThreadId,
+    task_id: &DelegatedTaskId,
+    acceptance: Option<Box<cgear_contracts::DelegatedAcceptancePolicy>>,
+    reviews_task_id: Option<DelegatedTaskId>,
+    context_policy: Option<ThreadContextPolicy>,
+    now: &IsoDateTime,
+) -> Result<std::result::Result<DelegatedAcceptanceSetup, String>> {
+    if let Some(policy) = &acceptance
+        && let Err(error) = crate::acceptance::validate_policy(policy)
+    {
+        return Ok(Err(error));
+    }
+    let Some(reviewed_id) = reviews_task_id else {
+        return Ok(Ok(DelegatedAcceptanceSetup {
+            output_schema: acceptance.as_deref().map(crate::acceptance::evidence_output_schema),
+            acceptance: acceptance.map(|policy| Box::new(crate::acceptance::pending(*policy))),
+            review_target: None,
+            reviewed_task: None,
+        }));
+    };
+    if acceptance.is_some() {
+        return Ok(Err("a review task cannot declare its own acceptance policy".to_owned()));
+    }
+    if context_policy != Some(ThreadContextPolicy::Blind) {
+        return Ok(Err("reviewsTaskId requires contextPolicy blind".to_owned()));
+    }
+    let Some(mut reviewed) = ProjectionStore::get_delegated_task(tx, &reviewed_id)?
+        .filter(|t| &t.parent_thread_id == parent_thread_id)
+    else {
+        return Ok(Err(format!("delegated task {reviewed_id} not found for this parent")));
+    };
+    let reviewed_run = reviewed.child_run_id.clone();
+    let Some(acc) = reviewed
+        .acceptance
+        .as_mut()
+        .filter(|a| a.policy.acceptor == DelegatedAcceptor::Reviewer)
+    else {
+        return Ok(Err(format!(
+            "delegated task {reviewed_id} does not name a reviewer as its acceptor"
+        )));
+    };
+    let Some(evidence) = acc
+        .evidence
+        .as_ref()
+        .filter(|e| Some(&e.child_run_id) == reviewed_run.as_ref())
+    else {
+        return Ok(Err(format!(
+            "evidence for delegated task {reviewed_id} is not recorded yet; start the review after its result is checked"
+        )));
+    };
+    let target = DelegatedReviewTarget {
+        task_id: reviewed_id,
+        child_run_id: evidence.child_run_id.clone(),
+        revision: evidence.revision.clone(),
+    };
+    acc.reviewer_task_id = Some(task_id.clone());
+    reviewed.updated_at = now.clone();
+    Ok(Ok(DelegatedAcceptanceSetup {
+        output_schema: Some(crate::acceptance::review_output_schema(&target)),
+        acceptance: None,
+        review_target: Some(Box::new(target)),
+        reviewed_task: Some(Box::new(reviewed)),
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn decide_record_acceptance(
+    tx: &Transaction<'_>,
+    fencing_origin: Option<&LinkOrigin>,
+    command_id: CommandId,
+    command_type: String,
+    task_id: DelegatedTaskId,
+    child_run_id: RunId,
+    revision: Option<String>,
+    state: cgear_contracts::DelegatedAcceptanceState,
+    actor: DelegatedAcceptor,
+    actor_thread_id: Option<ThreadId>,
+    note: Option<String>,
+    now: IsoDateTime,
+) -> Result<CommandDecision> {
+        let reject = |aggregate_id: String, error: String| CommandDecision::Reject {
+            aggregate_kind: AggregateKind::Thread,
+            aggregate_id,
+            command_type: command_type.clone(),
+            error,
+        };
+        let Some(mut task) = ProjectionStore::get_delegated_task(tx, &task_id)? else {
+            return Ok(reject(task_id.to_string(), format!("delegated task {task_id} not found")));
+        };
+        let parent_thread_id = task.parent_thread_id.clone();
+        if let Some(parent_thread) = ProjectionStore::get_thread_shell(tx, &parent_thread_id)?
+            && let Some(err) = check_link_origin_for_thread(fencing_origin, &parent_thread)
+        {
+            return Ok(reject(parent_thread_id.to_string(), err));
+        }
+        let authorized = match actor {
+            DelegatedAcceptor::Lead => actor_thread_id.as_ref() == Some(&parent_thread_id),
+            DelegatedAcceptor::User => actor_thread_id.is_none(),
+            // A reviewer's verdict arrives only through its own submitted output.
+            DelegatedAcceptor::Reviewer => false,
+        };
+        if !authorized {
+            return Ok(reject(
+                parent_thread_id.to_string(),
+                format!("this caller cannot record acceptance for delegated task {task_id}"),
+            ));
+        }
+        if let Err(error) = crate::acceptance::apply_decision(
+            &mut task,
+            actor,
+            &child_run_id,
+            revision.as_deref(),
+            state,
+            note.filter(|n| !n.trim().is_empty()),
+            &now,
+        ) {
+            return Ok(reject(parent_thread_id.to_string(), error));
+        }
+        task.updated_at = now;
+        Ok(CommandDecision::Commit(CommandCommit {
+            command_id,
+            aggregate_kind: AggregateKind::Thread,
+            aggregate_id: parent_thread_id.to_string(),
+            command_type,
+            events: vec![thread_event(
+                &parent_thread_id,
+                OrchestrationEvent::DelegatedTaskUpdated { task },
+            )],
+            effects: Vec::new(),
+            notifications: Vec::new(),
+        }))
+}
+
+/// The completed delegated Worker run `run_id` and its task, when the task declared an
+/// acceptance policy and has no evidence yet.
+fn pending_evidence_task(
+    conn: &Connection,
+    run_id: &RunId,
+) -> Result<Option<(RunRecord, DelegatedTaskRecord)>> {
+    let Some(run) = ProjectionStore::get_run(conn, run_id)? else {
+        return Ok(None);
+    };
+    let Some(task_id) = run.delegated_task_id.as_ref() else {
+        return Ok(None);
+    };
+    let Some(task) = ProjectionStore::get_delegated_task(conn, task_id)? else {
+        return Ok(None);
+    };
+    let pending = task.child_run_id.as_ref() == Some(run_id)
+        && task.status == RunStatus::Completed
+        && task.acceptance.as_ref().is_some_and(|a| a.evidence.is_none());
+    Ok(pending.then_some((run, task)))
 }
 
 // A read can race queue promotion. Rebuild from structured task records under
