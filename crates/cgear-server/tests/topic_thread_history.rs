@@ -89,6 +89,7 @@ async fn fixture() -> Fixture {
             scratch_project_id: ProjectId::new("proj_scratch_history"),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: model.clone(),
+            lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
             strict_enforcement: false,
             worker_runtime_ceiling: Some(RuntimeMode::FullAccess),
             max_auto_turns_per_human_turn: Some(15),

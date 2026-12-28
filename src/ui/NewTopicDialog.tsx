@@ -20,6 +20,7 @@ import type {
   ModelSelection,
   ProjectId,
   RuntimeMode,
+  TopicLeadMode,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import {
@@ -33,6 +34,7 @@ import { CompactSelect, UiErrorBanner } from "./primitives";
 import {
   allowedWorkerCeilingModes,
   formatEnvironmentChoiceLabel,
+  formatLeadModeLabel,
   formatRuntimeCeilingLabel,
   listEligibleLeadModelOptions,
   loadLastUsedLeadModel,
@@ -71,6 +73,7 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
   const selectedProjects = signal<
     Array<{ environmentId: EnvironmentId; projectId: ProjectId; isPrimary: boolean; note: string }>
   >([]);
+  const leadMode = signal<TopicLeadMode>("read_only");
   const strictEnforcement = signal(false);
   const workerCeiling = signal<RuntimeMode>("full-access");
   const busy = signal(false);
@@ -128,6 +131,7 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
       targetStore.providers(),
       targetStore.modelsByProvider(),
       strictEnforcement(),
+      leadMode(),
     );
   });
 
@@ -135,6 +139,7 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
     targetEnvId: EnvironmentId | null,
     current: ModelSelection | null,
     strict: boolean,
+    mode: TopicLeadMode,
   ) => {
     const targetStore = targetEnvId ? props.registry.getStore(targetEnvId) : null;
     if (!targetStore) {
@@ -148,6 +153,7 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
       targetStore.providers(),
       targetStore.modelsByProvider(),
       strict,
+      mode,
       {
         preferredModel,
         lastUsedLeadModel,
@@ -167,6 +173,7 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
       targetStore.providers(),
       targetStore.modelsByProvider(),
       strictEnforcement(),
+      leadMode(),
       {
         preferredModel: primaryProjectModel(),
         lastUsedLeadModel: loadLastUsedLeadModel(targetEnvId),
@@ -206,7 +213,12 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
 
     const explicit = explicitLeadModel();
     if (explicit !== null) {
-      const reconciled = resolveLeadSelection(nextEnvId, explicit, strictEnforcement());
+      const reconciled = resolveLeadSelection(
+        nextEnvId,
+        explicit,
+        strictEnforcement(),
+        leadMode(),
+      );
       explicitLeadModel.set(
         reconciled.ok &&
           reconciled.modelSelection.instanceId === explicit.instanceId &&
@@ -271,6 +283,7 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
         );
       }
 
+      leadMode.set("read_only");
       strictEnforcement.set(false);
       const defaultCeiling =
         environmentById(list, defaultEnvId)?.maxRuntimeMode ?? "full-access";
@@ -325,6 +338,7 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
         scratchProjectId,
         providerInstanceId: selection.providerInstanceId,
         modelSelection: selection.modelSelection,
+        leadMode: leadMode(),
         strictEnforcement: strictEnforcement(),
         workerRuntimeCeiling: effectiveWorkerCeiling(),
         maxAutoTurnsPerHumanTurn: 15,
@@ -356,7 +370,7 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
       <DialogContent class="max-w-lg p-6 gap-4">
         <DialogHeader>
           <DialogTitle text="New Topic" />
-          <DialogDescription text="Create a persistent Topic with a read-only Lead Coordinator, shared Brief, and versioned Memory." />
+          <DialogDescription text="Create a persistent Topic with a Lead Coordinator, shared Brief, and versioned Memory." />
         </DialogHeader>
 
         <Scroll style={{ maxHeight: 360 }} contentClass="flex flex-col gap-4 pr-1">
@@ -563,6 +577,22 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
           </Field>
 
           <Field>
+            <FieldLabel label="Lead Mode" />
+            <CompactSelect
+              value={leadMode()}
+              onValueChange={({ value }) => {
+                if (value === "read_only" || value === "full") {
+                  leadMode.set(value);
+                }
+              }}
+              items={[
+                { value: "read_only", title: formatLeadModeLabel("read_only") },
+                { value: "full", title: formatLeadModeLabel("full") },
+              ]}
+            />
+          </Field>
+
+          <Field>
             <FieldLabel label="Worker Execution Ceiling" />
             <CompactSelect
               value={effectiveWorkerCeiling()}
@@ -580,16 +610,24 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
             <View class="flex-1 flex-col gap-0.5 pr-3">
               <Text class="text-sm font-medium text-foreground">Strict Lead Enforcement</Text>
               <Text class="text-xs text-muted-foreground">
-                Refuse advisory-only providers instead of running soft-gated Lead sessions.
+                {leadMode() === "full"
+                  ? "Only applies to Read-only Coordinator mode."
+                  : "Refuse advisory-only providers instead of running soft-gated Lead sessions."}
               </Text>
             </View>
             <Switch
               checked={strictEnforcement()}
+              disabled={leadMode() === "full"}
               onCheckedChange={({ checked }) => {
                 strictEnforcement.set(checked);
                 const explicit = explicitLeadModel();
                 if (explicit !== null) {
-                  const reconciled = resolveLeadSelection(envId(), explicit, checked);
+                  const reconciled = resolveLeadSelection(
+                    envId(),
+                    explicit,
+                    checked,
+                    leadMode(),
+                  );
                   explicitLeadModel.set(
                     reconciled.ok &&
                       reconciled.modelSelection.instanceId === explicit.instanceId &&

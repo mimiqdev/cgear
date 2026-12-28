@@ -6,7 +6,7 @@ use cgear_contracts::{
     ModelSelection, OrchestrationCommand, ProjectId, ProjectKind, ProviderDriverKind,
     ProviderInstanceId, RunId, RunRecord, RunStatus, RuntimeMode, SessionId, ShellStreamMessage,
     ThreadContextPolicy, ThreadId, ThreadLineage, ThreadShell, ThreadStatus, TopicId,
-    TopicMemoryAuthor, TopicMemoryHistoryAction, TopicMemoryKind, TopicMemoryStatus,
+    TopicLeadMode, TopicMemoryAuthor, TopicMemoryHistoryAction, TopicMemoryKind, TopicMemoryStatus,
     TopicProjectLinkInput, TopicStatus, TurnItem, TurnItemId,
 };
 use cgear_core::{
@@ -96,6 +96,7 @@ async fn topic_create_brief_and_memory_optimistic_locking_and_locked_guard() {
             scratch_project_id: scratch_project_id.clone(),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
+            lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
             strict_enforcement: true,
             worker_runtime_ceiling: Some(RuntimeMode::FullAccess),
             max_auto_turns_per_human_turn: Some(12),
@@ -346,6 +347,7 @@ async fn topic_scratch_isolation_delete_guards_and_sqlite_triggers() {
             scratch_project_id: scratch_project_id.clone(),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
+            lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
             strict_enforcement: false,
             worker_runtime_ceiling: None,
             max_auto_turns_per_human_turn: None,
@@ -512,6 +514,7 @@ async fn topic_unlink_blocks_active_worker_and_ten_thousand_turn_hot_path_is_bou
             scratch_project_id: scratch_project_id.clone(),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
+            lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
             strict_enforcement: false,
             worker_runtime_ceiling: None,
             max_auto_turns_per_human_turn: None,
@@ -705,6 +708,7 @@ async fn topic_unlink_blocks_active_worker_and_ten_thousand_turn_hot_path_is_bou
                     interaction_mode: InteractionMode::Default,
                     model_selection: Some(test_model()),
                     cwd: None,
+                    lead_gating: None,
                     created_at: now.clone(),
                     updated_at: now.clone(),
                     closed_at: Some(now.clone()),
@@ -830,6 +834,7 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
                 scratch_project_id: ProjectId::generate(),
                 provider_instance_id: ProviderInstanceId::new("pi"),
                 model_selection: test_model(),
+                lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
                 strict_enforcement: false,
                 worker_runtime_ceiling: None,
                 max_auto_turns_per_human_turn: None,
@@ -855,6 +860,7 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
             scratch_project_id: t1_scratch.clone(),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
+            lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
             strict_enforcement: false,
             worker_runtime_ceiling: None,
             max_auto_turns_per_human_turn: None,
@@ -881,6 +887,7 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
             scratch_project_id: t2_scratch.clone(),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
+            lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
             strict_enforcement: false,
             worker_runtime_ceiling: None,
             max_auto_turns_per_human_turn: None,
@@ -1069,6 +1076,7 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
             scratch_project_id: ProjectId::generate(),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
+            lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
             strict_enforcement: false,
             worker_runtime_ceiling: None,
             max_auto_turns_per_human_turn: None,
@@ -1576,6 +1584,7 @@ async fn topic_create_rejects_mismatched_lead_provider_and_model_selection() {
             scratch_project_id: ProjectId::new("proj_scratch_mismatch"),
             provider_instance_id: ProviderInstanceId::new("codex"),
             model_selection: test_model(), // instance_id = "pi"
+            lead_mode: TopicLeadMode::ReadOnly,
             strict_enforcement: false,
             worker_runtime_ceiling: None,
             max_auto_turns_per_human_turn: None,
@@ -1593,4 +1602,111 @@ async fn topic_create_rejects_mismatched_lead_provider_and_model_selection() {
         "unexpected error: {:?}",
         receipt.error
     );
+}
+
+#[tokio::test]
+async fn topic_lead_mode_defaults_to_read_only_and_toggles_with_optimistic_locking() {
+    let (orch, tmp) = setup_orchestrator();
+    let user_proj = create_user_project(
+        &orch,
+        "proj_user_mode_toggle",
+        "User Repo",
+        &tmp.path().join("repo-1").to_string_lossy(),
+    )
+    .await;
+
+    let topic_id = TopicId::new("topic_mode_toggle");
+    let lead_thread_id = ThreadId::new("thread_lead_mode_toggle");
+    let scratch_project_id = ProjectId::new("proj_scratch_mode_toggle");
+
+    // Deserializing TopicCreate without leadMode MUST default to ReadOnly.
+    let create_json = serde_json::json!({
+        "type": "topicCreate",
+        "commandId": CommandId::generate(),
+        "topicId": topic_id,
+        "slug": "mode-toggle",
+        "title": "Mode Toggle Topic",
+        "leadThreadId": lead_thread_id,
+        "scratchProjectId": scratch_project_id,
+        "providerInstanceId": "pi",
+        "modelSelection": test_model(),
+        "projects": [{ "projectId": user_proj, "isPrimary": true, "note": "" }]
+    });
+    let create_cmd: OrchestrationCommand =
+        serde_json::from_value(create_json).expect("deserialize topicCreate without leadMode");
+    let receipt = orch.dispatch(create_cmd).await.expect("dispatch create");
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+
+    let initial = orch.get_topic_shell(&topic_id).unwrap().unwrap();
+    assert_eq!(initial.lead_mode, TopicLeadMode::ReadOnly);
+    let initial_json = serde_json::to_value(&initial).unwrap();
+    assert_eq!(initial_json["leadMode"], "read_only");
+
+    // Switch ReadOnly -> Full with expectedRevision.
+    let to_full = orch
+        .dispatch(OrchestrationCommand::TopicUpdate {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            expected_revision: Some(initial.revision),
+            title: None,
+            lead_mode: Some(TopicLeadMode::Full),
+            strict_enforcement: None,
+            worker_runtime_ceiling: None,
+            automation_paused: None,
+            max_auto_turns_per_human_turn: None,
+            default_model_selection: None,
+            clear_default_model: false,
+            status: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(to_full.status, CommandReceiptStatus::Accepted);
+
+    let full_topic = orch.get_topic_shell(&topic_id).unwrap().unwrap();
+    assert_eq!(full_topic.lead_mode, TopicLeadMode::Full);
+    assert_eq!(full_topic.revision, initial.revision + 1);
+    assert_eq!(serde_json::to_value(&full_topic).unwrap()["leadMode"], "full");
+
+    // Stale expectedRevision is rejected.
+    let stale = orch
+        .dispatch(OrchestrationCommand::TopicUpdate {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            expected_revision: Some(initial.revision),
+            title: None,
+            lead_mode: Some(TopicLeadMode::ReadOnly),
+            strict_enforcement: None,
+            worker_runtime_ceiling: None,
+            automation_paused: None,
+            max_auto_turns_per_human_turn: None,
+            default_model_selection: None,
+            clear_default_model: false,
+            status: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(stale.status, CommandReceiptStatus::Rejected);
+
+    // Switch Full -> ReadOnly with current revision succeeds and persists.
+    let to_ro = orch
+        .dispatch(OrchestrationCommand::TopicUpdate {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            expected_revision: Some(full_topic.revision),
+            title: None,
+            lead_mode: Some(TopicLeadMode::ReadOnly),
+            strict_enforcement: None,
+            worker_runtime_ceiling: None,
+            automation_paused: None,
+            max_auto_turns_per_human_turn: None,
+            default_model_selection: None,
+            clear_default_model: false,
+            status: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(to_ro.status, CommandReceiptStatus::Accepted);
+    let ro_topic = orch.get_topic_shell(&topic_id).unwrap().unwrap();
+    assert_eq!(ro_topic.lead_mode, TopicLeadMode::ReadOnly);
+    assert_eq!(ro_topic.revision, full_topic.revision + 1);
 }

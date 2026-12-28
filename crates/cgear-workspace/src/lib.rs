@@ -54,12 +54,18 @@ pub use forge::{
 };
 pub use pty::{PTY_RING_BUFFER_BYTES, PtyEvent, PtyManager};
 pub use vcs::{
-    MAX_DIFF_PATCH_BYTES, MAX_HANDOFF_BUNDLE_BYTES, apply_handoff_bundle, classify_git_error,
+    DEFAULT_READONLY_DIFF_MAX_BYTES, DEFAULT_READONLY_LOG_LIMIT, DEFAULT_READONLY_LOG_MAX_BYTES,
+    DEFAULT_READONLY_STATUS_MAX_FILES, MAX_DIFF_PATCH_BYTES, MAX_HANDOFF_BUNDLE_BYTES,
+    MAX_READONLY_DIFF_MAX_BYTES, MAX_READONLY_LOG_LIMIT, MAX_READONLY_LOG_MAX_BYTES,
+    MAX_READONLY_STATUS_MAX_FILES, MIN_READONLY_DIFF_MAX_BYTES, MIN_READONLY_LOG_MAX_BYTES,
+    ReadOnlyGitDiff, ReadOnlyGitDiffRequest, ReadOnlyGitLog, ReadOnlyGitLogRequest,
+    ReadOnlyGitStatus, ReadOnlyGitStatusCounts, apply_handoff_bundle, classify_git_error,
     export_handoff_bundle, file_sha256, git_checkout_branch, git_commit, git_diff_scoped,
     git_discard_file, git_file_diff, git_init, git_list_branch_commits, git_list_branches,
     git_list_branches_filtered, git_list_branches_paged, git_pull, git_push, git_stage_all,
-    git_stage_file, git_status,
-    git_unstage_file, summarize_handoff_workspace,
+    git_stage_file, git_status, git_unstage_file, readonly_git_diff, readonly_git_log,
+    readonly_git_status, summarize_handoff_workspace, validate_readonly_git_ref,
+    validate_readonly_repo_path,
 };
 pub use worktree::{
     GitWorktreeBackend, branch_name_for_thread, worktree_path_for_thread,

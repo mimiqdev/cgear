@@ -1,0 +1,708 @@
+//! Read-only Git, diff, log, and PR/Issue MCP tools exposed to Topic Lead sessions,
+//! including bound project/worktree scoping, scratch/unbound/blind rejection,
+//! ref/flag injection guards, and bounded output truncation.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use cgear_contracts::{
+    Actor, CommandId, CommandReceiptStatus, CreationSource, DelegatedTaskId, DelegatedWakePolicy,
+    InteractionMode, ModelSelection, OrchestrationCommand, ProjectId, ProviderInstanceId, RunId,
+    RuntimeMode, ThreadContextPolicy, ThreadId, TopicId, TopicLeadMode, TopicProjectLinkInput,
+    WorkspaceMode,
+};
+use cgear_core::{Database, McpSessionFactory, Orchestrator, OrchestratorConfig, ProviderRegistry};
+use cgear_server::{AppState, build_router};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+struct TestTempDir(PathBuf);
+
+impl TestTempDir {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "cgear-topic-readonly-git-pr-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct EnvGuard {
+    key: &'static str,
+    prev: Option<String>,
+}
+
+impl EnvGuard {
+    fn set(key: &'static str, val: &str) -> Self {
+        let prev = std::env::var(key).ok();
+        unsafe { std::env::set_var(key, val) };
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        unsafe {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
+
+fn git(cwd: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed in {}: {}",
+        args,
+        cwd.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn init_repo(dir: &Path, remote_slug: &str) {
+    std::fs::create_dir_all(dir).expect("create repo dir");
+    git(dir, &["init", "-b", "main"]);
+    git(dir, &["config", "user.email", "dev@example.com"]);
+    git(dir, &["config", "user.name", "Dev"]);
+    git(
+        dir,
+        &[
+            "remote",
+            "add",
+            "origin",
+            &format!("git@github.com:{remote_slug}.git"),
+        ],
+    );
+}
+
+fn install_fake_gh(dir: &Path) -> EnvGuard {
+    let script = dir.join("fake-gh");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == "pr" && "$2" == "list" ]]; then
+  echo '[{"number":77,"title":"Add readonly git tools","state":"OPEN","isDraft":false,"url":"https://github.com/acme/bound/pull/77","headRefName":"feat/git","baseRefName":"main","updatedAt":"2026-12-28T00:00:00Z","author":{"login":"alice"},"reviewDecision":"APPROVED","statusCheckRollup":[]}]'
+  exit 0
+fi
+if [[ "$1" == "pr" && "$2" == "view" && "$3" == "77" ]]; then
+  echo '{"number":77,"title":"Add readonly git tools","url":"https://github.com/acme/bound/pull/77","state":"OPEN","isDraft":false,"headRefName":"feat/git","headRefOid":"0123456789abcdef0123456789abcdef01234567","isCrossRepository":false,"headRepository":{"name":"bound"},"headRepositoryOwner":{"login":"acme"},"baseRefName":"main","reviewDecision":"APPROVED","statusCheckRollup":[],"updatedAt":"2026-12-28T00:00:00Z","body":"PR body text","author":{"login":"alice"},"additions":10,"deletions":2,"changedFiles":1,"mergeable":"MERGEABLE","mergeCommit":null,"mergedBy":null}'
+  exit 0
+fi
+if [[ "$1" == "api" && "$2" == "repos/acme/bound/issues/145" ]]; then
+  echo '{"number":145,"title":"Expose readonly git and PR MCP tools","state":"open","html_url":"https://github.com/acme/bound/issues/145","user":{"login":"tony"},"labels":[{"name":"enhancement"}],"assignees":[],"body":"Issue body","created_at":"2026-12-27T00:00:00Z","updated_at":"2026-12-28T00:00:00Z","closed_at":null,"comments":0}'
+  exit 0
+fi
+if [[ "$1" == "api" && "$2" == repos/acme/bound/issues/145/comments* ]]; then
+  echo '[]'
+  exit 0
+fi
+if [[ "$1" == "issue" && "$2" == "list" ]]; then
+  echo '[{"number":145,"title":"Expose readonly git and PR MCP tools","state":"OPEN","url":"https://github.com/acme/bound/issues/145","author":{"login":"tony"},"assignees":[],"labels":[{"name":"enhancement"}],"updatedAt":"2026-12-28T00:00:00Z","comments":[]}]'
+  exit 0
+fi
+echo "unexpected gh args: $*" >&2
+exit 1
+"#,
+    )
+    .expect("write fake gh");
+    let mut perms = std::fs::metadata(&script).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).expect("chmod");
+    EnvGuard::set("CGEAR_GH_BIN", script.to_str().unwrap())
+}
+
+fn test_model() -> ModelSelection {
+    ModelSelection {
+        instance_id: ProviderInstanceId::new("pi"),
+        model: "test-model".to_owned(),
+        options: Vec::new(),
+    }
+}
+
+async fn mcp_request(
+    app: &axum::Router,
+    token: &str,
+    method: &str,
+    params: Value,
+) -> (StatusCode, Value) {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params,
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let payload: Value = serde_json::from_slice(&bytes).unwrap_or(json!({}));
+    (status, payload)
+}
+
+async fn mcp_call(app: &axum::Router, token: &str, name: &str, args: Value) -> (bool, Value) {
+    let (status, payload) = mcp_request(
+        app,
+        token,
+        "tools/call",
+        json!({ "name": name, "arguments": args }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "unexpected HTTP status for {name}: {payload}");
+    let is_err = payload.get("error").is_some()
+        || payload
+            .pointer("/result/isError")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    let data = payload
+        .pointer("/result/structuredContent")
+        .cloned()
+        .unwrap_or(payload);
+    (is_err, data)
+}
+
+#[tokio::test]
+async fn topic_lead_readonly_git_pr_issue_mcp_enforces_boundaries_and_truncation() {
+    let tmp = TestTempDir::new();
+    let _gh_guard = install_fake_gh(tmp.path());
+
+    let bound_root = tmp.path().join("bound-repo");
+    init_repo(&bound_root, "acme/bound");
+    std::fs::write(bound_root.join("README.md"), "hello\n").unwrap();
+    std::fs::write(bound_root.join("notes.txt"), "line1\n").unwrap();
+    git(&bound_root, &["add", "."]);
+    git(&bound_root, &["commit", "-m", "initial commit"]);
+    let c1 = git(&bound_root, &["rev-parse", "HEAD"]);
+
+    std::fs::write(bound_root.join("README.md"), "hello\nworld\n").unwrap();
+    std::fs::write(bound_root.join("big.txt"), "中文数据行\n".repeat(120)).unwrap();
+    git(&bound_root, &["add", "."]);
+    git(&bound_root, &["commit", "-m", "add big utf8 file"]);
+    let c2 = git(&bound_root, &["rev-parse", "HEAD"]);
+
+    // Working-tree dirt on bound repo
+    std::fs::write(bound_root.join("notes.txt"), "line1\nmodified\n").unwrap();
+    std::fs::write(bound_root.join("untracked.txt"), "new\n").unwrap();
+
+    // Create a real git worktree for the Topic Worker
+    let worker_wt = tmp.path().join("worker-wt");
+    git(
+        &bound_root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/worker-wt",
+            worker_wt.to_str().unwrap(),
+            "main",
+        ],
+    );
+    std::fs::write(worker_wt.join("worker_only.txt"), "from worker worktree\n").unwrap();
+    git(&worker_wt, &["add", "worker_only.txt"]);
+    git(&worker_wt, &["commit", "-m", "worker commit"]);
+
+    // Second unbound repo
+    let unbound_root = tmp.path().join("unbound-repo");
+    init_repo(&unbound_root, "acme/unbound");
+    std::fs::write(unbound_root.join("secret.txt"), "top secret\n").unwrap();
+    git(&unbound_root, &["add", "."]);
+    git(&unbound_root, &["commit", "-m", "unbound commit"]);
+
+    let db = Database::open_in_memory().expect("db");
+    let orch = Orchestrator::new(db, OrchestratorConfig::default());
+    orch.set_topic_scratch_root(tmp.path().join("topic-scratch"));
+
+    let registry = ProviderRegistry::new();
+    let pi = cgear_provider_pi::PiAdapterConfig::new(ProviderInstanceId::new("pi"))
+        .with_binary_path("/bin/false".to_owned());
+    registry.register(
+        std::sync::Arc::new(cgear_provider_pi::PiProviderAdapter::new(pi)),
+        "Pi",
+        true,
+    );
+    let state = AppState::new(orch.clone(), registry, "127.0.0.1:0".parse().unwrap());
+    let app = build_router(state.clone());
+
+    let bound_proj = ProjectId::new("proj_bound");
+    let unbound_proj = ProjectId::new("proj_unbound");
+    for (pid, title, root) in [
+        (&bound_proj, "Bound Repo", &bound_root),
+        (&unbound_proj, "Unbound Repo", &unbound_root),
+    ] {
+        assert_eq!(
+            orch.dispatch(OrchestrationCommand::ProjectCreate {
+                command_id: CommandId::generate(),
+                project_id: pid.clone(),
+                title: title.to_owned(),
+                workspace_root: root.to_string_lossy().to_string(),
+                default_model_selection: None,
+            })
+            .await
+            .unwrap()
+            .status,
+            CommandReceiptStatus::Accepted
+        );
+    }
+
+    let topic_id = TopicId::new("topic_git_pr");
+    let lead_tid = ThreadId::new("thread_lead_git_pr");
+    let scratch_pid = ProjectId::new("proj_scratch_git_pr");
+    assert_eq!(
+        orch.dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            slug: "git-pr-mcp".to_owned(),
+            title: "Git PR MCP".to_owned(),
+            brief_md: "Inspect git and PRs safely".to_owned(),
+            lead_thread_id: lead_tid.clone(),
+            scratch_project_id: scratch_pid.clone(),
+            provider_instance_id: ProviderInstanceId::new("pi"),
+            model_selection: test_model(),
+            lead_mode: TopicLeadMode::ReadOnly,
+            strict_enforcement: false,
+            worker_runtime_ceiling: Some(RuntimeMode::FullAccess),
+            max_auto_turns_per_human_turn: Some(15),
+            projects: vec![TopicProjectLinkInput {
+                project_id: bound_proj.clone(),
+                is_primary: true,
+                note: String::new(),
+            }],
+        })
+        .await
+        .unwrap()
+        .status,
+        CommandReceiptStatus::Accepted
+    );
+
+    let lead_run = RunId::generate();
+    assert_eq!(
+        orch.dispatch_with_session(
+            OrchestrationCommand::RunSendMessage {
+                command_id: CommandId::generate(),
+                thread_id: lead_tid.clone(),
+                run_id: lead_run.clone(),
+                text: "Review repo state".to_owned(),
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+                sender_thread_id: None,
+                model_selection: None,
+                queue_if_running: true,
+                fresh_context: false,
+                restart_active: false,
+                attachments: Vec::new(),
+                output_schema: None,
+            },
+            RuntimeMode::FullAccess,
+            None,
+        )
+        .await
+        .unwrap()
+        .status,
+        CommandReceiptStatus::Accepted
+    );
+
+    // Delegate a normal Worker and attach the real git worktree to it.
+    let worker_tid = ThreadId::new("thread_worker_git_pr");
+    let worker_run = RunId::generate();
+    assert_eq!(
+        orch.dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: DelegatedTaskId::generate(),
+            parent_thread_id: lead_tid.clone(),
+            parent_run_id: lead_run.clone(),
+            child_thread_id: worker_tid.clone(),
+            child_run_id: worker_run.clone(),
+            title: "Worker WT".to_owned(),
+            task: "implement".to_owned(),
+            role: Some("implementation".to_owned()),
+            model_selection: test_model(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            isolation: Some(WorkspaceMode::Shared),
+            wake_policy: DelegatedWakePolicy::OnComplete,
+            target_project_id: Some(bound_proj.clone()),
+            target_thread_id: None,
+            context_policy: None,
+        })
+        .await
+        .unwrap()
+        .status,
+        CommandReceiptStatus::Accepted
+    );
+    {
+        let db = orch.db().lock().unwrap();
+        let ws_json = json!({
+            "backend": "git-worktree",
+            "mode": "worktree",
+            "rootPath": worker_wt.to_string_lossy(),
+            "branch": "feat/worker-wt",
+            "baseCommit": c2,
+            "repositories": []
+        })
+        .to_string();
+        db.connection()
+            .execute(
+                "UPDATE threads SET workspace_json = ?1 WHERE id = ?2",
+                rusqlite::params![ws_json, worker_tid.as_str()],
+            )
+            .unwrap();
+    }
+
+    // Spawn a blind Worker in bound_proj.
+    let blind_tid = ThreadId::new("thread_blind_git_pr");
+    let blind_run = RunId::generate();
+    assert_eq!(
+        orch.dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: DelegatedTaskId::generate(),
+            parent_thread_id: lead_tid.clone(),
+            parent_run_id: lead_run.clone(),
+            child_thread_id: blind_tid.clone(),
+            child_run_id: blind_run.clone(),
+            title: "Blind Reviewer".to_owned(),
+            task: "audit".to_owned(),
+            role: Some("review".to_owned()),
+            model_selection: test_model(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            isolation: Some(WorkspaceMode::Shared),
+            wake_policy: DelegatedWakePolicy::OnComplete,
+            target_project_id: Some(bound_proj.clone()),
+            target_thread_id: None,
+            context_policy: Some(ThreadContextPolicy::Blind),
+        })
+        .await
+        .unwrap()
+        .status,
+        CommandReceiptStatus::Accepted
+    );
+
+    let lead_token = state
+        .mcp_registry
+        .prepare_run(&lead_tid, &lead_run)
+        .await
+        .unwrap()
+        .env
+        .get(cgear_provider_pi::mcp_extension::CGEAR_MCP_BEARER_TOKEN_ENV)
+        .cloned()
+        .unwrap();
+    let blind_token = state
+        .mcp_registry
+        .prepare_run(&blind_tid, &blind_run)
+        .await
+        .unwrap()
+        .env
+        .get(cgear_provider_pi::mcp_extension::CGEAR_MCP_BEARER_TOKEN_ENV)
+        .cloned()
+        .unwrap();
+
+    // 1. Discovery: Lead eagerly sees read-only Git/PR/Issue tools in DeferredProxy tools/list.
+    let (status, list_payload) = mcp_request(&app, &lead_token, "tools/list", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let lead_tools: Vec<&str> = list_payload
+        .pointer("/result/tools")
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str))
+        .collect();
+    for expected in [
+        "cgear_git_status",
+        "cgear_git_diff",
+        "cgear_git_log",
+        "pull_request_read",
+        "pull_request_list",
+        "issue_read",
+        "issue_list",
+    ] {
+        assert!(lead_tools.contains(&expected), "Lead missing eager tool `{expected}`: {lead_tools:?}");
+    }
+    for forbidden in [
+        "pull_request_create",
+        "pull_request_merge",
+        "pull_request_review",
+        "pull_request_update",
+        "pull_request_respond",
+        "issue_comment",
+        "link_issue",
+        "ci_rerun",
+    ] {
+        assert!(!lead_tools.contains(&forbidden), "Lead must not see write tool `{forbidden}`");
+    }
+
+    // 2. Lead calls cgear_git_status on default primary project & Worker worktree.
+    let (is_err, st_default) = mcp_call(&app, &lead_token, "cgear_git_status", json!({})).await;
+    assert!(!is_err, "Lead git status failed: {st_default}");
+    assert_eq!(st_default["projectId"], "proj_bound");
+    assert_eq!(st_default["branch"], "main");
+    assert_eq!(st_default["isDirty"], true);
+    assert_eq!(st_default["counts"]["unstaged"], 1);
+    assert_eq!(st_default["counts"]["untracked"], 1);
+
+    let (is_err, st_worker) = mcp_call(
+        &app,
+        &lead_token,
+        "cgear_git_status",
+        json!({ "threadId": worker_tid }),
+    )
+    .await;
+    assert!(!is_err, "Lead worker worktree git status failed: {st_worker}");
+    assert_eq!(st_worker["branch"], "feat/worker-wt");
+    assert_eq!(st_worker["isDirty"], false);
+
+    // 3. Lead calls cgear_git_diff (statOnly, baseRef/headRef, path, truncation, worker worktree).
+    let (is_err, diff_stat) = mcp_call(
+        &app,
+        &lead_token,
+        "cgear_git_diff",
+        json!({ "projectId": bound_proj, "statOnly": true, "baseRef": c1, "headRef": c2 }),
+    )
+    .await;
+    assert!(!is_err, "Lead git diff --stat failed: {diff_stat}");
+    let stat_out = diff_stat["output"].as_str().unwrap();
+    assert!(stat_out.contains("README.md") && stat_out.contains("big.txt"), "{stat_out}");
+
+    let (is_err, diff_path) = mcp_call(
+        &app,
+        &lead_token,
+        "cgear_git_diff",
+        json!({ "baseRef": c1, "headRef": c2, "path": "README.md" }),
+    )
+    .await;
+    assert!(!is_err, "Lead git diff path filter failed: {diff_path}");
+    let path_out = diff_path["output"].as_str().unwrap();
+    assert!(path_out.contains("README.md") && !path_out.contains("big.txt"), "{path_out}");
+
+    let (is_err, diff_trunc) = mcp_call(
+        &app,
+        &lead_token,
+        "cgear_git_diff",
+        json!({ "baseRef": c1, "headRef": c2, "path": "big.txt", "maxBytes": 256 }),
+    )
+    .await;
+    assert!(!is_err, "Lead git diff truncation failed: {diff_trunc}");
+    assert_eq!(diff_trunc["truncated"], true);
+    assert!(diff_trunc["output"].as_str().unwrap().len() <= 256);
+
+    let (is_err, diff_worker) = mcp_call(
+        &app,
+        &lead_token,
+        "cgear_git_diff",
+        json!({ "threadId": worker_tid, "baseRef": "main", "statOnly": true }),
+    )
+    .await;
+    assert!(!is_err, "Lead worker worktree diff failed: {diff_worker}");
+    assert!(diff_worker["output"].as_str().unwrap().contains("worker_only.txt"));
+
+    // 4. Lead calls cgear_git_log (bounded limit, ref, path, invalid limit rejection).
+    let (is_err, log_res) = mcp_call(
+        &app,
+        &lead_token,
+        "cgear_git_log",
+        json!({ "threadId": worker_tid, "limit": 2 }),
+    )
+    .await;
+    assert!(!is_err, "Lead git log failed: {log_res}");
+    assert_eq!(log_res["commits"].as_array().unwrap().len(), 2);
+    assert_eq!(log_res["commits"][0]["subject"], "worker commit");
+    assert_eq!(log_res["truncated"], true);
+
+    for bad_limit in [0, 51] {
+        let (is_err, res) = mcp_call(
+            &app,
+            &lead_token,
+            "cgear_git_log",
+            json!({ "limit": bad_limit }),
+        )
+        .await;
+        assert!(is_err, "limit={bad_limit} must be rejected: {res}");
+    }
+
+    // 5. Lead calls read-only PR & Issue tools (default primary project, zero shell needed).
+    let (is_err, pr_list) = mcp_call(&app, &lead_token, "pull_request_list", json!({})).await;
+    assert!(!is_err, "Lead pull_request_list failed: {pr_list}");
+    assert_eq!(pr_list["pullRequests"][0]["number"], 77);
+
+    let (is_err, pr_read) = mcp_call(
+        &app,
+        &lead_token,
+        "pull_request_read",
+        json!({ "number": 77, "include": ["body"] }),
+    )
+    .await;
+    assert!(!is_err, "Lead pull_request_read failed: {pr_read}");
+    assert_eq!(pr_read["number"], 77);
+    assert_eq!(pr_read["body"], "PR body text");
+
+    let (is_err, issue_list) = mcp_call(&app, &lead_token, "issue_list", json!({})).await;
+    assert!(!is_err, "Lead issue_list failed: {issue_list}");
+    assert_eq!(issue_list["issues"][0]["number"], 145);
+
+    let (is_err, issue_read) = mcp_call(
+        &app,
+        &lead_token,
+        "issue_read",
+        json!({ "number": 145 }),
+    )
+    .await;
+    assert!(!is_err, "Lead issue_read failed: {issue_read}");
+    assert_eq!(issue_read["number"], 145);
+    assert_eq!(issue_read["body"], "Issue body");
+
+    // 6. Lead cgear_worktree_list defaults to bound primary project and blocks unbound/scratch.
+    let (is_err, wt_list) = mcp_call(&app, &lead_token, "cgear_worktree_list", json!({})).await;
+    assert!(!is_err, "Lead cgear_worktree_list failed: {wt_list}");
+    assert_eq!(wt_list["projectId"], "proj_bound");
+    let (is_err, wt_unbound) = mcp_call(
+        &app,
+        &lead_token,
+        "cgear_worktree_list",
+        json!({ "projectId": unbound_proj }),
+    )
+    .await;
+    assert!(is_err, "Lead cgear_worktree_list on unbound project must fail: {wt_unbound}");
+
+    // 7. Reject topic_scratch, unbound project, mutually exclusive args, and injection refs.
+    for (tool, args) in [
+        ("cgear_git_status", json!({ "projectId": scratch_pid })),
+        ("cgear_git_status", json!({ "threadId": lead_tid })),
+        ("cgear_git_status", json!({ "projectId": unbound_proj })),
+        ("cgear_git_status", json!({ "projectId": bound_proj, "threadId": worker_tid })),
+        ("cgear_git_diff", json!({ "projectId": scratch_pid })),
+        ("cgear_git_diff", json!({ "projectId": unbound_proj })),
+        ("cgear_git_diff", json!({ "baseRef": "--output=/tmp/evil" })),
+        ("cgear_git_diff", json!({ "headRef": "-p" })),
+        ("cgear_git_diff", json!({ "baseRef": "main..other" })),
+        ("cgear_git_diff", json!({ "baseRef": "HEAD:README.md" })),
+        ("cgear_git_diff", json!({ "path": "../unbound-repo/secret.txt" })),
+        ("cgear_git_log", json!({ "ref": "--exec=id" })),
+        ("cgear_git_log", json!({ "ref": "HEAD@{0}" })),
+        ("cgear_git_log", json!({ "path": ".git/config" })),
+        ("pull_request_read", json!({ "projectId": scratch_pid, "number": 77 })),
+        ("pull_request_list", json!({ "projectId": unbound_proj })),
+        ("issue_read", json!({ "projectId": scratch_pid, "number": 145 })),
+        ("issue_list", json!({ "projectId": unbound_proj })),
+    ] {
+        let (is_err, res) = mcp_call(&app, &lead_token, tool, args.clone()).await;
+        assert!(is_err, "Lead call `{tool}` with {args} must be rejected: {res}");
+    }
+
+    // 8. Blind Worker is strictly denied all read-only Git/PR/Issue tools (direct & tool_call).
+    for (tool, args) in [
+        ("cgear_git_status", json!({})),
+        ("cgear_git_diff", json!({})),
+        ("cgear_git_log", json!({})),
+        ("pull_request_read", json!({ "number": 77 })),
+        ("pull_request_list", json!({})),
+        ("issue_read", json!({ "number": 145 })),
+        ("issue_list", json!({})),
+    ] {
+        let (is_err, res) = mcp_call(&app, &blind_token, tool, args.clone()).await;
+        assert!(is_err, "Blind worker must be denied `{tool}` directly: {res}");
+        let (is_err, res) = mcp_call(
+            &app,
+            &blind_token,
+            "tool_call",
+            json!({ "name": tool, "arguments": args }),
+        )
+        .await;
+        assert!(is_err, "Blind worker must be denied `{tool}` via tool_call: {res}");
+    }
+
+    // 9. Mutating PR/Issue tools remain blocked for Topic Lead.
+    for (tool, args) in [
+        ("pull_request_create", json!({ "title": "no" })),
+        ("pull_request_merge", json!({ "number": 77 })),
+        ("pull_request_review", json!({ "number": 77, "verdict": "comment", "body": "no" })),
+        ("issue_comment", json!({ "number": 145, "body": "no" })),
+        ("link_issue", json!({ "number": 145 })),
+        ("ci_rerun", json!({ "number": 77 })),
+    ] {
+        let (is_err, res) = mcp_call(&app, &lead_token, tool, args).await;
+        assert!(is_err, "Lead must be denied mutating tool `{tool}`: {res}");
+    }
+
+    // 9b. Lead must be denied issue_read / pull_request_read targeting an unbound remote repo or URL.
+    for (tool, args) in [
+        ("issue_read", json!({ "projectId": bound_proj, "repository": "acme/unbound", "number": 1 })),
+        ("issue_read", json!({ "projectId": bound_proj, "url": "https://github.com/acme/unbound/issues/1" })),
+        ("pull_request_read", json!({ "projectId": bound_proj, "url": "https://github.com/acme/unbound/pull/1" })),
+        ("pull_request_read", json!({ "projectId": bound_proj, "repository": "acme/unbound", "number": 1 })),
+    ] {
+        let (is_err, res) = mcp_call(&app, &lead_token, tool, args.clone()).await;
+        assert!(is_err, "Lead must be denied unbound remote `{tool}` ({args}): {res}");
+    }
+
+    // 10. After settling Workers and unlinking the bound project, Lead can no longer inspect it or its former Worker.
+    for (tid, rid) in [(&worker_tid, &worker_run), (&blind_tid, &blind_run)] {
+        orch.ingest_provider_event(cgear_contracts::ProviderEvent::TurnSettled {
+            thread_id: tid.clone(),
+            run_id: rid.clone(),
+            native_turn_id: None,
+            summary: Some("done".to_owned()),
+            usage: None,
+            completed_at: cgear_contracts::IsoDateTime::now(),
+        })
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        orch.dispatch(OrchestrationCommand::TopicUnlinkProject {
+            command_id: CommandId::generate(),
+            topic_id,
+            project_id: bound_proj.clone(),
+        })
+        .await
+        .unwrap()
+        .status,
+        CommandReceiptStatus::Accepted
+    );
+    for (tool, args) in [
+        ("cgear_git_status", json!({ "projectId": bound_proj })),
+        ("cgear_git_status", json!({ "threadId": worker_tid })),
+        ("cgear_git_diff", json!({})),
+        ("pull_request_list", json!({})),
+        ("issue_list", json!({})),
+    ] {
+        let (is_err, res) = mcp_call(&app, &lead_token, tool, args.clone()).await;
+        assert!(is_err, "Lead must be denied `{tool}` ({args}) after unlink: {res}");
+    }
+}

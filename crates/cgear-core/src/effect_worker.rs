@@ -1404,8 +1404,13 @@ impl ProviderSessionManager {
                 existing.session_epoch != current_session_epoch
                     || existing.lead_gating != requested_lead_gating
             });
+            let db_gating_changed = !live_exists
+                && latest_db_session
+                    .as_ref()
+                    .is_some_and(|session| session.lead_gating != requested_lead_gating);
             let force_fresh = has_pending_compaction
                 || live_epoch_or_gating_changed
+                || db_gating_changed
                 || turn_context.as_ref().is_some_and(|ctx| ctx.fresh_context);
             let (transition, is_provider_switch, previous_provider_instance_id, resume_native_thread_id, target_driver) =
                 if let Some(existing) = map.get(thread_id) {
@@ -1740,6 +1745,7 @@ impl ProviderSessionManager {
                         interaction_mode,
                         model_selection: Some(requested_model_selection.clone()),
                         cwd: requested_cwd.clone(),
+                        lead_gating: requested_lead_gating,
                         created_at: now.clone(),
                         updated_at: now.clone(),
                         closed_at: None,
@@ -2874,7 +2880,29 @@ async fn execute_effect(
                                         }
                                     })
                                     .collect::<Vec<_>>();
-                                (detail, bound_projects)
+                                let full_mode_cwd = detail
+                                    .topic
+                                    .projects
+                                    .iter()
+                                    .find(|b| b.is_primary)
+                                    .or_else(|| {
+                                        if detail.topic.projects.len() == 1 {
+                                            detail.topic.projects.first()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .and_then(|binding| {
+                                        ProjectionStore::get_project_shell(
+                                            conn,
+                                            &binding.project_id,
+                                        )
+                                        .ok()
+                                        .flatten()
+                                        .map(|p| p.workspace_root)
+                                        .filter(|root| !root.trim().is_empty())
+                                    });
+                                (detail, bound_projects, full_mode_cwd)
                             })
                         } else {
                             None
@@ -2901,35 +2929,41 @@ async fn execute_effect(
                 let target_enabled = target_registered.as_ref().is_some_and(|reg| reg.enabled);
 
                 // Topic Lead enforcement check (covers startup, switch, resume, rollover).
-                let assembled_lead_prompt = if let Some((ref detail, ref bound_projects)) =
+                let requested_lead_mode = lead_topic_context
+                    .as_ref()
+                    .map(|(detail, _, _)| detail.topic.lead_mode);
+                let assembled_lead_prompt = if let Some((ref detail, ref bound_projects, _)) =
                     lead_topic_context
                 {
                     let enforcement_level = target_registered
                         .as_ref()
                         .map(|reg| reg.adapter.capabilities().lead_enforcement)
                         .unwrap_or(cgear_contracts::LeadEnforcementLevel::Unsupported);
-                    if enforcement_level == cgear_contracts::LeadEnforcementLevel::Unsupported {
-                        anyhow::bail!(
-                            "Provider `{}` does not support Topic Lead coordination mode",
-                            run.provider_instance_id
-                        );
+                    if detail.topic.lead_mode == cgear_contracts::TopicLeadMode::ReadOnly {
+                        if enforcement_level == cgear_contracts::LeadEnforcementLevel::Unsupported {
+                            anyhow::bail!(
+                                "Provider `{}` does not support Topic Lead coordination mode",
+                                run.provider_instance_id
+                            );
+                        }
+                        if detail.topic.strict_enforcement
+                            && enforcement_level != cgear_contracts::LeadEnforcementLevel::Enforced
+                        {
+                            anyhow::bail!(
+                                "Topic `{}` requires strict Lead enforcement, but provider `{}` only supports {:?} mode",
+                                detail.topic.title,
+                                run.provider_instance_id,
+                                enforcement_level
+                            );
+                        }
+                        // Read-only Lead sessions never mount external user-configured MCP servers.
+                        extra_mcp_servers.clear();
                     }
-                    if detail.topic.strict_enforcement
-                        && enforcement_level != cgear_contracts::LeadEnforcementLevel::Enforced
-                    {
-                        anyhow::bail!(
-                            "Topic `{}` requires strict Lead enforcement, but provider `{}` only supports {:?} mode",
-                            detail.topic.title,
-                            run.provider_instance_id,
-                            enforcement_level
-                        );
-                    }
-                    // Lead sessions never mount external user-configured MCP servers.
-                    extra_mcp_servers.clear();
                     let facts = crate::topic_prompt::LeadPromptFacts {
                         topic_id: detail.topic.id.clone(),
                         topic_title: detail.topic.title.clone(),
                         topic_revision: detail.topic.revision,
+                        lead_mode: detail.topic.lead_mode,
                         strict_enforcement: detail.topic.strict_enforcement,
                         enforcement_level,
                         brief_markdown: detail.topic.brief_md.clone(),
@@ -2967,12 +3001,25 @@ async fn execute_effect(
                 let is_topic_scratch = project
                     .as_ref()
                     .is_some_and(|p| p.project_kind == cgear_contracts::ProjectKind::TopicScratch);
-                let cwd = thread
-                    .workspace
-                    .as_ref()
-                    .map(|ws| ws.root_path.clone())
-                    .filter(|p| !p.trim().is_empty())
-                    .or_else(|| project.map(|p| p.workspace_root));
+                let is_read_only_lead =
+                    requested_lead_mode == Some(cgear_contracts::TopicLeadMode::ReadOnly);
+                let is_full_lead =
+                    requested_lead_mode == Some(cgear_contracts::TopicLeadMode::Full);
+                let cwd = if is_full_lead {
+                    lead_topic_context
+                        .as_ref()
+                        .and_then(|(_, _, full_cwd)| full_cwd.clone())
+                } else {
+                    None
+                }
+                .or_else(|| {
+                    thread
+                        .workspace
+                        .as_ref()
+                        .map(|ws| ws.root_path.clone())
+                        .filter(|p| !p.trim().is_empty())
+                })
+                .or_else(|| project.map(|p| p.workspace_root));
 
                 let policy = ProviderRuntimePolicy {
                     runtime_mode: run.runtime_mode,
@@ -2980,12 +3027,12 @@ async fn execute_effect(
                     cwd,
                     max_runtime_mode: Some(orchestrator.config().host_max_runtime_mode),
                     env,
-                    lead_gating: if assembled_lead_prompt.is_some() {
+                    lead_gating: if is_read_only_lead {
                         Some(cgear_contracts::LeadGatingPolicy::CoordinatorReadOnly)
                     } else {
                         None
                     },
-                    isolate_external_mcp: assembled_lead_prompt.is_some()
+                    isolate_external_mcp: is_read_only_lead
                         || thread.context_policy == cgear_contracts::ThreadContextPolicy::Blind,
                 };
 
@@ -3295,11 +3342,10 @@ async fn execute_effect(
                 if let Some(context) = side_chat_context {
                     sections.push(context);
                 }
-                // When a Topic Lead opens a fresh session on a rolled-over session_epoch (> 1),
-                // inject structured handoff context (<identifiers> + bounded recent turns +
-                // omitted itemId pointers) instead of relying on raw digest alone.
+                // When a Topic Lead opens a fresh session (rollover, lead_mode toggle, cwd/provider
+                // change, or restart fallback), inject structured handoff context (<identifiers> +
+                // bounded recent turns + omitted itemId pointers) whenever prior turns exist.
                 let rollover_handoff = if assembled_lead_prompt.is_some()
-                    && thread.session_epoch > 1
                     && !acquisition.reused_existing
                     && !matches!(
                         acquisition.open_disposition,
@@ -3406,9 +3452,9 @@ async fn execute_effect(
                     sections.join("\n\n")
                 };
 
-                // Re-check thread, run, Topic pause, and Topic enforcement state after async
-                // session startup so a delete, archive, interrupt, pause, or strict_enforcement
-                // toggle arriving before start_turn cannot be bypassed.
+                // Re-check thread, run, Topic pause, lead_mode, and enforcement state after async
+                // session startup so a delete, archive, interrupt, pause, lead_mode switch, or
+                // strict_enforcement toggle arriving before start_turn cannot be bypassed.
                 let (thread_open, run_active, paused_auto_run, strict_violation) = {
                     let db = orchestrator.db().lock().expect("database mutex poisoned");
                     let conn = db.connection();
@@ -3447,19 +3493,34 @@ async fn execute_effect(
                         if let Some(latest_topic) =
                             ProjectionStore::get_topic_by_lead_thread_id(conn, thread_id)?
                         {
-                            let level = acquisition.adapter.capabilities().lead_enforcement;
-                            if level == cgear_contracts::LeadEnforcementLevel::Unsupported {
-                                Some(format!(
-                                    "Provider `{}` does not support Topic Lead coordination mode",
-                                    run.provider_instance_id
-                                ))
-                            } else if latest_topic.strict_enforcement
-                                && level != cgear_contracts::LeadEnforcementLevel::Enforced
+                            if let Some(expected_mode) = requested_lead_mode
+                                && latest_topic.lead_mode != expected_mode
                             {
                                 Some(format!(
-                                    "Topic `{}` requires strict Lead enforcement, but provider `{}` only supports {:?} mode",
-                                    latest_topic.title, run.provider_instance_id, level
+                                    "Topic `{}` lead mode changed from {} to {} while opening session",
+                                    latest_topic.title,
+                                    expected_mode.as_str(),
+                                    latest_topic.lead_mode.as_str()
                                 ))
+                            } else if latest_topic.lead_mode
+                                == cgear_contracts::TopicLeadMode::ReadOnly
+                            {
+                                let level = acquisition.adapter.capabilities().lead_enforcement;
+                                if level == cgear_contracts::LeadEnforcementLevel::Unsupported {
+                                    Some(format!(
+                                        "Provider `{}` does not support Topic Lead coordination mode",
+                                        run.provider_instance_id
+                                    ))
+                                } else if latest_topic.strict_enforcement
+                                    && level != cgear_contracts::LeadEnforcementLevel::Enforced
+                                {
+                                    Some(format!(
+                                        "Topic `{}` requires strict Lead enforcement, but provider `{}` only supports {:?} mode",
+                                        latest_topic.title, run.provider_instance_id, level
+                                    ))
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             }

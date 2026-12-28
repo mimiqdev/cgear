@@ -20,6 +20,7 @@ pub(super) fn definitions() -> Vec<Value> {
                     "involvement": { "type": "string", "enum": ["all", "reviewing", "authored"] },
                     "query": { "type": "string", "maxLength": 200 },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Default: 30." },
+                    "projectId": { "type": "string" },
                     "threadId": { "type": "string" }
                 },
                 "additionalProperties": false
@@ -161,6 +162,7 @@ pub(super) fn definitions() -> Vec<Value> {
                 "properties": {
                     "path": { "type": "string", "description": "Optional workspace-relative guide file path." },
                     "includeAll": { "type": "boolean", "description": "When true and `path` is omitted, return all discovered guide files instead of only the highest-priority one (default false)." },
+                    "projectId": { "type": "string", "description": "Optional bound project ID." },
                     "threadId": { "type": "string", "description": "Optional thread ID (defaults to this thread)." }
                 },
                 "additionalProperties": false
@@ -306,11 +308,7 @@ impl OrchestratorMcpService {
     }
 
     pub(super) async fn pull_request_list(&self, args: &Value) -> Result<Value, McpToolError> {
-        let thread_id = optional_str(args, &["threadId", "thread_id"])?
-            .map(ThreadId::new)
-            .unwrap_or_else(|| self.scope.parent_thread_id.clone());
-        self.ensure_thread_in_project(&thread_id)?;
-        let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
+        let root = self.resolve_readonly_repo_target(args)?.root;
 
         let state = match optional_str(args, &["state"])?.as_deref() {
             Some(raw) => PullRequestListState::parse(raw)
@@ -589,11 +587,7 @@ impl OrchestratorMcpService {
     }
 
     pub(super) async fn read_pull_request_guide(&self, args: &Value) -> Result<Value, McpToolError> {
-        let thread_id = optional_str(args, &["threadId", "thread_id"])?
-            .map(ThreadId::new)
-            .unwrap_or_else(|| self.scope.parent_thread_id.clone());
-        self.ensure_thread_in_project(&thread_id)?;
-        let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
+        let root = self.resolve_readonly_repo_target(args)?.root;
         let explicit_path = optional_str(args, &["path"])?;
         let include_all = optional_bool(args, &["includeAll", "include_all"])?.unwrap_or(false);
 

@@ -187,6 +187,7 @@ pub(crate) fn build_topic_command(
             scratch_project_id,
             provider_instance_id,
             model_selection,
+            lead_mode,
             strict_enforcement,
             worker_runtime_ceiling,
             max_auto_turns_per_human_turn,
@@ -408,6 +409,7 @@ pub(crate) fn build_topic_command(
                 brief_revision: 1,
                 lead_thread_id,
                 scratch_project_id,
+                lead_mode,
                 strict_enforcement,
                 worker_runtime_ceiling: worker_runtime_ceiling.unwrap_or(RuntimeMode::FullAccess),
                 automation_paused: false,
@@ -454,6 +456,7 @@ pub(crate) fn build_topic_command(
             topic_id,
             expected_revision,
             title,
+            lead_mode,
             strict_enforcement,
             worker_runtime_ceiling,
             automation_paused,
@@ -497,6 +500,9 @@ pub(crate) fn build_topic_command(
                     return Ok(reject(&topic_id, command_type, "topic title cannot be empty"));
                 }
                 topic.title = trimmed.to_owned();
+            }
+            if let Some(mode) = lead_mode {
+                topic.lead_mode = mode;
             }
             if let Some(strict) = strict_enforcement {
                 topic.strict_enforcement = strict;

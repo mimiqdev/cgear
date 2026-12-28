@@ -2,11 +2,13 @@ import type {
   EnvironmentId,
   LeadEnforcementLevel,
   ModelSelection,
+  ProjectKind,
   ProjectShell,
   ProviderInstanceDescriptor,
   ProviderInstanceId,
   ProviderModelInfo,
   RuntimeMode,
+  TopicLeadMode,
   TopicMemoryEntry,
   TopicMemoryKind,
   TopicShell,
@@ -197,10 +199,14 @@ function isEligibleLeadProvider(
   provider: ProviderInstanceDescriptor,
   modelsByProvider: Readonly<Record<string, readonly ProviderModelInfo[]>>,
   strictEnforcement: boolean,
+  leadMode: TopicLeadMode = "read_only",
 ): boolean {
   if (!provider.enabled) return false;
   if (provider.status.type !== "ready") return false;
   if (modelsForLeadProvider(provider, modelsByProvider).length === 0) return false;
+  if (leadMode === "full") {
+    return true;
+  }
   if (strictEnforcement) {
     return provider.capabilities.leadEnforcement === "enforced";
   }
@@ -211,9 +217,10 @@ export function listEligibleLeadModelOptions(
   providers: readonly ProviderInstanceDescriptor[],
   modelsByProvider: Readonly<Record<string, readonly ProviderModelInfo[]>>,
   strictEnforcement: boolean,
+  leadMode: TopicLeadMode = "read_only",
 ): LeadModelOption[] {
   const eligible = providers.filter((provider) =>
-    isEligibleLeadProvider(provider, modelsByProvider, strictEnforcement),
+    isEligibleLeadProvider(provider, modelsByProvider, strictEnforcement, leadMode),
   );
   const showProviderPrefix = eligible.length > 1;
   const options: LeadModelOption[] = [];
@@ -231,7 +238,9 @@ export function listEligibleLeadModelOptions(
           ? `${rawLabel} (${model.id})`
           : rawLabel;
       const suffix =
-        !strictEnforcement && provider.capabilities.leadEnforcement === "advisory"
+        leadMode !== "full" &&
+        !strictEnforcement &&
+        provider.capabilities.leadEnforcement === "advisory"
           ? " · Advisory"
           : "";
       options.push({
@@ -266,18 +275,22 @@ export function selectLeadProviderAndModel(
   providers: readonly ProviderInstanceDescriptor[],
   modelsByProvider: Readonly<Record<string, readonly ProviderModelInfo[]>>,
   strictEnforcement: boolean,
+  leadMode: TopicLeadMode = "read_only",
   preferences?: LeadModelSelectionPreferences,
 ): LeadProviderSelectionResult {
   const eligible = providers.filter((provider) =>
-    isEligibleLeadProvider(provider, modelsByProvider, strictEnforcement),
+    isEligibleLeadProvider(provider, modelsByProvider, strictEnforcement, leadMode),
   );
 
   if (eligible.length === 0) {
     return {
       ok: false,
-      error: strictEnforcement
-        ? "No ready provider with available models supports strict (enforced) Lead gating."
-        : "No ready provider with available models supports Topic Lead sessions.",
+      error:
+        leadMode === "full"
+          ? "No ready provider with available models is available for Full Lead sessions."
+          : strictEnforcement
+            ? "No ready provider with available models supports strict (enforced) Lead gating."
+            : "No ready provider with available models supports Topic Lead sessions.",
     };
   }
 
@@ -319,8 +332,10 @@ export function selectLeadProviderAndModel(
   }
 
   const preferred =
-    eligible.find((provider) => provider.capabilities.leadEnforcement === "enforced") ??
-    eligible[0]!;
+    leadMode === "full"
+      ? eligible[0]!
+      : (eligible.find((provider) => provider.capabilities.leadEnforcement === "enforced") ??
+        eligible[0]!);
 
   const models = modelsForLeadProvider(preferred, modelsByProvider);
   const chosenModel =
@@ -342,11 +357,15 @@ export function reconcileLeadModelSelection(
   providers: readonly ProviderInstanceDescriptor[],
   modelsByProvider: Readonly<Record<string, readonly ProviderModelInfo[]>>,
   strictEnforcement: boolean,
+  leadMode: TopicLeadMode = "read_only",
   preferences?: LeadModelSelectionPreferences,
 ): LeadProviderSelectionResult {
   if (current !== null) {
     const provider = providers.find((p) => p.instanceId === current.instanceId);
-    if (provider && isEligibleLeadProvider(provider, modelsByProvider, strictEnforcement)) {
+    if (
+      provider &&
+      isEligibleLeadProvider(provider, modelsByProvider, strictEnforcement, leadMode)
+    ) {
       const modelInfo = modelsForLeadProvider(provider, modelsByProvider).find(
         (m) => m.id === current.model,
       );
@@ -363,7 +382,13 @@ export function reconcileLeadModelSelection(
       }
     }
   }
-  return selectLeadProviderAndModel(providers, modelsByProvider, strictEnforcement, preferences);
+  return selectLeadProviderAndModel(
+    providers,
+    modelsByProvider,
+    strictEnforcement,
+    leadMode,
+    preferences,
+  );
 }
 
 export function sortSidebarTopics(topics: readonly TopicShell[]): TopicShell[] {
@@ -407,6 +432,18 @@ export function visibleUserProjects(projects: readonly ProjectShell[]): ProjectS
   return projects.filter((p) => p.projectKind !== "topic_scratch");
 }
 
+export function isTopicLeadScratchThread(input: {
+  threadId: string | null | undefined;
+  project?: { projectKind?: ProjectKind } | null;
+  topicByLeadThread?: TopicShell | null;
+}): boolean {
+  if (!input.threadId) return false;
+  if (input.topicByLeadThread !== undefined && input.topicByLeadThread !== null) {
+    return true;
+  }
+  return input.project?.projectKind === "topic_scratch";
+}
+
 export interface TopicEnforcementBadge {
   level: LeadEnforcementLevel;
   label: string;
@@ -441,6 +478,10 @@ export function resolveTopicEnforcementBadge(
     tone: "destructive",
     strictConflict: true,
   };
+}
+
+export function formatLeadModeLabel(mode: TopicLeadMode): string {
+  return mode === "full" ? "Full" : "Read-only";
 }
 
 export function formatRuntimeCeilingLabel(mode: RuntimeMode): string {

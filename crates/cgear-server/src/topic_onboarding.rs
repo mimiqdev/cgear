@@ -742,6 +742,7 @@ mod tests {
             brief_revision: 1,
             lead_thread_id: ThreadId::new("thread_lead"),
             scratch_project_id: ProjectId::new("proj_scratch"),
+            lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
             strict_enforcement: false,
             worker_runtime_ceiling: RuntimeMode::FullAccess,
             automation_paused: false,

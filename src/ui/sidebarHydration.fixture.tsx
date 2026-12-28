@@ -1,0 +1,167 @@
+import { mount, View } from "nsh";
+import { Toaster } from "nsh-shadcn";
+
+import type {
+  EnvironmentId,
+  ProjectId,
+  ProjectShell,
+  ThreadId,
+  ThreadShell,
+  TopicShell,
+} from "../contracts";
+import { EnvironmentStore } from "../runtime/environmentStore";
+import { ClientRegistry } from "../runtime/registry";
+import { Sidebar } from "./Sidebar";
+
+const ENV_ID = "env-hydration-test" as EnvironmentId;
+const SCRATCH_ID = "proj-scratch-1" as ProjectId;
+const PROJ_ID = "proj-cgear-1" as ProjectId;
+const LEAD_ID = "thread-lead-1" as ThreadId;
+const WORKER_ID = "thread-worker-1" as ThreadId;
+const NORMAL_ID = "thread-normal-1" as ThreadId;
+
+const store = new EnvironmentStore(ENV_ID);
+store.connectionState.set("connected");
+
+const registry = new ClientRegistry();
+const saved = {
+  environmentId: ENV_ID,
+  displayName: "Studio Host",
+  host: "127.0.0.1",
+  port: 7319,
+  tls: false,
+  sessionId: "sess-1",
+  maxRuntimeMode: "full-access" as const,
+  scopes: ["orchestration:read", "orchestration:operate"] as const,
+};
+const fakeSupervisor = {
+  subscribeThread() {},
+  unsubscribeThread() {},
+  start() {},
+  stop() {
+    return Promise.resolve();
+  },
+  refreshShell() {
+    return Promise.resolve();
+  },
+  dispatchCommand() {
+    return Promise.resolve({});
+  },
+  snapshotSubscriptions() {
+    return {};
+  },
+};
+
+(registry as unknown as { connections: Map<string, unknown> }).connections.set(ENV_ID, {
+  saved,
+  store,
+  supervisor: fakeSupervisor,
+});
+(registry as unknown as { refreshConnectionSignals: () => void }).refreshConnectionSignals();
+registry.environments.set([saved as unknown as ReturnType<ClientRegistry["environments"]>[number]]);
+registry.activeEnvironmentId.set(ENV_ID);
+
+setTimeout(() => {
+  const scratchProject: ProjectShell = {
+    id: SCRATCH_ID,
+    title: "scratch",
+    workspaceRoot: "/tmp/scratch",
+    projectKind: "topic_scratch",
+    defaultModelSelection: null,
+    archivedAt: null,
+    createdAt: "2026-12-27T16:05:07Z",
+    updatedAt: "2026-12-27T16:05:07Z",
+  };
+  const userProject: ProjectShell = {
+    id: PROJ_ID,
+    title: "cgear",
+    workspaceRoot: "/workspace/cgear",
+    projectKind: "user",
+    defaultModelSelection: null,
+    archivedAt: null,
+    createdAt: "2026-12-23T00:00:00Z",
+    updatedAt: "2026-12-27T18:00:00Z",
+  };
+  const makeThread = (
+    id: ThreadId,
+    projectId: ProjectId,
+    title: string,
+    parentThreadId: ThreadId | null,
+  ): ThreadShell => ({
+    id,
+    projectId,
+    title,
+    createdBy: "user",
+    creationSource: "client",
+    providerInstanceId: "antigravity",
+    modelSelection: { instanceId: "antigravity", model: "gemini-4-neon" },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    lineage: {
+      parentThreadId,
+      relationshipToParent: parentThreadId ? "subagent" : null,
+      rootThreadId: parentThreadId ?? id,
+    },
+    status: id === WORKER_ID ? "running" : "idle",
+    activeRunId: null,
+    latestRunId: null,
+    activeProviderThreadId: null,
+    pendingRequestCount: 0,
+    itemCount: 1,
+    lastError: null,
+    latestMessagePreview: null,
+    createdAt: "2026-12-27T16:05:07Z",
+    updatedAt: "2026-12-27T18:30:00Z",
+    archivedAt: null,
+    sessionEpoch: 1,
+    contextPolicy: "normal",
+  });
+  const topic: TopicShell = {
+    id: "topic-1",
+    slug: "cgear-ui-polish",
+    title: "C-Gear UI & UX Polish",
+    briefMd: "Polish UI",
+    briefRevision: 1,
+    leadThreadId: LEAD_ID,
+    scratchProjectId: SCRATCH_ID,
+    leadMode: "read_only",
+    strictEnforcement: false,
+    workerRuntimeCeiling: "full-access",
+    automationPaused: false,
+    maxAutoTurnsPerHumanTurn: 15,
+    status: "active",
+    revision: 1,
+    projects: [
+      {
+        topicId: "topic-1",
+        projectId: PROJ_ID,
+        isPrimary: true,
+        note: "",
+        addedAt: "2026-12-27T16:05:07Z",
+      },
+    ],
+    createdAt: "2026-12-27T16:05:07Z",
+    updatedAt: "2026-12-27T18:30:00Z",
+  };
+  store.applyShellMessage({
+    type: "snapshot",
+    seq: 100,
+    projects: [scratchProject, userProject],
+    threads: [
+      makeThread(LEAD_ID, SCRATCH_ID, "C-Gear UI & UX Polish — Lead", null),
+      makeThread(WORKER_ID, PROJ_ID, "Implement Issue #139", LEAD_ID),
+      makeThread(NORMAL_ID, PROJ_ID, "Normal thread", null),
+    ],
+    topics: [topic],
+    pendingAttention: [],
+  });
+}, 80);
+
+mount(() => (
+  <View class="h-full w-full flex-row">
+    <View style={{ width: 280 }} class="h-full flex-col">
+      <Sidebar registry={registry} onOpenPairing={() => {}} onOpenSettings={() => {}} />
+    </View>
+    <Toaster />
+  </View>
+));

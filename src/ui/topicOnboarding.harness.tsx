@@ -16,6 +16,7 @@ function makeTopic(id: string, title: string, leadThreadId: string, briefMd = ""
     briefRevision: 1,
     leadThreadId,
     scratchProjectId: `scratch_${id}`,
+    leadMode: "read_only",
     strictEnforcement: false,
     workerRuntimeCeiling: "full-access",
     automationPaused: false,

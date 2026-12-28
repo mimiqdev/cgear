@@ -10,8 +10,10 @@ import {
   allowedWorkerCeilingModes,
   filterVisibleTopics,
   formatEnvironmentChoiceLabel,
+  formatLeadModeLabel,
   formatRuntimeCeilingLabel,
   isOptimisticLockConflict,
+  isTopicLeadScratchThread,
   listEligibleLeadModelOptions,
   loadLastUsedLeadModel,
   narrowRuntimeModeToCeiling,
@@ -35,6 +37,7 @@ function makeTopic(overrides: Partial<TopicShell> = {}): TopicShell {
     briefRevision: 1,
     leadThreadId: "th_lead_1",
     scratchProjectId: "proj_scratch_1",
+    leadMode: "read_only",
     strictEnforcement: true,
     workerRuntimeCeiling: "full-access",
     automationPaused: false,
@@ -291,6 +294,90 @@ describe("topicUiLogic", () => {
     expect(formatEnvironmentChoiceLabel(dupEnvs[1]!, dupEnvs)).toBe("Build (10.0.0.13:7320)");
   });
 
+  test("isTopicLeadScratchThread matches lead threads and topic_scratch projects only", () => {
+    const topic = makeTopic({ leadThreadId: "th_lead_1", scratchProjectId: "proj_scratch_1" });
+    expect(isTopicLeadScratchThread({ threadId: null, topicByLeadThread: topic })).toBe(false);
+    expect(isTopicLeadScratchThread({ threadId: "th_lead_1", topicByLeadThread: topic })).toBe(true);
+    expect(
+      isTopicLeadScratchThread({
+        threadId: "th_lead_1",
+        project: { projectKind: "topic_scratch" },
+        topicByLeadThread: null,
+      }),
+    ).toBe(true);
+    expect(
+      isTopicLeadScratchThread({
+        threadId: "th_worker_1",
+        project: { projectKind: "user" },
+        topicByLeadThread: null,
+      }),
+    ).toBe(false);
+    expect(
+      isTopicLeadScratchThread({
+        threadId: "th_normal_1",
+        project: null,
+        topicByLeadThread: null,
+      }),
+    ).toBe(false);
+  });
+
+  test("formatLeadModeLabel and selectLeadProviderAndModel support full mode", () => {
+    expect(formatLeadModeLabel("read_only")).toBe("Read-only");
+    expect(formatLeadModeLabel("full")).toBe("Full");
+
+    const unsupported: ProviderInstanceDescriptor = {
+      instanceId: "pi",
+      driver: "pi",
+      displayName: "pi",
+      enabled: true,
+      status: { type: "ready" },
+      capabilities: {
+        sessions: {
+          supportsModelSwitchInSession: true,
+          supportsRuntimeModeSwitchInSession: true,
+          canResumeAfterRestart: true,
+        },
+        turns: {
+          supportsInterrupt: true,
+          supportsActiveSteering: true,
+          supportsQueuedMessages: true,
+          emitsTurnStarted: true,
+          emitsTurnCompleted: true,
+        },
+        streaming: {
+          streamsAssistantText: true,
+          streamsReasoning: true,
+          streamsToolOutput: true,
+        },
+        tools: {
+          emitsToolStarted: true,
+          emitsToolCompleted: true,
+          supportsMcpTools: true,
+        },
+        approvals: {
+          supportsCommandApproval: true,
+          supportsFileChangeApproval: true,
+          supportsStructuredQuestions: true,
+        },
+        runtimePolicyEnforcement: "native",
+        leadEnforcement: "unsupported",
+      },
+      models: [{ id: "m1", label: "M1", isDefault: true, options: [] }],
+    };
+    const roResult = selectLeadProviderAndModel([unsupported], {}, true, "read_only");
+    expect(roResult.ok).toBe(false);
+
+    const fullResult = selectLeadProviderAndModel([unsupported], {}, true, "full");
+    expect(fullResult).toEqual({
+      ok: true,
+      providerInstanceId: "pi",
+      modelSelection: { instanceId: "pi", model: "m1", options: [] },
+    });
+    expect(
+      listEligibleLeadModelOptions([unsupported], {}, true, "full").map((o) => o.modelId),
+    ).toEqual(["m1"]);
+  });
+
   test("lead model options, preferences, and reconciliation handle env switch and strict mode", () => {
     const makeProvider = (
       instanceId: string,
@@ -358,6 +445,11 @@ describe("topicUiLogic", () => {
     expect(
       listEligibleLeadModelOptions([codex, agy, unsupported], {}, true).map((o) => o.modelId),
     ).toEqual(["gpt-5.4", "gpt-5.4-mini"]);
+    expect(
+      listEligibleLeadModelOptions([codex, agy, unsupported], {}, true, "full").map(
+        (o) => o.modelId,
+      ),
+    ).toEqual(["gpt-5.4", "gpt-5.4-mini", "gemini-neon", "x"]);
 
     // Colliding display labels on the same provider are disambiguated with model IDs.
     const collidingPi = makeProvider("pi", "Pi", "enforced", [
@@ -382,7 +474,7 @@ describe("topicUiLogic", () => {
         { id: "gpt-5.4-mini", label: "gpt-5.4-mini", options: [] },
       ],
     };
-    const withOptions = selectLeadProviderAndModel([codexWithOpt], {}, true, {
+    const withOptions = selectLeadProviderAndModel([codexWithOpt], {}, true, "read_only", {
       preferredModel: {
         instanceId: "codex",
         model: "gpt-5.4",
@@ -397,7 +489,7 @@ describe("topicUiLogic", () => {
     ]);
 
     // Disallowed option values for a valid option ID must also be stripped.
-    const withInvalidValue = selectLeadProviderAndModel([codexWithOpt], {}, true, {
+    const withInvalidValue = selectLeadProviderAndModel([codexWithOpt], {}, true, "read_only", {
       preferredModel: {
         instanceId: "codex",
         model: "gpt-5.4",
@@ -420,20 +512,21 @@ describe("topicUiLogic", () => {
       [codexWithOpt],
       {},
       true,
+      "read_only",
     );
     expect(reconciledInvalid.ok && reconciledInvalid.modelSelection.options).toEqual([
       { id: "effort", value: "high" },
     ]);
 
     // Preferred model overrides default when eligible; last-used overrides recent.
-    const preferred = selectLeadProviderAndModel([codex, agy], {}, false, {
+    const preferred = selectLeadProviderAndModel([codex, agy], {}, false, "read_only", {
       preferredModel: { instanceId: "agy", model: "gemini-neon", options: [] },
       lastUsedLeadModel: { instanceId: "codex", model: "gpt-5.4-mini", options: [] },
     });
     expect(preferred.ok && preferred.modelSelection.model).toBe("gemini-neon");
 
     // In strict mode, advisory preferred model is skipped and last-used enforced model wins.
-    const strictPref = selectLeadProviderAndModel([codex, agy], {}, true, {
+    const strictPref = selectLeadProviderAndModel([codex, agy], {}, true, "read_only", {
       preferredModel: { instanceId: "agy", model: "gemini-neon", options: [] },
       lastUsedLeadModel: { instanceId: "codex", model: "gpt-5.4-mini", options: [] },
     });
@@ -446,6 +539,7 @@ describe("topicUiLogic", () => {
       [remotePi],
       {},
       true,
+      "read_only",
     );
     expect(switched.ok).toBe(true);
     if (switched.ok) {
@@ -459,6 +553,7 @@ describe("topicUiLogic", () => {
       [codex],
       {},
       true,
+      "read_only",
     );
     expect(kept.ok && kept.modelSelection.model).toBe("gpt-5.4-mini");
 

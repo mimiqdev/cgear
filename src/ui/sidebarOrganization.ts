@@ -780,6 +780,7 @@ export function buildSidebarThreadRows(
   filter: SidebarThreadFilter,
   projectTitle: string,
   isThreadSnoozed?: (thread: ThreadShell) => boolean,
+  isThreadCollapsed?: (thread: ThreadShell) => boolean,
 ): ThreadTreeRow[] {
   const visible = threads.filter(
     (thread) =>
@@ -833,7 +834,10 @@ export function buildSidebarThreadRows(
     if (included.get(node) !== true) return;
     const children = node.children.filter((child) => included.get(child) === true);
     rows.push({ thread: node.thread, depth, childCount: children.length });
-    for (const child of children) walk(child, depth + 1);
+    const collapsed = normalizedQuery === "" && (isThreadCollapsed?.(node.thread) ?? false);
+    if (!collapsed) {
+      for (const child of children) walk(child, depth + 1);
+    }
   };
   for (const root of roots) walk(root, 0);
   return rows;
@@ -852,6 +856,7 @@ export function buildGroupedThreadRows(
   filter: SidebarThreadFilter,
   groupTitle: string,
   snoozedKeys?: ReadonlySet<string>,
+  collapsedThreadKeys?: ReadonlySet<string>,
 ): SidebarGroupedThreadRow[] {
   const memberRows: Array<{
     readonly environmentId: EnvironmentId;
@@ -871,6 +876,9 @@ export function buildGroupedThreadRows(
       groupTitle,
       snoozedKeys !== undefined
         ? (thread) => snoozedKeys.has(threadIdentityKey(member.environmentId, thread.id))
+        : undefined,
+      collapsedThreadKeys !== undefined
+        ? (thread) => collapsedThreadKeys.has(threadIdentityKey(member.environmentId, thread.id))
         : undefined,
     );
     let currentBlock: SidebarGroupedThreadRow[] | null = null;

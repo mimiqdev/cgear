@@ -426,6 +426,23 @@ impl ThreadContextPolicy {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum TopicLeadMode {
+    #[default]
+    ReadOnly,
+    Full,
+}
+
+impl TopicLeadMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::Full => "full",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TopicStatus {
     #[default]
     Active,
@@ -598,6 +615,8 @@ pub struct TopicShell {
     pub brief_revision: u64,
     pub lead_thread_id: ThreadId,
     pub scratch_project_id: ProjectId,
+    #[serde(default)]
+    pub lead_mode: TopicLeadMode,
     #[serde(default)]
     pub strict_enforcement: bool,
     pub worker_runtime_ceiling: RuntimeMode,
@@ -1507,6 +1526,8 @@ pub enum OrchestrationCommand {
         provider_instance_id: ProviderInstanceId,
         model_selection: ModelSelection,
         #[serde(default)]
+        lead_mode: TopicLeadMode,
+        #[serde(default)]
         strict_enforcement: bool,
         #[serde(default)]
         worker_runtime_ceiling: Option<RuntimeMode>,
@@ -1523,6 +1544,8 @@ pub enum OrchestrationCommand {
         expected_revision: Option<u64>,
         #[serde(default)]
         title: Option<String>,
+        #[serde(default)]
+        lead_mode: Option<TopicLeadMode>,
         #[serde(default)]
         strict_enforcement: Option<bool>,
         #[serde(default)]

@@ -6031,21 +6031,23 @@ export function ChatComposer(props: ChatComposerProps) {
                 <TooltipContent text={stashPanelOpen() ? "Hide stashed drafts" : "Stashed drafts"} />
               </Tooltip>
             </If>
-            <If when={runtimeWarningLabel()}>
-              {(label) => (
-                <View
-                  testID="composer-permission-pill"
-                  class="h-6 shrink-0 flex-row items-center gap-1 px-1"
-                >
-                  <UiIcon
-                    name="shield"
-                    class="size-3 shrink-0 tint-amber-600 dark:tint-amber-400"
-                  />
-                  <Text class="text-xs font-medium text-amber-700 dark:text-amber-300">
-                    {label()}
-                  </Text>
-                </View>
-              )}
+            <If when={activeTopicInfo() === null || activeTopicInfo()!.topic.leadMode === "full"}>
+              <If when={runtimeWarningLabel()}>
+                {(label) => (
+                  <View
+                    testID="composer-permission-pill"
+                    class="h-6 shrink-0 flex-row items-center gap-1 px-1"
+                  >
+                    <UiIcon
+                      name="shield"
+                      class="size-3 shrink-0 tint-amber-600 dark:tint-amber-400"
+                    />
+                    <Text class="text-xs font-medium text-amber-700 dark:text-amber-300">
+                      {label()}
+                    </Text>
+                  </View>
+                )}
+              </If>
             </If>
 
             <View class="flex-1" />

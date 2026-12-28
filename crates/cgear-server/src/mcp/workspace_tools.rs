@@ -632,9 +632,7 @@ impl OrchestratorMcpService {
 
     pub(super) async fn cgear_worktree_list(&self, args: &Value) -> Result<Value, McpToolError> {
         let parent = self.parent_thread()?;
-        let project_id = optional_str(args, &["projectId", "project_id"])?
-            .map(ProjectId::new)
-            .unwrap_or_else(|| parent.project_id.clone());
+        let explicit_project_id = optional_str(args, &["projectId", "project_id"])?.map(ProjectId::new);
         let (project, worktrees) = {
             let db = self
                 .orchestrator
@@ -642,6 +640,33 @@ impl OrchestratorMcpService {
                 .lock()
                 .map_err(|_| McpToolError::internal("database lock poisoned"))?;
             let conn = db.connection();
+            let caller_topic = ProjectionStore::get_topic_by_lead_thread_id(
+                conn,
+                &self.scope.parent_thread_id,
+            )
+            .map_err(|e| McpToolError::internal(e.to_string()))?;
+            let project_id = match explicit_project_id {
+                Some(pid) => pid,
+                None => {
+                    if let Some(ref topic) = caller_topic {
+                        if let Some(primary) = topic.projects.iter().find(|b| b.is_primary) {
+                            primary.project_id.clone()
+                        } else if topic.projects.len() == 1 {
+                            topic.projects[0].project_id.clone()
+                        } else if topic.projects.is_empty() {
+                            return Err(McpToolError::invalid(
+                                "This Topic has no bound projects. Bind a project or pass `projectId`.",
+                            ));
+                        } else {
+                            return Err(McpToolError::invalid(
+                                "This Topic has multiple bound projects and no primary project. Pass `projectId`.",
+                            ));
+                        }
+                    } else {
+                        parent.project_id.clone()
+                    }
+                }
+            };
             let project = ProjectionStore::get_project_shell(conn, &project_id)
                 .map_err(|e| McpToolError::internal(e.to_string()))?
                 .ok_or_else(|| {
@@ -649,7 +674,14 @@ impl OrchestratorMcpService {
                 })?;
             if project.project_kind == cgear_contracts::ProjectKind::TopicScratch {
                 return Err(McpToolError::forbidden(format!(
-                    "Project `{project_id}` is a private topic scratch workspace and cannot be deleted directly."
+                    "Project `{project_id}` is a private topic scratch workspace and cannot be inspected."
+                )));
+            }
+            if let Some(ref topic) = caller_topic
+                && !topic.projects.iter().any(|b| b.project_id == project_id)
+            {
+                return Err(McpToolError::forbidden(format!(
+                    "Project `{project_id}` is not bound to this Topic."
                 )));
             }
             let threads = ProjectionStore::list_threads(conn, false)

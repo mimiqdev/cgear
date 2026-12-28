@@ -69,6 +69,7 @@ CREATE TABLE IF NOT EXISTS topics (
     brief_revision INTEGER NOT NULL DEFAULT 1,
     lead_thread_id TEXT NOT NULL UNIQUE REFERENCES threads(id) ON DELETE RESTRICT,
     scratch_project_id TEXT NOT NULL UNIQUE REFERENCES projects(id) ON DELETE RESTRICT,
+    lead_mode TEXT NOT NULL DEFAULT 'read_only' CHECK (lead_mode IN ('read_only', 'full')),
     strict_enforcement INTEGER NOT NULL DEFAULT 0 CHECK (strict_enforcement IN (0, 1)),
     -- 独立于 Lead 自身协调限制，定义该 Topic 允许派给 Worker 的权限上限
     worker_runtime_ceiling TEXT NOT NULL DEFAULT 'full-access'
@@ -221,9 +222,15 @@ END;
 
 ### 3.1 四 Provider 真实门控矩阵（首版 Lead 固定为协调者 · 2026-12-26 Phase 0 协议探针基线）
 ```text
-strictEnforcement  : boolean (持久化在 topics.strict_enforcement)
+leadMode             : 'read_only' | 'full' (持久化在 topics.lead_mode，默认 'read_only')
+strictEnforcement  : boolean (持久化在 topics.strict_enforcement，仅 read_only 模式下生效)
 enforcement        : 'enforced' | 'advisory' | 'unsupported'
 ```
+
+> **Lead 模式说明（#146）**：
+> - `read_only`（默认）：保留现有只读协调门控（`lead_gating = Some(CoordinatorReadOnly)`、`strict_enforcement` 生效、`isolate_external_mcp = true`、`cwd = topic_scratch`）；L0 指令明确禁止调用 shell/`run_command`。
+> - `full`（Full Coordinator）：关闭只读门控（`lead_gating = None`、跳过 `strict_enforcement` 拒绝、`isolate_external_mcp = false`），`cwd` 优先解析为 Topic 绑定的 primary 项目（或唯一绑定项目）的 `workspace_root`（无绑定项目时回退到 `topic_scratch`）；保留 Lead 的 `cgear` Topic/Orchestration MCP 工具，自身执行权限仍受 `min(Host, Session, thread.runtime_mode)` 约束。
+> - 切换 `lead_mode`（`read_only` ↔ `full`）或 `cwd` 变更时，下一回合强制关闭旧会话并重新打开新会话，并在 `open_session()` 返回后再次核验 `latest_topic.lead_mode` 防止异步切回 `read_only` 后被绕过。
 
 > **重要区分**：本表区分**已验证的协议/CLI 握手能力**与**目标门控级别**；所有标注「目标 `enforced`」的引擎，均须在 **PR-1B** 通过真实写文件、写命令、额外 MCP 拦截与 compact 后恢复的端到端拒绝测试后，方可对 UI 正式宣称 `enforced`。
 
@@ -244,7 +251,7 @@ enforcement        : 'enforced' | 'advisory' | 'unsupported'
    * **覆盖全部 Worker 路径**：Worker 创建（[orchestrator.rs:9549](../crates/cgear-core/src/orchestrator.rs#L9549)）、续派（复用 Worker 线程的新 `DelegatedTask`）、排队恢复（[orchestrator.rs:10515](../crates/cgear-core/src/orchestrator.rs#L10515)）均以该 `delegation_grant` 为上限，并实时校验目标 Project 仍绑定在当前 Topic 中。
    * **从 Phase 1 即启用 Lead 门控**，人类审批守卫与首次开放委派（Phase 2）同步交付。
 3. **统一 MCP 服务端白名单（[mcp.rs:1375](../crates/cgear-server/src/mcp.rs#L1375)）**：同时覆盖直接工具调用与 `tool_call` 代理调用：
-   * **Lead 白名单**：仅放行只读工具 + Topic Memory/Query 工具 + `delegate_task` / `task_status` / `task_cancel` / `cgear_thread_send`（steer），并将操作范围严格限定到所属 Topic 绑定的 Project 与授权子线程，阻断任何通过 MCP 改文件/改项目配置/写外部状态的调用。
+   * **Lead 白名单**：仅放行只读工具（含只读 Git `cgear_git_status` / `cgear_git_diff` / `cgear_git_log`、只读 PR/Issue/CI `pull_request_read` / `pull_request_list` / `issue_read` / `issue_list` / `read_pull_request_guide` / `list_thread_pull_requests` / `ci_logs`、以及 `cgear_worktree_list` / `cgear_worktree_status`）+ Topic Memory/Query 工具 + `delegate_task` / `task_status` / `task_cancel` / `cgear_thread_send`（steer），并将操作范围严格限定到所属 Topic 绑定的 Project 与授权子线程（拒绝 `topic_scratch` 与未绑定项目），阻断任何通过 MCP 改文件/改项目配置/写外部状态的调用。
    * **双向边界防护（防外部普通 Agent 操控与不同权限 Steer）**：禁止非本 Topic 归属的外部普通 Agent 读取、Steer 或重启 Topic Worker（[mcp.rs:3151](../crates/cgear-server/src/mcp.rs#L3151)）；不同权限上限设备向运行中 Lead 发人工 Steer 时不直接塞进原 Run，退回普通排队按各自授权执行。
    * **普通 Topic Worker 边界**：封堵创建独立线程（[launch_tools.rs:158](../crates/cgear-server/src/mcp/launch_tools.rs#L158)）与代答高危审批；**嵌套委派**首版为收敛复杂度默认关闭（属 MVP 阶段性取舍而非永久限制，后续可在同项目 + 同 `delegation_grant` 下按需开放）。
    * **`contextPolicy: 'blind'` Worker 白名单（默认拒绝）**：强制新原生会话、不注入 Topic Brief/Memory、过滤非必需额外 MCP；在服务端采用**默认拒绝（default-deny）的 MCP 工具白名单**，仅放行明确允许的当前工作区/提交输出工具，默认封堵所有跨线程发现、历史读取与编排工具（包括线程列表预览 [orchestration_tools.rs:466](../crates/cgear-server/src/mcp/orchestration_tools.rs#L466)、搜索摘要、`cgear_thread_read`、`cgear_topic_thread_read`、`cgear_thread_wait`、`cgear_thread_import`、创建线程及嵌套 `delegate_task`）。对外诚实承诺：平台不提供先前讨论与 Topic 记忆；仓库文件本身仍属评审材料。
@@ -334,6 +341,10 @@ enforcement        : 'enforced' | 'advisory' | 'unsupported'
 | `cgear_topic_memory_upsert` | **仅 Lead** | 按 `slug` 写入/更新（强制 `expectedRevision`，禁止触碰 `locked=1`） |
 | `cgear_topic_memory_supersede` | **仅 Lead** | 将非 `locked` 条目标记为 `superseded`（强制 `expectedRevision`） |
 | `cgear_topic_thread_read` | **仅 Lead** | `(threadId, itemId?, before?, after?, query?, cursor?, maxBytes?)`，有界分页、精准与相邻补读（见下） |
+| `cgear_git_status` | Lead（及普通线程） | 只读 Git 状态摘要（分支、HEAD、ahead/behind、有界 dirty/untracked 列表）；支持 `projectId` 或授权 Worker `threadId`，拒绝 `topic_scratch`、未绑定项目与 `blind` Worker |
+| `cgear_git_diff` | Lead（及普通线程） | 只读、字节有界 Git diff（支持 `statOnly`、`staged`、`baseRef`/`headRef`、`path`、`maxBytes`）；禁用外部 diff/textconv/pager，严格校验 ref/path 并拒绝 `topic_scratch`、未绑定项目与 `blind` Worker |
+| `cgear_git_log` | Lead（及普通线程） | 只读、条数与字节有界 Git 提交历史（`limit` 默认 20、最大 50，支持 `ref`、`path`、`maxBytes`）；拒绝 `topic_scratch`、未绑定项目与 `blind` Worker |
+| `pull_request_read` / `pull_request_list` / `issue_read` / `issue_list` / `read_pull_request_guide` / `list_thread_pull_requests` / `ci_logs` | Lead（及普通线程） | 复用既有只读 PR/Issue/CI 查询工具；支持 `projectId` 或授权 `threadId`（Lead 省略时默认解析为 primary 或唯一绑定项目），拒绝 `topic_scratch`、未绑定项目与 `blind` Worker；PR/Issue 写工具继续对 Lead 封禁 |
 | `delegate_task`（扩展） | Lead | `isolation`、`contextPolicy`、明确 `(environmentId, projectId)`、可选 `targetThreadId`（复用原 Worker 线程续派并生成独立 `DelegatedTask` 回报闭环） |
 
 **`cgear_topic_thread_read` 读取语义（2026-12-27，#122）**：
