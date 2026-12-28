@@ -105,7 +105,9 @@ Use the clock on a thread row or Snooze in the selection toolbar to hide threads
 
 Open the command palette with Ctrl+K (Cmd+K on macOS by default). Type `>` to filter actions or search for a setting to jump to its editor. Escape returns to the parent menu. Message results retain the identity of the connected server that returned them.
 
-Notifications start off. Use Settings → General → Notifications or the sidebar bell to configure this device. In-app alerts work independently of desktop notifications and sound. Only when needed silences desktop and audio alerts for completed runs. Browser permissions and audio support vary by host.
+Notifications start off. Use Settings → General → Notifications or the sidebar bell to configure this device. In-app alerts work independently of desktop notifications and sound. Browser permissions and audio support vary by host.
+
+Alerts for approvals, questions, secret requests, paused Topics and interrupted summaries come from the same items as **Needs You**, including requests in Workers you have not opened. Each event has one of three levels. Requests that block you, a Topic stopped by its auto-turn budget, and an interrupted summary with no re-summarize queued always alert. Completed runs and an interrupted summary whose re-summarize is already queued are quiet updates: an in-app alert, plus desktop and sound only when **Only when needed** is off. A Topic you paused yourself, Worker completions and retries never alert. Alerts show only thread and Topic titles, never request text, secret names or commands. Selecting one opens that exact request. Each device alerts once per request. Requests already pending when a device connects or reconnects are not announced again; find them in **Needs You**. Resolving a request on another device closes its alert here.
 
 In Settings, search for “theme”. Select an Auto, Light or Dark tile to preview it. Apply saves the choice on this device. Revert discards the preview, and Undo restores the previous saved choice. The Theme dropdown saves immediately.
 

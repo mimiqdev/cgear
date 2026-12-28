@@ -441,6 +441,16 @@ impl TopicLeadMode {
     }
 }
 
+/// Why Topic automation is paused. Set exactly when `automation_paused` is true.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationPauseReason {
+    /// A person paused automation from Topic settings or a tool call.
+    Manual,
+    /// The Lead used its auto-turn budget for the current human turn.
+    AutoTurnBudget,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TopicStatus {
@@ -622,6 +632,8 @@ pub struct TopicShell {
     pub worker_runtime_ceiling: RuntimeMode,
     #[serde(default)]
     pub automation_paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_pause_reason: Option<AutomationPauseReason>,
     pub max_auto_turns_per_human_turn: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model_selection: Option<ModelSelection>,
@@ -1938,6 +1950,9 @@ pub struct PendingAttentionItem {
     /// Set only for `SummaryInterrupted`; `request_id` is then the task id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interrupted_summary: Option<InterruptedSummary>,
+    /// Set only for `AutomationPaused`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<AutomationPauseReason>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
