@@ -945,6 +945,22 @@ export interface PeerLinkRecord {
   lastError?: string | null;
 }
 
+export interface PeerClientPairingRequest {
+  scopes: AuthScope[];
+  maxRuntimeMode: RuntimeMode;
+  label?: string;
+}
+
+export interface PeerClientPairingGrant {
+  environmentId: EnvironmentId;
+  code: string;
+  expiresAt: IsoDateTime;
+  scopes: AuthScope[];
+  maxRuntimeMode: RuntimeMode;
+  serverPublicKey?: string;
+  baseUrl?: string;
+}
+
 export interface LinkOrigin {
   sourceEnvironmentId: EnvironmentId;
   linkId: PeerLinkId;
@@ -2576,6 +2592,7 @@ export interface ServerSettings {
   autoTitleEnabled: boolean;
   keepAwakeWhileAgentsWork: boolean;
   continueThreadsAfterServerUpdate: boolean;
+  allowPeerClientPairing: boolean;
   automaticGitFetchInterval: number;
   piBin: string | null;
   codexBin: string | null;

@@ -152,6 +152,7 @@ fn settings_store_crud_persists_settings_mcp_and_scheduled_tasks() {
         auto_title_enabled: false,
         keep_awake_while_agents_work: true,
         continue_threads_after_server_update: false,
+        allow_peer_client_pairing: false,
         automatic_git_fetch_interval: 0,
         pi_bin: Some("/opt/pi".to_owned()),
         codex_bin: Some("/opt/codex".to_owned()),

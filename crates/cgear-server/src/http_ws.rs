@@ -393,7 +393,7 @@ impl IntoResponse for ApiError {
 
 pub(crate) type ApiResult<T> = Result<Json<T>, ApiError>;
 
-fn authenticate_request(
+pub(crate) fn authenticate_request(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<AuthenticatedSession, ApiError> {
@@ -2678,6 +2678,11 @@ fn build_inner_router(state: AppState) -> Router {
             post(peer::post_peer_link_probe),
         )
         .route("/api/peer-links/{link_id}", delete(peer::delete_peer_link))
+        .route(
+            "/api/peer-links/{link_id}/client-pairing",
+            post(peer::post_peer_link_client_pairing),
+        )
+        .route("/api/peer/client-pairing", post(peer::post_peer_client_pairing))
         .route(
             "/api/threads/{thread_id}/handoff/preview",
             post(handoff::post_handoff_preview),

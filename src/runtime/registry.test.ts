@@ -799,6 +799,7 @@ test("registry exposes settings, MCP, scheduler, session, invite, and provider r
     autoTitleEnabled: false,
     keepAwakeWhileAgentsWork: true,
     continueThreadsAfterServerUpdate: true,
+    allowPeerClientPairing: true,
     automaticGitFetchInterval: 30_000,
     piBin: "/usr/bin/pi",
     codexBin: null,

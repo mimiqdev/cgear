@@ -81,6 +81,7 @@ import type {
   PairingExchangeResponse,
   PairPeerLinkRequest,
   PeerLinkId,
+  PeerClientPairingGrant,
   PeerLinkRecord,
   PeerLinkRemoveResult,
   ProjectId,
@@ -2772,6 +2773,23 @@ export async function probePeerLink(
     postJsonInit(token, {}),
   );
   return expectRecord<PeerLinkRecord>(payload, "peer link probe");
+}
+
+/** Asks the linking host for a one-time code that pairs this client with the linked host. */
+export async function requestPeerClientPairing(
+  baseUrl: string,
+  token: string,
+  linkId: PeerLinkId,
+): Promise<PeerClientPairingGrant> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, `/api/peer-links/${encodeURIComponent(linkId)}/client-pairing`),
+    postJsonInit(token, {}),
+  );
+  if (!isRecord(payload) || typeof payload.code !== "string" ||
+      typeof payload.environmentId !== "string" || typeof payload.baseUrl !== "string") {
+    throw new Error("Invalid client pairing response.");
+  }
+  return payload as unknown as PeerClientPairingGrant;
 }
 
 export async function revokePeerLink(

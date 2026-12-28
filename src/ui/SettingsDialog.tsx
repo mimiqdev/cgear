@@ -330,6 +330,7 @@ const DEFAULT_SETTINGS: ServerSettings = {
   autoTitleEnabled: true,
   keepAwakeWhileAgentsWork: true,
   continueThreadsAfterServerUpdate: true,
+  allowPeerClientPairing: true,
   automaticGitFetchInterval: 30_000,
   piBin: null,
   codexBin: null,
@@ -633,6 +634,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const continueThreadsAfterServerUpdate = signal<boolean>(
     DEFAULT_SETTINGS.continueThreadsAfterServerUpdate,
   );
+  const allowPeerClientPairing = signal<boolean>(DEFAULT_SETTINGS.allowPeerClientPairing);
   const autoCompactThresholdTokens = signal<number | null>(
     DEFAULT_SETTINGS.autoCompactThresholdTokens ?? null,
   );
@@ -748,6 +750,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
     autoTitleEnabled.set(loaded.autoTitleEnabled);
     keepAwakeWhileAgentsWork.set(loaded.keepAwakeWhileAgentsWork);
     continueThreadsAfterServerUpdate.set(loaded.continueThreadsAfterServerUpdate);
+    allowPeerClientPairing.set(loaded.allowPeerClientPairing);
     fetchMs.set(loaded.automaticGitFetchInterval);
     fetchDraft.set(loaded.automaticGitFetchInterval / 1000);
     autoCompactThresholdTokens.set(loaded.autoCompactThresholdTokens ?? null);
@@ -1367,6 +1370,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
           autoTitleEnabled: autoTitleEnabled(),
           keepAwakeWhileAgentsWork: keepAwakeWhileAgentsWork(),
           continueThreadsAfterServerUpdate: continueThreadsAfterServerUpdate(),
+          allowPeerClientPairing: allowPeerClientPairing(),
           automaticGitFetchInterval: fetchMs(),
           autoCompactThresholdTokens: autoCompactThresholdTokens(),
           autoCompactIdleMinutes: autoCompactIdleMinutes(),
@@ -3314,6 +3318,33 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         </If>
                       </SettingsGroup>
                     </TargetAnchor>
+
+                    <SettingsGroup
+                      label="Linked Hosts"
+                      description="How hosts that link to this server may help people connect to it."
+                    >
+                      <SettingsRow
+                        targetId="peer-client-pairing"
+                        scope="environment"
+                        showScopeBadge={scopedProject() !== null}
+                        mixed={hasMixedSettingKey(mixedSettingKeys(), "allowPeerClientPairing")}
+                        highlighted={highlightedTargetId() === "peer-client-pairing"}
+                        onTargetRef={registerTargetRef}
+                        title="Let Full-access links help clients connect"
+                        description="When someone views one of this server's threads through a host linked here with Full access, that host can get a one-time pairing code so their device connects here in one step. The device gets no more access than it has on the linked host. Turn off to require a code from this server."
+                        control={
+                          <SettingsSwitch
+                            checked={allowPeerClientPairing()}
+                            onChange={(checked) => {
+                              allowPeerClientPairing.set(checked);
+                              saveGeneralDefaults({ allowPeerClientPairing: checked });
+                            }}
+                            accessibilityLabel="Let Full-access links help clients connect"
+                            testID="settings-peer-client-pairing"
+                          />
+                        }
+                      />
+                    </SettingsGroup>
 
                     <TargetAnchor
                       id="authorized-sessions"

@@ -1268,6 +1268,7 @@ export class EnvironmentSupervisor {
         const { linkId, remoteThreadId } = details;
         const key = peerThreadKey(linkId, remoteThreadId);
         if (!this.peerThreadSubscriptions.has(key)) return;
+        this.store.setPeerThreadError(linkId, remoteThreadId, error);
         if (error.retryable && !shouldRefreshLinks && error.code !== "peer_link_revoked") {
           this.retryPeerStream(key);
         } else {

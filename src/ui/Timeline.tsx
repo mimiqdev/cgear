@@ -59,6 +59,7 @@ import type {
   RunId,
   RunRecord,
   DelegationContextRecord,
+  ThreadDetail,
   ThreadId,
   ToolCallStatus,
   TurnItem,
@@ -205,6 +206,8 @@ export interface TimelineProps {
   sendingStarterPrompt?: boolean;
   onboardingDismissed?: boolean;
   onSelectStarterPrompt?: (request: StarterPromptSendRequest) => void;
+  /** Shows this thread detail read-only, such as a linked host's thread relayed by a peer link. */
+  remoteDetail?: ThreadDetail | null;
 }
 
 type UserMessageItem = Extract<TurnItem, { type: "user_message" }>;
@@ -697,6 +700,12 @@ export function Timeline(props: TimelineProps) {
   };
 
   const store = computed(() => props.registry.activeStore());
+  // A remote thread read through a peer link has no environment to act on from here: files,
+  // attachments, forks and history pages stay on its execution host until the user connects.
+  const readOnly = () => props.remoteDetail !== undefined;
+  const actionEnvironmentId = computed(() =>
+    readOnly() ? null : props.registry.activeEnvironmentId(),
+  );
   const previewMedia = signal<MediaPreviewItem | null>(null);
   const quickPreviewFile = signal<FileQuickPreviewTarget | null>(null);
   const htmlPreview = signal<HtmlPreviewRequest | null>(null);
@@ -713,7 +722,7 @@ export function Timeline(props: TimelineProps) {
       return `data:${attachment.mimeType};base64,${attachment.dataBase64}`;
     }
     if (attachment.filePath !== undefined) return null;
-    const envId = props.registry.activeEnvironmentId();
+    const envId = actionEnvironmentId();
     if (envId === null) return null;
     return resolveAttachmentImageUrl(props.registry, envId, attachment.id, attachment.mimeType);
   };
@@ -721,7 +730,7 @@ export function Timeline(props: TimelineProps) {
   const openAttachmentPreview = (attachment: ChatAttachment, src?: string | null) => {
     const item = buildMediaPreviewItemFromAttachment(attachment, {
       registry: props.registry,
-      environmentId: props.registry.activeEnvironmentId(),
+      environmentId: actionEnvironmentId(),
       threadId: targetThreadId(),
     });
     if (src !== undefined && src !== null && src !== "") {
@@ -737,7 +746,7 @@ export function Timeline(props: TimelineProps) {
     resolveMarkdownImageTarget(target, {
       workspaceRoot: workspaceRoot(),
       resolveWorkspaceFileState: (relativePath) => {
-        const envId = props.registry.activeEnvironmentId();
+        const envId = actionEnvironmentId();
         const tid = targetThreadId();
         if (envId === null || tid === null) return { status: "unavailable", url: null };
         return resolveWorkspaceRawFileUrlState(props.registry, envId, tid, relativePath);
@@ -754,7 +763,7 @@ export function Timeline(props: TimelineProps) {
       src: image.url,
       downloadUrl: image.url,
       ...(image.path !== undefined ? { filePath: image.path } : {}),
-      environmentId: props.registry.activeEnvironmentId(),
+      environmentId: actionEnvironmentId(),
       threadId: targetThreadId(),
     });
   };
@@ -766,6 +775,7 @@ export function Timeline(props: TimelineProps) {
     JSON.stringify([props.registry.activeEnvironmentId(), targetThreadId()]),
   );
   const detail = computed(() => {
+    if (props.remoteDetail !== undefined) return props.remoteDetail;
     const id = targetThreadId();
     return id !== null ? (store()?.getThreadDetail(id) ?? null) : null;
   });
@@ -776,15 +786,15 @@ export function Timeline(props: TimelineProps) {
     if (id === null) return null;
     return store()?.threads().find((entry) => entry.id === id) ?? null;
   });
-  const limitRecovery = computed(() => thread()?.limitRecovery ?? null);
+  const limitRecovery = computed(() => (readOnly() ? null : (thread()?.limitRecovery ?? null)));
   const retryLimitRecoveryNow = async () => {
-    const envId = props.registry.activeEnvironmentId();
+    const envId = actionEnvironmentId();
     const tid = targetThreadId();
     if (envId === null || tid === null) return;
     await props.registry.retryUsageLimitRecoveryNow(envId, tid);
   };
   const cancelLimitRecovery = async () => {
-    const envId = props.registry.activeEnvironmentId();
+    const envId = actionEnvironmentId();
     const tid = targetThreadId();
     if (envId === null || tid === null) return;
     await props.registry.cancelUsageLimitRecovery(envId, tid);
@@ -806,7 +816,7 @@ export function Timeline(props: TimelineProps) {
     );
   });
   const defaultRepo = computed<string | null>(() => {
-    const envId = props.registry.activeEnvironmentId();
+    const envId = actionEnvironmentId();
     const tid = targetThreadId();
     if (envId === null || tid === null) return null;
     return props.registry.getThreadPullRequest(envId, tid)?.pullRequest?.repo ?? null;
@@ -834,7 +844,7 @@ export function Timeline(props: TimelineProps) {
         id: trimmed,
         name,
         filePath: trimmed,
-        environmentId: props.registry.activeEnvironmentId(),
+        environmentId: actionEnvironmentId(),
         threadId: targetThreadId(),
       });
       return;
@@ -850,7 +860,7 @@ export function Timeline(props: TimelineProps) {
     // Anti-hallucination cgear://thread/<id> deep links: only navigate if the thread exists
     // and is non-archived in the active environment store.
     if (parseCgearThreadLink(url) !== null) {
-      const envId = props.registry.activeEnvironmentId();
+      const envId = actionEnvironmentId();
       if (envId !== null) {
         const resolved = resolveCgearThreadLink(url, store()?.threads() ?? []);
         if (resolved !== null) {
@@ -896,7 +906,7 @@ export function Timeline(props: TimelineProps) {
     }
   };
   const readWorkspaceFile = (path: string): Promise<FileContent> => {
-    const envId = props.registry.activeEnvironmentId();
+    const envId = actionEnvironmentId();
     const tid = targetThreadId();
     if (envId === null || tid === null) {
       return Promise.reject(new Error("Workspace thread is unavailable."));
@@ -904,7 +914,7 @@ export function Timeline(props: TimelineProps) {
     return props.registry.readFile(envId, tid, path, undefined, {allowMissing: true});
   };
   const writeWorkspaceFile = (request: FileWriteRequest): Promise<FileWriteResult> => {
-    const envId = props.registry.activeEnvironmentId();
+    const envId = actionEnvironmentId();
     const tid = targetThreadId();
     if (envId === null || tid === null) {
       return Promise.reject(new Error("Workspace thread is unavailable."));
@@ -942,7 +952,8 @@ export function Timeline(props: TimelineProps) {
   };
 
   const loadedItems = computed(() => detail()?.items ?? []);
-  const hasEarlierItems = computed(() => detail()?.hasEarlierItems === true);
+  // Earlier pages load from the execution host, which a read-only remote view cannot reach.
+  const hasEarlierItems = computed(() => !readOnly() && detail()?.hasEarlierItems === true);
   const remainingEarlierCount = computed<number | null>(() => {
     const total = detail()?.totalItemCount;
     if (typeof total !== "number" || !Number.isFinite(total)) return null;
@@ -1330,7 +1341,7 @@ export function Timeline(props: TimelineProps) {
           startSource.element === endSource.element
         ) {
           const decoded = decodeAssistantCitationSourceTestId(startSource.testId);
-          const envId = props.registry.activeEnvironmentId();
+          const envId = actionEnvironmentId();
           const activeThread = targetThreadId();
           if (
             decoded !== null &&
@@ -1553,7 +1564,7 @@ export function Timeline(props: TimelineProps) {
     if (!hasNonEmptyBounds(event.pageBounds)) {
       return;
     }
-    const envId = props.registry.activeEnvironmentId();
+    const envId = actionEnvironmentId();
     const threadId = targetThreadId();
     if (envId === null || threadId === null) return;
     clearToolbarClearTimer();
@@ -1997,7 +2008,7 @@ export function Timeline(props: TimelineProps) {
 
   const loadEarlier = async (untilItemId?: string) => {
     if (loadingEarlier()) return;
-    const environmentId = props.registry.activeEnvironmentId();
+    const environmentId = actionEnvironmentId();
     const threadId = targetThreadId();
     if (environmentId === null || threadId === null) return;
     const currentList = items();
@@ -2018,7 +2029,7 @@ export function Timeline(props: TimelineProps) {
       await props.registry.loadEarlierThreadItems(environmentId, threadId, undefined, untilItemId);
     } catch (error) {
       if (
-        props.registry.activeEnvironmentId() === environmentId &&
+        actionEnvironmentId() === environmentId &&
         targetThreadId() === threadId
       ) {
         pendingPaginationAnchor = null;
@@ -2026,7 +2037,7 @@ export function Timeline(props: TimelineProps) {
       }
     } finally {
       if (
-        props.registry.activeEnvironmentId() === environmentId &&
+        actionEnvironmentId() === environmentId &&
         targetThreadId() === threadId
       ) {
         loadingEarlier.set(false);
@@ -2041,7 +2052,7 @@ export function Timeline(props: TimelineProps) {
     const list = items();
     const isLoading = loadingEarlier();
     // Navigation can arrive before the reset effect clears timers for the old thread.
-    if (readyContext() !== JSON.stringify([props.registry.activeEnvironmentId(), threadId])) return;
+    if (readyContext() !== JSON.stringify([actionEnvironmentId(), threadId])) return;
 
     if (reqId === null) {
       lastRequestedKey = null;
@@ -2235,7 +2246,7 @@ export function Timeline(props: TimelineProps) {
       props.onJumpToCitation(citation);
       return;
     }
-    const envId = props.registry.activeEnvironmentId();
+    const envId = actionEnvironmentId();
     const threadId = targetThreadId();
     if (envId === null || threadId === null) return;
     if (citation.environmentId !== envId || citation.threadId !== threadId) {
@@ -2263,13 +2274,13 @@ export function Timeline(props: TimelineProps) {
 
   effect(() => {
     const req = requestedCitation();
-    const envId = props.registry.activeEnvironmentId();
+    const envId = actionEnvironmentId();
     const threadId = targetThreadId();
     const currentDetail = detail();
     const list = items();
     const isLoading = loadingEarlier();
     // Navigation can arrive before the reset effect clears timers for the old thread.
-    if (readyContext() !== JSON.stringify([props.registry.activeEnvironmentId(), threadId])) return;
+    if (readyContext() !== JSON.stringify([actionEnvironmentId(), threadId])) return;
 
     if (req === null) {
       lastCitationKey = null;
@@ -2401,7 +2412,7 @@ export function Timeline(props: TimelineProps) {
 
   const forkFromRun = async (runId: RunId) => {
     if (forkingRunId() !== null) return;
-    const environmentId = props.registry.activeEnvironmentId();
+    const environmentId = actionEnvironmentId();
     const activeThread = thread();
     if (environmentId === null || activeThread === null) return;
     forkError.set(null);
@@ -2419,7 +2430,7 @@ export function Timeline(props: TimelineProps) {
   };
 
   const canForkItem = (item: TurnItem): boolean => {
-    if (item.runId === null) return false;
+    if (item.runId === null || readOnly()) return false;
     const run = runsById().get(item.runId);
     const isCompleted = run === undefined || run.status === "completed";
     if (!isCompleted) return false;
@@ -2628,7 +2639,7 @@ export function Timeline(props: TimelineProps) {
             if (props.embedded === true || props.onSelectStarterPrompt === undefined) {
               return null;
             }
-            const activeEnvId = props.registry.activeEnvironmentId();
+            const activeEnvId = actionEnvironmentId();
             const currentThread = thread();
             if (activeEnvId === null || currentThread === null) return null;
             // Read reactive draftRevision so typing or restored drafts (including whitespace)
@@ -2719,7 +2730,7 @@ export function Timeline(props: TimelineProps) {
                       <WorkGroupView
                         root={workspaceRoot}
                         defaultRepo={defaultRepo}
-                        environmentId={computed(() => props.registry.activeEnvironmentId())}
+                        environmentId={computed(() => actionEnvironmentId())}
                         registry={props.registry}
                         group={group}
                         expanded={computed(() => expandedWorkGroups()[group().key] === true)}
@@ -2819,7 +2830,7 @@ export function Timeline(props: TimelineProps) {
                         <NonWorkTimelineItem
                           registry={props.registry}
                           item={item}
-                          environmentId={computed(() => props.registry.activeEnvironmentId())}
+                          environmentId={computed(() => actionEnvironmentId())}
                           threadId={targetThreadId}
                           threadInteractionMode={computed(() => thread()?.interactionMode ?? null)}
                           workspaceRoot={workspaceRoot}
