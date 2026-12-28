@@ -11,7 +11,6 @@ import {
   isHighAttentionKind,
   remoteAttentionBlocker,
   resummarizeAction,
-  type AttentionKey,
   type ScopedAttentionItem,
 } from "./needsYouLogic";
 
@@ -19,7 +18,7 @@ export interface NeedsYouPageProps {
   registry: ClientRegistry;
   topicFilter?: { environmentId: EnvironmentId; topicId: TopicId; title?: string } | null;
   onClearTopicFilter?: () => void;
-  onOpenAttentionItem: (entry: ScopedAttentionItem, anchorKey: AttentionKey) => void;
+  onOpenAttentionItem: (entry: ScopedAttentionItem) => void;
   onBackToChat: () => void;
   titleBarLeftInset?: number;
   titleBarRightInset?: number;
@@ -162,7 +161,7 @@ export function NeedsYouPage(props: NeedsYouPageProps) {
                   role="button"
                   focusable
                   testID={`needs-you-open-${entry().item.requestId}`}
-                  onPress={() => props.onOpenAttentionItem(entry(), entry().key)}
+                  onPress={() => props.onOpenAttentionItem(entry())}
                   class="flex-1 min-w-0 flex-col gap-1.5"
                 >
                   <View class="flex-row items-center gap-1.5 min-w-0">

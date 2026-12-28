@@ -86,9 +86,12 @@ import { PullRequestsPage } from "./PullRequestsPage";
 import { NeedsYouPage } from "./NeedsYouPage";
 import { AllTopicsPage } from "./AllTopicsPage";
 import {
-  reconcileAttentionFocus,
+  anchorAttention,
+  followAttention,
+  IDLE_ATTENTION_FOCUS,
   remoteAttentionBlocker,
-  type AttentionKey,
+  type AttentionFocusState,
+  type AttentionView,
   type ScopedAttentionItem,
 } from "./needsYouLogic";
 import { TopicOverviewPage } from "./TopicOverviewPage";
@@ -291,19 +294,18 @@ export function Workspace(props: WorkspaceProps) {
       },
     });
   };
-  const anchoredAttentionKey = signal<AttentionKey | null>(null);
+  const attentionFocus = signal<AttentionFocusState>(IDLE_ATTENTION_FOCUS);
   const needsYouTopicFilter = signal<{
     environmentId: EnvironmentId;
     topicId: TopicId;
     title?: string;
   } | null>(null);
 
-  function openAttentionItemInChat(entry: ScopedAttentionItem, anchorKey: AttentionKey): void {
+  function openAttentionItemInChat(entry: ScopedAttentionItem): void {
     const targetEnvId = entry.item.targetEnvironmentId ?? entry.environmentId;
     const store = registry.getStore(targetEnvId);
     const blocker = remoteAttentionBlocker(entry, store);
     if (blocker) {
-      anchoredAttentionKey.set(null);
       if (activeMainPage() !== "needs-you") {
         needsYouTopicFilter.set(null);
       }
@@ -317,73 +319,51 @@ export function Workspace(props: WorkspaceProps) {
       (entry.item.topicId !== undefined
         ? store?.topics().find((t) => t.id === entry.item.topicId)?.scratchProjectId
         : undefined);
-    anchoredAttentionKey.set(anchorKey);
     if (projectId !== undefined) {
       registry.selectEnvironmentProjectThread(targetEnvId, projectId, entry.item.threadId);
     } else if (registry.activeEnvironmentId() === targetEnvId) {
       registry.selectThread(entry.item.threadId);
     }
+    // Anchor after selecting, so the previous view cannot overwrite the user's choice.
+    const view = untracked(attentionView);
+    const chosen = anchorAttention(entry);
+    attentionFocus.set(
+      view?.threadId === entry.item.threadId ? followAttention(chosen, view) : chosen,
+    );
     topicViewMode.set("chat");
     activeMainPage.set("chat");
   }
 
-  // Re-align or clear anchoredAttentionKey when the user manually switches to another thread
-  // so ApprovalBar never stays stuck on an item belonging to a previously viewed Worker.
-  effect(() => {
+  const attentionView = computed<AttentionView | null>(() => {
     const ctx = activeTopicCtx();
-    const anchor = untracked(anchoredAttentionKey);
-    if (ctx === null) {
-      if (anchor !== null) anchoredAttentionKey.set(null);
-      return;
-    }
-    const topicItems = registry.getTopicPendingAttention(ctx.environmentId, ctx.topic.id);
-    if (anchor === null) {
-      if (ctx.isViewingWorker) {
-        const sameThreadItem = topicItems.find(
-          (entry) => entry.item.threadId === ctx.activeThread.id,
-        );
-        if (sameThreadItem !== undefined) {
-          anchoredAttentionKey.set(sameThreadItem.key);
-        }
-      }
-      return;
-    }
-    const currentAnchored = topicItems.find((entry) => entry.key === anchor);
-    if (currentAnchored !== undefined && currentAnchored.item.threadId !== ctx.activeThread.id) {
-      const sameThreadItem = topicItems.find(
-        (entry) => entry.item.threadId === ctx.activeThread.id,
-      );
-      anchoredAttentionKey.set(sameThreadItem?.key ?? null);
-    }
+    if (ctx === null) return null;
+    const store = registry.getStore(ctx.environmentId);
+    return {
+      environmentId: ctx.environmentId,
+      topicId: ctx.topic.id,
+      threadId: ctx.activeThread.id,
+      isViewingWorker: ctx.isViewingWorker,
+      live: store?.connectionState() === "connected" && store.shellHydrated(),
+      items: registry.getTopicPendingAttention(ctx.environmentId, ctx.topic.id),
+    };
   });
-
-  // Identity-anchored focus reconciliation + auto-return to Lead (with draft restoration)
-  // when a Topic's pending attention drains to 0 while viewing a Worker for attention.
+  // Attention changes only update what ApprovalBar presents; they never navigate.
   effect(() => {
-    const ctx = activeTopicCtx();
-    const anchor = anchoredAttentionKey();
-    if (ctx === null || anchor === null) return;
-    const topicItems = registry.getTopicPendingAttention(ctx.environmentId, ctx.topic.id);
-    const resolution = reconcileAttentionFocus(topicItems, anchor);
-    if (resolution.shouldReturnToLead) {
-      anchoredAttentionKey.set(null);
-      if (ctx.isViewingWorker) {
-        registry.selectEnvironmentProjectThread(
-          ctx.environmentId,
-          ctx.topic.scratchProjectId,
-          ctx.topic.leadThreadId,
-        );
-      }
-      return;
-    }
-    if (resolution.focused !== null && resolution.focusedKey !== null && resolution.focusedKey !== anchor) {
-      if (ctx.isViewingWorker && resolution.focused.item.threadId !== ctx.activeThread.id) {
-        openAttentionItemInChat(resolution.focused, resolution.focusedKey);
-      } else {
-        anchoredAttentionKey.set(resolution.focusedKey);
-      }
-    }
+    const view = attentionView();
+    const current = untracked(attentionFocus);
+    const next = followAttention(current, view);
+    if (next !== current) attentionFocus.set(next);
   });
+  function returnToTopicLead(): void {
+    const ctx = registry.getActiveTopicContext();
+    if (ctx === null) return;
+    registry.selectEnvironmentProjectThread(
+      ctx.environmentId,
+      ctx.topic.scratchProjectId,
+      ctx.topic.leadThreadId,
+    );
+    topicViewMode.set("chat");
+  }
   let pendingTopicViewTarget: {
     environmentId: EnvironmentId;
     threadId: ThreadId;
@@ -2403,8 +2383,13 @@ export function Workspace(props: WorkspaceProps) {
                   </If>
                   <ApprovalBar
                     registry={registry}
-                    anchoredAttentionKey={anchoredAttentionKey}
-                    onSelectAttentionItem={(entry) => openAttentionItemInChat(entry, entry.key)}
+                    attentionFocus={attentionFocus}
+                    attentionView={attentionView}
+                    onSelectAttentionItem={openAttentionItemInChat}
+                    onReturnToLead={returnToTopicLead}
+                    onDismissAttentionNotice={() =>
+                      attentionFocus.update((state) => ({ ...state, anchor: null }))
+                    }
                   />
                   <ChatComposer
                     registry={registry}
