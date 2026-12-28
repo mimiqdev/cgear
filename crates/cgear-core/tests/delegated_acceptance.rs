@@ -135,6 +135,7 @@ impl Fixture {
                 context_policy,
                 acceptance: acceptance.map(Box::new),
                 reviews_task_id,
+                preset: None,
             })
             .await
             .expect("dispatch delegate");

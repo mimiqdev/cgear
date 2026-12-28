@@ -27,6 +27,10 @@ A peer link can report a pending request even if this client has no direct conne
 
 If a Lead turn that was summarizing a Worker result fails, is stopped or is cancelled, **Needs You** keeps a **Summary interrupted** item for that result. Chatting about something else does not clear it. **Re-summarize** (also in the composer’s attention bar) asks the Lead to report the saved result without running the Worker again. Only the results included in a successful re-summarize are cleared. A re-summarize turn is never retried or continued automatically (usage limit, restart or goal); request it again. While queued it can only be started or removed.
 
+### Worker presets
+
+Save reusable Worker roles in **Settings → Worker Presets**, for example a test runner or a read-only reviewer. A preset can set the responsibility text, model and thinking level, a permission cap, plan mode, workspace isolation and blind review. Ask the Lead to use a preset by name. The Lead lists presets in `orchestrator_capabilities` and passes `presetId` to `delegate_task`. Fields the Lead sets explicitly override the preset for that delegation only. The permission cap only lowers the runtime mode, and a blind preset always stays blind. The repository still comes from the current Topic. If the preset's model is no longer available, delegation fails instead of switching models. Each Worker keeps the preset name, revision and overrides it started with, shown in the Subagents panel. Editing or deleting a preset affects only future Workers. Presets apply to new Workers on this machine. They cannot reuse a Worker thread or target a linked host yet. Managing presets requires `access:write`.
+
 ### Session permissions
 
 The client reads session scopes on pairing and refreshes them with each WebSocket ticket. MCP configuration changes require `access:write`, independently of the runtime mode. Deploy the current server and Web package together.

@@ -240,6 +240,7 @@ async fn cross_project_delegation_resolves_bound_user_project_and_rejects_ambigu
             target_project_id: None,
             target_thread_id: None,
             context_policy: None,
+            preset: None,
             acceptance: None,
             reviews_task_id: None,
         })
@@ -268,6 +269,7 @@ async fn cross_project_delegation_resolves_bound_user_project_and_rejects_ambigu
             target_project_id: Some(proj_unbound),
             target_thread_id: None,
             context_policy: None,
+            preset: None,
             acceptance: None,
             reviews_task_id: None,
         })
@@ -296,6 +298,7 @@ async fn cross_project_delegation_resolves_bound_user_project_and_rejects_ambigu
             target_project_id: Some(scratch_pid),
             target_thread_id: None,
             context_policy: None,
+            preset: None,
             acceptance: None,
             reviews_task_id: None,
         })
@@ -325,6 +328,7 @@ async fn cross_project_delegation_resolves_bound_user_project_and_rejects_ambigu
             target_project_id: Some(proj_b.clone()),
             target_thread_id: None,
             context_policy: None,
+            preset: None,
             acceptance: None,
             reviews_task_id: None,
         })
@@ -472,6 +476,7 @@ async fn delegation_grant_prevents_escalation_on_auto_wake_steer_and_revocation(
             target_project_id: None,
             target_thread_id: None,
             context_policy: None,
+            preset: None,
             acceptance: None,
             reviews_task_id: None,
         })
@@ -525,6 +530,7 @@ async fn delegation_grant_prevents_escalation_on_auto_wake_steer_and_revocation(
                 target_project_id: None,
                 target_thread_id: None,
             context_policy: None,
+            preset: None,
             acceptance: None,
             reviews_task_id: None,
             },
@@ -589,6 +595,7 @@ async fn delegation_grant_prevents_escalation_on_auto_wake_steer_and_revocation(
             target_project_id: None,
             target_thread_id: None,
             context_policy: None,
+            preset: None,
             acceptance: None,
             reviews_task_id: None,
         })
@@ -646,6 +653,7 @@ async fn idle_worker_followup_enforces_single_active_task_and_produces_new_retur
             target_project_id: None,
             target_thread_id: None,
             context_policy: None,
+            preset: None,
             acceptance: None,
             reviews_task_id: None,
         })
@@ -676,6 +684,7 @@ async fn idle_worker_followup_enforces_single_active_task_and_produces_new_retur
             target_project_id: None,
             target_thread_id: Some(worker_tid.clone()),
             context_policy: None,
+            preset: None,
             acceptance: None,
             reviews_task_id: None,
         })
@@ -718,6 +727,7 @@ async fn idle_worker_followup_enforces_single_active_task_and_produces_new_retur
             target_project_id: None,
             target_thread_id: Some(worker_tid.clone()),
             context_policy: None,
+            preset: None,
             acceptance: None,
             reviews_task_id: None,
         })
@@ -785,6 +795,7 @@ async fn high_risk_approval_guard_blocks_agent_accept_skips_lead_wake_and_redact
             target_project_id: None,
             target_thread_id: None,
             context_policy: None,
+            preset: None,
             acceptance: None,
             reviews_task_id: None,
         })

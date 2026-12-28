@@ -58,6 +58,8 @@ import type {
   IsoDateTime,
   LinkPullRequestRequest,
   McpServerConfig,
+  WorkerPreset,
+  WorkerPresetInput,
   McpServerProbeResult,
   ModelSelection,
   OrchestrationCommand,
@@ -179,6 +181,10 @@ import {
   createTerminal as createTerminalHttp,
   createThreadPullRequest as createThreadPullRequestHttp,
   deleteMcpServer as deleteMcpServerHttp,
+  createWorkerPreset as createWorkerPresetHttp,
+  deleteWorkerPreset as deleteWorkerPresetHttp,
+  fetchWorkerPresets as fetchWorkerPresetsHttp,
+  updateWorkerPreset as updateWorkerPresetHttp,
   probeMcpServer as probeMcpServerHttp,
   deleteScheduledTask as deleteScheduledTaskHttp,
   clearTerminalHistory as clearTerminalHistoryHttp,
@@ -3689,6 +3695,49 @@ export class ClientRegistry {
       buildHttpBaseUrl(targetOf(connection.saved)),
       connection.saved.token,
       settings,
+    );
+  }
+
+  async listWorkerPresets(environmentId: EnvironmentId): Promise<WorkerPreset[]> {
+    const connection = this.requireConnection(environmentId);
+    return fetchWorkerPresetsHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+    );
+  }
+
+  async createWorkerPreset(
+    environmentId: EnvironmentId,
+    body: WorkerPresetInput,
+  ): Promise<WorkerPreset> {
+    const connection = this.requireConnection(environmentId);
+    return createWorkerPresetHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      body,
+    );
+  }
+
+  async updateWorkerPreset(
+    environmentId: EnvironmentId,
+    id: string,
+    body: WorkerPresetInput,
+  ): Promise<WorkerPreset> {
+    const connection = this.requireConnection(environmentId);
+    return updateWorkerPresetHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      id,
+      body,
+    );
+  }
+
+  async deleteWorkerPreset(environmentId: EnvironmentId, id: string): Promise<void> {
+    const connection = this.requireConnection(environmentId);
+    await deleteWorkerPresetHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      id,
     );
   }
 

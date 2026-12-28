@@ -232,6 +232,7 @@ CREATE TABLE IF NOT EXISTS delegated_tasks (
     wake_policy TEXT NOT NULL DEFAULT 'on_complete',
     observed_by_parent_run_id TEXT,
     notification_disposed_at TEXT,
+    preset_json TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     completed_at TEXT
@@ -658,6 +659,14 @@ CREATE INDEX IF NOT EXISTS idx_remote_delegations_target
 CREATE TABLE IF NOT EXISTS server_settings (
     key TEXT PRIMARY KEY,
     value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS worker_presets (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    preset_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 

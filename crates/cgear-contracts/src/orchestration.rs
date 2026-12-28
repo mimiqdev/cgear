@@ -1166,6 +1166,21 @@ pub enum CompletionDelivery {
     Disposed,
 }
 
+/// The Worker preset as it was applied to one delegation. Kept on the task so later preset
+/// edits or deletion never change history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegatedTaskPreset {
+    pub preset_id: String,
+    pub name: String,
+    pub revision: u32,
+    #[serde(default)]
+    pub responsibility: String,
+    /// `delegate_task` fields this call set explicitly instead of taking them from the preset.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overrides: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DelegatedTaskRecord {
@@ -1196,6 +1211,8 @@ pub struct DelegatedTaskRecord {
     pub observed_by_parent_run_id: Option<RunId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notification_disposed_at: Option<IsoDateTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<Box<DelegatedTaskPreset>>,
     /// Present only when the delegation declared an acceptance policy. Boxed so
     /// records without one stay small on the stack.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1610,6 +1627,8 @@ pub enum OrchestrationCommand {
         target_thread_id: Option<ThreadId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context_policy: Option<ThreadContextPolicy>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preset: Option<Box<DelegatedTaskPreset>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         acceptance: Option<Box<DelegatedAcceptancePolicy>>,
         /// Makes this blind task the reviewer of another task's current result.

@@ -2940,6 +2940,7 @@ impl Orchestrator {
             target_project_id: None,
             target_thread_id: None,
             context_policy: None,
+            preset: None,
             acceptance: None,
             reviews_task_id: None,
         };
@@ -10962,6 +10963,7 @@ fn build_command(
             target_project_id,
             target_thread_id,
             context_policy,
+            preset,
             acceptance,
             reviews_task_id,
         } => {
@@ -11319,6 +11321,7 @@ fn build_command(
                     created_at: now.clone(),
                     updated_at: now,
                     completed_at: None,
+                    preset,
                 };
                 return Ok(CommandDecision::Commit(CommandCommit {
                     command_id,
@@ -11575,6 +11578,7 @@ fn build_command(
                 created_at: now.clone(),
                 updated_at: now,
                 completed_at: None,
+                preset,
             };
 
             // Ordering matters for FK constraints: child_thread -> child_run -> turn_item -> delegated_task.

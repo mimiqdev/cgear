@@ -251,6 +251,7 @@ mod tests {
             created_at: IsoDateTime::now(),
             updated_at: IsoDateTime::now(),
             completed_at: Some(IsoDateTime::now()),
+            preset: None,
         }
     }
 

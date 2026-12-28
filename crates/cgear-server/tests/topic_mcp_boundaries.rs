@@ -217,6 +217,7 @@ async fn topic_mcp_bidirectional_boundaries_worker_restrictions_and_inline_secre
             target_project_id: None,
             target_thread_id: None,
             context_policy: None,
+            preset: None,
             acceptance: None,
             reviews_task_id: None,
         })
@@ -673,6 +674,7 @@ async fn blind_context_policy_worker_enforces_default_deny_mcp_allowlist_and_blo
             target_project_id: Some(ProjectId::new("proj_blind")),
             target_thread_id: None,
             context_policy: None,
+            preset: None,
             acceptance: None,
             reviews_task_id: None,
         })
@@ -700,6 +702,7 @@ async fn blind_context_policy_worker_enforces_default_deny_mcp_allowlist_and_blo
             target_project_id: Some(ProjectId::new("proj_blind")),
             target_thread_id: Some(normal_tid.clone()),
             context_policy: Some(cgear_contracts::ThreadContextPolicy::Blind),
+            preset: None,
             acceptance: None,
             reviews_task_id: None,
         })
@@ -730,6 +733,7 @@ async fn blind_context_policy_worker_enforces_default_deny_mcp_allowlist_and_blo
             target_project_id: Some(ProjectId::new("proj_blind")),
             target_thread_id: None,
             context_policy: Some(cgear_contracts::ThreadContextPolicy::Blind),
+            preset: None,
             acceptance: None,
             reviews_task_id: None,
         })
@@ -770,6 +774,7 @@ async fn blind_context_policy_worker_enforces_default_deny_mcp_allowlist_and_blo
             target_project_id: Some(ProjectId::new("proj_blind")),
             target_thread_id: Some(blind_tid.clone()),
             context_policy: None,
+            preset: None,
             acceptance: None,
             reviews_task_id: None,
         })
@@ -1014,6 +1019,7 @@ async fn blind_context_policy_worker_enforces_default_deny_mcp_allowlist_and_blo
             target_project_id: Some(ProjectId::new("proj_blind")),
             target_thread_id: None,
             context_policy: None,
+            preset: None,
             acceptance: None,
             reviews_task_id: None,
         })
@@ -1040,6 +1046,7 @@ async fn blind_context_policy_worker_enforces_default_deny_mcp_allowlist_and_blo
             target_project_id: Some(ProjectId::new("proj_blind")),
             target_thread_id: None,
             context_policy: Some(cgear_contracts::ThreadContextPolicy::Blind),
+            preset: None,
             acceptance: None,
             reviews_task_id: None,
         })

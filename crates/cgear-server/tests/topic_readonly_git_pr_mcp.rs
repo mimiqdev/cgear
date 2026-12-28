@@ -360,6 +360,7 @@ async fn topic_lead_readonly_git_pr_issue_mcp_enforces_boundaries_and_truncation
             target_project_id: Some(bound_proj.clone()),
             target_thread_id: None,
             context_policy: None,
+            preset: None,
             acceptance: None,
             reviews_task_id: None,
         })
@@ -410,6 +411,7 @@ async fn topic_lead_readonly_git_pr_issue_mcp_enforces_boundaries_and_truncation
             target_project_id: Some(bound_proj.clone()),
             target_thread_id: None,
             context_policy: Some(ThreadContextPolicy::Blind),
+            preset: None,
             acceptance: None,
             reviews_task_id: None,
         })
@@ -835,6 +837,7 @@ async fn topic_lead_readonly_git_pr_issue_mcp_enforces_boundaries_and_truncation
             target_project_id: Some(bound_proj.clone()),
             target_thread_id: None,
             context_policy: None,
+            preset: None,
             acceptance: None,
             reviews_task_id: None,
         })
@@ -927,6 +930,7 @@ async fn topic_lead_readonly_git_pr_issue_mcp_enforces_boundaries_and_truncation
             target_project_id: Some(bound_proj.clone()),
             target_thread_id: None,
             context_policy: None,
+            preset: None,
             acceptance: None,
             reviews_task_id: None,
         })

@@ -17,6 +17,7 @@ import type { EnvironmentStore } from "../runtime";
 import {
   findModelInfoForSelection,
   isQuestionRequest,
+  runtimeModeLabel,
   thinkingLabel,
   type Tone,
 } from "./logic";
@@ -24,6 +25,7 @@ import {
   PRIMARY_EFFORT_OPTION_IDS,
   resolveModelOptionsState,
 } from "./modelPickerOptions";
+import { delegatedPresetLabel } from "./workerPresetsLogic";
 
 export type SubagentDisplayStatus =
   | "running"
@@ -64,6 +66,8 @@ export interface SubagentListEntry {
   readonly modelLabel?: string;
   readonly effortLabel?: string | null;
   readonly providerLabel?: string | null;
+  /** Worker preset and runtime mode the delegation ran with, e.g. "Linux tester r3 · Auto". */
+  readonly presetLabel?: string;
   readonly summary?: string;
   readonly status: SubagentDisplayStatus;
   readonly progressLabel: string;
@@ -607,6 +611,11 @@ export function summarizeSubagents(
         ...(modelMeta !== null ? { modelLabel: modelMeta.modelLabel } : {}),
         ...(modelMeta !== null ? { effortLabel: modelMeta.effortLabel } : {}),
         ...(modelMeta !== null ? { providerLabel: modelMeta.providerLabel } : {}),
+        ...(task?.preset !== undefined
+          ? {
+              presetLabel: `${delegatedPresetLabel(task.preset)} · ${runtimeModeLabel(task.runtimeMode)}`,
+            }
+          : {}),
         ...(task?.summary !== undefined
           ? { summary: task.summary }
           : thread?.latestMessagePreview !== null &&

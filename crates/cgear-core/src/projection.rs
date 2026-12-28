@@ -2295,7 +2295,7 @@ impl ProjectionStore {
                     title, role, model_selection_json, runtime_mode, interaction_mode,
                     work_state, status, summary, has_pending_question, has_pending_approval,
                     client_request_id, wake_policy, observed_by_parent_run_id,
-                    created_at, updated_at, completed_at, notification_disposed_at,
+                    created_at, updated_at, completed_at, notification_disposed_at, preset_json,
                     (SELECT delivery_json FROM delegated_completion_delivery d
                      WHERE d.task_id = delegated_tasks.task_id),
                     (SELECT acceptance_json FROM delegated_task_acceptance a
@@ -2322,7 +2322,7 @@ impl ProjectionStore {
                     title, role, model_selection_json, runtime_mode, interaction_mode,
                     work_state, status, summary, has_pending_question, has_pending_approval,
                     client_request_id, wake_policy, observed_by_parent_run_id,
-                    created_at, updated_at, completed_at, notification_disposed_at,
+                    created_at, updated_at, completed_at, notification_disposed_at, preset_json,
                     (SELECT delivery_json FROM delegated_completion_delivery d
                      WHERE d.task_id = delegated_tasks.task_id),
                     (SELECT acceptance_json FROM delegated_task_acceptance a
@@ -2362,7 +2362,7 @@ impl ProjectionStore {
                     title, role, model_selection_json, runtime_mode, interaction_mode,
                     work_state, status, summary, has_pending_question, has_pending_approval,
                     client_request_id, wake_policy, observed_by_parent_run_id,
-                    created_at, updated_at, completed_at, notification_disposed_at,
+                    created_at, updated_at, completed_at, notification_disposed_at, preset_json,
                     (SELECT delivery_json FROM delegated_completion_delivery d
                      WHERE d.task_id = delegated_tasks.task_id),
                     (SELECT acceptance_json FROM delegated_task_acceptance a
@@ -2386,7 +2386,7 @@ impl ProjectionStore {
                     title, role, model_selection_json, runtime_mode, interaction_mode,
                     work_state, status, summary, has_pending_question, has_pending_approval,
                     client_request_id, wake_policy, observed_by_parent_run_id,
-                    created_at, updated_at, completed_at, notification_disposed_at,
+                    created_at, updated_at, completed_at, notification_disposed_at, preset_json,
                     (SELECT delivery_json FROM delegated_completion_delivery d
                      WHERE d.task_id = delegated_tasks.task_id),
                     (SELECT acceptance_json FROM delegated_task_acceptance a
@@ -2426,7 +2426,7 @@ impl ProjectionStore {
                     title, role, model_selection_json, runtime_mode, interaction_mode,
                     work_state, status, summary, has_pending_question, has_pending_approval,
                     client_request_id, wake_policy, observed_by_parent_run_id,
-                    created_at, updated_at, completed_at, notification_disposed_at,
+                    created_at, updated_at, completed_at, notification_disposed_at, preset_json,
                     (SELECT delivery_json FROM delegated_completion_delivery d
                      WHERE d.task_id = delegated_tasks.task_id),
                     (SELECT acceptance_json FROM delegated_task_acceptance a
@@ -2451,7 +2451,7 @@ impl ProjectionStore {
                     title, role, model_selection_json, runtime_mode, interaction_mode,
                     work_state, status, summary, has_pending_question, has_pending_approval,
                     client_request_id, wake_policy, observed_by_parent_run_id,
-                    created_at, updated_at, completed_at, notification_disposed_at,
+                    created_at, updated_at, completed_at, notification_disposed_at, preset_json,
                     (SELECT delivery_json FROM delegated_completion_delivery d
                      WHERE d.task_id = delegated_tasks.task_id),
                     (SELECT acceptance_json FROM delegated_task_acceptance a
@@ -2476,6 +2476,7 @@ impl ProjectionStore {
         let work_state = enum_to_str(&task.work_state)?;
         let status = enum_to_str(&task.status)?;
         let wake_policy = enum_to_str(&task.wake_policy)?;
+        let preset_json = task.preset.as_ref().map(serde_json::to_string).transpose()?;
         let previous_delivery = tx
             .query_row(
                 "SELECT delivery_json FROM delegated_completion_delivery WHERE task_id = ?1",
@@ -2492,8 +2493,8 @@ impl ProjectionStore {
                 title, role, model_selection_json, runtime_mode, interaction_mode,
                 work_state, status, summary, has_pending_question, has_pending_approval,
                 client_request_id, wake_policy, observed_by_parent_run_id,
-                created_at, updated_at, completed_at, notification_disposed_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+                created_at, updated_at, completed_at, notification_disposed_at, preset_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
              ON CONFLICT(task_id) DO UPDATE SET
                 child_run_id = excluded.child_run_id,
                 work_state = excluded.work_state,
@@ -2529,6 +2530,7 @@ impl ProjectionStore {
                 task.updated_at.as_str(),
                 task.completed_at.as_ref().map(IsoDateTime::as_str),
                 task.notification_disposed_at.as_ref().map(IsoDateTime::as_str),
+                preset_json,
             ],
         )?;
         if let Some(delivery) = &task.completion_delivery {
@@ -4994,7 +4996,7 @@ fn map_delegated_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Delegated
     let notification_disposed_at: Option<String> = row.get(21)?;
 
     Ok(DelegatedTaskRecord {
-        completion_delivery: row.get::<_, Option<String>>(22)?.as_deref()
+        completion_delivery: row.get::<_, Option<String>>(23)?.as_deref()
             .map(serde_json::from_str).transpose().map_err(|e| from_sql_err(e.into()))?,
         task_id: DelegatedTaskId::new(row.get::<_, String>(0)?),
         parent_thread_id: ThreadId::new(row.get::<_, String>(1)?),
@@ -5015,13 +5017,16 @@ fn map_delegated_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Delegated
         wake_policy,
         observed_by_parent_run_id: observed_by_parent_run_id.map(RunId::new),
         notification_disposed_at: notification_disposed_at.map(IsoDateTime::new),
-        acceptance: row.get::<_, Option<String>>(23)?.as_deref()
+        acceptance: row.get::<_, Option<String>>(24)?.as_deref()
             .map(serde_json::from_str).transpose().map_err(|e| from_sql_err(e.into()))?,
-        review_target: row.get::<_, Option<String>>(24)?.as_deref()
+        review_target: row.get::<_, Option<String>>(25)?.as_deref()
             .map(serde_json::from_str).transpose().map_err(|e| from_sql_err(e.into()))?,
         created_at: IsoDateTime::new(row.get::<_, String>(18)?),
         updated_at: IsoDateTime::new(row.get::<_, String>(19)?),
         completed_at: completed_at.map(IsoDateTime::new),
+        preset: row.get::<_, Option<String>>(22)?.as_deref()
+            .map(serde_json::from_str::<Box<cgear_contracts::DelegatedTaskPreset>>).transpose()
+            .map_err(|e| from_sql_err(e.into()))?,
     })
 }
 

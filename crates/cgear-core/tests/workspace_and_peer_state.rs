@@ -447,6 +447,7 @@ async fn worktree_thread_binds_workspace_and_passes_root_path_to_provider() {
             target_project_id: None,
             target_thread_id: None,
             context_policy: None,
+            preset: None,
             acceptance: None,
             reviews_task_id: None,
         })
@@ -884,6 +885,7 @@ async fn fenced_link_origin_blocks_projects_and_cross_origin_and_stamps_children
                 target_project_id: None,
                 target_thread_id: None,
             context_policy: None,
+            preset: None,
             acceptance: None,
             reviews_task_id: None,
             },

@@ -185,6 +185,7 @@ async fn acceptance_is_recorded_only_by_the_policy_acceptor() {
                 context_policy: None,
                 acceptance: Some(Box::new(DelegatedAcceptancePolicy { acceptor, ..Default::default() })),
                 reviews_task_id: None,
+                preset: None,
             })
             .await
             .expect("delegate");

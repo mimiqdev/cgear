@@ -85,6 +85,7 @@ import { ScheduledTasksSettingsPanel } from "./ScheduledTasksSettingsPanel";
 import { createScheduledTasksSettings } from "./scheduledTasksSettings";
 import { ProjectProfilePanel } from "./ProjectProfilePanel";
 import { SecretsSettingsPanel } from "./SecretsSettingsPanel";
+import { WorkerPresetsPanel } from "./WorkerPresetsPanel";
 import { StorageSettingsPanel } from "./StorageSettingsPanel";
 import { UsagePanel } from "./UsagePanel";
 import { UiIcon } from "./icons";
@@ -157,6 +158,7 @@ const VALID_SECTIONS: readonly SettingsSection[] = [
   "providers",
   "mcp",
   "secrets",
+  "workers",
   "environments",
   "scheduler",
   "storage",
@@ -217,6 +219,12 @@ const SECTION_NAV: readonly SectionNavItem[] = [
     icon: "keyRound",
   },
   {
+    id: "workers",
+    label: SETTINGS_SECTION_LABELS.workers,
+    description: "Reusable Worker roles",
+    icon: "bot",
+  },
+  {
     id: "environments",
     label: SETTINGS_SECTION_LABELS.environments,
     description: "Invites & sessions",
@@ -258,7 +266,7 @@ const NAV_GROUPS: readonly SectionNavGroup[] = [
   {
     id: "agents",
     heading: "Agents",
-    items: ["providers", "mcp", "secrets", "scheduler"],
+    items: ["providers", "mcp", "secrets", "workers", "scheduler"],
   },
   {
     id: "code",
@@ -368,6 +376,8 @@ function shadcnNavIcon(id: SettingsSection): ShadcnIconName {
       return "terminal";
     case "secrets":
       return "lock";
+    case "workers":
+      return "bot";
     case "environments":
       return "lock";
     case "scheduler":
@@ -1191,6 +1201,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
         return scheduledTasks.tasks().length > 0 ? String(scheduledTasks.tasks().length) : null;
       case "general":
       case "secrets":
+      case "workers":
       case "storage":
       case "usage":
       case "diagnostics":
@@ -2975,6 +2986,20 @@ export function SettingsDialog(props: SettingsDialogProps) {
                   registry={props.registry}
                   environmentId={activeEnvironmentId()}
                   open={props.open && section() === "secrets"}
+                />
+              </TargetAnchor>
+            </If>
+
+            <If when={section() === "workers"}>
+              <TargetAnchor
+                id="worker-presets"
+                highlighted={highlightedTargetId() === "worker-presets"}
+                onTargetRef={registerTargetRef}
+              >
+                <WorkerPresetsPanel
+                  registry={props.registry}
+                  environmentId={activeEnvironmentId()}
+                  open={props.open && section() === "workers"}
                 />
               </TargetAnchor>
             </If>
