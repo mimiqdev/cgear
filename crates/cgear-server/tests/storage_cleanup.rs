@@ -274,6 +274,7 @@ fn seed_thread_and_run(
                 unsettled_at: None,
                 snoozed_until: None,
                 last_visited_at: None,
+                last_activity_at: None,
                 unread_override: false,
                 tags: vec![],
                 group: None,

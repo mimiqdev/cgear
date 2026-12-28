@@ -1691,9 +1691,6 @@ export function Sidebar(props: SidebarProps) {
       delete nextWoke[entry.key];
       wokeByKey.set(nextWoke);
     }
-    if (entry.thread.unreadOverride === true) {
-      void props.registry.visitThread(entry.environmentId, entry.thread.id).catch(() => {});
-    }
     props.registry.navigate({
       page: "chat",
       environmentId: entry.environmentId,
@@ -5072,7 +5069,8 @@ function ThreadRow(props: ThreadRowProps) {
   const unread = computed(() =>
     isThreadUnreadEffective(
       thread(),
-      props.registry.isThreadUnread(props.environmentId(), thread().id),
+      props.registry.activeEnvironmentId() === props.environmentId() &&
+        props.registry.activeThreadId() === thread().id,
     ),
   );
   const groupPreset = computed(() => {
@@ -5131,9 +5129,6 @@ function ThreadRow(props: ThreadRowProps) {
     const meta = topicLead();
     if (meta !== undefined) {
       props.selection.onRecordUserInput();
-      if (thread().unreadOverride === true) {
-        void props.registry.visitThread(meta.environmentId, thread().id).catch(() => {});
-      }
       props.registry.navigate({
         page: "chat",
         environmentId: meta.environmentId,

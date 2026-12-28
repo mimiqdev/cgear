@@ -32,6 +32,18 @@ pub trait CheckpointEngine: Send + Sync {
 
     /// Restores `root_path` to the tree referenced by `git_ref`.
     async fn rollback(&self, root_path: &str, git_ref: &str) -> Result<()>;
+
+    /// Whether each workspace-relative path exists in checkpoint `git_ref` and each
+    /// commit exists in the workspace's repositories, in request order.
+    async fn inspect_evidence(
+        &self,
+        _root_path: &str,
+        _git_ref: &str,
+        _paths: &[String],
+        _commits: &[String],
+    ) -> Result<(Vec<bool>, Vec<bool>)> {
+        anyhow::bail!("this checkpoint engine cannot inspect evidence")
+    }
 }
 
 /// Launches pending setup once. Concurrent calls wait for the same preparation.

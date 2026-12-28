@@ -1,0 +1,118 @@
+import { describe, expect, test } from "nsh/test";
+
+import type { DelegatedAcceptance, DelegatedTaskRecord } from "../contracts";
+import { resultCardView } from "./delegatedResultLogic";
+
+function makeTask(
+  acceptance: DelegatedAcceptance | undefined,
+  overrides: Partial<DelegatedTaskRecord> = {},
+): DelegatedTaskRecord {
+  return {
+    taskId: "dt_1",
+    parentThreadId: "th_lead",
+    parentRunId: "run_lead",
+    childThreadId: "th_worker",
+    childRunId: "run_2",
+    title: "Write report",
+    modelSelection: { instanceId: "pi", model: "default", options: [] },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    workState: "completed",
+    status: "completed",
+    summary: "All done. The report is written and verified.",
+    hasPendingQuestion: false,
+    hasPendingApproval: false,
+    acceptance,
+    createdAt: "2026-12-28T00:00:00Z",
+    updatedAt: "2026-12-28T00:00:00Z",
+    completedAt: "2026-12-28T00:01:00Z",
+    ...overrides,
+  };
+}
+
+function userPolicyWithEvidence(childRunId: string, missing: string[]): DelegatedAcceptance {
+  return {
+    policy: { acceptor: "user", requiredArtifacts: ["docs/report.md"] },
+    state: "pending",
+    evidence: {
+      childRunId,
+      revision: "4b825dc642cb6eb9",
+      submitted: true,
+      artifacts: [{ reference: "docs/report.md", required: true, present: missing.length === 0 }],
+      checks: [
+        { name: "tests", exitCode: 1 },
+        { name: "lint" },
+      ],
+      unverified: ["Mobile layout"],
+      missing,
+      recordedAt: "2026-12-28T00:01:05Z",
+    },
+  };
+}
+
+describe("resultCardView", () => {
+  test("hides the card for delegations without an acceptance policy", () => {
+    expect(resultCardView(makeTask(undefined))).toBe(null);
+  });
+
+  test("a delivered result with a missing artifact still needs the user and cannot be accepted", () => {
+    const missing = ["Required artifact `docs/report.md` does not exist in the result."];
+    const view = resultCardView(makeTask(userPolicyWithEvidence("run_2", missing), { workState: "completed" }));
+    expect(view?.headline).toBe("Needs your decision");
+    expect(view?.userDecision).toEqual({ canAccept: false });
+    expect(view?.missing).toEqual(missing);
+    expect(view?.revision).toBe("4b825dc6");
+    expect(view?.unverified).toEqual(["Mobile layout"]);
+    expect(view?.evidence.map((row) => [row.label, row.state])).toEqual([
+      ["docs/report.md", "missing"],
+      ["tests", "failed"],
+      ["lint", "unknown"],
+    ]);
+  });
+
+  test("evidence from an earlier run is not shown as this result's evidence", () => {
+    const view = resultCardView(makeTask(userPolicyWithEvidence("run_1", [])));
+    expect(view?.headline).toBe("Checking evidence");
+    expect(view?.userDecision).toBe(null);
+    expect(view?.revision).toBe(null);
+    expect(view?.evidence).toEqual([
+      { kind: "artifact", label: "docs/report.md", detail: "required", state: "unknown" },
+    ]);
+  });
+
+  test("names who decided and keeps their note", () => {
+    const view = resultCardView(
+      makeTask({
+        policy: { acceptor: "reviewer" },
+        state: "changes_requested",
+        decision: {
+          state: "changes_requested",
+          actor: "reviewer",
+          childRunId: "run_2",
+          note: "Missing the auth endpoints.",
+          decidedAt: "2026-12-28T00:02:00Z",
+        },
+      }),
+    );
+    expect(view?.headline).toBe("Changes requested by the reviewer");
+    expect(view?.tone).toBe("warning");
+    expect(view?.note).toBe("Missing the auth endpoints.");
+    expect(view?.userDecision).toBe(null);
+  });
+
+  test("a failed Worker can be marked blocked by the user but never accepted", () => {
+    const view = resultCardView(
+      makeTask({ policy: { acceptor: "user" }, state: "pending" }, { status: "failed" }),
+    );
+    expect(view?.headline).toBe("Worker failed, not accepted");
+    expect(view?.userDecision).toEqual({ canAccept: false });
+  });
+
+  test("a Lead-owned pending result asks nothing of the user", () => {
+    const view = resultCardView(
+      makeTask({ ...userPolicyWithEvidence("run_2", []), policy: { acceptor: "lead" } }),
+    );
+    expect(view?.headline).toBe("Waiting for the Lead to decide");
+    expect(view?.userDecision).toBe(null);
+  });
+});

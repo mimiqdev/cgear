@@ -362,6 +362,7 @@ pub fn plan_thread_fork(input: ThreadForkPlanInput<'_>) -> Result<ThreadForkPlan
         unsettled_at: None,
         snoozed_until: None,
         last_visited_at: None,
+        last_activity_at: None,
         unread_override: false,
         tags: Vec::new(),
         group: if input.side_chat {
