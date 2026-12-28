@@ -318,6 +318,33 @@ function rel(file) {
   }
 }
 
+// 8. Stop the largest UI components from growing (issue #160). Ceilings are each file's size
+// when the guard landed, rounded up to the next 250 lines; lower one when a split shrinks its file.
+{
+  const ceilings = {
+    "src/ui/ChangesTab.tsx": 7000,
+    "src/ui/ChatComposer.tsx": 6500,
+    "src/ui/Sidebar.tsx": 6250,
+    "src/ui/FilesTab.tsx": 4500,
+    "src/ui/SettingsDialog.tsx": 3750,
+    "src/ui/Workspace.tsx": 3000,
+  };
+  for (const [file, ceiling] of Object.entries(ceilings)) {
+    const full = path.join(REPO_ROOT, file);
+    if (!fs.existsSync(full)) continue;
+    const lines = fs.readFileSync(full, "utf8").replace(/\n$/, "").split("\n").length;
+    if (lines > ceiling) {
+      fail(
+        "ui-component-size-ceiling",
+        file,
+        null,
+        `${lines} lines exceeds this component's ${ceiling}-line ceiling.`,
+        "Split a responsibility (its state, actions and rendering) into its own module instead of raising the ceiling; see issue #160.",
+      );
+    }
+  }
+}
+
 if (failures.length > 0) {
   console.error(`check-repo FAILED (${failures.length} issue${failures.length === 1 ? "" : "s"}):\n`);
   for (const f of failures) {
@@ -328,4 +355,4 @@ if (failures.length > 0) {
   process.exit(1);
 }
 
-console.log("✓ check-repo passed (7 structural checks, 0 violations)");
+console.log("✓ check-repo passed (8 structural checks, 0 violations)");
