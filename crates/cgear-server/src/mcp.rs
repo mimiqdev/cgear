@@ -798,6 +798,30 @@ const TOOL_SPECS: &[ToolSpec] = &[
         hidden_from_subagents: false,
         search_aliases: &["topic", "thread", "read", "item", "history", "rollover"],
     },
+    ToolSpec {
+        name: "cgear_git_status",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["git", "status", "branch", "dirty", "untracked", "worktree"],
+    },
+    ToolSpec {
+        name: "cgear_git_diff",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["git", "diff", "stat", "patch", "changes", "worktree"],
+    },
+    ToolSpec {
+        name: "cgear_git_log",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["git", "log", "commits", "history", "worktree"],
+    },
 ];
 
 fn find_tool_spec(name: &str) -> Option<&'static ToolSpec> {
@@ -887,6 +911,17 @@ const TOPIC_WRITE_TOOL_NAMES: &[&str] = &[
     "cgear_topic_memory_supersede",
 ];
 
+/// Read-only repository, PR, and Issue tools exposed eagerly to Topic Lead sessions.
+const TOPIC_LEAD_READONLY_REPO_TOOLS: &[&str] = &[
+    "cgear_git_status",
+    "cgear_git_diff",
+    "cgear_git_log",
+    "pull_request_read",
+    "pull_request_list",
+    "issue_read",
+    "issue_list",
+];
+
 /// Single-point MCP allowlist for Topic Lead coordinator sessions.
 /// Covers direct `tools/call`, `tool_call` proxy, `tools/list`, and `tool_search`.
 const TOPIC_LEAD_ALLOWED_TOOLS: &[&str] = &[
@@ -904,6 +939,9 @@ const TOPIC_LEAD_ALLOWED_TOOLS: &[&str] = &[
     "cgear_topic_memory_upsert",
     "cgear_topic_memory_supersede",
     "cgear_topic_thread_read",
+    "cgear_git_status",
+    "cgear_git_diff",
+    "cgear_git_log",
     "cgear_thread_list",
     "cgear_thread_read",
     "cgear_thread_send",
@@ -918,6 +956,13 @@ const TOPIC_LEAD_ALLOWED_TOOLS: &[&str] = &[
     "cgear_worktree_list",
     "cgear_worktree_status",
     "cgear_environment_links",
+    "pull_request_read",
+    "pull_request_list",
+    "read_pull_request_guide",
+    "list_thread_pull_requests",
+    "ci_logs",
+    "issue_read",
+    "issue_list",
 ];
 
 #[derive(Debug, Clone)]
@@ -1120,6 +1165,9 @@ pub const DEFERRED_TOOL_NAMES: &[&str] = &[
     "cgear_topic_memory_upsert",
     "cgear_topic_memory_supersede",
     "cgear_topic_thread_read",
+    "cgear_git_status",
+    "cgear_git_diff",
+    "cgear_git_log",
 ];
 
 /// Every callable MCP tool name, eager and deferred.
@@ -1213,6 +1261,9 @@ pub const TOOL_NAMES: &[&str] = &[
     "cgear_topic_memory_upsert",
     "cgear_topic_memory_supersede",
     "cgear_topic_thread_read",
+    "cgear_git_status",
+    "cgear_git_diff",
+    "cgear_git_log",
 ];
 
 /// Builds the loopback endpoint injected into provider sessions.
@@ -1647,6 +1698,7 @@ impl OrchestratorMcpService {
                         let eager_for_lead = matches!(access.role, ThreadToolRole::TopicLead { .. })
                             && (TOPIC_READ_TOOL_NAMES.contains(&spec.name)
                                 || TOPIC_WRITE_TOOL_NAMES.contains(&spec.name)
+                                || TOPIC_LEAD_READONLY_REPO_TOOLS.contains(&spec.name)
                                 || spec.name == "task_cancel");
                         let eager_for_blind = matches!(access.role, ThreadToolRole::BlindWorker)
                             && spec.name == "cgear_submit_output";
@@ -1714,6 +1766,9 @@ impl OrchestratorMcpService {
             "cgear_topic_memory_upsert" => self.cgear_topic_memory_upsert(args, access).await,
             "cgear_topic_memory_supersede" => self.cgear_topic_memory_supersede(args, access).await,
             "cgear_topic_thread_read" => self.cgear_topic_thread_read(args, access),
+            "cgear_git_status" => self.cgear_git_status(args).await,
+            "cgear_git_diff" => self.cgear_git_diff(args).await,
+            "cgear_git_log" => self.cgear_git_log(args).await,
             "cgear_thread_list" => self.thread_list(args),
             "cgear_thread_read" => self.thread_read(args).await,
             "cgear_thread_import" => self.thread_import(args).await,
@@ -2198,11 +2253,9 @@ impl OrchestratorMcpService {
     }
 
     async fn pull_request_read(&self, args: &Value) -> Result<Value, McpToolError> {
-        let thread_id = optional_str(args, &["threadId", "thread_id"])?
-            .map(ThreadId::new)
-            .unwrap_or_else(|| self.scope.parent_thread_id.clone());
-        self.ensure_thread_in_project(&thread_id)?;
-        let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
+        let repo_target = self.resolve_readonly_repo_target(args)?;
+        let root = repo_target.root;
+        let thread_id = repo_target.thread_id;
         let include = optional_str_array(args, &["include"])?.unwrap_or_default();
         let wants = |name: &str| include.iter().any(|s| s.eq_ignore_ascii_case(name));
 
@@ -2215,9 +2268,10 @@ impl OrchestratorMcpService {
             if url.is_none()
                 && repository.is_none()
                 && let Some(num) = number
+                && let Some(ref tid) = thread_id
             {
                 let linked_match = self.orchestrator.db().lock().ok().and_then(|db| {
-                    ProjectionStore::list_thread_pull_requests(db.connection(), &thread_id, None)
+                    ProjectionStore::list_thread_pull_requests(db.connection(), tid, None)
                         .ok()?
                         .into_iter()
                         .find(|l| l.number == num)
@@ -2238,6 +2292,9 @@ impl OrchestratorMcpService {
         } else {
             None
         };
+        if let Some(ref target) = explicit_target {
+            self.ensure_lead_remote_matches_project(&root, &target.host, &target.repository)?;
+        }
 
         let root_for_call = root.clone();
         let target_for_call = explicit_target.clone();
@@ -2283,10 +2340,12 @@ impl OrchestratorMcpService {
 
         let info = watch_read.info;
         // Update stored snapshot if this PR is already linked to the thread.
-        if let Ok(db) = self.orchestrator.db().lock() {
+        if let Some(ref tid) = thread_id
+            && let Ok(db) = self.orchestrator.db().lock()
+        {
             let _ = ProjectionStore::update_thread_pull_request_snapshot(
                 db.connection(),
-                &thread_id,
+                tid,
                 &target.host,
                 &target.repository,
                 target.number,
@@ -2452,11 +2511,7 @@ impl OrchestratorMcpService {
         let max_bytes = optional_u64(args, &["maxBytes", "max_bytes"])?
             .map(|n| n as usize)
             .unwrap_or(cgear_workspace::forge::DEFAULT_MAX_CI_LOG_BYTES);
-        let thread_id = optional_str(args, &["threadId", "thread_id"])?
-            .map(ThreadId::new)
-            .unwrap_or_else(|| self.scope.parent_thread_id.clone());
-        self.ensure_thread_in_project(&thread_id)?;
-        let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
+        let root = self.resolve_readonly_repo_target(args)?.root;
         let effective_tail = tail_lines.or(pr_number.map(|_| cgear_workspace::forge::DEFAULT_CI_LOG_TAIL_LINES));
         let _repo = optional_str(args, &["repository", "repo"])?;
         let result = tokio::task::spawn_blocking(move || {
@@ -4968,7 +5023,7 @@ pub fn all_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "tool_search",
-            "description": "Find deferred orchestration tools by name or purpose within the response size budget. Searchable domains: PR/CI (`watch_pull_request`, `unwatch_pull_request`, `ci_logs`, `ci_rerun`, `pull_request_*`), issues (`link_issue`, `unlink_issue`, `issue_read`, `issue_list`, `issue_comment`), browser preview (`preview_*`), secrets (`request_secret`), MCP config (`cgear_mcp_server_update`), threads/projects (`cgear_thread_*`, `cgear_project_*`, `cgear_pending_request_*`), `task_cancel`, `schedule_task`, and `html_preview`. Pass a targeted query to see a tool's full inputSchema; then invoke it with `tool_call`.",
+            "description": "Find deferred orchestration tools by name or purpose within the response size budget. Searchable domains: Git (`cgear_git_status`, `cgear_git_diff`, `cgear_git_log`), PR/CI (`watch_pull_request`, `unwatch_pull_request`, `ci_logs`, `ci_rerun`, `pull_request_*`), issues (`link_issue`, `unlink_issue`, `issue_read`, `issue_list`, `issue_comment`), browser preview (`preview_*`), secrets (`request_secret`), MCP config (`cgear_mcp_server_update`), threads/projects (`cgear_thread_*`, `cgear_project_*`, `cgear_pending_request_*`), `task_cancel`, `schedule_task`, and `html_preview`. Pass a targeted query to see a tool's full inputSchema; then invoke it with `tool_call`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -5203,6 +5258,7 @@ pub fn all_tool_definitions() -> Vec<Value> {
                         "type": "array",
                         "items": { "type": "string", "enum": ["body", "checks", "threads", "comments", "diff"] }
                     },
+                    "projectId": { "type": "string" },
                     "threadId": { "type": "string" }
                 },
                 "additionalProperties": false
@@ -5321,6 +5377,7 @@ pub fn all_tool_definitions() -> Vec<Value> {
                     "checkName": { "type": "string", "description": "Alias for check." },
                     "tailLines": { "type": "integer", "minimum": 1, "maximum": 2000, "description": "Tail line limit (default 200 when number is supplied)." },
                     "maxBytes": { "type": "integer", "minimum": 1024, "maximum": 524288 },
+                    "projectId": { "type": "string" },
                     "threadId": { "type": "string" }
                 },
                 "additionalProperties": false
@@ -5419,6 +5476,7 @@ pub fn all_tool_definitions() -> Vec<Value> {
     defs.extend(attachment_tools::definitions());
     defs.extend(html_tools::definitions());
     defs.extend(topic_tools::definitions());
+    defs.extend(git_tools::definitions());
     defs
 }
 
@@ -5915,3 +5973,6 @@ mod mcp_server_tools;
 
 #[path = "mcp/topic_tools.rs"]
 mod topic_tools;
+
+#[path = "mcp/git_tools.rs"]
+mod git_tools;

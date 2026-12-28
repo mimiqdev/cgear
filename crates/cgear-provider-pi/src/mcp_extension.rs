@@ -218,6 +218,19 @@ const ORCHESTRATION_TOOL_ALLOWLIST = new Set([
   "delegate_task",
   "task_status",
   "task_cancel",
+  "tool_search",
+  "tool_call",
+  "pull_request_read",
+  "pull_request_list",
+  "read_pull_request_guide",
+  "list_thread_pull_requests",
+  "ci_logs",
+  "issue_read",
+  "issue_list",
+  "cgear_worktree_list",
+  "cgear_worktree_status",
+  "cgear_project_list",
+  "cgear_project_read",
 ]);
 
 function env(name) {
@@ -377,7 +390,8 @@ function shouldRegisterTool(name) {
     ORCHESTRATION_TOOL_ALLOWLIST.has(name) ||
     name === "cgear_submit_output" ||
     name.startsWith("cgear_thread_") ||
-    name.startsWith("cgear_topic_")
+    name.startsWith("cgear_topic_") ||
+    name.startsWith("cgear_git_")
   );
 }
 
