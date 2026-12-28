@@ -836,6 +836,8 @@ impl InterruptedSummary {
                 target_project_id: Some(project_id),
                 target_thread_id: None,
                 context_policy: None,
+                acceptance: None,
+                reviews_task_id: None,
             })
             .await
             .unwrap();

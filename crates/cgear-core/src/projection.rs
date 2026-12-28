@@ -2256,7 +2256,11 @@ impl ProjectionStore {
                     client_request_id, wake_policy, observed_by_parent_run_id,
                     created_at, updated_at, completed_at, notification_disposed_at,
                     (SELECT delivery_json FROM delegated_completion_delivery d
-                     WHERE d.task_id = delegated_tasks.task_id)
+                     WHERE d.task_id = delegated_tasks.task_id),
+                    (SELECT acceptance_json FROM delegated_task_acceptance a
+                     WHERE a.task_id = delegated_tasks.task_id),
+                    (SELECT review_target_json FROM delegated_task_acceptance a
+                     WHERE a.task_id = delegated_tasks.task_id)
              FROM delegated_tasks WHERE parent_thread_id = ?1 ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([parent_thread_id.as_str()], map_delegated_task_row)?;
@@ -2279,7 +2283,11 @@ impl ProjectionStore {
                     client_request_id, wake_policy, observed_by_parent_run_id,
                     created_at, updated_at, completed_at, notification_disposed_at,
                     (SELECT delivery_json FROM delegated_completion_delivery d
-                     WHERE d.task_id = delegated_tasks.task_id)
+                     WHERE d.task_id = delegated_tasks.task_id),
+                    (SELECT acceptance_json FROM delegated_task_acceptance a
+                     WHERE a.task_id = delegated_tasks.task_id),
+                    (SELECT review_target_json FROM delegated_task_acceptance a
+                     WHERE a.task_id = delegated_tasks.task_id)
              FROM delegated_tasks
              WHERE task_id IN (
                  SELECT task_id FROM delegated_tasks
@@ -2315,7 +2323,11 @@ impl ProjectionStore {
                     client_request_id, wake_policy, observed_by_parent_run_id,
                     created_at, updated_at, completed_at, notification_disposed_at,
                     (SELECT delivery_json FROM delegated_completion_delivery d
-                     WHERE d.task_id = delegated_tasks.task_id)
+                     WHERE d.task_id = delegated_tasks.task_id),
+                    (SELECT acceptance_json FROM delegated_task_acceptance a
+                     WHERE a.task_id = delegated_tasks.task_id),
+                    (SELECT review_target_json FROM delegated_task_acceptance a
+                     WHERE a.task_id = delegated_tasks.task_id)
              FROM delegated_tasks WHERE task_id = ?1",
             [task_id.as_str()],
             map_delegated_task_row,
@@ -2335,7 +2347,11 @@ impl ProjectionStore {
                     client_request_id, wake_policy, observed_by_parent_run_id,
                     created_at, updated_at, completed_at, notification_disposed_at,
                     (SELECT delivery_json FROM delegated_completion_delivery d
-                     WHERE d.task_id = delegated_tasks.task_id)
+                     WHERE d.task_id = delegated_tasks.task_id),
+                    (SELECT acceptance_json FROM delegated_task_acceptance a
+                     WHERE a.task_id = delegated_tasks.task_id),
+                    (SELECT review_target_json FROM delegated_task_acceptance a
+                     WHERE a.task_id = delegated_tasks.task_id)
              FROM delegated_tasks WHERE child_thread_id = ?1 ORDER BY created_at DESC LIMIT 1",
             [child_thread_id.as_str()],
             map_delegated_task_row,
@@ -2371,7 +2387,11 @@ impl ProjectionStore {
                     client_request_id, wake_policy, observed_by_parent_run_id,
                     created_at, updated_at, completed_at, notification_disposed_at,
                     (SELECT delivery_json FROM delegated_completion_delivery d
-                     WHERE d.task_id = delegated_tasks.task_id)
+                     WHERE d.task_id = delegated_tasks.task_id),
+                    (SELECT acceptance_json FROM delegated_task_acceptance a
+                     WHERE a.task_id = delegated_tasks.task_id),
+                    (SELECT review_target_json FROM delegated_task_acceptance a
+                     WHERE a.task_id = delegated_tasks.task_id)
              FROM delegated_tasks WHERE child_run_id = ?1 LIMIT 1",
             [child_run_id.as_str()],
             map_delegated_task_row,
@@ -2392,7 +2412,11 @@ impl ProjectionStore {
                     client_request_id, wake_policy, observed_by_parent_run_id,
                     created_at, updated_at, completed_at, notification_disposed_at,
                     (SELECT delivery_json FROM delegated_completion_delivery d
-                     WHERE d.task_id = delegated_tasks.task_id)
+                     WHERE d.task_id = delegated_tasks.task_id),
+                    (SELECT acceptance_json FROM delegated_task_acceptance a
+                     WHERE a.task_id = delegated_tasks.task_id),
+                    (SELECT review_target_json FROM delegated_task_acceptance a
+                     WHERE a.task_id = delegated_tasks.task_id)
              FROM delegated_tasks WHERE parent_run_id = ?1 AND client_request_id = ?2",
             params![parent_run_id.as_str(), client_request_id],
             map_delegated_task_row,
@@ -2474,6 +2498,23 @@ impl ProjectionStore {
             )?;
         } else {
             tx.execute("DELETE FROM delegated_completion_delivery WHERE task_id = ?1",
+                [task.task_id.as_str()])?;
+        }
+        if task.acceptance.is_some() || task.review_target.is_some() {
+            tx.execute(
+                "INSERT INTO delegated_task_acceptance(task_id, acceptance_json, review_target_json)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(task_id) DO UPDATE SET
+                    acceptance_json = excluded.acceptance_json,
+                    review_target_json = excluded.review_target_json",
+                params![
+                    task.task_id.as_str(),
+                    task.acceptance.as_ref().map(serde_json::to_string).transpose()?,
+                    task.review_target.as_ref().map(serde_json::to_string).transpose()?,
+                ],
+            )?;
+        } else {
+            tx.execute("DELETE FROM delegated_task_acceptance WHERE task_id = ?1",
                 [task.task_id.as_str()])?;
         }
         crate::result_reports::record_consumer(tx, task, previous_delivery.as_ref())
@@ -4931,6 +4972,10 @@ fn map_delegated_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Delegated
         wake_policy,
         observed_by_parent_run_id: observed_by_parent_run_id.map(RunId::new),
         notification_disposed_at: notification_disposed_at.map(IsoDateTime::new),
+        acceptance: row.get::<_, Option<String>>(23)?.as_deref()
+            .map(serde_json::from_str).transpose().map_err(|e| from_sql_err(e.into()))?,
+        review_target: row.get::<_, Option<String>>(24)?.as_deref()
+            .map(serde_json::from_str).transpose().map_err(|e| from_sql_err(e.into()))?,
         created_at: IsoDateTime::new(row.get::<_, String>(18)?),
         updated_at: IsoDateTime::new(row.get::<_, String>(19)?),
         completed_at: completed_at.map(IsoDateTime::new),

@@ -11,7 +11,7 @@ use cgear_workspace::{
     GitWorktreeBackend, PtyEvent, PtyManager, apply_handoff_bundle,
     branch_name_for_thread, browse_directory, capture_baseline_checkpoint, capture_checkpoint,
     check_rollback_safety, checkpoint_base_ref, classify_git_error, diff_checkpoint_refs,
-    diff_thread_repositories, discover_project_scripts,
+    diff_thread_repositories, discover_project_scripts, inspect_checkpoint_evidence,
     export_handoff_bundle, git_checkout_branch, git_commit, git_diff_scoped, git_discard_file,
     git_file_diff, git_init, git_list_branch_commits, git_list_branches,
     git_list_branches_filtered, git_list_branches_paged, git_pull, git_push, git_stage_file,
@@ -1848,4 +1848,31 @@ fn content_search_parallel_path_preserves_order_and_truncation() {
     let all = search_files_content(root, "parallel_needle_", 200, false, false, false).unwrap();
     assert!(!all.truncated);
     assert_eq!(all.matches.len(), 200);
+}
+
+#[test]
+fn checkpoint_evidence_reads_the_snapshot_not_the_live_tree() {
+    let temp = TestDir::new("evidence");
+    let repo = temp.join("repo");
+    init_repo(&repo);
+    let head = write_and_commit(&repo, &[("README.md", "hello\n")], "initial");
+    // Uncommitted work is part of the snapshot; a nested repository keeps its own.
+    fs::create_dir_all(repo.join("docs")).unwrap();
+    fs::write(repo.join("docs/report.md"), "report\n").unwrap();
+    let nested = repo.join("libs/core");
+    init_repo(&nested);
+    write_and_commit(&nested, &[("lib.rs", "pub fn f() {}\n")], "nested");
+
+    let tid = ThreadId::new("thread_evidence");
+    let (git_ref, _) = capture_checkpoint(&repo, &tid, &RunId::new("run_1")).expect("capture");
+    // Written after the checkpoint, so it is not evidence for that result.
+    fs::write(repo.join("docs/late.md"), "late\n").unwrap();
+
+    let paths = ["docs/report.md", "docs/late.md", "libs/core/lib.rs", "./README.md", "missing.txt"]
+        .map(str::to_owned);
+    let commits = [head.clone(), head[..10].to_owned(), "0123456789abcdef".to_owned()];
+    let (found_paths, found_commits) =
+        inspect_checkpoint_evidence(&repo, &git_ref, &paths, &commits).expect("inspect");
+    assert_eq!(found_paths, vec![true, false, true, true, false]);
+    assert_eq!(found_commits, vec![true, true, false]);
 }

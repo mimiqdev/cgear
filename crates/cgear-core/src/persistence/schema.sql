@@ -243,6 +243,15 @@ CREATE TABLE IF NOT EXISTS delegated_completion_delivery (
             ('pending', 'claimed', 'delivered', 'acknowledged', 'disposed'))
 );
 
+-- Optional acceptance policy, verified evidence and decision for one delegated task,
+-- and the result a blind review task judges. Independent of work_state and delivery:
+-- reading or acknowledging a result never writes here.
+CREATE TABLE IF NOT EXISTS delegated_task_acceptance (
+    task_id TEXT PRIMARY KEY REFERENCES delegated_tasks(task_id) ON DELETE CASCADE,
+    acceptance_json TEXT CHECK (acceptance_json IS NULL OR json_valid(acceptance_json)),
+    review_target_json TEXT CHECK (review_target_json IS NULL OR json_valid(review_target_json))
+);
+
 -- Which Lead run owes the report for one delegated result, identified by
 -- (task_id, child_run_id). Independent of transport acceptance and result reads:
 -- reported_at is set only when summary_run_id completes successfully.

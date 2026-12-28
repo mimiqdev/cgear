@@ -24,6 +24,8 @@
 
 2026-12-27 #121 结果确认与“已汇报”分开记录。父线程运行成功结束后，它实际收到的结果才记为已汇报；失败、中断或取消的汇总保留待办。`leadResummarize` 是客户端命令（非 MCP 工具），用持久化结果发起一轮父线程运行，该运行只能读取结果与 Topic 状态（含 Topic Memory，只读），结束后不触发限额、重启或 Goal 续跑，也不改变 Goal 状态。失败的完成通知 Steer 只回退投递原回合仍欠的结果。任何 `runSendMessage` 都不能复用已有的 `runId`。见 [topic-lead.md §5.2](../topic-lead.md)。
 
+2026-12-28 #125 结果验收与投递分开记录。`delegate_task` 可带可选 `acceptance`（`resultSchema`、`requiredArtifacts`、`criteria`、`acceptor: lead | user | reviewer`），不带时流程不变。有策略时，子运行的 `outputSchema` 是证据信封（`result` + `evidence.{artifacts,commits,checks,unverified}`），Worker 经 `cgear_submit_output` 提交，只校验形状。运行结束后，检查点捕获效果在该运行的检查点中核对必需产物、Worker 报告的产物和提交，结果写入 `DelegatedTaskRecord.acceptance.evidence`，以检查点树 SHA 作为 `revision`，每个运行只记录一次；无检查点（Topic scratch、无引擎、捕获失败）时记为无法核对。`task_status` 读取、投递认领、ACK 和处置只改变 `workState`/`completionDelivery`，从不写验收。验收决定经 `delegatedTaskRecordAcceptance` 记录：只有策略指定的一方可以决定（Lead 用 `cgear_task_accept`，用户用客户端命令，HTTP 只接受本环境的 `actor: user`），决定必须给出当前 `childRunId` 与证据的 `revision`，否则按过期拒绝；证据未就绪、`missing` 非空或 Worker 未完成时不能 `accepted`。`acceptor: reviewer` 时，`contextPolicy: blind` 加 `reviewsTaskId` 创建的评审任务绑定被评结果的运行与版本，其提交的 `verdict` 是唯一决定。有限返工预算、无进展检测和单一待办尚未实现（PR 2）。Topic 概览的 Workers 列表在有策略的任务下显示结果卡。未在真实服务商与 NSH 渲染下验证。
+
 2026-12-24 A24 排队唤醒按父线程和派发轮次合并。只有等待启动且尚未生成启动指令的队列项可追加结果。单条保留子线程来源，合并后由 taskIds 指向每项任务。完成、提问和普通消息各自维护队列顺序，每次取三个队首中请求时间最早的一项，同毫秒按上述顺序选择。
 
 2026-12-27 更正（#124）：上一条的“三个队首按请求时间”现在只用于自动队列。排队的人工输入总是先于它们启动，规则见[人工输入优先](#人工输入优先2026-12-27124)。

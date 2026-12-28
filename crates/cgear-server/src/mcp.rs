@@ -14,7 +14,8 @@ use async_trait::async_trait;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use cgear_contracts::{
-    Actor, ApprovalDecision, CommandId, CommandReceiptStatus, CreationSource, DelegatedTaskId,
+    Actor, ApprovalDecision, CommandId, CommandReceiptStatus, CreationSource,
+    DelegatedAcceptanceState, DelegatedAcceptor, DelegatedTaskId,
     DelegatedTaskWorkState, InteractionMode, IsoDateTime, LinkOrigin, ModelSelection,
     OrchestrationCommand, ProjectId, ProviderInstanceId, ProviderOptionSelection,
     ProviderOptionValue, RemoteDelegationRecord, RequestId, RunId, RunStatus, RuntimeMode,
@@ -149,6 +150,14 @@ const TOOL_SPECS: &[ToolSpec] = &[
         is_meta: false,
         hidden_from_subagents: false,
         search_aliases: &[],
+    },
+    ToolSpec {
+        name: "cgear_task_accept",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["accept", "acceptance", "verify", "evidence", "review"],
     },
     ToolSpec {
         name: "cgear_thread_list",
@@ -931,6 +940,7 @@ const TOPIC_LEAD_ALLOWED_TOOLS: &[&str] = &[
     "task_cancel",
     "cgear_task_wake_policy",
     "cgear_task_dispose",
+    "cgear_task_accept",
     "tool_search",
     "tool_call",
     "cgear_topic_get",
@@ -1101,6 +1111,7 @@ pub const DEFERRED_TOOL_NAMES: &[&str] = &[
     "task_cancel",
     "cgear_task_wake_policy",
     "cgear_task_dispose",
+    "cgear_task_accept",
     "cgear_thread_list",
     "cgear_thread_read",
     "cgear_thread_import",
@@ -1197,6 +1208,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "task_cancel",
     "cgear_task_wake_policy",
     "cgear_task_dispose",
+    "cgear_task_accept",
     "cgear_thread_list",
     "cgear_thread_read",
     "cgear_thread_import",
@@ -1768,11 +1780,13 @@ impl OrchestratorMcpService {
     ) -> Result<Value, McpToolError> {
         match name {
             "orchestrator_capabilities" => self.capabilities_tool(args).await,
-            "delegate_task" => self.delegate_task(args).await,
+            // Boxed so these large futures do not enlarge every tool call's future.
+            "delegate_task" => Box::pin(self.delegate_task(args)).await,
             "task_status" => self.task_status(args).await,
             "task_cancel" => self.task_cancel(args).await,
             "cgear_task_wake_policy" => self.task_wake_policy(args).await,
             "cgear_task_dispose" => self.task_dispose(args).await,
+            "cgear_task_accept" => Box::pin(self.task_accept(args)).await,
             "tool_search" => self.tool_search(args, access),
             "tool_call" => Err(McpToolError::invalid(
                 "Cannot invoke `tool_call` via tool_call.",
@@ -2840,6 +2854,16 @@ impl OrchestratorMcpService {
             }
         };
 
+        let acceptance = match args.get("acceptance") {
+            None | Some(Value::Null) => None,
+            Some(raw) => Some(
+                serde_json::from_value::<cgear_contracts::DelegatedAcceptancePolicy>(raw.clone())
+                    .map_err(|e| McpToolError::invalid(format!("Invalid acceptance: {e}")))?,
+            ),
+        };
+        let reviews_task_id =
+            optional_str(args, &["reviewsTaskId", "reviews_task_id"])?.map(DelegatedTaskId::new);
+
         let (parent_run_grant, is_topic_lead) = {
             let db = self
                 .orchestrator
@@ -2930,6 +2954,11 @@ impl OrchestratorMcpService {
             if target_thread_id.is_some() {
                 return Err(McpToolError::invalid(
                     "Cross-machine Peer delegation does not support reusing `targetThreadId`.",
+                ));
+            }
+            if acceptance.is_some() || reviews_task_id.is_some() {
+                return Err(McpToolError::invalid(
+                    "Cross-machine Peer delegation does not support `acceptance` or `reviewsTaskId`; delegate locally.",
                 ));
             }
             let mut remote_effective_mode = effective_mode;
@@ -3071,6 +3100,8 @@ impl OrchestratorMcpService {
             target_project_id,
             target_thread_id,
             context_policy,
+            acceptance: acceptance.map(Box::new),
+            reviews_task_id,
         };
         let receipt = self
             .orchestrator
@@ -3636,6 +3667,61 @@ impl OrchestratorMcpService {
                 "receiptStatus": receipt.status,
             }),
         )
+    }
+
+    async fn task_accept(&self, args: &Value) -> Result<Value, McpToolError> {
+        let task_id = DelegatedTaskId::new(required_str(args, &["taskId", "task_id"])?);
+        let child_run_id = RunId::new(required_str(args, &["childRunId", "child_run_id"])?);
+        let revision = optional_str(args, &["revision"])?;
+        let state = match required_str(args, &["decision"])?.as_str() {
+            "accepted" => DelegatedAcceptanceState::Accepted,
+            "changes_requested" => DelegatedAcceptanceState::ChangesRequested,
+            "blocked" => DelegatedAcceptanceState::Blocked,
+            other => {
+                return Err(McpToolError::invalid(format!(
+                    "Invalid decision `{other}`; expected `accepted`, `changes_requested`, or `blocked`."
+                )));
+            }
+        };
+        let note = optional_str(args, &["note"])?;
+        let task = self
+            .orchestrator
+            .get_delegated_task(&task_id)
+            .map_err(|e| McpToolError::internal(e.to_string()))?
+            .ok_or_else(|| McpToolError::not_found(format!("Delegated task {task_id} not found.")))?;
+        if task.parent_thread_id != self.scope.parent_thread_id {
+            return Err(McpToolError::forbidden(
+                "Delegated task belongs to a different parent thread.",
+            ));
+        }
+        let receipt = self
+            .orchestrator
+            .dispatch_with_ceiling(
+                OrchestrationCommand::DelegatedTaskRecordAcceptance {
+                    command_id: CommandId::generate(),
+                    task_id: task_id.clone(),
+                    child_run_id,
+                    revision,
+                    state,
+                    actor: DelegatedAcceptor::Lead,
+                    actor_thread_id: Some(self.scope.parent_thread_id.clone()),
+                    note,
+                },
+                self.scope.effective_runtime_mode,
+            )
+            .await
+            .map_err(|e| McpToolError::new("orchestration_error", e.to_string()))?;
+        if receipt.status == CommandReceiptStatus::Rejected {
+            return Err(McpToolError::invalid(
+                receipt.error.unwrap_or_else(|| "acceptance decision rejected".to_owned()),
+            ));
+        }
+        let updated = self
+            .orchestrator
+            .get_delegated_task(&task_id)
+            .map_err(|e| McpToolError::internal(e.to_string()))?
+            .unwrap_or(task);
+        serde_json::to_value(&updated).map_err(|e| McpToolError::internal(e.to_string()))
     }
 
     async fn task_cancel(&self, args: &Value) -> Result<Value, McpToolError> {
@@ -5200,7 +5286,19 @@ pub fn all_tool_definitions() -> Vec<Value> {
                     "linkId": { "type": "string", "description": "Alias for environmentId." },
                     "projectId": { "type": "string", "description": "Target project id (bound Topic project or remote peer project)." },
                     "targetThreadId": { "type": "string", "description": "Existing idle Worker thread id to reuse for a tracked follow-up DelegatedTask." },
-                    "contextPolicy": { "type": "string", "enum": ["normal", "blind"], "description": "Set to `blind` for an independent reviewer with default-deny MCP isolation and fresh context." }
+                    "contextPolicy": { "type": "string", "enum": ["normal", "blind"], "description": "Set to `blind` for an independent reviewer with default-deny MCP isolation and fresh context." },
+                    "acceptance": {
+                        "type": "object",
+                        "description": "Optional. Makes acceptance a separate decision from delivery: the Worker must submit evidence, the server checks it against the result's checkpoint, and only `acceptor` can accept with cgear_task_accept. Omit for informational tasks.",
+                        "properties": {
+                            "resultSchema": { "type": "object", "description": "JSON Schema the Worker's `result` must match (shape only)." },
+                            "requiredArtifacts": { "type": "array", "items": { "type": "string" }, "description": "Workspace-relative paths that must exist in the result." },
+                            "criteria": { "type": "array", "items": { "type": "string" }, "description": "Requirements the acceptor checks." },
+                            "acceptor": { "type": "string", "enum": ["lead", "user", "reviewer"], "description": "Who decides (default lead). `reviewer` means a later blind task started with reviewsTaskId." }
+                        },
+                        "additionalProperties": false
+                    },
+                    "reviewsTaskId": { "type": "string", "description": "With contextPolicy `blind`: review this task's checked result. The reviewer's submitted verdict becomes the task's acceptance decision." }
                 },
                 "required": ["task"],
                 "additionalProperties": false
@@ -5213,7 +5311,7 @@ pub fn all_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "task_status",
-            "description": "Read one delegated task started by this run. Reading a finished result marks it delivered.",
+            "description": "Read one delegated task started by this run. Reading a finished result marks it delivered; it never accepts it. With an acceptance policy, `acceptance` holds the checked evidence and decision.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -5312,6 +5410,27 @@ pub fn all_tool_definitions() -> Vec<Value> {
             },
             "annotations": {
                 "title": "Dispose delegated task notification",
+                "destructiveHint": false,
+                "idempotentHint": true
+            }
+        }),
+        json!({
+            "name": "cgear_task_accept",
+            "description": "Record your acceptance decision for a delegated task whose acceptance policy names the Lead. Name the result you checked: childRunId and the evidence revision from task_status `acceptance.evidence`. Accepting fails while evidence is still being checked, when anything in `acceptance.evidence.missing` remains, or when the run or revision is stale.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "taskId": { "type": "string" },
+                    "childRunId": { "type": "string" },
+                    "revision": { "type": "string", "description": "acceptance.evidence.revision; omit only when it is absent." },
+                    "decision": { "type": "string", "enum": ["accepted", "changes_requested", "blocked"] },
+                    "note": { "type": "string", "maxLength": 2000 }
+                },
+                "required": ["taskId", "childRunId", "decision"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Record delegated result acceptance",
                 "destructiveHint": false,
                 "idempotentHint": true
             }

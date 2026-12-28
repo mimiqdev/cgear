@@ -25,6 +25,8 @@ import {
 } from "nsh-shadcn";
 
 import type {
+  DelegatedAcceptanceState,
+  DelegatedTaskRecord,
   EnvironmentId,
   ProjectId,
   RuntimeMode,
@@ -37,6 +39,7 @@ import type {
   TopicShell,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
+import { DelegatedResultCard } from "./DelegatedResultCard";
 import { UiIcon } from "./icons";
 import { describeError, dispatchChecked, environmentById } from "./logic";
 import { CompactSelect, UiErrorBanner } from "./primitives";
@@ -646,6 +649,36 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       });
   });
 
+  const acceptanceBusyTaskId = signal<string | null>(null);
+  const recordUserAcceptance = async (
+    task: DelegatedTaskRecord,
+    state: Exclude<DelegatedAcceptanceState, "pending">,
+  ) => {
+    if (acceptanceBusyTaskId() !== null || task.childRunId === null) return;
+    acceptanceBusyTaskId.set(task.taskId);
+    try {
+      await dispatchChecked(props.registry, props.environmentId, {
+        type: "delegatedTaskRecordAcceptance",
+        taskId: task.taskId,
+        childRunId: task.childRunId,
+        revision: task.acceptance?.evidence?.revision,
+        state,
+        actor: "user",
+      });
+      toast.success(
+        state === "accepted"
+          ? "Result accepted"
+          : state === "changes_requested"
+            ? "Changes requested"
+            : "Result marked blocked",
+      );
+    } catch (err) {
+      toast.error(describeError(err));
+    } finally {
+      acceptanceBusyTaskId.set(null);
+    }
+  };
+
   const workersViewMode = signal<"list" | "dag">("list");
   const rolloverBusy = signal(false);
   const rolloverError = signal<string | null>(null);
@@ -997,6 +1030,11 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
                           />
                         </View>
                       </View>
+                      <DelegatedResultCard
+                        task={task}
+                        busy={() => acceptanceBusyTaskId() !== null}
+                        onDecide={(state) => void recordUserAcceptance(task(), state)}
+                      />
                     </View>
                   );
                 }}
