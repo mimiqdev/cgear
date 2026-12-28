@@ -1,4 +1,4 @@
-import type { EnvironmentId, ProjectId, ThreadId } from "../contracts";
+import type { EnvironmentId, ProjectId, ThreadId, TopicId } from "../contracts";
 
 // Upstream reference: /tmp/t3code@739704f1
 // - apps/web/src/navigationHistory.ts (back/forward navigation abstraction)
@@ -19,11 +19,53 @@ export type NavigationArea =
   | "header"
   | "empty";
 
-export interface NavigationTarget {
+export type WorkspacePage = "chat" | "needs-you" | "all-topics" | "pull-requests" | "issues";
+
+export type TopicViewMode = "chat" | "overview";
+
+export interface NeedsYouTopicFilter {
+  environmentId: EnvironmentId;
+  topicId: TopicId;
+  title?: string;
+}
+
+/** Where the user is: main page, selection, Topic view, and page-local filters. */
+export interface WorkspaceLocation {
+  page: WorkspacePage;
   environmentId: EnvironmentId;
   projectId: ProjectId | null;
   threadId: ThreadId | null;
+  topicView: TopicViewMode;
+  /** Only set while `page` is "needs-you". */
+  needsYouTopic: NeedsYouTopicFilter | null;
 }
+
+/**
+ * A requested move. Omitted fields keep their current value, except that
+ * changing the environment or thread resets the Topic view to Chat and leaving
+ * Needs You drops its Topic filter.
+ */
+export interface WorkspaceLocationChange {
+  page?: WorkspacePage;
+  environmentId?: EnvironmentId;
+  projectId?: ProjectId | null;
+  threadId?: ThreadId | null;
+  topicView?: TopicViewMode;
+  needsYouTopic?: NeedsYouTopicFilter | null;
+}
+
+export interface WorkspaceViewState {
+  page: WorkspacePage;
+  topicView: TopicViewMode;
+  needsYouTopic: NeedsYouTopicFilter | null;
+}
+
+/** The view a fresh selection opens in. */
+export const DEFAULT_WORKSPACE_VIEW: WorkspaceViewState = {
+  page: "chat",
+  topicView: "chat",
+  needsYouTopic: null,
+};
 
 export interface NavigationFocusHint {
   area: NavigationArea;
@@ -31,11 +73,11 @@ export interface NavigationFocusHint {
 }
 
 export interface NavigationHistoryState {
-  readonly entries: readonly NavigationTarget[];
+  readonly entries: readonly WorkspaceLocation[];
   readonly index: number;
 }
 
-export type NavigationTargetStatus =
+export type WorkspaceLocationStatus =
   | "valid"
   | "missing-environment"
   | "missing-project"
@@ -49,24 +91,24 @@ export interface EnvironmentNavigationSnapshot {
 }
 
 export interface NavigationResolution {
-  readonly status: NavigationTargetStatus;
-  readonly target: NavigationTarget;
+  readonly status: WorkspaceLocationStatus;
+  readonly target: WorkspaceLocation;
 }
 
 export interface NavigationStep {
   readonly index: number;
-  readonly entry: NavigationTarget;
+  readonly entry: WorkspaceLocation;
   readonly skipped: number;
-  readonly skippedTargets: readonly NavigationTarget[];
+  readonly skippedTargets: readonly WorkspaceLocation[];
 }
 
 export interface NavigationEvent {
   readonly seq: number;
   readonly direction: NavigationDirection;
-  readonly from: NavigationTarget | null;
-  readonly to: NavigationTarget;
+  readonly from: WorkspaceLocation | null;
+  readonly to: WorkspaceLocation;
   readonly skipped: number;
-  readonly skippedTargets: readonly NavigationTarget[];
+  readonly skippedTargets: readonly WorkspaceLocation[];
 }
 
 export interface NavigationShortcutEvent {
@@ -94,24 +136,72 @@ export interface FocusableHintElementLike {
   closest?: (selector: string) => unknown;
 }
 
-export function sameNavigationTarget(a: NavigationTarget, b: NavigationTarget): boolean {
-  return (
-    a.environmentId === b.environmentId &&
-    a.projectId === b.projectId &&
-    a.threadId === b.threadId
-  );
+export function sameWorkspaceLocation(a: WorkspaceLocation, b: WorkspaceLocation): boolean {
+  return workspaceLocationKey(a) === workspaceLocationKey(b);
 }
 
-export function navigationTargetKey(target: NavigationTarget): string {
-  return JSON.stringify([target.environmentId, target.projectId, target.threadId]);
+export function workspaceLocationKey(location: WorkspaceLocation): string {
+  return JSON.stringify([
+    location.page,
+    location.environmentId,
+    location.projectId,
+    location.threadId,
+    location.topicView,
+    location.needsYouTopic?.environmentId ?? null,
+    location.needsYouTopic?.topicId ?? null,
+  ]);
 }
 
-export function isNavigationTargetNavigable(status: NavigationTargetStatus): boolean {
+/** Applies a change to the page, Topic view, and Needs You filter. */
+export function nextWorkspaceView(
+  view: WorkspaceViewState,
+  change: WorkspaceLocationChange,
+  selectionChanged: boolean,
+): WorkspaceViewState {
+  const page = change.page ?? view.page;
+  const topicView = change.topicView ?? (selectionChanged ? "chat" : view.topicView);
+  const needsYouTopic =
+    page !== "needs-you"
+      ? null
+      : change.needsYouTopic !== undefined
+        ? change.needsYouTopic
+        : view.page === "needs-you"
+          ? view.needsYouTopic
+          : null;
+  return { page, topicView, needsYouTopic };
+}
+
+/**
+ * Applies a change to the current location. Returns null when no environment is
+ * known, because history only records locations inside an environment.
+ */
+export function applyWorkspaceLocationChange(
+  current: WorkspaceLocation | null,
+  view: WorkspaceViewState,
+  change: WorkspaceLocationChange,
+): WorkspaceLocation | null {
+  const environmentId = change.environmentId ?? current?.environmentId;
+  if (environmentId === undefined) return null;
+  const environmentChanged = current === null || current.environmentId !== environmentId;
+  const projectId =
+    change.projectId !== undefined ? change.projectId : environmentChanged ? null : current.projectId;
+  const threadId =
+    change.threadId !== undefined ? change.threadId : environmentChanged ? null : current.threadId;
+  const selectionChanged = environmentChanged || current.threadId !== threadId;
+  return {
+    ...nextWorkspaceView(view, change, selectionChanged),
+    environmentId,
+    projectId,
+    threadId,
+  };
+}
+
+export function isWorkspaceLocationNavigable(status: WorkspaceLocationStatus): boolean {
   return status === "valid" || status === "pending";
 }
 
 export function createNavigationHistoryState(
-  initial?: NavigationTarget | null,
+  initial?: WorkspaceLocation | null,
 ): NavigationHistoryState {
   if (initial === undefined || initial === null) {
     return { entries: [], index: -1 };
@@ -119,8 +209,8 @@ export function createNavigationHistoryState(
   return { entries: [{ ...initial }], index: 0 };
 }
 
-export function resolveNavigationTarget(
-  entry: NavigationTarget,
+export function resolveWorkspaceLocation(
+  entry: WorkspaceLocation,
   snapshot: EnvironmentNavigationSnapshot | null,
 ): NavigationResolution {
   if (snapshot === null) {
@@ -129,21 +219,19 @@ export function resolveNavigationTarget(
   if (!snapshot.shellReady) {
     return { status: "pending", target: entry };
   }
+  // A main page other than Chat stays reachable when its background selection is gone.
+  const pageOutlivesSelection = entry.page !== "chat";
   if (entry.threadId !== null) {
     const thread = snapshot.threads.find((candidate) => candidate.id === entry.threadId);
     if (thread === undefined) {
+      if (pageOutlivesSelection) {
+        return resolveWorkspaceLocation({ ...entry, threadId: null }, snapshot);
+      }
       return { status: "missing-thread", target: entry };
     }
     if (entry.projectId !== thread.projectId) {
       // Keep navigating to a live thread even if it moved to a different project.
-      return {
-        status: "valid",
-        target: {
-          environmentId: entry.environmentId,
-          projectId: thread.projectId,
-          threadId: entry.threadId,
-        },
-      };
+      return { status: "valid", target: { ...entry, projectId: thread.projectId } };
     }
     return { status: "valid", target: entry };
   }
@@ -151,6 +239,9 @@ export function resolveNavigationTarget(
     entry.projectId !== null &&
     !snapshot.projects.some((candidate) => candidate.id === entry.projectId)
   ) {
+    if (pageOutlivesSelection) {
+      return { status: "valid", target: { ...entry, projectId: null } };
+    }
     return { status: "missing-project", target: entry };
   }
   return { status: "valid", target: entry };
@@ -158,13 +249,13 @@ export function resolveNavigationTarget(
 
 export function pushNavigationEntry(
   state: NavigationHistoryState,
-  entry: NavigationTarget,
+  entry: WorkspaceLocation,
   maxEntries: number = MAX_NAVIGATION_HISTORY,
 ): NavigationHistoryState {
   const limit = Number.isInteger(maxEntries) && maxEntries > 0 ? maxEntries : MAX_NAVIGATION_HISTORY;
   const current =
     state.index >= 0 && state.index < state.entries.length ? state.entries[state.index] : undefined;
-  if (current !== undefined && sameNavigationTarget(current, entry)) {
+  if (current !== undefined && sameWorkspaceLocation(current, entry)) {
     return state;
   }
 
@@ -177,20 +268,20 @@ export function pushNavigationEntry(
 export function findNavigationStep(
   state: NavigationHistoryState,
   direction: NavigationDirection,
-  resolveTarget: (entry: NavigationTarget) => NavigationResolution,
-  currentTarget?: NavigationTarget | null,
+  resolveTarget: (entry: WorkspaceLocation) => NavigationResolution,
+  currentTarget?: WorkspaceLocation | null,
 ): NavigationStep | null {
   const { entries, index } = state;
   if (entries.length === 0 || index < 0 || index >= entries.length) return null;
 
   const delta = direction === "back" ? -1 : 1;
-  const skippedTargets: NavigationTarget[] = [];
+  const skippedTargets: WorkspaceLocation[] = [];
   let cursor = index + delta;
 
   while (cursor >= 0 && cursor < entries.length) {
     const candidate = entries[cursor]!;
     const resolved = resolveTarget(candidate);
-    if (!isNavigationTargetNavigable(resolved.status)) {
+    if (!isWorkspaceLocationNavigable(resolved.status)) {
       skippedTargets.push(candidate);
       cursor += delta;
       continue;
@@ -200,7 +291,7 @@ export function findNavigationStep(
       skippedTargets.length > 0 &&
       currentTarget !== undefined &&
       currentTarget !== null &&
-      sameNavigationTarget(currentTarget, resolved.target)
+      sameWorkspaceLocation(currentTarget, resolved.target)
     ) {
       skippedTargets.push(candidate);
       cursor += delta;
@@ -223,7 +314,7 @@ export function pruneNavigationForEnvironment(
 ): NavigationHistoryState {
   if (state.entries.length === 0) return state;
   let removedBeforeOrAt = 0;
-  const filtered: NavigationTarget[] = [];
+  const filtered: WorkspaceLocation[] = [];
   for (let i = 0; i < state.entries.length; i += 1) {
     const entry = state.entries[i]!;
     if (entry.environmentId === environmentId) {
@@ -242,17 +333,17 @@ export function pruneNavigationForEnvironment(
 
 export function pruneDeletedNavigationEntries(
   state: NavigationHistoryState,
-  resolveTarget: (entry: NavigationTarget) => NavigationResolution,
+  resolveTarget: (entry: WorkspaceLocation) => NavigationResolution,
 ): { state: NavigationHistoryState; removedCount: number } {
   if (state.entries.length === 0) {
     return { state, removedCount: 0 };
   }
   let removedBeforeOrAt = 0;
-  const filtered: NavigationTarget[] = [];
+  const filtered: WorkspaceLocation[] = [];
   for (let i = 0; i < state.entries.length; i += 1) {
     const entry = state.entries[i]!;
     const resolved = resolveTarget(entry);
-    if (!isNavigationTargetNavigable(resolved.status)) {
+    if (!isWorkspaceLocationNavigable(resolved.status)) {
       if (i <= state.index) removedBeforeOrAt += 1;
       continue;
     }
@@ -354,8 +445,8 @@ export function createNavigationFocusMemory(maxEntries: number = MAX_NAVIGATION_
   const memory = new Map<string, NavigationFocusHint>();
   const envByKey = new Map<string, EnvironmentId>();
 
-  const remember = (target: NavigationTarget, hint: NavigationFocusHint): void => {
-    const key = navigationTargetKey(target);
+  const remember = (target: WorkspaceLocation, hint: NavigationFocusHint): void => {
+    const key = workspaceLocationKey(target);
     memory.delete(key);
     memory.set(key, { area: hint.area, testId: hint.testId ?? null });
     envByKey.delete(key);
@@ -368,8 +459,8 @@ export function createNavigationFocusMemory(maxEntries: number = MAX_NAVIGATION_
     }
   };
 
-  const get = (target: NavigationTarget): NavigationFocusHint | null => {
-    const key = navigationTargetKey(target);
+  const get = (target: WorkspaceLocation): NavigationFocusHint | null => {
+    const key = workspaceLocationKey(target);
     const hint = memory.get(key);
     if (hint === undefined) return null;
     return { area: hint.area, testId: hint.testId ?? null };
@@ -390,88 +481,6 @@ export function createNavigationFocusMemory(maxEntries: number = MAX_NAVIGATION_
   };
 
   return { remember, get, deleteEnvironment, clear };
-}
-
-function isValidTargetRecord(raw: unknown): raw is NavigationTarget {
-  if (typeof raw !== "object" || raw === null) return false;
-  const candidate = raw as {
-    environmentId?: unknown;
-    projectId?: unknown;
-    threadId?: unknown;
-  };
-  if (typeof candidate.environmentId !== "string" || candidate.environmentId === "") return false;
-  if (
-    candidate.projectId !== null &&
-    (typeof candidate.projectId !== "string" || candidate.projectId === "")
-  ) {
-    return false;
-  }
-  if (
-    candidate.threadId !== null &&
-    (typeof candidate.threadId !== "string" || candidate.threadId === "")
-  ) {
-    return false;
-  }
-  return true;
-}
-
-export function serializeNavigationHistory(state: NavigationHistoryState): string {
-  return JSON.stringify({
-    entries: state.entries.map((entry) => ({
-      environmentId: entry.environmentId,
-      projectId: entry.projectId,
-      threadId: entry.threadId,
-    })),
-    index: state.index,
-  });
-}
-
-export function parseNavigationHistory(
-  raw: string | null | undefined,
-  maxEntries: number = MAX_NAVIGATION_HISTORY,
-): NavigationHistoryState {
-  if (typeof raw !== "string" || raw.trim() === "") {
-    return { entries: [], index: -1 };
-  }
-  try {
-    const parsed = JSON.parse(raw) as { entries?: unknown; index?: unknown };
-    if (!Array.isArray(parsed.entries)) return { entries: [], index: -1 };
-    const limit = Number.isInteger(maxEntries) && maxEntries > 0 ? maxEntries : MAX_NAVIGATION_HISTORY;
-    const valid: NavigationTarget[] = [];
-    let rawIndex = typeof parsed.index === "number" && Number.isInteger(parsed.index)
-      ? parsed.index
-      : -1;
-    let droppedBeforeOrAt = 0;
-
-    for (let i = 0; i < parsed.entries.length; i += 1) {
-      const item = parsed.entries[i];
-      if (!isValidTargetRecord(item)) {
-        if (i <= rawIndex) droppedBeforeOrAt += 1;
-        continue;
-      }
-      valid.push({
-        environmentId: item.environmentId,
-        projectId: item.projectId,
-        threadId: item.threadId,
-      });
-    }
-
-    if (valid.length === 0) return { entries: [], index: -1 };
-    let adjustedIndex = rawIndex >= 0 ? rawIndex - droppedBeforeOrAt : valid.length - 1;
-    adjustedIndex = Math.max(0, Math.min(valid.length - 1, adjustedIndex));
-
-    if (valid.length > limit) {
-      const trimCount = valid.length - limit;
-      const trimmed = valid.slice(trimCount);
-      return {
-        entries: trimmed,
-        index: Math.max(0, Math.min(trimmed.length - 1, adjustedIndex - trimCount)),
-      };
-    }
-    return { entries: valid, index: adjustedIndex };
-  } catch {
-    return { entries: [], index: -1 };
-  }
 }
 
 export function formatSkippedNavigationMessage(skipped: number): string | null {
