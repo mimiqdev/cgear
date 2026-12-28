@@ -1403,15 +1403,14 @@ impl ProviderSessionManager {
             let live_epoch_or_gating_changed = map.get(thread_id).is_some_and(|existing| {
                 existing.session_epoch != current_session_epoch
                     || existing.lead_gating != requested_lead_gating
-                    || existing.cwd != requested_cwd
             });
-            let db_cwd_or_gating_changed = !live_exists
-                && latest_db_session.as_ref().is_some_and(|session| {
-                    session.cwd != requested_cwd || session.lead_gating != requested_lead_gating
-                });
+            let db_gating_changed = !live_exists
+                && latest_db_session
+                    .as_ref()
+                    .is_some_and(|session| session.lead_gating != requested_lead_gating);
             let force_fresh = has_pending_compaction
                 || live_epoch_or_gating_changed
-                || db_cwd_or_gating_changed
+                || db_gating_changed
                 || turn_context.as_ref().is_some_and(|ctx| ctx.fresh_context);
             let (transition, is_provider_switch, previous_provider_instance_id, resume_native_thread_id, target_driver) =
                 if let Some(existing) = map.get(thread_id) {
