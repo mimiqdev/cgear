@@ -85,7 +85,7 @@ import {
   type Tone,
 } from "./logic";
 
-import type { SidebarMainPage } from "./Sidebar";
+import type { WorkspacePage } from "../runtime/navigationHistory";
 
 export type { CommandPaletteSettingsTarget } from "./commandPaletteLogic";
 
@@ -96,7 +96,7 @@ export interface CommandPaletteProps {
   onOpenPairing?: () => void;
   onToggleInspector?: () => void;
   onOpenSettings?: () => void;
-  onOpenPage?: (page: SidebarMainPage) => void;
+  onOpenPage?: (page: WorkspacePage) => void;
   onOpenAddProject?: () => void;
   onCreateScratchProject?: () => void;
   onSelectSearchHit?: (

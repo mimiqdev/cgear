@@ -326,7 +326,7 @@ export function NotificationOptions(props: Omit<ThreadNotificationsControlProps,
               class="text-xs font-medium text-foreground"
             />
             <FieldDescription
-              label="Mute desktop alerts and sounds for finished runs."
+              label="Mute desktop alerts and sounds for finished runs and other routine updates."
               class="mt-0 text-[11px] leading-tight text-muted-foreground"
             />
           </FieldContent>
@@ -368,6 +368,9 @@ function showNotificationToast(
       return toast.error(title, options);
     case "approval":
     case "input":
+    case "secret":
+    case "paused":
+    case "summary":
       return toast.warning(title, options);
   }
 }
@@ -383,8 +386,8 @@ export function ThreadNotificationToasts(props: ThreadNotificationToastsProps) {
       if (shownIds.has(item.id)) continue;
       const numericId = showNotificationToast(item.kind, item.title, {
         description: item.body,
-        // Coordinator owns auto-dismiss timing for completion toasts and keeps
-        // failure/approval/input alerts open until dismissed or opened.
+        // Coordinator owns auto-dismiss timing for quiet toasts and keeps
+        // interrupt-level alerts open until dismissed, opened, or resolved.
         duration: null,
         action: {
           label: "Open",
