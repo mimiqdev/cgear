@@ -249,6 +249,11 @@ export interface SidebarProps {
 
 const THEME_CYCLE: readonly ThemePreference[] = ["system", "dark", "light"];
 const DEFAULT_BRANCH_NAMES = new Set(["main", "master"]);
+const UNIFIED_ROW_PADDING_LEFT_PX = 14;
+const THREAD_DEPTH_INDENT_PX = 14;
+const TOPIC_COMPLETED_BUTTON_PADDING_X_PX = 6;
+const TOPIC_COMPLETED_ROW_PADDING_LEFT_PX =
+  UNIFIED_ROW_PADDING_LEFT_PX + THREAD_DEPTH_INDENT_PX - TOPIC_COMPLETED_BUTTON_PADDING_X_PX;
 
 function nextTheme(current: ThemePreference): ThemePreference {
   const index = THEME_CYCLE.indexOf(current);
@@ -3486,7 +3491,8 @@ export function Sidebar(props: SidebarProps) {
                 return (
                   <View
                     testID={`sidebar-topic-completed-row-${safeDomToken(shelfKey())}`}
-                    class="h-6 w-full flex-row items-center gap-0.5 pl-4 pr-1"
+                    class="h-6 w-full flex-row items-center gap-0.5 pr-1"
+                    style={{ paddingLeft: TOPIC_COMPLETED_ROW_PADDING_LEFT_PX }}
                   >
                     <Button
                       variant="ghost"
@@ -3501,7 +3507,7 @@ export function Sidebar(props: SidebarProps) {
                       }
                       accessibilityState={{ expanded: meta().expanded }}
                       testID={`sidebar-topic-completed-header-${safeDomToken(shelfKey())}`}
-                      class="h-6 min-w-0 flex-1 flex-row items-center gap-1 rounded-md px-1.5 font-normal transition hover:bg-sidebar-accent/60 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                      class="h-6 min-w-0 flex-1 flex-row items-center justify-start gap-1 rounded-md px-1.5 font-normal transition hover:bg-sidebar-accent/60 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                     >
                       <UiIcon
                         name="chevronRight"
@@ -5012,10 +5018,10 @@ function ThreadRow(props: ThreadRowProps) {
   const inSelectionMode = computed(
     () => props.selection.selectionMode() && !isTopicLead(),
   );
-  const depthIndentPx = computed(() => Math.min(depth(), 4) * 14);
+  const depthIndentPx = computed(() => Math.min(depth(), 4) * THREAD_DEPTH_INDENT_PX);
   const rowPaddingLeft = computed(() => {
     if (inSelectionMode()) return 8 + depthIndentPx();
-    if (isUnifiedInset()) return 14 + depthIndentPx();
+    if (isUnifiedInset()) return UNIFIED_ROW_PADDING_LEFT_PX + depthIndentPx();
     return depth() === 0 ? 32 : 30 + depthIndentPx();
   });
   const unreadDotLeft = computed(() => (isUnifiedInset() ? 5 : 16) + depthIndentPx());
