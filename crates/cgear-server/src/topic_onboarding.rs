@@ -29,6 +29,7 @@ use uuid::Uuid;
 
 pub const STARTER_GENERATION_TIMEOUT: Duration = Duration::from_secs(12);
 const CLOSE_SESSION_TIMEOUT: Duration = Duration::from_secs(2);
+const OPEN_CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
 const GENERATED_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const FALLBACK_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_ORIENTATION_CHARS: usize = 320;
@@ -339,30 +340,47 @@ async fn run_ephemeral_suggestion_turn(
         isolate_external_mcp: true,
     };
 
-    let open_ok = matches!(
-        tokio::time::timeout_at(
-            deadline,
-            adapter.open_session(
-                ProviderOpenSessionInput {
-                    session_id: session_id.clone(),
-                    thread_id: thread_id.clone(),
-                    model_selection: model_selection.clone(),
-                    runtime_policy: runtime_policy.clone(),
-                    native_thread_id: None,
-                    extra_mcp_servers: Vec::new(),
-                    developer_instructions: Some(
-                        "You are generating JSON starter suggestions for a new Topic. Do not call any tools. Reply with valid JSON only."
-                            .to_owned(),
-                    ),
-                },
-                tx,
-            ),
-        )
-        .await,
-        Ok(Ok(_))
-    );
+    let open_adapter = adapter.clone();
+    let open_input = ProviderOpenSessionInput {
+        session_id: session_id.clone(),
+        thread_id: thread_id.clone(),
+        model_selection: model_selection.clone(),
+        runtime_policy: runtime_policy.clone(),
+        native_thread_id: None,
+        extra_mcp_servers: Vec::new(),
+        developer_instructions: Some(
+            "You are generating JSON starter suggestions for a new Topic. Do not call any tools. Reply with valid JSON only."
+                .to_owned(),
+        ),
+    };
+    let mut open_handle =
+        tokio::spawn(async move { open_adapter.open_session(open_input, tx).await });
 
-    let parsed = if open_ok {
+    let open_ok = tokio::select! {
+        res = &mut open_handle => matches!(res, Ok(Ok(_))),
+        _ = tokio::time::sleep_until(deadline) => {
+            // Keep open_session alive in a detached task so adapters that spawn a child
+            // before registering in self.sessions still get closed once opening finishes.
+            tokio::spawn(async move {
+                if let Ok(Ok(Ok(_))) = tokio::time::timeout(OPEN_CLEANUP_TIMEOUT, open_handle).await {
+                    let _ = tokio::time::timeout(
+                        CLOSE_SESSION_TIMEOUT,
+                        adapter.close_session(&session_id),
+                    )
+                    .await;
+                }
+                drop(temp_dir);
+            });
+            return None;
+        }
+    };
+
+    if !open_ok {
+        drop(temp_dir);
+        return None;
+    }
+
+    let parsed = {
         let prompt = build_onboarding_prompt(&topic.title, &topic.brief_md, &bound_project_names);
         let started = matches!(
             tokio::time::timeout_at(
@@ -439,8 +457,6 @@ async fn run_ephemeral_suggestion_turn(
         } else {
             None
         }
-    } else {
-        None
     };
 
     let _ = tokio::time::timeout(CLOSE_SESSION_TIMEOUT, adapter.close_session(&session_id)).await;
@@ -609,6 +625,7 @@ mod tests {
         driver: ProviderDriverKind,
         model_id: String,
         reply: String,
+        open_delay: Duration,
         turn_delay: Duration,
         open_count: Arc<AtomicUsize>,
         closed: Arc<AtomicBool>,
@@ -623,6 +640,7 @@ mod tests {
                 driver,
                 model_id: model_id.to_owned(),
                 reply: reply.to_owned(),
+                open_delay: Duration::ZERO,
                 turn_delay: Duration::ZERO,
                 open_count: Arc::new(AtomicUsize::new(0)),
                 closed: Arc::new(AtomicBool::new(false)),
@@ -660,6 +678,9 @@ mod tests {
         ) -> Result<ProviderOpenSessionOutput, ProviderAdapterError> {
             self.open_count.fetch_add(1, Ordering::SeqCst);
             *self.last_policy.lock().await = Some(input.runtime_policy);
+            if !self.open_delay.is_zero() {
+                tokio::time::sleep(self.open_delay).await;
+            }
             *self.events_tx.lock().await = Some(events);
             Ok(ProviderOpenSessionOutput::created("ephemeral"))
         }
@@ -853,5 +874,61 @@ mod tests {
         .await;
         assert_eq!(timed_out.source, TopicStarterSuggestionsSource::Fallback);
         assert!(adapter.closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn late_open_session_after_timeout_returns_fallback_and_closes_in_background() {
+        let mut adapter = StubAdapter::new(
+            "antigravity",
+            ProviderDriverKind::Antigravity,
+            "gemini-2.5-flash",
+            r#"{"orientation":"Ok.","suggestions":["Step one","Step two"]}"#,
+        );
+        adapter.open_delay = Duration::from_millis(120);
+        let registry = ProviderRegistry::new();
+        registry.register(Arc::new(adapter.clone()), "Antigravity", true);
+        registry.warm_descriptors().await;
+
+        let cache = TopicStarterCache::new();
+        let topic = make_topic("Migrate pairing auth tokens cleanly.");
+        let id = ProviderInstanceId::new("antigravity");
+        let sel = ModelSelection {
+            instance_id: id.clone(),
+            model: "gemini-2.5-flash".to_owned(),
+            options: Vec::new(),
+        };
+
+        let start = Instant::now();
+        let res = generate_topic_starter_suggestions_with_timeout(
+            &registry,
+            &cache,
+            &topic,
+            &[],
+            0,
+            Some(&id),
+            Some(&sel),
+            Duration::from_millis(30),
+        )
+        .await;
+        assert_eq!(res.source, TopicStarterSuggestionsSource::Fallback);
+        assert!(
+            start.elapsed() < Duration::from_millis(100),
+            "caller must return fallback promptly at the deadline"
+        );
+        assert!(
+            !adapter.closed.load(Ordering::SeqCst),
+            "open_session has not completed yet"
+        );
+
+        for _ in 0..30 {
+            if adapter.closed.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            adapter.closed.load(Ordering::SeqCst),
+            "background cleanup task must invoke close_session once late open_session completes"
+        );
     }
 }
