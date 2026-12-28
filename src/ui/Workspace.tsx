@@ -2015,6 +2015,7 @@ export function Workspace(props: WorkspaceProps) {
                 activePage={activeMainPage}
                 onOpenPage={(page) => registry.navigate({ page, needsYouTopic: null })}
                 onOpenTopicOverview={openTopicOverview}
+                onOpenAttentionItem={openAttentionItemInChat}
                 openAddProjectSignal={openAddProjectCounter}
                 onCollapseSidebar={() => setSidebarOpen(false)}
                 onResetSidebarWidth={resetSidebarWidth}
@@ -2528,6 +2529,10 @@ export function Workspace(props: WorkspaceProps) {
               }}
               onOpenTopicOverview={(environmentId, topicId) => {
                 openTopicOverview(environmentId, topicId);
+                closeMobileSidebar(false);
+              }}
+              onOpenAttentionItem={(entry, anchorKey) => {
+                openAttentionItemInChat(entry, anchorKey);
                 closeMobileSidebar(false);
               }}
               openAddProjectSignal={openAddProjectCounter}

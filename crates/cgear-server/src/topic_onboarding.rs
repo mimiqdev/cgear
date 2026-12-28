@@ -746,6 +746,7 @@ mod tests {
             strict_enforcement: false,
             worker_runtime_ceiling: RuntimeMode::FullAccess,
             automation_paused: false,
+            automation_pause_reason: None,
             max_auto_turns_per_human_turn: 15,
             default_model_selection: None,
             status: TopicStatus::Active,

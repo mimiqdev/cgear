@@ -57,7 +57,9 @@ import {
   hasNotificationSound,
   type NotificationSettings,
   type NotificationCapabilities,
+  type NotificationTarget,
 } from "./threadNotifications";
+import type { AttentionKey, ScopedAttentionItem } from "./needsYouLogic";
 import {
   ThreadNotificationsControl,
   ThreadNotificationToasts,
@@ -223,6 +225,8 @@ export interface SidebarProps {
   activePage?: Accessor<WorkspacePage>;
   onOpenPage?: (page: WorkspacePage) => void;
   onOpenTopicOverview?: (environmentId: EnvironmentId, topicId: TopicId) => void;
+  /** Opens a Needs You item in its Worker, as the Needs You page does. */
+  onOpenAttentionItem?: (entry: ScopedAttentionItem, anchorKey: AttentionKey) => void;
   openAddProjectSignal?: Accessor<number>;
   onCollapseSidebar?: () => void;
   onResetSidebarWidth?: () => void;
@@ -693,12 +697,31 @@ export function Sidebar(props: SidebarProps) {
   );
   const { capabilities: notificationCapabilities, preferences: notificationPrefs,
     permission: notificationPermission } = notifications;
+  const openNotificationTarget = (target: NotificationTarget) => {
+    if (target.attentionKey !== null) {
+      const entry = props.registry
+        .getAllPendingAttention()
+        .find((candidate) => candidate.key === target.attentionKey);
+      if (entry !== undefined && props.onOpenAttentionItem !== undefined) {
+        props.onOpenAttentionItem(entry, entry.key);
+        return;
+      }
+      // Resolved since the alert, or no Worker navigation here: show what still needs the user.
+      props.onOpenPage?.("needs-you");
+      return;
+    }
+    if (target.projectId === null) return;
+    props.registry.navigate({
+      page: "chat",
+      environmentId: target.environmentId,
+      projectId: target.projectId,
+      threadId: target.threadId,
+    });
+    props.onOpenPage?.("chat");
+  };
   const notificationCoordinator = createThreadNotificationCoordinator({
     capabilities: notificationCapabilities,
-    onOpenThread: (environmentId, projectId, threadId) => {
-      props.registry.navigate({ page: "chat", environmentId, projectId, threadId });
-      props.onOpenPage?.("chat");
-    },
+    onOpen: openNotificationTarget,
   });
   cleanup(() => notificationCoordinator.dispose());
 
@@ -1125,6 +1148,12 @@ export function Sidebar(props: SidebarProps) {
         threads: entry.store.threads(),
         getThreadDetail: (threadId) => entry.store.getThreadDetail(threadId),
         isThreadUnread: (threadId) => entry.store.isThreadUnread(threadId),
+        shellHydrated: entry.store.shellHydrated(),
+        pendingAttention: entry.store.pendingAttention(),
+        topicTitle: (topicId) =>
+          topicId === undefined
+            ? null
+            : (entry.store.topics().find((topic) => topic.id === topicId)?.title ?? null),
       })),
       activeEnvironmentId,
       activeThreadId,
@@ -4145,11 +4174,7 @@ export function Sidebar(props: SidebarProps) {
         onOpen={(item) => {
           notificationCoordinator.dismissToast(item.id);
           notificationCapabilities.focusWindow();
-          props.registry.selectEnvironmentProjectThread(
-            item.environmentId,
-            item.projectId,
-            item.threadId,
-          );
+          openNotificationTarget(item);
         }}
         onDismiss={(toastId) => notificationCoordinator.dismissToast(toastId)}
       />

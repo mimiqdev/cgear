@@ -338,6 +338,8 @@ A43 `2f4354b`、A17 `37b111b` 与 A18 `f903871` 加主线接线。Rust 全工作
 
 2026-12-27 · #121 二次复审修复：迟到的自动 Steer 回退只重发原回合仍欠的结果，不再覆盖重新汇总的归属；重新汇总回合移除 `cgear_submit_output`，并整体跳过 Goal 状态处理。验证为相关 Rust 集成测试，界面无改动。
 
+2026-12-28 · #126 通知分级（基线 `331d3f3`，属 C-Gear Topic + Lead 能力；通知协调器仍以 T3 `/tmp/t3code@739704f1` `ThreadNotificationCoordinator` 为参照）。审批、提问、密钥请求、Topic 暂停与中断汇总的桌面、声音与应用内通知改由 `PendingAttentionItem` 驱动，与 Needs You 使用同一 `(environmentId, threadId, requestKind, requestId)` 身份；线程观察只负责完成与失败。分级规则：阻塞请求、自动推进预算耗尽、无恢复回合的中断汇总为打断；运行完成与已排队恢复的中断汇总为静默更新（开启 Only when needed 时仅应用内提示）；人工暂停、Worker 完成与重试仅记录。`topics.automation_pause_reason` 区分人工暂停与预算耗尽。通知正文只用线程与 Topic 标题。去重为单设备：首次快照与重连后的快照作为基线不提醒，跨设备只提醒一次需服务端投递回执，本次未实现。Rust 集成测试覆盖两种暂停原因与恢复清空；`threadNotifications` 场景回放测试（同时完成、未打开 Worker 的密钥请求、预算耗尽、人工暂停、重放与重连、其他设备解决、恢复回合结束后升级、点击定位）经 Bun 临时 NSH 垫片运行通过。执行机未安装 NSH，`nsh check`、`nsh test`、Web 打包、真实桌面通知与界面点击跳转均未验证。
+
 2026-12-27 · #124 人工输入优先（基线 `0888e0d`；对照 T3 Code `089d27e2` 的 `QueuedRunOrder.ts`，上游无人工优先，属有意差异）。已实现派发时人工消息优先、含人工输入的回合只接收自己派发的结果、失败回合后不让后台输入插队。已验证：`cargo test --offline -p cgear-core`（含 `human_turn_priority` 8 项回放）与 `cargo test --offline -p cgear-server`。界面、契约和表结构无改动。真实服务商时序、运行中服务实机交互未验证。规则与代价见 [orchestration.md](orchestration.md#人工输入优先2026-12-27124)。
 
 ### NSH 延期项
