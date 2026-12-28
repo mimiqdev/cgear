@@ -1506,11 +1506,6 @@ impl ProviderAdapter for AntigravityProviderAdapter {
         input: ProviderOpenSessionInput,
         events: mpsc::UnboundedSender<ProviderEvent>,
     ) -> Result<ProviderOpenSessionOutput, ProviderAdapterError> {
-        if input.runtime_policy.lead_gating == Some(LeadGatingPolicy::ToolFreeInference) {
-            return Err(ProviderAdapterError::SessionOpenFailed(
-                "Antigravity adapter does not support guaranteed tool-free inference mode".to_owned(),
-            ));
-        }
         let is_lead = input.runtime_policy.lead_gating == Some(LeadGatingPolicy::CoordinatorReadOnly);
         let merged_env = self.merged_env(&input.runtime_policy.env);
         let cwd_str = input
@@ -1769,20 +1764,10 @@ impl ProviderAdapter for AntigravityProviderAdapter {
     }
 
     async fn start_turn(&self, input: ProviderStartTurnInput) -> Result<(), ProviderAdapterError> {
-        if input.runtime_policy.lead_gating == Some(LeadGatingPolicy::ToolFreeInference) {
-            return Err(ProviderAdapterError::TurnStartFailed(
-                "Antigravity adapter does not support guaranteed tool-free inference mode".into(),
-            ));
-        }
         let handle = self.get_session(&input.session_id).await?;
 
         {
             let st = handle.state.lock().await;
-            if st.lead_gating == Some(LeadGatingPolicy::ToolFreeInference) {
-                return Err(ProviderAdapterError::TurnStartFailed(
-                    "Antigravity adapter does not support guaranteed tool-free inference mode".into(),
-                ));
-            }
             if st.active_turn.is_some() {
                 return Err(ProviderAdapterError::TurnStartFailed(
                     "a turn is already active on this Antigravity session".into(),

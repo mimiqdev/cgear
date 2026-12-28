@@ -674,28 +674,29 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
 }
 
 #[tokio::test]
-async fn starter_suggestions_endpoint_returns_fallback_with_zero_opens_on_persisted_provider_mismatch() {
+async fn starter_suggestions_http_cases_404_409_fallback_and_generated() {
     use async_trait::async_trait;
     use cgear_contracts::{
-        LeadEnforcementLevel, ProviderAdapter, ProviderAdapterError,
+        IsoDateTime, LeadEnforcementLevel, ProviderAdapter, ProviderAdapterError,
         ProviderApprovalCapabilities, ProviderCapabilities, ProviderDriverKind, ProviderEvent,
         ProviderInterruptTurnInput, ProviderModelInfo, ProviderOpenSessionInput,
         ProviderOpenSessionOutput, ProviderRespondRequestInput, ProviderSessionCapabilities,
         ProviderStartTurnInput, ProviderSteerTurnInput, ProviderStreamingCapabilities,
-        ProviderToolCapabilities, ProviderTurnCapabilities, ResolvedModelIdentity,
-        RuntimePolicyEnforcement, SessionId,
+        ProviderToolCapabilities, ProviderTurnCapabilities, RuntimePolicyEnforcement, SessionId,
+        TurnItemId,
     };
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::sync::mpsc;
+    use tokio::sync::{Mutex, mpsc};
 
-    struct CountingPiAdapter {
+    #[derive(Clone)]
+    struct FakeAdapter {
         id: ProviderInstanceId,
         open_count: Arc<AtomicUsize>,
+        tx: Arc<Mutex<Option<mpsc::UnboundedSender<ProviderEvent>>>>,
     }
-
     #[async_trait]
-    impl ProviderAdapter for CountingPiAdapter {
+    impl ProviderAdapter for FakeAdapter {
         fn instance_id(&self) -> &ProviderInstanceId {
             &self.id
         }
@@ -735,23 +736,10 @@ async fn starter_suggestions_endpoint_returns_fallback_with_zero_opens_on_persis
                 lead_enforcement: LeadEnforcementLevel::Enforced,
             }
         }
-        fn supports_tool_free_mode(&self) -> bool {
-            true
-        }
-        fn resolve_model_identity(&self, model_slug: &str) -> Option<ResolvedModelIdentity> {
-            if model_slug == "privatehost/deepseek-flash" {
-                Some(ResolvedModelIdentity {
-                    provider: "privatehost".to_owned(),
-                    model_id: "deepseek-flash".to_owned(),
-                })
-            } else {
-                None
-            }
-        }
         async fn list_models(&self) -> Result<Vec<ProviderModelInfo>, ProviderAdapterError> {
             Ok(vec![ProviderModelInfo {
-                id: "privatehost/deepseek-flash".to_owned(),
-                label: Some("deepseek-flash".to_owned()),
+                id: "deepseek-flash".to_owned(),
+                label: None,
                 description: None,
                 options: Vec::new(),
                 context_window: None,
@@ -761,14 +749,32 @@ async fn starter_suggestions_endpoint_returns_fallback_with_zero_opens_on_persis
         async fn open_session(
             &self,
             _: ProviderOpenSessionInput,
-            _: mpsc::UnboundedSender<ProviderEvent>,
+            events: mpsc::UnboundedSender<ProviderEvent>,
         ) -> Result<ProviderOpenSessionOutput, ProviderAdapterError> {
             self.open_count.fetch_add(1, Ordering::SeqCst);
-            Err(ProviderAdapterError::SessionOpenFailed(
-                "must never be opened on mismatched lead identity".to_owned(),
-            ))
+            *self.tx.lock().await = Some(events);
+            Ok(ProviderOpenSessionOutput::created("fake"))
         }
-        async fn start_turn(&self, _: ProviderStartTurnInput) -> Result<(), ProviderAdapterError> {
+        async fn start_turn(
+            &self,
+            input: ProviderStartTurnInput,
+        ) -> Result<(), ProviderAdapterError> {
+            let tx = self.tx.lock().await.clone().expect("events tx");
+            let _ = tx.send(ProviderEvent::TextDelta {
+                thread_id: input.thread_id.clone(),
+                run_id: input.run_id.clone(),
+                item_id: TurnItemId::new("i1"),
+                delta: r#"{"orientation":"Ready.","suggestions":["Map repo","Plan work"]}"#
+                    .to_owned(),
+            });
+            let _ = tx.send(ProviderEvent::TurnSettled {
+                thread_id: input.thread_id,
+                run_id: input.run_id,
+                native_turn_id: None,
+                summary: None,
+                usage: None,
+                completed_at: IsoDateTime::now(),
+            });
             Ok(())
         }
         async fn steer_turn(&self, _: ProviderSteerTurnInput) -> Result<(), ProviderAdapterError> {
@@ -795,16 +801,13 @@ async fn starter_suggestions_endpoint_returns_fallback_with_zero_opens_on_persis
     let db = Database::open_in_memory().expect("db");
     let orchestrator = Orchestrator::new(db, OrchestratorConfig::default());
     orchestrator.set_topic_scratch_root(tmp.path().join("topic-scratch"));
-    let open_count = Arc::new(AtomicUsize::new(0));
+    let fake = FakeAdapter {
+        id: ProviderInstanceId::new("pi"),
+        open_count: Arc::new(AtomicUsize::new(0)),
+        tx: Arc::new(Mutex::new(None)),
+    };
     let registry = ProviderRegistry::new();
-    registry.register(
-        Arc::new(CountingPiAdapter {
-            id: ProviderInstanceId::new("pi"),
-            open_count: open_count.clone(),
-        }),
-        "Pi",
-        true,
-    );
+    registry.register(Arc::new(fake.clone()), "Pi", true);
     registry.warm_descriptors().await;
 
     let state = AppState::new(
@@ -828,11 +831,8 @@ async fn starter_suggestions_endpoint_returns_fallback_with_zero_opens_on_persis
         let mut db = state.orchestrator.db().lock().expect("db lock");
         let invite = create_invite(
             &mut db,
-            Some("mismatch-client".to_owned()),
-            vec![
-                AuthScope::OrchestrationRead,
-                AuthScope::OrchestrationOperate,
-            ],
+            Some("test".to_owned()),
+            vec![AuthScope::OrchestrationRead, AuthScope::OrchestrationOperate],
             RuntimeMode::FullAccess,
             300,
         )
@@ -851,70 +851,96 @@ async fn starter_suggestions_endpoint_returns_fallback_with_zero_opens_on_persis
         .access_token
     };
 
-    let topic_id = TopicId::new("topic_persisted_mismatch");
-    let lead_thread_id = ThreadId::new("thread_persisted_mismatch");
-    let receipt = orchestrator
-        .dispatch(OrchestrationCommand::TopicCreate {
+    let call = |topic_id: &str| {
+        let app = app.clone();
+        let token = token.clone();
+        let uri = format!("/api/topics/{topic_id}/starter-suggestions");
+        async move {
+            app.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    // 1. Missing topic returns 404.
+    assert_eq!(call("missing_topic").await.status(), StatusCode::NOT_FOUND);
+
+    // 2. Empty brief returns fallback with zero opens.
+    let model = ModelSelection {
+        instance_id: ProviderInstanceId::new("pi"),
+        model: "deepseek-flash".to_owned(),
+        options: Vec::new(),
+    };
+    let create_topic = |id: &str, brief: &str| {
+        orchestrator.dispatch(OrchestrationCommand::TopicCreate {
             command_id: CommandId::generate(),
-            topic_id: topic_id.clone(),
-            slug: "persisted-mismatch".to_owned(),
-            title: "Persisted Mismatch".to_owned(),
-            brief_md: "Sufficient brief content to trigger onboarding inference if not blocked."
-                .to_owned(),
-            lead_thread_id: lead_thread_id.clone(),
-            scratch_project_id: ProjectId::new("proj_scratch_pm"),
+            topic_id: TopicId::new(id),
+            slug: id.to_owned(),
+            title: id.to_owned(),
+            brief_md: brief.to_owned(),
+            lead_thread_id: ThreadId::new(format!("lead_{id}")),
+            scratch_project_id: ProjectId::new(format!("scratch_{id}")),
             provider_instance_id: ProviderInstanceId::new("pi"),
-            model_selection: ModelSelection {
-                instance_id: ProviderInstanceId::new("pi"),
-                model: "privatehost/deepseek-flash".to_owned(),
-                options: Vec::new(),
-            },
+            model_selection: model.clone(),
             strict_enforcement: false,
             worker_runtime_ceiling: None,
             max_auto_turns_per_human_turn: None,
             projects: Vec::new(),
         })
-        .await
-        .unwrap();
-    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+    };
+    assert_eq!(
+        create_topic("topic_short", "").await.unwrap().status,
+        CommandReceiptStatus::Accepted
+    );
+    let resp = call("topic_short").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: cgear_contracts::TopicStarterSuggestionsResponse =
+        serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(body.source, cgear_contracts::TopicStarterSuggestionsSource::Fallback);
+    assert_eq!(fake.open_count.load(Ordering::SeqCst), 0);
 
-    // Simulate a legacy/corrupted persisted Lead row where provider_instance_id disagrees
-    // with model_selection.instance_id.
+    // 3. Valid empty Lead with sufficient brief returns generated response.
+    assert_eq!(
+        create_topic("topic_gen", "Migrate pairing auth tokens cleanly.")
+            .await
+            .unwrap()
+            .status,
+        CommandReceiptStatus::Accepted
+    );
+    let resp = call("topic_gen").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: cgear_contracts::TopicStarterSuggestionsResponse =
+        serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(body.source, cgear_contracts::TopicStarterSuggestionsSource::Generated);
+    assert_eq!(body.suggestions, vec!["Map repo", "Plan work"]);
+    assert_eq!(fake.open_count.load(Ordering::SeqCst), 1);
+
+    // 4. Ineligible Lead thread (wrong project) returns 409 Conflict.
+    assert_eq!(
+        create_topic("topic_bad_lead", "Migrate pairing auth tokens cleanly.")
+            .await
+            .unwrap()
+            .status,
+        CommandReceiptStatus::Accepted
+    );
     {
         let db = state.orchestrator.db().lock().expect("db lock");
         db.connection()
             .execute(
-                "UPDATE threads SET provider_instance_id = 'codex' WHERE id = ?1",
-                [lead_thread_id.as_str()],
+                "UPDATE threads SET project_id = 'scratch_topic_short' WHERE id = 'lead_topic_bad_lead'",
+                [],
             )
-            .expect("update mismatched provider_instance_id");
+            .expect("corrupt lead project_id");
     }
-
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(format!("/api/topics/{topic_id}/starter-suggestions"))
-                .header("authorization", format!("Bearer {token}"))
-                .header("content-type", "application/json")
-                .body(Body::from("{}"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-        .await
-        .unwrap();
-    let starters: cgear_contracts::TopicStarterSuggestionsResponse =
-        serde_json::from_slice(&body).unwrap();
-    assert_eq!(
-        starters.source,
-        cgear_contracts::TopicStarterSuggestionsSource::Fallback
-    );
-    assert_eq!(
-        open_count.load(Ordering::SeqCst),
-        0,
-        "mismatched persisted Lead identity must never open Pi adapter"
-    );
+    assert_eq!(call("topic_bad_lead").await.status(), StatusCode::CONFLICT);
 }

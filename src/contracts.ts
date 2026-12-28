@@ -2583,7 +2583,7 @@ export type WsServerFrame =
 
 // --- adapter inputs ---
 
-export type LeadGatingPolicy = "coordinator-read-only" | "tool-free-inference";
+export type LeadGatingPolicy = "coordinator-read-only";
 
 export type SessionOpenDisposition = "resumed" | "created" | "unconfirmed";
 

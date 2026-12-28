@@ -24,8 +24,6 @@ use crate::orchestration::TokenUsage;
 #[serde(rename_all = "kebab-case")]
 pub enum LeadGatingPolicy {
     CoordinatorReadOnly,
-    /// Strictly disables all native tools, extensions, and MCP servers for ephemeral inference.
-    ToolFreeInference,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -306,13 +304,6 @@ impl fmt::Display for ProviderAdapterError {
 
 impl std::error::Error for ProviderAdapterError {}
 
-/// Authoritative structured identity for a provider catalog model entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedModelIdentity {
-    pub provider: String,
-    pub model_id: String,
-}
-
 #[derive(Debug)]
 pub enum ProviderRewindFailure {
     Refused(String),
@@ -362,18 +353,6 @@ pub trait ProviderAdapter: Send + Sync {
 
     fn supports_checkpoint_rewind(&self) -> bool {
         false
-    }
-
-    /// Returns `true` only when the adapter enforces real tool-free execution (no native tools,
-    /// extensions, or MCP servers) for `LeadGatingPolicy::ToolFreeInference`.
-    fn supports_tool_free_mode(&self) -> bool {
-        false
-    }
-
-    /// Resolves a catalog slug into its authoritative structured `(upstream_provider, model_id)`
-    /// identity without guessing from slash delimiters.
-    fn resolve_model_identity(&self, _model_slug: &str) -> Option<ResolvedModelIdentity> {
-        None
     }
 
     async fn rewind_checkpoint(

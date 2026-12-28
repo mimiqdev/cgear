@@ -1046,11 +1046,6 @@ impl ProviderAdapter for CodexProviderAdapter {
         input: ProviderOpenSessionInput,
         events: mpsc::UnboundedSender<ProviderEvent>,
     ) -> Result<ProviderOpenSessionOutput, ProviderAdapterError> {
-        if input.runtime_policy.lead_gating == Some(LeadGatingPolicy::ToolFreeInference) {
-            return Err(ProviderAdapterError::SessionOpenFailed(
-                "Codex adapter does not support guaranteed tool-free inference mode".to_owned(),
-            ));
-        }
         let is_lead = input.runtime_policy.lead_gating == Some(LeadGatingPolicy::CoordinatorReadOnly);
         let isolate_mcp = is_lead || input.runtime_policy.isolate_external_mcp;
         let mut merged_env = self.config.env.clone();
@@ -1271,13 +1266,6 @@ impl ProviderAdapter for CodexProviderAdapter {
 
         let (native_thread_id, session_lead_gating) = {
             let mut st = handle.state.lock().await;
-            if st.lead_gating == Some(LeadGatingPolicy::ToolFreeInference)
-                || input.runtime_policy.lead_gating == Some(LeadGatingPolicy::ToolFreeInference)
-            {
-                return Err(ProviderAdapterError::TurnStartFailed(
-                    "Codex adapter does not support guaranteed tool-free inference mode".to_owned(),
-                ));
-            }
             if st.rollback_in_flight.load(Ordering::SeqCst) {
                 return Err(ProviderAdapterError::TurnStartFailed(
                     "a Codex rollback is already in flight on this session".to_owned(),

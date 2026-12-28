@@ -43,62 +43,24 @@ impl PiReportedModel {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PiReportedModelLookup {
-    Unique(PiModelRef),
-    Ambiguous,
-    NotFound,
-}
-
-fn collect_matching_models(slug: &str, reported: &[PiReportedModel]) -> Vec<PiModelRef> {
-    let mut matches: Vec<PiModelRef> = Vec::new();
-    let mut seen = HashSet::new();
-    for model in reported {
-        if model.slug() == slug && seen.insert((model.provider.clone(), model.id.clone())) {
-            matches.push(PiModelRef {
+/// Pi provider names and model IDs may both contain `/`, so match against the
+/// reported `{provider, id}` catalog before falling back to splitting on the first `/`.
+pub fn find_reported_pi_model(slug: &str, reported: &[PiReportedModel]) -> Option<PiModelRef> {
+    reported.iter().find_map(|model| {
+        if model.slug() == slug {
+            Some(PiModelRef {
                 provider: model.provider.clone(),
                 model_id: model.id.clone(),
-            });
+            })
+        } else {
+            None
         }
-    }
-    matches
-}
-
-/// Pi provider names and model IDs may both contain `/`, so match strictly against
-/// all distinct reported `{provider, id}` entries. Returns `Ambiguous` whenever two
-/// or more distinct `(provider, id)` pairs format to the same slug.
-pub fn lookup_reported_pi_model(slug: &str, reported: &[PiReportedModel]) -> PiReportedModelLookup {
-    let exact = collect_matching_models(slug, reported);
-    match exact.len() {
-        1 => return PiReportedModelLookup::Unique(exact.into_iter().next().unwrap()),
-        n if n >= 2 => return PiReportedModelLookup::Ambiguous,
-        _ => {}
-    }
-
-    if let Some((base, _suffix)) = slug.rsplit_once(':') {
-        let stripped = collect_matching_models(base, reported);
-        return match stripped.len() {
-            1 => PiReportedModelLookup::Unique(stripped.into_iter().next().unwrap()),
-            n if n >= 2 => PiReportedModelLookup::Ambiguous,
-            _ => PiReportedModelLookup::NotFound,
-        };
-    }
-
-    PiReportedModelLookup::NotFound
-}
-
-pub fn find_reported_pi_model(slug: &str, reported: &[PiReportedModel]) -> Option<PiModelRef> {
-    match lookup_reported_pi_model(slug, reported) {
-        PiReportedModelLookup::Unique(found) => Some(found),
-        PiReportedModelLookup::Ambiguous | PiReportedModelLookup::NotFound => None,
-    }
+    })
 }
 
 pub fn resolve_pi_model_slug(slug: &str, reported: &[PiReportedModel]) -> Option<PiModelRef> {
-    match lookup_reported_pi_model(slug, reported) {
-        PiReportedModelLookup::Unique(found) => return Some(found),
-        PiReportedModelLookup::Ambiguous => return None,
-        PiReportedModelLookup::NotFound => {}
+    if let Some(found) = find_reported_pi_model(slug, reported) {
+        return Some(found);
     }
     let separator = slug.find('/')?;
     if separator == 0 || separator == slug.len() - 1 {
@@ -132,9 +94,8 @@ pub fn parse_available_models(data: &Value) -> Result<Vec<PiReportedModel>, PiRp
                 PiRpcError::Protocol("get_available_models entry missing valid id".into())
             })?;
 
-        // Deduplicate by exact `(provider, id)` tuple so colliding slugs like
-        // `(org, team/mini)` and `(org/team, mini)` are both preserved and detected as ambiguous.
-        if !seen.insert((provider.to_owned(), id.to_owned())) {
+        let slug = format!("{provider}/{id}");
+        if !seen.insert(slug) {
             continue;
         }
 

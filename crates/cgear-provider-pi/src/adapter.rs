@@ -34,9 +34,8 @@ use crate::mcp_extension::{
     materialize_mcp_extension,
 };
 use crate::models::{
-    PI_INHERIT_MODEL_SLUG, PiModelRef, PiReportedModel, PiReportedModelLookup, build_catalog,
-    find_reported_pi_model, is_pi_thinking_level, lookup_reported_pi_model, parse_available_models,
-    pi_capabilities, resolve_pi_model_slug,
+    PI_INHERIT_MODEL_SLUG, PiReportedModel, build_catalog, find_reported_pi_model,
+    is_pi_thinking_level, parse_available_models, pi_capabilities, resolve_pi_model_slug,
 };
 use crate::rpc::{
     DEFAULT_REQUEST_TIMEOUT, PiRpcConnection, PiRpcError, PiRpcSpawnOptions, pi_record_bool,
@@ -494,140 +493,10 @@ enum LateTerminalExpectation {
     ExpectEndAndSettled,
 }
 
-/// Maximum size allowed when copying credential/model catalog files into an isolated agent dir.
-const MAX_ISOLATED_CREDENTIAL_BYTES: u64 = 1024 * 1024;
-
-/// Ephemeral isolated `PI_CODING_AGENT_DIR` containing only credential/model catalogs
-/// (excludes `SYSTEM.md`, `APPEND_SYSTEM.md`, `AGENTS.md`, `settings.json`, and extensions).
-struct IsolatedAgentDirGuard {
-    path: PathBuf,
-}
-
-impl IsolatedAgentDirGuard {
-    fn create(base_env: &BTreeMap<String, String>) -> Result<Self, ProviderAdapterError> {
-        use std::io::Read;
-
-        let path = std::env::temp_dir().join(format!("cgear-pi-agent-{}", SessionId::generate()));
-        let mut dir_builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            dir_builder.mode(0o700);
-        }
-        dir_builder.create(&path).map_err(|err| {
-            ProviderAdapterError::SessionOpenFailed(format!(
-                "failed to create isolated Pi agent dir: {err}"
-            ))
-        })?;
-        let guard = Self { path };
-        let source_dir = base_env
-            .get("PI_CODING_AGENT_DIR")
-            .cloned()
-            .or_else(|| std::env::var("PI_CODING_AGENT_DIR").ok())
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                base_env
-                    .get("HOME")
-                    .cloned()
-                    .or_else(|| std::env::var("HOME").ok())
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|home| PathBuf::from(home).join(".pi").join("agent"))
-            });
-        if let Some(src) = source_dir {
-            for filename in ["auth.json", "models.json"] {
-                let from = src.join(filename);
-                let mut reader_opts = std::fs::OpenOptions::new();
-                reader_opts.read(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    // O_NONBLOCK prevents indefinite blocking if a FIFO/device sits at the path.
-                    reader_opts.custom_flags(libc::O_NONBLOCK);
-                }
-                let reader = match reader_opts.open(&from) {
-                    Ok(file) => file,
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(err) => {
-                        return Err(ProviderAdapterError::SessionOpenFailed(format!(
-                            "failed to open Pi credential file '{filename}': {err}"
-                        )));
-                    }
-                };
-                let meta = reader.metadata().map_err(|err| {
-                    ProviderAdapterError::SessionOpenFailed(format!(
-                        "failed to stat Pi credential file '{filename}': {err}"
-                    ))
-                })?;
-                if !meta.is_file() {
-                    return Err(ProviderAdapterError::SessionOpenFailed(format!(
-                        "Pi credential source '{filename}' must be a regular file"
-                    )));
-                }
-                if meta.len() > MAX_ISOLATED_CREDENTIAL_BYTES {
-                    return Err(ProviderAdapterError::SessionOpenFailed(format!(
-                        "Pi credential file '{filename}' exceeds {MAX_ISOLATED_CREDENTIAL_BYTES}-byte limit"
-                    )));
-                }
-                let to = guard.path.join(filename);
-                let mut open_opts = std::fs::OpenOptions::new();
-                open_opts.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    open_opts.mode(0o600);
-                }
-                let mut writer = open_opts.open(&to).map_err(|err| {
-                    ProviderAdapterError::SessionOpenFailed(format!(
-                        "failed to create isolated Pi file '{filename}': {err}"
-                    ))
-                })?;
-                let mut bounded = reader.take(MAX_ISOLATED_CREDENTIAL_BYTES + 1);
-                let copied = std::io::copy(&mut bounded, &mut writer).map_err(|err| {
-                    ProviderAdapterError::SessionOpenFailed(format!(
-                        "failed to copy Pi credential file '{filename}': {err}"
-                    ))
-                })?;
-                if copied > MAX_ISOLATED_CREDENTIAL_BYTES {
-                    return Err(ProviderAdapterError::SessionOpenFailed(format!(
-                        "Pi credential file '{filename}' exceeds {MAX_ISOLATED_CREDENTIAL_BYTES}-byte limit"
-                    )));
-                }
-            }
-        }
-        Ok(guard)
-    }
-
-    fn path_str(&self) -> String {
-        self.path.to_string_lossy().into_owned()
-    }
-}
-
-impl Drop for IsolatedAgentDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-fn extract_pi_model_ref(data: &Value) -> Option<PiModelRef> {
-    let model = data
-        .as_object()
-        .and_then(|o| o.get("model"))
-        .unwrap_or(data);
-    let provider = pi_record_str(model, "provider")?.to_owned();
-    let model_id = pi_record_str(model, "id")?.to_owned();
-    if provider.is_empty() || model_id.is_empty() {
-        return None;
-    }
-    Some(PiModelRef { provider, model_id })
-}
-
 struct SessionState {
     session_id: SessionId,
     thread_id: ThreadId,
-    tool_free: bool,
-    expected_tool_free_model: Option<PiModelRef>,
-    applied_model: Option<PiModelRef>,
+    applied_model: Option<String>,
     applied_thinking: Option<String>,
     next_prompt_id: u64,
     active_turn: Option<ActiveTurnState>,
@@ -652,7 +521,6 @@ struct PiSessionHandle {
     events: mpsc::UnboundedSender<ProviderEvent>,
     compacting: Arc<AtomicBool>,
     compaction_notify: Arc<Notify>,
-    _isolated_agent_dir: Option<IsolatedAgentDirGuard>,
 }
 
 impl PiSessionHandle {
@@ -795,7 +663,7 @@ impl PiSessionHandle {
 
 pub struct PiProviderAdapter {
     config: PiAdapterConfig,
-    model_cache: Arc<std::sync::RwLock<Vec<PiReportedModel>>>,
+    model_cache: Arc<Mutex<Vec<PiReportedModel>>>,
     sessions: Arc<Mutex<HashMap<SessionId, Arc<PiSessionHandle>>>>,
 }
 
@@ -803,7 +671,7 @@ impl PiProviderAdapter {
     pub fn new(config: PiAdapterConfig) -> Self {
         Self {
             config,
-            model_cache: Arc::new(std::sync::RwLock::new(Vec::new())),
+            model_cache: Arc::new(Mutex::new(Vec::new())),
             sessions: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -877,7 +745,7 @@ impl PiProviderAdapter {
             )
             .await?;
         let models = parse_available_models(&data)?;
-        *self.model_cache.write().expect("pi model cache poisoned") = models.clone();
+        *self.model_cache.lock().await = models.clone();
         Ok(models)
     }
 
@@ -887,86 +755,24 @@ impl PiProviderAdapter {
         model_slug: &str,
         thinking: Option<&str>,
     ) -> Result<(), ProviderAdapterError> {
-        let (is_tool_free, locked_expected) = {
-            let st = handle.state.lock().await;
-            (st.tool_free, st.expected_tool_free_model.clone())
-        };
-
-        if model_slug == PI_INHERIT_MODEL_SLUG {
-            if is_tool_free && locked_expected.is_some() {
-                return Err(ProviderAdapterError::TurnStartFailed(
-                    "Pi tool-free session cannot downgrade from its locked model to 'default'"
-                        .to_owned(),
-                ));
-            }
-        } else {
-            let mut cached = self
-                .model_cache
-                .read()
-                .expect("pi model cache poisoned")
-                .clone();
-
-            let parsed = if is_tool_free {
-                let mut lookup = lookup_reported_pi_model(model_slug, &cached);
-                if matches!(lookup, PiReportedModelLookup::NotFound)
-                    && let Ok(refreshed) = self.refresh_model_cache_via_conn(&handle.conn).await
-                {
-                    cached = refreshed;
-                    lookup = lookup_reported_pi_model(model_slug, &cached);
-                }
-                let resolved = match lookup {
-                    PiReportedModelLookup::Unique(model_ref) => model_ref,
-                    PiReportedModelLookup::Ambiguous => {
-                        return Err(ProviderAdapterError::TurnStartFailed(format!(
-                            "Pi tool-free model '{model_slug}' is ambiguous across distinct (provider, id) pairs"
-                        )));
-                    }
-                    PiReportedModelLookup::NotFound => {
-                        return Err(ProviderAdapterError::TurnStartFailed(format!(
-                            "Pi tool-free model '{model_slug}' has no authoritative structured catalog entry"
-                        )));
-                    }
-                };
-                if let Some(ref locked) = locked_expected
-                    && *locked != resolved
-                {
-                    return Err(ProviderAdapterError::TurnStartFailed(format!(
-                        "Pi tool-free model identity changed from ({}, {}) to ({}, {})",
-                        locked.provider, locked.model_id, resolved.provider, resolved.model_id
-                    )));
-                }
-                resolved
-            } else {
-                let mut lookup = lookup_reported_pi_model(model_slug, &cached);
-                if matches!(lookup, PiReportedModelLookup::NotFound)
-                    && let Ok(refreshed) = self.refresh_model_cache_via_conn(&handle.conn).await
-                {
-                    cached = refreshed;
-                    lookup = lookup_reported_pi_model(model_slug, &cached);
-                }
-                match lookup {
-                    PiReportedModelLookup::Unique(model_ref) => model_ref,
-                    PiReportedModelLookup::Ambiguous => {
-                        return Err(ProviderAdapterError::TurnStartFailed(format!(
-                            "Pi model '{model_slug}' is ambiguous across distinct (provider, id) pairs"
-                        )));
-                    }
-                    PiReportedModelLookup::NotFound => {
-                        resolve_pi_model_slug(model_slug, &cached).ok_or_else(|| {
-                            ProviderAdapterError::TurnStartFailed(format!(
-                                "Pi model '{model_slug}' must use provider/model format"
-                            ))
-                        })?
-                    }
-                }
-            };
-
+        if model_slug != PI_INHERIT_MODEL_SLUG {
             let needs_switch = {
                 let st = handle.state.lock().await;
-                st.applied_model.as_ref() != Some(&parsed)
+                st.applied_model.as_deref() != Some(model_slug)
             };
             if needs_switch {
-                let set_resp = handle
+                let mut cached = self.model_cache.lock().await.clone();
+                if find_reported_pi_model(model_slug, &cached).is_none()
+                    && let Ok(refreshed) = self.refresh_model_cache_via_conn(&handle.conn).await
+                {
+                    cached = refreshed;
+                }
+                let parsed = resolve_pi_model_slug(model_slug, &cached).ok_or_else(|| {
+                    ProviderAdapterError::TurnStartFailed(format!(
+                        "Pi model '{model_slug}' must use provider/model format"
+                    ))
+                })?;
+                handle
                     .conn
                     .request_with_timeout(
                         json!({
@@ -979,35 +785,8 @@ impl PiProviderAdapter {
                     .await
                     .map_err(|err| ProviderAdapterError::TurnStartFailed(err.to_string()))?;
 
-                if is_tool_free {
-                    let confirmed = match extract_pi_model_ref(&set_resp) {
-                        Some(model_ref) => Some(model_ref),
-                        None => {
-                            let state_resp = handle
-                                .conn
-                                .request_with_timeout(
-                                    json!({ "type": "get_state" }),
-                                    self.config.request_timeout,
-                                )
-                                .await
-                                .map_err(|err| {
-                                    ProviderAdapterError::TurnStartFailed(format!(
-                                        "Pi get_state failed while confirming tool-free model: {err}"
-                                    ))
-                                })?;
-                            extract_pi_model_ref(&state_resp)
-                        }
-                    };
-                    if confirmed.as_ref() != Some(&parsed) {
-                        return Err(ProviderAdapterError::TurnStartFailed(format!(
-                            "Pi failed to confirm tool-free model ({}, {}); got {:?}",
-                            parsed.provider, parsed.model_id, confirmed
-                        )));
-                    }
-                }
-
                 let mut st = handle.state.lock().await;
-                st.applied_model = Some(parsed);
+                st.applied_model = Some(model_slug.to_owned());
                 // Pi resets thinking to the target model's default on set_model.
                 st.applied_thinking = None;
             }
@@ -1054,19 +833,6 @@ impl ProviderAdapter for PiProviderAdapter {
         pi_capabilities()
     }
 
-    fn supports_tool_free_mode(&self) -> bool {
-        true
-    }
-
-    fn resolve_model_identity(&self, model_slug: &str) -> Option<cgear_contracts::ResolvedModelIdentity> {
-        let cached = self.model_cache.read().ok()?;
-        let found = find_reported_pi_model(model_slug, &cached)?;
-        Some(cgear_contracts::ResolvedModelIdentity {
-            provider: found.provider,
-            model_id: found.model_id,
-        })
-    }
-
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>, ProviderAdapterError> {
         let mut args = vec![
             "--mode".to_owned(),
@@ -1106,7 +872,7 @@ impl ProviderAdapter for PiProviderAdapter {
             models_res.map_err(|err| ProviderAdapterError::Protocol(err.to_string()))?;
         let reported = parse_available_models(&models_data)
             .map_err(|err| ProviderAdapterError::Protocol(err.to_string()))?;
-        *self.model_cache.write().expect("pi model cache poisoned") = reported.clone();
+        *self.model_cache.lock().await = reported.clone();
 
         Ok(build_catalog(&reported, state.as_ref()))
     }
@@ -1117,7 +883,6 @@ impl ProviderAdapter for PiProviderAdapter {
         events: mpsc::UnboundedSender<ProviderEvent>,
     ) -> Result<ProviderOpenSessionOutput, ProviderAdapterError> {
         let is_lead = input.runtime_policy.lead_gating == Some(LeadGatingPolicy::CoordinatorReadOnly);
-        let is_tool_free = input.runtime_policy.lead_gating == Some(LeadGatingPolicy::ToolFreeInference);
         let cwd = input.runtime_policy.cwd.as_deref();
         if self.sessions.lock().await.contains_key(&input.session_id) {
             return Err(ProviderAdapterError::SessionOpenFailed(format!(
@@ -1146,33 +911,24 @@ impl ProviderAdapter for PiProviderAdapter {
             base_env.insert(k.clone(), v.clone());
         }
 
-        let mcp = if is_tool_free {
-            None
-        } else {
-            self.config
-                .mcp
-                .clone()
-                .or_else(|| PiMcpConfig::from_env_map(&input.runtime_policy.env))
-        };
+        let mcp = self
+            .config
+            .mcp
+            .clone()
+            .or_else(|| PiMcpConfig::from_env_map(&input.runtime_policy.env));
 
-        let extra_mcp_env = if is_lead || is_tool_free {
+        let extra_mcp_env = if is_lead {
             None
         } else {
             extra_http_mcp_servers_json(&input.extra_mcp_servers)
         };
-        let developer_instructions_env = if is_tool_free {
-            None
-        } else {
-            input
-                .developer_instructions
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-        };
-        let extension_path = if is_tool_free {
-            None
-        } else if is_lead
+        let developer_instructions_env = input
+            .developer_instructions
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let extension_path = if is_lead
             || mcp.is_some()
             || extra_mcp_env.is_some()
             || developer_instructions_env.is_some()
@@ -1190,80 +946,22 @@ impl ProviderAdapter for PiProviderAdapter {
             None
         };
 
-        let mut launch = if is_tool_free {
-            build_pi_rpc_launch(
-                &[],
-                &base_env,
-                requested_resume.as_deref(),
-                None,
-                None,
-                cgear_contracts::permissions::RuntimeMode::ApprovalRequired,
-            )
-        } else {
-            build_pi_rpc_launch(
-                &self.config.extra_args,
-                &base_env,
-                requested_resume.as_deref(),
-                extension_path.as_deref(),
-                mcp.as_ref(),
-                input.runtime_policy.runtime_mode,
-            )
-        };
-        let isolated_agent_dir = if is_tool_free {
-            let env_for_agent_dir = base_env.clone();
-            let guard = tokio::task::spawn_blocking(move || {
-                IsolatedAgentDirGuard::create(&env_for_agent_dir)
-            })
-            .await
-            .map_err(|err| {
-                ProviderAdapterError::SessionOpenFailed(format!(
-                    "isolated Pi agent dir task failed: {err}"
-                ))
-            })??;
-            Some(guard)
-        } else {
-            None
-        };
-        if let Some(ref agent_dir) = isolated_agent_dir {
-            let agent_dir_str = agent_dir.path_str();
-            launch.args.push("--agent-dir".to_owned());
-            launch.args.push(agent_dir_str.clone());
-            launch
+        let mut launch = build_pi_rpc_launch(
+            &self.config.extra_args,
+            &base_env,
+            requested_resume.as_deref(),
+            extension_path.as_deref(),
+            mcp.as_ref(),
+            input.runtime_policy.runtime_mode,
+        );
+        let isolate_mcp = is_lead || input.runtime_policy.isolate_external_mcp;
+        if isolate_mcp
+            && !launch
                 .args
-                .push("--system-prompt".to_owned());
-            launch.args.push(
-                input
-                    .developer_instructions
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Respond with valid JSON only. Do not call any tools.")
-                    .to_owned(),
-            );
-            launch
-                .env
-                .insert("PI_CODING_AGENT_DIR".to_owned(), agent_dir_str);
-        }
-        if is_tool_free {
-            launch.args.push("--no-session".to_owned());
-            launch.args.push("--no-tools".to_owned());
-            launch.args.push("--no-extensions".to_owned());
-            launch.args.push("--no-mcp".to_owned());
-            launch.args.push("--no-skills".to_owned());
-            launch.args.push("--no-prompt-templates".to_owned());
-            launch.args.push("--no-themes".to_owned());
-            launch.args.push("--no-context-files".to_owned());
-            launch.args.push("--no-approve".to_owned());
-        } else {
-            let isolate_mcp = is_lead || input.runtime_policy.isolate_external_mcp;
-            if isolate_mcp
-                && !launch
-                    .args
-                    .iter()
-                    .any(|a| a == "--no-extensions" || a == "-ne")
-            {
-                launch.args.insert(2, "--no-extensions".to_owned());
-            }
+                .iter()
+                .any(|a| a == "--no-extensions" || a == "-ne")
+        {
+            launch.args.insert(2, "--no-extensions".to_owned());
         }
         if is_lead {
             launch.env.insert(
@@ -1304,23 +1002,19 @@ impl ProviderAdapter for PiProviderAdapter {
             }
         };
 
-        let native_thread_id = if is_tool_free {
-            format!("ephemeral-{}", input.session_id)
-        } else {
-            match pi_record_str(&state_data, "sessionFile")
-                .and_then(|file| resolve_session_file(cwd, file))
-            {
-                Some(file) => file,
-                None => {
-                    let has_display_id = pi_record_str(&state_data, "sessionId").is_some();
-                    conn.terminate().await;
-                    let detail = if has_display_id {
-                        "Pi get_state returned no persisted sessionFile (display sessionId cannot be used as a resume handle)"
-                    } else {
-                        "Pi get_state returned no persisted sessionFile"
-                    };
-                    return Err(ProviderAdapterError::SessionOpenFailed(detail.to_owned()));
-                }
+        let native_thread_id = match pi_record_str(&state_data, "sessionFile")
+            .and_then(|file| resolve_session_file(cwd, file))
+        {
+            Some(file) => file,
+            None => {
+                let has_display_id = pi_record_str(&state_data, "sessionId").is_some();
+                conn.terminate().await;
+                let detail = if has_display_id {
+                    "Pi get_state returned no persisted sessionFile (display sessionId cannot be used as a resume handle)"
+                } else {
+                    "Pi get_state returned no persisted sessionFile"
+                };
+                return Err(ProviderAdapterError::SessionOpenFailed(detail.to_owned()));
             }
         };
 
@@ -1333,50 +1027,17 @@ impl ProviderAdapter for PiProviderAdapter {
             )));
         }
 
-        let expected_tool_free_model = if is_tool_free
-            && input.model_selection.model != PI_INHERIT_MODEL_SLUG
-        {
-            let mut cached = self
-                .model_cache
-                .read()
-                .expect("pi model cache poisoned")
-                .clone();
-            let mut lookup = lookup_reported_pi_model(&input.model_selection.model, &cached);
-            if matches!(lookup, PiReportedModelLookup::NotFound)
-                && let Ok(refreshed) = self.refresh_model_cache_via_conn(&conn).await
-            {
-                cached = refreshed;
-                lookup = lookup_reported_pi_model(&input.model_selection.model, &cached);
-            }
-            match lookup {
-                PiReportedModelLookup::Unique(model_ref) => Some(model_ref),
-                PiReportedModelLookup::Ambiguous => {
-                    conn.terminate().await;
-                    return Err(ProviderAdapterError::SessionOpenFailed(format!(
-                        "Pi tool-free model '{}' is ambiguous across distinct (provider, id) pairs",
-                        input.model_selection.model
-                    )));
-                }
-                PiReportedModelLookup::NotFound => {
-                    conn.terminate().await;
-                    return Err(ProviderAdapterError::SessionOpenFailed(format!(
-                        "Pi tool-free model '{}' has no authoritative structured catalog entry",
-                        input.model_selection.model
-                    )));
-                }
-            }
-        } else {
-            None
-        };
-
-        let applied_model = extract_pi_model_ref(&state_data);
+        let applied_model = (|| {
+            let model = state_data.as_object()?.get("model")?;
+            let provider = pi_record_str(model, "provider")?;
+            let id = pi_record_str(model, "id")?;
+            Some(format!("{provider}/{id}"))
+        })();
         let applied_thinking = pi_record_str(&state_data, "thinkingLevel").map(ToOwned::to_owned);
 
         let session_state = Arc::new(Mutex::new(SessionState {
             session_id: input.session_id.clone(),
             thread_id: input.thread_id,
-            tool_free: is_tool_free,
-            expected_tool_free_model,
             applied_model,
             applied_thinking,
             next_prompt_id: 0,
@@ -1395,7 +1056,6 @@ impl ProviderAdapter for PiProviderAdapter {
             events,
             compacting: Arc::new(AtomicBool::new(false)),
             compaction_notify: Arc::new(Notify::new()),
-            _isolated_agent_dir: isolated_agent_dir,
         });
 
         {
@@ -1457,18 +1117,6 @@ impl ProviderAdapter for PiProviderAdapter {
                     "Pi session '{}' is closed",
                     input.session_id
                 )));
-            }
-            let turn_tool_free =
-                input.runtime_policy.lead_gating == Some(LeadGatingPolicy::ToolFreeInference);
-            if st.tool_free && !turn_tool_free {
-                return Err(ProviderAdapterError::TurnStartFailed(
-                    "cannot start a non-tool-free turn on a Pi tool-free session".to_owned(),
-                ));
-            }
-            if !st.tool_free && turn_tool_free {
-                return Err(ProviderAdapterError::TurnStartFailed(
-                    "cannot start a tool-free turn on a non-tool-free Pi session".to_owned(),
-                ));
             }
             if st.active_turn.is_some() {
                 return Err(ProviderAdapterError::TurnStartFailed(

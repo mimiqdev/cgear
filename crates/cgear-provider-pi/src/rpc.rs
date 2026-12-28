@@ -231,7 +231,6 @@ pub struct PiRpcConnection {
     state: Arc<Mutex<TransportState>>,
     down_rx: watch::Receiver<Option<PiRpcError>>,
     exit_rx: watch::Receiver<Option<Option<i32>>>,
-    kill_notify: Arc<tokio::sync::Notify>,
     terminated: Arc<Mutex<bool>>,
 }
 
@@ -293,10 +292,8 @@ impl PiRpcConnection {
             diagnosing_stdout_close: false,
         }));
 
-        let kill_notify = Arc::new(tokio::sync::Notify::new());
-
-        // Exit watcher owns `child` and actively kills + reaps it if `kill_notify` fires.
-        tokio::spawn(watch_child_exit(child, exit_tx, Arc::clone(&kill_notify)));
+        // Exit watcher runs before stdout reader so immediate crashes populate exit_rx.
+        tokio::spawn(watch_child_exit(child, exit_tx));
 
         // Stderr drain prevents pipe deadlock; log length only to avoid leaking prompts/secrets.
         tokio::spawn(drain_stderr(stderr));
@@ -354,7 +351,6 @@ impl PiRpcConnection {
                 state,
                 down_rx,
                 exit_rx,
-                kill_notify,
                 terminated: Arc::new(Mutex::new(false)),
             },
             events_rx,
@@ -483,124 +479,53 @@ impl PiRpcConnection {
             return;
         };
 
+        if self.exit_rx.borrow().is_some() {
+            return;
+        }
+
         #[cfg(unix)]
         {
-            // Keep signaling the process group even if the direct child already exited,
-            // so SIGTERM-ignoring descendants in the group cannot survive.
-            if !process_group_alive(pid) {
+            if !signal_process_group(pid, "TERM").await {
                 return;
             }
-            let _ = signal_process_group(pid, libc::SIGTERM);
             let deadline = tokio::time::Instant::now() + TERMINATION_GRACE;
             while tokio::time::Instant::now() < deadline {
-                if !process_group_alive(pid) {
+                if self.exit_rx.borrow().is_some() || !process_group_alive(pid).await {
                     return;
                 }
                 tokio::time::sleep(TERMINATION_POLL_INTERVAL).await;
             }
-            // Escalate to SIGKILL for the entire process group and wait until gone (bounded).
-            if process_group_alive(pid) {
-                let _ = signal_process_group(pid, libc::SIGKILL);
-                self.kill_notify.notify_one();
-                let kill_deadline = tokio::time::Instant::now() + TERMINATION_GRACE;
-                while tokio::time::Instant::now() < kill_deadline {
-                    if !process_group_alive(pid) {
-                        break;
-                    }
-                    tokio::time::sleep(TERMINATION_POLL_INTERVAL).await;
-                }
-                let mut exit_rx = self.exit_rx.clone();
-                let _ = tokio::time::timeout(STDOUT_CLOSE_EXIT_WAIT, exit_rx.changed()).await;
+            // Re-check exit state before SIGKILL to avoid signaling a recycled pgid.
+            if self.exit_rx.borrow().is_none() && process_group_alive(pid).await {
+                let _ = signal_process_group(pid, "KILL").await;
             }
         }
 
         #[cfg(not(unix))]
         {
             let _ = pid;
-            self.kill_notify.notify_one();
-            let mut exit_rx = self.exit_rx.clone();
-            let _ = tokio::time::timeout(TERMINATION_GRACE, exit_rx.changed()).await;
         }
     }
 }
 
 impl Drop for PiRpcConnection {
     fn drop(&mut self) {
+        // Ensure transport_down state is recorded; Tokio's `kill_on_drop(true)` reaps the child if still running.
         if let Ok(mut st) = self.state.try_lock() {
             st.fail_transport(PiRpcError::Closed("pi connection dropped".into()));
-        }
-        // Only terminate if the connection was not already explicitly terminated;
-        // watcher task receives `kill_notify` and reaps the child immediately.
-        if let Some(pid) = self.pid {
-            let _ = pid;
-            // Watcher task wakes immediately, kills the entire process group, and reaps `child`.
-            self.kill_notify.notify_one();
         }
     }
 }
 
-async fn watch_child_exit(
-    mut child: Child,
-    exit_tx: watch::Sender<Option<Option<i32>>>,
-    kill_notify: Arc<tokio::sync::Notify>,
-) {
-    let pgid = child.id();
-    let (code, killed_early) = tokio::select! {
-        res = child.wait() => match res {
-            Ok(status) => (status.code(), false),
-            Err(err) => {
-                debug!("pi wait error: {err}");
-                (None, false)
-            }
-        },
-        _ = kill_notify.notified() => {
-            #[cfg(unix)]
-            if let Some(pid) = pgid {
-                let _ = signal_process_group(pid, libc::SIGKILL);
-            }
-            let _ = child.kill().await;
-            let code = match child.wait().await {
-                Ok(status) => status.code(),
-                Err(err) => {
-                    debug!("pi wait after kill error: {err}");
-                    None
-                }
-            };
-            (code, true)
+async fn watch_child_exit(mut child: Child, exit_tx: watch::Sender<Option<Option<i32>>>) {
+    let code = match child.wait().await {
+        Ok(status) => status.code(),
+        Err(err) => {
+            debug!("pi wait error: {err}");
+            None
         }
     };
     let _ = exit_tx.send(Some(code));
-
-    // POSIX guarantees a PGID is not recycled while any member process remains alive.
-    // Keep owning process-group cleanup even after the direct child exits so surviving
-    // SIGTERM-ignoring descendants are killed when `kill_notify` fires.
-    #[cfg(unix)]
-    if let Some(pid) = pgid {
-        if killed_early {
-            let kill_deadline = tokio::time::Instant::now() + TERMINATION_GRACE;
-            while tokio::time::Instant::now() < kill_deadline && process_group_alive(pid) {
-                let _ = signal_process_group(pid, libc::SIGKILL);
-                tokio::time::sleep(TERMINATION_POLL_INTERVAL).await;
-            }
-        } else {
-            while process_group_alive(pid) {
-                tokio::select! {
-                    _ = kill_notify.notified() => {
-                        let _ = signal_process_group(pid, libc::SIGKILL);
-                        let kill_deadline = tokio::time::Instant::now() + TERMINATION_GRACE;
-                        while tokio::time::Instant::now() < kill_deadline && process_group_alive(pid) {
-                            let _ = signal_process_group(pid, libc::SIGKILL);
-                            tokio::time::sleep(TERMINATION_POLL_INTERVAL).await;
-                        }
-                        break;
-                    }
-                    _ = tokio::time::sleep(TERMINATION_POLL_INTERVAL) => {}
-                }
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = killed_early;
 }
 
 async fn drain_stderr(mut stderr: tokio::process::ChildStderr) {
@@ -750,28 +675,21 @@ pub(crate) fn summarize_pi_error(error: Option<&Value>) -> String {
 }
 
 #[cfg(unix)]
-fn signal_process_group(pid: u32, signal: libc::c_int) -> Result<(), i32> {
-    let Ok(pgid) = i32::try_from(pid) else {
-        return Err(libc::ESRCH);
-    };
-    if pgid <= 0 {
-        return Err(libc::ESRCH);
-    }
-    // SAFETY: kill(-pgid, signal) signals the child's own process group (created via process_group(0)).
-    if unsafe { libc::kill(-pgid, signal) } == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(libc::EINVAL))
-    }
+async fn signal_process_group(pid: u32, signal: &str) -> bool {
+    Command::new("kill")
+        .arg(format!("-{signal}"))
+        .arg("--")
+        .arg(format!("-{pid}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 #[cfg(unix)]
-fn process_group_alive(pid: u32) -> bool {
-    match signal_process_group(pid, 0) {
-        Ok(()) => true,
-        // Only ESRCH proves the process group no longer exists; errors like EPERM mean it is still alive.
-        Err(code) => code != libc::ESRCH,
-    }
+async fn process_group_alive(pid: u32) -> bool {
+    signal_process_group(pid, "0").await
 }

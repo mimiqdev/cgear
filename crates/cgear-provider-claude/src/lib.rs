@@ -189,11 +189,6 @@ impl ProviderAdapter for ClaudeAdapter {
             lead_enforcement: LeadEnforcementLevel::Enforced,
         }
     }
-    fn supports_tool_free_mode(&self) -> bool {
-        // Claude CLI --help documents that admin-managed policy settings and managed plugin hooks
-        // still execute even with --bare, so Claude cannot strictly guarantee zero hooks/plugins.
-        false
-    }
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>, Error> {
         catalog::probe(self).await
     }
@@ -202,11 +197,6 @@ impl ProviderAdapter for ClaudeAdapter {
         input: ProviderOpenSessionInput,
         events: Events,
     ) -> Result<ProviderOpenSessionOutput, Error> {
-        if input.runtime_policy.lead_gating == Some(LeadGatingPolicy::ToolFreeInference) {
-            return Err(Error::SessionOpenFailed(
-                "Claude adapter does not guarantee hook/plugin-free execution for tool-free inference".into(),
-            ));
-        }
         let mut sessions = self.sessions.lock().await;
         if input.model_selection.instance_id != self.instance
             || sessions.contains_key(&input.session_id)
@@ -258,14 +248,6 @@ impl ProviderAdapter for ClaudeAdapter {
         {
             return Err(Error::TurnStartFailed(
                 "Busy or mismatched Claude session".into(),
-            ));
-        }
-        let is_tool_free = s.open.runtime_policy.lead_gating
-            == Some(LeadGatingPolicy::ToolFreeInference)
-            || input.runtime_policy.lead_gating == Some(LeadGatingPolicy::ToolFreeInference);
-        if is_tool_free {
-            return Err(Error::TurnStartFailed(
-                "Claude adapter does not guarantee hook/plugin-free execution for tool-free inference".into(),
             ));
         }
         let is_lead = s.open.runtime_policy.lead_gating
