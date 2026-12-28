@@ -1,5 +1,5 @@
 use cgear_contracts::{
-    Actor, AttentionRequestKind, CommandId, CommandReceiptStatus, CreationSource, DelegatedTaskId,
+    Actor, AttentionRequestKind, AutomationPauseReason, CommandId, CommandReceiptStatus, CreationSource, DelegatedTaskId,
     DelegatedWakePolicy, InteractionMode, IsoDateTime, ModelSelection, OrchestrationCommand,
     ProjectId, ProviderEvent, ProviderInstanceId, RequestId, RunId, RuntimeMode,
     RuntimeRequestKind, SecretDeliveryMode, SecretRequestStatus, ShellStreamMessage, ThreadId,
@@ -183,6 +183,8 @@ async fn spawn_worker(
             target_project_id: Some(target_project_id.clone()),
             target_thread_id: None,
             context_policy: None,
+            acceptance: None,
+            reviews_task_id: None,
         })
         .await
         .expect("spawn worker");
@@ -321,6 +323,23 @@ async fn shell_snapshot_and_live_attention_cover_runtime_secret_paused_and_summa
     assert!(saw_live_attention, "expected live AttentionUpdated broadcast on pause");
 }
 
+/// The Topic's pause reason and the reason on its `automation_paused` Needs You item.
+fn topic_pause_reasons(
+    orch: &Orchestrator,
+    topic_id: &TopicId,
+) -> (Option<AutomationPauseReason>, Option<AutomationPauseReason>) {
+    let db = orch.db().lock().unwrap();
+    let topic = ProjectionStore::get_topic_shell(db.connection(), topic_id)
+        .unwrap()
+        .unwrap();
+    let item_reason = ProjectionStore::list_pending_attention(db.connection())
+        .unwrap()
+        .into_iter()
+        .find(|item| item.request_kind == AttentionRequestKind::AutomationPaused)
+        .and_then(|item| item.pause_reason);
+    (topic.automation_pause_reason, item_reason)
+}
+
 #[tokio::test]
 async fn topic_automation_paused_blocks_auto_wake_and_allows_human_then_resumes() {
     let (orch, dir) = new_orchestrator();
@@ -374,6 +393,10 @@ async fn topic_automation_paused_blocks_auto_wake_and_allows_human_then_resumes(
         .await
         .expect("pause topic");
     assert_eq!(pause.status, CommandReceiptStatus::Accepted);
+    assert_eq!(
+        topic_pause_reasons(&orch, &topic_id),
+        (Some(AutomationPauseReason::Manual), Some(AutomationPauseReason::Manual)),
+    );
 
     // Worker completes while Topic is paused.
     orch.ingest_provider_event(ProviderEvent::TurnSettled {
@@ -532,6 +555,13 @@ async fn topic_max_auto_turns_auto_pauses_and_resume_grants_fresh_budget() {
             .unwrap()
     };
     assert!(paused_topic.automation_paused);
+    assert_eq!(
+        topic_pause_reasons(&orch, &topic_id),
+        (
+            Some(AutomationPauseReason::AutoTurnBudget),
+            Some(AutomationPauseReason::AutoTurnBudget),
+        ),
+    );
 
     // Resuming grants a fresh auto-turn budget so Task 2 delivers cleanly without re-pausing!
     let resume = orch
@@ -552,6 +582,7 @@ async fn topic_max_auto_turns_auto_pauses_and_resume_grants_fresh_budget() {
         .await
         .expect("resume");
     assert_eq!(resume.status, CommandReceiptStatus::Accepted);
+    assert_eq!(topic_pause_reasons(&orch, &topic_id), (None, None));
 
     let out2_after_resume = orch
         .deliver_delegated_result(&lead_tid, &task2, None)
@@ -1037,6 +1068,8 @@ async fn paused_topic_blocks_delegation_and_queue_resume_and_unpause_promotes_qu
             target_project_id: Some(proj.clone()),
             target_thread_id: None,
             context_policy: None,
+            acceptance: None,
+            reviews_task_id: None,
         })
         .await
         .expect("deleg while paused");

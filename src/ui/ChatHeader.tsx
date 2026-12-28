@@ -54,10 +54,8 @@ import {
 import { type IconName, UiIcon, UiIconButton } from "./icons";
 import { describeError, dispatchChecked } from "./logic";
 import { CompactSelect, UiButton, UiErrorBanner, UiField, UiToggle, UiTooltip } from "./primitives";
-import {
-  resolveTopicEnforcementBadge,
-  type TopicViewMode,
-} from "./topicUiLogic";
+import type { TopicViewMode } from "../runtime/navigationHistory";
+import { resolveTopicEnforcementBadge } from "./topicUiLogic";
 import {
   EMPTY_PROJECT_SCRIPT_DRAFT,
   PROJECT_SCRIPT_CONFLICT_MESSAGE,

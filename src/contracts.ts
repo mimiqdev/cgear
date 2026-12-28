@@ -1165,6 +1165,71 @@ export type DelegatedTaskWorkState =
   | "failed"
   | "cancelled";
 
+export type DelegatedAcceptor = "lead" | "user" | "reviewer";
+
+export interface DelegatedAcceptancePolicy {
+  resultSchema?: unknown;
+  requiredArtifacts?: string[];
+  criteria?: string[];
+  acceptor: DelegatedAcceptor;
+}
+
+export type DelegatedAcceptanceState =
+  | "pending"
+  | "accepted"
+  | "changes_requested"
+  | "blocked";
+
+export interface DelegatedEvidenceRef {
+  reference: string;
+  required: boolean;
+  present: boolean | null;
+}
+
+export interface DelegatedEvidenceCheck {
+  name: string;
+  command?: string;
+  exitCode?: number;
+  output?: string;
+}
+
+export interface DelegatedEvidence {
+  childRunId: RunId;
+  revision?: string;
+  unavailableReason?: string;
+  submitted: boolean;
+  result?: unknown;
+  artifacts?: DelegatedEvidenceRef[];
+  commits?: DelegatedEvidenceRef[];
+  checks?: DelegatedEvidenceCheck[];
+  unverified?: string[];
+  missing?: string[];
+  recordedAt: IsoDateTime;
+}
+
+export interface DelegatedAcceptanceDecision {
+  state: DelegatedAcceptanceState;
+  actor: DelegatedAcceptor;
+  childRunId: RunId;
+  revision?: string;
+  note?: string;
+  decidedAt: IsoDateTime;
+}
+
+export interface DelegatedAcceptance {
+  policy: DelegatedAcceptancePolicy;
+  state: DelegatedAcceptanceState;
+  evidence?: DelegatedEvidence;
+  decision?: DelegatedAcceptanceDecision;
+  reviewerTaskId?: DelegatedTaskId;
+}
+
+export interface DelegatedReviewTarget {
+  taskId: DelegatedTaskId;
+  childRunId: RunId;
+  revision?: string;
+}
+
 export type ThreadGoalStatus = "active" | "paused" | "completed" | "cancelled";
 
 export interface ThreadGoal {
@@ -1247,6 +1312,9 @@ export interface TopicMemoryHistoryRecord {
   createdAt: IsoDateTime;
 }
 
+/** Why Topic automation is paused: a person paused it, or the Lead used its auto-turn budget. */
+export type AutomationPauseReason = "manual" | "auto_turn_budget";
+
 export interface TopicShell {
   id: TopicId;
   slug: string;
@@ -1259,6 +1327,8 @@ export interface TopicShell {
   strictEnforcement: boolean;
   workerRuntimeCeiling: RuntimeMode;
   automationPaused: boolean;
+  /** Set exactly when `automationPaused` is true. */
+  automationPauseReason?: AutomationPauseReason;
   maxAutoTurnsPerHumanTurn: number;
   defaultModelSelection?: ModelSelection;
   status: TopicStatus;
@@ -1618,6 +1688,8 @@ export interface DelegatedTaskRecord {
     | { state: "acknowledged"; observedByRunId: RunId | null };
   observedByParentRunId?: RunId;
   notificationDisposedAt?: IsoDateTime | null;
+  acceptance?: DelegatedAcceptance;
+  reviewTarget?: DelegatedReviewTarget;
   createdAt: IsoDateTime;
   updatedAt: IsoDateTime;
   completedAt: IsoDateTime | null;
@@ -1918,6 +1990,8 @@ export type OrchestrationCommand =
       targetProjectId?: ProjectId;
       targetThreadId?: ThreadId;
       contextPolicy?: ThreadContextPolicy;
+      acceptance?: DelegatedAcceptancePolicy;
+      reviewsTaskId?: DelegatedTaskId;
     }
   | {
       type: "delegatedTaskCancel";
@@ -1943,6 +2017,17 @@ export type OrchestrationCommand =
       type: "delegatedTaskAcknowledgeCompletion";
       commandId: CommandId;
       taskId: DelegatedTaskId;
+    }
+  | {
+      type: "delegatedTaskRecordAcceptance";
+      commandId: CommandId;
+      taskId: DelegatedTaskId;
+      childRunId: RunId;
+      revision?: string;
+      state: DelegatedAcceptanceState;
+      actor: DelegatedAcceptor;
+      actorThreadId?: ThreadId;
+      note?: string;
     }
   | {
       type: "leadResummarize";
@@ -2193,6 +2278,8 @@ export interface PendingAttentionItem {
   createdAt: IsoDateTime;
   /** Set only for `summary_interrupted`; `requestId` is then the task id. */
   interruptedSummary?: InterruptedSummary;
+  /** Set only for `automation_paused`. */
+  pauseReason?: AutomationPauseReason;
 }
 
 export interface InterruptedSummary {

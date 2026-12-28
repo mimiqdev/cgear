@@ -481,6 +481,7 @@ mod tests {
         "runtime_requests",
         "delegated_tasks",
         "delegated_completion_delivery",
+        "delegated_task_acceptance",
         "delegated_result_reports",
         "notification_mailbox",
         "events",

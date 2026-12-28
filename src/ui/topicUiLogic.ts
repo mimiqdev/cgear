@@ -17,8 +17,6 @@ import type { RecentModelEntry, SavedEnvironment } from "../runtime/storage";
 import { encodeModelValue, RUNTIME_MODES, runtimeModeAllowed } from "./logic";
 import { isLoopbackHost } from "./peerLinkPairing";
 
-export type TopicViewMode = "chat" | "overview";
-
 export function narrowRuntimeModeToCeiling(
   mode: RuntimeMode,
   ceiling: RuntimeMode,

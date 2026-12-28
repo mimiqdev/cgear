@@ -1,3 +1,4 @@
+pub mod acceptance;
 pub mod activity;
 pub mod assistant_citations;
 pub mod attachments;
