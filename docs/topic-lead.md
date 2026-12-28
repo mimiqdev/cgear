@@ -281,6 +281,16 @@ enforcement        : 'enforced' | 'advisory' | 'unsupported'
     * **区分 C-Gear 主动 compact 与 Provider 会话内原生自动压缩**：现网 [effect_worker.rs:1467](../crates/cgear-core/src/effect_worker.rs#L1467) 复用活跃会话时不调用 `open_session`，而 Pi 等引擎可在同一会话内完成原生自动压缩。PR-1B 须监听 Provider 的会话内压缩事件（或在无事件信号时于下一正式回合保守重注权威快照），并配独立验收用例验证压缩后不失忆。
   * 会话中途 Brief/Memory 发生更新时，首版在下一正式回合附带紧凑的当前权威快照（或明确 revision 提示引导按需读取），**不做脆弱的异步 Delta 确认状态机**，待后续按各 Provider 真实确认点演进。
 
+### 4.3 Worker 委派上下文（#123，2026-12-28）
+Worker 的可见提示仍是 Lead 写的 `task`（即 Lead 的执行计划）。服务端另外为每个 Topic 委派任务组装一份 `DelegationContextRecord`，存于 `delegated_task_contexts`（与 #125 的 `acceptance` 字段分离，本表不含验收条件）：
+* **用户原话**：沿委派运行的 `parent_run_id` 回溯到首个由人类发起的 Lead 运行，取其用户消息作为 `request`，并附上此后 Lead 线程中的人类消息作为 `correction`（按原文保存，排除唤醒通知与 `leadResummarize` 等服务端消息）。自动唤醒派发的任务因此保留原始请求。
+* **约束选择**：必选为 Topic 内全部活跃 `locked` 条目；普通 Worker 另附活跃的未锁定 `constraint` / `decision`，不含 `fact` / `open_question`。`topic_memory_entries.project_id` 为空表示整个 Topic，否则只发给该项目的 Worker；Lead 经 `cgear_topic_memory_upsert(projectId)` 设定，`projectId` 必须是已绑定项目。
+* **预算与溢出**：`locked` 条目永不截断，目标项目内合计超过 32 KB 时拒绝派发并列出各条目大小；请求原文 8 KB、每条更正 4 KB、合计 16 KB，未锁定条目 6 KB，Brief 4 KB，超出部分以截断标记或省略 ID 标明，可用 `cgear_task_context_get` 读取全文。
+* **注入**：`EffectWorker` 在任务运行开始前按当前记录重建并保存上下文，以 `<delegation_context untrusted_data="true">` 段落置于 `[Current request]` 之前。同一 Worker 线程中的非委派运行仅在新建原生会话时重发最近一次上下文。
+* **更正与过期**：上下文记录所用消息 ID 与条目修订号。Lead 收到新的人类消息、适用条目变化或 Brief 修订时，进行中任务的上下文标记 `stale` 并列出变化；运行中的 Worker 不被打断，由 Lead 决定 Steer 或取消。排队运行、重试、重启与 `targetThreadId` 续派均按当前记录重建，并在 `changes` 中列出相对上一版（续派时相对同线程上一任务）的变化，已撤回的约束不会复活。
+* **盲审**：`blind` Worker 只收到用户原话与适用的 `locked` 条目，无 Brief、未锁定记忆或其他 Worker 内容；`cgear_task_context_get` 对其开放，但只读取本线程任务的上下文。
+* **可见性**：`task_status` 返回 `delegationContext` 索引（来源、条目与修订号、过期变化）；Worker 时间线在委派提示上方显示只读的「Delegation context」折叠卡片与「Requirements changed」标记；Topic Memory 编辑器可选择适用项目并在列表中显示项目标签。
+
 ---
 
 ## 5. 编排、跨项目目标路由、暂停控制与 Session 轮换
@@ -342,8 +352,9 @@ enforcement        : 'enforced' | 'advisory' | 'unsupported'
 | `cgear_topic_get` | Lead / 非 blind Worker | 读取 Brief、关联项目、活跃子任务投影与 Memory 概览 |
 | `cgear_topic_memory_list` | Lead / 非 blind Worker | 分页/按 `kind`/`status` 列出 Memory 摘要与 `slug` |
 | `cgear_topic_memory_get` | Lead / 非 blind Worker | 按 `slug` 读取完整 Memory 与来源锚点 |
-| `cgear_topic_memory_upsert` | **仅 Lead** | 按 `slug` 写入/更新（强制 `expectedRevision`，禁止触碰 `locked=1`） |
+| `cgear_topic_memory_upsert` | **仅 Lead** | 按 `slug` 写入/更新（强制 `expectedRevision`，禁止触碰 `locked=1`；可选 `projectId` 限定适用项目） |
 | `cgear_topic_memory_supersede` | **仅 Lead** | 将非 `locked` 条目标记为 `superseded`（强制 `expectedRevision`） |
+| `cgear_task_context_get` | Topic Worker（含 blind） | 读取本线程任务的委派上下文：无参数返回索引与过期变化，`itemId` / `slug` / `brief` 按字节分页返回全文（见 §4.3） |
 | `cgear_topic_thread_read` | **仅 Lead** | `(threadId, itemId?, before?, after?, query?, cursor?, maxBytes?)`，有界分页、精准与相邻补读（见下） |
 | `cgear_git_status` | Lead（及普通线程） | 只读 Git 状态摘要（分支、HEAD、ahead/behind、有界 dirty/untracked 列表）；支持 `projectId` 或授权 Worker `threadId`，拒绝 `topic_scratch`、未绑定项目与 `blind` Worker |
 | `cgear_git_diff` | Lead（及普通线程） | 只读、字节有界 Git diff（支持 `statOnly`、`staged`、`baseRef`/`headRef`、`path`、`maxBytes`）；禁用外部 diff/textconv/pager，严格校验 ref/path 并拒绝 `topic_scratch`、未绑定项目与 `blind` Worker |

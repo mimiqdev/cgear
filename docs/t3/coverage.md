@@ -342,6 +342,8 @@ A43 `2f4354b`、A17 `37b111b` 与 A18 `f903871` 加主线接线。Rust 全工作
 
 2026-12-27 · #124 人工输入优先（基线 `0888e0d`；对照 T3 Code `089d27e2` 的 `QueuedRunOrder.ts`，上游无人工优先，属有意差异）。已实现派发时人工消息优先、含人工输入的回合只接收自己派发的结果、失败回合后不让后台输入插队。已验证：`cargo test --offline -p cgear-core`（含 `human_turn_priority` 8 项回放）与 `cargo test --offline -p cgear-server`。界面、契约和表结构无改动。真实服务商时序、运行中服务实机交互未验证。规则与代价见 [orchestration.md](orchestration.md#人工输入优先2026-12-27124)。
 
+2026-12-28 · #123 委派上下文信封（基线 `331d3f3`，属 C-Gear Topic + Lead 能力，无 T3 对照项）。已实现服务端组装的委派上下文：用户原始请求、后续人工纠正、按项目范围筛选的锁定约束与相关记忆，在 Worker 回合开始时重建并注入提示，人工消息、记忆或 Brief 变更后标记过期；新增 `cgear_task_context_get`、`task_status` 的上下文索引、记忆 `projectId` 范围，以及时间线中的 Delegation context 卡片。已验证：`cgear-core`、`cgear-server`、`cgear-contracts` 相关测试（`-D warnings`）、`nsh check`、`nsh test`、Web 打包、`check-repo`，并在隔离服务中查看卡片折叠与展开状态。真实服务商下的 Worker 会话未验证。验收标准字段由 #125 负责，不在本项范围。规则见 [topic-lead.md](../topic-lead.md) §4.3。
+
 ### NSH 延期项
 
 **DELAY A19 · 原生凭据保护（2026-12-23）**。T3 `739704f1` 的 `packages/client-runtime/src/connection/credentialStore.ts` 将凭据与资料分离。运行 `nsh --version` 确认 0.10.1 (b799cb0)，查阅 `src/.nsh/types/nsh/index.d.ts:452-469` 及 `~/.nsh/runtime/web/nsh.js:2032-2056`，宿主只提供明文 Storage，Linux 无可用密钥环接口。按用户决定暂用明文，配对页提示风险。建议 NSH 提供系统密钥环读写、删除、能力查询及锁定错误，在 Linux 接入 Secret Service 或 KWallet。接口可用后在有、无及锁定密钥环环境复测配对、重载、轮换和撤销，确认受保护路径不写明文。见 A19 记录。

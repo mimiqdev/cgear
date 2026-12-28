@@ -1297,8 +1297,70 @@ export interface TopicMemoryEntry {
   sourceAnchors?: TopicMemorySourceAnchor[];
   eventDate?: string;
   reviewAfter?: string;
+  /** Bound project this entry applies to; absent applies Topic-wide. */
+  projectId?: ProjectId;
   createdAt: IsoDateTime;
   updatedAt: IsoDateTime;
+}
+
+export type DelegationSourceRole = "request" | "correction";
+
+export interface DelegationSourceMessage {
+  itemId: TurnItemId;
+  runId?: RunId;
+  role: DelegationSourceRole;
+  sentAt: IsoDateTime;
+  text: string;
+}
+
+export interface DelegationConstraint {
+  entryId: TopicMemoryEntryId;
+  slug: string;
+  kind: TopicMemoryKind;
+  revision: number;
+  locked: boolean;
+  projectId?: ProjectId;
+  content: string;
+}
+
+export type DelegationContextChangeKind =
+  | "constraint_added"
+  | "constraint_revised"
+  | "constraint_withdrawn"
+  | "correction_added"
+  | "brief_revised";
+
+export interface DelegationContextChange {
+  kind: DelegationContextChangeKind;
+  slug?: string;
+  itemId?: TurnItemId;
+  fromRevision?: number;
+  toRevision?: number;
+}
+
+export interface DelegationContextStale {
+  since: IsoDateTime;
+  changes: DelegationContextChange[];
+}
+
+export interface DelegationContextRecord {
+  taskId: DelegatedTaskId;
+  parentThreadId: ThreadId;
+  childThreadId: ThreadId;
+  topicId: TopicId;
+  projectId: ProjectId;
+  contextPolicy: ThreadContextPolicy;
+  revision: number;
+  runId?: RunId;
+  originRunId?: RunId;
+  sources: DelegationSourceMessage[];
+  constraints: DelegationConstraint[];
+  briefRevision?: number;
+  brief?: string;
+  topicRevision: number;
+  changes?: DelegationContextChange[];
+  stale?: DelegationContextStale;
+  assembledAt: IsoDateTime;
 }
 
 export interface TopicMemoryHistoryRecord {
@@ -1728,6 +1790,7 @@ export interface ThreadDetail {
   items: TurnItem[];
   pendingRequests: RuntimeRequest[];
   delegatedTasks: DelegatedTaskRecord[];
+  delegationContexts?: DelegationContextRecord[];
   checkpoints: CheckpointRecord[];
   hasEarlierItems?: boolean;
   totalItemCount?: number;
@@ -2153,6 +2216,7 @@ export type OrchestrationCommand =
       sourceAnchors?: TopicMemorySourceAnchor[];
       eventDate?: string;
       reviewAfter?: string;
+      projectId?: ProjectId;
     }
   | {
       type: "topicMemorySupersede";
@@ -2211,7 +2275,8 @@ export type OrchestrationEvent =
       entry: TopicMemoryEntry;
       history: TopicMemoryHistoryRecord;
     }
-  | { type: "topicThreadAttachmentChanged"; topicId: TopicId; thread: ThreadShell };
+  | { type: "topicThreadAttachmentChanged"; topicId: TopicId; thread: ThreadShell }
+  | { type: "delegationContextUpdated"; context: DelegationContextRecord };
 
 export type EffectLane = "turnStart" | "control" | "notification";
 
@@ -2394,6 +2459,11 @@ export type ThreadStreamMessage =
       type: "delegatedTaskUpdated";
       seq: number;
       task: DelegatedTaskRecord;
+    }
+  | {
+      type: "delegationContextUpdated";
+      seq: number;
+      context: DelegationContextRecord;
     }
   | {
       type: "previewStateUpdated";

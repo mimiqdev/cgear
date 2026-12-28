@@ -480,6 +480,7 @@ mod tests {
         "turn_items",
         "runtime_requests",
         "delegated_tasks",
+        "delegated_task_contexts",
         "delegated_completion_delivery",
         "delegated_task_acceptance",
         "delegated_result_reports",

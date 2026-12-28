@@ -438,6 +438,7 @@ async fn topic_markdown_export_writes_deterministic_file_and_blocks_unbound_proj
             source_anchors: Vec::new(),
             event_date: None,
             review_after: None,
+            project_id: None,
             expected_revision: None,
         })
         .await

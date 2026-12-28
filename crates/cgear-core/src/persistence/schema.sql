@@ -238,6 +238,23 @@ CREATE TABLE IF NOT EXISTS delegated_tasks (
     completed_at TEXT
 );
 
+-- Server-assembled user intent and Topic constraints for one delegated Topic task
+-- (`DelegationContextRecord`). Rebuilt when the task's run starts; `stale` marks
+-- requirements that changed while the task was still active.
+CREATE TABLE IF NOT EXISTS delegated_task_contexts (
+    task_id TEXT PRIMARY KEY REFERENCES delegated_tasks(task_id) ON DELETE CASCADE,
+    child_thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    parent_thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    context_json TEXT NOT NULL CHECK (json_valid(context_json)),
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_delegated_task_contexts_child
+    ON delegated_task_contexts(child_thread_id);
+
+CREATE INDEX IF NOT EXISTS idx_delegated_task_contexts_parent
+    ON delegated_task_contexts(parent_thread_id);
+
 CREATE TABLE IF NOT EXISTS delegated_completion_delivery (
     task_id TEXT PRIMARY KEY REFERENCES delegated_tasks(task_id) ON DELETE CASCADE,
     delivery_json TEXT NOT NULL CHECK (json_valid(delivery_json)
@@ -436,6 +453,7 @@ CREATE TABLE IF NOT EXISTS topic_memory_entries (
     source_anchors_json TEXT NOT NULL DEFAULT '[]',
     event_date TEXT,
     review_after TEXT,
+    project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE (topic_id, slug)

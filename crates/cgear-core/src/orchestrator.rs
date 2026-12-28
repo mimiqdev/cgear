@@ -11154,6 +11154,8 @@ fn build_command(
                 (mode, None)
             };
 
+            // Filled by `push_delegation_context_event`; kept out of this large frame.
+            let mut context_events: Vec<PendingEvent> = Vec::new();
             // Idle Worker follow-up: reuse an existing idle child thread while creating a brand-new
             // DelegatedTask + child_run so completion wakeups, approvals, and grants stay isolated.
             if let Some(existing_child_id) = target_thread_id {
@@ -11295,6 +11297,28 @@ fn build_command(
                 existing_child.latest_message_preview = Some(preview_text(&task));
                 existing_child.item_count = existing_child.item_count.saturating_add(1);
                 existing_child.updated_at = now.clone();
+                if let Some(error) = push_delegation_context_event(
+                    tx,
+                    &crate::delegation_context::ContextTarget {
+                        task_id: &task_id,
+                        parent_thread_id: &parent_thread_id,
+                        parent_run_id: &parent_run_id,
+                        child_thread_id: &existing_child_id,
+                        project_id: &existing_child.project_id,
+                        context_policy: existing_child.context_policy,
+                        run_id: Some(&child_run_id),
+                    },
+                    true,
+                    &now,
+                    &mut context_events,
+                )? {
+                    return Ok(CommandDecision::Reject {
+                        aggregate_kind: AggregateKind::Thread,
+                        aggregate_id: parent_thread_id.to_string(),
+                        command_type,
+                        error,
+                    });
+                }
                 let delegated_task = DelegatedTaskRecord {
                     task_id,
                     parent_thread_id: parent_thread_id.clone(),
@@ -11323,35 +11347,37 @@ fn build_command(
                     completed_at: None,
                     preset,
                 };
+                let mut events = vec![
+                    thread_event(
+                        &existing_child_id,
+                        OrchestrationEvent::ThreadUpdated {
+                            thread: existing_child,
+                        },
+                    ),
+                    thread_event(
+                        &existing_child_id,
+                        OrchestrationEvent::RunUpdated { run: child_run },
+                    ),
+                    thread_event(
+                        &existing_child_id,
+                        OrchestrationEvent::TurnItemUpserted {
+                            item: child_prompt_item,
+                        },
+                    ),
+                    thread_event(
+                        &parent_thread_id,
+                        OrchestrationEvent::DelegatedTaskUpdated {
+                            task: delegated_task,
+                        },
+                    ),
+                ];
+                events.append(&mut context_events);
                 return Ok(CommandDecision::Commit(CommandCommit {
                     command_id,
                     aggregate_kind: AggregateKind::Thread,
                     aggregate_id: parent_thread_id.to_string(),
                     command_type,
-                    events: vec![
-                        thread_event(
-                            &existing_child_id,
-                            OrchestrationEvent::ThreadUpdated {
-                                thread: existing_child,
-                            },
-                        ),
-                        thread_event(
-                            &existing_child_id,
-                            OrchestrationEvent::RunUpdated { run: child_run },
-                        ),
-                        thread_event(
-                            &existing_child_id,
-                            OrchestrationEvent::TurnItemUpserted {
-                                item: child_prompt_item,
-                            },
-                        ),
-                        thread_event(
-                            &parent_thread_id,
-                            OrchestrationEvent::DelegatedTaskUpdated {
-                                task: delegated_task,
-                            },
-                        ),
-                    ],
+                    events,
                     effects: vec![PendingEffect::new(
                         existing_child_id.clone(),
                         OutboxEffect::StartTurn {
@@ -11461,6 +11487,28 @@ fn build_command(
                 .or_else(|| parent_thread.link_origin.clone())
                 .or_else(|| caller_link_origin.cloned());
 
+            if let Some(error) = push_delegation_context_event(
+                tx,
+                &crate::delegation_context::ContextTarget {
+                    task_id: &task_id,
+                    parent_thread_id: &parent_thread_id,
+                    parent_run_id: &parent_run_id,
+                    child_thread_id: &child_thread_id,
+                    project_id: &resolved_project_id,
+                    context_policy: context_policy.unwrap_or(ThreadContextPolicy::Normal),
+                    run_id: Some(&child_run_id),
+                },
+                false,
+                &now,
+                &mut context_events,
+            )? {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: parent_thread_id.to_string(),
+                    command_type,
+                    error,
+                });
+            }
             let child_thread = ThreadShell {
                 id: child_thread_id.clone(),
                 project_id: resolved_project_id,
@@ -11581,7 +11629,8 @@ fn build_command(
                 preset,
             };
 
-            // Ordering matters for FK constraints: child_thread -> child_run -> turn_item -> delegated_task.
+            // Ordering matters for FK constraints:
+            // child_thread -> child_run -> turn_item -> delegated_task -> delegation context.
             let mut events = vec![
                 thread_event(
                     &child_thread_id,
@@ -11609,6 +11658,7 @@ fn build_command(
             if let Some(task) = setup.reviewed_task {
                 events.push(thread_event(&parent_thread_id, OrchestrationEvent::DelegatedTaskUpdated { task: *task }));
             }
+            events.append(&mut context_events);
             Ok(CommandDecision::Commit(CommandCommit {
                 command_id,
                 aggregate_kind: AggregateKind::Thread,
@@ -13303,6 +13353,36 @@ fn is_thread_topic_automation_paused(tx: &Transaction<'_>, thread: &ThreadShell)
         return Ok(true);
     }
     Ok(false)
+}
+
+/// Appends the delegation context event for a Topic task (nothing outside Topics), or returns
+/// the rejection message when its locked constraints cannot all be delivered. A follow-up
+/// diffs against the Worker thread's previous context. Kept out of line so the large
+/// `DelegatedTaskCreate` arm does not hold the context and event in its own stack frame.
+#[inline(never)]
+fn push_delegation_context_event(
+    tx: &Transaction<'_>,
+    target: &crate::delegation_context::ContextTarget<'_>,
+    follow_up: bool,
+    now: &IsoDateTime,
+    events: &mut Vec<PendingEvent>,
+) -> Result<Option<String>> {
+    let previous = if follow_up {
+        ProjectionStore::list_delegation_contexts_for_child(tx, target.child_thread_id, 1)?.pop()
+    } else {
+        None
+    };
+    match crate::delegation_context::assemble(tx, target, previous.as_ref(), now)? {
+        None => Ok(None),
+        Some(crate::delegation_context::Assembly::Overflow(message)) => Ok(Some(message)),
+        Some(crate::delegation_context::Assembly::Ready(context)) => {
+            events.push(thread_event(
+                target.child_thread_id,
+                OrchestrationEvent::DelegationContextUpdated { context },
+            ));
+            Ok(None)
+        }
+    }
 }
 
 fn read_topic_auto_turns_used(tx: &Transaction<'_>, topic_id: &TopicId) -> Result<u64> {

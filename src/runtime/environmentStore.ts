@@ -133,6 +133,8 @@ function inferThreadId(msg: ThreadStreamMessage): ThreadId | null {
       return msg.request.threadId;
     case "delegatedTaskUpdated":
       return msg.task.parentThreadId;
+    case "delegationContextUpdated":
+      return msg.context.childThreadId;
     case "previewStateUpdated":
       return msg.state.threadId;
     case "synchronized":
@@ -808,6 +810,17 @@ export class EnvironmentStore {
         return {
           ...detail,
           delegatedTasks: upsertById(detail.delegatedTasks, msg.task, (task) => task.taskId),
+          seq: msg.seq,
+        };
+
+      case "delegationContextUpdated":
+        return {
+          ...detail,
+          delegationContexts: upsertById(
+            detail.delegationContexts ?? [],
+            msg.context,
+            (context) => context.taskId,
+          ),
           seq: msg.seq,
         };
 

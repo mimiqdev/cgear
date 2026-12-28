@@ -1897,6 +1897,71 @@ impl ProviderSessionManager {
     }
 }
 
+/// Returns the delegation context to inject for `run` and whether the run is the task's own.
+/// A delegated Topic run rebuilds and stores its task's context first; a locked-constraint
+/// overflow fails the run. Other runs in a Worker thread get the thread's latest context.
+fn refresh_delegation_context(
+    orchestrator: &Orchestrator,
+    thread_id: &ThreadId,
+    run: &cgear_contracts::RunRecord,
+) -> Result<Option<(cgear_contracts::DelegationContextRecord, bool)>> {
+    let Some(task_id) = run.delegated_task_id.as_ref() else {
+        let db = orchestrator.db().lock().expect("database mutex poisoned");
+        return Ok(
+            ProjectionStore::list_delegation_contexts_for_child(db.connection(), thread_id, 1)?
+                .pop()
+                .map(|context| (context, false)),
+        );
+    };
+    let mut overflow = None;
+    let mut assembled = None;
+    orchestrator.event_sink().write_internal_with(|tx| {
+        let Some(task) = ProjectionStore::get_delegated_task(tx, task_id)? else {
+            return Ok(InternalWrite::default());
+        };
+        let Some(child) = ProjectionStore::get_thread_shell(tx, &task.child_thread_id)? else {
+            return Ok(InternalWrite::default());
+        };
+        let stored = ProjectionStore::get_delegation_context(tx, task_id)?;
+        let target = crate::delegation_context::ContextTarget {
+            task_id,
+            parent_thread_id: &task.parent_thread_id,
+            parent_run_id: &task.parent_run_id,
+            child_thread_id: &child.id,
+            project_id: &child.project_id,
+            context_policy: child.context_policy,
+            run_id: Some(&run.id),
+        };
+        match crate::delegation_context::assemble(tx, &target, stored.as_ref(), &IsoDateTime::now())?
+        {
+            None => Ok(InternalWrite::default()),
+            Some(crate::delegation_context::Assembly::Overflow(message)) => {
+                overflow = Some(message);
+                Ok(InternalWrite::default())
+            }
+            Some(crate::delegation_context::Assembly::Ready(context)) => {
+                let changed = stored.as_ref() != Some(&context);
+                assembled = Some(context.clone());
+                if !changed {
+                    return Ok(InternalWrite::default());
+                }
+                Ok(InternalWrite {
+                    events: vec![PendingEvent {
+                        aggregate_kind: AggregateKind::Thread,
+                        stream_id: child.id.to_string(),
+                        event: OrchestrationEvent::DelegationContextUpdated { context },
+                    }],
+                    ..Default::default()
+                })
+            }
+        }
+    })?;
+    if let Some(message) = overflow {
+        anyhow::bail!("{message}");
+    }
+    Ok(assembled.map(|context| (context, true)))
+}
+
 async fn close_and_stop_active_session(orchestrator: &Orchestrator, active: ActiveSession) {
     let _ = tokio::time::timeout(
         INTERRUPT_TIMEOUT,
@@ -3082,6 +3147,10 @@ async fn execute_effect(
                     }
                 }
 
+                // Topic Workers: rebuild the delegation context from stored records before the
+                // session opens, so a retry or restart uses current requirements.
+                let delegation_context = refresh_delegation_context(&orchestrator, thread_id, &run)?;
+
                 let open_input = ProviderOpenSessionInput {
                     session_id: SessionId::generate(),
                     thread_id: thread_id.clone(),
@@ -3332,6 +3401,22 @@ async fn execute_effect(
                 let mut has_labeled_context = false;
                 let mut injected_topic_revision: Option<u64> = None;
                 let observed_compaction_gen = acquisition.observed_compaction_generation;
+                if let Some((ref context, delegated_run)) = delegation_context {
+                    // Every delegated run carries its task's context. A later run in the same
+                    // Worker thread re-sends it only when a new native session lost it.
+                    let fresh_session = !acquisition.reused_existing
+                        && matches!(
+                            acquisition.open_disposition,
+                            Some(
+                                cgear_contracts::SessionOpenDisposition::Created
+                                    | cgear_contracts::SessionOpenDisposition::Unconfirmed
+                            )
+                        );
+                    if delegated_run || fresh_session {
+                        sections.push(crate::delegation_context::render(context, !delegated_run));
+                        has_labeled_context = true;
+                    }
+                }
                 if let Some((topic_rev, ref assembled)) = assembled_lead_prompt {
                     let provider_lacks_compaction_signal = matches!(
                         acquisition.adapter.driver(),

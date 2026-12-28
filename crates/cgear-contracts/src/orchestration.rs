@@ -725,8 +725,116 @@ pub struct TopicMemoryEntry {
     pub event_date: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_after: Option<String>,
+    /// Bound project this entry applies to; `None` applies Topic-wide.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
     pub created_at: IsoDateTime,
     pub updated_at: IsoDateTime,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DelegationSourceRole {
+    /// The human message that started the Lead turn chain behind this task.
+    Request,
+    /// A later human message to the Lead, which may correct the request.
+    Correction,
+}
+
+/// One human message to the Lead, copied verbatim when the context was assembled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegationSourceMessage {
+    pub item_id: TurnItemId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<RunId>,
+    pub role: DelegationSourceRole,
+    pub sent_at: IsoDateTime,
+    pub text: String,
+}
+
+/// One Topic memory entry at the revision the context used.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegationConstraint {
+    pub entry_id: TopicMemoryEntryId,
+    pub slug: String,
+    pub kind: TopicMemoryKind,
+    pub revision: u64,
+    /// Locked entries are mandatory and never truncated or omitted.
+    pub locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DelegationContextChangeKind {
+    ConstraintAdded,
+    ConstraintRevised,
+    ConstraintWithdrawn,
+    CorrectionAdded,
+    BriefRevised,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegationContextChange {
+    pub kind: DelegationContextChangeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<TurnItemId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_revision: Option<u64>,
+}
+
+/// Requirements that changed after the context was assembled and before the task ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegationContextStale {
+    pub since: IsoDateTime,
+    pub changes: Vec<DelegationContextChange>,
+}
+
+/// Server-assembled user intent and Topic constraints for one delegated Topic task.
+/// Built from stored records at dispatch and rebuilt when the task's run starts, so the
+/// Worker never depends on the Lead copying the user's words into `task`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegationContextRecord {
+    pub task_id: DelegatedTaskId,
+    pub parent_thread_id: ThreadId,
+    pub child_thread_id: ThreadId,
+    pub topic_id: TopicId,
+    pub project_id: ProjectId,
+    pub context_policy: ThreadContextPolicy,
+    /// Increments each time the assembled content changes for this task.
+    pub revision: u64,
+    /// Run the context was last assembled for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<RunId>,
+    /// First human Lead run behind the task; `None` when no human turn started the chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_run_id: Option<RunId>,
+    pub sources: Vec<DelegationSourceMessage>,
+    pub constraints: Vec<DelegationConstraint>,
+    /// Omitted for blind Workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief: Option<String>,
+    pub topic_revision: u64,
+    /// What changed relative to the previous revision, or to the previous task on the same
+    /// Worker thread for a follow-up.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<DelegationContextChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale: Option<DelegationContextStale>,
+    pub assembled_at: IsoDateTime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1259,6 +1367,9 @@ pub struct ThreadDetail {
     pub items: Vec<TurnItem>,
     pub pending_requests: Vec<RuntimeRequest>,
     pub delegated_tasks: Vec<DelegatedTaskRecord>,
+    /// Delegation contexts of tasks that run in this thread as a Worker, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delegation_contexts: Vec<DelegationContextRecord>,
     #[serde(default)]
     pub checkpoints: Vec<CheckpointRecord>,
     #[serde(default)]
@@ -1800,6 +1911,9 @@ pub enum OrchestrationCommand {
         event_date: Option<String>,
         #[serde(default)]
         review_after: Option<String>,
+        /// Bound project the entry applies to; omitted applies Topic-wide.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<ProjectId>,
     },
     #[serde(rename_all = "camelCase")]
     TopicMemorySupersede {
@@ -2010,6 +2124,8 @@ pub enum OrchestrationEvent {
         topic_id: TopicId,
         thread: ThreadShell,
     },
+    #[serde(rename_all = "camelCase")]
+    DelegationContextUpdated { context: DelegationContextRecord },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -2222,6 +2338,11 @@ pub enum ThreadStreamMessage {
     RequestUpdated { seq: u64, request: RuntimeRequest },
     #[serde(rename_all = "camelCase")]
     DelegatedTaskUpdated { seq: u64, task: DelegatedTaskRecord },
+    #[serde(rename_all = "camelCase")]
+    DelegationContextUpdated {
+        seq: u64,
+        context: DelegationContextRecord,
+    },
     #[serde(rename_all = "camelCase")]
     PreviewStateUpdated {
         seq: u64,
