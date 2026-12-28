@@ -395,6 +395,7 @@ CREATE TABLE IF NOT EXISTS topics (
     worker_runtime_ceiling TEXT NOT NULL DEFAULT 'full-access'
         CHECK (worker_runtime_ceiling IN ('approval-required', 'auto-accept-edits', 'auto', 'full-access')),
     automation_paused INTEGER NOT NULL DEFAULT 0 CHECK (automation_paused IN (0, 1)),
+    automation_pause_reason TEXT CHECK (automation_pause_reason IN ('manual', 'auto_turn_budget')),
     max_auto_turns_per_human_turn INTEGER NOT NULL DEFAULT 15 CHECK (max_auto_turns_per_human_turn >= 0),
     default_model_selection_json TEXT,
     status TEXT NOT NULL DEFAULT 'active'

@@ -350,10 +350,17 @@ impl ProjectionStore {
             std::collections::HashMap::new();
         let mut archived_topic_ids: std::collections::HashSet<TopicId> =
             std::collections::HashSet::new();
-        let mut paused_topics: Vec<(TopicId, ThreadId, String, String)> = Vec::new();
+        let mut paused_topics: Vec<(
+            TopicId,
+            ThreadId,
+            String,
+            String,
+            Option<cgear_contracts::AutomationPauseReason>,
+        )> = Vec::new();
         {
             let mut stmt = conn.prepare_cached(
-                "SELECT id, lead_thread_id, title, status, automation_paused, updated_at
+                "SELECT id, lead_thread_id, title, status, automation_paused, updated_at,
+                        automation_pause_reason
                  FROM topics",
             )?;
             let rows = stmt.query_map([], |row| {
@@ -364,16 +371,18 @@ impl ProjectionStore {
                     row.get::<_, String>(3)?,
                     row.get::<_, i64>(4)? != 0,
                     row.get::<_, String>(5)?,
+                    row.get::<_, Option<String>>(6)?,
                 ))
             })?;
             for row in rows {
-                let (tid_str, lead_str, title, status, paused, updated_at) = row?;
+                let (tid_str, lead_str, title, status, paused, updated_at, reason) = row?;
+                let reason = reason.map(|raw| enum_from_str(&raw)).transpose()?;
                 let tid = TopicId::new(tid_str);
                 topic_by_lead.insert(lead_str.clone(), tid.clone());
                 if status == "archived" {
                     archived_topic_ids.insert(tid);
                 } else if status == "active" && paused {
-                    paused_topics.push((tid, ThreadId::new(lead_str), title, updated_at));
+                    paused_topics.push((tid, ThreadId::new(lead_str), title, updated_at, reason));
                 }
             }
         }
@@ -484,6 +493,7 @@ impl ProjectionStore {
                     summary,
                     created_at: IsoDateTime::new(created_at),
                     interrupted_summary: None,
+                    pause_reason: None,
                 });
             }
         }
@@ -532,12 +542,19 @@ impl ProjectionStore {
                     summary: reason.filter(|s| !s.trim().is_empty()),
                     created_at: IsoDateTime::new(created_at),
                     interrupted_summary: None,
+                    pause_reason: None,
                 });
             }
         }
 
         // 3. Paused active Topics.
-        for (topic_id, lead_thread_id, title, updated_at) in paused_topics {
+        for (topic_id, lead_thread_id, title, updated_at, reason) in paused_topics {
+            let summary = match reason {
+                Some(cgear_contracts::AutomationPauseReason::AutoTurnBudget) => {
+                    "The Lead used its auto-turn budget; resume automation to continue."
+                }
+                _ => "Automatic wakeups are paused; resume automation when ready.",
+            };
             items.push(PendingAttentionItem {
                 thread_id: lead_thread_id,
                 topic_id: Some(topic_id.clone()),
@@ -545,11 +562,10 @@ impl ProjectionStore {
                 request_kind: AttentionRequestKind::AutomationPaused,
                 request_id: format!("topic-paused:{topic_id}"),
                 title: format!("Topic paused: {title}"),
-                summary: Some(
-                    "Automatic wakeups are paused; resume automation when ready.".to_owned(),
-                ),
+                summary: Some(summary.to_owned()),
                 created_at: IsoDateTime::new(updated_at),
                 interrupted_summary: None,
+                pause_reason: reason,
             });
         }
 
@@ -580,6 +596,7 @@ impl ProjectionStore {
                     child_run_id: result.child_run_id,
                     recovery_run_id: result.recovery_run_id,
                 }),
+                pause_reason: None,
             });
         }
 
@@ -2845,8 +2862,8 @@ impl ProjectionStore {
                 id, slug, title, brief_md, brief_revision, lead_thread_id, scratch_project_id,
                 lead_mode, strict_enforcement, worker_runtime_ceiling, automation_paused,
                 max_auto_turns_per_human_turn, default_model_selection_json,
-                status, revision, created_at, updated_at, archived_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                status, revision, created_at, updated_at, archived_at, automation_pause_reason
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 brief_md = excluded.brief_md,
@@ -2855,6 +2872,7 @@ impl ProjectionStore {
                 strict_enforcement = excluded.strict_enforcement,
                 worker_runtime_ceiling = excluded.worker_runtime_ceiling,
                 automation_paused = excluded.automation_paused,
+                automation_pause_reason = excluded.automation_pause_reason,
                 max_auto_turns_per_human_turn = excluded.max_auto_turns_per_human_turn,
                 default_model_selection_json = excluded.default_model_selection_json,
                 status = excluded.status,
@@ -2880,6 +2898,11 @@ impl ProjectionStore {
                 topic.created_at.as_str(),
                 topic.updated_at.as_str(),
                 topic.archived_at.as_ref().map(IsoDateTime::as_str),
+                topic
+                    .automation_pause_reason
+                    .as_ref()
+                    .map(enum_to_str)
+                    .transpose()?,
             ],
         )?;
         Ok(())
@@ -2904,13 +2927,13 @@ impl ProjectionStore {
             "SELECT id, slug, title, brief_md, brief_revision, lead_thread_id, scratch_project_id,
                     lead_mode, strict_enforcement, worker_runtime_ceiling, automation_paused,
                     max_auto_turns_per_human_turn, default_model_selection_json,
-                    status, revision, created_at, updated_at, archived_at
+                    status, revision, created_at, updated_at, archived_at, automation_pause_reason
              FROM topics ORDER BY updated_at DESC"
         } else {
             "SELECT id, slug, title, brief_md, brief_revision, lead_thread_id, scratch_project_id,
                     lead_mode, strict_enforcement, worker_runtime_ceiling, automation_paused,
                     max_auto_turns_per_human_turn, default_model_selection_json,
-                    status, revision, created_at, updated_at, archived_at
+                    status, revision, created_at, updated_at, archived_at, automation_pause_reason
              FROM topics WHERE status != 'archived' ORDER BY updated_at DESC"
         };
         let mut stmt = conn.prepare_cached(sql)?;
@@ -2930,7 +2953,7 @@ impl ProjectionStore {
             "SELECT id, slug, title, brief_md, brief_revision, lead_thread_id, scratch_project_id,
                     lead_mode, strict_enforcement, worker_runtime_ceiling, automation_paused,
                     max_auto_turns_per_human_turn, default_model_selection_json,
-                    status, revision, created_at, updated_at, archived_at
+                    status, revision, created_at, updated_at, archived_at, automation_pause_reason
              FROM topics WHERE id = ?1",
             [topic_id.as_str()],
             map_topic_row,
@@ -2950,7 +2973,7 @@ impl ProjectionStore {
             "SELECT id, slug, title, brief_md, brief_revision, lead_thread_id, scratch_project_id,
                     lead_mode, strict_enforcement, worker_runtime_ceiling, automation_paused,
                     max_auto_turns_per_human_turn, default_model_selection_json,
-                    status, revision, created_at, updated_at, archived_at
+                    status, revision, created_at, updated_at, archived_at, automation_pause_reason
              FROM topics WHERE slug = ?1",
             [slug],
             map_topic_row,
@@ -2973,7 +2996,7 @@ impl ProjectionStore {
             "SELECT id, slug, title, brief_md, brief_revision, lead_thread_id, scratch_project_id,
                     lead_mode, strict_enforcement, worker_runtime_ceiling, automation_paused,
                     max_auto_turns_per_human_turn, default_model_selection_json,
-                    status, revision, created_at, updated_at, archived_at
+                    status, revision, created_at, updated_at, archived_at, automation_pause_reason
              FROM topics WHERE scratch_project_id = ?1",
             [project_id.as_str()],
             map_topic_row,
@@ -2996,7 +3019,7 @@ impl ProjectionStore {
             "SELECT id, slug, title, brief_md, brief_revision, lead_thread_id, scratch_project_id,
                     lead_mode, strict_enforcement, worker_runtime_ceiling, automation_paused,
                     max_auto_turns_per_human_turn, default_model_selection_json,
-                    status, revision, created_at, updated_at, archived_at
+                    status, revision, created_at, updated_at, archived_at, automation_pause_reason
              FROM topics WHERE lead_thread_id = ?1",
             [thread_id.as_str()],
             map_topic_row,
@@ -4605,6 +4628,11 @@ fn map_topic_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TopicShell> {
     let status: TopicStatus =
         enum_from_str(&row.get::<_, String>(13)?).map_err(from_sql_err)?;
     let archived_at: Option<String> = row.get(17)?;
+    let automation_pause_reason = row
+        .get::<_, Option<String>>(18)?
+        .map(|raw| enum_from_str(&raw))
+        .transpose()
+        .map_err(from_sql_err)?;
     Ok(TopicShell {
         id: TopicId::new(row.get::<_, String>(0)?),
         slug: row.get(1)?,
@@ -4617,6 +4645,7 @@ fn map_topic_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TopicShell> {
         strict_enforcement: row.get::<_, i64>(8)? != 0,
         worker_runtime_ceiling,
         automation_paused: row.get::<_, i64>(10)? != 0,
+        automation_pause_reason,
         max_auto_turns_per_human_turn: row.get::<_, i64>(11)?.max(0) as u32,
         default_model_selection,
         status,

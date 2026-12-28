@@ -3,6 +3,7 @@ import { FileReadResult } from "./FileReadResult";
 import { fileReadExcerpt } from "./fileReadExcerpt";
 import { SecretRequestCard } from "./SecretRequestCard";
 import type { SecretRequestItem } from "./secretRequest";
+import type { JumpRequest } from "./jumpRequest";
 import type { Accessor, Bounds, ListRef, Modifiers, ScrollEvent, ScrollRef, ViewRef, ViewToken } from "nsh";
 import { batch, cleanup, computed, effect, Image, keymap, List, Scroll, signal, Text, untracked, View } from "nsh";
 import {
@@ -176,6 +177,11 @@ export interface TimelineVimController {
   openSearch: () => void;
 }
 
+/** Where a Timeline jump request lands: a turn item or a cited assistant message. */
+export type TimelineJumpTarget =
+  | { readonly kind: "item"; readonly itemId: TurnItemId }
+  | { readonly kind: "citation"; readonly citation: AssistantCitation };
+
 export interface TimelineProps {
   registry: ClientRegistry;
   threadId?: ThreadId | null;
@@ -187,13 +193,12 @@ export interface TimelineProps {
   onQuoteCitation?: (citation: AssistantCitation, options?: { openComment?: boolean; sourceBounds?: Bounds }) => void;
   onAskInSideChat?: (citation: AssistantCitation) => void;
   onJumpToCitation?: (citation: AssistantCitation) => void;
-  requestedItemId?: TurnItemId | null;
-  onClearRequestedItem?: () => void;
+  /** The pending item or citation jump. Call `onJumpHandled` once it ran. */
+  jumpRequest?: JumpRequest<TimelineJumpTarget> | null;
+  onJumpHandled?: (nonce: number) => void;
   onOpenThread?: (threadId: ThreadId | null) => void;
   citationEditorOpen?: boolean;
   modalOpen?: boolean;
-  requestedCitation?: AssistantCitationJumpRequest | null;
-  onClearRequestedCitation?: () => void;
   onVimController?: (controller: TimelineVimController | null) => void;
   sendingStarterPrompt?: boolean;
   onboardingDismissed?: boolean;
@@ -629,6 +634,20 @@ export function Timeline(props: TimelineProps) {
   let lastCitationKey: string | null = null;
   let lastCitationCursorId: string | null = null;
   let lastScrolledSearchKey: string | null = null;
+  const requestedItemId = (): TurnItemId | null => {
+    const request = props.jumpRequest ?? null;
+    return request?.target.kind === "item" ? request.target.itemId : null;
+  };
+  const requestedCitation = (): AssistantCitationJumpRequest | null => {
+    const request = props.jumpRequest ?? null;
+    return request?.target.kind === "citation"
+      ? { citation: request.target.citation, activation: request.nonce }
+      : null;
+  };
+  const finishJump = (kind: TimelineJumpTarget["kind"]) => {
+    const request = untracked(() => props.jumpRequest ?? null);
+    if (request !== null && request.target.kind === kind) props.onJumpHandled?.(request.nonce);
+  };
   let pendingPaginationAnchor: { threadId: ThreadId; itemId: TurnItemId; prevCount: number } | null =
     null;
   let savedFocusBeforeSearch: { focus?: () => void; isConnected?: boolean } | null = null;
@@ -1861,7 +1880,7 @@ export function Timeline(props: TimelineProps) {
     const list = items();
     const anchor = pendingPaginationAnchor;
     if (anchor === null || threadId !== anchor.threadId) return;
-    if ((props.requestedItemId ?? null) !== null) {
+    if (requestedItemId() !== null) {
       pendingPaginationAnchor = null;
       return;
     }
@@ -1884,8 +1903,8 @@ export function Timeline(props: TimelineProps) {
     const segs = segments();
     if (
       context === null ||
-      (props.requestedItemId ?? null) !== null ||
-      (props.requestedCitation ?? null) !== null ||
+      requestedItemId() !== null ||
+      requestedCitation() !== null ||
       pendingPaginationAnchor !== null ||
       segs.length === 0 ||
       !stickToBottom()
@@ -1899,8 +1918,8 @@ export function Timeline(props: TimelineProps) {
         anchorScrollTimer = null;
         if (
           readyContext() === context &&
-          (props.requestedItemId ?? null) === null &&
-          (props.requestedCitation ?? null) === null &&
+          requestedItemId() === null &&
+          requestedCitation() === null &&
           stickToBottom()
         ) {
           listRef?.scrollToEnd({ animated: false });
@@ -2007,7 +2026,7 @@ export function Timeline(props: TimelineProps) {
   };
 
   effect(() => {
-    const reqId = props.requestedItemId ?? null;
+    const reqId = requestedItemId();
     const threadId = targetThreadId();
     const currentDetail = detail();
     const list = items();
@@ -2068,12 +2087,12 @@ export function Timeline(props: TimelineProps) {
           }
         }, 120);
       }, 32);
-      props.onClearRequestedItem?.();
+      finishJump("item");
       return;
     }
 
     if (currentDetail.items.some(item => item.id === reqId)) {
-      props.onClearRequestedItem?.();
+      finishJump("item");
       return;
     }
     if (isLoading) return;
@@ -2087,7 +2106,7 @@ export function Timeline(props: TimelineProps) {
       void loadEarlier(reqId);
       return;
     }
-    props.onClearRequestedItem?.();
+    finishJump("item");
   });
 
   const revealCitationInMessage = (
@@ -2234,7 +2253,7 @@ export function Timeline(props: TimelineProps) {
   };
 
   effect(() => {
-    const req = props.requestedCitation ?? null;
+    const req = requestedCitation();
     const envId = props.registry.activeEnvironmentId();
     const threadId = targetThreadId();
     const currentDetail = detail();
@@ -2261,7 +2280,7 @@ export function Timeline(props: TimelineProps) {
         tone: "warning",
         message: "Cited source belongs to a different thread or environment.",
       });
-      props.onClearRequestedCitation?.();
+      finishJump("citation");
       return;
     }
 
@@ -2274,7 +2293,7 @@ export function Timeline(props: TimelineProps) {
     const matched = list.find((entry) => entry.id === req.citation.messageId);
     if (matched !== undefined) {
       revealCitationInMessage(matched, req.citation, envId, threadId, req.activation);
-      props.onClearRequestedCitation?.();
+      finishJump("citation");
       return;
     }
 
@@ -2293,7 +2312,7 @@ export function Timeline(props: TimelineProps) {
       tone: "warning",
       message: "Cited source message is no longer available in this thread.",
     });
-    props.onClearRequestedCitation?.();
+    finishJump("citation");
   });
 
   const jumpToLatest = () => {
@@ -2493,8 +2512,8 @@ export function Timeline(props: TimelineProps) {
         keyExtractor={(seg) => seg.key}
         estimatedItemSize={120}
         initialScrollAtEnd={
-          (props.requestedItemId ?? null) === null &&
-          (props.requestedCitation ?? null) === null
+          requestedItemId() === null &&
+          requestedCitation() === null
         }
         maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 48, animated: false }}
         onScroll={handleScroll}

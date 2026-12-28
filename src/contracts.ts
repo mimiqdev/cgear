@@ -1312,6 +1312,9 @@ export interface TopicMemoryHistoryRecord {
   createdAt: IsoDateTime;
 }
 
+/** Why Topic automation is paused: a person paused it, or the Lead used its auto-turn budget. */
+export type AutomationPauseReason = "manual" | "auto_turn_budget";
+
 export interface TopicShell {
   id: TopicId;
   slug: string;
@@ -1324,6 +1327,8 @@ export interface TopicShell {
   strictEnforcement: boolean;
   workerRuntimeCeiling: RuntimeMode;
   automationPaused: boolean;
+  /** Set exactly when `automationPaused` is true. */
+  automationPauseReason?: AutomationPauseReason;
   maxAutoTurnsPerHumanTurn: number;
   defaultModelSelection?: ModelSelection;
   status: TopicStatus;
@@ -2271,6 +2276,8 @@ export interface PendingAttentionItem {
   createdAt: IsoDateTime;
   /** Set only for `summary_interrupted`; `requestId` is then the task id. */
   interruptedSummary?: InterruptedSummary;
+  /** Set only for `automation_paused`. */
+  pauseReason?: AutomationPauseReason;
 }
 
 export interface InterruptedSummary {

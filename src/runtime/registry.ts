@@ -133,19 +133,27 @@ import type {
 } from "../contracts";
 import { EnvironmentStore } from "./environmentStore";
 import {
+  applyWorkspaceLocationChange,
+  DEFAULT_WORKSPACE_VIEW,
   findNavigationStep,
-  isNavigationTargetNavigable,
+  isWorkspaceLocationNavigable,
   MAX_NAVIGATION_HISTORY,
+  nextWorkspaceView,
   pruneDeletedNavigationEntries,
   pruneNavigationForEnvironment,
   pushNavigationEntry,
-  resolveNavigationTarget,
+  resolveWorkspaceLocation,
   type NavigationDirection,
   type NavigationEvent,
   type NavigationHistoryState,
   type NavigationResolution,
   type NavigationStep,
-  type NavigationTarget,
+  type NeedsYouTopicFilter,
+  type TopicViewMode,
+  type WorkspaceLocation,
+  type WorkspaceLocationChange,
+  type WorkspacePage,
+  type WorkspaceViewState,
 } from "./navigationHistory";
 import {
   adoptThreadHandoff as adoptThreadHandoffHttp,
@@ -400,12 +408,6 @@ export interface ForkThreadOptions {
   sideChat?: boolean;
 }
 
-export interface NavigationEntry {
-  environmentId: EnvironmentId;
-  projectId: ProjectId | null;
-  threadId: ThreadId | null;
-}
-
 export interface RemoteThreadTarget {
   /** Local paired environment holding the peer link used to observe the remote thread. */
   readonly viaEnvironmentId: EnvironmentId;
@@ -594,6 +596,13 @@ export class ClientRegistry {
   readonly modelCatalogStatuses: Signal<Record<string, ModelCatalogStatus>> = signal<
     Record<string, ModelCatalogStatus>
   >({});
+  /** Main page, Topic view, and Needs You filter; change them through `navigate`. */
+  readonly activePage: Signal<WorkspacePage> = signal<WorkspacePage>(DEFAULT_WORKSPACE_VIEW.page);
+  readonly activeTopicView: Signal<TopicViewMode> = signal<TopicViewMode>(
+    DEFAULT_WORKSPACE_VIEW.topicView,
+  );
+  readonly needsYouTopicFilter: Signal<NeedsYouTopicFilter | null> =
+    signal<NeedsYouTopicFilter | null>(DEFAULT_WORKSPACE_VIEW.needsYouTopic);
   readonly canGoBack: Accessor<boolean>;
   readonly canGoForward: Accessor<boolean>;
   readonly lastNavigationEvent: Signal<NavigationEvent | null> = signal<NavigationEvent | null>(
@@ -615,7 +624,7 @@ export class ClientRegistry {
   private readonly modelPreferences = new Map<EnvironmentId, ModelSelection[]>();
   private readonly recentModelsWriteSeq = new Map<EnvironmentId, number>();
   private readonly projectModelWriteSeq = new Map<string, number>();
-  private readonly navHistory = signal<NavigationEntry[]>([]);
+  private readonly navHistory = signal<WorkspaceLocation[]>([]);
   private readonly navIndex = signal<number>(-1);
   private navEventSeq = 0;
   private isTraversingHistory = false;
@@ -755,7 +764,7 @@ export class ClientRegistry {
       this.activeProjectId.set(projectId);
       this.activeThreadId.set(threadId);
       if (environmentId !== null) {
-        this.navHistory.set([{ environmentId, projectId, threadId }]);
+        this.navHistory.set([{ ...DEFAULT_WORKSPACE_VIEW, environmentId, projectId, threadId }]);
         this.navIndex.set(0);
       } else {
         this.navHistory.set([]);
@@ -1258,7 +1267,36 @@ export class ClientRegistry {
     return { entries, index: this.navIndex() };
   }
 
-  getNavigationEntryAt(direction: NavigationDirection): NavigationEntry | null {
+  /** The current location, or null while no environment is active. */
+  currentLocation(): WorkspaceLocation | null {
+    const environmentId = this.activeEnvironmentId();
+    if (environmentId === null) return null;
+    return {
+      page: this.activePage(),
+      environmentId,
+      projectId: this.activeProjectId(),
+      threadId: this.activeThreadId(),
+      topicView: this.activeTopicView(),
+      needsYouTopic: this.needsYouTopicFilter(),
+    };
+  }
+
+  /**
+   * The single entry point for moving between pages, threads, and views: updates
+   * page, selection, and Topic view together and records one history entry.
+   */
+  navigate(change: WorkspaceLocationChange): void {
+    if (change.environmentId !== undefined && !this.connections.has(change.environmentId)) return;
+    const next = applyWorkspaceLocationChange(this.currentLocation(), this.currentView(), change);
+    if (next === null) {
+      // No environment yet: pages still switch, but there is nothing to record.
+      this.applyView(nextWorkspaceView(this.currentView(), change, false));
+      return;
+    }
+    this.applyLocation(next);
+  }
+
+  getNavigationEntryAt(direction: NavigationDirection): WorkspaceLocation | null {
     const step = this.findHistoryStep(direction);
     return step !== null ? { ...step.entry } : null;
   }
@@ -1290,15 +1328,7 @@ export class ClientRegistry {
   private stepHistory(direction: NavigationDirection): boolean {
     const step = this.findHistoryStep(direction);
     if (step === null) return false;
-    const fromEnv = this.activeEnvironmentId();
-    const from: NavigationTarget | null =
-      fromEnv !== null
-        ? {
-            environmentId: fromEnv,
-            projectId: this.activeProjectId(),
-            threadId: this.activeThreadId(),
-          }
-        : null;
+    const from = this.currentLocation();
     this.traverseHistoryTo(step.index, step.entry);
     this.navEventSeq += 1;
     this.lastNavigationEvent.set({
@@ -1312,16 +1342,16 @@ export class ClientRegistry {
     return true;
   }
 
-  private resolveNavigationEntry(entry: NavigationTarget): NavigationResolution {
+  private resolveNavigationEntry(entry: WorkspaceLocation): NavigationResolution {
     this.connectionsRevision();
     const connection = this.connections.get(entry.environmentId);
     if (connection === undefined) {
-      return resolveNavigationTarget(entry, null);
+      return resolveWorkspaceLocation(entry, null);
     }
     const projects = connection.store.projects();
     const threads = connection.store.threads();
     const shellSeq = connection.store.shellSeq();
-    return resolveNavigationTarget(entry, {
+    return resolveWorkspaceLocation(entry, {
       shellReady: shellSeq > 0 || projects.length > 0 || threads.length > 0,
       projects,
       threads,
@@ -1333,20 +1363,11 @@ export class ClientRegistry {
       entries: this.navHistory(),
       index: this.navIndex(),
     };
-    const activeEnv = this.activeEnvironmentId();
-    const currentTarget: NavigationTarget | null =
-      activeEnv !== null
-        ? {
-            environmentId: activeEnv,
-            projectId: this.activeProjectId(),
-            threadId: this.activeThreadId(),
-          }
-        : null;
     return findNavigationStep(
       state,
       direction,
       (entry) => this.resolveNavigationEntry(entry),
-      currentTarget,
+      this.currentLocation(),
     );
   }
 
@@ -1357,7 +1378,7 @@ export class ClientRegistry {
     const current = entries[index];
     if (current !== undefined) {
       const resolved = this.resolveNavigationEntry(current);
-      if (isNavigationTargetNavigable(resolved.status)) {
+      if (isWorkspaceLocationNavigable(resolved.status)) {
         this.traverseHistoryTo(index, resolved.target);
         return true;
       }
@@ -1375,17 +1396,17 @@ export class ClientRegistry {
     return false;
   }
 
-  private traverseHistoryTo(index: number, entry: NavigationEntry): void {
+  private traverseHistoryTo(index: number, entry: WorkspaceLocation): void {
     this.isTraversingHistory = true;
     try {
       this.navIndex.set(index);
-      this.applySelection(entry.environmentId, entry.projectId, entry.threadId);
+      this.applyLocation(entry);
     } finally {
       this.isTraversingHistory = false;
     }
   }
 
-  private pushNavigationHistory(entry: NavigationEntry): void {
+  private pushNavigationHistory(entry: WorkspaceLocation): void {
     if (this.isTraversingHistory) return;
     const current: NavigationHistoryState = {
       entries: this.navHistory(),
@@ -1420,11 +1441,44 @@ export class ClientRegistry {
     });
   }
 
+  private currentView(): WorkspaceViewState {
+    return {
+      page: this.activePage(),
+      topicView: this.activeTopicView(),
+      needsYouTopic: this.needsYouTopicFilter(),
+    };
+  }
+
+  private applyView(view: WorkspaceViewState): void {
+    batch(() => {
+      this.activePage.set(view.page);
+      this.activeTopicView.set(view.topicView);
+      this.needsYouTopicFilter.set(view.needsYouTopic);
+    });
+  }
+
+  /** Selection-only moves keep the current page; a new thread opens in its Chat view. */
   private applySelection(
     environmentId: EnvironmentId | null,
     projectId: ProjectId | null,
     threadId: ThreadId | null,
   ): void {
+    this.applyLocation(
+      environmentId === null
+        ? null
+        : applyWorkspaceLocationChange(this.currentLocation(), this.currentView(), {
+            environmentId,
+            projectId,
+            threadId,
+          }),
+    );
+  }
+
+  /** Applies a location, or clears the selection when there is none. */
+  private applyLocation(location: WorkspaceLocation | null): void {
+    const environmentId = location?.environmentId ?? null;
+    const projectId = location?.projectId ?? null;
+    const threadId = location?.threadId ?? null;
     const previousEnvironmentId = this.activeEnvironmentId();
     const previousThreadId = this.activeThreadId();
     const previousConnection =
@@ -1459,8 +1513,9 @@ export class ClientRegistry {
       this.activeEnvironmentId.set(environmentId);
       this.activeProjectId.set(projectId);
       this.activeThreadId.set(threadId);
-      if (environmentId !== null) {
-        this.pushNavigationHistory({ environmentId, projectId, threadId });
+      if (location !== null) {
+        this.applyView(location);
+        this.pushNavigationHistory(location);
       }
       if (nextConnection !== undefined) {
         nextConnection.store.setActiveThread(threadId);

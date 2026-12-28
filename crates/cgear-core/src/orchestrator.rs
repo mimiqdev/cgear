@@ -2749,6 +2749,8 @@ impl Orchestrator {
                     if used >= u64::from(topic.max_auto_turns_per_human_turn) {
                         let mut paused_topic = topic;
                         paused_topic.automation_paused = true;
+                        paused_topic.automation_pause_reason =
+                            Some(cgear_contracts::AutomationPauseReason::AutoTurnBudget);
                         paused_topic.revision += 1;
                         paused_topic.updated_at = now.clone();
                         return Ok(CommandDecision::Commit(CommandCommit {
@@ -13342,6 +13344,8 @@ fn try_consume_topic_auto_turn_budget(
     if used >= u64::from(topic.max_auto_turns_per_human_turn) {
         let mut paused_topic = topic.clone();
         paused_topic.automation_paused = true;
+                        paused_topic.automation_pause_reason =
+                            Some(cgear_contracts::AutomationPauseReason::AutoTurnBudget);
         paused_topic.revision += 1;
         paused_topic.updated_at = now.clone();
         events.push(PendingEvent {

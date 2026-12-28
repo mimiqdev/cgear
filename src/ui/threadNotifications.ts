@@ -2,12 +2,14 @@ import { cleanup, lifecycle, signal, untracked, Storage, type Accessor } from "n
 
 import type {
   EnvironmentId,
+  PendingAttentionItem,
   ProjectId,
   ThreadDetail,
   ThreadId,
   ThreadShell,
   ThreadStatus,
 } from "../contracts";
+import { attentionItemKey, type AttentionKey } from "./needsYouLogic";
 import type { ConnectionState } from "../runtime";
 import { threadIdentityKey } from "./sidebarOrganization";
 import {
@@ -69,7 +71,14 @@ export function hasDesktopNotifications(mode: NotificationMode): boolean {
   return mode === "notifications" || mode === "notifications-and-sound";
 }
 
-export type ThreadNotificationKind = "completion" | "failed" | "approval" | "input";
+export type ThreadNotificationKind =
+  | "completion"
+  | "failed"
+  | "approval"
+  | "input"
+  | "secret"
+  | "paused"
+  | "summary";
 export type NotificationSoundKind = "completion" | "input";
 
 export const NOTIFICATION_TITLES: Readonly<Record<ThreadNotificationKind, string>> = {
@@ -77,10 +86,59 @@ export const NOTIFICATION_TITLES: Readonly<Record<ThreadNotificationKind, string
   failed: "Thread failed",
   approval: "Approval needed",
   input: "Input needed",
+  secret: "Secret requested",
+  paused: "Topic paused",
+  summary: "Summary interrupted",
 };
 
-export function soundKindForNotification(kind: ThreadNotificationKind): NotificationSoundKind {
-  return kind === "completion" ? "completion" : "input";
+/**
+ * How loudly an event may reach the user:
+ * - `log`: never alerts; stays visible where it already lives (Needs You, timeline).
+ * - `quiet`: in-app toast; desktop/sound only when "Only when needed" is off.
+ * - `interrupt`: in-app toast, desktop banner and sound per the notification mode.
+ */
+export type AttentionLevel = "log" | "quiet" | "interrupt";
+
+const LEVEL_RANK: Readonly<Record<AttentionLevel, number>> = { log: 0, quiet: 1, interrupt: 2 };
+
+/**
+ * Deterministic tier for a server-projected attention item. Decided only from typed
+ * fields (kind, pause reason, recovery run), never from model-written text.
+ */
+export function attentionLevel(
+  item: Pick<PendingAttentionItem, "requestKind" | "pauseReason" | "interruptedSummary">,
+): AttentionLevel {
+  switch (item.requestKind) {
+    case "automation_paused":
+      // A person paused it on purpose; only an exhausted auto-turn budget blocks them unexpectedly.
+      return item.pauseReason === "auto_turn_budget" ? "interrupt" : "log";
+    case "summary_interrupted":
+      // A queued or running re-summarize turn is already fixing it.
+      return item.interruptedSummary?.recoveryRunId !== undefined ? "quiet" : "interrupt";
+    default:
+      return "interrupt";
+  }
+}
+
+export function attentionNotificationKind(
+  item: Pick<PendingAttentionItem, "requestKind">,
+): ThreadNotificationKind {
+  switch (item.requestKind) {
+    case "user_input":
+      return "input";
+    case "secret_request":
+      return "secret";
+    case "automation_paused":
+      return "paused";
+    case "summary_interrupted":
+      return "summary";
+    default:
+      return "approval";
+  }
+}
+
+export function soundKindForLevel(level: Exclude<AttentionLevel, "log">): NotificationSoundKind {
+  return level === "quiet" ? "completion" : "input";
 }
 
 export interface ThreadNotificationPreferences {
@@ -612,11 +670,14 @@ export function createBrowserNotificationCapabilities(): NotificationCapabilitie
 
 // --- observation & deduplication gate -------------------------------------
 
+/**
+ * Thread-level facts that drive completion and failure alerts. Approvals, input,
+ * secrets, pauses and interrupted summaries come from `PendingAttentionItem`s instead.
+ */
 export interface ThreadNotificationObservation {
   readonly status: ThreadStatus;
-  readonly attention: string | null;
-  readonly attentionKind: Exclude<ThreadNotificationKind, "completion"> | null;
-  readonly requestId: string | null;
+  /** Identity of the current failure, or `null` when the thread has not failed. */
+  readonly failure: string | null;
   readonly settled: boolean;
   readonly hasConfirmedCompletion: boolean;
   readonly completionKey: string | null;
@@ -633,52 +694,16 @@ export function buildThreadNotificationObservation(
   detail: ThreadDetail | null,
   isUnread: boolean,
 ): ThreadNotificationObservation {
-  let attention: string | null = null;
-  let attentionKind: Exclude<ThreadNotificationKind, "completion"> | null = null;
-  let requestId: string | null = null;
-
-  const pendingRequests =
-    detail?.pendingRequests.filter((req) => req.status === "pending") ?? [];
-  if (pendingRequests.length > 0) {
-    // Prefer the most recent pending request so chained questions/approvals stay distinct.
-    const latestRequest = pendingRequests[pendingRequests.length - 1]!;
-    attentionKind = latestRequest.kind === "user-input" ? "input" : "approval";
-    requestId = latestRequest.id;
-    attention = `${attentionKind}:${latestRequest.id}`;
-  } else if (detail !== null) {
-    const delegatedAttention = detail.delegatedTasks.find(
-      (task) =>
-        (task.hasPendingQuestion || task.hasPendingApproval) &&
-        task.status !== "completed" &&
-        task.status !== "failed" &&
-        task.status !== "cancelled",
-    );
-    if (delegatedAttention !== undefined) {
-      attentionKind = delegatedAttention.hasPendingQuestion ? "input" : "approval";
-      requestId = `delegated:${delegatedAttention.taskId}:${attentionKind}`;
-      attention = `${attentionKind}:${requestId}`;
-    }
-  }
-
   const latestRun =
     detail !== null && thread.latestRunId !== null
       ? detail.runs.find((run) => run.id === thread.latestRunId)
       : undefined;
 
-  if (attention === null) {
-    if (thread.status === "waiting_approval" || thread.pendingRequestCount > 0) {
-      attentionKind = "approval";
-      requestId = null;
-      attention = `${thread.latestRunId ?? ""}:approval:${thread.pendingRequestCount}`;
-    } else if (thread.status === "error") {
-      attentionKind = "failed";
-      requestId = null;
-      attention = `${thread.latestRunId ?? ""}:failed:${thread.lastError ?? ""}`;
-    } else if (thread.status === "idle" && latestRun?.status === "failed") {
-      attentionKind = "failed";
-      requestId = null;
-      attention = `${latestRun.id}:failed:${latestRun.error ?? ""}`;
-    }
+  let failure: string | null = null;
+  if (thread.status === "error") {
+    failure = `${thread.latestRunId ?? ""}:failed:${thread.lastError ?? ""}`;
+  } else if (thread.status === "idle" && latestRun?.status === "failed") {
+    failure = `${latestRun.id}:failed:${latestRun.error ?? ""}`;
   }
 
   let settled = false;
@@ -686,7 +711,7 @@ export function buildThreadNotificationObservation(
   let completionKey: string | null = null;
   let completedAtMs: number | null = null;
 
-  if (attention === null && thread.status === "idle") {
+  if (failure === null && thread.status === "idle") {
     if (latestRun !== undefined) {
       if (latestRun.status === "completed") {
         settled = true;
@@ -705,9 +730,7 @@ export function buildThreadNotificationObservation(
 
   return {
     status: thread.status,
-    attention,
-    attentionKind,
-    requestId,
+    failure,
     settled,
     hasConfirmedCompletion,
     completionKey,
@@ -756,19 +779,16 @@ export function isSnoozedForCompletionNotification(
 }
 
 /**
- * Tracks deduplicated attention and completion transitions per thread key.
+ * Tracks deduplicated failure and completion transitions per thread key.
  * - First sighting establishes baseline without emitting.
- * - Attention keys backed by `requestId` announce once per pending request.
- * - Shell-to-detail hydration for an already-announced waiting request does
- *   not emit a duplicate alert.
+ * - A failure announces once per failure identity.
  * - Archived/quiet/snoozed completions are marked handled so waking later
  *   never replays a stale completion alert.
  */
 export function createThreadNotificationGate<Key>(
-  notify: (key: Key, kind: ThreadNotificationKind) => void,
+  notify: (key: Key, kind: "completion" | "failed") => void,
 ) {
   const handledCompletions = new Map<Key, Set<string>>();
-  const attended = new Map<Key, Set<string>>();
 
   const markCompletionHandled = (key: Key, completionKey: string | null) => {
     if (completionKey === null) return;
@@ -785,41 +805,6 @@ export function createThreadNotificationGate<Key>(
     return handledCompletions.get(key)?.has(completionKey) === true;
   };
 
-  const recordAttention = (
-    key: Key,
-    prior: ThreadNotificationObservation | undefined,
-    next: ThreadNotificationObservation,
-  ): boolean => {
-    if (next.attention === null || next.attentionKind === null) {
-      attended.delete(key);
-      return false;
-    }
-    let seen = attended.get(key);
-    if (!seen) {
-      seen = new Set();
-      attended.set(key, seen);
-    }
-    if (next.requestId === null) {
-      if (prior?.attention === next.attention) return false;
-      seen.add(next.attention);
-      return true;
-    }
-    if (seen.has(next.attention)) return false;
-    seen.add(next.attention);
-    // Avoid double-buzzing when detail hydrates for a pending request already
-    // announced from shell-only `waiting_approval` state.
-    if (
-      prior !== undefined &&
-      prior.requestId === null &&
-      prior.attention !== null &&
-      prior.attentionKind === "approval" &&
-      (next.attentionKind === "approval" || next.attentionKind === "input")
-    ) {
-      return false;
-    }
-    return true;
-  };
-
   return {
     observe(
       key: Key,
@@ -832,7 +817,6 @@ export function createThreadNotificationGate<Key>(
         readonly attentionSnoozed: boolean;
       },
     ): void {
-      const freshAttention = recordAttention(key, prior, next);
       if (!prior) {
         if (next.settled) markCompletionHandled(key, next.completionKey);
         return;
@@ -841,11 +825,9 @@ export function createThreadNotificationGate<Key>(
         if (next.settled) markCompletionHandled(key, next.completionKey);
         return;
       }
-      if (freshAttention && next.attentionKind !== null) {
-        if (options.quiet) return;
-        // Approvals/inputs always wake early; stale errors before snoozedAt stay suppressed.
-        if (next.attentionKind === "failed" && options.attentionSnoozed) return;
-        notify(key, next.attentionKind);
+      if (next.failure !== null && next.failure !== prior.failure) {
+        if (options.quiet || options.attentionSnoozed) return;
+        notify(key, "failed");
         return;
       }
       if (options.quiet || options.completionSnoozed) {
@@ -862,30 +844,32 @@ export function createThreadNotificationGate<Key>(
       for (const key of handledCompletions.keys()) {
         if (!keys.has(key)) handledCompletions.delete(key);
       }
-      for (const key of attended.keys()) {
-        if (!keys.has(key)) attended.delete(key);
-      }
     },
     delete(key: Key): void {
       handledCompletions.delete(key);
-      attended.delete(key);
     },
     clear(): void {
       handledCompletions.clear();
-      attended.clear();
     },
   };
 }
 
 // --- coordinator -----------------------------------------------------------
 
-export interface InAppNotificationItem {
+/** Where selecting a notification goes: the attention item when set, else the thread. */
+export interface NotificationTarget {
+  readonly environmentId: EnvironmentId;
+  /** `null` for a peer Worker this client has no shell for. */
+  readonly projectId: ProjectId | null;
+  readonly threadId: ThreadId;
+  readonly attentionKey: AttentionKey | null;
+}
+
+export interface InAppNotificationItem extends NotificationTarget {
   readonly id: string;
   readonly tag: string;
-  readonly environmentId: EnvironmentId;
-  readonly projectId: ProjectId;
-  readonly threadId: ThreadId;
   readonly kind: ThreadNotificationKind;
+  readonly level: Exclude<AttentionLevel, "log">;
   readonly title: string;
   readonly body: string;
   readonly createdAtMs: number;
@@ -897,6 +881,10 @@ export interface NotificationObservedEnvironment {
   readonly threads: readonly ThreadShell[];
   readonly getThreadDetail: (threadId: ThreadId) => ThreadDetail | null;
   readonly isThreadUnread: (threadId: ThreadId) => boolean;
+  /** False until the first shell snapshot, so its items become the baseline instead of alerts. */
+  readonly shellHydrated: boolean;
+  readonly pendingAttention: readonly PendingAttentionItem[];
+  readonly topicTitle: (topicId: PendingAttentionItem["topicId"]) => string | null;
 }
 
 export interface NotificationObserveSnapshot {
@@ -914,11 +902,7 @@ export interface NotificationObserveSnapshot {
 
 export interface ThreadNotificationCoordinatorOptions {
   readonly capabilities: NotificationCapabilities;
-  readonly onOpenThread: (
-    environmentId: EnvironmentId,
-    projectId: ProjectId,
-    threadId: ThreadId,
-  ) => void;
+  readonly onOpen: (target: NotificationTarget) => void;
   readonly completionAutoDismissMs?: number;
   readonly maxToasts?: number;
 }
@@ -939,7 +923,15 @@ interface PendingSystemEntry {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly threadKey: string;
+  readonly attentionKey: AttentionKey | null;
   readonly handle: SystemNotificationHandle;
+}
+
+/** One alert to present. `body` is built from fixed templates and titles only. */
+interface NotificationRequest extends NotificationTarget {
+  readonly kind: ThreadNotificationKind;
+  readonly level: Exclude<AttentionLevel, "log">;
+  readonly body: string;
 }
 
 const DEFAULT_MAX_TOASTS = 4;
@@ -964,6 +956,8 @@ export function createThreadNotificationCoordinator(
   const pendingSystem = new Map<string, PendingSystemEntry>();
   const toastTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const previousByEnv = new Map<EnvironmentId, Map<ThreadId, ThreadNotificationObservation>>();
+  /** Highest level already announced (or baselined) per attention identity. */
+  const attentionSeenByEnv = new Map<EnvironmentId, Map<AttentionKey, AttentionLevel>>();
   const reconnectingEnvs = new Set<EnvironmentId>();
   const recentSnoozeWindows = new Map<string, SnoozeWindow>();
   const wasUnreadByKey = new Map<string, boolean>();
@@ -1024,6 +1018,20 @@ export function createThreadNotificationCoordinator(
     );
   };
 
+  const closeAttention = (attentionKey: AttentionKey) => {
+    closePendingMatching((entry) => entry.attentionKey === attentionKey);
+    closeToastsMatching((item) => item.attentionKey === attentionKey);
+  };
+
+  const closeThreadAlertsMatching = (
+    predicate: (threadKey: string, attentionKey: AttentionKey | null) => boolean,
+  ) => {
+    closePendingMatching((entry) => predicate(entry.threadKey, entry.attentionKey));
+    closeToastsMatching((item) =>
+      predicate(threadIdentityKey(item.environmentId, item.threadId), item.attentionKey),
+    );
+  };
+
   const clearAllPendingSystem = () => {
     if (pendingSystem.size === 0) return;
     for (const entry of pendingSystem.values()) {
@@ -1047,36 +1055,34 @@ export function createThreadNotificationCoordinator(
     );
   };
 
-  const presentNotification = (
-    environmentId: EnvironmentId,
-    threadId: ThreadId,
-    observation: ThreadNotificationObservation,
-    kind: ThreadNotificationKind,
-  ) => {
-    if (observation.archived || observation.isSubagent) return;
-    if (!inScope(environmentId, observation.projectId)) return;
+  const effectiveModeFor = (
+    prefs: ThreadNotificationPreferences,
+    level: Exclude<AttentionLevel, "log">,
+  ): NotificationMode => (level === "quiet" && prefs.onlyWhenNeeded ? "off" : prefs.mode);
+
+  const presentNotification = (request: NotificationRequest) => {
+    const { environmentId, threadId, projectId, kind, level, attentionKey } = request;
+    if (projectId !== null && !inScope(environmentId, projectId)) return;
     const isActiveThread =
       latestSnapshotState.activeEnvironmentId === environmentId &&
       latestSnapshotState.activeThreadId === threadId;
     if (isActiveThread && caps.isWindowFocused()) return;
 
-    const { mode, inAppEnabled, onlyWhenNeeded } = currentPrefs;
-    const effectiveMode: NotificationMode =
-      kind === "completion" && onlyWhenNeeded ? "off" : mode;
+    const { inAppEnabled } = currentPrefs;
+    const effectiveMode = effectiveModeFor(currentPrefs, level);
     const title = NOTIFICATION_TITLES[kind];
-    const body = observation.title;
-    const tag = threadNotificationTag(environmentId, threadId);
+    const body = request.body;
+    const tag =
+      attentionKey === null
+        ? threadNotificationTag(environmentId, threadId)
+        : threadNotificationTag(environmentId, attentionKey);
 
     // Play sound only when the user explicitly enabled a sound mode.
     if (hasNotificationSound(effectiveMode)) {
-      const soundKind = soundKindForNotification(kind);
       void Promise.resolve(
-        caps.playSound(soundKind, () => {
-          const active = currentPrefs;
-          const activeEffective =
-            kind === "completion" && active.onlyWhenNeeded ? "off" : active.mode;
-          return hasNotificationSound(activeEffective);
-        }),
+        caps.playSound(soundKindForLevel(level), () =>
+          hasNotificationSound(effectiveModeFor(currentPrefs, level)),
+        ),
       ).catch(() => undefined);
     }
 
@@ -1088,9 +1094,11 @@ export function createThreadNotificationCoordinator(
         id: toastId,
         tag,
         environmentId,
-        projectId: observation.projectId,
+        projectId,
         threadId,
+        attentionKey,
         kind,
+        level,
         title,
         body,
         createdAtMs: latestSnapshotState.nowMs,
@@ -1110,7 +1118,7 @@ export function createThreadNotificationCoordinator(
         if (dropped) clearToastTimer(dropped.id);
       }
       toasts.set(deduped);
-      if (kind === "completion" && completionAutoDismissMs > 0) {
+      if (level === "quiet" && completionAutoDismissMs > 0) {
         const timer = setTimeout(() => {
           toastTimers.delete(toastId);
           closeToastsMatching((item) => item.id === toastId);
@@ -1135,7 +1143,7 @@ export function createThreadNotificationCoordinator(
       body,
       tag: osTag,
       silent: true,
-      requireInteraction: kind === "completion" && caps.isWindows(),
+      requireInteraction: level === "quiet" && caps.isWindows(),
     });
     if (handle === null) return;
 
@@ -1144,13 +1152,14 @@ export function createThreadNotificationCoordinator(
       existing.handle.close();
     }
     const key = threadIdentityKey(environmentId, threadId);
-    pendingSystem.set(tag, { environmentId, threadId, threadKey: key, handle });
+    pendingSystem.set(tag, { environmentId, threadId, threadKey: key, attentionKey, handle });
     syncBadge();
 
     handle.onClick(() => {
-      closePendingForThread(environmentId, threadId);
+      if (attentionKey === null) closePendingForThread(environmentId, threadId);
+      else closeAttention(attentionKey);
       caps.focusWindow();
-      options.onOpenThread(environmentId, observation.projectId, threadId);
+      options.onOpen({ environmentId, projectId, threadId, attentionKey });
     });
   };
 
@@ -1160,7 +1169,16 @@ export function createThreadNotificationCoordinator(
     const envPrev = previousByEnv.get(parsed.environmentId);
     const observation = envPrev?.get(parsed.threadId);
     if (!observation) return;
-    presentNotification(parsed.environmentId, parsed.threadId, observation, kind);
+    if (observation.archived || observation.isSubagent) return;
+    presentNotification({
+      environmentId: parsed.environmentId,
+      projectId: observation.projectId,
+      threadId: parsed.threadId,
+      attentionKey: null,
+      kind,
+      level: kind === "completion" ? "quiet" : "interrupt",
+      body: observation.title,
+    });
   });
 
   const recordSnoozeWindows = (
@@ -1206,6 +1224,7 @@ export function createThreadNotificationCoordinator(
       thread: ThreadShell;
       environmentId: EnvironmentId;
     }> = [];
+    const attentionAlerts: NotificationRequest[] = [];
 
     for (const env of snapshot.environments) {
       activeEnvIds.add(env.environmentId);
@@ -1234,8 +1253,13 @@ export function createThreadNotificationCoordinator(
           snapshot.activeThreadId === thread.id;
         const readTransition = wasUnread && !unread;
         const outOfScope = !inScope(env.environmentId, thread.projectId);
-        if (isOpened || readTransition || obs.archived || obs.isSubagent || outOfScope) {
+        if (isOpened || readTransition || obs.archived || outOfScope) {
           closePendingForThread(env.environmentId, thread.id);
+        } else if (obs.isSubagent) {
+          // Worker completions never alert; its attention items keep theirs until resolved.
+          closeThreadAlertsMatching(
+            (threadKey, attentionKey) => threadKey === key && attentionKey === null,
+          );
         }
 
         if (wasReconnecting) {
@@ -1252,6 +1276,9 @@ export function createThreadNotificationCoordinator(
       }
 
       previousByEnv.set(env.environmentId, nextMap);
+      if (env.shellHydrated) {
+        observeAttention(env, wasReconnecting, notificationsActive, snapshot, attentionAlerts);
+      }
     }
 
     // Prune environments that disappeared.
@@ -1267,11 +1294,15 @@ export function createThreadNotificationCoordinator(
     // Reconnecting environments keep their existing pending alerts and gate state intact.
     const isThreadLiveOrReconnecting = (environmentId: EnvironmentId, key: string) =>
       reconnectingEnvs.has(environmentId) || liveKeys.has(key);
+    // Attention alerts close when their item resolves, even for peer Workers with no local shell.
     closePendingMatching(
-      (entry) => !isThreadLiveOrReconnecting(entry.environmentId, entry.threadKey),
+      (entry) =>
+        entry.attentionKey === null &&
+        !isThreadLiveOrReconnecting(entry.environmentId, entry.threadKey),
     );
     closeToastsMatching(
       (item) =>
+        item.attentionKey === null &&
         !isThreadLiveOrReconnecting(
           item.environmentId,
           threadIdentityKey(item.environmentId, item.threadId),
@@ -1317,6 +1348,62 @@ export function createThreadNotificationCoordinator(
         attentionSnoozed,
       });
     }
+    // Blocked human requests do not wait behind completion handling or coalescing.
+    for (const request of attentionAlerts) presentNotification(request);
+  };
+
+  /**
+   * Diffs one environment's pending-attention identities against those already seen.
+   * New identities (and ones whose level rose) alert once; vanished ones close their alerts.
+   * The first hydrated snapshot and the first snapshot after a reconnect only set the baseline.
+   */
+  const observeAttention = (
+    env: NotificationObservedEnvironment,
+    wasReconnecting: boolean,
+    notificationsActive: boolean,
+    snapshot: NotificationObserveSnapshot,
+    out: NotificationRequest[],
+  ) => {
+    const prevSeen = attentionSeenByEnv.get(env.environmentId);
+    const baseline = prevSeen === undefined || wasReconnecting;
+    const nextSeen = new Map<AttentionKey, AttentionLevel>();
+    const threadsById = new Map(env.threads.map((thread) => [thread.id, thread]));
+    for (const item of env.pendingAttention) {
+      const key = attentionItemKey(env.environmentId, item);
+      const level = attentionLevel(item);
+      const announced = prevSeen?.get(key);
+      const rose = announced === undefined || LEVEL_RANK[level] > LEVEL_RANK[announced];
+      nextSeen.set(key, rose ? level : announced);
+      if (baseline || !rose || level === "log" || !notificationsActive) continue;
+      const thread = threadsById.get(item.threadId);
+      if (thread?.archivedAt != null) continue;
+      if (
+        level === "quiet" &&
+        thread !== undefined &&
+        isEffectivelySnoozedLocal(
+          thread,
+          snapshot.snoozeEntries[threadIdentityKey(env.environmentId, thread.id)],
+          snapshot.nowMs,
+        )
+      ) {
+        continue;
+      }
+      out.push({
+        environmentId: env.environmentId,
+        projectId: thread?.projectId ?? null,
+        threadId: item.threadId,
+        attentionKey: key,
+        kind: attentionNotificationKind(item),
+        level,
+        body: attentionNotificationBody(item, thread, env.topicTitle(item.topicId)),
+      });
+    }
+    if (prevSeen !== undefined) {
+      for (const key of prevSeen.keys()) {
+        if (!nextSeen.has(key)) closeAttention(key);
+      }
+    }
+    attentionSeenByEnv.set(env.environmentId, nextSeen);
   };
 
   const handleEnvironmentForgotten = (environmentId: EnvironmentId) => {
@@ -1330,6 +1417,7 @@ export function createThreadNotificationCoordinator(
       }
       previousByEnv.delete(environmentId);
     }
+    attentionSeenByEnv.delete(environmentId);
     reconnectingEnvs.delete(environmentId);
     closePendingMatching((entry) => entry.environmentId === environmentId);
     closeToastsMatching((item) => item.environmentId === environmentId);
@@ -1370,6 +1458,7 @@ export function createThreadNotificationCoordinator(
     pendingCount.set(0);
     gate.clear();
     previousByEnv.clear();
+    attentionSeenByEnv.clear();
     reconnectingEnvs.clear();
     recentSnoozeWindows.clear();
     wasUnreadByKey.clear();
@@ -1386,6 +1475,22 @@ export function createThreadNotificationCoordinator(
     clearAll,
     dispose,
   };
+}
+
+/**
+ * Notification body from titles only. Request prompts, reasons, secret labels and
+ * command payloads never reach a banner, toast or lock screen.
+ */
+export function attentionNotificationBody(
+  item: Pick<PendingAttentionItem, "requestKind">,
+  thread: Pick<ThreadShell, "title"> | undefined,
+  topicTitle: string | null,
+): string {
+  const threadTitle = thread?.title ?? "Remote Worker";
+  if (item.requestKind === "automation_paused") return topicTitle ?? threadTitle;
+  return topicTitle !== null && topicTitle !== threadTitle
+    ? `${threadTitle} · ${topicTitle}`
+    : threadTitle;
 }
 
 function parseIdentityKey(

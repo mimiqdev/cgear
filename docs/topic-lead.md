@@ -76,6 +76,8 @@ CREATE TABLE IF NOT EXISTS topics (
         CHECK (worker_runtime_ceiling IN ('approval-required', 'auto-accept-edits', 'auto', 'full-access')),
     -- 独立于 threads.queue_held：暂停期间用户仍可正常与 Lead 对话，仅暂停自动唤醒与新委派
     automation_paused INTEGER NOT NULL DEFAULT 0 CHECK (automation_paused IN (0, 1)),
+    -- 暂停原因：'manual' 人工暂停，'auto_turn_budget' 自动推进预算耗尽；未暂停时为 NULL
+    automation_pause_reason TEXT CHECK (automation_pause_reason IN ('manual', 'auto_turn_budget')),
     -- 每次人工触发后的连续自动推进预算（0 表示不限，默认 15；耗尽后自动置 automation_paused = 1）
     max_auto_turns_per_human_turn INTEGER NOT NULL DEFAULT 15 CHECK (max_auto_turns_per_human_turn >= 0),
     default_model_selection_json TEXT,
@@ -303,7 +305,7 @@ enforcement        : 'enforced' | 'advisory' | 'unsupported'
   * **暂停与执行可同时存在**（例如「自动推进已暂停 · 2 个 Worker 运行中 · 1 项待处理」）；最后一个 Worker 完成后运行数归零，**绝不自动将 Topic 标为 `done`**。
 * **一键暂停 Topic 自动推进（`topics.automation_paused`）与连续自动推进预算**：
   * 使用独立字段（不复用会被中断、手动排队恢复和重启恢复改写的 `threads.queue_held`）——暂停期间**用户仍可正常与 Lead 对话**，正在跑的 Worker 正常完成并保留结果与 `Needs You` 项，但服务端统一阻止**已排队唤醒、自动唤醒、`/goal` 续跑、重启自动续跑及新的自动派发**；用户显式恢复后再按合并规则统一投递积压结果。
-  * **防无限烧额度**：`max_auto_turns_per_human_turn`（默认 15，0 为不限）限制单次人工触发后的连续自动推进回合数，耗尽时自动置 `automation_paused = 1` 并向 `Needs You` 发出提示等待人类确认继续。
+  * **防无限烧额度**：`max_auto_turns_per_human_turn`（默认 15，0 为不限）限制单次人工触发后的连续自动推进回合数，耗尽时自动置 `automation_paused = 1`、`automation_pause_reason = 'auto_turn_budget'`，并向 `Needs You` 发出提示等待人类确认继续。手动暂停记为 `'manual'`，恢复时清空；通知只对预算耗尽打断用户，手动暂停只保留在 Needs You（#126）。
 * **复用 `CompletionDelivery::Acknowledged` + 汇总中断兜底**（[orchestration.rs:621](../crates/cgear-contracts/src/orchestration.rs#L621)）：仅当 Lead 通过 `task_status` 或 `cgear_thread_read` **实际读取终态结果内容**时才标记 `Acknowledged`（列表查询不误消费）；`cgear_topic_thread_read` 历史补读只读不写，不触发 ACK。`Acknowledged` 只抑制重复唤醒，不代表结果已向用户汇报，汇报状态按下述结果身份记录判断。
   * **2026-12-27 更正（#121、#122）**：上一条原先写明 `cgear_topic_thread_read` 读取也会标记 `Acknowledged`（实际无此副作用，见 #122 的读取语义），并要求不引入单独 `ReportedState`、以“记录的回合异常结束”触发重新汇总入口，现均已更正。原投影按“同线程有更晚的成功回合”清除待办，无关对话也会让结果消失。现由 `delegated_result_reports` 按结果身份 `(taskId, childRunId)` 记录应汇报它的 Lead 回合，与服务商接收、结果读取分开：
     * 仅当该回合成功结束且确实收到结果时记为已汇报。尚未被服务商接收的中途 Steer 不算。

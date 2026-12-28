@@ -4996,6 +4996,7 @@ fn sync_remote_attention_to_local(
                 summary,
                 created_at: req.created_at.clone(),
                 interrupted_summary: None,
+                pause_reason: None,
             });
         }
         for item in &detail.items {
@@ -5022,6 +5023,7 @@ fn sync_remote_attention_to_local(
                     summary: (!reason.trim().is_empty()).then(|| reason.clone()),
                     created_at: created_at.clone(),
                     interrupted_summary: None,
+                    pause_reason: None,
                 });
             }
         }

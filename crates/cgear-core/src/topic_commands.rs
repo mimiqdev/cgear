@@ -413,6 +413,7 @@ pub(crate) fn build_topic_command(
                 strict_enforcement,
                 worker_runtime_ceiling: worker_runtime_ceiling.unwrap_or(RuntimeMode::FullAccess),
                 automation_paused: false,
+                automation_pause_reason: None,
                 max_auto_turns_per_human_turn: max_auto_turns_per_human_turn.unwrap_or(15),
                 default_model_selection: Some(model_selection),
                 status: TopicStatus::Active,
@@ -511,8 +512,12 @@ pub(crate) fn build_topic_command(
                 topic.worker_runtime_ceiling = ceiling;
             }
             let was_paused = topic.automation_paused;
-            if let Some(paused) = automation_paused {
+            if let Some(paused) = automation_paused
+                && paused != topic.automation_paused
+            {
                 topic.automation_paused = paused;
+                topic.automation_pause_reason =
+                    paused.then_some(cgear_contracts::AutomationPauseReason::Manual);
             }
             if let Some(max_turns) = max_auto_turns_per_human_turn {
                 topic.max_auto_turns_per_human_turn = max_turns;
