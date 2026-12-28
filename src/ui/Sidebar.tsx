@@ -38,6 +38,7 @@ import type {
   TopicShell,
 } from "../contracts";
 import type { ClientRegistry, ConnectionState, ThemePreference } from "../runtime";
+import type { WorkspacePage } from "../runtime/navigationHistory";
 import {
   loadCollapsedProjects,
   saveCollapsedProjects,
@@ -199,8 +200,6 @@ import {
   type ThreadSnoozeRecord,
 } from "./sidebarSnooze";
 
-export type SidebarMainPage = "chat" | "needs-you" | "all-topics" | "pull-requests" | "issues";
-
 export interface SidebarVimController {
   moveCursor: (delta: number) => string | null;
   jumpTop: () => string | null;
@@ -221,8 +220,8 @@ export interface SidebarProps {
     parentThreadId: ThreadId;
     threadId: ThreadId;
   }) => void;
-  activePage?: Accessor<SidebarMainPage>;
-  onOpenPage?: (page: SidebarMainPage) => void;
+  activePage?: Accessor<WorkspacePage>;
+  onOpenPage?: (page: WorkspacePage) => void;
   onOpenTopicOverview?: (environmentId: EnvironmentId, topicId: TopicId) => void;
   openAddProjectSignal?: Accessor<number>;
   onCollapseSidebar?: () => void;
@@ -697,7 +696,7 @@ export function Sidebar(props: SidebarProps) {
   const notificationCoordinator = createThreadNotificationCoordinator({
     capabilities: notificationCapabilities,
     onOpenThread: (environmentId, projectId, threadId) => {
-      props.registry.selectEnvironmentProjectThread(environmentId, projectId, threadId);
+      props.registry.navigate({ page: "chat", environmentId, projectId, threadId });
       props.onOpenPage?.("chat");
     },
   });
@@ -1312,7 +1311,7 @@ export function Sidebar(props: SidebarProps) {
         workspaceMode: "shared",
       });
       clearIncompatibleScope(environmentId, projectId);
-      props.registry.selectEnvironmentProjectThread(environmentId, projectId, threadId);
+      props.registry.navigate({ page: "chat", environmentId, projectId, threadId });
       props.onOpenPage?.("chat");
     } catch (error) {
       sidebarError.set(describeError(error));
@@ -1666,11 +1665,12 @@ export function Sidebar(props: SidebarProps) {
     if (entry.thread.unreadOverride === true) {
       void props.registry.visitThread(entry.environmentId, entry.thread.id).catch(() => {});
     }
-    props.registry.selectEnvironmentProjectThread(
-      entry.environmentId,
-      entry.projectId,
-      entry.thread.id,
-    );
+    props.registry.navigate({
+      page: "chat",
+      environmentId: entry.environmentId,
+      projectId: entry.projectId,
+      threadId: entry.thread.id,
+    });
     props.onOpenPage?.("chat");
   };
 
@@ -2295,11 +2295,12 @@ export function Sidebar(props: SidebarProps) {
       const entry = navigableThreadByKey().get(key);
       if (entry === undefined) return false;
       if (topicLeadThreadKeys().has(entry.key)) {
-        props.registry.selectEnvironmentProjectThread(
-          entry.environmentId,
-          entry.projectId,
-          entry.thread.id,
-        );
+        props.registry.navigate({
+          page: "chat",
+          environmentId: entry.environmentId,
+          projectId: entry.projectId,
+          threadId: entry.thread.id,
+        });
         props.onOpenPage?.("chat");
         return true;
       }
@@ -4411,7 +4412,7 @@ interface SidebarSelectionContext {
   readonly rangeMode: Accessor<boolean>;
   readonly selectionState: Accessor<ThreadSelectionState>;
   readonly bulkBusy: Accessor<boolean>;
-  readonly activePage?: Accessor<SidebarMainPage>;
+  readonly activePage?: Accessor<WorkspacePage>;
   readonly vimActive?: Accessor<boolean>;
   readonly vimCursorKey?: Accessor<string | null>;
   readonly onThreadPress: (
@@ -4950,7 +4951,7 @@ interface ThreadRowProps {
   collapsed?: Accessor<boolean>;
   onToggleCollapse?: () => void;
   onOpenTopicOverview?: (environmentId: EnvironmentId, topicId: TopicId) => void;
-  onOpenPage?: (page: SidebarMainPage) => void;
+  onOpenPage?: (page: WorkspacePage) => void;
   selection: SidebarSelectionContext;
   snooze: SidebarSnoozeContext;
   onOpenSideChat?: SidebarProps["onOpenSideChat"];
@@ -5092,11 +5093,12 @@ function ThreadRow(props: ThreadRowProps) {
       props.onOpenTopicOverview(meta.environmentId, meta.topic.id);
       return;
     }
-    props.registry.selectEnvironmentProjectThread(
-      meta.environmentId,
-      meta.topic.scratchProjectId,
-      meta.topic.leadThreadId,
-    );
+    props.registry.navigate({
+      page: "chat",
+      environmentId: meta.environmentId,
+      projectId: meta.topic.scratchProjectId,
+      threadId: meta.topic.leadThreadId,
+    });
     props.onOpenPage?.("chat");
   };
 
@@ -5107,11 +5109,12 @@ function ThreadRow(props: ThreadRowProps) {
       if (thread().unreadOverride === true) {
         void props.registry.visitThread(meta.environmentId, thread().id).catch(() => {});
       }
-      props.registry.selectEnvironmentProjectThread(
-        meta.environmentId,
-        meta.topic.scratchProjectId,
-        meta.topic.leadThreadId,
-      );
+      props.registry.navigate({
+        page: "chat",
+        environmentId: meta.environmentId,
+        projectId: meta.topic.scratchProjectId,
+        threadId: meta.topic.leadThreadId,
+      });
       props.onOpenPage?.("chat");
       return;
     }

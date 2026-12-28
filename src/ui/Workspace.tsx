@@ -31,7 +31,6 @@ import {
   type FocusableHintElementLike,
   type NavigationDirection,
   type NavigationEvent,
-  type NavigationTarget,
 } from "../runtime/navigationHistory";
 import {
   isImeOrDeadKeyEvent,
@@ -92,8 +91,7 @@ import {
   type ScopedAttentionItem,
 } from "./needsYouLogic";
 import { TopicOverviewPage } from "./TopicOverviewPage";
-import type { TopicViewMode } from "./topicUiLogic";
-import { Sidebar, type SidebarMainPage, type SidebarVimController } from "./Sidebar";
+import { Sidebar, type SidebarVimController } from "./Sidebar";
 import {
   formatAssistantCitationsForPrompt,
   type AssistantCitation,
@@ -183,8 +181,9 @@ export function Workspace(props: WorkspaceProps) {
   const activeVimMode = props.vimMode ?? defaultVimModeStore;
   const closedViews = createClosedPanelViews(storage);
   const requestedView = signal<ClosedPanelView | null>(null);
-  const activeMainPage = signal<SidebarMainPage>("chat");
-  const topicViewMode = signal<TopicViewMode>("chat");
+  const activeMainPage = registry.activePage;
+  const topicViewMode = registry.activeTopicView;
+  const needsYouTopicFilter = registry.needsYouTopicFilter;
   const activeTopicInfo = computed(() => registry.getActiveTopic());
   const activeTopicCtx = computed(() => registry.getActiveTopicContext());
   const sendingStarterPromptKeys = signal<ReadonlySet<string>>(new Set());
@@ -292,11 +291,6 @@ export function Workspace(props: WorkspaceProps) {
     });
   };
   const anchoredAttentionKey = signal<AttentionKey | null>(null);
-  const needsYouTopicFilter = signal<{
-    environmentId: EnvironmentId;
-    topicId: TopicId;
-    title?: string;
-  } | null>(null);
 
   function openAttentionItemInChat(entry: ScopedAttentionItem, anchorKey: AttentionKey): void {
     const targetEnvId = entry.item.targetEnvironmentId ?? entry.environmentId;
@@ -304,10 +298,7 @@ export function Workspace(props: WorkspaceProps) {
     const blocker = remoteAttentionBlocker(entry, store);
     if (blocker) {
       anchoredAttentionKey.set(null);
-      if (activeMainPage() !== "needs-you") {
-        needsYouTopicFilter.set(null);
-      }
-      activeMainPage.set("needs-you");
+      registry.navigate({ page: "needs-you" });
       toast.error(blocker);
       return;
     }
@@ -318,13 +309,19 @@ export function Workspace(props: WorkspaceProps) {
         ? store?.topics().find((t) => t.id === entry.item.topicId)?.scratchProjectId
         : undefined);
     anchoredAttentionKey.set(anchorKey);
-    if (projectId !== undefined) {
-      registry.selectEnvironmentProjectThread(targetEnvId, projectId, entry.item.threadId);
-    } else if (registry.activeEnvironmentId() === targetEnvId) {
-      registry.selectThread(entry.item.threadId);
-    }
-    topicViewMode.set("chat");
-    activeMainPage.set("chat");
+    const knownProjectId =
+      projectId ?? (registry.activeEnvironmentId() === targetEnvId ? registry.activeProjectId() : undefined);
+    registry.navigate(
+      knownProjectId !== undefined
+        ? {
+            page: "chat",
+            topicView: "chat",
+            environmentId: targetEnvId,
+            projectId: knownProjectId,
+            threadId: entry.item.threadId,
+          }
+        : { page: "chat", topicView: "chat" },
+    );
   }
 
   // Re-align or clear anchoredAttentionKey when the user manually switches to another thread
@@ -384,51 +381,17 @@ export function Workspace(props: WorkspaceProps) {
       }
     }
   });
-  let pendingTopicViewTarget: {
-    environmentId: EnvironmentId;
-    threadId: ThreadId;
-    mode: "overview";
-  } | null = null;
   const openTopicOverview = (environmentId: EnvironmentId, topicId: TopicId) => {
-    const s = registry.getStore(environmentId);
-    const topic = s?.topics().find((t) => t.id === topicId);
-    if (topic) {
-      const alreadyActive =
-        registry.activeEnvironmentId() === environmentId &&
-        registry.activeThreadId() === topic.leadThreadId;
-      if (!alreadyActive) {
-        pendingTopicViewTarget = {
-          environmentId,
-          threadId: topic.leadThreadId,
-          mode: "overview",
-        };
-        registry.selectEnvironmentProjectThread(
-          environmentId,
-          topic.scratchProjectId,
-          topic.leadThreadId,
-        );
-      }
-      topicViewMode.set("overview");
-      activeMainPage.set("chat");
-    }
+    const topic = registry.getStore(environmentId)?.topics().find((t) => t.id === topicId);
+    if (topic === undefined) return;
+    registry.navigate({
+      page: "chat",
+      topicView: "overview",
+      environmentId,
+      projectId: topic.scratchProjectId,
+      threadId: topic.leadThreadId,
+    });
   };
-  effect(() => {
-    // Reset to Chat view when switching environments or threads/topics unless
-    // an explicit navigation (e.g. All Topics row click) requested Overview for this exact target.
-    const envId = registry.activeEnvironmentId();
-    const tid = registry.activeThreadId();
-    const pending = pendingTopicViewTarget;
-    pendingTopicViewTarget = null;
-    if (
-      pending !== null &&
-      envId === pending.environmentId &&
-      tid === pending.threadId
-    ) {
-      topicViewMode.set(pending.mode);
-    } else {
-      topicViewMode.set("chat");
-    }
-  });
   effect(() => onEnvironmentForgotten(id => closedViews.forgetEnvironment(id)));
   const panelSessionCache = createRightPanelSessionCache(storage);
 
@@ -967,11 +930,12 @@ export function Workspace(props: WorkspaceProps) {
       const route = resolveThreadOpenRoute(targetShell);
       const parentShell =
         route.openSideChatId !== null ? findThreadShell(envId, route.targetThreadId) : targetShell;
-      registry.selectEnvironmentProjectThread(
-        envId,
-        parentShell?.projectId ?? targetShell.projectId,
-        route.targetThreadId,
-      );
+      registry.navigate({
+        page: "chat",
+        environmentId: envId,
+        projectId: parentShell?.projectId ?? targetShell.projectId,
+        threadId: route.targetThreadId,
+      });
       if (route.openSideChatId !== null) {
         openSideChatTabInInspector({ threadId: route.openSideChatId });
         return;
@@ -1067,19 +1031,9 @@ export function Workspace(props: WorkspaceProps) {
     }
   };
 
-  const getCurrentNavTarget = (): NavigationTarget | null => {
-    const environmentId = registry.activeEnvironmentId();
-    if (environmentId === null) return null;
-    return {
-      environmentId,
-      projectId: registry.activeProjectId(),
-      threadId: registry.activeThreadId(),
-    };
-  };
-
   const rememberCurrentNavFocus = (element: FocusableElementLike | null = captureDomActiveElement()) => {
     if (isAnyDialogOpen()) return;
-    const target = getCurrentNavTarget();
+    const target = registry.currentLocation();
     if (target === null) return;
     const hint = detectNavigationFocusHint(element as FocusableHintElementLike | null);
     if (hint !== null) {
@@ -1100,19 +1054,21 @@ export function Workspace(props: WorkspaceProps) {
       }
 
       const remembered = navFocusMemory.get(event.to);
+      const toThreadChat =
+        event.to.page === "chat" && event.to.topicView === "chat" && event.to.threadId !== null;
       if (remembered?.testId) {
         const rememberedEl = queryDomTestIdElement(remembered.testId);
         if (isElementFocusableOutside(rememberedEl, null)) {
           restoreWorkspaceFocus({
             origin: rememberedEl,
             fallbackTestId: sidebarOpen() ? "toggle-inspector" : "workspace-show-sidebar",
-            editor: event.to.threadId !== null ? focusedEditor : null,
+            editor: toThreadChat ? focusedEditor : null,
           });
           return;
         }
       }
 
-      if (event.to.threadId !== null && (remembered === null || remembered.area === "composer")) {
+      if (toThreadChat && (remembered === null || remembered.area === "composer")) {
         if (focusedEditor !== null) {
           try {
             focusedEditor.focus();
@@ -1125,7 +1081,7 @@ export function Workspace(props: WorkspaceProps) {
 
       restoreWorkspaceFocus({
         fallbackTestId: sidebarOpen() ? "toggle-inspector" : "workspace-show-sidebar",
-        editor: event.to.threadId !== null ? focusedEditor : null,
+        editor: toThreadChat ? focusedEditor : null,
       });
     });
   };
@@ -1527,7 +1483,7 @@ export function Workspace(props: WorkspaceProps) {
       case "switchPane":
         return;
       case "focusComposer":
-        activeMainPage.set("chat");
+        registry.navigate({ page: "chat" });
         composerVimHandle?.focus();
         return;
       case "move":
@@ -1558,7 +1514,7 @@ export function Workspace(props: WorkspaceProps) {
         timelineVimController?.jumpTurn(action.direction, action.count);
         return;
       case "openPage":
-        activeMainPage.set(action.page);
+        registry.navigate({ page: action.page });
         activeVimMode.activePane.set("timeline");
         return;
       case "openRightPanelTab":
@@ -2040,12 +1996,7 @@ export function Workspace(props: WorkspaceProps) {
                 onOpenSettings={openGeneralSettings}
                 onOpenProjectSettings={openProjectSettings}
                 activePage={activeMainPage}
-                onOpenPage={(page) => {
-                  if (page === "needs-you") {
-                    needsYouTopicFilter.set(null);
-                  }
-                  activeMainPage.set(page);
-                }}
+                onOpenPage={(page) => registry.navigate({ page, needsYouTopic: null })}
                 onOpenTopicOverview={openTopicOverview}
                 openAddProjectSignal={openAddProjectCounter}
                 onCollapseSidebar={() => setSidebarOpen(false)}
@@ -2058,11 +2009,12 @@ export function Workspace(props: WorkspaceProps) {
                   sidebarVimController = controller;
                 }}
                 onOpenSideChat={({ environmentId, parentThreadId, threadId }) => {
-                  activeMainPage.set("chat");
                   const parent = findThreadShell(environmentId, parentThreadId);
-                  if (parent !== null) {
-                    registry.selectEnvironmentProjectThread(environmentId, parent.projectId, parent.id);
-                  }
+                  registry.navigate(
+                    parent !== null
+                      ? { page: "chat", environmentId, projectId: parent.projectId, threadId: parent.id }
+                      : { page: "chat" },
+                  );
                   openSideChatTabInInspector({ threadId });
                 }}
               />
@@ -2105,10 +2057,9 @@ export function Workspace(props: WorkspaceProps) {
                 registry={registry}
                 onOpenTopicOverview={openTopicOverview}
                 onOpenTopicNeedsYou={(environmentId, topicId, title) => {
-                  needsYouTopicFilter.set({ environmentId, topicId, title });
-                  activeMainPage.set("needs-you");
+                  registry.navigate({ page: "needs-you", needsYouTopic: { environmentId, topicId, title } });
                 }}
-                onBackToChat={() => activeMainPage.set("chat")}
+                onBackToChat={() => registry.navigate({ page: "chat" })}
                 titleBarLeftInset={
                   titleBarInsets().headerLeftInset > 0
                     ? titleBarInsets().headerLeftInset + (!sidebarOpen() ? 36 : 0)
@@ -2124,9 +2075,9 @@ export function Workspace(props: WorkspaceProps) {
               <NeedsYouPage
                 registry={registry}
                 topicFilter={needsYouTopicFilter()}
-                onClearTopicFilter={() => needsYouTopicFilter.set(null)}
+                onClearTopicFilter={() => registry.navigate({ needsYouTopic: null })}
                 onOpenAttentionItem={openAttentionItemInChat}
-                onBackToChat={() => activeMainPage.set("chat")}
+                onBackToChat={() => registry.navigate({ page: "chat" })}
                 titleBarLeftInset={
                   titleBarInsets().headerLeftInset > 0
                     ? titleBarInsets().headerLeftInset + (!sidebarOpen() ? 36 : 0)
@@ -2150,8 +2101,7 @@ export function Workspace(props: WorkspaceProps) {
                 }
                 titleBarRightInset={titleBarInsets().headerRightInset}
                 onOpenThread={(envId, projId, tid) => {
-                  registry.selectEnvironmentProjectThread(envId, projId, tid);
-                  activeMainPage.set("chat");
+                  registry.navigate({ page: "chat", environmentId: envId, projectId: projId, threadId: tid });
                 }}
               />
             </If>
@@ -2168,8 +2118,7 @@ export function Workspace(props: WorkspaceProps) {
                 }
                 titleBarRightInset={titleBarInsets().headerRightInset}
                 onOpenThread={(envId, projId, tid) => {
-                  registry.selectEnvironmentProjectThread(envId, projId, tid);
-                  activeMainPage.set("chat");
+                  registry.navigate({ page: "chat", environmentId: envId, projectId: projId, threadId: tid });
                 }}
               />
             </If>
@@ -2205,7 +2154,7 @@ export function Workspace(props: WorkspaceProps) {
                 !sidebarOpen() && titleBarInsets().headerLeftInset > 0 ? 24 : 0
               }
               topicViewMode={topicViewMode}
-              onChangeTopicViewMode={(mode) => topicViewMode.set(mode)}
+              onChangeTopicViewMode={(mode) => registry.navigate({ topicView: mode })}
             />
 
             <If when={updater.bannerVisible()}>
@@ -2302,12 +2251,12 @@ export function Workspace(props: WorkspaceProps) {
                       ?.threads()
                       .find((t) => t.id === tid);
                     if (worker !== undefined) {
-                      registry.selectEnvironmentProjectThread(
-                        info.environmentId,
-                        worker.projectId,
-                        tid,
-                      );
-                      topicViewMode.set("chat");
+                      registry.navigate({
+                        topicView: "chat",
+                        environmentId: info.environmentId,
+                        projectId: worker.projectId,
+                        threadId: tid,
+                      });
                       return;
                     }
                   }
@@ -2315,14 +2264,16 @@ export function Workspace(props: WorkspaceProps) {
                 }}
                 onBackToChat={() => {
                   const info = activeTopicInfo();
-                  if (info !== null) {
-                    registry.selectEnvironmentProjectThread(
-                      info.environmentId,
-                      info.topic.scratchProjectId,
-                      info.topic.leadThreadId,
-                    );
-                  }
-                  topicViewMode.set("chat");
+                  registry.navigate(
+                    info !== null
+                      ? {
+                          topicView: "chat",
+                          environmentId: info.environmentId,
+                          projectId: info.topic.scratchProjectId,
+                          threadId: info.topic.leadThreadId,
+                        }
+                      : { topicView: "chat" },
+                  );
                 }}
               />
             </If>
@@ -2549,7 +2500,7 @@ export function Workspace(props: WorkspaceProps) {
                 onTerminalFocusChange={(focused) => terminalFocused.set(focused)}
                 onCreatePullRequest={requestCreatePullRequest}
                 onOpenFile={openFileInInspector}
-                onOpenTopicOverview={() => topicViewMode.set("overview")}
+                onOpenTopicOverview={() => registry.navigate({ topicView: "overview" })}
                 onAttachTerminalContext={attachTerminalContext}
                 storage={storage}
                 closedViews={closedViews}
@@ -2597,10 +2548,7 @@ export function Workspace(props: WorkspaceProps) {
               onOpenProjectSettings={openProjectSettings}
               activePage={activeMainPage}
               onOpenPage={(page) => {
-                if (page === "needs-you") {
-                  needsYouTopicFilter.set(null);
-                }
-                activeMainPage.set(page);
+                registry.navigate({ page, needsYouTopic: null });
                 closeMobileSidebar(false);
               }}
               onOpenTopicOverview={(environmentId, topicId) => {
@@ -2618,12 +2566,13 @@ export function Workspace(props: WorkspaceProps) {
                 sidebarVimController = controller;
               }}
               onOpenSideChat={({ environmentId, parentThreadId, threadId }) => {
-                activeMainPage.set("chat");
                 closeMobileSidebar(false);
                 const parent = findThreadShell(environmentId, parentThreadId);
-                if (parent !== null) {
-                  registry.selectEnvironmentProjectThread(environmentId, parent.projectId, parent.id);
-                }
+                registry.navigate(
+                  parent !== null
+                    ? { page: "chat", environmentId, projectId: parent.projectId, threadId: parent.id }
+                    : { page: "chat" },
+                );
                 openSideChatTabInInspector({ threadId });
               }}
             />
@@ -2705,7 +2654,7 @@ export function Workspace(props: WorkspaceProps) {
               onTerminalFocusChange={(focused) => terminalFocused.set(focused)}
               onCreatePullRequest={requestCreatePullRequest}
               onOpenFile={openFileInInspector}
-              onOpenTopicOverview={() => topicViewMode.set("overview")}
+              onOpenTopicOverview={() => registry.navigate({ topicView: "overview" })}
               onAttachTerminalContext={attachTerminalContext}
               storage={storage}
               closedViews={closedViews}
@@ -2748,17 +2697,16 @@ export function Workspace(props: WorkspaceProps) {
           onOpenPairing={openPairingDialog}
           onToggleInspector={toggleInspector}
           onOpenSettings={openGeneralSettings}
-          onOpenPage={(page) => activeMainPage.set(page)}
+          onOpenPage={(page) => registry.navigate({ page, needsYouTopic: null })}
           onOpenAddProject={openAddProject}
           onCreateScratchProject={createScratchProject}
           onSelectSearchHit={(envId, projectId, threadId, itemId) => {
-            activeMainPage.set("chat");
             const targetShell = findThreadShell(envId, threadId);
             if (targetShell !== null && targetShell.sideChat === true && targetShell.lineage.parentThreadId) {
               openThreadWithSideChatRoute(envId, threadId, itemId);
               return;
             }
-            registry.selectEnvironmentProjectThread(envId, projectId, threadId);
+            registry.navigate({ page: "chat", environmentId: envId, projectId, threadId });
             requestedItemId.set(itemId);
           }}
         />
