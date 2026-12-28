@@ -94,7 +94,7 @@
 |A55 Codex MCP 交互|处理服务端审批和用户输入|缺 MCP elicitation 的结构化表单描述、会话授权判断和响应转换|`T/apps/server/src/provider/CodexMcpElicitation.ts:121`<br>`T/apps/server/src/provider/CodexMcpElicitation.ts:301`<br>[`C/crates/cgear-provider-codex/src/adapter.rs:1291`](../../../crates/cgear-provider-codex/src/adapter.rs#L1291)|
 |A56 文档附件|适配器组装文本、图片与文件路径说明|缺服务端先提取可读文档正文并复用提取结果的流程|`T/apps/server/src/provider/DocumentText.ts:49`<br>[`C/crates/cgear-provider-codex/src/adapter.rs:63`](../../../crates/cgear-provider-codex/src/adapter.rs#L63)<br>[`C/crates/cgear-provider-antigravity/src/adapter.rs:69`](../../../crates/cgear-provider-antigravity/src/adapter.rs#L69)|
 |A57 计划时间|支持 UTC cron 和单次执行|缺以到期槽为基准的毫秒间隔、按本地墙钟与星期排程、夏令时和错过时段的专门处理|`T/apps/server/src/scheduledTasks/Schedule.ts:17`<br>[`C/crates/cgear-server/src/scheduler.rs:145`](../../../crates/cgear-server/src/scheduler.rs#L145)|
-|A58 计划任务执行|设置页可编辑任务，支持复用或新建线程，新建时可指定模型、权限和工作区模式|缺发送方式、执行前判断脚本及创建来源|[`C/crates/cgear-server/src/scheduler.rs:223`](../../../crates/cgear-server/src/scheduler.rs#L223)<br>[`C/src/ui/SettingsDialog.tsx:1371`](../../../src/ui/SettingsDialog.tsx#L1371)<br>`T/packages/contracts/src/scheduledTask.ts:343`|
+|A58 计划任务执行|设置页可编辑任务，支持复用或新建线程，新建时可指定模型、权限和工作区模式|缺发送方式、执行前判断脚本及创建来源|[`C/crates/cgear-server/src/scheduler.rs:223`](../../../crates/cgear-server/src/scheduler.rs#L223)<br>[`C/src/ui/ScheduledTasksSettingsPanel.tsx:76`](../../../src/ui/ScheduledTasksSettingsPanel.tsx#L76)<br>`T/packages/contracts/src/scheduledTask.ts:343`|
 |A59 预备运行|提供发送和排队命令|缺先准备再释放的运行状态，以及进度、失败、重试命令|`T/packages/contracts/src/orchestrationV2.ts:3973`<br>[`C/crates/cgear-contracts/src/orchestration.rs:634`](../../../crates/cgear-contracts/src/orchestration.rs#L634)|
 
 ## 工作区、版本控制与面板
