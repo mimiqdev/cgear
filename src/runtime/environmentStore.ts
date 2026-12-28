@@ -16,6 +16,7 @@ import type {
   ProviderInstanceId,
   ProviderModelInfo,
   ProjectShell,
+  RpcError,
   RunId,
   ShellStreamMessage,
   TerminalId,
@@ -198,6 +199,8 @@ export class EnvironmentStore {
   readonly peerThreadDetails: Signal<Record<string, ThreadDetail>> = signal<
     Record<string, ThreadDetail>
   >({});
+  /** Why a relayed peer thread stream stopped, keyed like `peerThreadDetails`; cleared by its next event. */
+  readonly peerThreadErrors: Signal<Record<string, RpcError>> = signal<Record<string, RpcError>>({});
   /** Terminal output buffers, keyed by terminal id. */
   readonly terminalBuffers: Signal<Record<TerminalId, TerminalBuffer>> = signal<
     Record<TerminalId, TerminalBuffer>
@@ -693,6 +696,20 @@ export class EnvironmentStore {
       this.peerThreadSnapshotKeys.add(key);
     }
     this.peerThreadDetails.set({ ...current, [key]: result.detail });
+    this.setPeerThreadError(linkId, remoteThreadId, null);
+  }
+
+  setPeerThreadError(linkId: PeerLinkId, remoteThreadId: ThreadId, error: RpcError | null): void {
+    const key = peerThreadKey(linkId, remoteThreadId);
+    const current = this.peerThreadErrors();
+    if (error === null) {
+      if (!(key in current)) return;
+      const next = { ...current };
+      delete next[key];
+      this.peerThreadErrors.set(next);
+      return;
+    }
+    this.peerThreadErrors.set({ ...current, [key]: error });
   }
 
   private applyStreamMessage(

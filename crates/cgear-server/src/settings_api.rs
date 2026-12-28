@@ -20,7 +20,7 @@ use crate::auth::{
     DEFAULT_INVITE_TTL_SECS, MAX_INVITE_TTL_SECS, create_invite, default_scopes, require_scope,
     revoke_session, runtime_mode_from_str,
 };
-use crate::http_ws::{ApiError, ApiResult, AppState, authenticate_with_scope};
+use crate::http_ws::{ApiError, ApiResult, AppState, authenticate_request, authenticate_with_scope};
 use crate::provider_config;
 use crate::scheduler::{self, SchedulerError};
 
@@ -1291,8 +1291,12 @@ pub(crate) async fn delete_session(
     headers: HeaderMap,
     Path(session_id): Path<String>,
 ) -> ApiResult<Value> {
-    authenticate_with_scope(&state, &headers, AuthScope::AccessWrite)?;
     let session_id = SessionId::new(session_id);
+    // Any session may end itself, so a peer link can be removed without access management.
+    let caller = authenticate_request(&state, &headers)?;
+    if caller.session_id != session_id {
+        require_scope(&caller, AuthScope::AccessWrite).map_err(ApiError::from_auth)?;
+    }
     let existed = {
         let db = state.db();
         revoke_session(&db, &session_id).map_err(ApiError::from_auth)?

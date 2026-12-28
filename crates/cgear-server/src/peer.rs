@@ -11,11 +11,12 @@ use futures_util::{SinkExt, StreamExt};
 use cgear_contracts::{
     AuthScope, CommandReceipt, EnvironmentDescriptor, EnvironmentId, IsoDateTime,
     OrchestrationCommand, PROTOCOL_VERSION, PairingExchangeRequest,
-    PairingExchangeResponse, PeerLinkId, PeerLinkRecord, PeerLinkRemoveResult, ProjectShell,
+    PairingExchangeResponse, PeerClientPairingGrant, PeerClientPairingRequest, PeerLinkId,
+    PeerLinkRecord, PeerLinkRemoveResult, ProjectShell,
     RpcError, RuntimeMode, ThreadDetail, ThreadId, WsClientFrame, WsServerFrame,
     narrow_runtime_mode,
 };
-use cgear_core::{Database, PeerStore};
+use cgear_core::{Database, PeerStore, SettingsStore};
 use rusqlite::OptionalExtension;
 use serde_json::Value;
 use tokio::task::JoinHandle;
@@ -23,8 +24,8 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-use crate::auth::runtime_mode_to_str;
-use crate::http_ws::{ApiError, ApiResult, AppState, authenticate_with_scope};
+use crate::auth::{create_invite, default_scopes, runtime_mode_to_str};
+use crate::http_ws::{ApiError, ApiResult, AppState, authenticate_request, authenticate_with_scope};
 use crate::peer_http::PeerHttpClient;
 
 pub const HEADER_MODE_LIMIT: &str = "x-cgear-mode-limit";
@@ -525,7 +526,7 @@ pub async fn pair_with_remote(
         code: code.to_owned(),
         device_label: local_device_label,
         device_os: Some(std::env::consts::OS.to_owned()),
-        device_type: Some("peer-server".to_owned()),
+        device_type: Some(crate::auth::PEER_SERVER_DEVICE_TYPE.to_owned()),
     };
 
     let response = client
@@ -874,6 +875,193 @@ enum UnlinkClaim {
         token: String,
         remote_session_id: Option<String>,
     },
+}
+
+/// One-time client pairing codes minted through a peer link expire quickly: the person's
+/// client exchanges them right away and never shows them.
+pub const PEER_CLIENT_PAIRING_TTL_SECS: u64 = 60;
+
+fn forbidden(code: &str, message: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::FORBIDDEN, code, message.into(), false)
+}
+
+/// Linked-host side: mints a one-time client pairing code for the person who asked the
+/// linking host. Only a full-access peer link may ask, and only while this host's
+/// `allowPeerClientPairing` policy is on. The grant never exceeds the scopes and mode the
+/// linking host reports for that person, nor this host's own ceiling.
+pub(crate) async fn post_peer_client_pairing(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<PeerClientPairingRequest>, JsonRejection>,
+) -> ApiResult<PeerClientPairingGrant> {
+    let session = authenticate_request(&state, &headers)?;
+    if !session.is_peer_link {
+        return Err(forbidden(
+            "peer_link_required",
+            "Only a peer link can request client pairing through this route.",
+        ));
+    }
+    if session.max_runtime_mode != RuntimeMode::FullAccess {
+        return Err(forbidden(
+            "peer_link_not_full_access",
+            "This peer link does not have Full access, so it cannot get client pairing codes.",
+        ));
+    }
+    let Json(req) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let settings = {
+        let db = state.db();
+        SettingsStore::get_server_settings(db.connection())
+            .map_err(|err| ApiError::internal(err.to_string()))?
+    };
+    if !settings.allow_peer_client_pairing {
+        return Err(forbidden(
+            "peer_client_pairing_disabled",
+            "This host does not let peer links get client pairing codes.",
+        ));
+    }
+    let scopes: Vec<AuthScope> = default_scopes()
+        .into_iter()
+        .filter(|scope| req.scopes.contains(scope))
+        .collect();
+    if scopes.is_empty() {
+        return Err(ApiError::bad_request("`scopes` must name at least one scope."));
+    }
+    let max_runtime_mode = narrow_runtime_mode(
+        state.orchestrator.config().host_max_runtime_mode,
+        req.max_runtime_mode,
+    );
+    let environment_id = state
+        .orchestrator
+        .get_or_init_environment_meta()
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .environment_id;
+    let label = req
+        .label
+        .map(|label| label.trim().to_owned())
+        .filter(|label| !label.is_empty())
+        .or_else(|| Some(format!("Client via {}", session.device_label)));
+    let invite = {
+        let mut db = state.db();
+        create_invite(&mut db, label, scopes, max_runtime_mode, PEER_CLIENT_PAIRING_TTL_SECS)
+            .map_err(ApiError::from_auth)?
+    };
+    Ok(Json(PeerClientPairingGrant {
+        environment_id,
+        code: invite.code,
+        expires_at: invite.expires_at,
+        scopes: invite.scopes,
+        max_runtime_mode: invite.max_runtime_mode,
+        server_public_key: invite.server_public_key,
+        base_url: None,
+    }))
+}
+
+/// Linking-host side: asks the linked host for a one-time client pairing code on behalf of
+/// the person calling. Needs a client session that manages access here (peer link sessions
+/// and MCP tokens are refused) and a Full-access link. The returned code is for this caller's
+/// client to exchange directly with the linked host; this host never pairs itself.
+pub(crate) async fn post_peer_link_client_pairing(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(link_id): Path<String>,
+) -> ApiResult<PeerClientPairingGrant> {
+    let session = authenticate_with_scope(&state, &headers, AuthScope::AccessWrite)?;
+    if session.is_peer_link {
+        return Err(forbidden(
+            "peer_link_required",
+            "A peer link cannot request client pairing on behalf of a person.",
+        ));
+    }
+    let id = PeerLinkId::new(link_id);
+    let (record, token) = {
+        let db = state
+            .orchestrator
+            .db()
+            .lock()
+            .expect("database mutex poisoned");
+        get_active_peer_link_with_token(&db, &id)?
+    };
+    if record.max_runtime_mode != RuntimeMode::FullAccess {
+        return Err(forbidden(
+            "peer_link_not_full_access",
+            format!(
+                "The link to {} does not have Full access. Pair with a code from that host instead.",
+                record.peer_name
+            ),
+        ));
+    }
+    let local_name = state
+        .orchestrator
+        .get_or_init_environment_meta()
+        .map(|meta| meta.display_name)
+        .unwrap_or_else(|_| "linked host".to_owned());
+    let body = PeerClientPairingRequest {
+        scopes: session.scopes.clone(),
+        max_runtime_mode: narrow_runtime_mode(
+            state.orchestrator.config().host_max_runtime_mode,
+            session.max_runtime_mode,
+        ),
+        label: Some(format!("{} via {local_name}", session.device_label)),
+    };
+    let base = record.peer_base_url.trim_end_matches('/').to_owned();
+    let url = format!("{base}/api/peer/client-pairing");
+    let response = match state
+        .http_client
+        .post(&url)
+        .timeout(peer_probe_timeout(&base))
+        .bearer_auth(&token)
+        .json(&body)
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(err) => {
+            let message = format!("Could not reach {} from this host: {err:#}", record.peer_name);
+            let _ = record_peer_health(state.orchestrator.db(), &id, false, Some(&message));
+            return Err(ApiError::new(StatusCode::BAD_GATEWAY, "peer_unreachable", message, true));
+        }
+    };
+    let status = response.status();
+    let text = response.text();
+    if !response.is_success() {
+        let remote = serde_json::from_str::<RpcError>(&text).ok();
+        let message = extract_error_body(status, &text);
+        let _ = record_peer_health(state.orchestrator.db(), &id, true, Some(&message));
+        return Err(match (status, remote.as_ref().map(|err| err.code.as_str())) {
+            (401, _) => ApiError::new(
+                StatusCode::GONE,
+                "peer_link_revoked",
+                format!("{} no longer accepts this link: {message}", record.peer_name),
+                false,
+            ),
+            (403, Some(code @ ("peer_link_not_full_access" | "peer_client_pairing_disabled"))) => {
+                forbidden(code, message)
+            }
+            _ => ApiError::new(StatusCode::BAD_GATEWAY, "peer_client_pairing_failed", message, true),
+        });
+    }
+    let mut grant: PeerClientPairingGrant = serde_json::from_str(&text).map_err(|err| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "peer_client_pairing_failed",
+            format!("Invalid client pairing response from {}: {err}", record.peer_name),
+            false,
+        )
+    })?;
+    if grant.environment_id != record.peer_environment_id {
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "environment_mismatch",
+            format!(
+                "{base} answered as environment `{}` instead of `{}`; the code was discarded.",
+                grant.environment_id, record.peer_environment_id
+            ),
+            false,
+        ));
+    }
+    let _ = record_peer_health(state.orchestrator.db(), &id, true, None);
+    grant.base_url = Some(base);
+    Ok(Json(grant))
 }
 
 pub(crate) async fn delete_peer_link(

@@ -46,6 +46,10 @@ pub struct ServerSettings {
     /// Automatically continue interrupted threads after a server restart (default true, matching T3 Code).
     #[serde(default = "default_true")]
     pub continue_threads_after_server_update: bool,
+    /// Lets a full-access peer link get a one-time client pairing code for this host,
+    /// so a person viewing a linked thread can connect here in one step (default true, matching T3 Code).
+    #[serde(default = "default_true")]
+    pub allow_peer_client_pairing: bool,
     /// Milliseconds between active Git status fetches. Zero disables background fetch.
     #[serde(default = "default_git_fetch_interval")]
     pub automatic_git_fetch_interval: u64,
@@ -73,6 +77,7 @@ impl Default for ServerSettings {
             auto_title_enabled: true,
             keep_awake_while_agents_work: true,
             continue_threads_after_server_update: true,
+            allow_peer_client_pairing: true,
             automatic_git_fetch_interval: default_git_fetch_interval(),
             pi_bin: None,
             codex_bin: None,

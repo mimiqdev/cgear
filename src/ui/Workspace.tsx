@@ -85,11 +85,15 @@ import { PullRequestsPage } from "./PullRequestsPage";
 import { NeedsYouPage } from "./NeedsYouPage";
 import { AllTopicsPage } from "./AllTopicsPage";
 import {
+  attentionItemKey,
+  linkedAttentionTarget,
   reconcileAttentionFocus,
   remoteAttentionBlocker,
   type AttentionKey,
   type ScopedAttentionItem,
 } from "./needsYouLogic";
+import { RemoteThreadView, type RemoteThreadViewState } from "./RemoteThreadView";
+import type { LinkedPairingPrefill } from "../runtime/linkedEnvironmentConnect";
 import { TopicOverviewPage } from "./TopicOverviewPage";
 import { Sidebar, type SidebarVimController } from "./Sidebar";
 import {
@@ -295,10 +299,102 @@ export function Workspace(props: WorkspaceProps) {
   };
   const anchoredAttentionKey = signal<AttentionKey | null>(null);
 
+  // A linked host's thread shown read-only in the chat area, with the selection it was opened over.
+  const remoteThreadView = signal<{
+    state: RemoteThreadViewState;
+    openedOver: { environmentId: EnvironmentId | null; threadId: ThreadId | null };
+  } | null>(null);
+  const remotePairingPrefill = signal<LinkedPairingPrefill | null>(null);
+
+  function openRemoteThreadView(state: RemoteThreadViewState): void {
+    remoteThreadView.set({
+      state,
+      openedOver: { environmentId: registry.activeEnvironmentId(), threadId: registry.activeThreadId() },
+    });
+    topicViewMode.set("chat");
+    activeMainPage.set("chat");
+  }
+
+  // Choosing another thread, or leaving the chat page, closes the read-only view.
+  effect(() => {
+    const environmentId = registry.activeEnvironmentId();
+    const threadId = registry.activeThreadId();
+    const page = activeMainPage();
+    const current = untracked(remoteThreadView);
+    if (current === null) return;
+    if (
+      page !== "chat" ||
+      environmentId !== current.openedOver.environmentId ||
+      threadId !== current.openedOver.threadId
+    ) {
+      remoteThreadView.set(null);
+    }
+  });
+
+  /**
+   * After this device connects to the execution host, opens the original Worker on the request
+   * the user came for, unless they moved on meanwhile. Answering stays their separate action.
+   */
+  async function handleRemoteConnected(state: RemoteThreadViewState): Promise<void> {
+    const environmentId = state.target.remoteEnvironmentId;
+    const threadId = state.target.remoteThreadId;
+    const store = registry.getStore(environmentId);
+    const findThread = () => store?.threads().find((thread) => thread.id === threadId) ?? null;
+    let thread = findThread();
+    for (let waited = 0; thread === null && waited < 10_000; waited += 250) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      thread = findThread();
+    }
+    const stillHere = remoteThreadView()?.state === state && activeMainPage() === "chat";
+    if (!stillHere) {
+      toast.success(`Connected to ${state.executionName}.`);
+      return;
+    }
+    if (thread === null) {
+      toast.error(`Connected to ${state.executionName}, but its Worker hasn't synced yet. Open it from the sidebar.`);
+      return;
+    }
+    const request = state.requestId === null
+      ? null
+      : (store?.getThreadDetail(threadId)?.pendingRequests ?? []).find((entry) => entry.id === state.requestId) ?? null;
+    if (state.requestId !== null && state.requestKind !== null) {
+      anchoredAttentionKey.set(
+        attentionItemKey(environmentId, { threadId, requestKind: state.requestKind, requestId: state.requestId }),
+      );
+    }
+    registry.selectEnvironmentProjectThread(environmentId, thread.projectId, threadId);
+    topicViewMode.set("chat");
+    activeMainPage.set("chat");
+    if (request !== null && request.status !== "pending") {
+      toast.info("This request was already handled on another device.");
+    } else {
+      toast.success(`Connected to ${state.executionName}. Review the request before answering.`);
+    }
+  }
+
   function openAttentionItemInChat(entry: ScopedAttentionItem, anchorKey: AttentionKey): void {
     const targetEnvId = entry.item.targetEnvironmentId ?? entry.environmentId;
     const store = registry.getStore(targetEnvId);
     const blocker = remoteAttentionBlocker(entry, store);
+    const linked = blocker === null
+      ? null
+      : linkedAttentionTarget(entry, registry.getStore(entry.environmentId)?.peerLinks() ?? []);
+    if (linked !== null) {
+      openRemoteThreadView({
+        target: {
+          viaEnvironmentId: linked.viaEnvironmentId,
+          linkId: linked.link.id,
+          remoteThreadId: linked.remoteThreadId,
+          remoteEnvironmentId: linked.link.peerEnvironmentId,
+        },
+        executionName: linked.link.peerName,
+        viaName: entry.environmentName,
+        title: entry.threadTitle ?? entry.item.title,
+        requestId: entry.item.requestId,
+        requestKind: entry.item.requestKind,
+      });
+      return;
+    }
     if (blocker) {
       anchoredAttentionKey.set(null);
       registry.navigate({ page: "needs-you" });
@@ -2141,7 +2237,30 @@ export function Workspace(props: WorkspaceProps) {
               />
             </If>
 
-            <If when={activeMainPage() === "chat"}>
+            <If when={activeMainPage() === "chat" ? remoteThreadView() : null}>
+              {(view) => (
+                <RemoteThreadView
+                  registry={registry}
+                  state={view().state}
+                  titleBarLeftInset={
+                    titleBarInsets().headerLeftInset > 0
+                      ? titleBarInsets().headerLeftInset + (!sidebarOpen() ? 36 : 0)
+                      : !sidebarOpen()
+                        ? 44
+                        : 0
+                  }
+                  titleBarRightInset={titleBarInsets().headerRightInset}
+                  onClose={() => remoteThreadView.set(null)}
+                  onConnected={(state) => void handleRemoteConnected(state)}
+                  onPairWithCode={(prefill) => {
+                    remotePairingPrefill.set(prefill);
+                    pairingOpen.set(true);
+                  }}
+                />
+              )}
+            </If>
+
+            <If when={activeMainPage() === "chat" && remoteThreadView() === null}>
             <ChatHeader
               onOpenSubagent={openSubagentInInspector}
               onOpenPullRequest={openPullRequestInInspector}
@@ -2609,7 +2728,17 @@ export function Workspace(props: WorkspaceProps) {
         <PairingDialog
           registry={registry}
           open={pairingOpen()}
-          onOpenChange={(open) => pairingOpen.set(open)}
+          onOpenChange={(open) => {
+            pairingOpen.set(open);
+            if (!open) remotePairingPrefill.set(null);
+          }}
+          prefill={remotePairingPrefill()}
+          onPaired={(environmentId) => {
+            const view = remoteThreadView();
+            if (view !== null && view.state.target.remoteEnvironmentId === environmentId) {
+              void handleRemoteConnected(view.state);
+            }
+          }}
         />
       </If>
       <If when={handoffOpen()}>

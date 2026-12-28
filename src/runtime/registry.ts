@@ -266,6 +266,7 @@ import {
   listVcsCommits as listVcsCommitsHttp,
   pairPeerLink as pairPeerLinkHttp,
   probePeerLink as probePeerLinkHttp,
+  requestPeerClientPairing as requestPeerClientPairingHttp,
   fetchThreadShell as fetchThreadShellHttp,
   cancelUsageLimitRecovery as cancelUsageLimitRecoveryHttp,
   retryUsageLimitRecoveryNow as retryUsageLimitRecoveryNowHttp,
@@ -371,6 +372,10 @@ import {
   type ThemePreference,
 } from "./storage";
 import {
+  connectLinkedEnvironment,
+  type LinkedConnectOutcome,
+} from "./linkedEnvironmentConnect";
+import {
   EnvironmentSupervisor,
   type ConnectionWakeupReason,
   type SupervisorSubscriptionSnapshot,
@@ -405,6 +410,8 @@ export interface PairAndConnectInput {
   serverPublicKey?: string;
   /** When explicitly re-pairing an existing environment, rejects mismatched server identities. */
   expectedEnvironmentId?: EnvironmentId;
+  /** False keeps the current selection when a new environment connects. */
+  selectOnConnect?: boolean;
 }
 
 export interface EnvironmentConnection {
@@ -1078,7 +1085,7 @@ export class ClientRegistry {
       );
 
       if (existing === undefined) {
-        this.applySelection(saved.environmentId, null, null);
+        if (input.selectOnConnect !== false) this.applySelection(saved.environmentId, null, null);
       } else if (this.activeEnvironmentId() === null) {
         const restoreProjectId =
           this.lastSelection.environmentId === saved.environmentId
@@ -3445,6 +3452,66 @@ export class ClientRegistry {
       viaConnection?.supervisor.subscribePeerThread(target.linkId, target.remoteThreadId);
     }
     return route;
+  }
+
+  /**
+   * Connects this client directly to the host a linked thread runs on ("Connect to act").
+   * Reuses a working connection, probes reachability from this device, and only then asks the
+   * linking host for a one-time code when its link has Full access and this session manages
+   * access there. Never changes the selection and never answers any request.
+   */
+  async connectLinkedEnvironment(
+    target: RemoteThreadTarget,
+    deviceLabel: string,
+  ): Promise<LinkedConnectOutcome> {
+    const via = this.connections.get(target.viaEnvironmentId);
+    const link = via?.store.getPeerLink(target.linkId) ?? null;
+    if (via === undefined || link === null || via.store.isPeerLinkRevoked(target.linkId)) {
+      return { type: "revoked", message: "The link this view reads through was removed." };
+    }
+    const environmentId = link.peerEnvironmentId;
+    return connectLinkedEnvironment({
+      label: link.peerName,
+      baseUrl: link.peerBaseUrl,
+      environmentId,
+      connected: () => this.resolveRemoteThreadRoute(target).reason === "direct_connected",
+      reaches: async () => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 8_000);
+        try {
+          const descriptor = await fetchEnvironmentDescriptor(link.peerBaseUrl, controller.signal);
+          return descriptor.environmentId === environmentId ? "ok" : "mismatch";
+        } catch {
+          return "unreachable";
+        } finally {
+          clearTimeout(timer);
+        }
+      },
+      pairingBlocker: () =>
+        link.maxRuntimeMode !== "full-access"
+          ? "not_full_access"
+          : via.store.sessionScopes().includes("access:write")
+            ? null
+            : "cannot_manage_access",
+      requestPairing: () =>
+        requestPeerClientPairingHttp(
+          buildHttpBaseUrl(targetOf(via.saved)),
+          via.saved.token,
+          target.linkId,
+        ),
+      pair: async (grant, prefill) => {
+        await this.pairAndConnect({
+          host: prefill.host,
+          port: prefill.port,
+          useTls: prefill.useTls,
+          code: grant.code,
+          deviceLabel,
+          expectedEnvironmentId: environmentId,
+          ...(grant.serverPublicKey !== undefined ? { serverPublicKey: grant.serverPublicKey } : {}),
+          selectOnConnect: false,
+        });
+      },
+    });
   }
 
   /**

@@ -58,6 +58,7 @@ export type SettingsTargetId =
   | "invite-ttl"
   | "invite-max-mode"
   | "advertised-endpoints"
+  | "peer-client-pairing"
   | "authorized-sessions"
   | "scheduled-tasks"
   | "scheduled-task-new"
@@ -402,6 +403,17 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     scope: "environment",
     requiresEnvironment: true,
     terms: ["endpoints", "lan", "tailscale", "magicdns", "loopback", "direct ip", "url", "copy"],
+  },
+  {
+    id: "peer-client-pairing",
+    title: "Let Full-access links help clients connect",
+    description: "Allow a Full-access linked host to get a one-time pairing code for a person viewing this server's threads",
+    section: "environments",
+    targetId: "peer-client-pairing",
+    scope: "environment",
+    serverField: "allowPeerClientPairing",
+    requiresEnvironment: true,
+    terms: ["peer", "link", "linked", "pairing", "connect", "one-time", "code", "access", "remote"],
   },
   {
     id: "authorized-sessions",
