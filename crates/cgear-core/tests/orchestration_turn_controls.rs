@@ -523,6 +523,7 @@ async fn inline_delegated_completion_and_failure_summary_with_truncation() {
         created_at: IsoDateTime::now(),
         updated_at: IsoDateTime::now(),
         completed_at: Some(IsoDateTime::now()),
+        preset: None,
     };
     let formatted = format_delegated_completion_wake(&dummy_task);
     assert!(formatted.contains("Large Report"));

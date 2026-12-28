@@ -13,6 +13,7 @@ export type SettingsSection =
   | "providers"
   | "mcp"
   | "secrets"
+  | "workers"
   | "environments"
   | "scheduler"
   | "storage"
@@ -51,6 +52,7 @@ export type SettingsTargetId =
   | "mcp-configured"
   | "mcp-add"
   | "saved-secrets"
+  | "worker-presets"
   | "invite-generate"
   | "invite-label"
   | "invite-ttl"
@@ -74,6 +76,7 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsSection, string>> 
   providers: "Providers",
   mcp: "MCP Servers",
   secrets: "Secrets",
+  workers: "Worker Presets",
   environments: "Environments & Sessions",
   scheduler: "Scheduled Tasks",
   storage: "Storage",
@@ -409,6 +412,18 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     scope: "environment",
     requiresEnvironment: true,
     terms: ["sessions", "authorized", "devices", "revoke", "token", "access"],
+  },
+
+  // Worker Presets
+  {
+    id: "worker-presets",
+    title: "Worker presets",
+    description: "Reusable Worker roles the Topic Lead can pick when delegating",
+    section: "workers",
+    targetId: "worker-presets",
+    scope: "environment",
+    requiresEnvironment: true,
+    terms: ["worker", "preset", "role", "reviewer", "tester", "delegate", "subagent", "topic"],
   },
 
   // Scheduled Tasks

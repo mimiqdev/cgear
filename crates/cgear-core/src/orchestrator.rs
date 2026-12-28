@@ -2936,6 +2936,7 @@ impl Orchestrator {
             target_project_id: None,
             target_thread_id: None,
             context_policy: None,
+            preset: None,
         };
 
         let mut _lifecycle_cleanup: Vec<ThreadLifecycleCleanup> = Vec::new();
@@ -10866,6 +10867,7 @@ fn build_command(
             target_project_id,
             target_thread_id,
             context_policy,
+            preset,
         } => {
             if let Some(ref req_id) = client_request_id
                 && let Some(existing_task) = ProjectionStore::find_delegated_task_by_client_request(
@@ -11200,6 +11202,7 @@ fn build_command(
                     created_at: now.clone(),
                     updated_at: now,
                     completed_at: None,
+                    preset,
                 };
                 return Ok(CommandDecision::Commit(CommandCommit {
                     command_id,
@@ -11453,6 +11456,7 @@ fn build_command(
                 created_at: now.clone(),
                 updated_at: now,
                 completed_at: None,
+                preset,
             };
 
             Ok(CommandDecision::Commit(CommandCommit {

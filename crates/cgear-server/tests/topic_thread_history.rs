@@ -151,6 +151,7 @@ async fn fixture() -> Fixture {
             target_project_id: Some(project),
             target_thread_id: None,
             context_policy: None,
+            preset: None,
         })
         .await
         .unwrap()

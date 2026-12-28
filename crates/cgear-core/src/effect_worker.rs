@@ -134,6 +134,7 @@ pub const USAGE_LIMIT_RETRY_NOTE_PREFIX: &str = "Rate limit hit; automatically r
 pub fn build_orchestration_instructions(
     is_child_thread: bool,
     custom_instructions: Option<&str>,
+    worker_role: Option<&cgear_contracts::DelegatedTaskPreset>,
 ) -> String {
     let mut body = if is_child_thread {
         String::from(
@@ -150,6 +151,16 @@ pub fn build_orchestration_instructions(
              - Use `tool_search` and `tool_call` for deferred tools: PR/CI (`watch_pull_request`, `ci_logs`, `ci_rerun`), issues (`link_issue`, `issue_*`), browser preview (`preview_*`), secrets (`request_secret`), MCP config (`cgear_mcp_server_update`), threads/projects (`cgear_thread_*`, `cgear_project_*`), `cgear_pending_request_*`, `schedule_task`, `task_cancel`, and `html_preview`.",
         )
     };
+    if let Some(role) = worker_role.filter(|_| is_child_thread) {
+        let name = role.name.trim();
+        let responsibility = role.responsibility.trim();
+        body.push_str(&format!("\n\n## Worker role: {name}"));
+        if !responsibility.is_empty() {
+            body.push('\n');
+            body.push_str(responsibility);
+        }
+        body.push_str("\nThe role describes how you work. The task message defines what to do; it wins on conflict.");
+    }
     if let Some(extra) = custom_instructions.map(str::trim).filter(|s| !s.is_empty()) {
         body.push_str("\n\n");
         body.push_str(extra);
@@ -2830,6 +2841,7 @@ async fn execute_effect(
                     run,
                     project,
                     custom_instructions,
+                    worker_role,
                     mut extra_mcp_servers,
                     lead_topic_context,
                 ) = {
@@ -2845,6 +2857,9 @@ async fn execute_effect(
                     let custom_instructions = SettingsStore::get_server_settings(conn)
                         .ok()
                         .and_then(|s| s.custom_instructions);
+                    let worker_role =
+                        ProjectionStore::find_delegated_task_by_child_run_id(conn, run_id)?
+                            .and_then(|task| task.preset);
                     let extra_mcp_servers = SettingsStore::list_mcp_servers(conn)
                         .map(|servers| {
                             servers
@@ -2912,6 +2927,7 @@ async fn execute_effect(
                         run,
                         project,
                         custom_instructions,
+                        worker_role,
                         extra_mcp_servers,
                         lead_topic_context,
                     )
@@ -3044,6 +3060,7 @@ async fn execute_effect(
                     Some(build_orchestration_instructions(
                         is_child_thread,
                         custom_instructions.as_deref(),
+                        worker_role.as_deref(),
                     ))
                 };
 

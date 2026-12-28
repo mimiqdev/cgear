@@ -1616,9 +1616,20 @@ export interface DelegatedTaskRecord {
     | { state: "acknowledged"; observedByRunId: RunId | null };
   observedByParentRunId?: RunId;
   notificationDisposedAt?: IsoDateTime | null;
+  preset?: DelegatedTaskPreset;
   createdAt: IsoDateTime;
   updatedAt: IsoDateTime;
   completedAt: IsoDateTime | null;
+}
+
+/** The Worker preset as it was applied to one delegation; later edits never change it. */
+export interface DelegatedTaskPreset {
+  presetId: string;
+  name: string;
+  revision: number;
+  responsibility: string;
+  /** `delegate_task` fields set explicitly instead of taken from the preset. */
+  overrides?: string[];
 }
 
 export interface ThreadItemsPage {
@@ -2436,6 +2447,33 @@ export interface McpServerConfig {
   enabled: boolean;
   createdAt: IsoDateTime;
   updatedAt: IsoDateTime;
+}
+
+/** A reusable Worker role saved in the Lead's environment. It only fills or narrows delegations. */
+export interface WorkerPreset {
+  id: string;
+  name: string;
+  responsibility: string;
+  modelSelection?: ModelSelection;
+  /** Upper bound for the Worker's runtime mode. */
+  runtimeCeiling?: RuntimeMode;
+  interactionMode?: InteractionMode;
+  isolation?: WorkspaceMode;
+  blind: boolean;
+  revision: number;
+  createdAt: IsoDateTime;
+  updatedAt: IsoDateTime;
+}
+
+/** Editable preset fields; update replaces all of them. */
+export interface WorkerPresetInput {
+  name: string;
+  responsibility: string;
+  modelSelection?: ModelSelection;
+  runtimeCeiling?: RuntimeMode;
+  interactionMode?: InteractionMode;
+  isolation?: WorkspaceMode;
+  blind: boolean;
 }
 
 export type McpServerProbeStatus = "connected" | "disabled" | "error";

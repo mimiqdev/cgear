@@ -2811,6 +2811,9 @@ impl OrchestratorMcpService {
     }
 
     async fn delegate_task(&self, args: &Value) -> Result<Value, McpToolError> {
+        // Boxed and resolved out of line: this future already sits near the debug test-thread stack limit.
+        let preset_application = self.resolve_preset_application(args)?;
+        let args = preset_application.as_ref().map_or(args, |app| &app.args);
         let task = required_str(args, &["task"])?;
         let title = optional_str(args, &["title"])?
             .filter(|s| !s.trim().is_empty())
@@ -2879,7 +2882,10 @@ impl OrchestratorMcpService {
             Some(raw) => parse_runtime_mode_arg(&raw)?,
             None => dispatch_ceiling,
         };
-        let effective_mode = narrow_runtime_mode(dispatch_ceiling, requested_mode);
+        let mut effective_mode = narrow_runtime_mode(dispatch_ceiling, requested_mode);
+        if let Some(cap) = preset_application.as_ref().and_then(|app| app.cap) {
+            effective_mode = narrow_runtime_mode(effective_mode, cap);
+        }
         let interaction_mode = match optional_str(args, &["interactionMode", "interaction_mode"])? {
             Some(raw) => parse_interaction_mode_arg(&raw)?,
             None => InteractionMode::Default,
@@ -3048,7 +3054,10 @@ impl OrchestratorMcpService {
             }
         }
 
-        let model_selection = self.resolve_model_selection(args).await?;
+        let model_selection = self
+            .resolve_model_selection(args)
+            .await
+            .map_err(|err| preset_model_error(preset_application.as_deref(), err))?;
         let task_id = DelegatedTaskId::generate();
         let child_thread_id = target_thread_id.clone().unwrap_or_else(ThreadId::generate);
         let child_run_id = RunId::generate();
@@ -3071,6 +3080,7 @@ impl OrchestratorMcpService {
             target_project_id,
             target_thread_id,
             context_policy,
+            preset: preset_application.map(|app| app.snapshot),
         };
         let receipt = self
             .orchestrator
@@ -4524,6 +4534,70 @@ impl OrchestratorMcpService {
         Ok(())
     }
 
+    #[inline(never)]
+    fn resolve_preset_application(
+        &self,
+        args: &Value,
+    ) -> Result<Option<Box<PresetApplication>>, McpToolError> {
+        let Some(needle) = optional_str(args, &["presetId", "preset_id", "preset"])? else {
+            return Ok(None);
+        };
+        let preset = self.find_worker_preset(&needle)?;
+        if has_any_arg(args, &["targetThreadId", "target_thread_id"]) {
+            return Err(McpToolError::invalid(
+                "Worker presets apply to new Workers; omit `presetId` when reusing `targetThreadId`.",
+            ));
+        }
+        if has_any_arg(args, &["environmentId", "environment_id", "linkId", "link_id"]) {
+            return Err(McpToolError::invalid(
+                "Worker presets run on this machine; omit `presetId` for cross-machine delegation.",
+            ));
+        }
+        let (merged, overrides) = apply_worker_preset(args, &preset);
+        Ok(Some(Box::new(PresetApplication {
+            args: merged,
+            cap: preset.runtime_ceiling,
+            snapshot: Box::new(cgear_contracts::DelegatedTaskPreset {
+                preset_id: preset.id,
+                name: preset.name,
+                revision: preset.revision,
+                responsibility: preset.responsibility,
+                overrides,
+            }),
+        })))
+    }
+
+    fn find_worker_preset(
+        &self,
+        needle: &str,
+    ) -> Result<cgear_contracts::WorkerPreset, McpToolError> {
+        let presets = {
+            let db = self
+                .orchestrator
+                .db()
+                .lock()
+                .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+            SettingsStore::list_worker_presets(db.connection())
+                .map_err(|e| McpToolError::internal(e.to_string()))?
+        };
+        let needle = needle.trim();
+        if let Some(found) = presets
+            .iter()
+            .find(|p| p.id == needle || p.name.eq_ignore_ascii_case(needle))
+        {
+            return Ok(found.clone());
+        }
+        let names = presets
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        Err(McpToolError::not_found(format!(
+            "Worker preset `{needle}` not found. Saved presets: {}",
+            if names.is_empty() { "none" } else { &names }
+        )))
+    }
+
     async fn resolve_model_selection(&self, args: &Value) -> Result<ModelSelection, McpToolError> {
         let target_obj = arg_value(args, &["target"]).and_then(Value::as_object);
         let requested_provider = optional_str(
@@ -4788,10 +4862,35 @@ impl OrchestratorMcpService {
                 }
             }
         }
+        let worker_presets: Vec<Value> = {
+            let db = self
+                .orchestrator
+                .db()
+                .lock()
+                .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+            SettingsStore::list_worker_presets(db.connection())
+                .map_err(|e| McpToolError::internal(e.to_string()))?
+                .into_iter()
+                .map(|preset| {
+                    json!({
+                        "presetId": preset.id,
+                        "name": preset.name,
+                        "responsibility": preset.responsibility,
+                        "modelSelection": preset.model_selection,
+                        "runtimeCeiling": preset.runtime_ceiling.map(runtime_mode_to_str),
+                        "interactionMode": preset.interaction_mode,
+                        "isolation": preset.isolation,
+                        "blind": preset.blind,
+                        "revision": preset.revision,
+                    })
+                })
+                .collect()
+        };
         Ok(json!({
             "parentThreadId": self.scope.parent_thread_id,
             "parentRunId": self.scope.parent_run_id,
             "maxRuntimeMode": runtime_mode_to_str(self.scope.effective_runtime_mode),
+            "workerPresets": worker_presets,
             "runtimeModes": runtime_modes,
             "thinkingLevels": PI_THINKING_LEVELS,
             "note": "Short model list shown per provider. Pass `search` to filter large catalogs; any advertised catalog model works with delegate_task.",
@@ -4808,6 +4907,113 @@ impl OrchestratorMcpService {
             },
             "providers": providers,
         }))
+    }
+}
+
+const PRESET_MODEL_KEYS: &[&str] = &[
+    "providerInstanceId",
+    "provider_instance_id",
+    "provider",
+    "driverKind",
+    "driver_kind",
+    "model",
+    "target",
+];
+const PRESET_EFFORT_KEYS: &[&str] = &[
+    "thinking",
+    "reasoningEffort",
+    "reasoning_effort",
+    "thought_level",
+    "thoughtLevel",
+    "options",
+];
+
+fn has_any_arg(args: &Value, keys: &[&str]) -> bool {
+    keys.iter()
+        .any(|key| args.get(*key).is_some_and(|value| !value.is_null()))
+}
+
+/// Fills `delegate_task` arguments the caller left unset from a Worker preset and lists the
+/// preset fields the caller overrode. The runtime cap is applied separately because it narrows
+/// rather than fills. A blind preset always stays blind.
+fn apply_worker_preset(args: &Value, preset: &cgear_contracts::WorkerPreset) -> (Value, Vec<String>) {
+    let mut merged = args.clone();
+    let mut overrides = Vec::new();
+    let Some(map) = merged.as_object_mut() else {
+        return (merged, overrides);
+    };
+    if let Some(ref selection) = preset.model_selection {
+        if has_any_arg(args, PRESET_MODEL_KEYS) {
+            overrides.push("model".to_owned());
+        } else {
+            map.insert("providerInstanceId".to_owned(), json!(selection.instance_id));
+            map.insert("model".to_owned(), json!(selection.model));
+            if has_any_arg(args, PRESET_EFFORT_KEYS) {
+                overrides.push("thinking".to_owned());
+            } else if !selection.options.is_empty() {
+                let options: serde_json::Map<String, Value> = selection
+                    .options
+                    .iter()
+                    .map(|opt| {
+                        let value = match &opt.value {
+                            ProviderOptionValue::String(s) => json!(s),
+                            ProviderOptionValue::Bool(b) => json!(b),
+                        };
+                        (opt.id.clone(), value)
+                    })
+                    .collect();
+                map.insert("options".to_owned(), Value::Object(options));
+            }
+        }
+    }
+    if preset.runtime_ceiling.is_some()
+        && has_any_arg(args, &["runtimeMode", "runtime_mode"])
+    {
+        overrides.push("runtimeMode".to_owned());
+    }
+    if let Some(mode) = preset.interaction_mode {
+        if has_any_arg(args, &["interactionMode", "interaction_mode"]) {
+            overrides.push("interactionMode".to_owned());
+        } else {
+            map.insert("interactionMode".to_owned(), json!(mode));
+        }
+    }
+    if let Some(isolation) = preset.isolation {
+        if has_any_arg(args, &["isolation"]) {
+            overrides.push("isolation".to_owned());
+        } else {
+            map.insert("isolation".to_owned(), json!(isolation));
+        }
+    }
+    if preset.blind {
+        map.remove("context_policy");
+        map.insert("contextPolicy".to_owned(), json!("blind"));
+    }
+    if !has_any_arg(args, &["role"]) {
+        map.insert("role".to_owned(), json!(preset.name));
+    }
+    (merged, overrides)
+}
+
+/// A Worker preset merged into one `delegate_task` call.
+struct PresetApplication {
+    args: Value,
+    cap: Option<RuntimeMode>,
+    snapshot: Box<cgear_contracts::DelegatedTaskPreset>,
+}
+
+/// Names the preset when its own model is unavailable, so the Lead asks instead of substituting.
+#[inline(never)]
+fn preset_model_error(app: Option<&PresetApplication>, err: McpToolError) -> McpToolError {
+    match app {
+        Some(app) if !app.snapshot.overrides.iter().any(|f| f == "model") => McpToolError::new(
+            err.code,
+            format!(
+                "Worker preset `{}`: {} Ask the user to pick another model or update the preset; do not substitute one silently.",
+                app.snapshot.name, err.message
+            ),
+        ),
+        _ => err,
     }
 }
 
@@ -5181,7 +5387,8 @@ pub fn all_tool_definitions() -> Vec<Value> {
                 "properties": {
                     "task": { "type": "string", "description": "The complete task prompt for the child agent." },
                     "title": { "type": "string", "description": "Short child thread title." },
-                    "role": { "type": "string", "description": "Optional child role label." },
+                    "role": { "type": "string", "description": "Optional child role label. Defaults to the preset name." },
+                    "presetId": { "type": "string", "description": "Saved Worker preset id or name from orchestrator_capabilities `workerPresets`. Fills unset model, interaction, isolation, and blind fields, adds its responsibility to the Worker's instructions, and caps runtimeMode. Explicit fields override it for this call. Local new Workers only." },
                     "clientRequestId": { "type": "string", "description": "Idempotency key for this parent run." },
                     "requestId": { "type": "string", "description": "Alias for clientRequestId." },
                     "providerInstanceId": { "type": "string", "description": "Optional provider instance id (e.g. pi, codex, antigravity)." },

@@ -253,6 +253,7 @@ impl Fixture {
             target_project_id: Some(self.project.clone()),
             target_thread_id: None,
             context_policy: None,
+            preset: None,
         }
     }
 

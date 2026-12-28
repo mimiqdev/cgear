@@ -292,6 +292,7 @@ enforcement        : 'enforced' | 'advisory' | 'unsupported'
 * **Worker 续派必有完整回报闭环（单活跃委派 + 按 `run_id` 归属）**：
   * Lead 需要让已有 Worker 线程继续修改并汇报结果时，不走创建普通 Run（`delegated_task_id = NULL`）的 `cgear_thread_send`，而是通过 `delegate_task(targetThreadId)` 创建一条**新的 `DelegatedTask`（复用原 `child_thread_id`）**，独立记录本次续派的 `delegation_grant`、结果、确认与完成唤醒；`cgear_thread_send` 仅用于不要求独立任务回报的运行中轻量 Steer（且 Steer 失败不静默退化为丢失回报的普通排队消息）。
   * **身份不变量**：首版**只允许对空闲 Worker 执行续派**（同一 `child_thread_id` 至多存在 **1 条非终态 `DelegatedTask`**）；关键的**审批响应与完成确认入口**按 `run_id → delegated_task_id` 精确绑定，不对全仓无关历史查询做过度重构。
+* **Worker 角色预设（#129 第一阶段，仅本机）**：预设存于 Lead 所在环境的 `worker_presets` 表，只能由用户通过 Settings → Worker Presets（`/api/worker-presets`，需 `access:write`）增删改和复制；Agent 只能经 `orchestrator_capabilities.workerPresets` 读取。`delegate_task(presetId)` 仅填充调用方未显式传入的 model/thinking、`interactionMode`、`isolation` 与 `role`，并以 `runtimeCeiling` 继续收窄 `runtimeMode`；`blind` 预设强制 `contextPolicy: 'blind'`。显式字段覆盖预设并记入 `preset.overrides`。预设模型缺失时报错，不静默换模型。`delegated_tasks.preset_json` 保存派发时的预设名、修订号、职责说明与覆盖项，EffectWorker 将职责说明作为 `## Worker role` 写入该 Worker 的开会话指令。预设不保存项目、Topic、任务或密钥，执行仓库仍由当前 Topic 解析。第一阶段拒绝 `presetId` 与 `targetThreadId` 或跨机目标同时使用；远端主机待 #128 的 Link 权限模型落地后再接入。
 * 非 `blind` Worker 默认附带简洁**证据合同**（改动清单 / 运行命令与真实输出 / 未验证项及原因 / 阻塞选项与后果）。
 
 ### 5.2 复用既有汇报机制、四维正交状态与统一 `Needs You`

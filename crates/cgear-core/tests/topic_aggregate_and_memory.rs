@@ -646,6 +646,7 @@ async fn topic_unlink_blocks_active_worker_and_ten_thousand_turn_hot_path_is_bou
                     created_at: now.clone(),
                     updated_at: now.clone(),
                     completed_at: None,
+                    preset: None,
                 },
             )?;
             Ok(())
@@ -1056,6 +1057,7 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
             target_project_id: None,
             target_thread_id: None,
             context_policy: None,
+            preset: None,
         })
         .await
         .unwrap();
@@ -1140,6 +1142,7 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
             target_project_id: Some(t1_scratch.clone()),
             target_thread_id: None,
             context_policy: None,
+            preset: None,
         })
         .await
         .unwrap();
@@ -1166,6 +1169,7 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
             target_project_id: None,
             target_thread_id: None,
             context_policy: None,
+            preset: None,
         })
         .await
         .unwrap();

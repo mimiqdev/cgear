@@ -2704,6 +2704,14 @@ fn build_inner_router(state: AppState) -> Router {
             post(settings_api::post_probe_mcp_server),
         )
         .route(
+            "/api/worker-presets",
+            get(settings_api::get_worker_presets).post(settings_api::post_worker_preset),
+        )
+        .route(
+            "/api/worker-presets/{id}",
+            put(settings_api::put_worker_preset).delete(settings_api::delete_worker_preset),
+        )
+        .route(
             "/api/scheduled-tasks",
             get(settings_api::get_scheduled_tasks).post(settings_api::post_scheduled_task),
         )

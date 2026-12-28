@@ -183,6 +183,7 @@ async fn spawn_worker(
             target_project_id: Some(target_project_id.clone()),
             target_thread_id: None,
             context_policy: None,
+            preset: None,
         })
         .await
         .expect("spawn worker");
@@ -1037,6 +1038,7 @@ async fn paused_topic_blocks_delegation_and_queue_resume_and_unpause_promotes_qu
             target_project_id: Some(proj.clone()),
             target_thread_id: None,
             context_policy: None,
+            preset: None,
         })
         .await
         .expect("deleg while paused");

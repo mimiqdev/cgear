@@ -91,6 +91,7 @@ struct MockState {
     mcp_token: Option<String>,
     extra_mcp_names: Vec<String>,
     model_probe_count: u32,
+    developer_instructions: Vec<(ThreadId, Option<String>)>,
 }
 
 #[derive(Clone)]
@@ -148,6 +149,9 @@ impl ProviderAdapter for MockAdapter {
             .iter()
             .map(|server| server.name.clone())
             .collect();
+        state
+            .developer_instructions
+            .push((input.thread_id.clone(), input.developer_instructions.clone()));
         Ok(cgear_contracts::ProviderOpenSessionOutput::created("native_mock_thread".to_owned()))
     }
 
@@ -727,6 +731,173 @@ async fn settings_mcp_scheduler_sessions_and_mcp_tool() {
         })).await;
         assert_eq!(result["structuredContent"]["observedByParentRunId"], _run1.as_str(), "{result}");
     }
+
+    // --- Worker presets ---
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/api/worker-presets",
+        Some(&admin_token),
+        Some(&json!({
+            "name": "Linux tester",
+            "responsibility": "Run the tests.",
+            "modelSelection": { "instanceId": "mock", "model": "mock-model" },
+            "runtimeCeiling": "approval-required"
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "POST /api/worker-presets failed: {body}");
+    let tester: Value = serde_json::from_str(&body).expect("preset json");
+    let tester_id = tester["id"].as_str().expect("preset id").to_owned();
+    assert_eq!(tester["revision"], 1);
+
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/api/worker-presets",
+        Some(&admin_token),
+        Some(&json!({ "name": "LINUX TESTER" })),
+    )
+    .await;
+    assert_eq!(status, 409, "preset names must be unique ignoring case: {body}");
+
+    let tester_v2 = json!({
+        "name": "Linux tester",
+        "responsibility": "Run the tests; never edit application code.",
+        "modelSelection": { "instanceId": "mock", "model": "mock-model" },
+        "runtimeCeiling": "approval-required"
+    });
+    for _ in 0..2 {
+        let (status, body) = http_request(
+            addr,
+            "PUT",
+            &format!("/api/worker-presets/{tester_id}"),
+            Some(&admin_token),
+            Some(&tester_v2),
+        )
+        .await;
+        assert_eq!(status, 200, "PUT worker preset failed: {body}");
+        let updated: Value = serde_json::from_str(&body).expect("updated preset");
+        assert_eq!(updated["revision"], 2, "only a real change bumps the revision: {updated}");
+    }
+    for preset in [
+        json!({ "name": "Blind reviewer", "responsibility": "Review independently.", "blind": true }),
+        json!({ "name": "Ghost", "modelSelection": { "instanceId": "mock", "model": "gone-model" } }),
+    ] {
+        let (status, body) =
+            http_request(addr, "POST", "/api/worker-presets", Some(&admin_token), Some(&preset))
+                .await;
+        assert_eq!(status, 200, "POST preset failed: {body}");
+    }
+
+    let caps = mcp_call_tool(addr, &mcp_token, 30, "orchestrator_capabilities", json!({})).await;
+    let preset_names: Vec<&str> = caps["structuredContent"]["workerPresets"]
+        .as_array()
+        .expect("workerPresets in capabilities")
+        .iter()
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    assert_eq!(preset_names, ["Blind reviewer", "Ghost", "Linux tester"]);
+
+    // The preset caps an explicit wider runtimeMode, names the role, and records the override.
+    let delegated = mcp_call_tool(
+        addr,
+        &mcp_token,
+        31,
+        "delegate_task",
+        json!({ "task": "Run the suite", "presetId": "linux TESTER", "runtimeMode": "full-access" }),
+    )
+    .await;
+    assert_eq!(delegated["isError"], false, "delegate_task with preset failed: {delegated}");
+    let preset_task = delegated["structuredContent"].clone();
+    assert_eq!(preset_task["runtimeMode"], "approval-required");
+    assert_eq!(preset_task["role"], "Linux tester");
+    assert_eq!(preset_task["modelSelection"]["model"], "mock-model");
+    assert_eq!(preset_task["preset"]["presetId"], tester_id.as_str());
+    assert_eq!(preset_task["preset"]["revision"], 2);
+    assert_eq!(preset_task["preset"]["overrides"], json!(["runtimeMode"]));
+    let preset_child = ThreadId::new(preset_task["childThreadId"].as_str().unwrap());
+    wait_until(Duration::from_secs(5), || {
+        mock_state
+            .lock()
+            .unwrap()
+            .developer_instructions
+            .iter()
+            .any(|(thread, _)| thread == &preset_child)
+    })
+    .await;
+    let child_instructions = mock_state
+        .lock()
+        .unwrap()
+        .developer_instructions
+        .iter()
+        .find(|(thread, _)| thread == &preset_child)
+        .and_then(|(_, text)| text.clone())
+        .expect("child developer instructions");
+    assert!(
+        child_instructions.contains("## Worker role: Linux tester\nRun the tests; never edit application code."),
+        "{child_instructions}"
+    );
+
+    // A blind preset stays blind even when the Lead asks for normal context.
+    let blind = mcp_call_tool(
+        addr,
+        &mcp_token,
+        32,
+        "delegate_task",
+        json!({ "task": "Review it", "presetId": "Blind reviewer", "contextPolicy": "normal" }),
+    )
+    .await;
+    assert_eq!(blind["isError"], false, "blind preset delegation failed: {blind}");
+    let blind_child = ThreadId::new(blind["structuredContent"]["childThreadId"].as_str().unwrap());
+    let blind_thread = orchestrator
+        .get_thread_shell(&blind_child)
+        .expect("blind thread")
+        .expect("blind thread exists");
+    assert_eq!(blind_thread.context_policy, cgear_contracts::ThreadContextPolicy::Blind);
+
+    // A preset model that is no longer advertised fails instead of switching models.
+    let ghost = mcp_call_tool(
+        addr,
+        &mcp_token,
+        33,
+        "delegate_task",
+        json!({ "task": "Anything", "presetId": "Ghost" }),
+    )
+    .await;
+    assert_eq!(ghost["isError"], true, "missing preset model must fail: {ghost}");
+    let ghost_text = ghost.to_string();
+    assert!(ghost_text.contains("Worker preset `Ghost`") && ghost_text.contains("gone-model"), "{ghost_text}");
+
+    // Deleting a preset leaves the Worker's recorded preset untouched.
+    let (status, body) = http_request(
+        addr,
+        "DELETE",
+        &format!("/api/worker-presets/{tester_id}"),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "DELETE worker preset failed: {body}");
+    let after_delete = mcp_call_tool(
+        addr,
+        &mcp_token,
+        34,
+        "task_status",
+        json!({ "taskId": preset_task["taskId"] }),
+    )
+    .await;
+    assert_eq!(after_delete["structuredContent"]["preset"]["name"], "Linux tester");
+    assert_eq!(after_delete["structuredContent"]["runtimeMode"], "approval-required");
+
+    // Presets persist in the database, so a restarted server sees them.
+    let reopened = Database::open(&db_path).expect("reopen db");
+    let persisted = cgear_core::SettingsStore::list_worker_presets(reopened.connection())
+        .expect("list presets after reopen");
+    assert_eq!(
+        persisted.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+        ["Blind reviewer", "Ghost"]
+    );
 
     // One-shot task fires on scheduler tick and disables itself.
     let (status, body) = http_request(

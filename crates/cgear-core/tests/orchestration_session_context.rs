@@ -335,7 +335,7 @@ impl ProviderAdapter for RecordingAdapter {
 
 #[tokio::test]
 async fn developer_instructions_parent_child_and_custom_settings() {
-    let parent_text = build_orchestration_instructions(false, Some("Always prefer Rust."));
+    let parent_text = build_orchestration_instructions(false, Some("Always prefer Rust."), None);
     assert!(parent_text.starts_with("<cgear_instructions>"));
     assert!(parent_text.ends_with("</cgear_instructions>"));
     assert!(parent_text.contains("orchestrator_capabilities"));
@@ -347,7 +347,7 @@ async fn developer_instructions_parent_child_and_custom_settings() {
     assert!(parent_text.contains("cgear_mcp_server_update"));
     assert!(parent_text.contains("Always prefer Rust."));
 
-    let child_text = build_orchestration_instructions(true, Some("Child custom rule."));
+    let child_text = build_orchestration_instructions(true, Some("Child custom rule."), None);
     assert!(child_text.contains("delegated child agent"));
     assert!(!child_text.contains("delegate_task"));
     assert!(!child_text.contains("watch_pull_request"));

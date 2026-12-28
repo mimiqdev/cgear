@@ -609,6 +609,7 @@ function SubagentsListView(props: {
                       <If
                         when={
                           modelParts().length > 0 ||
+                          entry().presetLabel !== undefined ||
                           entry().branch !== undefined ||
                           wakeNote() !== null ||
                           deliveryNote() !== null
@@ -621,6 +622,14 @@ function SubagentsListView(props: {
                               testID={`subagent-row-model-${entry().id}`}
                             >
                               {modelParts().join(" · ")}
+                            </Text>
+                          </If>
+                          <If when={entry().presetLabel !== undefined}>
+                            <Text
+                              class="truncate text-[11px] text-muted-foreground/80"
+                              testID={`subagent-row-preset-${entry().id}`}
+                            >
+                              {entry().presetLabel ?? ""}
                             </Text>
                           </If>
                           <If when={entry().branch !== undefined}>
