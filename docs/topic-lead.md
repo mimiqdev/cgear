@@ -382,10 +382,12 @@ enforcement        : 'enforced' | 'advisory' | 'unsupported'
    * 默认展示 **Lead 主对话**；点击 `Needs You` 的 Worker 上下文或从 `Overview` 点进某个 Worker 时，**主消息区直接切到该 Worker 的完整对话**（Header 显示 `← Lead / Worker 名 + 仓库` 面包屑），**绝不强行弹右边栏**。
    * **原地闭环 `ApprovalBar` 与请求身份锚定（复用 [ApprovalBar.tsx](../src/ui/ApprovalBar.tsx) + [SecretRequestCard.tsx](../src/ui/SecretRequestCard.tsx)）**：
      * 待审批、提问与密钥卡直接停靠在消息区正下方、输入框正上方；多条并行待办时提供 `‹ 1/2 ›` 轻翻页，**左右切换同步更换上方的主消息上下文与左边栏临时 `↳ Worker` 指示行**。
-     * **按请求身份锚定（防多端竞态误批）**：当前聚焦项按 `(environmentId, threadId, requestKind, requestId)` 定位，页码仅负责展示。若本 Topic 有 A、B 两条请求且用户正聚焦 B，另一设备处理了 A 时，主时间线、侧栏临时行与 `ApprovalBar` 均保持指向 B（页码从 `2/2` 平滑变为 `1/1`）；若 B 也被处理，旧操作返回冲突并刷新，绝不误落到下一条。2026-12-28 更正（#156）：锚定项消失后 `ApprovalBar` 不再回落到首条；同一线程的后续请求也须经 `Next request` 才显示卡片，避免进行中的点击、数字快捷键或输入落到另一条请求上。
+     * **按请求身份锚定（防多端竞态误批）**：当前聚焦项按 `(environmentId, threadId, requestKind, requestId)` 定位，页码仅负责展示。若本 Topic 有 A、B 两条请求且用户正聚焦 B，另一设备处理了 A 时，主时间线、侧栏临时行与 `ApprovalBar` 均保持指向 B（页码从 `2/2` 平滑变为 `1/1`）；若 B 也被处理，旧操作返回冲突并刷新，绝不误落到下一条。2026-12-28 更正（#156）：锚定项消失后 `ApprovalBar` 不再回落到首条；当请求由别处解决而同一线程的后续请求已在等待或随同一次更新到达时，后续请求须经 `Next request` 才显示卡片，避免进行中的点击、数字快捷键或输入落到另一条请求上。
      * **清零停留与显式返回（2026-12-28 更正，#156）**：原条款「清零后自动回到 Lead 对话」作废（另一设备处理待办也会打断本端的阅读与输入）。待办变化本身不再切换线程、移动焦点或改动草稿，只有用户的显式操作才导航：
        * 正在查看的 Worker 所锚定的请求及本 Topic 其余待办全部清零时停在原处，显示不抢焦点的行内提示 `All requests handled` 与 `Return to Lead` 按钮；点击后按原有线程选择路径回到 Lead **并恢复原 Lead 输入框草稿**（即便其他 Topic 仍有待办）。切换线程、Topic 或环境、关闭提示或出现新待办时清除该提示；未锚定过本线程请求的 Worker 不显示。
        * 锚定请求消失而仍有其他待办时停在原处，提示 `Request handled`，点击 `Next request` 才打开下一条；`‹ / ›` 照旧。
+       * 本端已解决且服务端接受（批准、拒绝、回答、密钥、恢复、重新汇总）时自动前进到当前线程的下一条请求并直接显示卡片；Lead 视图的翻页条可前进到本 Topic 的下一条。任何情况下都不切换当前线程：只剩其他线程的请求时仍提示 `Request handled` / `Next request`。失败或被拒绝的响应不算本端解决。
+       * 锚定项消失后若已观察到本 Topic 列表在线且为空，之后到达当前线程的请求直接显示卡片并清除提示，不论旧请求由谁解决。
        * 环境断线或尚未同步完成时不作任何「已处理」判断。
    * **显式 Worker 执行权限**：在创建 Topic 与 [ChatComposer.tsx:1049](../src/ui/ChatComposer.tsx#L1049) 权限选择器中，显式展示并允许调整 Worker 实际生效权限上限（默认继承用户所选权限并与 Host/会话取交集）。
    * 支持 `cgear://thread/<id>` 反幻觉深链接（编造 ID 渲染灰字删除线）。

@@ -10,6 +10,19 @@ async function onThread(app: App, threadId: string): Promise<void> {
   await app.waitUntil(() => app.texts("id:active-thread")[0] === threadId);
 }
 
+async function approve(app: App, requestId: string): Promise<void> {
+  const sent = Number(app.texts("id:sent")[0]);
+  await app.press(`id:approve-${requestId}`);
+  await app.waitUntil(() => Number(app.texts("id:sent")[0]) === sent + 1);
+}
+
+/** Opens Worker One with request a pending. */
+async function onWorkerRequest(app: App, pending = "a"): Promise<void> {
+  await app.press(`id:pending-${pending}`);
+  await app.press("id:open-w1");
+  await app.waitFor("id:approval-card-a");
+}
+
 describe("handled attention notice", () => {
   test("resolving the last request keeps the Worker and its draft until Return to Lead", async () => {
     const app = await openFixture();
@@ -119,6 +132,90 @@ describe("handled attention notice", () => {
       await app.press("id:open-w1");
       await onThread(app, "th-w1");
       expect(app.shows("id:approval-attention-notice")).toBe(false);
+    } finally {
+      app.dispose();
+    }
+  });
+
+  test("serial approvals by this client need no extra click in either response order", async () => {
+    const app = await openFixture();
+    try {
+      await onWorkerRequest(app);
+      // The projection moves on before the response arrives: held until it is accepted.
+      await approve(app, "a");
+      await app.press("id:pending-c");
+      await app.waitFor("id:approval-notice-next");
+      expect(app.shows("id:approval-card-c")).toBe(false);
+      await app.press("id:accept");
+      await app.waitFor("id:approval-card-c");
+      expect(app.shows("id:approval-attention-notice")).toBe(false);
+
+      // The response arrives first, then the projection.
+      await approve(app, "c");
+      await app.press("id:accept");
+      await app.press("id:pending-a");
+      await app.waitFor("id:approval-card-a");
+      expect(app.shows("id:approval-attention-notice")).toBe(false);
+      expect(app.texts("id:active-thread")[0]).toBe("th-w1");
+    } finally {
+      app.dispose();
+    }
+  });
+
+  test("a rejected response keeps the successor held back", async () => {
+    const app = await openFixture();
+    try {
+      await onWorkerRequest(app);
+      // Another device resolves it first, then this client's response conflicts.
+      await approve(app, "a");
+      await app.press("id:pending-c");
+      await app.press("id:reject");
+      await app.waitFor("id:approval-notice-next");
+      expect(app.shows("id:approval-card-c")).toBe(false);
+    } finally {
+      app.dispose();
+    }
+  });
+
+  test("a response rejected before the projection moves does not count as resolved here", async () => {
+    const app = await openFixture();
+    try {
+      await onWorkerRequest(app);
+      await approve(app, "a");
+      await app.press("id:reject");
+      await app.press("id:pending-c");
+      await app.waitFor("id:approval-notice-next");
+      expect(app.shows("id:approval-card-c")).toBe(false);
+    } finally {
+      app.dispose();
+    }
+  });
+
+  test("a request arriving after the list emptied shows its card directly", async () => {
+    const app = await openFixture();
+    try {
+      await onWorkerRequest(app);
+      await app.press("id:pending-none");
+      await app.waitFor("id:approval-notice-return-to-lead");
+      await app.press("id:pending-c");
+      await app.waitFor("id:approval-card-c");
+      expect(app.shows("id:approval-attention-notice")).toBe(false);
+    } finally {
+      app.dispose();
+    }
+  });
+
+  test("a local resolution never switches threads when only other threads are waiting", async () => {
+    const app = await openFixture();
+    try {
+      await onWorkerRequest(app, "ab");
+      await approve(app, "a");
+      await app.press("id:accept");
+      await app.press("id:pending-b");
+      await app.waitFor("id:approval-notice-next");
+      expect(app.texts("id:active-thread")[0]).toBe("th-w1");
+      expect(app.shows("id:approval-topic-switcher")).toBe(false);
+      expect(app.shows("id:approval-card-b")).toBe(false);
     } finally {
       app.dispose();
     }

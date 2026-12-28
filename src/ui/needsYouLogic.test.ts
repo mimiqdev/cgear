@@ -22,6 +22,11 @@ import {
   type AttentionView,
   type ScopedAttentionItem,
 } from "./needsYouLogic";
+import {
+  commandResolvesAttention,
+  withoutResolutions,
+  withResolutions,
+} from "../runtime/attentionResolution";
 
 function makeScoped(
   envId: string,
@@ -81,6 +86,8 @@ describe("needsYouLogic", () => {
       isViewingWorker: true,
       live: true,
       items,
+      threadRequestIds: [],
+      resolvedHere: new Set(),
       ...patch,
     };
   }
@@ -89,43 +96,47 @@ describe("needsYouLogic", () => {
   test("a remote resolution with others remaining holds position and offers the next request", () => {
     const start = followAttention(IDLE_ATTENTION_FOCUS, view([other, own]));
     expect(start.anchor?.key).toBe(own.key);
-    expect(attentionNotice(start, view([other, own]), ["req_1"])).toBeNull();
+    expect(attentionNotice(start, view([other, own], { threadRequestIds: ["req_1"] }))).toBeNull();
 
     const after = view([other]);
     const next = followAttention(start, after);
     expect(next).toBe(start);
     expect(holdsBackThreadRequests(next, after)).toBe(true);
-    expect(attentionNotice(next, after, [])).toBe("next_request");
+    expect(attentionNotice(next, after)).toBe("next_request");
     expect(nextAttentionItem(after.items, next.anchor)?.key).toBe(other.key);
   });
 
   test("resolving the last request reports all handled for a Worker until dismissed or superseded", () => {
     const start = followAttention(IDLE_ATTENTION_FOCUS, view([own]));
     const drained = followAttention(start, view([]));
-    expect(drained).toBe(start);
+    expect(drained.anchor).toBe(start.anchor);
     // The thread may still list the resolved request for a moment.
-    expect(attentionNotice(drained, view([]), ["req_1"])).toBe("all_handled");
-    expect(attentionNotice({ ...drained, anchor: null }, view([]), [])).toBeNull();
+    expect(attentionNotice(drained, view([], { threadRequestIds: ["req_1"] }))).toBe("all_handled");
+    expect(attentionNotice({ ...drained, anchor: null }, view([]))).toBeNull();
     // Rapid follow-up attention withdraws the claim.
     const again = followAttention(drained, view([other]));
-    expect(attentionNotice(again, view([other]), [])).toBe("next_request");
-    expect(attentionNotice(followAttention(again, view([])), view([]), [])).toBe("all_handled");
+    expect(attentionNotice(again, view([other]))).toBe("next_request");
+    expect(attentionNotice(followAttention(again, view([])), view([]))).toBe("all_handled");
   });
 
   test("a same-thread successor stays held back until the user opens it", () => {
     const start = followAttention(IDLE_ATTENTION_FOCUS, view([own]));
     // Thread detail can report the successor before the attention list does.
-    expect(attentionNotice(start, view([]), ["req_3"])).toBe("next_request");
+    const early = view([], { threadRequestIds: ["req_3"] });
+    const waiting = followAttention(start, early);
+    expect(waiting).toBe(start);
+    expect(holdsBackThreadRequests(waiting, early)).toBe(true);
+    expect(attentionNotice(waiting, early)).toBe("next_request");
 
-    const after = view([successor]);
-    const next = followAttention(start, after);
+    const after = view([successor], { threadRequestIds: ["req_3"] });
+    const next = followAttention(waiting, after);
     expect(next).toBe(start);
     expect(holdsBackThreadRequests(next, after)).toBe(true);
-    expect(attentionNotice(next, after, ["req_3"])).toBe("next_request");
+    expect(attentionNotice(next, after)).toBe("next_request");
 
     const opened = followAttention(anchorAttention(successor), after);
     expect(holdsBackThreadRequests(opened, after)).toBe(false);
-    expect(attentionNotice(opened, after, ["req_3"])).toBeNull();
+    expect(attentionNotice(opened, after)).toBeNull();
   });
 
   test("changing thread, Topic or environment clears the notice", () => {
@@ -133,15 +144,15 @@ describe("needsYouLogic", () => {
     for (const patch of [lead, { threadId: "th_w9" }, { topicId: "topic_2" }, { environmentId: "env_2" }]) {
       const moved = view([], patch);
       const next = followAttention(start, moved);
-      expect(attentionNotice(next, moved, [])).toBeNull();
-      expect(attentionNotice(followAttention(next, view([])), view([]), [])).toBeNull();
+      expect(attentionNotice(next, moved)).toBeNull();
+      expect(attentionNotice(followAttention(next, view([])), view([]))).toBeNull();
     }
     expect(followAttention(start, null)).toBe(IDLE_ATTENTION_FOCUS);
   });
 
   test("explicit navigation survives adoption even if the request is already gone", () => {
     const opened = followAttention(anchorAttention(own), view([]));
-    expect(attentionNotice(opened, view([]), [])).toBe("all_handled");
+    expect(attentionNotice(opened, view([]))).toBe("all_handled");
   });
 
   test("a stale or disconnected environment never claims requests were handled", () => {
@@ -149,9 +160,71 @@ describe("needsYouLogic", () => {
     const offline = view([], { live: false });
     const held = followAttention(start, offline);
     expect(held).toBe(start);
-    expect(attentionNotice(held, offline, [])).toBeNull();
+    expect(attentionNotice(held, offline)).toBeNull();
     expect(holdsBackThreadRequests(held, offline)).toBe(true);
-    expect(attentionNotice(held, view([own]), [])).toBeNull();
+    expect(attentionNotice(held, view([own]))).toBeNull();
+  });
+
+  test("a request resolved by this client advances to the thread's next one", () => {
+    const start = followAttention(IDLE_ATTENTION_FOCUS, view([own]));
+    const resolvedHere = new Set([own.key]);
+    const after = view([other, successor], { resolvedHere });
+    const next = followAttention(start, after);
+    expect(next.anchor?.key).toBe(successor.key);
+    expect(attentionNotice(next, after)).toBeNull();
+
+    // The thread reports the successor before the list does: its card shows, with no notice.
+    const early = view([other], { resolvedHere, threadRequestIds: ["req_3"] });
+    const waiting = followAttention(start, early);
+    expect(holdsBackThreadRequests(waiting, early)).toBe(false);
+    expect(attentionNotice(waiting, early)).toBeNull();
+  });
+
+  test("a local resolution with only other threads waiting stays put, except the Lead switcher moves on", () => {
+    const resolvedHere = new Set([own.key]);
+    const start = followAttention(IDLE_ATTENTION_FOCUS, view([own, other]));
+    const after = view([other], { resolvedHere });
+    const next = followAttention(start, after);
+    expect(next).toBe(start);
+    expect(attentionNotice(next, after)).toBe("next_request");
+
+    const third = makeScoped("env_1", "th_w3", "command", "req_4", "topic_1");
+    const preview = followAttention(IDLE_ATTENTION_FOCUS, view([other, third], lead));
+    const moved = view([third], { ...lead, resolvedHere: new Set([other.key]) });
+    expect(followAttention(preview, moved).anchor?.key).toBe(third.key);
+  });
+
+  test("a request arriving after the list was seen empty is shown, whoever resolved the old one", () => {
+    const start = followAttention(IDLE_ATTENTION_FOCUS, view([own]));
+    const drained = followAttention(start, view([]));
+    const after = view([successor]);
+    const next = followAttention(drained, after);
+    expect(next.anchor?.key).toBe(successor.key);
+    expect(holdsBackThreadRequests(next, after)).toBe(false);
+    expect(attentionNotice(next, after)).toBeNull();
+
+    // An offline empty list proves nothing.
+    const offline = followAttention(start, view([], { live: false }));
+    expect(followAttention(offline, after)).toBe(start);
+  });
+
+  test("only accepted, matching commands resolve an attention identity", () => {
+    const item = own.item;
+    const respond = {
+      type: "runtimeRequestRespond",
+      commandId: "c",
+      threadId: "th_w1",
+      requestId: "req_1",
+      answeredBy: "user",
+    } as const;
+    expect(commandResolvesAttention(respond, item)).toBe(true);
+    expect(commandResolvesAttention({ ...respond, threadId: "th_w2" }, item)).toBe(false);
+    expect(commandResolvesAttention(respond, { ...item, requestKind: "secret_request" })).toBe(false);
+
+    let resolved: ReadonlySet<string> = new Set();
+    for (let index = 0; index < 70; index += 1) resolved = withResolutions(resolved, [`k${index}`]);
+    expect([resolved.size, resolved.has("k5"), resolved.has("k69")]).toEqual([64, false, true]);
+    expect(withoutResolutions(resolved, (key) => key === "k69").has("k69")).toBe(false);
   });
 
   test("views without their own anchored request get no all-handled notice", () => {
@@ -161,7 +234,7 @@ describe("needsYouLogic", () => {
       const drained = view([], patch);
       const next = followAttention(start, drained);
       expect(next.anchor).toBeNull();
-      expect(attentionNotice(next, drained, [])).toBeNull();
+      expect(attentionNotice(next, drained)).toBeNull();
     }
   });
 
@@ -173,7 +246,7 @@ describe("needsYouLogic", () => {
     expect(next).toBe(start);
     expect(reconcileAttentionFocus(after.items, next.anchor!.key).focused).toBeNull();
     expect(holdsBackThreadRequests(next, after)).toBe(false);
-    expect(attentionNotice(next, after, [])).toBe("next_request");
+    expect(attentionNotice(next, after)).toBe("next_request");
 
     const preview = followAttention(IDLE_ATTENTION_FOCUS, view([other]));
     expect(followAttention(preview, view([other, own])).anchor?.key).toBe(own.key);

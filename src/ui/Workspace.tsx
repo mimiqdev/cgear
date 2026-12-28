@@ -89,6 +89,7 @@ import {
   anchorAttention,
   followAttention,
   IDLE_ATTENTION_FOCUS,
+  pendingRequestIds,
   remoteAttentionBlocker,
   type AttentionFocusState,
   type AttentionView,
@@ -334,6 +335,13 @@ export function Workspace(props: WorkspaceProps) {
     activeMainPage.set("chat");
   }
 
+  // A string, so streamed thread output does not rebuild the attention view.
+  const threadRequestKey = computed(() => {
+    const ctx = activeTopicCtx();
+    if (ctx === null) return "";
+    const store = registry.getStore(ctx.environmentId);
+    return pendingRequestIds(store?.getThreadDetail(ctx.activeThread.id) ?? null).join("\0");
+  });
   const attentionView = computed<AttentionView | null>(() => {
     const ctx = activeTopicCtx();
     if (ctx === null) return null;
@@ -345,6 +353,8 @@ export function Workspace(props: WorkspaceProps) {
       isViewingWorker: ctx.isViewingWorker,
       live: store?.connectionState() === "connected" && store.shellHydrated(),
       items: registry.getTopicPendingAttention(ctx.environmentId, ctx.topic.id),
+      threadRequestIds: threadRequestKey() === "" ? [] : threadRequestKey().split("\0"),
+      resolvedHere: registry.locallyResolvedAttention(),
     };
   });
   // Attention changes only update what ApprovalBar presents; they never navigate.

@@ -581,14 +581,7 @@ export function ApprovalBar(props: ApprovalBarProps) {
   });
   const notice = computed(() => {
     const state = topicAttentionState();
-    if (state === null) return null;
-    const requestIds = [
-      ...currentEntries()
-        .filter((entry) => entry.request.status === "pending")
-        .map((entry) => entry.request.id),
-      ...pendingSecretRequests().map((item) => item.requestId),
-    ];
-    return attentionNotice(state, topicAttentionView(), requestIds);
+    return state === null ? null : attentionNotice(state, topicAttentionView());
   });
   function openNextRequest(): void {
     const next = nextAttentionItem(topicAttentionItems(), topicAttentionState()?.anchor ?? null);
@@ -806,7 +799,11 @@ export function ApprovalBar(props: ApprovalBarProps) {
     if (focused !== null && candidates.includes(focused)) return focused;
     // After the presented request vanishes, digits must not move to another card by themselves.
     const anchorKey = topicAttentionState()?.anchor?.key;
-    if (anchorKey !== undefined && !topicAttentionItems().some((item) => item.key === anchorKey)) {
+    if (
+      anchorKey !== undefined &&
+      !topicAttentionItems().some((item) => item.key === anchorKey) &&
+      topicAttentionView()?.resolvedHere.has(anchorKey) !== true
+    ) {
       return null;
     }
     return candidates[0] ?? null;
@@ -1199,6 +1196,7 @@ function RequestCard(props: RequestCardProps) {
       updateAttemptState(props.tracker, targetKey, (current) => {
         current.awaitingSync = false;
       });
+      props.registry.forgetLocalResolution(targetEnvironmentId, targetThreadId, targetRequestId);
     }
   });
 

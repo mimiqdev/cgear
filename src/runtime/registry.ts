@@ -1,4 +1,4 @@
-import { batch, computed, signal, type Accessor, type Signal } from "nsh";
+import { batch, computed, signal, untracked, type Accessor, type Signal } from "nsh";
 import { isAvailable } from "nsh/desktop";
 
 import { narrowRuntimeMode } from "../contracts";
@@ -131,6 +131,12 @@ import type {
   UsageSummaryResponse,
   WorkspaceMode,
 } from "../contracts";
+import {
+  attentionItemKey,
+  commandResolvesAttention,
+  withoutResolutions,
+  withResolutions,
+} from "./attentionResolution";
 import { EnvironmentStore } from "./environmentStore";
 import {
   findNavigationStep,
@@ -600,6 +606,8 @@ export class ClientRegistry {
     null,
   );
   readonly draftRevision: Signal<number> = signal<number>(0);
+  /** Attention identities whose resolution by this client the server accepted. */
+  readonly locallyResolvedAttention = signal<ReadonlySet<string>>(new Set());
 
   private readonly connections = new Map<EnvironmentId, EnvironmentConnection>();
   private readonly connectionsRevision = signal<number>(0);
@@ -1494,7 +1502,45 @@ export class ClientRegistry {
     }
     const commandId = command.commandId ?? crypto.randomUUID();
     const fullCommand = { ...command, commandId } as unknown as OrchestrationCommand;
-    return connection.supervisor.dispatchCommand(fullCommand);
+    // Identify before sending: the projection may drop the item before the receipt arrives.
+    const resolving = this.attentionKeys(environmentId, (item) =>
+      commandResolvesAttention(fullCommand, item),
+    );
+    this.forgetResolutions((key) => resolving.includes(key));
+    const receipt = await connection.supervisor.dispatchCommand(fullCommand);
+    if (receipt.status === "accepted") this.recordResolutions(resolving);
+    return receipt;
+  }
+
+  /** Withdraws a recorded resolution, for a request the server reopened. */
+  forgetLocalResolution(environmentId: EnvironmentId, threadId: ThreadId, requestId: string): void {
+    const prefix = `${environmentId}\0${threadId}\0`;
+    this.forgetResolutions((key) => key.startsWith(prefix) && key.endsWith(`\0${requestId}`));
+  }
+
+  /** Keys, under the environment that lists them, of pending items answered on `environmentId`. */
+  private attentionKeys(
+    environmentId: EnvironmentId,
+    matches: (item: PendingAttentionItem) => boolean,
+  ): string[] {
+    const keys: string[] = [];
+    for (const [homeId, connection] of this.connections) {
+      // Narrow test doubles may provide no attention list.
+      for (const item of untracked(() => connection.store?.pendingAttention?.() ?? [])) {
+        if ((item.targetEnvironmentId ?? homeId) === environmentId && matches(item)) {
+          keys.push(attentionItemKey(homeId, item));
+        }
+      }
+    }
+    return keys;
+  }
+
+  private recordResolutions(keys: readonly string[]): void {
+    this.locallyResolvedAttention.update((resolved) => withResolutions(resolved, keys));
+  }
+
+  private forgetResolutions(drop: (key: string) => boolean): void {
+    this.locallyResolvedAttention.update((resolved) => withoutResolutions(resolved, drop));
   }
 
   async refreshShell(environmentId: EnvironmentId): Promise<void> {
@@ -1551,6 +1597,7 @@ export class ClientRegistry {
   ): void {
     const nextEpoch = (this.environmentStateEpoch.get(environmentId) ?? 0) + 1;
     this.environmentStateEpoch.set(environmentId, nextEpoch);
+    if (clearUsageSeq) this.forgetResolutions((key) => key.startsWith(`${environmentId}\0`));
     const prPrefix = JSON.stringify([environmentId]).slice(0, -1) + ",";
     for (const reads of [this.prReads, this.statusReads]) {
       for (const key of reads.keys()) if (key.startsWith(prPrefix)) reads.delete(key);
@@ -2294,13 +2341,23 @@ export class ClientRegistry {
     request: SecretRequestRespondRequest,
   ): Promise<SecretRequestRespondResponse> {
     const connection = this.requireConnection(environmentId);
-    return respondSecretRequestHttp(
+    const resolving = this.attentionKeys(
+      environmentId,
+      (item) =>
+        item.requestKind === "secret_request" &&
+        item.threadId === threadId &&
+        item.requestId === requestId,
+    );
+    this.forgetResolutions((key) => resolving.includes(key));
+    const response = await respondSecretRequestHttp(
       buildHttpBaseUrl(targetOf(connection.saved)),
       connection.saved.token,
       threadId,
       requestId,
       request,
     );
+    if (response.ok) this.recordResolutions(resolving);
+    return response;
   }
 
   async listSavedSecrets(
@@ -4451,7 +4508,7 @@ export class ClientRegistry {
             ? projectsById.get(thread.projectId)
             : undefined;
         out.push({
-          key: `${envId}\0${item.threadId}\0${item.requestKind}\0${item.requestId}`,
+          key: attentionItemKey(envId, item),
           environmentId: envId,
           environmentName: envName,
           stale,

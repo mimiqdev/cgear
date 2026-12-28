@@ -1,6 +1,7 @@
 import { mount, signal, Text, View } from "nsh";
 
 import type {
+  CommandReceipt,
   EnvironmentId,
   PendingAttentionItem,
   ProjectId,
@@ -169,11 +170,36 @@ export default function AttentionNoticeFixture() {
   }
 
   inner.environments.set([saved]);
+  // The server answers only when a test says so, to order it against projection updates.
+  let answer: ((receipt: CommandReceipt) => void) | null = null;
+  const sent = signal(0);
+  const settle = (status: "accepted" | "rejected") => {
+    answer?.({
+      commandId: "command",
+      aggregateKind: "thread",
+      aggregateId: "thread",
+      commandType: "runtimeRequestRespond",
+      acceptedAt: AT,
+      resultSequence: 1,
+      status,
+      ...(status === "rejected" ? { error: "Request is already resolved" } : {}),
+    });
+    answer = null;
+  };
   inner.connections.set(ENV_ID, {
     environmentId: ENV_ID,
     saved,
     store,
-    supervisor: new Proxy({}, { get: () => () => undefined }),
+    supervisor: new Proxy(
+      {
+        dispatchCommand: () =>
+          new Promise<CommandReceipt>((resolve) => {
+            answer = resolve;
+            sent.update((count) => count + 1);
+          }),
+      },
+      { get: (target, key) => Reflect.get(target, key) ?? (() => undefined) },
+    ),
   });
   inner.initialized.set(true);
   // The seeded registry stands in for persisted environments.
@@ -201,6 +227,11 @@ export default function AttentionNoticeFixture() {
         {control("open-w1", () =>
           registry.selectEnvironmentProjectThread(ENV_ID, PROJECT_ID, "th-w1"),
         )}
+        {control("accept", () => settle("accepted"))}
+        {control("reject", () => settle("rejected"))}
+        <Text testID="sent" class="text-xs">
+          {() => String(sent())}
+        </Text>
         {control("go-offline", () => store.connectionState.set("reconnecting"))}
         {control("go-online", () => store.connectionState.set("connected"))}
         <Text testID="active-thread" class="text-xs">
