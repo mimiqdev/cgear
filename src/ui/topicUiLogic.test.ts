@@ -21,6 +21,7 @@ import {
   reconcileLeadModelSelection,
   resolveDefaultLeadEnvironmentId,
   resolveTopicEnforcementBadge,
+  resolveTopicProjectsIndicator,
   saveLastUsedLeadModel,
   selectLeadProviderAndModel,
   slugifyTopicInput,
@@ -577,6 +578,18 @@ describe("topicUiLogic", () => {
       options: [],
     });
     expect(loadLastUsedLeadModel("env_b", fakeStorage)).toBeNull();
+  });
+});
+
+describe("resolveTopicProjectsIndicator", () => {
+  test("hides the indicator for zero or one bound project", () => {
+    expect(resolveTopicProjectsIndicator(0)).toBe(null);
+    expect(resolveTopicProjectsIndicator(1)).toBe(null);
+  });
+
+  test("shows the count and an explicit label for two or more", () => {
+    expect(resolveTopicProjectsIndicator(2)).toEqual({ count: "2", label: "2 bound projects" });
+    expect(resolveTopicProjectsIndicator(12)).toEqual({ count: "12", label: "12 bound projects" });
   });
 });
 

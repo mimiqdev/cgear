@@ -1,4 +1,4 @@
-import { mount, View } from "nsh";
+import { mount, Text, View } from "nsh";
 import { Toaster } from "nsh-shadcn";
 
 import type {
@@ -16,7 +16,10 @@ import { Sidebar } from "./Sidebar";
 const ENV_ID = "env-hydration-test" as EnvironmentId;
 const SCRATCH_ID = "proj-scratch-1" as ProjectId;
 const PROJ_ID = "proj-cgear-1" as ProjectId;
+const MULTI_SCRATCH_ID = "proj-scratch-2" as ProjectId;
+const PROJ_B_ID = "proj-cgear-2" as ProjectId;
 const LEAD_ID = "thread-lead-1" as ThreadId;
+const MULTI_LEAD_ID = "thread-lead-2" as ThreadId;
 const WORKER_ID = "thread-worker-1" as ThreadId;
 const NORMAL_ID = "thread-normal-1" as ThreadId;
 
@@ -53,6 +56,7 @@ const fakeSupervisor = {
 };
 
 (registry as unknown as { connections: Map<string, unknown> }).connections.set(ENV_ID, {
+  environmentId: ENV_ID,
   saved,
   store,
   supervisor: fakeSupervisor,
@@ -143,16 +147,37 @@ setTimeout(() => {
     createdAt: "2026-12-27T16:05:07Z",
     updatedAt: "2026-12-27T18:30:00Z",
   };
+  const multiProjectTopic: TopicShell = {
+    ...topic,
+    id: "topic-2",
+    slug: "cross-repo",
+    title: "Cross-repo Topic",
+    leadThreadId: MULTI_LEAD_ID,
+    scratchProjectId: MULTI_SCRATCH_ID,
+    projects: [PROJ_ID, PROJ_B_ID].map((projectId, index) => ({
+      topicId: "topic-2",
+      projectId,
+      isPrimary: index === 0,
+      note: "",
+      addedAt: "2026-12-27T16:05:07Z",
+    })),
+  };
   store.applyShellMessage({
     type: "snapshot",
     seq: 100,
-    projects: [scratchProject, userProject],
+    projects: [
+      scratchProject,
+      { ...scratchProject, id: MULTI_SCRATCH_ID },
+      userProject,
+      { ...userProject, id: PROJ_B_ID, title: "Second repo" },
+    ],
     threads: [
       makeThread(LEAD_ID, SCRATCH_ID, "C-Gear UI & UX Polish — Lead", null),
+      makeThread(MULTI_LEAD_ID, MULTI_SCRATCH_ID, "Cross-repo Topic — Lead", null),
       makeThread(WORKER_ID, PROJ_ID, "Implement Issue #139", LEAD_ID),
       makeThread(NORMAL_ID, PROJ_ID, "Normal thread", null),
     ],
-    topics: [topic],
+    topics: [topic, multiProjectTopic],
     pendingAttention: [],
   });
 }, 80);
@@ -162,6 +187,7 @@ mount(() => (
     <View style={{ width: 280 }} class="h-full flex-col">
       <Sidebar registry={registry} onOpenPairing={() => {}} onOpenSettings={() => {}} />
     </View>
+    <Text testID="active-thread">{registry.activeThreadId() ?? "none"}</Text>
     <Toaster />
   </View>
 ));

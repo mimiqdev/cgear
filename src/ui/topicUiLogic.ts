@@ -390,6 +390,14 @@ export function reconcileLeadModelSelection(
   );
 }
 
+/** Sidebar indicator for Topics spanning several projects; `null` for the 0/1-project common case. */
+export function resolveTopicProjectsIndicator(
+  projectCount: number,
+): { count: string; label: string } | null {
+  if (projectCount < 2) return null;
+  return { count: String(projectCount), label: `${projectCount} bound projects` };
+}
+
 export function sortSidebarTopics(topics: readonly TopicShell[]): TopicShell[] {
   return [...topics].sort((a, b) => {
     if (a.createdAt !== b.createdAt) {
