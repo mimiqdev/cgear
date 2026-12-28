@@ -126,6 +126,18 @@ function inferThreadId(msg: ThreadStreamMessage): ThreadId | null {
  * per-thread detail caches keyed by thread id so a late event for an old
  * selection can never overwrite the newly selected thread.
  */
+const threadRemovedListeners = new Set<
+  (environmentId: EnvironmentId, threadId: ThreadId) => void
+>();
+
+/** Notifies when the server shell drops a thread, so device-side state can be released. */
+export function onThreadRemoved(
+  listener: (environmentId: EnvironmentId, threadId: ThreadId) => void,
+) {
+  threadRemovedListeners.add(listener);
+  return () => { threadRemovedListeners.delete(listener); };
+}
+
 export class EnvironmentStore {
   private readonly gitActions = new Map<string, { threadId: ThreadId; report: (phase: string, hook?: GitHookProgress) => void }>();
 
@@ -546,6 +558,7 @@ export class EnvironmentStore {
       this.removedThreadShellSeq.set(threadId, shellSeq);
     }
     this.reconciledThreadShells.delete(threadId);
+    for (const listener of threadRemovedListeners) listener(this.environmentId, threadId);
   }
 
   private removeThreadFromCache(threadId: ThreadId): void {
