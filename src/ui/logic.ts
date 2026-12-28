@@ -30,6 +30,7 @@ import type {
   SavedEnvironment,
 } from "../runtime";
 import { CommandRejectedError, RpcHttpError, formatHost } from "../runtime";
+export { isThreadUnreadEffective } from "../runtime";
 import { isListedSidebarThread } from "./sideChat";
 
 export type Tone = "neutral" | "info" | "success" | "warning" | "danger" | "accent";
@@ -863,13 +864,6 @@ export function stripAnsi(text: string): string {
   return text
     .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, "")
     .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "");
-}
-
-export function isThreadUnreadEffective(
-  thread: Pick<ThreadShell, "unreadOverride">,
-  localUnread: boolean,
-): boolean {
-  return thread.unreadOverride === true || localUnread;
 }
 
 export function canForkAsSideChat(

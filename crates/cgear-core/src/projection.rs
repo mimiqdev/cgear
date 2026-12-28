@@ -746,7 +746,7 @@ impl ProjectionStore {
                     queue_held, limit_recovery_json, settled_override, settled_at, unsettled_at,
                     snoozed_until, last_visited_at, unread_override, tags_json, group_json, side_chat,
                     side_chat_context_thread_id, forked_from_thread_id, forked_from_run_id,
-                    session_epoch, attached_topic_id, context_policy
+                    session_epoch, attached_topic_id, context_policy, last_activity_at
              FROM threads LEFT JOIN thread_settlements ON thread_settlements.thread_id = threads.id ORDER BY updated_at DESC"
         } else {
             "SELECT id, project_id, title, created_by, creation_source, provider_instance_id,
@@ -759,7 +759,7 @@ impl ProjectionStore {
                     queue_held, limit_recovery_json, settled_override, settled_at, unsettled_at,
                     snoozed_until, last_visited_at, unread_override, tags_json, group_json, side_chat,
                     side_chat_context_thread_id, forked_from_thread_id, forked_from_run_id,
-                    session_epoch, attached_topic_id, context_policy
+                    session_epoch, attached_topic_id, context_policy, last_activity_at
              FROM threads LEFT JOIN thread_settlements ON thread_settlements.thread_id = threads.id WHERE archived_at IS NULL ORDER BY updated_at DESC"
         };
         let mut stmt = conn.prepare_cached(sql)?;
@@ -786,6 +786,45 @@ impl ProjectionStore {
         Ok(found.is_some())
     }
 
+    /// Sets `last_activity_at` on a thread shell about to be persisted. New
+    /// items or a busy run settling count as activity stamped at `now`; any
+    /// other update (rename, pin, visit, ...) keeps the stored value.
+    pub fn stamp_thread_activity(
+        conn: &Connection,
+        thread: &mut ThreadShell,
+        now: &IsoDateTime,
+    ) -> Result<()> {
+        let Some((status, item_count, last_activity_at)) = query_row_cached(
+            conn,
+            "SELECT status, item_count, last_activity_at FROM threads WHERE id = ?1",
+            [thread.id.as_str()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()?
+        else {
+            return Ok(());
+        };
+        let was_busy = status == "running" || status == "waiting_approval";
+        let settled = was_busy
+            && matches!(
+                thread.status,
+                ThreadStatus::Idle | ThreadStatus::Error | ThreadStatus::Interrupted
+            );
+        let grew = i64::from(thread.item_count) > item_count;
+        thread.last_activity_at = if settled || grew {
+            Some(now.clone())
+        } else {
+            last_activity_at.map(IsoDateTime::new)
+        };
+        Ok(())
+    }
+
     pub fn get_thread_shell(
         conn: &Connection,
         thread_id: &ThreadId,
@@ -802,7 +841,7 @@ impl ProjectionStore {
                     queue_held, limit_recovery_json, settled_override, settled_at, unsettled_at,
                     snoozed_until, last_visited_at, unread_override, tags_json, group_json, side_chat,
                     side_chat_context_thread_id, forked_from_thread_id, forked_from_run_id,
-                    session_epoch, attached_topic_id, context_policy
+                    session_epoch, attached_topic_id, context_policy, last_activity_at
              FROM threads LEFT JOIN thread_settlements ON thread_settlements.thread_id = threads.id WHERE id = ?1",
                 [thread_id.as_str()],
                 map_thread_row,
@@ -836,7 +875,7 @@ impl ProjectionStore {
                     queue_held, limit_recovery_json, settled_override, settled_at, unsettled_at,
                     snoozed_until, last_visited_at, unread_override, tags_json, group_json, side_chat,
                     side_chat_context_thread_id, forked_from_thread_id, forked_from_run_id,
-                    session_epoch, attached_topic_id, context_policy
+                    session_epoch, attached_topic_id, context_policy, last_activity_at
              FROM threads LEFT JOIN thread_settlements ON thread_settlements.thread_id = threads.id
              WHERE limit_recovery_json IS NOT NULL
              ORDER BY updated_at ASC",
@@ -913,8 +952,8 @@ impl ProjectionStore {
                 queue_held, limit_recovery_json,
                 snoozed_until, last_visited_at, unread_override, tags_json, group_json, side_chat,
                 side_chat_context_thread_id, forked_from_thread_id, forked_from_run_id,
-                session_epoch, attached_topic_id, context_policy
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42)
+                session_epoch, attached_topic_id, context_policy, last_activity_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 provider_instance_id = excluded.provider_instance_id,
@@ -949,7 +988,8 @@ impl ProjectionStore {
                 forked_from_run_id = excluded.forked_from_run_id,
                 session_epoch = excluded.session_epoch,
                 attached_topic_id = excluded.attached_topic_id,
-                context_policy = excluded.context_policy",
+                context_policy = excluded.context_policy,
+                last_activity_at = excluded.last_activity_at",
             params![
                 thread.id.as_str(),
                 thread.project_id.as_str(),
@@ -1000,6 +1040,7 @@ impl ProjectionStore {
                 thread.session_epoch.max(1) as i64,
                 thread.attached_topic_id.as_ref().map(TopicId::as_str),
                 thread.context_policy.as_str(),
+                thread.last_activity_at.as_ref().map(IsoDateTime::as_str),
             ],
         )?;
         if thread.settled_at.is_none() || thread.archived_at.is_some() {
@@ -4714,6 +4755,7 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadShell> {
     let attached_topic_id = row.get::<_, Option<String>>(43)?.map(TopicId::new);
     let context_policy: ThreadContextPolicy =
         enum_from_str(&row.get::<_, String>(44)?).map_err(from_sql_err)?;
+    let last_activity_at = row.get::<_, Option<String>>(45)?.map(IsoDateTime::new);
 
     Ok(ThreadShell {
         id: ThreadId::new(row.get::<_, String>(0)?),
@@ -4751,6 +4793,7 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadShell> {
         unsettled_at,
         snoozed_until,
         last_visited_at,
+        last_activity_at,
         unread_override,
         tags,
         group,
@@ -5898,6 +5941,7 @@ mod tests {
                     unsettled_at: None,
                     snoozed_until: None,
                     last_visited_at: None,
+                    last_activity_at: None,
                     unread_override: false,
                     tags: Vec::new(),
                     group: None,

@@ -2528,6 +2528,7 @@ impl Orchestrator {
                     unsettled_at: None,
                     snoozed_until: None,
                     last_visited_at: None,
+                    last_activity_at: None,
                     unread_override: false,
                     tags: Vec::new(),
                     group: None,
@@ -7053,6 +7054,7 @@ fn build_command(
                 unsettled_at: None,
                 snoozed_until: None,
                 last_visited_at: None,
+                last_activity_at: None,
                 unread_override: false,
                 tags: Vec::new(),
                 group: None,
@@ -7889,9 +7891,9 @@ fn build_command(
                     error: err,
                 });
             }
-            thread.last_visited_at = Some(now.clone());
+            // Visiting leaves `updated_at` alone so opening a thread never reorders the sidebar.
+            thread.last_visited_at = Some(now);
             thread.unread_override = false;
-            thread.updated_at = now;
             Ok(CommandDecision::Commit(CommandCommit {
                 command_id,
                 aggregate_kind: AggregateKind::Thread,
@@ -11375,6 +11377,7 @@ fn build_command(
                 unsettled_at: None,
                 snoozed_until: None,
                 last_visited_at: None,
+                last_activity_at: None,
                 unread_override: false,
                 tags: Vec::new(),
                 group: None,

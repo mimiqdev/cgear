@@ -751,6 +751,11 @@ pub struct ThreadShell {
     pub snoozed_until: Option<IsoDateTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_visited_at: Option<IsoDateTime>,
+    /// Server time of the latest activity worth surfacing as unread (new items
+    /// or a run settling). The thread is auto-unread while this is newer than
+    /// `last_visited_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity_at: Option<IsoDateTime>,
     #[serde(default)]
     pub unread_override: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
