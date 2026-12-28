@@ -117,12 +117,16 @@ import {
 } from "./sidebarOrganization";
 import { resolveSidebarThreadPullRequest } from "./sidebarPullRequest";
 import {
+  archiveTopicCompletedThreads,
   buildSidebarListRows,
-  buildTopicTreeRows,
+  buildTopicSectionItems,
   collectTopicThreadIdsByEnv,
+  isTopicCompletedHeaderItem,
+  topicCompletedShelfKey,
   type SidebarListEnvironmentInput,
   type SidebarListRow,
   type SidebarTopicsSectionInput,
+  type TopicCompletedShelfMeta,
   type TopicLeadMeta,
 } from "./sidebarListRows";
 import {
@@ -486,6 +490,57 @@ export function Sidebar(props: SidebarProps) {
   };
   const newTopicDialogOpen = signal(false);
   const topicsCollapsed = signal(false);
+  const expandedCompletedTopics = signal<Record<string, boolean>>({});
+  const expandedCompletedTopicKeys = computed<ReadonlySet<string>>(() => {
+    const record = expandedCompletedTopics();
+    const set = new Set<string>();
+    for (const [key, flag] of Object.entries(record)) {
+      if (flag) set.add(key);
+    }
+    return set;
+  });
+  const archivingCompletedTopics = signal<Record<string, boolean>>({});
+  const toggleTopicCompleted = (environmentId: EnvironmentId, topicId: string) => {
+    rowMoveGuard.recordUserInput();
+    const key = topicCompletedShelfKey(environmentId, topicId);
+    const current = expandedCompletedTopics();
+    const next = { ...current };
+    if (next[key] === true) delete next[key];
+    else next[key] = true;
+    expandedCompletedTopics.set(next);
+  };
+  const archiveCompletedTopicThreads = async (meta: TopicCompletedShelfMeta) => {
+    rowMoveGuard.recordUserInput();
+    const shelfKey = topicCompletedShelfKey(meta.environmentId, meta.topicId);
+    if (archivingCompletedTopics()[shelfKey] === true || meta.threadIds.length === 0) return;
+    archivingCompletedTopics.set({ ...archivingCompletedTopics(), [shelfKey]: true });
+    try {
+      const result = await archiveTopicCompletedThreads({
+        environmentId: meta.environmentId,
+        threadIds: meta.threadIds,
+        archiveThread: async (environmentId, threadId) => {
+          await dispatchChecked(props.registry, environmentId, {
+            type: "threadArchive",
+            threadId,
+          });
+        },
+        formatError: describeError,
+      });
+      if (result.failed === 0) {
+        toast.success(
+          `Archived ${result.archived} completed ${result.archived === 1 ? "thread" : "threads"}`,
+        );
+      } else {
+        toast.error(
+          `Archived ${result.archived}, failed ${result.failed}${result.firstError ? `: ${result.firstError}` : ""}`,
+        );
+      }
+    } finally {
+      const next = { ...archivingCompletedTopics() };
+      delete next[shelfKey];
+      archivingCompletedTopics.set(next);
+    }
+  };
 
   const entries = computed(() => props.registry.allEnvironmentEntries());
   const defaultEnvId = computed<EnvironmentId | null>(
@@ -529,7 +584,14 @@ export function Sidebar(props: SidebarProps) {
     const query = searchQuery();
     const searching = query.trim() !== "";
     const collapsedKeys = collapsedThreadKeys();
-    const rows: ReturnType<typeof buildTopicTreeRows> = [];
+    const expandedCompletedKeys = expandedCompletedTopicKeys();
+    const activeEnvId = props.registry.activeEnvironmentId();
+    const activeTid = props.registry.activeThreadId();
+    const activeKey =
+      activeEnvId !== null && activeTid !== null
+        ? threadIdentityKey(activeEnvId, activeTid)
+        : null;
+    const rows: ReturnType<typeof buildTopicSectionItems> = [];
     let visibleTopicCount = 0;
     for (const entry of currentEntries) {
       const envTopics = sortSidebarTopics(
@@ -539,22 +601,30 @@ export function Sidebar(props: SidebarProps) {
       const envName = entry.saved.displayName;
       const connectionState = entry.store.connectionState();
       for (const topic of envTopics) {
-        const treeRows = buildTopicTreeRows({
+        const attentionItems = props.registry.getTopicPendingAttention(
+          entry.environmentId,
+          topic.id,
+        );
+        const attentionThreadIds = new Set<ThreadId>();
+        for (const attention of attentionItems) {
+          attentionThreadIds.add(attention.item.threadId);
+        }
+        const treeRows = buildTopicSectionItems({
           entry: {
             environmentId: entry.environmentId,
             environmentName: envName,
             connectionState,
             topic,
             threads: envThreads,
-            attentionCount: props.registry.getTopicPendingAttention(
-              entry.environmentId,
-              topic.id,
-            ).length,
+            attentionCount: attentionItems.length,
           },
           showArchived,
           searchQuery: query,
           threadFilter: filter,
           collapsedThreadKeys: collapsedKeys,
+          activeThreadKey: activeKey,
+          attentionThreadIds,
+          expandedCompletedTopicKeys: expandedCompletedKeys,
         });
         if (treeRows.length > 0) {
           visibleTopicCount += 1;
@@ -578,7 +648,7 @@ export function Sidebar(props: SidebarProps) {
   const topicLeadThreadKeys = computed<ReadonlySet<string>>(() => {
     const keys = new Set<string>();
     for (const item of topicsSection().rows) {
-      if (item.topicLead !== undefined) {
+      if (!isTopicCompletedHeaderItem(item) && item.topicLead !== undefined) {
         keys.add(threadIdentityKey(item.environmentId, item.row.thread.id));
       }
     }
@@ -587,9 +657,11 @@ export function Sidebar(props: SidebarProps) {
   const topicNavigableEntries = computed<SidebarVisibleThreadEntry[]>(() => {
     const section = topicsSection();
     if (!section.showHeader || section.collapsed) return [];
-    return section.rows.map((item) => {
+    const out: SidebarVisibleThreadEntry[] = [];
+    for (const item of section.rows) {
+      if (isTopicCompletedHeaderItem(item)) continue;
       const key = threadIdentityKey(item.environmentId, item.row.thread.id);
-      return {
+      out.push({
         key,
         domId: safeDomToken(key),
         environmentId: item.environmentId,
@@ -597,8 +669,9 @@ export function Sidebar(props: SidebarProps) {
         projectId: item.row.thread.projectId,
         scopeKey: item.scopeKey,
         thread: item.row.thread,
-      };
-    });
+      });
+    }
+    return out;
   });
   const notifications = props.notifications ?? createNotificationSettings(
     props.notificationCapabilities, props.notificationStorage,
@@ -3337,6 +3410,73 @@ export function Sidebar(props: SidebarProps) {
                   <Text class="px-2 py-1 text-[11px] text-muted-foreground/75">
                     {empty().showArchived ? "No archived topics" : "No topics yet"}
                   </Text>
+                );
+              }}
+            </If>
+
+            <If when={row().kind === "topic_completed_header"}>
+              {() => {
+                const header = computed(
+                  () => row() as Extract<SidebarListRow, { kind: "topic_completed_header" }>,
+                );
+                const meta = computed(() => header().completed);
+                const shelfKey = computed(() =>
+                  topicCompletedShelfKey(meta().environmentId, meta().topicId),
+                );
+                const isArchiving = computed(
+                  () => archivingCompletedTopics()[shelfKey()] === true,
+                );
+                return (
+                  <View
+                    testID={`sidebar-topic-completed-row-${safeDomToken(shelfKey())}`}
+                    class="h-6 w-full flex-row items-center gap-0.5 pl-4 pr-1"
+                  >
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onPress={() =>
+                        toggleTopicCompleted(meta().environmentId, meta().topicId)
+                      }
+                      accessibilityLabel={
+                        meta().expanded
+                          ? `Collapse completed threads in ${meta().topicTitle} (${meta().count})`
+                          : `Expand completed threads in ${meta().topicTitle} (${meta().count})`
+                      }
+                      accessibilityState={{ expanded: meta().expanded }}
+                      testID={`sidebar-topic-completed-header-${safeDomToken(shelfKey())}`}
+                      class="h-6 min-w-0 flex-1 flex-row items-center gap-1 rounded-md px-1.5 font-normal transition hover:bg-sidebar-accent/60 active:opacity-80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                    >
+                      <UiIcon
+                        name="chevronRight"
+                        rotateDeg={() => resolveChevronRotateDeg(meta().expanded)}
+                        recycleKey={() => header().key}
+                        class="size-2.5 shrink-0 tint-muted-foreground"
+                      />
+                      <UiIcon
+                        name="check"
+                        class="size-3 shrink-0 tint-muted-foreground/80"
+                      />
+                      <Text class="truncate text-[11px] font-medium text-muted-foreground">
+                        {`Completed (${meta().count})`}
+                      </Text>
+                    </Button>
+                    <UiTooltip
+                      text="Archive completed threads"
+                      side="right"
+                      trigger={
+                        <UiIconButton
+                          icon="archive"
+                          size="xs"
+                          disabled={isArchiving()}
+                          accessibilityLabel={`Archive completed threads in ${meta().topicTitle}`}
+                          testID={`sidebar-topic-archive-completed-${safeDomToken(shelfKey())}`}
+                          onPress={() => {
+                            void archiveCompletedTopicThreads(meta());
+                          }}
+                        />
+                      }
+                    />
+                  </View>
                 );
               }}
             </If>

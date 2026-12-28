@@ -949,20 +949,37 @@ const TOPIC_LEAD_ALLOWED_TOOLS: &[&str] = &[
     "cgear_thread_wait",
     "cgear_background_wait",
     "cgear_thread_search",
+    "cgear_thread_organize",
+    "cgear_thread_update",
     "cgear_pending_request_list",
     "cgear_pending_request_respond",
     "cgear_project_list",
     "cgear_project_read",
     "cgear_worktree_list",
     "cgear_worktree_status",
+    "cgear_worktree_handoff",
     "cgear_environment_links",
     "pull_request_read",
     "pull_request_list",
+    "pull_request_update",
+    "pull_request_respond",
+    "pull_request_review",
+    "pull_request_merge",
     "read_pull_request_guide",
     "list_thread_pull_requests",
+    "link_pull_request",
+    "link_pull_requests",
+    "unlink_pull_request",
+    "unlink_pull_requests",
+    "watch_pull_request",
+    "unwatch_pull_request",
     "ci_logs",
+    "ci_rerun",
     "issue_read",
     "issue_list",
+    "issue_comment",
+    "link_issue",
+    "unlink_issue",
 ];
 
 #[derive(Debug, Clone)]
@@ -4282,6 +4299,112 @@ impl OrchestratorMcpService {
             ));
         }
         Ok(target)
+    }
+
+    /// When called by a Topic Lead, enforces that `thread_id` is a child or descendant
+    /// thread belonging to that Topic (never the Lead itself or an outside thread) and
+    /// returns the target shell. Returns `Ok(None)` for non-Lead callers.
+    pub(super) fn ensure_topic_lead_child_scope(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<Option<ThreadShell>, McpToolError> {
+        let (topic, effective_ceiling) = {
+            let db = self
+                .orchestrator
+                .db()
+                .lock()
+                .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+            let conn = db.connection();
+            let Some(topic) =
+                ProjectionStore::get_topic_by_lead_thread_id(conn, &self.scope.parent_thread_id)
+                    .map_err(|e| McpToolError::internal(e.to_string()))?
+            else {
+                return Ok(None);
+            };
+            let ceiling = ProjectionStore::get_run(conn, &self.scope.parent_run_id)
+                .map_err(|e| McpToolError::internal(e.to_string()))?
+                .and_then(|r| r.delegation_grant)
+                .map(|g| g.runtime_ceiling)
+                .unwrap_or(self.scope.effective_runtime_mode);
+            (topic, ceiling)
+        };
+
+        if thread_id == &self.scope.parent_thread_id {
+            return Err(McpToolError::forbidden(
+                "Topic Lead cannot target its own Lead thread with this tool.",
+            ));
+        }
+
+        let target = {
+            let db = self
+                .orchestrator
+                .db()
+                .lock()
+                .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+            let conn = db.connection();
+            let mut current = Some(thread_id.clone());
+            let mut visited = std::collections::HashSet::new();
+            let mut belongs_to_topic = false;
+            let mut first_target: Option<ThreadShell> = None;
+
+            while let Some(tid) = current.take() {
+                if !visited.insert(tid.clone()) {
+                    break;
+                }
+                let Some(shell) = ProjectionStore::get_thread_shell(conn, &tid)
+                    .map_err(|e| McpToolError::internal(e.to_string()))?
+                else {
+                    if first_target.is_none() {
+                        return Err(McpToolError::not_found(format!(
+                            "Thread {thread_id} not found."
+                        )));
+                    }
+                    break;
+                };
+                if first_target.is_none() {
+                    first_target = Some(shell.clone());
+                }
+                if let Some(ref attached) = shell.attached_topic_id {
+                    if attached == &topic.id {
+                        belongs_to_topic = true;
+                        break;
+                    }
+                    return Err(McpToolError::forbidden(
+                        "Target thread belongs to a different Topic.",
+                    ));
+                }
+                if shell.lineage.parent_thread_id.as_ref() == Some(&topic.lead_thread_id) {
+                    belongs_to_topic = true;
+                    break;
+                }
+                current = shell.lineage.parent_thread_id;
+            }
+
+            if !belongs_to_topic {
+                return Err(McpToolError::forbidden(
+                    "Topic Lead can only target child or descendant threads belonging to its own Topic.",
+                ));
+            }
+            first_target.expect("target exists when belongs_to_topic is true")
+        };
+
+        if !topic
+            .projects
+            .iter()
+            .any(|b| b.project_id == target.project_id)
+        {
+            return Err(McpToolError::forbidden(
+                "Target thread belongs to a project that is not bound to this Topic.",
+            ));
+        }
+
+        if target.runtime_mode.is_above(effective_ceiling) {
+            return Err(McpToolError::forbidden(
+                "Target thread runtime mode is above this session's ceiling.",
+            ));
+        }
+
+        Ok(Some(target))
     }
 
     fn ensure_thread_accessible(&self, thread_id: &ThreadId) -> Result<(), McpToolError> {

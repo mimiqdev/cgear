@@ -647,31 +647,230 @@ async fn topic_lead_readonly_git_pr_issue_mcp_enforces_boundaries_and_truncation
         assert!(is_err, "Blind worker must be denied `{tool}` via tool_call: {res}");
     }
 
-    // 9. Mutating PR/Issue tools remain blocked for Topic Lead.
+    // 9. Mutating code/project/PR-creation tools remain blocked, while Issue/PR/CI coordination
+    //    tools are exposed to Topic Lead.
     for (tool, args) in [
         ("pull_request_create", json!({ "title": "no" })),
-        ("pull_request_merge", json!({ "number": 77 })),
-        ("pull_request_review", json!({ "number": 77, "verdict": "comment", "body": "no" })),
-        ("issue_comment", json!({ "number": 145, "body": "no" })),
-        ("link_issue", json!({ "number": 145 })),
-        ("ci_rerun", json!({ "number": 77 })),
+        ("write_pull_request_guides", json!({})),
+        ("cgear_project_create", json!({ "title": "no", "workspaceRoot": "/tmp" })),
+        ("request_secret", json!({ "name": "SECRET" })),
     ] {
         let (is_err, res) = mcp_call(&app, &lead_token, tool, args).await;
-        assert!(is_err, "Lead must be denied mutating tool `{tool}`: {res}");
+        assert!(is_err, "Lead must be denied blocked tool `{tool}`: {res}");
     }
-
-    // 9b. Lead must be denied issue_read / pull_request_read targeting an unbound remote repo or URL.
-    for (tool, args) in [
-        ("issue_read", json!({ "projectId": bound_proj, "repository": "acme/unbound", "number": 1 })),
-        ("issue_read", json!({ "projectId": bound_proj, "url": "https://github.com/acme/unbound/issues/1" })),
-        ("pull_request_read", json!({ "projectId": bound_proj, "url": "https://github.com/acme/unbound/pull/1" })),
-        ("pull_request_read", json!({ "projectId": bound_proj, "repository": "acme/unbound", "number": 1 })),
+    let (_, search_all) = mcp_call(
+        &app,
+        &lead_token,
+        "tool_search",
+        json!({ "query": "pull_request issue ci_rerun worktree_handoff thread_organize thread_update", "limit": 50 }),
+    )
+    .await;
+    let search_text = search_all.to_string();
+    for allowed in [
+        "cgear_thread_organize",
+        "cgear_thread_update",
+        "cgear_worktree_handoff",
+        "issue_comment",
+        "link_issue",
+        "unlink_issue",
+        "pull_request_update",
+        "pull_request_respond",
+        "pull_request_review",
+        "pull_request_merge",
+        "link_pull_request",
+        "link_pull_requests",
+        "unlink_pull_request",
+        "unlink_pull_requests",
+        "watch_pull_request",
+        "unwatch_pull_request",
+        "ci_rerun",
     ] {
-        let (is_err, res) = mcp_call(&app, &lead_token, tool, args.clone()).await;
-        assert!(is_err, "Lead must be denied unbound remote `{tool}` ({args}): {res}");
+        let (_, probe) = mcp_call(&app, &lead_token, allowed, json!({})).await;
+        assert!(
+            !probe.to_string().contains("tool_unavailable")
+                && !probe.to_string().contains("is blocked for Topic Lead"),
+            "Topic Lead must have access to `{allowed}` (search={search_text}): {probe}"
+        );
     }
 
-    // 10. After settling Workers and unlinking the bound project, Lead can no longer inspect it or its former Worker.
+    // 9a. Topic Lead housekeeping tools work on its own child threads and reject Lead itself
+    //     or threads outside this Topic.
+    let (is_err, lead_self_org) = mcp_call(
+        &app,
+        &lead_token,
+        "cgear_thread_organize",
+        json!({ "action": "pin" }),
+    )
+    .await;
+    assert!(
+        is_err && lead_self_org.to_string().contains("forbidden"),
+        "Lead must be forbidden from organizing itself: {lead_self_org}"
+    );
+    let (is_err, lead_self_upd) = mcp_call(
+        &app,
+        &lead_token,
+        "cgear_thread_update",
+        json!({ "threadId": lead_tid, "title": "Renamed Lead" }),
+    )
+    .await;
+    assert!(
+        is_err && lead_self_upd.to_string().contains("forbidden"),
+        "Lead must be forbidden from updating itself: {lead_self_upd}"
+    );
+    let (is_err, lead_self_handoff) = mcp_call(
+        &app,
+        &lead_token,
+        "cgear_worktree_handoff",
+        json!({}),
+    )
+    .await;
+    assert!(
+        is_err && lead_self_handoff.to_string().contains("forbidden"),
+        "Lead must be forbidden from handing off its own thread: {lead_self_handoff}"
+    );
+
+    let outside_tid = ThreadId::new("thread_outside_topic");
+    assert_eq!(
+        orch.dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: outside_tid.clone(),
+            project_id: unbound_proj.clone(),
+            title: "Outside Thread".to_owned(),
+            model_selection: test_model(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: None,
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: None,
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .unwrap()
+        .status,
+        CommandReceiptStatus::Accepted
+    );
+    // Another Topic sharing the same bound project: Lead must be forbidden from mutating its child.
+    let other_topic_id = TopicId::new("topic_other_shared_proj");
+    let other_lead_tid = ThreadId::new("thread_other_lead");
+    let other_worker_tid = ThreadId::new("thread_other_topic_worker");
+    assert_eq!(
+        orch.dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id: other_topic_id,
+            slug: "other-topic".to_owned(),
+            title: "Other Topic".to_owned(),
+            brief_md: "Other brief".to_owned(),
+            lead_thread_id: other_lead_tid.clone(),
+            scratch_project_id: ProjectId::new("proj_scratch_other"),
+            provider_instance_id: ProviderInstanceId::new("pi"),
+            model_selection: test_model(),
+            lead_mode: TopicLeadMode::ReadOnly,
+            strict_enforcement: false,
+            worker_runtime_ceiling: Some(RuntimeMode::FullAccess),
+            max_auto_turns_per_human_turn: Some(15),
+            projects: vec![TopicProjectLinkInput {
+                project_id: bound_proj.clone(),
+                is_primary: true,
+                note: String::new(),
+            }],
+        })
+        .await
+        .unwrap()
+        .status,
+        CommandReceiptStatus::Accepted
+    );
+    let other_lead_run = RunId::generate();
+    assert_eq!(
+        orch.dispatch_with_session(
+            OrchestrationCommand::RunSendMessage {
+                command_id: CommandId::generate(),
+                thread_id: other_lead_tid.clone(),
+                run_id: other_lead_run.clone(),
+                text: "Start other topic".to_owned(),
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+                sender_thread_id: None,
+                model_selection: None,
+                queue_if_running: true,
+                fresh_context: false,
+                restart_active: false,
+                attachments: Vec::new(),
+                output_schema: None,
+            },
+            RuntimeMode::FullAccess,
+            None,
+        )
+        .await
+        .unwrap()
+        .status,
+        CommandReceiptStatus::Accepted
+    );
+    assert_eq!(
+        orch.dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: DelegatedTaskId::generate(),
+            parent_thread_id: other_lead_tid,
+            parent_run_id: other_lead_run,
+            child_thread_id: other_worker_tid.clone(),
+            child_run_id: RunId::generate(),
+            title: "Other Topic Worker".to_owned(),
+            task: "work".to_owned(),
+            role: Some("implementation".to_owned()),
+            model_selection: test_model(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            isolation: Some(WorkspaceMode::Shared),
+            wake_policy: DelegatedWakePolicy::OnComplete,
+            target_project_id: Some(bound_proj.clone()),
+            target_thread_id: None,
+            context_policy: None,
+        })
+        .await
+        .unwrap()
+        .status,
+        CommandReceiptStatus::Accepted
+    );
+    for (tool, args) in [
+        ("cgear_thread_organize", json!({ "threadId": outside_tid, "action": "pin" })),
+        ("cgear_thread_update", json!({ "threadId": outside_tid, "title": "Hack" })),
+        ("cgear_worktree_handoff", json!({ "sourceThreadId": outside_tid })),
+        ("cgear_thread_organize", json!({ "threadId": other_worker_tid, "action": "archive" })),
+        ("cgear_thread_update", json!({ "threadId": other_worker_tid, "title": "Hack2" })),
+        ("cgear_worktree_handoff", json!({ "sourceThreadId": other_worker_tid })),
+    ] {
+        let (is_err, res) = mcp_call(&app, &lead_token, tool, args).await;
+        assert!(
+            is_err && res.to_string().contains("forbidden"),
+            "Lead must be forbidden from `{tool}` on outside/other-Topic thread: {res}"
+        );
+    }
+
+    let (is_err, org_child) = mcp_call(
+        &app,
+        &lead_token,
+        "cgear_thread_organize",
+        json!({ "threadId": worker_tid, "action": "pin" }),
+    )
+    .await;
+    assert!(!is_err, "Lead should organize own child thread: {org_child}");
+    let (is_err, upd_child) = mcp_call(
+        &app,
+        &lead_token,
+        "cgear_thread_update",
+        json!({ "threadId": worker_tid, "title": "Updated Worker Title" }),
+    )
+    .await;
+    assert!(!is_err, "Lead should update own child thread: {upd_child}");
+    assert_eq!(upd_child["thread"]["title"], "Updated Worker Title");
+
+    // Settle Workers before worktree handoff (handoff requires no active run on source).
     for (tid, rid) in [(&worker_tid, &worker_run), (&blind_tid, &blind_run)] {
         orch.ingest_provider_event(cgear_contracts::ProviderEvent::TurnSettled {
             thread_id: tid.clone(),
@@ -684,6 +883,30 @@ async fn topic_lead_readonly_git_pr_issue_mcp_enforces_boundaries_and_truncation
         .await
         .unwrap();
     }
+
+    let (is_err, handoff_child) = mcp_call(
+        &app,
+        &lead_token,
+        "cgear_worktree_handoff",
+        json!({ "sourceThreadId": worker_tid, "title": "Handoff Target" }),
+    )
+    .await;
+    assert!(!is_err, "Lead should hand off own child worktree: {handoff_child}");
+    let handoff_target_id = ThreadId::new(handoff_child["targetThreadId"].as_str().unwrap());
+    assert!(handoff_target_id.as_str() != worker_tid.as_str());
+
+    // 9b. Lead must be denied issue_read / pull_request_read targeting an unbound remote repo or URL.
+    for (tool, args) in [
+        ("issue_read", json!({ "projectId": bound_proj, "repository": "acme/unbound", "number": 1 })),
+        ("issue_read", json!({ "projectId": bound_proj, "url": "https://github.com/acme/unbound/issues/1" })),
+        ("pull_request_read", json!({ "projectId": bound_proj, "url": "https://github.com/acme/unbound/pull/1" })),
+        ("pull_request_read", json!({ "projectId": bound_proj, "repository": "acme/unbound", "number": 1 })),
+    ] {
+        let (is_err, res) = mcp_call(&app, &lead_token, tool, args.clone()).await;
+        assert!(is_err, "Lead must be denied unbound remote `{tool}` ({args}): {res}");
+    }
+
+    // 10. After unlinking the bound project, Lead can no longer inspect it or its former Worker.
     assert_eq!(
         orch.dispatch(OrchestrationCommand::TopicUnlinkProject {
             command_id: CommandId::generate(),
