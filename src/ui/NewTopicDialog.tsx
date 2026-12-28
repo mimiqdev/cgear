@@ -19,6 +19,7 @@ import type {
   EnvironmentId,
   ProjectId,
   RuntimeMode,
+  TopicLeadMode,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import {
@@ -29,6 +30,7 @@ import {
 import { CompactSelect, UiErrorBanner } from "./primitives";
 import {
   allowedWorkerCeilingModes,
+  formatLeadModeLabel,
   formatRuntimeCeilingLabel,
   narrowRuntimeModeToCeiling,
   selectLeadProviderAndModel,
@@ -58,6 +60,7 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
   const selectedProjects = signal<Array<{ projectId: ProjectId; isPrimary: boolean; note: string }>>(
     [],
   );
+  const leadMode = signal<TopicLeadMode>("read_only");
   const strictEnforcement = signal(false);
   const workerCeiling = signal<RuntimeMode>("full-access");
   const busy = signal(false);
@@ -98,6 +101,7 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
       selectedProjects.set(
         firstProject ? [{ projectId: firstProject as ProjectId, isPrimary: true, note: "" }] : [],
       );
+      leadMode.set("read_only");
       strictEnforcement.set(false);
       workerCeiling.set(narrowRuntimeModeToCeiling("full-access", untracked(sessionCeiling)));
       error.set(null);
@@ -123,6 +127,7 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
       targetStore.providers(),
       targetStore.modelsByProvider(),
       strictEnforcement(),
+      leadMode(),
     );
     if (!selection.ok) {
       error.set(selection.error);
@@ -150,6 +155,7 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
         scratchProjectId,
         providerInstanceId: selection.providerInstanceId,
         modelSelection: selection.modelSelection,
+        leadMode: leadMode(),
         strictEnforcement: strictEnforcement(),
         workerRuntimeCeiling: effectiveWorkerCeiling(),
         maxAutoTurnsPerHumanTurn: 15,
@@ -180,7 +186,7 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
       <DialogContent class="max-w-lg p-6 gap-4">
         <DialogHeader>
           <DialogTitle text="New Topic" />
-          <DialogDescription text="Create a persistent Topic with a read-only Lead Coordinator, shared Brief, and versioned Memory." />
+          <DialogDescription text="Create a persistent Topic with a Lead Coordinator, shared Brief, and versioned Memory." />
         </DialogHeader>
 
         <Scroll style={{ maxHeight: 280 }} contentClass="flex flex-col gap-4 pr-1">
@@ -306,6 +312,22 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
           </Field>
 
           <Field>
+            <FieldLabel label="Lead Mode" />
+            <CompactSelect
+              value={leadMode()}
+              onValueChange={({ value }) => {
+                if (value === "read_only" || value === "full") {
+                  leadMode.set(value);
+                }
+              }}
+              items={[
+                { value: "read_only", title: formatLeadModeLabel("read_only") },
+                { value: "full", title: formatLeadModeLabel("full") },
+              ]}
+            />
+          </Field>
+
+          <Field>
             <FieldLabel label="Worker Execution Ceiling" />
             <CompactSelect
               value={effectiveWorkerCeiling()}
@@ -323,11 +345,14 @@ export function NewTopicDialog(props: NewTopicDialogProps) {
             <View class="flex-1 flex-col gap-0.5 pr-3">
               <Text class="text-sm font-medium text-foreground">Strict Lead Enforcement</Text>
               <Text class="text-xs text-muted-foreground">
-                Refuse advisory-only providers instead of running soft-gated Lead sessions.
+                {leadMode() === "full"
+                  ? "Only applies to Read-only Coordinator mode."
+                  : "Refuse advisory-only providers instead of running soft-gated Lead sessions."}
               </Text>
             </View>
             <Switch
               checked={strictEnforcement()}
+              disabled={leadMode() === "full"}
               onCheckedChange={({ checked }) => strictEnforcement.set(checked)}
             />
           </View>

@@ -380,6 +380,7 @@ CREATE TABLE IF NOT EXISTS topics (
     brief_revision INTEGER NOT NULL DEFAULT 1,
     lead_thread_id TEXT NOT NULL UNIQUE REFERENCES threads(id) ON DELETE RESTRICT,
     scratch_project_id TEXT NOT NULL UNIQUE REFERENCES projects(id) ON DELETE RESTRICT,
+    lead_mode TEXT NOT NULL DEFAULT 'read_only' CHECK (lead_mode IN ('read_only', 'full')),
     strict_enforcement INTEGER NOT NULL DEFAULT 0 CHECK (strict_enforcement IN (0, 1)),
     worker_runtime_ceiling TEXT NOT NULL DEFAULT 'full-access'
         CHECK (worker_runtime_ceiling IN ('approval-required', 'auto-accept-edits', 'auto', 'full-access')),

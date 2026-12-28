@@ -2794,14 +2794,15 @@ impl ProjectionStore {
             tx,
             "INSERT INTO topics (
                 id, slug, title, brief_md, brief_revision, lead_thread_id, scratch_project_id,
-                strict_enforcement, worker_runtime_ceiling, automation_paused,
+                lead_mode, strict_enforcement, worker_runtime_ceiling, automation_paused,
                 max_auto_turns_per_human_turn, default_model_selection_json,
                 status, revision, created_at, updated_at, archived_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 brief_md = excluded.brief_md,
                 brief_revision = excluded.brief_revision,
+                lead_mode = excluded.lead_mode,
                 strict_enforcement = excluded.strict_enforcement,
                 worker_runtime_ceiling = excluded.worker_runtime_ceiling,
                 automation_paused = excluded.automation_paused,
@@ -2819,6 +2820,7 @@ impl ProjectionStore {
                 topic.brief_revision as i64,
                 topic.lead_thread_id.as_str(),
                 topic.scratch_project_id.as_str(),
+                topic.lead_mode.as_str(),
                 if topic.strict_enforcement { 1i64 } else { 0i64 },
                 worker_ceiling,
                 if topic.automation_paused { 1i64 } else { 0i64 },
@@ -2851,13 +2853,13 @@ impl ProjectionStore {
     pub fn list_topics(conn: &Connection, include_archived: bool) -> Result<Vec<TopicShell>> {
         let sql = if include_archived {
             "SELECT id, slug, title, brief_md, brief_revision, lead_thread_id, scratch_project_id,
-                    strict_enforcement, worker_runtime_ceiling, automation_paused,
+                    lead_mode, strict_enforcement, worker_runtime_ceiling, automation_paused,
                     max_auto_turns_per_human_turn, default_model_selection_json,
                     status, revision, created_at, updated_at, archived_at
              FROM topics ORDER BY updated_at DESC"
         } else {
             "SELECT id, slug, title, brief_md, brief_revision, lead_thread_id, scratch_project_id,
-                    strict_enforcement, worker_runtime_ceiling, automation_paused,
+                    lead_mode, strict_enforcement, worker_runtime_ceiling, automation_paused,
                     max_auto_turns_per_human_turn, default_model_selection_json,
                     status, revision, created_at, updated_at, archived_at
              FROM topics WHERE status != 'archived' ORDER BY updated_at DESC"
@@ -2877,7 +2879,7 @@ impl ProjectionStore {
         let Some(mut topic) = query_row_cached(
             conn,
             "SELECT id, slug, title, brief_md, brief_revision, lead_thread_id, scratch_project_id,
-                    strict_enforcement, worker_runtime_ceiling, automation_paused,
+                    lead_mode, strict_enforcement, worker_runtime_ceiling, automation_paused,
                     max_auto_turns_per_human_turn, default_model_selection_json,
                     status, revision, created_at, updated_at, archived_at
              FROM topics WHERE id = ?1",
@@ -2897,7 +2899,7 @@ impl ProjectionStore {
         let Some(mut topic) = query_row_cached(
             conn,
             "SELECT id, slug, title, brief_md, brief_revision, lead_thread_id, scratch_project_id,
-                    strict_enforcement, worker_runtime_ceiling, automation_paused,
+                    lead_mode, strict_enforcement, worker_runtime_ceiling, automation_paused,
                     max_auto_turns_per_human_turn, default_model_selection_json,
                     status, revision, created_at, updated_at, archived_at
              FROM topics WHERE slug = ?1",
@@ -2920,7 +2922,7 @@ impl ProjectionStore {
         let Some(mut topic) = query_row_cached(
             conn,
             "SELECT id, slug, title, brief_md, brief_revision, lead_thread_id, scratch_project_id,
-                    strict_enforcement, worker_runtime_ceiling, automation_paused,
+                    lead_mode, strict_enforcement, worker_runtime_ceiling, automation_paused,
                     max_auto_turns_per_human_turn, default_model_selection_json,
                     status, revision, created_at, updated_at, archived_at
              FROM topics WHERE scratch_project_id = ?1",
@@ -2943,7 +2945,7 @@ impl ProjectionStore {
         let Some(mut topic) = query_row_cached(
             conn,
             "SELECT id, slug, title, brief_md, brief_revision, lead_thread_id, scratch_project_id,
-                    strict_enforcement, worker_runtime_ceiling, automation_paused,
+                    lead_mode, strict_enforcement, worker_runtime_ceiling, automation_paused,
                     max_auto_turns_per_human_turn, default_model_selection_json,
                     status, revision, created_at, updated_at, archived_at
              FROM topics WHERE lead_thread_id = ?1",
@@ -4542,16 +4544,18 @@ fn map_project_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectShell> {
 }
 
 fn map_topic_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TopicShell> {
+    let lead_mode: cgear_contracts::TopicLeadMode =
+        enum_from_str(&row.get::<_, String>(7)?).map_err(from_sql_err)?;
     let worker_runtime_ceiling: RuntimeMode =
-        enum_from_str(&row.get::<_, String>(8)?).map_err(from_sql_err)?;
-    let model_json: Option<String> = row.get(11)?;
+        enum_from_str(&row.get::<_, String>(9)?).map_err(from_sql_err)?;
+    let model_json: Option<String> = row.get(12)?;
     let default_model_selection: Option<ModelSelection> = model_json
         .map(|s| serde_json::from_str(&s))
         .transpose()
         .map_err(|e| from_sql_err(e.into()))?;
     let status: TopicStatus =
-        enum_from_str(&row.get::<_, String>(12)?).map_err(from_sql_err)?;
-    let archived_at: Option<String> = row.get(16)?;
+        enum_from_str(&row.get::<_, String>(13)?).map_err(from_sql_err)?;
+    let archived_at: Option<String> = row.get(17)?;
     Ok(TopicShell {
         id: TopicId::new(row.get::<_, String>(0)?),
         slug: row.get(1)?,
@@ -4560,16 +4564,17 @@ fn map_topic_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TopicShell> {
         brief_revision: row.get::<_, i64>(4)?.max(1) as u64,
         lead_thread_id: ThreadId::new(row.get::<_, String>(5)?),
         scratch_project_id: ProjectId::new(row.get::<_, String>(6)?),
-        strict_enforcement: row.get::<_, i64>(7)? != 0,
+        lead_mode,
+        strict_enforcement: row.get::<_, i64>(8)? != 0,
         worker_runtime_ceiling,
-        automation_paused: row.get::<_, i64>(9)? != 0,
-        max_auto_turns_per_human_turn: row.get::<_, i64>(10)?.max(0) as u32,
+        automation_paused: row.get::<_, i64>(10)? != 0,
+        max_auto_turns_per_human_turn: row.get::<_, i64>(11)?.max(0) as u32,
         default_model_selection,
         status,
-        revision: row.get::<_, i64>(13)?.max(1) as u64,
+        revision: row.get::<_, i64>(14)?.max(1) as u64,
         projects: Vec::new(),
-        created_at: IsoDateTime::new(row.get::<_, String>(14)?),
-        updated_at: IsoDateTime::new(row.get::<_, String>(15)?),
+        created_at: IsoDateTime::new(row.get::<_, String>(15)?),
+        updated_at: IsoDateTime::new(row.get::<_, String>(16)?),
         archived_at: archived_at.map(IsoDateTime::new),
     })
 }

@@ -99,6 +99,7 @@ async fn topic_lead_rollover_rejects_while_busy_succeeds_with_running_worker_and
             scratch_project_id: ProjectId::new("proj_scratch_roll"),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: pi_model(),
+            lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
             strict_enforcement: false,
             worker_runtime_ceiling: Some(RuntimeMode::FullAccess),
             max_auto_turns_per_human_turn: Some(15),

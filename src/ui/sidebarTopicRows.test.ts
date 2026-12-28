@@ -42,6 +42,7 @@ function makeTopic(overrides: Partial<TopicShell> = {}): TopicShell {
     briefRevision: 1,
     leadThreadId: "lead-1" as ThreadId,
     scratchProjectId: "scratch-1" as ProjectId,
+    leadMode: "read_only",
     strictEnforcement: true,
     workerRuntimeCeiling: "full-access",
     automationPaused: false,

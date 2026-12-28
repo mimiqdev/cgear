@@ -30,6 +30,7 @@ import type {
   RuntimeMode,
   ThreadId,
   TopicDetail,
+  TopicLeadMode,
   TopicMemoryEntry,
   TopicMemoryHistoryRecord,
   TopicMemoryKind,
@@ -41,6 +42,7 @@ import { CompactSelect, UiErrorBanner } from "./primitives";
 import { buildTopicWorkerDag } from "./topicDagLogic";
 import {
   allowedWorkerCeilingModes,
+  formatLeadModeLabel,
   formatMemoryKindLabel,
   formatRuntimeCeilingLabel,
   isOptimisticLockConflict,
@@ -496,6 +498,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
   };
 
   const updateTopicSetting = async (patch: {
+    leadMode?: TopicLeadMode;
     strictEnforcement?: boolean;
     workerRuntimeCeiling?: RuntimeMode;
     automationPaused?: boolean;
@@ -1217,14 +1220,40 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
             <View class="flex flex-col gap-3">
               <View class="flex-row items-center justify-between">
                 <View class="flex-1 flex-col gap-0.5 pr-3">
+                  <Text class="text-xs font-medium text-foreground">Lead Mode</Text>
+                  <Text class="text-[11px] text-muted-foreground">
+                    {liveTopic().leadMode === "full"
+                      ? "Full Coordinator: runs in the bound primary project with Lead runtime permissions and MCP orchestration."
+                      : "Read-only Coordinator: runs in topic scratch with read-only gating and delegates edits to Workers."}
+                  </Text>
+                </View>
+                <CompactSelect
+                  value={liveTopic().leadMode}
+                  disabled={scopeBusy()}
+                  onValueChange={({ value }) => {
+                    if (value === "read_only" || value === "full") {
+                      void updateTopicSetting({ leadMode: value });
+                    }
+                  }}
+                  items={[
+                    { value: "read_only", title: formatLeadModeLabel("read_only") },
+                    { value: "full", title: formatLeadModeLabel("full") },
+                  ]}
+                />
+              </View>
+
+              <View class="flex-row items-center justify-between">
+                <View class="flex-1 flex-col gap-0.5 pr-3">
                   <Text class="text-xs font-medium text-foreground">Lead Enforcement</Text>
                   <Text class="text-[11px] text-muted-foreground">
-                    {`Current provider gating: ${enforcementBadge().label}`}
+                    {liveTopic().leadMode === "full"
+                      ? "Only applies to Read-only Coordinator mode."
+                      : `Current provider gating: ${enforcementBadge().label}`}
                   </Text>
                 </View>
                 <Switch
                   checked={liveTopic().strictEnforcement}
-                  disabled={scopeBusy()}
+                  disabled={scopeBusy() || liveTopic().leadMode === "full"}
                   onCheckedChange={({ checked }) =>
                     void updateTopicSetting({ strictEnforcement: checked })
                   }

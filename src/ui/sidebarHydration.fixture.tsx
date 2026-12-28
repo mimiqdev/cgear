@@ -124,6 +124,7 @@ setTimeout(() => {
     briefRevision: 1,
     leadThreadId: LEAD_ID,
     scratchProjectId: SCRATCH_ID,
+    leadMode: "read_only",
     strictEnforcement: false,
     workerRuntimeCeiling: "full-access",
     automationPaused: false,

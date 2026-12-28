@@ -99,6 +99,7 @@ async fn create_topic(
             scratch_project_id: scratch_pid.clone(),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
+            lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
             strict_enforcement: false,
             worker_runtime_ceiling: Some(ceiling),
             max_auto_turns_per_human_turn: Some(15),

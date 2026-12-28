@@ -27,6 +27,7 @@ function makeTopic(
     leadThreadId: `lead_${id}` as ThreadId,
     scratchProjectId: `scratch_${id}` as ProjectId,
     status,
+    leadMode: "read_only",
     strictEnforcement: false,
     workerRuntimeCeiling: "full-access",
     automationPaused: false,

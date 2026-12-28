@@ -69,6 +69,7 @@ CREATE TABLE IF NOT EXISTS topics (
     brief_revision INTEGER NOT NULL DEFAULT 1,
     lead_thread_id TEXT NOT NULL UNIQUE REFERENCES threads(id) ON DELETE RESTRICT,
     scratch_project_id TEXT NOT NULL UNIQUE REFERENCES projects(id) ON DELETE RESTRICT,
+    lead_mode TEXT NOT NULL DEFAULT 'read_only' CHECK (lead_mode IN ('read_only', 'full')),
     strict_enforcement INTEGER NOT NULL DEFAULT 0 CHECK (strict_enforcement IN (0, 1)),
     -- 独立于 Lead 自身协调限制，定义该 Topic 允许派给 Worker 的权限上限
     worker_runtime_ceiling TEXT NOT NULL DEFAULT 'full-access'
@@ -221,9 +222,15 @@ END;
 
 ### 3.1 四 Provider 真实门控矩阵（首版 Lead 固定为协调者 · 2026-12-26 Phase 0 协议探针基线）
 ```text
-strictEnforcement  : boolean (持久化在 topics.strict_enforcement)
+leadMode             : 'read_only' | 'full' (持久化在 topics.lead_mode，默认 'read_only')
+strictEnforcement  : boolean (持久化在 topics.strict_enforcement，仅 read_only 模式下生效)
 enforcement        : 'enforced' | 'advisory' | 'unsupported'
 ```
+
+> **Lead 模式说明（#146）**：
+> - `read_only`（默认）：保留现有只读协调门控（`lead_gating = Some(CoordinatorReadOnly)`、`strict_enforcement` 生效、`isolate_external_mcp = true`、`cwd = topic_scratch`）；L0 指令明确禁止调用 shell/`run_command`。
+> - `full`（Full Coordinator）：关闭只读门控（`lead_gating = None`、跳过 `strict_enforcement` 拒绝、`isolate_external_mcp = false`），`cwd` 优先解析为 Topic 绑定的 primary 项目（或唯一绑定项目）的 `workspace_root`（无绑定项目时回退到 `topic_scratch`）；保留 Lead 的 `cgear` Topic/Orchestration MCP 工具，自身执行权限仍受 `min(Host, Session, thread.runtime_mode)` 约束。
+> - 切换 `lead_mode`（`read_only` ↔ `full`）或 `cwd` 变更时，下一回合强制关闭旧会话并重新打开新会话，并在 `open_session()` 返回后再次核验 `latest_topic.lead_mode` 防止异步切回 `read_only` 后被绕过。
 
 > **重要区分**：本表区分**已验证的协议/CLI 握手能力**与**目标门控级别**；所有标注「目标 `enforced`」的引擎，均须在 **PR-1B** 通过真实写文件、写命令、额外 MCP 拦截与 compact 后恢复的端到端拒绝测试后，方可对 UI 正式宣称 `enforced`。
 

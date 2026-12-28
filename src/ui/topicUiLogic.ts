@@ -7,6 +7,7 @@ import type {
   ProviderInstanceId,
   ProviderModelInfo,
   RuntimeMode,
+  TopicLeadMode,
   TopicMemoryEntry,
   TopicMemoryKind,
   TopicShell,
@@ -41,6 +42,7 @@ export function selectLeadProviderAndModel(
   providers: readonly ProviderInstanceDescriptor[],
   modelsByProvider: Readonly<Record<string, readonly ProviderModelInfo[]>>,
   strictEnforcement: boolean,
+  leadMode: TopicLeadMode = "read_only",
 ): LeadProviderSelectionResult {
   const modelsFor = (provider: ProviderInstanceDescriptor): readonly ProviderModelInfo[] => {
     const dynamicModels = modelsByProvider[provider.instanceId];
@@ -54,6 +56,9 @@ export function selectLeadProviderAndModel(
     if (!provider.enabled) return false;
     if (provider.status.type !== "ready") return false;
     if (modelsFor(provider).length === 0) return false;
+    if (leadMode === "full") {
+      return true;
+    }
     if (strictEnforcement) {
       return provider.capabilities.leadEnforcement === "enforced";
     }
@@ -61,15 +66,20 @@ export function selectLeadProviderAndModel(
   });
 
   const preferred =
-    eligible.find((provider) => provider.capabilities.leadEnforcement === "enforced") ??
-    eligible[0];
+    leadMode === "full"
+      ? eligible[0]
+      : (eligible.find((provider) => provider.capabilities.leadEnforcement === "enforced") ??
+        eligible[0]);
 
   if (!preferred) {
     return {
       ok: false,
-      error: strictEnforcement
-        ? "No ready provider with available models supports strict (enforced) Lead gating."
-        : "No ready provider with available models supports Topic Lead sessions.",
+      error:
+        leadMode === "full"
+          ? "No ready provider with available models is available for Full Lead sessions."
+          : strictEnforcement
+            ? "No ready provider with available models supports strict (enforced) Lead gating."
+            : "No ready provider with available models supports Topic Lead sessions.",
     };
   }
 
@@ -175,6 +185,10 @@ export function resolveTopicEnforcementBadge(
     tone: "destructive",
     strictConflict: true,
   };
+}
+
+export function formatLeadModeLabel(mode: TopicLeadMode): string {
+  return mode === "full" ? "Full" : "Read-only";
 }
 
 export function formatRuntimeCeilingLabel(mode: RuntimeMode): string {

@@ -36,11 +36,14 @@ struct RecordingLeadAdapter {
     enforcement: LeadEnforcementLevel,
     disposition: SessionOpenDisposition,
     opens: Arc<Mutex<Vec<ProviderOpenSessionInput>>>,
+    closed_sessions: Arc<Mutex<Vec<SessionId>>>,
     turns: Arc<Mutex<Vec<ProviderStartTurnInput>>>,
     event_tx: Arc<Mutex<Option<mpsc::UnboundedSender<ProviderEvent>>>>,
     compact_during_next_turn: Arc<Mutex<bool>>,
     fail_next_turn_async: Arc<Mutex<bool>>,
     rate_limit_turns_containing: Arc<Mutex<Vec<&'static str>>>,
+    open_session_entered: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    open_session_release: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
 }
 
 impl RecordingLeadAdapter {
@@ -54,11 +57,14 @@ impl RecordingLeadAdapter {
             enforcement,
             disposition,
             opens: Arc::new(Mutex::new(Vec::new())),
+            closed_sessions: Arc::new(Mutex::new(Vec::new())),
             turns: Arc::new(Mutex::new(Vec::new())),
             event_tx: Arc::new(Mutex::new(None)),
             compact_during_next_turn: Arc::new(Mutex::new(false)),
             fail_next_turn_async: Arc::new(Mutex::new(false)),
             rate_limit_turns_containing: Arc::new(Mutex::new(Vec::new())),
+            open_session_entered: Arc::new(Mutex::new(None)),
+            open_session_release: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -133,6 +139,12 @@ impl ProviderAdapter for RecordingLeadAdapter {
     ) -> Result<ProviderOpenSessionOutput, ProviderAdapterError> {
         self.opens.lock().await.push(input.clone());
         *self.event_tx.lock().await = Some(events);
+        if let Some(tx) = self.open_session_entered.lock().await.take() {
+            let _ = tx.send(());
+        }
+        if let Some(rx) = self.open_session_release.lock().await.take() {
+            let _ = rx.await;
+        }
         Ok(ProviderOpenSessionOutput {
             native_thread_id: format!("native-{}", input.session_id),
             disposition: self.disposition,
@@ -231,7 +243,8 @@ impl ProviderAdapter for RecordingLeadAdapter {
     ) -> Result<(), ProviderAdapterError> {
         Ok(())
     }
-    async fn close_session(&self, _: &SessionId) -> Result<(), ProviderAdapterError> {
+    async fn close_session(&self, session_id: &SessionId) -> Result<(), ProviderAdapterError> {
+        self.closed_sessions.lock().await.push(session_id.clone());
         Ok(())
     }
 }
@@ -292,6 +305,7 @@ async fn strict_enforcement_refuses_advisory_and_injects_l2_on_create_update_and
                 model: "default".into(),
                 options: vec![],
             },
+            lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
             strict_enforcement: true,
             worker_runtime_ceiling: Some(RuntimeMode::FullAccess),
             max_auto_turns_per_human_turn: Some(15),
@@ -571,6 +585,7 @@ async fn topic_lead_mcp_tools_are_eager_enforced_and_block_mutating_tools() {
             model: "default".into(),
             options: vec![],
         },
+        lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
         strict_enforcement: true,
         worker_runtime_ceiling: Some(RuntimeMode::FullAccess),
         max_auto_turns_per_human_turn: Some(15),
@@ -765,6 +780,7 @@ impl InterruptedSummary {
                 scratch_project_id: ProjectId::generate(),
                 provider_instance_id: ProviderInstanceId::new("codex-enforced"),
                 model_selection: model.clone(),
+                lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
                 strict_enforcement: false,
                 worker_runtime_ceiling: Some(RuntimeMode::FullAccess),
                 max_auto_turns_per_human_turn: Some(15),
@@ -1082,4 +1098,343 @@ fn retry_notes(fx: &InterruptedSummary) -> Vec<Option<RunId>> {
             _ => None,
         })
         .collect()
+}
+
+#[tokio::test]
+async fn lead_mode_toggle_rebuilds_sessions_resolves_cwd_and_guards_open_race() {
+    let dir = TempDir::new("cgear-lead-mode");
+    let db = Database::open(&dir.path().join("cgear.db")).expect("db");
+    let orch = Orchestrator::new(db, OrchestratorConfig::default());
+    orch.set_topic_scratch_root(dir.path().join("topic-scratch"));
+
+    let primary_root = dir.path().join("primary-repo");
+    let secondary_root = dir.path().join("secondary-repo");
+    std::fs::create_dir_all(&primary_root).unwrap();
+    std::fs::create_dir_all(&secondary_root).unwrap();
+
+    let primary_proj = ProjectId::generate();
+    let secondary_proj = ProjectId::generate();
+    for (id, title, root) in [
+        (&primary_proj, "Primary Repo", &primary_root),
+        (&secondary_proj, "Secondary Repo", &secondary_root),
+    ] {
+        let rec = orch
+            .dispatch(OrchestrationCommand::ProjectCreate {
+                command_id: CommandId::generate(),
+                project_id: id.clone(),
+                title: title.into(),
+                workspace_root: root.to_string_lossy().into_owned(),
+                default_model_selection: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(rec.status, CommandReceiptStatus::Accepted);
+    }
+
+    let unsupported = Arc::new(RecordingLeadAdapter::new(
+        "full-capable-no-ro",
+        LeadEnforcementLevel::Unsupported,
+        SessionOpenDisposition::Created,
+    ));
+    let enforced = Arc::new(RecordingLeadAdapter::new(
+        "codex-enforced",
+        LeadEnforcementLevel::Enforced,
+        SessionOpenDisposition::Created,
+    ));
+    let registry = ProviderRegistry::new();
+    registry.register(enforced.clone(), "Codex Enforced", true);
+    registry.register(unsupported.clone(), "Unsupported RO", true);
+    let worker = EffectWorker::start(orch.clone(), registry.clone());
+
+    let topic_id = TopicId::generate();
+    let lead_thread_id = ThreadId::generate();
+    let scratch_project_id = ProjectId::generate();
+    let create_rec = orch
+        .dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            slug: "toggle-mode-cwd".into(),
+            title: "Toggle Mode CWD".into(),
+            brief_md: "Coordinate repo work.".into(),
+            lead_thread_id: lead_thread_id.clone(),
+            scratch_project_id: scratch_project_id.clone(),
+            provider_instance_id: ProviderInstanceId::new("codex-enforced"),
+            model_selection: ModelSelection {
+                instance_id: ProviderInstanceId::new("codex-enforced"),
+                model: "default".into(),
+                options: vec![],
+            },
+            lead_mode: TopicLeadMode::ReadOnly,
+            strict_enforcement: true,
+            worker_runtime_ceiling: Some(RuntimeMode::FullAccess),
+            max_auto_turns_per_human_turn: Some(15),
+            projects: vec![
+                TopicProjectLinkInput {
+                    project_id: primary_proj.clone(),
+                    is_primary: true,
+                    note: "primary".into(),
+                },
+                TopicProjectLinkInput {
+                    project_id: secondary_proj.clone(),
+                    is_primary: false,
+                    note: "secondary".into(),
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    assert_eq!(create_rec.status, CommandReceiptStatus::Accepted);
+
+    let scratch_cwd = orch
+        .get_project_shell(&scratch_project_id)
+        .unwrap()
+        .unwrap()
+        .workspace_root;
+
+    let send_lead = |text: &str, instance: &str| {
+        let orch = orch.clone();
+        let lead_thread_id = lead_thread_id.clone();
+        let text = text.to_owned();
+        let instance = instance.to_owned();
+        async move {
+            let run_id = RunId::generate();
+            let rec = orch
+                .dispatch(OrchestrationCommand::RunSendMessage {
+                    command_id: CommandId::generate(),
+                    thread_id: lead_thread_id,
+                    run_id: run_id.clone(),
+                    text,
+                    created_by: Actor::User,
+                    creation_source: CreationSource::Client,
+                    sender_thread_id: None,
+                    model_selection: Some(ModelSelection {
+                        instance_id: ProviderInstanceId::new(instance),
+                        model: "default".into(),
+                        options: vec![],
+                    }),
+                    queue_if_running: false,
+                    fresh_context: false,
+                    restart_active: false,
+                    attachments: vec![],
+                    output_schema: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(rec.status, CommandReceiptStatus::Accepted);
+            run_id
+        }
+    };
+
+    // 1. Read-only turn runs in topic_scratch with CoordinatorReadOnly gating & external MCP isolation.
+    let run_ro1 = send_lead("turn ro 1", "codex-enforced").await;
+    assert_eq!(wait_for_run_terminal(&orch, &run_ro1).await.status, RunStatus::Completed);
+    let ro_session_id = {
+        let opens = enforced.opens.lock().await;
+        assert_eq!(opens.len(), 1);
+        assert_eq!(opens[0].runtime_policy.lead_gating, Some(LeadGatingPolicy::CoordinatorReadOnly));
+        assert!(opens[0].runtime_policy.isolate_external_mcp);
+        assert_eq!(opens[0].runtime_policy.cwd.as_deref(), Some(scratch_cwd.as_str()));
+        assert!(opens[0].developer_instructions.as_deref().unwrap().contains("run_command"));
+        opens[0].session_id.clone()
+    };
+
+    // 2. Toggle to Full -> closes old ReadOnly session and opens fresh session in primary workspace_root.
+    let rev = orch.get_topic_shell(&topic_id).unwrap().unwrap().revision;
+    let rec = orch
+        .dispatch(OrchestrationCommand::TopicUpdate {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            expected_revision: Some(rev),
+            title: None,
+            lead_mode: Some(TopicLeadMode::Full),
+            strict_enforcement: None,
+            worker_runtime_ceiling: None,
+            automation_paused: None,
+            max_auto_turns_per_human_turn: None,
+            default_model_selection: None,
+            clear_default_model: false,
+            status: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(rec.status, CommandReceiptStatus::Accepted);
+
+    let run_full1 = send_lead("turn full 1", "codex-enforced").await;
+    assert_eq!(wait_for_run_terminal(&orch, &run_full1).await.status, RunStatus::Completed);
+    let full_session_id = {
+        let opens = enforced.opens.lock().await;
+        assert_eq!(opens.len(), 2, "must open fresh session on ReadOnly -> Full");
+        assert_eq!(opens[1].native_thread_id, None, "must not resume ReadOnly native session");
+        assert_eq!(opens[1].runtime_policy.lead_gating, None);
+        assert!(!opens[1].runtime_policy.isolate_external_mcp);
+        assert_eq!(
+            opens[1].runtime_policy.cwd.as_deref(),
+            Some(primary_root.to_string_lossy().as_ref())
+        );
+        assert!(opens[1].developer_instructions.as_deref().unwrap().contains("Full Coordinator mode"));
+        let closed = enforced.closed_sessions.lock().await;
+        assert!(closed.contains(&ro_session_id), "must close stale ReadOnly session");
+        opens[1].session_id.clone()
+    };
+
+    // 3. Full mode skips strict_enforcement / Unsupported read-only refusal.
+    let run_full_unsup = send_lead("turn full unsup", "full-capable-no-ro").await;
+    assert_eq!(
+        wait_for_run_terminal(&orch, &run_full_unsup).await.status,
+        RunStatus::Completed
+    );
+    {
+        let opens = unsupported.opens.lock().await;
+        assert_eq!(opens.len(), 1);
+        assert_eq!(opens[0].runtime_policy.lead_gating, None);
+        assert_eq!(
+            opens[0].runtime_policy.cwd.as_deref(),
+            Some(primary_root.to_string_lossy().as_ref())
+        );
+    }
+
+    // 4. Async race: start a Full turn on codex-enforced, pause inside open_session(), toggle back to ReadOnly.
+    // Post-open recheck MUST abort before start_turn and close the newly opened Full session.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *enforced.open_session_entered.lock().await = Some(entered_tx);
+    *enforced.open_session_release.lock().await = Some(release_rx);
+    let turns_before_race = enforced.turns.lock().await.len();
+
+    let run_race = send_lead("turn full race", "codex-enforced").await;
+    entered_rx.await.expect("adapter entered open_session");
+    let raced_session_id = enforced.opens.lock().await.last().unwrap().session_id.clone();
+
+    let rev_before_race = orch.get_topic_shell(&topic_id).unwrap().unwrap().revision;
+    let to_ro = orch
+        .dispatch(OrchestrationCommand::TopicUpdate {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            expected_revision: Some(rev_before_race),
+            title: None,
+            lead_mode: Some(TopicLeadMode::ReadOnly),
+            strict_enforcement: None,
+            worker_runtime_ceiling: None,
+            automation_paused: None,
+            max_auto_turns_per_human_turn: None,
+            default_model_selection: None,
+            clear_default_model: false,
+            status: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(to_ro.status, CommandReceiptStatus::Accepted);
+    let _ = release_tx.send(());
+
+    let race_settled = wait_for_run_terminal(&orch, &run_race).await;
+    assert_eq!(race_settled.status, RunStatus::Failed);
+    assert!(
+        race_settled.error.as_deref().unwrap_or("").contains("lead mode changed"),
+        "expected lead mode race rejection, got {:?}",
+        race_settled.error
+    );
+    assert_eq!(
+        enforced.turns.lock().await.len(),
+        turns_before_race,
+        "must NOT call start_turn after async switch back to ReadOnly"
+    );
+    assert!(
+        enforced.closed_sessions.lock().await.contains(&raced_session_id),
+        "must close raced Full session"
+    );
+    let _ = full_session_id;
+
+    // 5. Next turn in ReadOnly opens fresh session back in topic_scratch with CoordinatorReadOnly gating.
+    let run_ro2 = send_lead("turn ro 2", "codex-enforced").await;
+    assert_eq!(wait_for_run_terminal(&orch, &run_ro2).await.status, RunStatus::Completed);
+    {
+        let opens = enforced.opens.lock().await;
+        let last = opens.last().unwrap();
+        assert_eq!(last.native_thread_id, None, "must not resume Full native session");
+        assert_eq!(last.runtime_policy.lead_gating, Some(LeadGatingPolicy::CoordinatorReadOnly));
+        assert!(last.runtime_policy.isolate_external_mcp);
+        assert_eq!(last.runtime_policy.cwd.as_deref(), Some(scratch_cwd.as_str()));
+    }
+
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn full_mode_lead_falls_back_to_scratch_cwd_when_no_projects_bound() {
+    let dir = TempDir::new("cgear-lead-full-scratch");
+    let db = Database::open(&dir.path().join("cgear.db")).expect("db");
+    let orch = Orchestrator::new(db, OrchestratorConfig::default());
+    orch.set_topic_scratch_root(dir.path().join("topic-scratch"));
+
+    let adapter = Arc::new(RecordingLeadAdapter::new(
+        "codex-full",
+        LeadEnforcementLevel::Enforced,
+        SessionOpenDisposition::Created,
+    ));
+    let registry = ProviderRegistry::new();
+    registry.register(adapter.clone(), "Codex Full", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+
+    let topic_id = TopicId::generate();
+    let lead_thread_id = ThreadId::generate();
+    let scratch_project_id = ProjectId::generate();
+    let rec = orch
+        .dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id,
+            slug: "full-no-projects".into(),
+            title: "Full No Projects".into(),
+            brief_md: "".into(),
+            lead_thread_id: lead_thread_id.clone(),
+            scratch_project_id: scratch_project_id.clone(),
+            provider_instance_id: ProviderInstanceId::new("codex-full"),
+            model_selection: ModelSelection {
+                instance_id: ProviderInstanceId::new("codex-full"),
+                model: "default".into(),
+                options: vec![],
+            },
+            lead_mode: TopicLeadMode::Full,
+            strict_enforcement: false,
+            worker_runtime_ceiling: Some(RuntimeMode::FullAccess),
+            max_auto_turns_per_human_turn: Some(15),
+            projects: vec![],
+        })
+        .await
+        .unwrap();
+    assert_eq!(rec.status, CommandReceiptStatus::Accepted);
+
+    let scratch_cwd = orch
+        .get_project_shell(&scratch_project_id)
+        .unwrap()
+        .unwrap()
+        .workspace_root;
+    let run_id = RunId::generate();
+    orch.dispatch(OrchestrationCommand::RunSendMessage {
+        command_id: CommandId::generate(),
+        thread_id: lead_thread_id,
+        run_id: run_id.clone(),
+        text: "hello scratch full".into(),
+        created_by: Actor::User,
+        creation_source: CreationSource::Client,
+        sender_thread_id: None,
+        model_selection: Some(ModelSelection {
+            instance_id: ProviderInstanceId::new("codex-full"),
+            model: "default".into(),
+            options: vec![],
+        }),
+        queue_if_running: false,
+        fresh_context: false,
+        restart_active: false,
+        attachments: vec![],
+        output_schema: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(wait_for_run_terminal(&orch, &run_id).await.status, RunStatus::Completed);
+    let opens = adapter.opens.lock().await;
+    assert_eq!(opens.len(), 1);
+    assert_eq!(opens[0].runtime_policy.lead_gating, None);
+    assert_eq!(opens[0].runtime_policy.cwd.as_deref(), Some(scratch_cwd.as_str()));
+
+    worker.shutdown().await;
 }
