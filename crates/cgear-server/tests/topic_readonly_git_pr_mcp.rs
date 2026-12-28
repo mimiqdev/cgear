@@ -884,23 +884,89 @@ async fn topic_lead_readonly_git_pr_issue_mcp_enforces_boundaries_and_truncation
         .unwrap();
     }
 
+    // Omitting targetThreadId on cgear_worktree_handoff must be rejected for Topic Lead
+    // so it cannot create an unowned root thread outside the Topic.
+    let (is_err, handoff_no_target) = mcp_call(
+        &app,
+        &lead_token,
+        "cgear_worktree_handoff",
+        json!({ "sourceThreadId": worker_tid, "title": "Should Fail" }),
+    )
+    .await;
+    assert!(
+        is_err && handoff_no_target.to_string().contains("targetThreadId"),
+        "Lead must provide explicit targetThreadId for worktree handoff: {handoff_no_target}"
+    );
+
+    // Handing off to an explicit in-scope child thread in the same Topic succeeds.
+    let handoff_target_id = ThreadId::new("thread_worker_handoff_target");
+    let handoff_target_run = RunId::generate();
+    assert_eq!(
+        orch.dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: DelegatedTaskId::generate(),
+            parent_thread_id: lead_tid.clone(),
+            parent_run_id: lead_run.clone(),
+            child_thread_id: handoff_target_id.clone(),
+            child_run_id: handoff_target_run.clone(),
+            title: "Handoff Target".to_owned(),
+            task: "receive worktree".to_owned(),
+            role: Some("implementation".to_owned()),
+            model_selection: test_model(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            isolation: Some(WorkspaceMode::Shared),
+            wake_policy: DelegatedWakePolicy::OnComplete,
+            target_project_id: Some(bound_proj.clone()),
+            target_thread_id: None,
+            context_policy: None,
+        })
+        .await
+        .unwrap()
+        .status,
+        CommandReceiptStatus::Accepted
+    );
+    orch.ingest_provider_event(cgear_contracts::ProviderEvent::TurnSettled {
+        thread_id: handoff_target_id.clone(),
+        run_id: handoff_target_run,
+        native_turn_id: None,
+        summary: Some("ready".to_owned()),
+        usage: None,
+        completed_at: cgear_contracts::IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
     let (is_err, handoff_child) = mcp_call(
         &app,
         &lead_token,
         "cgear_worktree_handoff",
-        json!({ "sourceThreadId": worker_tid, "title": "Handoff Target" }),
+        json!({ "sourceThreadId": worker_tid, "targetThreadId": handoff_target_id }),
     )
     .await;
-    assert!(!is_err, "Lead should hand off own child worktree: {handoff_child}");
-    let handoff_target_id = ThreadId::new(handoff_child["targetThreadId"].as_str().unwrap());
-    assert!(handoff_target_id.as_str() != worker_tid.as_str());
+    assert!(!is_err, "Lead should hand off own child worktree to in-scope target: {handoff_child}");
+    assert_eq!(handoff_child["targetThreadId"], handoff_target_id.as_str());
 
-    // 9b. Lead must be denied issue_read / pull_request_read targeting an unbound remote repo or URL.
+    // 9b. Lead must be denied issue/PR read & write tools targeting an unbound remote repo or URL.
     for (tool, args) in [
         ("issue_read", json!({ "projectId": bound_proj, "repository": "acme/unbound", "number": 1 })),
         ("issue_read", json!({ "projectId": bound_proj, "url": "https://github.com/acme/unbound/issues/1" })),
+        ("link_issue", json!({ "threadId": worker_tid, "repository": "acme/unbound", "number": 1 })),
+        ("link_issue", json!({ "threadId": worker_tid, "url": "https://github.com/acme/unbound/issues/1" })),
+        ("unlink_issue", json!({ "threadId": worker_tid, "repository": "acme/unbound", "number": 1 })),
+        ("issue_comment", json!({ "threadId": worker_tid, "repository": "acme/unbound", "number": 1, "body": "no" })),
         ("pull_request_read", json!({ "projectId": bound_proj, "url": "https://github.com/acme/unbound/pull/1" })),
         ("pull_request_read", json!({ "projectId": bound_proj, "repository": "acme/unbound", "number": 1 })),
+        ("pull_request_update", json!({ "threadId": worker_tid, "repository": "acme/unbound", "number": 1, "title": "no" })),
+        ("pull_request_respond", json!({ "threadId": worker_tid, "url": "https://github.com/acme/unbound/pull/1", "body": "no" })),
+        ("pull_request_review", json!({ "threadId": worker_tid, "repository": "acme/unbound", "number": 1, "verdict": "comment", "body": "no" })),
+        ("pull_request_merge", json!({ "threadId": worker_tid, "url": "https://github.com/acme/unbound/pull/1" })),
+        ("link_pull_request", json!({ "threadId": worker_tid, "url": "https://github.com/acme/unbound/pull/1" })),
+        ("link_pull_requests", json!({ "threadId": worker_tid, "urls": ["https://github.com/acme/unbound/pull/1"] })),
+        ("unlink_pull_request", json!({ "threadId": worker_tid, "url": "https://github.com/acme/unbound/pull/1" })),
+        ("watch_pull_request", json!({ "threadId": worker_tid, "url": "https://github.com/acme/unbound/pull/1" })),
+        ("unwatch_pull_request", json!({ "threadId": worker_tid, "url": "https://github.com/acme/unbound/pull/1" })),
+        ("ci_rerun", json!({ "threadId": worker_tid, "repository": "acme/unbound", "number": 1 })),
     ] {
         let (is_err, res) = mcp_call(&app, &lead_token, tool, args.clone()).await;
         assert!(is_err, "Lead must be denied unbound remote `{tool}` ({args}): {res}");

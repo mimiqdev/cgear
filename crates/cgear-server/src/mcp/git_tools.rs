@@ -490,7 +490,7 @@ impl OrchestratorMcpService {
             || !inferred_repo.eq_ignore_ascii_case(target_repository)
         {
             return Err(McpToolError::forbidden(format!(
-                "Topic Lead may only read issues or pull requests in the bound project repository ({}/{}), not {}/{}.",
+                "Topic Lead may only access issues or pull requests in the bound project repository ({}/{}), not {}/{}.",
                 inferred.host, inferred_repo, target_host, target_repository
             )));
         }

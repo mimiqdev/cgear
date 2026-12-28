@@ -6,6 +6,7 @@ import {
   buildSidebarListRows,
   buildTopicSectionItems,
   buildTopicTreeRows,
+  collectActiveTopicArchivedChildIdsByEnv,
   collectTopicThreadIdsByEnv,
   isTopicChildActiveOrRelevant,
   isTopicCompletedHeaderItem,
@@ -789,4 +790,62 @@ test("archiveTopicCompletedThreads batch-archives completed child threads and re
   });
   expect(archivedCalls).toEqual(["env1:w-1", "env1:w-3"]);
   expect(result).toEqual({ archived: 2, failed: 1, firstError: "locked" });
+});
+
+test("individually archived child of an active Topic appears in Archived dock and filter and excludes Leads and archived Topics", () => {
+  const envId = "env1" as EnvironmentId;
+  const p1 = makeProject("p1", "Alpha");
+  const activeTopic = makeTopic({ id: "topic-active", leadThreadId: "lead-active" as ThreadId });
+  const archivedTopic = makeTopic({
+    id: "topic-archived",
+    leadThreadId: "lead-archived" as ThreadId,
+    status: "archived",
+    archivedAt: "2026-01-05T00:00:00Z",
+  });
+  const activeLead = makeThread("lead-active", "scratch-1");
+  const archivedWorker = makeThread("worker-arc", "p1", {
+    title: "Archived Worker",
+    archivedAt: "2026-01-04T00:00:00Z",
+    lineage: { parentThreadId: "lead-active", relationshipToParent: "subagent", rootThreadId: "lead-active" },
+  });
+  const liveWorker = makeThread("worker-live", "p1", {
+    lineage: { parentThreadId: "lead-active", relationshipToParent: "subagent", rootThreadId: "lead-active" },
+  });
+  const archivedTopicLead = makeThread("lead-archived", "scratch-1", {
+    archivedAt: "2026-01-05T00:00:00Z",
+  });
+  const archivedTopicChild = makeThread("worker-in-archived-topic", "p1", {
+    archivedAt: "2026-01-05T00:00:00Z",
+    lineage: { parentThreadId: "lead-archived", relationshipToParent: "subagent", rootThreadId: "lead-archived" },
+  });
+  const allThreads = [activeLead, archivedWorker, liveWorker, archivedTopicLead, archivedTopicChild];
+
+  const archivedIds = collectActiveTopicArchivedChildIdsByEnv(
+    new Map([[envId, [activeTopic, archivedTopic]]]),
+    new Map([[envId, allThreads]]),
+  ).get(envId);
+  expect(archivedIds ? Array.from(archivedIds) : []).toEqual(["worker-arc"]);
+
+  const archivedKeys = new Set([threadIdentityKey(envId, "worker-arc")]);
+  const allSection = partitionSidebarThreadSections({
+    environments: [{ environmentId: envId, environmentName: "Local", projects: [p1], threads: [archivedWorker] }],
+    threadFilter: "all",
+    archivedTopicChildKeys: archivedKeys,
+  });
+  expect(allSection.archived.map((e) => e.thread.id)).toEqual(["worker-arc"]);
+
+  const archivedFilter = partitionSidebarThreadSections({
+    environments: [{ environmentId: envId, environmentName: "Local", projects: [p1], threads: [archivedWorker] }],
+    threadFilter: "archived",
+    archivedTopicChildKeys: archivedKeys,
+  });
+  expect(archivedFilter.filtered.map((e) => e.thread.id)).toEqual(["worker-arc"]);
+
+  // Restoring (archivedAt = null) removes it from the archived dock immediately.
+  const restored = { ...archivedWorker, archivedAt: null };
+  const afterRestoreIds = collectActiveTopicArchivedChildIdsByEnv(
+    new Map([[envId, [activeTopic]]]),
+    new Map([[envId, [activeLead, restored, liveWorker]]]),
+  ).get(envId);
+  expect(afterRestoreIds).toBeUndefined();
 });

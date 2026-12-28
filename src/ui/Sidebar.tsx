@@ -120,6 +120,7 @@ import {
   archiveTopicCompletedThreads,
   buildSidebarListRows,
   buildTopicSectionItems,
+  collectActiveTopicArchivedChildIdsByEnv,
   collectTopicThreadIdsByEnv,
   isTopicCompletedHeaderItem,
   topicCompletedShelfKey,
@@ -563,6 +564,21 @@ export function Sidebar(props: SidebarProps) {
   const topicThreadIdsByEnv = computed(() =>
     collectTopicThreadIdsByEnv(topicsByEnv(), threadsByEnv()),
   );
+  const archivedActiveTopicChildIdsByEnv = computed(() =>
+    collectActiveTopicArchivedChildIdsByEnv(topicsByEnv(), threadsByEnv()),
+  );
+  const archivedActiveTopicChildKeys = computed<ReadonlySet<string>>(() => {
+    const keys = new Set<string>();
+    for (const [envId, ids] of archivedActiveTopicChildIdsByEnv()) {
+      for (const id of ids) {
+        keys.add(threadIdentityKey(envId, id));
+      }
+    }
+    return keys;
+  });
+  const isArchivedActiveTopicChild = (environmentId: EnvironmentId, thread: ThreadShell): boolean =>
+    thread.archivedAt !== null &&
+    (archivedActiveTopicChildIdsByEnv().get(environmentId)?.has(thread.id) ?? false);
   const isListedNonTopicThread = (environmentId: EnvironmentId, thread: ThreadShell): boolean =>
     isListedSidebarThread(thread) &&
     !(topicThreadIdsByEnv().get(environmentId)?.has(thread.id) ?? false);
@@ -892,7 +908,11 @@ export function Sidebar(props: SidebarProps) {
         projects: entry.store.projects(),
         threads: entry.store
           .threads()
-          .filter((thread) => isListedNonTopicThread(entry.environmentId, thread)),
+          .filter(
+            (thread) =>
+              isListedNonTopicThread(entry.environmentId, thread) ||
+              isArchivedActiveTopicChild(entry.environmentId, thread),
+          ),
       })),
       snoozedKeys: effectiveSnoozedKeys(),
       snoozeEntries: snoozeState().entries,
@@ -901,6 +921,7 @@ export function Sidebar(props: SidebarProps) {
       threadFilter: threadFilter(),
       activeThreadKey: activeSubagentThreadKey(),
       settledVisibleCount: settledVisibleCount(),
+      archivedTopicChildKeys: archivedActiveTopicChildKeys(),
     }),
   );
   const hasActiveScopeOrFilter = computed(
@@ -1359,7 +1380,12 @@ export function Sidebar(props: SidebarProps) {
     for (const entry of entries()) {
       if (scoped !== null && entry.environmentId !== scoped.environmentId) continue;
       for (const thread of entry.store.threads()) {
-        if (!isListedNonTopicThread(entry.environmentId, thread)) continue;
+        if (
+          !isListedNonTopicThread(entry.environmentId, thread) &&
+          !isArchivedActiveTopicChild(entry.environmentId, thread)
+        ) {
+          continue;
+        }
         if (scoped !== null && thread.projectId !== scoped.project.id) continue;
         items.push({ environmentId: entry.environmentId, thread });
       }

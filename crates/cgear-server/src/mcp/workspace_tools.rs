@@ -826,6 +826,24 @@ impl OrchestratorMcpService {
             }
             tid
         } else {
+            let is_topic_lead = {
+                let db = self
+                    .orchestrator
+                    .db()
+                    .lock()
+                    .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+                ProjectionStore::get_topic_by_lead_thread_id(
+                    db.connection(),
+                    &self.scope.parent_thread_id,
+                )
+                .map_err(|e| McpToolError::internal(e.to_string()))?
+                .is_some()
+            };
+            if is_topic_lead {
+                return Err(McpToolError::invalid(
+                    "Topic Lead must specify an explicit `targetThreadId` belonging to its Topic when calling `cgear_worktree_handoff`.",
+                ));
+            }
             let new_tid = ThreadId::generate();
             let title = optional_str(args, &["title"])?
                 .unwrap_or_else(|| format!("Handoff: {}", source.title));

@@ -1994,6 +1994,11 @@ impl OrchestratorMcpService {
         self.ensure_thread_accessible(&thread_id)?;
         let root = self.resolve_workspace_root_for_mcp(&thread_id).ok();
         let target = self.resolve_pr_target_for_mcp(args, root.as_deref())?;
+        self.ensure_lead_remote_matches_project(
+            root.as_deref().unwrap_or(""),
+            &target.host,
+            &target.repository,
+        )?;
         let now = IsoDateTime::now();
         let already_linked = {
             let db = self
@@ -2051,7 +2056,15 @@ impl OrchestratorMcpService {
             }
         }
 
+        let root = self.resolve_workspace_root_for_mcp(&thread_id).ok();
         let now = IsoDateTime::now();
+        for target in &targets {
+            self.ensure_lead_remote_matches_project(
+                root.as_deref().unwrap_or(""),
+                &target.host,
+                &target.repository,
+            )?;
+        }
         let mut fresh: Vec<cgear_workspace::forge::ParsedPullRequestTarget> = Vec::new();
         let mut already: Vec<cgear_workspace::forge::ParsedPullRequestTarget> = Vec::new();
         {
@@ -2118,6 +2131,11 @@ impl OrchestratorMcpService {
         self.ensure_thread_accessible(&thread_id)?;
         let root = self.resolve_workspace_root_for_mcp(&thread_id).ok();
         let target = self.resolve_pr_target_for_mcp(args, root.as_deref())?;
+        self.ensure_lead_remote_matches_project(
+            root.as_deref().unwrap_or(""),
+            &target.host,
+            &target.repository,
+        )?;
         let was_linked = {
             let db = self
                 .orchestrator
@@ -2152,6 +2170,7 @@ impl OrchestratorMcpService {
         let raw_states = optional_str_array(args, &["states"])?
             .filter(|s| !s.is_empty())
             .ok_or_else(|| McpToolError::invalid("Argument `states` must be a non-empty array."))?;
+        let root = self.resolve_workspace_root_for_mcp(&thread_id).ok();
         let states = parse_pr_states_filter(&raw_states)?;
 
         let (unlinked_rows, remaining) = {
@@ -2160,6 +2179,44 @@ impl OrchestratorMcpService {
                 .db()
                 .lock()
                 .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+            let is_lead = ProjectionStore::get_topic_by_lead_thread_id(
+                db.connection(),
+                &self.scope.parent_thread_id,
+            )
+            .map_err(|e| McpToolError::internal(e.to_string()))?
+            .is_some();
+            if is_lead {
+                let existing =
+                    ProjectionStore::list_thread_pull_requests(db.connection(), &thread_id, None)
+                        .map_err(|e| McpToolError::internal(e.to_string()))?;
+                let inferred = root
+                    .as_deref()
+                    .and_then(|r| cgear_workspace::forge::detect_forge_remote(std::path::Path::new(r)));
+                for link in existing {
+                    let link_state = link.snapshot.as_ref().map(|s| s.state);
+                    let matches_state = states.iter().any(|st| {
+                        link_state == Some(*st)
+                            || (link_state.is_none() && *st == cgear_contracts::PullRequestState::Open)
+                    });
+                    if !matches_state {
+                        continue;
+                    }
+                    let Some(ref inf) = inferred else {
+                        return Err(McpToolError::invalid(
+                            "Bound project has no configured Git remote for pull request operations.",
+                        ));
+                    };
+                    let inf_repo = format!("{}/{}", inf.owner, inf.repo);
+                    if !inf.host.eq_ignore_ascii_case(&link.host)
+                        || !inf_repo.eq_ignore_ascii_case(&link.repository)
+                    {
+                        return Err(McpToolError::forbidden(format!(
+                            "Topic Lead may only access pull requests in the bound project repository ({}/{}), not {}/{}.",
+                            inf.host, inf_repo, link.host, link.repository
+                        )));
+                    }
+                }
+            }
             let unlinked = ProjectionStore::unlink_thread_pull_requests_by_states(
                 db.connection(),
                 &thread_id,
@@ -2557,7 +2614,27 @@ impl OrchestratorMcpService {
             .unwrap_or_else(|| self.scope.parent_thread_id.clone());
         self.ensure_thread_accessible(&thread_id)?;
         let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
-        let _repo = optional_str(args, &["repository", "repo"])?;
+        let repo_arg = optional_str(args, &["repository", "repo"])?;
+        if let Some(ref repo) = repo_arg {
+            let inferred_host =
+                cgear_workspace::forge::detect_forge_remote(std::path::Path::new(&root))
+                    .map(|r| r.host)
+                    .unwrap_or_else(|| "github.com".to_owned());
+            let (host, repository) =
+                if let Ok(parsed) = cgear_workspace::forge::parse_pull_request_url(repo) {
+                    (parsed.host, parsed.repository)
+                } else {
+                    (inferred_host, repo.trim().to_owned())
+                };
+            self.ensure_lead_remote_matches_project(&root, &host, &repository)?;
+        } else if let Some(inferred) =
+            cgear_workspace::forge::detect_forge_remote(std::path::Path::new(&root))
+        {
+            let inferred_repo = format!("{}/{}", inferred.owner, inferred.repo);
+            self.ensure_lead_remote_matches_project(&root, &inferred.host, &inferred_repo)?;
+        } else {
+            self.ensure_lead_remote_matches_project(&root, "", "")?;
+        }
         let root_for_call = root.clone();
         let result = tokio::task::spawn_blocking(move || {
             cgear_workspace::forge::rerun_ci_with_options(
@@ -2627,6 +2704,7 @@ impl OrchestratorMcpService {
             .map_err(|e| McpToolError::new("forge_error", e.to_string()))?
         };
 
+        self.ensure_lead_remote_matches_project(&root, &target.host, &target.repository)?;
         let outcome = self
             .pr_watcher
             .watch_pull_request(
@@ -2669,6 +2747,11 @@ impl OrchestratorMcpService {
         self.ensure_thread_accessible(&thread_id)?;
         let root = self.resolve_workspace_root_for_mcp(&thread_id).ok();
         let target = self.resolve_pr_target_for_mcp(args, root.as_deref())?;
+        self.ensure_lead_remote_matches_project(
+            root.as_deref().unwrap_or(""),
+            &target.host,
+            &target.repository,
+        )?;
         let outcome = self
             .pr_watcher
             .unwatch_pull_request(

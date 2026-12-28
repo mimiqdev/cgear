@@ -389,6 +389,7 @@ impl OrchestratorMcpService {
 
         let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
         let target = self.resolve_pr_number_target(args, &thread_id, &root).await?;
+        self.ensure_lead_remote_matches_project(&root, &target.host, &target.repository)?;
         let root_for_call = root.clone();
         let number = target.number;
         let updated_info = tokio::task::spawn_blocking(move || {
@@ -456,6 +457,7 @@ impl OrchestratorMcpService {
 
         let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
         let target = self.resolve_pr_number_target(args, &thread_id, &root).await?;
+        self.ensure_lead_remote_matches_project(&root, &target.host, &target.repository)?;
         let number = target.number;
         let outcome = tokio::task::spawn_blocking(move || {
             cgear_workspace::forge::respond_pull_request(root, number, &input)
@@ -499,6 +501,7 @@ impl OrchestratorMcpService {
 
         let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
         let target = self.resolve_pr_number_target(args, &thread_id, &root).await?;
+        self.ensure_lead_remote_matches_project(&root, &target.host, &target.repository)?;
         let root_for_call = root.clone();
         let number = target.number;
         tokio::task::spawn_blocking(move || {
@@ -538,6 +541,7 @@ impl OrchestratorMcpService {
 
         let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
         let target = self.resolve_pr_number_target(args, &thread_id, &root).await?;
+        self.ensure_lead_remote_matches_project(&root, &target.host, &target.repository)?;
         let root_for_call = root.clone();
         let number = target.number;
         let outcome = tokio::task::spawn_blocking(move || {

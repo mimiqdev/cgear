@@ -260,6 +260,84 @@ export function collectTopicThreadIdsByEnv(
 }
 
 /**
+ * Collects individually archived child/descendant thread IDs belonging to
+ * active (non-archived) Topics in each environment. Topic Lead threads and
+ * threads under archived Topics are excluded so they never duplicate the
+ * Topics section or archived Topics view.
+ */
+export function collectActiveTopicArchivedChildIdsByEnv(
+  topicsByEnv: ReadonlyMap<EnvironmentId, readonly TopicShell[]>,
+  threadsByEnv: ReadonlyMap<EnvironmentId, readonly ThreadShell[]>,
+): Map<EnvironmentId, ReadonlySet<ThreadId>> {
+  const result = new Map<EnvironmentId, ReadonlySet<ThreadId>>();
+  for (const [envId, topics] of topicsByEnv) {
+    if (topics.length === 0) continue;
+    const leadThreadIds = new Set<ThreadId>();
+    const activeTopicIds = new Set<string>();
+    const ownedByActive = new Set<ThreadId>();
+    const queue: ThreadId[] = [];
+    for (const topic of topics) {
+      leadThreadIds.add(topic.leadThreadId);
+      const isArchivedTopic = topic.status === "archived" || Boolean(topic.archivedAt);
+      if (!isArchivedTopic) {
+        activeTopicIds.add(topic.id);
+        if (!ownedByActive.has(topic.leadThreadId)) {
+          ownedByActive.add(topic.leadThreadId);
+          queue.push(topic.leadThreadId);
+        }
+      }
+    }
+    if (activeTopicIds.size === 0) continue;
+
+    const threads = threadsByEnv.get(envId) ?? [];
+    const byId = new Map<ThreadId, ThreadShell>();
+    const childrenByParent = new Map<ThreadId, ThreadId[]>();
+    for (const thread of threads) {
+      byId.set(thread.id, thread);
+      const parentId = thread.lineage.parentThreadId;
+      if (parentId !== null && parentId !== undefined) {
+        const list = childrenByParent.get(parentId);
+        if (list !== undefined) list.push(thread.id);
+        else childrenByParent.set(parentId, [thread.id]);
+      }
+      if (
+        thread.attachedTopicId !== undefined &&
+        activeTopicIds.has(thread.attachedTopicId) &&
+        !ownedByActive.has(thread.id)
+      ) {
+        ownedByActive.add(thread.id);
+        queue.push(thread.id);
+      }
+    }
+    let head = 0;
+    while (head < queue.length) {
+      const current = queue[head++]!;
+      const children = childrenByParent.get(current);
+      if (children === undefined) continue;
+      for (const childId of children) {
+        if (!ownedByActive.has(childId)) {
+          ownedByActive.add(childId);
+          queue.push(childId);
+        }
+      }
+    }
+
+    const archivedChildren = new Set<ThreadId>();
+    for (const id of ownedByActive) {
+      if (leadThreadIds.has(id)) continue;
+      const thread = byId.get(id);
+      if (thread !== undefined && isListedSidebarThread(thread) && thread.archivedAt !== null) {
+        archivedChildren.add(id);
+      }
+    }
+    if (archivedChildren.size > 0) {
+      result.set(envId, archivedChildren);
+    }
+  }
+  return result;
+}
+
+/**
  * Builds the flattened `ThreadTreeRow` list for a single Topic Lead and all
  * its descendant Workers/attached threads (supporting arbitrary nesting depth).
  * Aggregated running/approval state is always computed over all non-archived
