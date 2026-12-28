@@ -1,4 +1,4 @@
-import { computed, effect, Scroll, signal, Text, untracked, View } from "nsh";
+import { computed, effect, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
 import { Input } from "nsh/base";
 import {
   Alert,
@@ -37,9 +37,17 @@ import type {
   TopicShell,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
+import { UiIcon } from "./icons";
 import { describeError, dispatchChecked, environmentById } from "./logic";
 import { CompactSelect, UiErrorBanner } from "./primitives";
-import { buildTopicWorkerDag } from "./topicDagLogic";
+import {
+  buildTopicWorkerDag,
+  buildTopicWorkerWaveGroups,
+  displayWorkerRole,
+  mapWorkerStatus,
+  shouldShowStatusPill,
+  type TopicDagNode,
+} from "./topicDagLogic";
 import {
   allowedWorkerCeilingModes,
   formatLeadModeLabel,
@@ -723,6 +731,16 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     }
     return map;
   });
+  const topicAttentionByThread = computed<ReadonlyMap<ThreadId, number>>(() => {
+    const map = new Map<ThreadId, number>();
+    for (const entry of props.registry.getTopicPendingAttention(
+      props.environmentId,
+      liveTopic().id,
+    )) {
+      map.set(entry.item.threadId, (map.get(entry.item.threadId) ?? 0) + 1);
+    }
+    return map;
+  });
   const workerDag = computed(() =>
     buildTopicWorkerDag({
       topic: liveTopic(),
@@ -734,6 +752,78 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       projectTitlesByThread: multiRepoProjectTitleByThread(),
     }),
   );
+  const viewportWidth = computed(() => windowSize().width);
+  const showSecondaryMeta = computed(() => viewportWidth() >= 520);
+  const workerWaveGroups = computed(() =>
+    buildTopicWorkerWaveGroups(workerDag(), viewportWidth()),
+  );
+
+  const renderDagNode = (node: TopicDagNode) => {
+    const roleLabel = displayWorkerRole(node.role);
+    const showStatus = shouldShowStatusPill(node.status, node.needsYou);
+    const isLead = node.kind === "lead";
+    return (
+      <View
+        role="button"
+        focusable
+        testID={`topic-dag-node-${node.threadId}`}
+        onPress={() => {
+          if (isLead) {
+            props.onBackToChat?.();
+          } else {
+            props.onOpenWorkerThread?.(node.threadId);
+          }
+        }}
+        class="group min-w-0 w-full flex-row items-center gap-2 overflow-hidden rounded-md px-2 py-1.5 hover:bg-accent/50"
+        classList={{
+          "bg-destructive/10 hover:bg-destructive/15": node.needsYou,
+          "bg-accent/40": !node.needsYou && node.status === "running",
+        }}
+      >
+        <If when={!isLead}>
+          <View
+            class="size-2 shrink-0 rounded-full"
+            classList={{
+              "bg-destructive": node.needsYou || node.status === "failed",
+              "bg-primary": !node.needsYou && node.status === "running",
+              "bg-emerald-500/70": !node.needsYou && node.status === "completed",
+              "bg-muted-foreground/50": !node.needsYou && node.status === "idle",
+            }}
+          />
+        </If>
+        <Text
+          testID={`topic-dag-node-title-${node.threadId}`}
+          class="min-w-0 flex-1 truncate text-xs text-foreground"
+          classList={{
+            "font-semibold": isLead,
+            "font-medium": !isLead,
+          }}
+        >
+          {node.label}
+        </Text>
+        <View class="shrink-0 flex-row items-center gap-1.5">
+          <If when={showSecondaryMeta() && roleLabel !== null}>
+            <Text class="max-w-[96px] truncate text-[11px] text-muted-foreground">
+              {roleLabel ?? ""}
+            </Text>
+          </If>
+          <If when={showSecondaryMeta() && node.projectTitle !== undefined}>
+            <Text class="max-w-[96px] truncate text-[11px] text-muted-foreground/80">
+              {node.projectTitle ?? ""}
+            </Text>
+          </If>
+          <If when={showStatus}>
+            <View testID={`topic-dag-node-badge-${node.threadId}`} class="shrink-0">
+              <Badge
+                variant={node.needsYou || node.status === "failed" ? "destructive" : "default"}
+                label={node.needsYou ? `Needs You (${node.attentionCount})` : node.status}
+              />
+            </View>
+          </If>
+        </View>
+      </View>
+    );
+  };
 
   return (
     <Scroll class="flex-1 bg-background" testID="topic-overview-page">
@@ -782,17 +872,19 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
         </View>
 
         {/* Section 1: Workers (List | Graph DAG) */}
-        <Card>
-          <CardHeader class="flex-row items-center justify-between gap-2 pb-3">
+        <View
+          class="min-w-0 flex flex-col gap-3 border-b border-border/60 pb-5"
+          testID="topic-workers-section"
+        >
+          <View class="flex-row flex-wrap items-center justify-between gap-2">
             <View class="flex-row items-center gap-2">
-              <CardTitle title="Workers" />
-              <Badge variant="secondary" label={`${workers().length}`} />
-              <Badge
-                variant="outline"
-                label={`Epoch ${leadThreadShell()?.sessionEpoch ?? 1}`}
-              />
+              <Text class="text-sm font-semibold text-foreground">Workers</Text>
+              <Text class="text-xs tabular-nums text-muted-foreground">{`${workers().length}`}</Text>
+              <Text class="text-[11px] text-muted-foreground/70">
+                {`· Epoch ${leadThreadShell()?.sessionEpoch ?? 1}`}
+              </Text>
             </View>
-            <View class="flex-row items-center gap-2">
+            <View class="flex-row flex-wrap items-center gap-1.5">
               <View class="flex-row items-center rounded-md border border-border/70 bg-muted/40 p-0.5">
                 <Button
                   variant={workersViewMode() === "list" ? "secondary" : "ghost"}
@@ -821,119 +913,273 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
                 onPress={() => void handleRolloverSession()}
               />
               <If when={props.onBackToChat !== undefined}>
-                <Button variant="ghost" size="sm" label="Back to Lead Chat" onPress={props.onBackToChat} />
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  label="Back to Lead Chat"
+                  class="h-6 px-2 text-[11px]"
+                  onPress={props.onBackToChat}
+                />
               </If>
             </View>
-          </CardHeader>
-          <CardContent class="flex flex-col gap-2">
-            <If when={workersViewMode() === "list"}>
+          </View>
+
+          <If when={workersViewMode() === "list"}>
+            <View class="min-w-0 flex flex-col" testID="topic-workers-list">
               <If when={workers().length === 0}>
-                <Text class="text-xs text-muted-foreground">
+                <Text class="py-1 text-xs text-muted-foreground">
                   No delegated Workers yet. Ask the Lead Coordinator in Chat to delegate implementation or research tasks.
                 </Text>
               </If>
               <Each of={workers()} key={(task) => task.taskId}>
-                {(task) => (
-                  <View class="flex-row items-center justify-between rounded-md border border-border px-3 py-2">
-                    <View class="flex-1 min-w-0 flex-col gap-0.5 pr-2">
-                      <Text class="truncate text-xs font-medium text-foreground">
-                        {task().title || task().role || task().childThreadId}
-                      </Text>
-                      <Text class="text-[11px] text-muted-foreground">
-                        {`${task().role ?? "worker"} · ${task().status} · ${task().workState}`}
-                      </Text>
-                    </View>
-                    <View class="shrink-0 flex-row items-center gap-2">
-                      <If when={multiRepoProjectTitleByThread().get(task().childThreadId) !== undefined}>
-                        <Badge
-                          variant="outline"
-                          label={multiRepoProjectTitleByThread().get(task().childThreadId) ?? ""}
-                        />
+                {(task, idx) => {
+                  const status = computed(() => mapWorkerStatus(task().status));
+                  const attnCount = computed(() => {
+                    const explicit = topicAttentionByThread().get(task().childThreadId) ?? 0;
+                    if (explicit > 0) return explicit;
+                    return task().hasPendingApproval || task().hasPendingQuestion ? 1 : 0;
+                  });
+                  const needsYou = computed(() => attnCount() > 0);
+                  const roleLabel = computed(() => displayWorkerRole(task().role));
+                  const projectTitle = computed(() =>
+                    multiRepoProjectTitleByThread().get(task().childThreadId),
+                  );
+                  const showStatus = computed(() => shouldShowStatusPill(status(), needsYou()));
+                  return (
+                    <View class="min-w-0 flex-col">
+                      <If when={idx() > 0}>
+                        <View class="mx-2 h-px bg-border/40" />
                       </If>
-                      <Badge
-                        variant={task().status === "running" ? "default" : "secondary"}
-                        label={task().status}
-                      />
-                      <If when={props.onOpenWorkerThread !== undefined}>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          label="Inspect"
-                          onPress={() => props.onOpenWorkerThread?.(task().childThreadId)}
+                      <View
+                        testID={`topic-worker-row-${task().childThreadId}`}
+                        role="button"
+                        focusable
+                        onPress={() => props.onOpenWorkerThread?.(task().childThreadId)}
+                        class="group min-w-0 w-full flex-row items-center gap-2 overflow-hidden rounded-md px-2.5 py-2 hover:bg-accent/50"
+                        classList={{
+                          "bg-destructive/10 hover:bg-destructive/15": needsYou(),
+                          "bg-accent/40": !needsYou() && status() === "running",
+                        }}
+                      >
+                        <View
+                          class="size-2 shrink-0 rounded-full"
+                          classList={{
+                            "bg-destructive": needsYou() || status() === "failed",
+                            "bg-primary": !needsYou() && status() === "running",
+                            "bg-emerald-500/70": !needsYou() && status() === "completed",
+                          }}
                         />
-                      </If>
-                    </View>
-                  </View>
-                )}
-              </Each>
-            </If>
-
-            <If when={workersViewMode() === "dag"}>
-              <View testID="topic-workers-dag" class="flex flex-col gap-3">
-                <Each of={workerDag().layers} key={(_layer, idx) => `layer-${idx}`}>
-                  {(layer, layerIdx) => (
-                    <View class="flex flex-col gap-1.5">
-                      <Text class="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-                        {layerIdx() === 0 ? "Coordinator" : `Wave ${layerIdx()}`}
-                      </Text>
-                      <View class="flex-row flex-wrap gap-2">
-                        <Each of={layer()} key={(node) => node.id}>
-                          {(node) => (
-                            <View
-                              role="button"
-                              focusable
-                              testID={`topic-dag-node-${node().threadId}`}
-                              onPress={() => {
-                                if (node().kind === "lead") {
-                                  props.onBackToChat?.();
-                                } else {
-                                  props.onOpenWorkerThread?.(node().threadId);
-                                }
-                              }}
-                              class="min-w-[180px] max-w-[260px] flex-col gap-1 rounded-lg border px-3 py-2 hover:bg-accent/40"
-                              classList={{
-                                "border-destructive bg-destructive/10": node().needsYou,
-                                "border-border bg-card": !node().needsYou,
-                              }}
-                            >
-                              <View class="flex-row items-center justify-between gap-1.5">
-                                <Text class="truncate text-xs font-medium text-foreground">
-                                  {node().label}
-                                </Text>
-                                <Badge
-                                  variant={
-                                    node().needsYou
-                                      ? "destructive"
-                                      : node().status === "running"
-                                        ? "default"
-                                        : "secondary"
-                                  }
-                                  label={
-                                    node().needsYou
-                                      ? `Needs You (${node().attentionCount})`
-                                      : node().status
-                                  }
-                                />
-                              </View>
-                              <View class="flex-row items-center justify-between gap-1.5">
-                                <Text class="text-[11px] text-muted-foreground">
-                                  {node().role}
-                                </Text>
-                                <If when={node().projectTitle !== undefined}>
-                                  <Badge variant="outline" label={node().projectTitle ?? ""} />
-                                </If>
-                              </View>
-                            </View>
-                          )}
-                        </Each>
+                        <Text class="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
+                          {task().title || task().role || task().childThreadId}
+                        </Text>
+                        <View class="shrink-0 flex-row items-center gap-2">
+                          <If when={showSecondaryMeta() && roleLabel() !== null}>
+                            <Text class="max-w-[96px] truncate text-[11px] text-muted-foreground">
+                              {roleLabel() ?? ""}
+                            </Text>
+                          </If>
+                          <If when={showSecondaryMeta() && projectTitle() !== undefined}>
+                            <Text class="max-w-[96px] truncate text-[11px] text-muted-foreground/80">
+                              {projectTitle() ?? ""}
+                            </Text>
+                          </If>
+                          <If when={showStatus()}>
+                            <Badge
+                              variant={
+                                needsYou() || status() === "failed" ? "destructive" : "default"
+                              }
+                              label={needsYou() ? `Needs You (${attnCount()})` : status()}
+                            />
+                          </If>
+                          <UiIcon
+                            name="chevronRight"
+                            class="size-3 shrink-0 tint-muted-foreground/60"
+                          />
+                        </View>
                       </View>
                     </View>
-                  )}
-                </Each>
-              </View>
-            </If>
-          </CardContent>
-        </Card>
+                  );
+                }}
+              </Each>
+            </View>
+          </If>
+
+          <If when={workersViewMode() === "dag"}>
+            <View testID="topic-workers-dag" class="min-w-0 w-full flex flex-col overflow-hidden">
+              <If when={workerWaveGroups().lead !== null}>
+                {() => {
+                  const lead = () => workerWaveGroups().lead!;
+                  const hasWaves = () => workerWaveGroups().waves.length > 0;
+                  return (
+                    <View class="min-w-0 w-full flex-row items-stretch">
+                      <View class="relative w-[21px] shrink-0">
+                        <If when={hasWaves()}>
+                          <View
+                            class="absolute bottom-0 w-px bg-border"
+                            style={{ left: 10, top: 14 }}
+                            testID="topic-dag-connector-lead-spine"
+                          />
+                        </If>
+                        <View
+                          class="absolute size-[9px] rounded-full"
+                          style={{ left: 6, top: 9 }}
+                          classList={{
+                            "bg-destructive": lead().needsYou || lead().status === "failed",
+                            "bg-primary": !lead().needsYou && lead().status === "running",
+                            "bg-muted-foreground/50":
+                              !lead().needsYou &&
+                              lead().status !== "running" &&
+                              lead().status !== "failed",
+                          }}
+                        />
+                      </View>
+                      <View class="min-w-0 flex-1 pb-1">
+                        {renderDagNode(lead())}
+                      </View>
+                    </View>
+                  );
+                }}
+              </If>
+
+              <If when={workerWaveGroups().waves.length === 0}>
+                <Text class="pl-7 pt-1 text-xs text-muted-foreground">
+                  No delegated Workers yet. Ask the Lead Coordinator in Chat to delegate implementation or research tasks.
+                </Text>
+              </If>
+
+              <Each of={workerWaveGroups().waves} key={(wave) => `wave-${wave.index}`}>
+                {(wave, waveIdx) => {
+                  const isLast = () => waveIdx() === workerWaveGroups().waves.length - 1;
+                  return (
+                    <View
+                      class="min-w-0 w-full flex-row items-stretch"
+                      testID={`topic-dag-wave-${wave().index}`}
+                    >
+                      {/* Main continuous vertical spine + overlaid junction dot + horizontal elbow */}
+                      <View
+                        class="relative w-[21px] shrink-0"
+                        testID={`topic-dag-connector-junction-${wave().index}`}
+                      >
+                        <View
+                          class="absolute top-0 w-px bg-border"
+                          style={isLast() ? { left: 10, height: 14 } : { left: 10, bottom: 0 }}
+                          testID={`topic-dag-connector-spine-${wave().index}`}
+                        />
+                        <View
+                          class="absolute right-0 h-px bg-border"
+                          style={{ left: 10, top: 13 }}
+                          testID={`topic-dag-connector-elbow-${wave().index}`}
+                        />
+                        <View
+                          class="absolute size-[7px] rounded-full bg-border"
+                          style={{ left: 7, top: 10 }}
+                          testID={`topic-dag-connector-dot-${wave().index}`}
+                        />
+                      </View>
+
+                      {/* Sequential single worker */}
+                      <If when={wave().layout === "single"}>
+                        <View class="min-w-0 flex-1 pb-0.5">
+                          {renderDagNode(wave().nodes[0]!)}
+                        </View>
+                      </If>
+
+                      {/* Parallel fork (2-3 siblings on wide viewports): horizontal branch bar into columns */}
+                      <If when={wave().layout === "columns"}>
+                        <View
+                          class="min-w-0 flex-1 flex-row items-start pb-1"
+                          testID={`topic-dag-connector-fork-${wave().index}`}
+                        >
+                          <Each of={wave().nodes} key={(node) => node.id}>
+                            {(node, siblingIdx) => {
+                              const hasNext = () => siblingIdx() < wave().nodes.length - 1;
+                              return (
+                                <View class="min-w-0 flex-1 flex-col">
+                                  <View class="relative w-full" style={{ height: 24 }}>
+                                    <View
+                                      class="absolute left-0 h-px bg-border"
+                                      style={{ top: 13, width: 12 }}
+                                      testID={
+                                        siblingIdx() === 0
+                                          ? `topic-dag-connector-fork-bar-${wave().index}`
+                                          : undefined
+                                      }
+                                    />
+                                    <If when={hasNext()}>
+                                      <View
+                                        class="absolute right-0 h-px bg-border"
+                                        style={{ left: 12, top: 13 }}
+                                      />
+                                    </If>
+                                    <View
+                                      class="absolute bottom-0 w-px bg-border"
+                                      style={{ left: 11, top: 14 }}
+                                    />
+                                  </View>
+                                  <View
+                                    class="min-w-0 w-full"
+                                    classList={{ "pr-2": hasNext() }}
+                                  >
+                                    {renderDagNode(node())}
+                                  </View>
+                                </View>
+                              );
+                            }}
+                          </Each>
+                        </View>
+                      </If>
+
+                      {/* Parallel fork (narrow viewports or 4+ siblings): vertical sub-rail to preserve title width */}
+                      <If when={wave().layout === "rail"}>
+                        <View
+                          class="min-w-0 flex-1 flex-col pb-1"
+                          testID={`topic-dag-connector-fork-${wave().index}`}
+                        >
+                          <Each of={wave().nodes} key={(node) => node.id}>
+                            {(node, siblingIdx) => {
+                              const hasPrev = () => siblingIdx() > 0;
+                              const hasNext = () => siblingIdx() < wave().nodes.length - 1;
+                              return (
+                                <View class="min-w-0 w-full flex-row items-stretch">
+                                  <View class="relative w-3 shrink-0">
+                                    <If when={hasPrev() || hasNext()}>
+                                      <View
+                                        class="absolute w-px bg-border"
+                                        style={
+                                          !hasPrev()
+                                            ? { left: 0, top: 13, bottom: 0 }
+                                            : hasNext()
+                                              ? { left: 0, top: 0, bottom: 0 }
+                                              : { left: 0, top: 0, height: 14 }
+                                        }
+                                      />
+                                    </If>
+                                    <View
+                                      class="absolute left-0 right-0 h-px bg-border"
+                                      style={{ top: 13 }}
+                                      testID={
+                                        siblingIdx() === 0
+                                          ? `topic-dag-connector-rail-arm-${wave().index}`
+                                          : undefined
+                                      }
+                                    />
+                                  </View>
+                                  <View class="min-w-0 flex-1 pb-0.5 pl-0.5">
+                                    {renderDagNode(node())}
+                                  </View>
+                                </View>
+                              );
+                            }}
+                          </Each>
+                        </View>
+                      </If>
+                    </View>
+                  );
+                }}
+              </Each>
+            </View>
+          </If>
+        </View>
 
         {/* Section 2: Topic Brief & Memory */}
         <Card>
