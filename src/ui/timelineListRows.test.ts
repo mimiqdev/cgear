@@ -4,6 +4,7 @@ import {
   buildTimelineItemIndexMap,
   findTimelineRowIndexForItem,
   findTimelineRowIndexForKey,
+  firstItemIdOfRow,
   resolveVisibleTurnItemRange,
   verticalToViewPosition,
   type TimelineSegmentLocator,
@@ -25,6 +26,10 @@ const sampleSegments: TimelineSegmentLocator[] = [
   },
   { kind: "item", key: "a1", item: { id: id("a1") } },
 ];
+
+test("returns the first item id of each row kind", () => {
+  expect(sampleSegments.map(firstItemIdOfRow)).toEqual([id("u1"), id("r1"), id("d1"), id("a1")]);
+});
 
 test("finds timeline list row index by segment key", () => {
   expect(findTimelineRowIndexForKey(sampleSegments, "u1")).toBe(0);

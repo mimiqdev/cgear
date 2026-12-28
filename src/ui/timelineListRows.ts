@@ -44,6 +44,11 @@ export function findTimelineRowIndexForItem(
   return -1;
 }
 
+export function firstItemIdOfRow(segment: TimelineSegmentLocator): TurnItemId {
+  if (segment.kind === "item") return segment.item.id;
+  return segment.kind === "work_group" ? segment.items[0]!.id : segment.notifications[0]!.id;
+}
+
 export function verticalToViewPosition(vertical: "start" | "center" | "end"): number {
   switch (vertical) {
     case "start":
