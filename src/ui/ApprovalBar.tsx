@@ -41,14 +41,20 @@ import type {
   UserInputQuestion,
 } from "../contracts";
 import { CommandRejectedError, RpcHttpError, type ClientRegistry } from "../runtime";
-import { UiIcon } from "./icons";
+import { UiIcon, UiIconButton } from "./icons";
 import {
+  attentionNotice,
+  attentionViewKey,
   dispatchResummarize,
   formatAttentionKindLabel,
+  holdsBackThreadRequests,
+  nextAttentionItem,
   reconcileAttentionFocus,
   resummarizeAction,
   stepAttentionFocus,
+  type AttentionFocusState,
   type AttentionKey,
+  type AttentionView,
   type ScopedAttentionItem,
 } from "./needsYouLogic";
 import { SecretRequestCard } from "./SecretRequestCard";
@@ -460,8 +466,11 @@ function RequestErrorRow(props: RequestErrorRowProps) {
 export interface ApprovalBarProps {
   registry: ClientRegistry;
   threadId?: ThreadId | null;
-  anchoredAttentionKey?: Accessor<AttentionKey | null>;
+  attentionFocus?: Accessor<AttentionFocusState>;
+  attentionView?: Accessor<AttentionView | null>;
   onSelectAttentionItem?: (entry: ScopedAttentionItem) => void;
+  onReturnToLead?: () => void;
+  onDismissAttentionNotice?: () => void;
 }
 
 export function ApprovalBar(props: ApprovalBarProps) {
@@ -549,20 +558,40 @@ export function ApprovalBar(props: ApprovalBarProps) {
   const activeTopicCtx = computed(() =>
     props.threadId === undefined ? props.registry.getActiveTopicContext() : null,
   );
-  const topicAttentionItems = computed<ScopedAttentionItem[]>(() => {
-    const ctx = activeTopicCtx();
-    if (ctx === null) return [];
-    return props.registry.getTopicPendingAttention(ctx.environmentId, ctx.topic.id);
+  const topicAttentionView = computed(() =>
+    props.threadId === undefined ? (props.attentionView?.() ?? null) : null,
+  );
+  const topicAttentionState = computed(() => props.attentionFocus?.() ?? null);
+  const topicAttentionItems = computed<readonly ScopedAttentionItem[]>(
+    () => topicAttentionView()?.items ?? [],
+  );
+  const topicAttentionFocus = computed(() => {
+    const view = topicAttentionView();
+    const state = topicAttentionState();
+    const current = view !== null && state?.viewKey === attentionViewKey(view);
+    return reconcileAttentionFocus(
+      topicAttentionItems(),
+      current ? (state?.anchor?.key ?? null) : null,
+    );
   });
-  const topicAttentionFocus = computed(() =>
-    reconcileAttentionFocus(topicAttentionItems(), props.anchoredAttentionKey?.() ?? null),
-  );
-  const showTopicSwitcher = computed(
-    () =>
-      props.threadId === undefined &&
-      activeTopicCtx() !== null &&
-      topicAttentionItems().length > 0,
-  );
+  const showTopicSwitcher = computed(() => topicAttentionFocus().focused !== null);
+  const holdsBackRequests = computed(() => {
+    const state = topicAttentionState();
+    return state !== null && holdsBackThreadRequests(state, topicAttentionView());
+  });
+  const notice = computed(() => {
+    const state = topicAttentionState();
+    return state === null ? null : attentionNotice(state, topicAttentionView());
+  });
+  function openNextRequest(): void {
+    const next = nextAttentionItem(topicAttentionItems(), topicAttentionState()?.anchor ?? null);
+    if (next !== null) {
+      props.onSelectAttentionItem?.(next);
+    } else {
+      // Only the thread itself reports the successor so far: reveal its cards.
+      props.onDismissAttentionNotice?.();
+    }
+  }
   const resumingTopicFromBar = signal(false);
   async function handleResumeTopicFromBar(): Promise<void> {
     const ctx = activeTopicCtx();
@@ -603,10 +632,11 @@ export function ApprovalBar(props: ApprovalBarProps) {
   const hasAny = computed(
     () =>
       showTopicSwitcher() ||
-      currentEntries().length > 0 ||
+      notice() !== null ||
+      (!holdsBackRequests() && currentEntries().length > 0) ||
       childEntries().length > 0 ||
       unloadedChildTasks().length > 0 ||
-      pendingSecretRequests().length > 0,
+      (!holdsBackRequests() && pendingSecretRequests().length > 0),
   );
 
   // Subscribe to delegated child threads that report pending requests.
@@ -712,6 +742,7 @@ export function ApprovalBar(props: ApprovalBarProps) {
   const visibleCurrentEntries = computed<CardEntry[]>(() => {
     const anchored = anchoredSameThreadItem();
     const all = currentEntries();
+    if (holdsBackRequests()) return [];
     if (anchored === null) return all;
     if (anchored.requestKind === "secret_request") return [];
     // Never fall back to unrelated cards during the transient window between
@@ -721,6 +752,7 @@ export function ApprovalBar(props: ApprovalBarProps) {
   const visiblePendingSecretRequests = computed(() => {
     const anchored = anchoredSameThreadItem();
     const all = pendingSecretRequests();
+    if (holdsBackRequests()) return [];
     if (anchored === null) return all;
     if (anchored.requestKind !== "secret_request") return [];
     return all.filter((item) => item.requestId === anchored.requestId);
@@ -765,6 +797,15 @@ export function ApprovalBar(props: ApprovalBarProps) {
     if (candidates.length === 0) return null;
     const focused = tracker.focusedCardKey();
     if (focused !== null && candidates.includes(focused)) return focused;
+    // After the presented request vanishes, digits must not move to another card by themselves.
+    const anchorKey = topicAttentionState()?.anchor?.key;
+    if (
+      anchorKey !== undefined &&
+      !topicAttentionItems().some((item) => item.key === anchorKey) &&
+      topicAttentionView()?.resolvedHere.has(anchorKey) !== true
+    ) {
+      return null;
+    }
     return candidates[0] ?? null;
   });
 
@@ -850,7 +891,7 @@ export function ApprovalBar(props: ApprovalBarProps) {
                     onPress={() => {
                       const next = stepAttentionFocus(
                         topicAttentionItems(),
-                        props.anchoredAttentionKey?.() ?? topicAttentionFocus().focusedKey,
+                        topicAttentionFocus().focusedKey,
                         -1,
                       );
                       if (next.focused !== null) {
@@ -875,7 +916,7 @@ export function ApprovalBar(props: ApprovalBarProps) {
                     onPress={() => {
                       const next = stepAttentionFocus(
                         topicAttentionItems(),
-                        props.anchoredAttentionKey?.() ?? topicAttentionFocus().focusedKey,
+                        topicAttentionFocus().focusedKey,
                         1,
                       );
                       if (next.focused !== null) {
@@ -902,6 +943,45 @@ export function ApprovalBar(props: ApprovalBarProps) {
                         props.onSelectAttentionItem?.(focused);
                       }
                     }}
+                  />
+                </If>
+              </View>
+            </View>
+          </If>
+          <If when={notice() !== null}>
+            <View
+              testID="approval-attention-notice"
+              class="flex-row items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/40 px-2.5 py-1.5"
+            >
+              <Text class="flex-1 min-w-0 truncate text-xs text-muted-foreground">
+                {notice() === "all_handled" ? "All requests handled" : "Request handled"}
+              </Text>
+              <View class="shrink-0 flex-row items-center gap-1">
+                <If when={notice() === "next_request"}>
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    label="Next request"
+                    testID="approval-notice-next"
+                    class="h-6 px-2 text-[11px]"
+                    onPress={openNextRequest}
+                  />
+                </If>
+                <If when={notice() === "all_handled"}>
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    label="Return to Lead"
+                    testID="approval-notice-return-to-lead"
+                    class="h-6 px-2 text-[11px]"
+                    onPress={() => props.onReturnToLead?.()}
+                  />
+                  <UiIconButton
+                    icon="x"
+                    size="xs"
+                    accessibilityLabel="Dismiss handled requests notice"
+                    testID="approval-notice-dismiss"
+                    onPress={() => props.onDismissAttentionNotice?.()}
                   />
                 </If>
               </View>
@@ -1116,6 +1196,7 @@ function RequestCard(props: RequestCardProps) {
       updateAttemptState(props.tracker, targetKey, (current) => {
         current.awaitingSync = false;
       });
+      props.registry.forgetLocalResolution(targetEnvironmentId, targetThreadId, targetRequestId);
     }
   });
 

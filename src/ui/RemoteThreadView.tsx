@@ -1,7 +1,8 @@
 import { computed, effect, platform, signal, Text, View } from "nsh";
 import { Alert, AlertDescription, Button, Spinner } from "nsh-shadcn";
 
-import type { AttentionRequestKind, EnvironmentId, RuntimeRequest } from "../contracts";
+import type { EnvironmentId, RuntimeRequest } from "../contracts";
+import type { ScopedAttentionItem } from "./needsYouLogic";
 import type { ClientRegistry, RemoteThreadTarget } from "../runtime";
 import { peerThreadKey } from "../runtime/environmentStore";
 import type { LinkedConnectOutcome, LinkedPairingPrefill } from "../runtime/linkedEnvironmentConnect";
@@ -16,8 +17,7 @@ export interface RemoteThreadViewState {
   readonly viaName: string;
   readonly title: string;
   /** The request the user came to answer, kept so the connected thread opens on it. */
-  readonly requestId: string | null;
-  readonly requestKind: AttentionRequestKind | null;
+  readonly entry: ScopedAttentionItem;
 }
 
 export interface RemoteThreadViewProps {
@@ -64,9 +64,9 @@ export function RemoteThreadView(props: RemoteThreadViewProps) {
     (detail()?.pendingRequests ?? []).filter((request) => request.status === "pending"),
   );
   const requestHandled = computed(() => {
-    const id = props.state.requestId;
+    const id = props.state.entry.item.requestId;
     const current = detail();
-    if (id === null || current === null) return false;
+    if (current === null) return false;
     return !current.pendingRequests.some((request) => request.id === id && request.status === "pending");
   });
   const title = computed(() => detail()?.thread.title || props.state.title);
@@ -183,8 +183,8 @@ export function RemoteThreadView(props: RemoteThreadViewProps) {
               <View
                 class="gap-0.5 rounded-md border px-2.5 py-1.5"
                 classList={{
-                  "border-amber-500/40 bg-amber-500/8": request().id === props.state.requestId,
-                  "border-border": request().id !== props.state.requestId,
+                  "border-amber-500/40 bg-amber-500/8": request().id === props.state.entry.item.requestId,
+                  "border-border": request().id !== props.state.entry.item.requestId,
                 }}
                 testID={`remote-thread-request-${request().id}`}
               >

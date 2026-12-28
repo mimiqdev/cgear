@@ -5,25 +5,18 @@ import type {
   OrchestrationCommand,
   PeerLinkRecord,
   PendingAttentionItem,
+  ThreadDetail,
   ThreadId,
   ThreadShell,
   TopicId,
   TopicShell,
 } from "../contracts";
+import { attentionItemKey } from "../runtime/attentionResolution";
+import { extractPendingSecretRequests } from "./secretRequest";
 
-/**
- * Stable identity key for a pending attention item:
- * `(environmentId, threadId, requestKind, requestId)`.
- * Never uses array index so multi-device concurrent resolutions never shift focus onto the wrong card.
- */
+/** Never an array index, so concurrent resolutions cannot shift focus onto the wrong card. */
 export type AttentionKey = string;
-
-export function attentionItemKey(
-  environmentId: EnvironmentId,
-  item: Pick<PendingAttentionItem, "threadId" | "requestKind" | "requestId">,
-): AttentionKey {
-  return `${environmentId}\0${item.threadId}\0${item.requestKind}\0${item.requestId}`;
-}
+export { attentionItemKey };
 
 export interface ScopedAttentionItem {
   key: AttentionKey;
@@ -71,46 +64,24 @@ export interface AttentionFocusResolution {
   focused: ScopedAttentionItem | null;
   focusedIndex: number;
   focusedKey: AttentionKey | null;
-  /** True when the user was anchored on an item and the list just drained to empty. */
-  shouldReturnToLead: boolean;
+}
+
+const NO_FOCUS: AttentionFocusResolution = { focused: null, focusedIndex: -1, focusedKey: null };
+
+function focusAt(items: readonly ScopedAttentionItem[], index: number): AttentionFocusResolution {
+  const focused = items[index];
+  return focused === undefined ? NO_FOCUS : { focused, focusedIndex: index, focusedKey: focused.key };
 }
 
 /**
- * Reconciles the currently anchored attention key against the latest list of items.
- * - Preserves exact identity across concurrent insertions/resolutions by other devices.
- * - Falls back to index 0 only if the anchored item itself disappeared while others remain.
- * - Signals `shouldReturnToLead = true` when the list drains from non-empty (anchored) to empty.
+ * Locates the anchored request in the latest list. A null or vanished anchor resolves to
+ * nothing: another request is never substituted, so a click or keystroke cannot land on it.
  */
 export function reconcileAttentionFocus(
   items: readonly ScopedAttentionItem[],
   anchoredKey: AttentionKey | null,
 ): AttentionFocusResolution {
-  if (items.length === 0) {
-    return {
-      focused: null,
-      focusedIndex: -1,
-      focusedKey: null,
-      shouldReturnToLead: anchoredKey !== null,
-    };
-  }
-  if (anchoredKey !== null) {
-    const idx = items.findIndex((entry) => entry.key === anchoredKey);
-    if (idx !== -1) {
-      return {
-        focused: items[idx]!,
-        focusedIndex: idx,
-        focusedKey: anchoredKey,
-        shouldReturnToLead: false,
-      };
-    }
-  }
-  const first = items[0]!;
-  return {
-    focused: first,
-    focusedIndex: 0,
-    focusedKey: first.key,
-    shouldReturnToLead: false,
-  };
+  return focusAt(items, items.findIndex((entry) => entry.key === anchoredKey));
 }
 
 /**
@@ -121,25 +92,184 @@ export function stepAttentionFocus(
   anchoredKey: AttentionKey | null,
   delta: -1 | 1,
 ): AttentionFocusResolution {
-  if (items.length === 0) {
-    return {
-      focused: null,
-      focusedIndex: -1,
-      focusedKey: null,
-      shouldReturnToLead: false,
-    };
+  const current = Math.max(0, items.findIndex((entry) => entry.key === anchoredKey));
+  return focusAt(items, (current + delta + items.length) % items.length);
+}
+
+/** The request the Topic switcher presents. It outlives the item so a resolution stays visible. */
+export interface AttentionAnchor {
+  key: AttentionKey;
+  threadId: ThreadId;
+  requestId: string;
+  createdAt: string;
+}
+
+export interface AttentionFocusState {
+  /** The view the anchor belongs to; null until an explicit navigation is adopted by one. */
+  viewKey: string | null;
+  anchor: AttentionAnchor | null;
+  /** The list was seen live and empty after the anchor vanished, so later requests are new. */
+  drained: boolean;
+}
+
+export const IDLE_ATTENTION_FOCUS: AttentionFocusState = {
+  viewKey: null,
+  anchor: null,
+  drained: false,
+};
+
+/** The Topic thread on screen and the attention known for its Topic. */
+export interface AttentionView {
+  environmentId: EnvironmentId;
+  topicId: TopicId;
+  threadId: ThreadId;
+  isViewingWorker: boolean;
+  /** False while the environment is disconnected or unhydrated, when the list proves nothing. */
+  live: boolean;
+  items: readonly ScopedAttentionItem[];
+  /** Requests the viewed thread still reports as pending, which can run ahead of `items`. */
+  threadRequestIds: readonly string[];
+  /** Identities this client resolved and the server accepted. */
+  resolvedHere: ReadonlySet<AttentionKey>;
+}
+
+export function attentionViewKey(view: AttentionView): string {
+  return `${view.environmentId}\0${view.topicId}\0${view.threadId}`;
+}
+
+function anchorOf(entry: ScopedAttentionItem): AttentionAnchor {
+  const { threadId, requestId, createdAt } = entry.item;
+  return { key: entry.key, threadId, requestId, createdAt };
+}
+
+/** Explicit user navigation to a request. Pass the result through `followAttention`. */
+export function anchorAttention(entry: ScopedAttentionItem): AttentionFocusState {
+  return { viewKey: null, anchor: anchorOf(entry), drained: false };
+}
+
+function listed(view: AttentionView, anchor: AttentionAnchor): boolean {
+  return view.items.some((entry) => entry.key === anchor.key);
+}
+
+/** Ids of the approvals, questions and secrets a thread reports as pending. */
+export function pendingRequestIds(detail: ThreadDetail | null): string[] {
+  if (detail === null) return [];
+  return [
+    ...detail.pendingRequests
+      .filter((request) => request.status === "pending")
+      .map((request) => request.id),
+    ...extractPendingSecretRequests(detail.items).map((item) => item.requestId),
+  ];
+}
+
+function successorPending(view: AttentionView, anchor: AttentionAnchor): boolean {
+  return view.threadRequestIds.some((id) => id !== anchor.requestId);
+}
+
+/**
+ * Updates the anchor after the view or its attention changes. It never navigates. A vanished
+ * anchor stays in place, so another request cannot slide under the pointer, unless this client
+ * resolved it or the list has since been empty. Returns `state` itself when nothing changes.
+ */
+export function followAttention(
+  state: AttentionFocusState,
+  view: AttentionView | null,
+): AttentionFocusState {
+  if (view === null) {
+    return state.viewKey === null && state.anchor === null ? state : IDLE_ATTENTION_FOCUS;
   }
-  const currentIdx =
-    anchoredKey !== null ? items.findIndex((entry) => entry.key === anchoredKey) : -1;
-  const baseIdx = currentIdx === -1 ? 0 : currentIdx;
-  const nextIdx = (baseIdx + delta + items.length) % items.length;
-  const next = items[nextIdx]!;
-  return {
-    focused: next,
-    focusedIndex: nextIdx,
-    focusedKey: next.key,
-    shouldReturnToLead: false,
-  };
+  const viewKey = attentionViewKey(view);
+  const sameView = state.viewKey === viewKey;
+  let anchor = state.anchor;
+  let drained = sameView && state.drained;
+  // A new view keeps only an anchor on its own thread that is explicit or still pending.
+  if (
+    !sameView &&
+    anchor !== null &&
+    (anchor.threadId !== view.threadId || (state.viewKey !== null && !listed(view, anchor)))
+  ) {
+    anchor = null;
+  }
+  if (
+    view.live &&
+    view.items.length === 0 &&
+    anchor !== null &&
+    !successorPending(view, anchor)
+  ) {
+    // Only a Worker's own request still has something to report.
+    if (view.isViewingWorker && anchor.threadId === view.threadId) drained = true;
+    else anchor = null;
+  }
+  const own = view.items.find((entry) => entry.item.threadId === view.threadId);
+  if (anchor !== null && !listed(view, anchor)) {
+    let next: ScopedAttentionItem | null = null;
+    if (view.resolvedHere.has(anchor.key)) {
+      // In the Lead view the switcher may move on to another thread's request without navigating.
+      next = own ?? (view.isViewingWorker ? null : nextAttentionItem(view.items, anchor));
+    } else if (drained) {
+      next = own ?? null;
+    }
+    if (next !== null) anchor = anchorOf(next);
+  }
+  if (own !== undefined && anchor?.threadId !== view.threadId) {
+    anchor = anchorOf(own);
+  } else if (anchor === null && view.items[0] !== undefined) {
+    anchor = anchorOf(view.items[0]);
+  }
+  if (anchor === null || listed(view, anchor)) drained = false;
+  return sameView && anchor === state.anchor && drained === state.drained
+    ? state
+    : { viewKey, anchor, drained };
+}
+
+/** The anchor when its request has left the current view's list. */
+function vanishedAnchor(
+  state: AttentionFocusState,
+  view: AttentionView | null,
+): AttentionAnchor | null {
+  if (view === null || state.viewKey !== attentionViewKey(view)) return null;
+  const anchor = state.anchor;
+  return anchor === null || listed(view, anchor) ? null : anchor;
+}
+
+/**
+ * True when the viewed thread's own anchored request vanished without this client resolving
+ * it. The thread's other requests stay hidden until the user asks, so a successor never
+ * appears under an in-progress click or keystroke.
+ */
+export function holdsBackThreadRequests(
+  state: AttentionFocusState,
+  view: AttentionView | null,
+): boolean {
+  const anchor = vanishedAnchor(state, view);
+  return (
+    anchor !== null && anchor.threadId === view?.threadId && !view.resolvedHere.has(anchor.key)
+  );
+}
+
+export type AttentionNotice = "next_request" | "all_handled";
+
+export function attentionNotice(
+  state: AttentionFocusState,
+  view: AttentionView | null,
+): AttentionNotice | null {
+  const anchor = vanishedAnchor(state, view);
+  if (anchor === null || view === null || !view.live) return null;
+  const own = anchor.threadId === view.threadId;
+  const successor = successorPending(view, anchor);
+  // After a local resolution the thread's next card shows by itself once it is reported.
+  if (successor && view.resolvedHere.has(anchor.key)) return null;
+  if (view.items.length > 0 || (own && successor)) return "next_request";
+  return own && view.isViewingWorker ? "all_handled" : null;
+}
+
+/** The request "Next request" opens: the first one at or after the vanished anchor, else the oldest. */
+export function nextAttentionItem(
+  items: readonly ScopedAttentionItem[],
+  anchor: AttentionAnchor | null,
+): ScopedAttentionItem | null {
+  const after = items.find((entry) => anchor !== null && entry.item.createdAt >= anchor.createdAt);
+  return after ?? items[0] ?? null;
 }
 
 /**
