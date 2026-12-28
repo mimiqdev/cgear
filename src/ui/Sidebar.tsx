@@ -48,7 +48,11 @@ import {
   type AddProjectEntryMode,
 } from "./AddProjectDialog";
 import { NewTopicDialog } from "./NewTopicDialog";
-import { filterVisibleTopics, sortSidebarTopics } from "./topicUiLogic";
+import {
+  filterVisibleTopics,
+  resolveTopicProjectsIndicator,
+  sortSidebarTopics,
+} from "./topicUiLogic";
 import { CustomSnoozeDialog, type SnoozeDialogInitialView } from "./CustomSnoozeDialog";
 import {
   createNotificationSettings,
@@ -5495,11 +5499,25 @@ function ThreadRow(props: ThreadRowProps) {
                         <If when={meta().isStale}>
                           <Badge variant="outline" label="Stale" />
                         </If>
-                        <If when={(meta().topic.projects?.length ?? 0) > 0}>
-                          <Badge
-                            variant="outline"
-                            label={`${meta().topic.projects?.length ?? 0}p`}
-                          />
+                        <If when={resolveTopicProjectsIndicator(meta().topic.projects?.length ?? 0)}>
+                          {(indicator) => (
+                            <UiTooltip
+                              text={indicator().label}
+                              side="top"
+                              trigger={
+                                <View
+                                  testID={`sidebar-topic-projects-${meta().topic.id}`}
+                                  accessibilityLabel={indicator().label}
+                                  class="shrink-0 flex-row items-center gap-0.5"
+                                >
+                                  <UiIcon name="folder" class="size-3 shrink-0 tint-muted-foreground" />
+                                  <Text class="text-[10px] font-medium tabular-nums text-muted-foreground">
+                                    {indicator().count}
+                                  </Text>
+                                </View>
+                              }
+                            />
+                          )}
                         </If>
                       </>
                     )}
