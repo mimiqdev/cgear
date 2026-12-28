@@ -30,11 +30,11 @@ import { ApprovalBar } from "./ApprovalBar";
 import {
   serializeAssistantCitation,
   type AssistantCitation,
-  type AssistantCitationJumpRequest,
 } from "./assistantCitations";
 import { ChatComposer, type CitationInsertRequest } from "./ChatComposer";
 import { SubagentStatusBar } from "./SubagentStatusBar";
-import { Timeline } from "./Timeline";
+import { Timeline, type TimelineJumpTarget } from "./Timeline";
+import type { JumpRequest } from "./jumpRequest";
 import { UiIcon, type IconName } from "./icons";
 import {
   describeError,
@@ -609,6 +609,7 @@ function SubagentsListView(props: {
                       <If
                         when={
                           modelParts().length > 0 ||
+                          entry().presetLabel !== undefined ||
                           entry().branch !== undefined ||
                           wakeNote() !== null ||
                           deliveryNote() !== null
@@ -621,6 +622,14 @@ function SubagentsListView(props: {
                               testID={`subagent-row-model-${entry().id}`}
                             >
                               {modelParts().join(" · ")}
+                            </Text>
+                          </If>
+                          <If when={entry().presetLabel !== undefined}>
+                            <Text
+                              class="truncate text-[11px] text-muted-foreground/80"
+                              testID={`subagent-row-preset-${entry().id}`}
+                            >
+                              {entry().presetLabel ?? ""}
                             </Text>
                           </If>
                           <If when={entry().branch !== undefined}>
@@ -946,8 +955,8 @@ export function SideThreadPane(props: SideThreadPaneProps) {
   const sideCitationEditorOpen = signal(false);
   const sideCitationInsertRequest = signal<CitationInsertRequest | null>(null);
   const sideComposerSendNonce = signal(0);
-  const sideRequestedCitation = signal<AssistantCitationJumpRequest | null>(null);
-  let sideCitationActivation = 0;
+  const sideJumpRequest = signal<JumpRequest<TimelineJumpTarget> | null>(null);
+  let sideJumpNonce = 0;
   let sideCitationInsertNonce = 0;
   let lastSeededDraftKey = "";
   let lastSeededCitationKey = "";
@@ -1233,12 +1242,14 @@ export function SideThreadPane(props: SideThreadPaneProps) {
         onOpenFile={props.onOpenFile}
         citationEditorOpen={sideCitationEditorOpen()}
         onQuoteCitation={addSideCitation}
-        requestedCitation={sideRequestedCitation()}
-        onClearRequestedCitation={() => sideRequestedCitation.set(null)}
+        jumpRequest={sideJumpRequest()}
+        onJumpHandled={(nonce) => {
+          if (sideJumpRequest()?.nonce === nonce) sideJumpRequest.set(null);
+        }}
         onJumpToCitation={(citation) => {
           if (citation.threadId === subagentId()) {
-            sideCitationActivation += 1;
-            sideRequestedCitation.set({ citation, activation: sideCitationActivation });
+            sideJumpNonce += 1;
+            sideJumpRequest.set({ target: { kind: "citation", citation }, nonce: sideJumpNonce });
           }
         }}
       />
@@ -1254,8 +1265,8 @@ export function SideThreadPane(props: SideThreadPaneProps) {
         onCitationEditorOpenChange={(open) => sideCitationEditorOpen.set(open)}
         onJumpToCitation={(citation) => {
           if (citation.threadId === subagentId()) {
-            sideCitationActivation += 1;
-            sideRequestedCitation.set({ citation, activation: sideCitationActivation });
+            sideJumpNonce += 1;
+            sideJumpRequest.set({ target: { kind: "citation", citation }, nonce: sideJumpNonce });
           }
         }}
         sendRequestNonce={sideComposerSendNonce()}

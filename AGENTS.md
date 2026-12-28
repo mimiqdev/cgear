@@ -49,5 +49,6 @@ Choose the smallest relevant checks per change. For documentation, check the dif
 | Static HTML Web UI responses send `Cache-Control: no-cache` | `scripts/check-repo.mjs` (`web-html-no-cache`) |
 | `/api/rpc/dispatch` & `/api/peer/handoff/receive` raise Axum 2 MiB body limit | `scripts/check-repo.mjs` (`large-body-limit`) |
 | Organize & name tests by module/feature (never dev phases, waves, batches, slices, or ticket IDs) | `scripts/check-repo.mjs` (`no-phase-named-tests`) |
+| `ChangesTab`, `ChatComposer`, `Sidebar`, `FilesTab`, `SettingsDialog`, `Workspace` stay under per-file line ceilings; split a responsibility out instead of raising one (#160) | `scripts/check-repo.mjs` (`ui-component-size-ceiling`) |
 | `src/contracts.ts` wire parity & UI type safety | `nsh check && nsh test` |
 | Rust workspace correctness & zero warnings | `cargo test --offline --workspace -- --test-threads=1` |

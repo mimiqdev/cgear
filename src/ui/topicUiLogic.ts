@@ -1,4 +1,5 @@
 import type {
+  DelegationContextChange,
   EnvironmentId,
   LeadEnforcementLevel,
   ModelSelection,
@@ -16,8 +17,6 @@ import type {
 import type { RecentModelEntry, SavedEnvironment } from "../runtime/storage";
 import { encodeModelValue, RUNTIME_MODES, runtimeModeAllowed } from "./logic";
 import { isLoopbackHost } from "./peerLinkPairing";
-
-export type TopicViewMode = "chat" | "overview";
 
 export function narrowRuntimeModeToCeiling(
   mode: RuntimeMode,
@@ -533,6 +532,24 @@ export function sortTopicMemoryEntries(
     }
     return a.slug.localeCompare(b.slug);
   });
+}
+
+/** One line for a requirement change in a Worker's delegation context. */
+export function describeDelegationChange(change: DelegationContextChange): string {
+  const slug = change.slug ?? "";
+  const rev = (value: number | undefined) => (value === undefined ? "?" : String(value));
+  switch (change.kind) {
+    case "constraint_added":
+      return `Constraint ${slug} added (rev ${rev(change.toRevision)})`;
+    case "constraint_revised":
+      return `Constraint ${slug} revised (rev ${rev(change.fromRevision)} → ${rev(change.toRevision)})`;
+    case "constraint_withdrawn":
+      return `Constraint ${slug} withdrawn (was rev ${rev(change.fromRevision)})`;
+    case "correction_added":
+      return "New message to the Lead";
+    case "brief_revised":
+      return `Topic Brief revised (rev ${rev(change.fromRevision)} → ${rev(change.toRevision)})`;
+  }
 }
 
 export function isOptimisticLockConflict(message: string | null | undefined): boolean {

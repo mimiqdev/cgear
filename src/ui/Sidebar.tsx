@@ -38,6 +38,7 @@ import type {
   TopicShell,
 } from "../contracts";
 import type { ClientRegistry, ConnectionState, ThemePreference } from "../runtime";
+import type { WorkspacePage } from "../runtime/navigationHistory";
 import {
   loadCollapsedProjects,
   saveCollapsedProjects,
@@ -60,7 +61,9 @@ import {
   hasNotificationSound,
   type NotificationSettings,
   type NotificationCapabilities,
+  type NotificationTarget,
 } from "./threadNotifications";
+import type { AttentionKey, ScopedAttentionItem } from "./needsYouLogic";
 import {
   ThreadNotificationsControl,
   ThreadNotificationToasts,
@@ -203,8 +206,6 @@ import {
   type ThreadSnoozeRecord,
 } from "./sidebarSnooze";
 
-export type SidebarMainPage = "chat" | "needs-you" | "all-topics" | "pull-requests" | "issues";
-
 export interface SidebarVimController {
   moveCursor: (delta: number) => string | null;
   jumpTop: () => string | null;
@@ -225,9 +226,11 @@ export interface SidebarProps {
     parentThreadId: ThreadId;
     threadId: ThreadId;
   }) => void;
-  activePage?: Accessor<SidebarMainPage>;
-  onOpenPage?: (page: SidebarMainPage) => void;
+  activePage?: Accessor<WorkspacePage>;
+  onOpenPage?: (page: WorkspacePage) => void;
   onOpenTopicOverview?: (environmentId: EnvironmentId, topicId: TopicId) => void;
+  /** Opens a Needs You item in its Worker, as the Needs You page does. */
+  onOpenAttentionItem?: (entry: ScopedAttentionItem, anchorKey: AttentionKey) => void;
   openAddProjectSignal?: Accessor<number>;
   onCollapseSidebar?: () => void;
   onResetSidebarWidth?: () => void;
@@ -698,12 +701,31 @@ export function Sidebar(props: SidebarProps) {
   );
   const { capabilities: notificationCapabilities, preferences: notificationPrefs,
     permission: notificationPermission } = notifications;
+  const openNotificationTarget = (target: NotificationTarget) => {
+    if (target.attentionKey !== null) {
+      const entry = props.registry
+        .getAllPendingAttention()
+        .find((candidate) => candidate.key === target.attentionKey);
+      if (entry !== undefined && props.onOpenAttentionItem !== undefined) {
+        props.onOpenAttentionItem(entry, entry.key);
+        return;
+      }
+      // Resolved since the alert, or no Worker navigation here: show what still needs the user.
+      props.onOpenPage?.("needs-you");
+      return;
+    }
+    if (target.projectId === null) return;
+    props.registry.navigate({
+      page: "chat",
+      environmentId: target.environmentId,
+      projectId: target.projectId,
+      threadId: target.threadId,
+    });
+    props.onOpenPage?.("chat");
+  };
   const notificationCoordinator = createThreadNotificationCoordinator({
     capabilities: notificationCapabilities,
-    onOpenThread: (environmentId, projectId, threadId) => {
-      props.registry.selectEnvironmentProjectThread(environmentId, projectId, threadId);
-      props.onOpenPage?.("chat");
-    },
+    onOpen: openNotificationTarget,
   });
   cleanup(() => notificationCoordinator.dispose());
 
@@ -1130,6 +1152,12 @@ export function Sidebar(props: SidebarProps) {
         threads: entry.store.threads(),
         getThreadDetail: (threadId) => entry.store.getThreadDetail(threadId),
         isThreadUnread: (threadId) => entry.store.isThreadUnread(threadId),
+        shellHydrated: entry.store.shellHydrated(),
+        pendingAttention: entry.store.pendingAttention(),
+        topicTitle: (topicId) =>
+          topicId === undefined
+            ? null
+            : (entry.store.topics().find((topic) => topic.id === topicId)?.title ?? null),
       })),
       activeEnvironmentId,
       activeThreadId,
@@ -1316,7 +1344,7 @@ export function Sidebar(props: SidebarProps) {
         workspaceMode: "shared",
       });
       clearIncompatibleScope(environmentId, projectId);
-      props.registry.selectEnvironmentProjectThread(environmentId, projectId, threadId);
+      props.registry.navigate({ page: "chat", environmentId, projectId, threadId });
       props.onOpenPage?.("chat");
     } catch (error) {
       sidebarError.set(describeError(error));
@@ -1667,14 +1695,12 @@ export function Sidebar(props: SidebarProps) {
       delete nextWoke[entry.key];
       wokeByKey.set(nextWoke);
     }
-    if (entry.thread.unreadOverride === true) {
-      void props.registry.visitThread(entry.environmentId, entry.thread.id).catch(() => {});
-    }
-    props.registry.selectEnvironmentProjectThread(
-      entry.environmentId,
-      entry.projectId,
-      entry.thread.id,
-    );
+    props.registry.navigate({
+      page: "chat",
+      environmentId: entry.environmentId,
+      projectId: entry.projectId,
+      threadId: entry.thread.id,
+    });
     props.onOpenPage?.("chat");
   };
 
@@ -2299,11 +2325,12 @@ export function Sidebar(props: SidebarProps) {
       const entry = navigableThreadByKey().get(key);
       if (entry === undefined) return false;
       if (topicLeadThreadKeys().has(entry.key)) {
-        props.registry.selectEnvironmentProjectThread(
-          entry.environmentId,
-          entry.projectId,
-          entry.thread.id,
-        );
+        props.registry.navigate({
+          page: "chat",
+          environmentId: entry.environmentId,
+          projectId: entry.projectId,
+          threadId: entry.thread.id,
+        });
         props.onOpenPage?.("chat");
         return true;
       }
@@ -4148,11 +4175,7 @@ export function Sidebar(props: SidebarProps) {
         onOpen={(item) => {
           notificationCoordinator.dismissToast(item.id);
           notificationCapabilities.focusWindow();
-          props.registry.selectEnvironmentProjectThread(
-            item.environmentId,
-            item.projectId,
-            item.threadId,
-          );
+          openNotificationTarget(item);
         }}
         onDismiss={(toastId) => notificationCoordinator.dismissToast(toastId)}
       />
@@ -4415,7 +4438,7 @@ interface SidebarSelectionContext {
   readonly rangeMode: Accessor<boolean>;
   readonly selectionState: Accessor<ThreadSelectionState>;
   readonly bulkBusy: Accessor<boolean>;
-  readonly activePage?: Accessor<SidebarMainPage>;
+  readonly activePage?: Accessor<WorkspacePage>;
   readonly vimActive?: Accessor<boolean>;
   readonly vimCursorKey?: Accessor<string | null>;
   readonly onThreadPress: (
@@ -4954,7 +4977,7 @@ interface ThreadRowProps {
   collapsed?: Accessor<boolean>;
   onToggleCollapse?: () => void;
   onOpenTopicOverview?: (environmentId: EnvironmentId, topicId: TopicId) => void;
-  onOpenPage?: (page: SidebarMainPage) => void;
+  onOpenPage?: (page: WorkspacePage) => void;
   selection: SidebarSelectionContext;
   snooze: SidebarSnoozeContext;
   onOpenSideChat?: SidebarProps["onOpenSideChat"];
@@ -5050,7 +5073,8 @@ function ThreadRow(props: ThreadRowProps) {
   const unread = computed(() =>
     isThreadUnreadEffective(
       thread(),
-      props.registry.isThreadUnread(props.environmentId(), thread().id),
+      props.registry.activeEnvironmentId() === props.environmentId() &&
+        props.registry.activeThreadId() === thread().id,
     ),
   );
   const groupPreset = computed(() => {
@@ -5096,11 +5120,12 @@ function ThreadRow(props: ThreadRowProps) {
       props.onOpenTopicOverview(meta.environmentId, meta.topic.id);
       return;
     }
-    props.registry.selectEnvironmentProjectThread(
-      meta.environmentId,
-      meta.topic.scratchProjectId,
-      meta.topic.leadThreadId,
-    );
+    props.registry.navigate({
+      page: "chat",
+      environmentId: meta.environmentId,
+      projectId: meta.topic.scratchProjectId,
+      threadId: meta.topic.leadThreadId,
+    });
     props.onOpenPage?.("chat");
   };
 
@@ -5108,14 +5133,12 @@ function ThreadRow(props: ThreadRowProps) {
     const meta = topicLead();
     if (meta !== undefined) {
       props.selection.onRecordUserInput();
-      if (thread().unreadOverride === true) {
-        void props.registry.visitThread(meta.environmentId, thread().id).catch(() => {});
-      }
-      props.registry.selectEnvironmentProjectThread(
-        meta.environmentId,
-        meta.topic.scratchProjectId,
-        meta.topic.leadThreadId,
-      );
+      props.registry.navigate({
+        page: "chat",
+        environmentId: meta.environmentId,
+        projectId: meta.topic.scratchProjectId,
+        threadId: meta.topic.leadThreadId,
+      });
       props.onOpenPage?.("chat");
       return;
     }

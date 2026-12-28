@@ -8,6 +8,7 @@ import type {
 } from "../contracts";
 import {
   allowedWorkerCeilingModes,
+  describeDelegationChange,
   filterVisibleTopics,
   formatEnvironmentChoiceLabel,
   formatLeadModeLabel,
@@ -589,5 +590,19 @@ describe("resolveTopicProjectsIndicator", () => {
   test("shows the count and an explicit label for two or more", () => {
     expect(resolveTopicProjectsIndicator(2)).toEqual({ count: "2", label: "2 bound projects" });
     expect(resolveTopicProjectsIndicator(12)).toEqual({ count: "12", label: "12 bound projects" });
+  });
+});
+
+describe("describeDelegationChange", () => {
+  test("names the constraint and both revisions, and says a withdrawn rule no longer applies", () => {
+    expect(
+      describeDelegationChange({ kind: "constraint_revised", slug: "api-v2", fromRevision: 1, toRevision: 3 }),
+    ).toBe("Constraint api-v2 revised (rev 1 → 3)");
+    expect(describeDelegationChange({ kind: "constraint_withdrawn", slug: "api-v1", fromRevision: 2 })).toBe(
+      "Constraint api-v1 withdrawn (was rev 2)",
+    );
+    expect(describeDelegationChange({ kind: "correction_added", itemId: "item_1" })).toBe(
+      "New message to the Lead",
+    );
   });
 });

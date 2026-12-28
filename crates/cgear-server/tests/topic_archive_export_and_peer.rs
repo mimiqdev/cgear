@@ -243,6 +243,9 @@ async fn topic_archive_cascade_skips_running_workers_and_restores_only_cascaded_
                 target_project_id: Some(proj.clone()),
                 target_thread_id: None,
                 context_policy: None,
+                preset: None,
+                acceptance: None,
+                reviews_task_id: None,
             })
             .await
             .unwrap()
@@ -435,6 +438,7 @@ async fn topic_markdown_export_writes_deterministic_file_and_blocks_unbound_proj
             source_anchors: Vec::new(),
             event_date: None,
             review_after: None,
+            project_id: None,
             expected_revision: None,
         })
         .await

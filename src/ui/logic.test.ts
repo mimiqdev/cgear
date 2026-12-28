@@ -393,15 +393,21 @@ test("server-backed snooze, unread, side chat, limit recovery, and queued model 
     ).snoozed,
   ).toBe(1);
 
-  expect(isThreadUnreadEffective(thread({ id: "u1", title: "U", unreadOverride: true }), false)).toBe(
+  const visited = { lastActivityAt: "2026-01-01T00:05:00.000Z", lastVisitedAt: "2026-01-01T00:05:00.000Z" };
+  const unseen = { lastActivityAt: "2026-01-01T00:05:00.001Z", lastVisitedAt: "2026-01-01T00:05:00.000Z" };
+  expect(isThreadUnreadEffective(thread({ id: "u1", title: "U", unreadOverride: true }), true)).toBe(
     true,
   );
-  expect(isThreadUnreadEffective(thread({ id: "u2", title: "U", unreadOverride: false }), true)).toBe(
-    true,
-  );
-  expect(isThreadUnreadEffective(thread({ id: "u3", title: "U", unreadOverride: false }), false)).toBe(
-    false,
-  );
+  expect(isThreadUnreadEffective(thread({ id: "u2", title: "U", ...unseen }), false)).toBe(true);
+  expect(isThreadUnreadEffective(thread({ id: "u3", title: "U", ...unseen }), true)).toBe(false);
+  expect(isThreadUnreadEffective(thread({ id: "u4", title: "U", ...visited }), false)).toBe(false);
+  expect(
+    isThreadUnreadEffective(
+      thread({ id: "u5", title: "U", lastActivityAt: "2026-01-01T00:05:00.000Z" }),
+      false,
+    ),
+  ).toBe(true);
+  expect(isThreadUnreadEffective(thread({ id: "u6", title: "U" }), false)).toBe(false);
 
   expect(canForkAsSideChat(thread({ id: "f1", title: "Normal" }))).toBe(true);
   expect(canForkAsSideChat(thread({ id: "f2", title: "Side", sideChat: true }))).toBe(false);

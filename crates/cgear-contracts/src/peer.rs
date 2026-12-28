@@ -104,6 +104,34 @@ pub struct PeerLinkRecord {
     pub last_error: Option<String>,
 }
 
+/// Body a linking host sends to the linked host's `POST /api/peer/client-pairing`.
+/// `scopes` and `max_runtime_mode` are what the requesting person holds on the linking host;
+/// the grant never exceeds them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerClientPairingRequest {
+    pub scopes: Vec<crate::AuthScope>,
+    pub max_runtime_mode: RuntimeMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// One-time client pairing code minted by the linked host for a person viewing one of its
+/// threads through a peer link. `base_url` is the address the linking host uses for the link.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerClientPairingGrant {
+    pub environment_id: EnvironmentId,
+    pub code: String,
+    pub expires_at: IsoDateTime,
+    pub scopes: Vec<crate::AuthScope>,
+    pub max_runtime_mode: RuntimeMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LinkOrigin {

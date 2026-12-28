@@ -378,6 +378,7 @@ async fn get_host_resources_enforces_auth_and_returns_camel_case_payload() {
                     unsettled_at: None,
                     snoozed_until: None,
                     last_visited_at: None,
+                    last_activity_at: None,
                     unread_override: false,
                     tags: vec![],
                     group: None,

@@ -262,6 +262,7 @@ test("settings, MCP, scheduler, session, invite, and provider HTTP helpers targe
     autoTitleEnabled: true,
     keepAwakeWhileAgentsWork: true,
     continueThreadsAfterServerUpdate: true,
+    allowPeerClientPairing: true,
     automaticGitFetchInterval: 30_000,
     piBin: null,
     codexBin: "/usr/bin/codex",
@@ -1179,6 +1180,30 @@ test("workspace search and git ergonomics HTTP routes and navigation history", a
     let backSteps = 0;
     while (registry.goBack()) backSteps += 1;
     expect(backSteps).toBe(49);
+
+    // Pages, Topic views, and the Needs You filter share the same history.
+    registry.selectThread("t1");
+    registry.navigate({ page: "needs-you", needsYouTopic: { environmentId: "env-nav", topicId: "topic-1" } });
+    registry.navigate({ page: "chat", environmentId: "env-nav", projectId: "p1", threadId: "t2" });
+    expect(registry.goBack()).toBe(true);
+    expect(registry.activePage()).toBe("needs-you");
+    expect(registry.needsYouTopicFilter()?.topicId).toBe("topic-1");
+    expect(registry.activeThreadId()).toBe("t1");
+    expect(registry.goForward()).toBe(true);
+    expect(registry.activePage()).toBe("chat");
+    expect(registry.needsYouTopicFilter()).toBe(null);
+    expect(registry.activeThreadId()).toBe("t2");
+    registry.navigate({ topicView: "overview" });
+    registry.navigate({ threadId: "t3" });
+    expect(registry.activeTopicView()).toBe("chat");
+    expect(registry.goBack()).toBe(true);
+    expect(registry.activeThreadId()).toBe("t2");
+    expect(registry.activeTopicView()).toBe("overview");
+    registry.navigate({ page: "pull-requests" });
+    registry.navigate({ page: "chat", threadId: "t1" });
+    expect(registry.goBack()).toBe(true);
+    expect(registry.activePage()).toBe("pull-requests");
+    expect(registry.activeThreadId()).toBe("t2");
 
     // Registry ergonomics HTTP wrapper check.
     expect((await registry.browseFilesystem("env-nav")).path).toBe("/home/dev");

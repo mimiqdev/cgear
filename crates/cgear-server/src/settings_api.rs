@@ -10,7 +10,7 @@ use cgear_contracts::{
     AuthScope, AuthorizedSessionInfo, CreateInviteResponse, IsoDateTime, McpServerConfig,
     McpServerProbeResult, McpTransport, ModelSelection, ProjectId, ProviderInstanceDescriptor,
     ProviderInstanceId, RuntimeMode, ScheduledTaskRecord, ScheduledThreadStrategy, ServerSettings,
-    SessionId, ThreadId, UsageSummaryResponse, WorkspaceMode, narrow_runtime_mode,
+    SessionId, ThreadId, UsageSummaryResponse, WorkerPreset, WorkspaceMode, narrow_runtime_mode,
 };
 use cgear_core::effect_worker::ProviderRefreshError;
 use cgear_core::{ProjectionStore, SettingsStore};
@@ -20,7 +20,7 @@ use crate::auth::{
     DEFAULT_INVITE_TTL_SECS, MAX_INVITE_TTL_SECS, create_invite, default_scopes, require_scope,
     revoke_session, runtime_mode_from_str,
 };
-use crate::http_ws::{ApiError, ApiResult, AppState, authenticate_with_scope};
+use crate::http_ws::{ApiError, ApiResult, AppState, authenticate_request, authenticate_with_scope};
 use crate::provider_config;
 use crate::scheduler::{self, SchedulerError};
 
@@ -806,6 +806,155 @@ pub(crate) async fn delete_mcp_server(
     Ok(Json(json!({ "ok": true })))
 }
 
+// --- Worker presets ---
+
+const WORKER_PRESET_NAME_MAX_CHARS: usize = 60;
+const WORKER_PRESET_RESPONSIBILITY_MAX_CHARS: usize = 4000;
+
+/// Editable preset fields. PUT replaces all of them, so clearing a field means omitting it.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct WorkerPresetInput {
+    name: String,
+    #[serde(default)]
+    responsibility: String,
+    #[serde(default)]
+    model_selection: Option<ModelSelection>,
+    #[serde(default)]
+    runtime_ceiling: Option<RuntimeMode>,
+    #[serde(default)]
+    interaction_mode: Option<cgear_contracts::InteractionMode>,
+    #[serde(default)]
+    isolation: Option<WorkspaceMode>,
+    #[serde(default)]
+    blind: bool,
+}
+
+fn parse_worker_preset_input(
+    payload: Result<Json<Value>, JsonRejection>,
+    existing: &[WorkerPreset],
+    self_id: Option<&str>,
+) -> Result<WorkerPresetInput, ApiError> {
+    let Json(body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let mut input: WorkerPresetInput = serde_json::from_value(body)
+        .map_err(|err| ApiError::bad_request(format!("Invalid Worker preset: {err}")))?;
+    input.name = input.name.trim().to_owned();
+    input.responsibility = input.responsibility.trim().to_owned();
+    if input.name.is_empty() {
+        return Err(ApiError::bad_request("Preset name is required."));
+    }
+    if input.name.chars().count() > WORKER_PRESET_NAME_MAX_CHARS {
+        return Err(ApiError::bad_request(format!(
+            "Preset name must be at most {WORKER_PRESET_NAME_MAX_CHARS} characters."
+        )));
+    }
+    if input.responsibility.chars().count() > WORKER_PRESET_RESPONSIBILITY_MAX_CHARS {
+        return Err(ApiError::bad_request(format!(
+            "Responsibility must be at most {WORKER_PRESET_RESPONSIBILITY_MAX_CHARS} characters."
+        )));
+    }
+    if existing
+        .iter()
+        .any(|p| Some(p.id.as_str()) != self_id && p.name.eq_ignore_ascii_case(&input.name))
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "conflict",
+            format!("A Worker preset named `{}` already exists.", input.name),
+            false,
+        ));
+    }
+    Ok(input)
+}
+
+pub(crate) async fn get_worker_presets(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Vec<WorkerPreset>> {
+    authenticate_with_scope(&state, &headers, AuthScope::AccessRead)?;
+    let db = state.db();
+    let presets = SettingsStore::list_worker_presets(db.connection()).map_err(storage_err)?;
+    Ok(Json(presets))
+}
+
+pub(crate) async fn post_worker_preset(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> ApiResult<WorkerPreset> {
+    authenticate_with_scope(&state, &headers, AuthScope::AccessWrite)?;
+    let db = state.db();
+    let existing = SettingsStore::list_worker_presets(db.connection()).map_err(storage_err)?;
+    let input = parse_worker_preset_input(payload, &existing, None)?;
+    let now = IsoDateTime::now();
+    let preset = WorkerPreset {
+        id: format!("wp_{}", uuid::Uuid::new_v4()),
+        name: input.name,
+        responsibility: input.responsibility,
+        model_selection: input.model_selection,
+        runtime_ceiling: input.runtime_ceiling,
+        interaction_mode: input.interaction_mode,
+        isolation: input.isolation,
+        blind: input.blind,
+        revision: 1,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    SettingsStore::upsert_worker_preset(db.connection(), &preset).map_err(storage_err)?;
+    Ok(Json(preset))
+}
+
+pub(crate) async fn put_worker_preset(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> ApiResult<WorkerPreset> {
+    authenticate_with_scope(&state, &headers, AuthScope::AccessWrite)?;
+    let db = state.db();
+    let existing = SettingsStore::list_worker_presets(db.connection()).map_err(storage_err)?;
+    let current = existing
+        .iter()
+        .find(|p| p.id == id)
+        .cloned()
+        .ok_or_else(|| ApiError::not_found(format!("Worker preset {id} not found.")))?;
+    let input = parse_worker_preset_input(payload, &existing, Some(&id))?;
+    let next = WorkerPreset {
+        name: input.name,
+        responsibility: input.responsibility,
+        model_selection: input.model_selection,
+        runtime_ceiling: input.runtime_ceiling,
+        interaction_mode: input.interaction_mode,
+        isolation: input.isolation,
+        blind: input.blind,
+        ..current.clone()
+    };
+    if next == current {
+        return Ok(Json(current));
+    }
+    let next = WorkerPreset {
+        revision: current.revision.saturating_add(1),
+        updated_at: IsoDateTime::now(),
+        ..next
+    };
+    SettingsStore::upsert_worker_preset(db.connection(), &next).map_err(storage_err)?;
+    Ok(Json(next))
+}
+
+pub(crate) async fn delete_worker_preset(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    authenticate_with_scope(&state, &headers, AuthScope::AccessWrite)?;
+    let db = state.db();
+    let deleted = SettingsStore::delete_worker_preset(db.connection(), &id).map_err(storage_err)?;
+    if !deleted {
+        return Err(ApiError::not_found(format!("Worker preset {id} not found.")));
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
 // --- Scheduled tasks ---
 
 pub(crate) async fn get_scheduled_tasks(
@@ -1142,8 +1291,12 @@ pub(crate) async fn delete_session(
     headers: HeaderMap,
     Path(session_id): Path<String>,
 ) -> ApiResult<Value> {
-    authenticate_with_scope(&state, &headers, AuthScope::AccessWrite)?;
     let session_id = SessionId::new(session_id);
+    // Any session may end itself, so a peer link can be removed without access management.
+    let caller = authenticate_request(&state, &headers)?;
+    if caller.session_id != session_id {
+        require_scope(&caller, AuthScope::AccessWrite).map_err(ApiError::from_auth)?;
+    }
     let existed = {
         let db = state.db();
         revoke_session(&db, &session_id).map_err(ApiError::from_auth)?

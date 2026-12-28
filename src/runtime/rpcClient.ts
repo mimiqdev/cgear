@@ -71,6 +71,8 @@ import type {
   IsoDateTime,
   LinkPullRequestRequest,
   McpServerConfig,
+  WorkerPreset,
+  WorkerPresetInput,
   McpServerProbeResult,
   McpTransport,
   ModelSelection,
@@ -79,6 +81,7 @@ import type {
   PairingExchangeResponse,
   PairPeerLinkRequest,
   PeerLinkId,
+  PeerClientPairingGrant,
   PeerLinkRecord,
   PeerLinkRemoveResult,
   ProjectId,
@@ -2772,6 +2775,23 @@ export async function probePeerLink(
   return expectRecord<PeerLinkRecord>(payload, "peer link probe");
 }
 
+/** Asks the linking host for a one-time code that pairs this client with the linked host. */
+export async function requestPeerClientPairing(
+  baseUrl: string,
+  token: string,
+  linkId: PeerLinkId,
+): Promise<PeerClientPairingGrant> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, `/api/peer-links/${encodeURIComponent(linkId)}/client-pairing`),
+    postJsonInit(token, {}),
+  );
+  if (!isRecord(payload) || typeof payload.code !== "string" ||
+      typeof payload.environmentId !== "string" || typeof payload.baseUrl !== "string") {
+    throw new Error("Invalid client pairing response.");
+  }
+  return payload as unknown as PeerClientPairingGrant;
+}
+
 export async function revokePeerLink(
   baseUrl: string,
   token: string,
@@ -3125,6 +3145,54 @@ export async function deleteMcpServer(
     { method: "DELETE", headers: authGetHeaders(token) },
   );
   return expectOk(payload, "MCP server delete");
+}
+
+export async function fetchWorkerPresets(
+  baseUrl: string,
+  token: string,
+): Promise<WorkerPreset[]> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, "/api/worker-presets"),
+    getInit(token),
+  );
+  return expectArray<WorkerPreset>(payload, "Worker presets");
+}
+
+export async function createWorkerPreset(
+  baseUrl: string,
+  token: string,
+  body: WorkerPresetInput,
+): Promise<WorkerPreset> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, "/api/worker-presets"),
+    postJsonInit(token, body),
+  );
+  return expectRecord<WorkerPreset>(payload, "Worker preset create");
+}
+
+export async function updateWorkerPreset(
+  baseUrl: string,
+  token: string,
+  id: string,
+  body: WorkerPresetInput,
+): Promise<WorkerPreset> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, `/api/worker-presets/${encodeURIComponent(id)}`),
+    putJsonInit(token, body),
+  );
+  return expectRecord<WorkerPreset>(payload, "Worker preset update");
+}
+
+export async function deleteWorkerPreset(
+  baseUrl: string,
+  token: string,
+  id: string,
+): Promise<{ ok: boolean }> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, `/api/worker-presets/${encodeURIComponent(id)}`),
+    { method: "DELETE", headers: authGetHeaders(token) },
+  );
+  return expectOk(payload, "Worker preset delete");
 }
 
 export async function probeMcpServer(

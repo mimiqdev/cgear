@@ -4,6 +4,7 @@ import type { PendingAttentionItem, ThreadShell } from "../contracts";
 import {
   attentionItemKey,
   computeFourDimTopicStatus,
+  linkedAttentionTarget,
   filterAttentionByTopic,
   formatAttentionKindLabel,
   dispatchResummarize,
@@ -50,6 +51,22 @@ describe("needsYouLogic", () => {
     expect(remoteAttentionBlocker(item, { ...store, connectionState: () => "reconnecting" })?.includes("Reconnect")).toBe(true);
     expect(remoteAttentionBlocker(item, { ...store, threads: () => [] })?.includes("unavailable")).toBe(true);
     expect(remoteAttentionBlocker(item, store)).toBe(null);
+  });
+
+  test("a peer request opens read-only only through an active link to its host", () => {
+    const item = makeScoped("A", "worker", "command", "req", "topic");
+    const link = (id: string, peer: string, revokedAt?: string) => ({
+      id, peerEnvironmentId: peer, peerName: peer, peerBaseUrl: "http://b:1", maxRuntimeMode: "full-access" as const,
+      accessTokenHint: "x", createdAt: "2026-12-26T10:00:00Z", ...(revokedAt ? { revokedAt } : {}),
+    });
+    expect(linkedAttentionTarget(item, [link("l1", "B")])).toBe(null);
+    item.item.targetEnvironmentId = "B";
+    expect(linkedAttentionTarget(item, [link("l0", "C"), link("l1", "B", "2026-12-27T00:00:00Z")])).toBe(null);
+    expect(linkedAttentionTarget(item, [link("l1", "B", "2026-12-27T00:00:00Z"), link("l2", "B")])).toEqual({
+      viaEnvironmentId: "A",
+      link: link("l2", "B"),
+      remoteThreadId: "worker",
+    });
   });
 
   test("reconcileAttentionFocus anchors by stable identity across multi-device concurrent mutations", () => {

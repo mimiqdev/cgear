@@ -42,6 +42,7 @@ import type {
   RuntimeMode,
 } from "../contracts";
 import type { ClientRegistry, SavedEnvironment } from "../runtime";
+import type { LinkedPairingPrefill } from "../runtime/linkedEnvironmentConnect";
 import { UiIcon } from "./icons";
 import {
   RUNTIME_MODES,
@@ -111,12 +112,16 @@ export interface PairingDialogProps {
   registry: ClientRegistry;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** A known server to pair with, such as a linked host opened from a read-only thread. */
+  prefill?: LinkedPairingPrefill | null;
+  /** Called once the prefilled server is paired; the dialog then keeps the current selection. */
+  onPaired?: (environmentId: EnvironmentId) => void;
 }
 
 export function PairingDialog(props: PairingDialogProps) {
-  const host = signal("127.0.0.1");
-  const port = signal("7319");
-  const useTls = signal(false);
+  const host = signal(props.prefill?.host ?? "127.0.0.1");
+  const port = signal(String(props.prefill?.port ?? 7319));
+  const useTls = signal(props.prefill?.useTls ?? false);
   const code = signal("");
   const serverPublicKey = signal("");
   const deviceLabel = signal(`c-gear (${platform.os})`);
@@ -508,11 +513,15 @@ export function PairingDialog(props: PairingDialogProps) {
         deviceOs: platform.os,
         deviceType: platform.idiom,
         ...(trimmedServerPublicKey !== "" ? { serverPublicKey: trimmedServerPublicKey } : {}),
+        ...(props.prefill
+          ? { expectedEnvironmentId: props.prefill.environmentId, selectOnConnect: false }
+          : {}),
       });
       code.set("");
       serverPublicKey.set("");
       toast.success("Server paired and connected.");
       props.onOpenChange(false);
+      if (props.prefill) props.onPaired?.(props.prefill.environmentId);
     } catch (pairingError) {
       error.set(describePairingError(pairingError, host(), port(), useTls()));
     } finally {
@@ -531,8 +540,14 @@ export function PairingDialog(props: PairingDialogProps) {
       >
         <View class="relative p-5 pb-3">
           <DialogHeader class="pr-8">
-            <DialogTitle text="Pair a server" />
-            <DialogDescription text="Connect directly to cgear-server by IP address and one-time invite code. No cloud account or relay is used." />
+            <DialogTitle text={props.prefill ? `Pair with ${props.prefill.label}` : "Pair a server"} />
+            <DialogDescription
+              text={
+                props.prefill
+                  ? `Enter a one-time invite code from ${props.prefill.label}'s Settings → Environments & Sessions. Its address is filled in from the link.`
+                  : "Connect directly to cgear-server by IP address and one-time invite code. No cloud account or relay is used."
+              }
+            />
           </DialogHeader>
           <Button
             variant="ghost"

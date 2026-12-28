@@ -393,7 +393,7 @@ impl IntoResponse for ApiError {
 
 pub(crate) type ApiResult<T> = Result<Json<T>, ApiError>;
 
-fn authenticate_request(
+pub(crate) fn authenticate_request(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<AuthenticatedSession, ApiError> {
@@ -865,6 +865,20 @@ async fn post_rpc_dispatch(
         }),
         _ => None,
     };
+    if let OrchestrationCommand::DelegatedTaskRecordAcceptance {
+        actor, actor_thread_id, ..
+    } = &command
+        && (*actor != cgear_contracts::DelegatedAcceptor::User
+            || actor_thread_id.is_some()
+            || link_origin.is_some())
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Clients record acceptance only as the user of this environment; Leads use cgear_task_accept.",
+            false,
+        ));
+    }
     if matches!(command, OrchestrationCommand::SecretRequestRecord { .. }) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -2665,6 +2679,11 @@ fn build_inner_router(state: AppState) -> Router {
         )
         .route("/api/peer-links/{link_id}", delete(peer::delete_peer_link))
         .route(
+            "/api/peer-links/{link_id}/client-pairing",
+            post(peer::post_peer_link_client_pairing),
+        )
+        .route("/api/peer/client-pairing", post(peer::post_peer_client_pairing))
+        .route(
             "/api/threads/{thread_id}/handoff/preview",
             post(handoff::post_handoff_preview),
         )
@@ -2702,6 +2721,14 @@ fn build_inner_router(state: AppState) -> Router {
         .route(
             "/api/mcp-servers/{id}/probe",
             post(settings_api::post_probe_mcp_server),
+        )
+        .route(
+            "/api/worker-presets",
+            get(settings_api::get_worker_presets).post(settings_api::post_worker_preset),
+        )
+        .route(
+            "/api/worker-presets/{id}",
+            put(settings_api::put_worker_preset).delete(settings_api::delete_worker_preset),
         )
         .route(
             "/api/scheduled-tasks",

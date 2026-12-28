@@ -76,6 +76,8 @@ CREATE TABLE IF NOT EXISTS topics (
         CHECK (worker_runtime_ceiling IN ('approval-required', 'auto-accept-edits', 'auto', 'full-access')),
     -- 独立于 threads.queue_held：暂停期间用户仍可正常与 Lead 对话，仅暂停自动唤醒与新委派
     automation_paused INTEGER NOT NULL DEFAULT 0 CHECK (automation_paused IN (0, 1)),
+    -- 暂停原因：'manual' 人工暂停，'auto_turn_budget' 自动推进预算耗尽；未暂停时为 NULL
+    automation_pause_reason TEXT CHECK (automation_pause_reason IN ('manual', 'auto_turn_budget')),
     -- 每次人工触发后的连续自动推进预算（0 表示不限，默认 15；耗尽后自动置 automation_paused = 1）
     max_auto_turns_per_human_turn INTEGER NOT NULL DEFAULT 15 CHECK (max_auto_turns_per_human_turn >= 0),
     default_model_selection_json TEXT,
@@ -279,6 +281,16 @@ enforcement        : 'enforced' | 'advisory' | 'unsupported'
     * **区分 C-Gear 主动 compact 与 Provider 会话内原生自动压缩**：现网 [effect_worker.rs:1467](../crates/cgear-core/src/effect_worker.rs#L1467) 复用活跃会话时不调用 `open_session`，而 Pi 等引擎可在同一会话内完成原生自动压缩。PR-1B 须监听 Provider 的会话内压缩事件（或在无事件信号时于下一正式回合保守重注权威快照），并配独立验收用例验证压缩后不失忆。
   * 会话中途 Brief/Memory 发生更新时，首版在下一正式回合附带紧凑的当前权威快照（或明确 revision 提示引导按需读取），**不做脆弱的异步 Delta 确认状态机**，待后续按各 Provider 真实确认点演进。
 
+### 4.3 Worker 委派上下文（#123，2026-12-28）
+Worker 的可见提示仍是 Lead 写的 `task`（即 Lead 的执行计划）。服务端另外为每个 Topic 委派任务组装一份 `DelegationContextRecord`，存于 `delegated_task_contexts`（与 #125 的 `acceptance` 字段分离，本表不含验收条件）：
+* **用户原话**：沿委派运行的 `parent_run_id` 回溯到首个由人类发起的 Lead 运行，取其用户消息作为 `request`，并附上此后 Lead 线程中的人类消息作为 `correction`（按原文保存，排除唤醒通知与 `leadResummarize` 等服务端消息）。自动唤醒派发的任务因此保留原始请求。
+* **约束选择**：必选为 Topic 内全部活跃 `locked` 条目；普通 Worker 另附活跃的未锁定 `constraint` / `decision`，不含 `fact` / `open_question`。`topic_memory_entries.project_id` 为空表示整个 Topic，否则只发给该项目的 Worker；Lead 经 `cgear_topic_memory_upsert(projectId)` 设定，`projectId` 必须是已绑定项目。
+* **预算与溢出**：`locked` 条目永不截断，目标项目内合计超过 32 KB 时拒绝派发并列出各条目大小；请求原文 8 KB、每条更正 4 KB、合计 16 KB，未锁定条目 6 KB，Brief 4 KB，超出部分以截断标记或省略 ID 标明，可用 `cgear_task_context_get` 读取全文。
+* **注入**：`EffectWorker` 在任务运行开始前按当前记录重建并保存上下文，以 `<delegation_context untrusted_data="true">` 段落置于 `[Current request]` 之前。同一 Worker 线程中的非委派运行仅在新建原生会话时重发最近一次上下文。
+* **更正与过期**：上下文记录所用消息 ID 与条目修订号。Lead 收到新的人类消息、适用条目变化或 Brief 修订时，进行中任务的上下文标记 `stale` 并列出变化；运行中的 Worker 不被打断，由 Lead 决定 Steer 或取消。排队运行、重试、重启与 `targetThreadId` 续派均按当前记录重建，并在 `changes` 中列出相对上一版（续派时相对同线程上一任务）的变化，已撤回的约束不会复活。
+* **盲审**：`blind` Worker 只收到用户原话与适用的 `locked` 条目，无 Brief、未锁定记忆或其他 Worker 内容；`cgear_task_context_get` 对其开放，但只读取本线程任务的上下文。
+* **可见性**：`task_status` 返回 `delegationContext` 索引（来源、条目与修订号、过期变化）；Worker 时间线在委派提示上方显示只读的「Delegation context」折叠卡片与「Requirements changed」标记；Topic Memory 编辑器可选择适用项目并在列表中显示项目标签。
+
 ---
 
 ## 5. 编排、跨项目目标路由、暂停控制与 Session 轮换
@@ -292,6 +304,7 @@ enforcement        : 'enforced' | 'advisory' | 'unsupported'
 * **Worker 续派必有完整回报闭环（单活跃委派 + 按 `run_id` 归属）**：
   * Lead 需要让已有 Worker 线程继续修改并汇报结果时，不走创建普通 Run（`delegated_task_id = NULL`）的 `cgear_thread_send`，而是通过 `delegate_task(targetThreadId)` 创建一条**新的 `DelegatedTask`（复用原 `child_thread_id`）**，独立记录本次续派的 `delegation_grant`、结果、确认与完成唤醒；`cgear_thread_send` 仅用于不要求独立任务回报的运行中轻量 Steer（且 Steer 失败不静默退化为丢失回报的普通排队消息）。
   * **身份不变量**：首版**只允许对空闲 Worker 执行续派**（同一 `child_thread_id` 至多存在 **1 条非终态 `DelegatedTask`**）；关键的**审批响应与完成确认入口**按 `run_id → delegated_task_id` 精确绑定，不对全仓无关历史查询做过度重构。
+* **Worker 角色预设（#129 第一阶段，仅本机）**：预设存于 Lead 所在环境的 `worker_presets` 表，只能由用户通过 Settings → Worker Presets（`/api/worker-presets`，需 `access:write`）增删改和复制；Agent 只能经 `orchestrator_capabilities.workerPresets` 读取。`delegate_task(presetId)` 仅填充调用方未显式传入的 model/thinking、`interactionMode`、`isolation` 与 `role`，并以 `runtimeCeiling` 继续收窄 `runtimeMode`；`blind` 预设强制 `contextPolicy: 'blind'`。显式字段覆盖预设并记入 `preset.overrides`。预设模型缺失时报错，不静默换模型。`delegated_tasks.preset_json` 保存派发时的预设名、修订号、职责说明与覆盖项，EffectWorker 将职责说明作为 `## Worker role` 写入该 Worker 的开会话指令。预设不保存项目、Topic、任务或密钥，执行仓库仍由当前 Topic 解析。第一阶段拒绝 `presetId` 与 `targetThreadId` 或跨机目标同时使用；远端主机待 #128 的 Link 权限模型落地后再接入。
 * 非 `blind` Worker 默认附带简洁**证据合同**（改动清单 / 运行命令与真实输出 / 未验证项及原因 / 阻塞选项与后果）。
 
 ### 5.2 复用既有汇报机制、四维正交状态与统一 `Needs You`
@@ -303,7 +316,7 @@ enforcement        : 'enforced' | 'advisory' | 'unsupported'
   * **暂停与执行可同时存在**（例如「自动推进已暂停 · 2 个 Worker 运行中 · 1 项待处理」）；最后一个 Worker 完成后运行数归零，**绝不自动将 Topic 标为 `done`**。
 * **一键暂停 Topic 自动推进（`topics.automation_paused`）与连续自动推进预算**：
   * 使用独立字段（不复用会被中断、手动排队恢复和重启恢复改写的 `threads.queue_held`）——暂停期间**用户仍可正常与 Lead 对话**，正在跑的 Worker 正常完成并保留结果与 `Needs You` 项，但服务端统一阻止**已排队唤醒、自动唤醒、`/goal` 续跑、重启自动续跑及新的自动派发**；用户显式恢复后再按合并规则统一投递积压结果。
-  * **防无限烧额度**：`max_auto_turns_per_human_turn`（默认 15，0 为不限）限制单次人工触发后的连续自动推进回合数，耗尽时自动置 `automation_paused = 1` 并向 `Needs You` 发出提示等待人类确认继续。
+  * **防无限烧额度**：`max_auto_turns_per_human_turn`（默认 15，0 为不限）限制单次人工触发后的连续自动推进回合数，耗尽时自动置 `automation_paused = 1`、`automation_pause_reason = 'auto_turn_budget'`，并向 `Needs You` 发出提示等待人类确认继续。手动暂停记为 `'manual'`，恢复时清空；通知只对预算耗尽打断用户，手动暂停只保留在 Needs You（#126）。
 * **复用 `CompletionDelivery::Acknowledged` + 汇总中断兜底**（[orchestration.rs:621](../crates/cgear-contracts/src/orchestration.rs#L621)）：仅当 Lead 通过 `task_status` 或 `cgear_thread_read` **实际读取终态结果内容**时才标记 `Acknowledged`（列表查询不误消费）；`cgear_topic_thread_read` 历史补读只读不写，不触发 ACK。`Acknowledged` 只抑制重复唤醒，不代表结果已向用户汇报，汇报状态按下述结果身份记录判断。
   * **2026-12-27 更正（#121、#122）**：上一条原先写明 `cgear_topic_thread_read` 读取也会标记 `Acknowledged`（实际无此副作用，见 #122 的读取语义），并要求不引入单独 `ReportedState`、以“记录的回合异常结束”触发重新汇总入口，现均已更正。原投影按“同线程有更晚的成功回合”清除待办，无关对话也会让结果消失。现由 `delegated_result_reports` 按结果身份 `(taskId, childRunId)` 记录应汇报它的 Lead 回合，与服务商接收、结果读取分开：
     * 仅当该回合成功结束且确实收到结果时记为已汇报。尚未被服务商接收的中途 Steer 不算。
@@ -313,6 +326,7 @@ enforcement        : 'enforced' | 'advisory' | 'unsupported'
     * 迟到的自动 Steer 回退在入队事务内核对归属，只重发原回合仍欠的结果；已被重新汇总、汇报、读取或撤销的结果不再投递，全部失效时不产生回合。
     * 新回合不能复用已有的 `runId`（同一 `commandId` 重放仍返回原回执），避免无关对话接管旧回合应汇报的结果。
     * 跨机 Peer 委派（`remote_delegations`）不在本投影内。
+* **2026-12-28 结果验收（#125，第一部分）**：`Acknowledged` 与 `Completed` 只表示结果已投递和已读取，不表示已验收。可选的 `delegate_task.acceptance` 策略让验收成为独立状态（`pending | accepted | changes_requested | blocked`），证据按 Worker 运行的检查点核对并绑定其 `revision`；只有策略中的 `acceptor`（Lead、用户或盲审 Worker）能决定，Lead 不能覆盖评审。不带策略的委派保持原流程。Workers 列表为这些任务显示结果卡（结论、证据、未验证项、阻塞项，用户为验收方时提供 Accept / Request changes / Mark blocked）。有限返工链与无进展检测留待第二部分。细节见 [orchestration.md](t3/orchestration.md)。
 * **投递前持久化合并窗口（8 秒）**：
   * 在 `notification_mailbox` 投递给 Lead **之前**设置持久化 `deliver_after` 合并窗口（最大 **8 秒**），避免空闲 Lead 收到第 1 个结果就立刻开回合、或运行中 Lead 被逐条 Steer；若该批次所有并发子任务提前全部完成则立刻投递；人类 `Ask` / 密钥请求立即呈现不等待。
   * **统一预算函数（覆盖首次合并与撤回重组）**：`merge_waiting_completion` 与 [withdraw_waiting_completion](../crates/cgear-core/src/orchestrator.rs#L10614) 必须共用同一个预算格式化函数，严格执行**总字节上限 `24,000` bytes**（远低于现有 [orchestrator.rs:10685](../crates/cgear-core/src/orchestrator.rs#L10685) 的 96,000 字节拆分阈值），且**省略引用索引计入总预算**；单条按头尾截断，若连紧凑引用索引自身也超出总预算，则只输出可容纳的前 K 条 `threadId / taskId / status` 并附带分页尾注（`... 另有 M 项已完成任务，请调用 cgear_topic_get 或 task_status 分页查看`）。
@@ -338,8 +352,9 @@ enforcement        : 'enforced' | 'advisory' | 'unsupported'
 | `cgear_topic_get` | Lead / 非 blind Worker | 读取 Brief、关联项目、活跃子任务投影与 Memory 概览 |
 | `cgear_topic_memory_list` | Lead / 非 blind Worker | 分页/按 `kind`/`status` 列出 Memory 摘要与 `slug` |
 | `cgear_topic_memory_get` | Lead / 非 blind Worker | 按 `slug` 读取完整 Memory 与来源锚点 |
-| `cgear_topic_memory_upsert` | **仅 Lead** | 按 `slug` 写入/更新（强制 `expectedRevision`，禁止触碰 `locked=1`） |
+| `cgear_topic_memory_upsert` | **仅 Lead** | 按 `slug` 写入/更新（强制 `expectedRevision`，禁止触碰 `locked=1`；可选 `projectId` 限定适用项目） |
 | `cgear_topic_memory_supersede` | **仅 Lead** | 将非 `locked` 条目标记为 `superseded`（强制 `expectedRevision`） |
+| `cgear_task_context_get` | Topic Worker（含 blind） | 读取本线程任务的委派上下文：无参数返回索引与过期变化，`itemId` / `slug` / `brief` 按字节分页返回全文（见 §4.3） |
 | `cgear_topic_thread_read` | **仅 Lead** | `(threadId, itemId?, before?, after?, query?, cursor?, maxBytes?)`，有界分页、精准与相邻补读（见下） |
 | `cgear_git_status` | Lead（及普通线程） | 只读 Git 状态摘要（分支、HEAD、ahead/behind、有界 dirty/untracked 列表）；支持 `projectId` 或授权 Worker `threadId`，拒绝 `topic_scratch`、未绑定项目与 `blind` Worker |
 | `cgear_git_diff` | Lead（及普通线程） | 只读、字节有界 Git diff（支持 `statOnly`、`staged`、`baseRef`/`headRef`、`path`、`maxBytes`）；禁用外部 diff/textconv/pager，严格校验 ref/path 并拒绝 `topic_scratch`、未绑定项目与 `blind` Worker |

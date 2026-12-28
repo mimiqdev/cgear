@@ -518,6 +518,7 @@ fn thread_msg_seq(msg: &ThreadStreamMessage) -> u64 {
         | ThreadStreamMessage::TextDelta { seq, .. }
         | ThreadStreamMessage::RequestUpdated { seq, .. }
         | ThreadStreamMessage::DelegatedTaskUpdated { seq, .. }
+        | ThreadStreamMessage::DelegationContextUpdated { seq, .. }
         | ThreadStreamMessage::PreviewStateUpdated { seq, .. }
         | ThreadStreamMessage::Synchronized { seq } => *seq,
     }

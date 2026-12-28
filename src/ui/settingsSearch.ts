@@ -13,6 +13,7 @@ export type SettingsSection =
   | "providers"
   | "mcp"
   | "secrets"
+  | "workers"
   | "environments"
   | "scheduler"
   | "storage"
@@ -51,11 +52,13 @@ export type SettingsTargetId =
   | "mcp-configured"
   | "mcp-add"
   | "saved-secrets"
+  | "worker-presets"
   | "invite-generate"
   | "invite-label"
   | "invite-ttl"
   | "invite-max-mode"
   | "advertised-endpoints"
+  | "peer-client-pairing"
   | "authorized-sessions"
   | "scheduled-tasks"
   | "scheduled-task-new"
@@ -74,6 +77,7 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsSection, string>> 
   providers: "Providers",
   mcp: "MCP Servers",
   secrets: "Secrets",
+  workers: "Worker Presets",
   environments: "Environments & Sessions",
   scheduler: "Scheduled Tasks",
   storage: "Storage",
@@ -401,6 +405,17 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     terms: ["endpoints", "lan", "tailscale", "magicdns", "loopback", "direct ip", "url", "copy"],
   },
   {
+    id: "peer-client-pairing",
+    title: "Let Full-access links help clients connect",
+    description: "Allow a Full-access linked host to get a one-time pairing code for a person viewing this server's threads",
+    section: "environments",
+    targetId: "peer-client-pairing",
+    scope: "environment",
+    serverField: "allowPeerClientPairing",
+    requiresEnvironment: true,
+    terms: ["peer", "link", "linked", "pairing", "connect", "one-time", "code", "access", "remote"],
+  },
+  {
     id: "authorized-sessions",
     title: "Authorized sessions",
     description: "Inspect and revoke active device sessions on this environment",
@@ -409,6 +424,18 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     scope: "environment",
     requiresEnvironment: true,
     terms: ["sessions", "authorized", "devices", "revoke", "token", "access"],
+  },
+
+  // Worker Presets
+  {
+    id: "worker-presets",
+    title: "Worker presets",
+    description: "Reusable Worker roles the Topic Lead can pick when delegating",
+    section: "workers",
+    targetId: "worker-presets",
+    scope: "environment",
+    requiresEnvironment: true,
+    terms: ["worker", "preset", "role", "reviewer", "tester", "delegate", "subagent", "topic"],
   },
 
   // Scheduled Tasks

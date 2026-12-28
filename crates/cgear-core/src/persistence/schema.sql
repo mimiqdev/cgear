@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS threads (
     limit_recovery_json TEXT,
     snoozed_until TEXT,
     last_visited_at TEXT,
+    last_activity_at TEXT,
     unread_override INTEGER NOT NULL DEFAULT 0,
     tags_json TEXT NOT NULL DEFAULT '[]',
     group_json TEXT,
@@ -231,16 +232,43 @@ CREATE TABLE IF NOT EXISTS delegated_tasks (
     wake_policy TEXT NOT NULL DEFAULT 'on_complete',
     observed_by_parent_run_id TEXT,
     notification_disposed_at TEXT,
+    preset_json TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     completed_at TEXT
 );
+
+-- Server-assembled user intent and Topic constraints for one delegated Topic task
+-- (`DelegationContextRecord`). Rebuilt when the task's run starts; `stale` marks
+-- requirements that changed while the task was still active.
+CREATE TABLE IF NOT EXISTS delegated_task_contexts (
+    task_id TEXT PRIMARY KEY REFERENCES delegated_tasks(task_id) ON DELETE CASCADE,
+    child_thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    parent_thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    context_json TEXT NOT NULL CHECK (json_valid(context_json)),
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_delegated_task_contexts_child
+    ON delegated_task_contexts(child_thread_id);
+
+CREATE INDEX IF NOT EXISTS idx_delegated_task_contexts_parent
+    ON delegated_task_contexts(parent_thread_id);
 
 CREATE TABLE IF NOT EXISTS delegated_completion_delivery (
     task_id TEXT PRIMARY KEY REFERENCES delegated_tasks(task_id) ON DELETE CASCADE,
     delivery_json TEXT NOT NULL CHECK (json_valid(delivery_json)
         AND json_extract(delivery_json, '$.state') IN
             ('pending', 'claimed', 'delivered', 'acknowledged', 'disposed'))
+);
+
+-- Optional acceptance policy, verified evidence and decision for one delegated task,
+-- and the result a blind review task judges. Independent of work_state and delivery:
+-- reading or acknowledging a result never writes here.
+CREATE TABLE IF NOT EXISTS delegated_task_acceptance (
+    task_id TEXT PRIMARY KEY REFERENCES delegated_tasks(task_id) ON DELETE CASCADE,
+    acceptance_json TEXT CHECK (acceptance_json IS NULL OR json_valid(acceptance_json)),
+    review_target_json TEXT CHECK (review_target_json IS NULL OR json_valid(review_target_json))
 );
 
 -- Which Lead run owes the report for one delegated result, identified by
@@ -386,6 +414,7 @@ CREATE TABLE IF NOT EXISTS topics (
     worker_runtime_ceiling TEXT NOT NULL DEFAULT 'full-access'
         CHECK (worker_runtime_ceiling IN ('approval-required', 'auto-accept-edits', 'auto', 'full-access')),
     automation_paused INTEGER NOT NULL DEFAULT 0 CHECK (automation_paused IN (0, 1)),
+    automation_pause_reason TEXT CHECK (automation_pause_reason IN ('manual', 'auto_turn_budget')),
     max_auto_turns_per_human_turn INTEGER NOT NULL DEFAULT 15 CHECK (max_auto_turns_per_human_turn >= 0),
     default_model_selection_json TEXT,
     status TEXT NOT NULL DEFAULT 'active'
@@ -424,6 +453,7 @@ CREATE TABLE IF NOT EXISTS topic_memory_entries (
     source_anchors_json TEXT NOT NULL DEFAULT '[]',
     event_date TEXT,
     review_after TEXT,
+    project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE (topic_id, slug)
@@ -647,6 +677,14 @@ CREATE INDEX IF NOT EXISTS idx_remote_delegations_target
 CREATE TABLE IF NOT EXISTS server_settings (
     key TEXT PRIMARY KEY,
     value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS worker_presets (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    preset_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 
