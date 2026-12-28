@@ -178,6 +178,7 @@ fn seed_active_session(orch: &Orchestrator, thread_id: &ThreadId) -> SessionId {
                 interaction_mode: InteractionMode::Default,
                 model_selection: Some(test_model()),
                 cwd: None,
+                    lead_gating: None,
                 created_at: now.clone(),
                 updated_at: now,
                 closed_at: None,

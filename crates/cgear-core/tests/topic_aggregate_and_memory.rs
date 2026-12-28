@@ -708,6 +708,7 @@ async fn topic_unlink_blocks_active_worker_and_ten_thousand_turn_hot_path_is_bou
                     interaction_mode: InteractionMode::Default,
                     model_selection: Some(test_model()),
                     cwd: None,
+                    lead_gating: None,
                     created_at: now.clone(),
                     updated_at: now.clone(),
                     closed_at: Some(now.clone()),

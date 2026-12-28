@@ -134,6 +134,7 @@ impl Lead {
                         interaction_mode: InteractionMode::Default,
                         model_selection: Some(model()),
                         cwd: None,
+                    lead_gating: None,
                         created_at: now.clone(),
                         updated_at: now,
                         closed_at: None,

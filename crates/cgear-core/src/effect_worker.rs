@@ -1405,13 +1405,13 @@ impl ProviderSessionManager {
                     || existing.lead_gating != requested_lead_gating
                     || existing.cwd != requested_cwd
             });
-            let db_cwd_changed = !live_exists
-                && latest_db_session
-                    .as_ref()
-                    .is_some_and(|session| session.cwd != requested_cwd);
+            let db_cwd_or_gating_changed = !live_exists
+                && latest_db_session.as_ref().is_some_and(|session| {
+                    session.cwd != requested_cwd || session.lead_gating != requested_lead_gating
+                });
             let force_fresh = has_pending_compaction
                 || live_epoch_or_gating_changed
-                || db_cwd_changed
+                || db_cwd_or_gating_changed
                 || turn_context.as_ref().is_some_and(|ctx| ctx.fresh_context);
             let (transition, is_provider_switch, previous_provider_instance_id, resume_native_thread_id, target_driver) =
                 if let Some(existing) = map.get(thread_id) {
@@ -1746,6 +1746,7 @@ impl ProviderSessionManager {
                         interaction_mode,
                         model_selection: Some(requested_model_selection.clone()),
                         cwd: requested_cwd.clone(),
+                        lead_gating: requested_lead_gating,
                         created_at: now.clone(),
                         updated_at: now.clone(),
                         closed_at: None,
@@ -3342,11 +3343,10 @@ async fn execute_effect(
                 if let Some(context) = side_chat_context {
                     sections.push(context);
                 }
-                // When a Topic Lead opens a fresh session on a rolled-over session_epoch (> 1),
-                // inject structured handoff context (<identifiers> + bounded recent turns +
-                // omitted itemId pointers) instead of relying on raw digest alone.
+                // When a Topic Lead opens a fresh session (rollover, lead_mode toggle, cwd/provider
+                // change, or restart fallback), inject structured handoff context (<identifiers> +
+                // bounded recent turns + omitted itemId pointers) whenever prior turns exist.
                 let rollover_handoff = if assembled_lead_prompt.is_some()
-                    && thread.session_epoch > 1
                     && !acquisition.reused_existing
                     && !matches!(
                         acquisition.open_disposition,

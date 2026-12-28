@@ -1971,6 +1971,7 @@ async fn provider_session_persists_model_selection_and_cwd_for_resume() {
                     interaction_mode: InteractionMode::Default,
                     model_selection: Some(initial_model.clone()),
                     cwd: Some("/tmp/repo-a".to_owned()),
+                    lead_gating: None,
                     created_at: now.clone(),
                     updated_at: now.clone(),
                     closed_at: None,

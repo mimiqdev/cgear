@@ -361,6 +361,7 @@ CREATE TABLE IF NOT EXISTS provider_sessions (
     interaction_mode TEXT NOT NULL CHECK (interaction_mode IN ('default', 'plan')),
     model_selection_json TEXT,
     cwd TEXT,
+    lead_gating TEXT CHECK (lead_gating IS NULL OR lead_gating IN ('coordinator-read-only')),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     closed_at TEXT

@@ -132,6 +132,7 @@ pub struct ProviderSessionRecord {
     pub interaction_mode: InteractionMode,
     pub model_selection: Option<ModelSelection>,
     pub cwd: Option<String>,
+    pub lead_gating: Option<cgear_contracts::LeadGatingPolicy>,
     pub created_at: IsoDateTime,
     pub updated_at: IsoDateTime,
     pub closed_at: Option<IsoDateTime>,
@@ -2563,12 +2564,17 @@ impl ProjectionStore {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
+        let lead_gating = session
+            .lead_gating
+            .as_ref()
+            .map(enum_to_str)
+            .transpose()?;
         tx.execute(
             "INSERT INTO provider_sessions (
                 session_id, thread_id, session_epoch, provider_instance_id, driver, native_thread_id,
-                status, runtime_mode, interaction_mode, model_selection_json, cwd,
+                status, runtime_mode, interaction_mode, model_selection_json, cwd, lead_gating,
                 created_at, updated_at, closed_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(session_id) DO UPDATE SET
                 session_epoch = excluded.session_epoch,
                 native_thread_id = excluded.native_thread_id,
@@ -2577,6 +2583,7 @@ impl ProjectionStore {
                 interaction_mode = excluded.interaction_mode,
                 model_selection_json = COALESCE(excluded.model_selection_json, provider_sessions.model_selection_json),
                 cwd = COALESCE(excluded.cwd, provider_sessions.cwd),
+                lead_gating = excluded.lead_gating,
                 updated_at = excluded.updated_at,
                 closed_at = excluded.closed_at",
             params![
@@ -2591,6 +2598,7 @@ impl ProjectionStore {
                 interaction_mode,
                 model_selection_json,
                 session.cwd,
+                lead_gating,
                 session.created_at.as_str(),
                 session.updated_at.as_str(),
                 session.closed_at.as_ref().map(IsoDateTime::as_str),
@@ -2625,7 +2633,7 @@ impl ProjectionStore {
         conn.query_row(
             "SELECT session_id, thread_id, provider_instance_id, driver, native_thread_id,
                     status, runtime_mode, interaction_mode, model_selection_json, cwd,
-                    created_at, updated_at, closed_at, session_epoch
+                    created_at, updated_at, closed_at, session_epoch, lead_gating
              FROM provider_sessions
              WHERE thread_id = ?1 AND status IN ('starting', 'ready', 'running', 'waiting')
              ORDER BY updated_at DESC LIMIT 1",
@@ -2643,7 +2651,7 @@ impl ProjectionStore {
         conn.query_row(
             "SELECT ps.session_id, ps.thread_id, ps.provider_instance_id, ps.driver, ps.native_thread_id,
                     ps.status, ps.runtime_mode, ps.interaction_mode, ps.model_selection_json, ps.cwd,
-                    ps.created_at, ps.updated_at, ps.closed_at, ps.session_epoch
+                    ps.created_at, ps.updated_at, ps.closed_at, ps.session_epoch, ps.lead_gating
              FROM provider_sessions ps
              JOIN threads t ON t.id = ps.thread_id
              WHERE ps.thread_id = ?1 AND ps.session_epoch = t.session_epoch
@@ -4944,6 +4952,12 @@ fn map_provider_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Provide
         .map_err(|err| from_sql_err(err.into()))?;
     let cwd: Option<String> = row.get(9)?;
     let closed_at: Option<String> = row.get(12)?;
+    let lead_gating_raw: Option<String> = row.get(14)?;
+    let lead_gating: Option<cgear_contracts::LeadGatingPolicy> = lead_gating_raw
+        .as_deref()
+        .map(enum_from_str)
+        .transpose()
+        .map_err(from_sql_err)?;
     Ok(ProviderSessionRecord {
         session_id: SessionId::new(row.get::<_, String>(0)?),
         thread_id: ThreadId::new(row.get::<_, String>(1)?),
@@ -4956,6 +4970,7 @@ fn map_provider_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Provide
         interaction_mode,
         model_selection,
         cwd,
+        lead_gating,
         created_at: IsoDateTime::new(row.get::<_, String>(10)?),
         updated_at: IsoDateTime::new(row.get::<_, String>(11)?),
         closed_at: closed_at.map(IsoDateTime::new),

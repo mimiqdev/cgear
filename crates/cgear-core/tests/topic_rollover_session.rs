@@ -135,6 +135,7 @@ async fn topic_lead_rollover_rejects_while_busy_succeeds_with_running_worker_and
                     interaction_mode: InteractionMode::Default,
                     model_selection: Some(pi_model()),
                     cwd: None,
+                    lead_gating: None,
                     created_at: now.clone(),
                     updated_at: now,
                     closed_at: None,

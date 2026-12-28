@@ -1373,7 +1373,7 @@ async fn full_mode_lead_falls_back_to_scratch_cwd_when_no_projects_bound() {
     ));
     let registry = ProviderRegistry::new();
     registry.register(adapter.clone(), "Codex Full", true);
-    let worker = EffectWorker::start(orch.clone(), registry);
+    let worker = EffectWorker::start(orch.clone(), registry.clone());
 
     let topic_id = TopicId::generate();
     let lead_thread_id = ThreadId::generate();
@@ -1381,7 +1381,7 @@ async fn full_mode_lead_falls_back_to_scratch_cwd_when_no_projects_bound() {
     let rec = orch
         .dispatch(OrchestrationCommand::TopicCreate {
             command_id: CommandId::generate(),
-            topic_id,
+            topic_id: topic_id.clone(),
             slug: "full-no-projects".into(),
             title: "Full No Projects".into(),
             brief_md: "".into(),
@@ -1411,7 +1411,7 @@ async fn full_mode_lead_falls_back_to_scratch_cwd_when_no_projects_bound() {
     let run_id = RunId::generate();
     orch.dispatch(OrchestrationCommand::RunSendMessage {
         command_id: CommandId::generate(),
-        thread_id: lead_thread_id,
+        thread_id: lead_thread_id.clone(),
         run_id: run_id.clone(),
         text: "hello scratch full".into(),
         created_by: Actor::User,
@@ -1431,10 +1431,91 @@ async fn full_mode_lead_falls_back_to_scratch_cwd_when_no_projects_bound() {
     .await
     .unwrap();
     assert_eq!(wait_for_run_terminal(&orch, &run_id).await.status, RunStatus::Completed);
-    let opens = adapter.opens.lock().await;
-    assert_eq!(opens.len(), 1);
-    assert_eq!(opens[0].runtime_policy.lead_gating, None);
-    assert_eq!(opens[0].runtime_policy.cwd.as_deref(), Some(scratch_cwd.as_str()));
+    {
+        let opens = adapter.opens.lock().await;
+        assert_eq!(opens.len(), 1);
+        assert_eq!(opens[0].runtime_policy.lead_gating, None);
+        assert_eq!(opens[0].runtime_policy.cwd.as_deref(), Some(scratch_cwd.as_str()));
+    }
 
+    // Simulate full server restart: shut down worker, reopen SQLite DB + fresh Orchestrator
+    // + startup recovery, toggle Full -> ReadOnly (same scratch cwd!), then start a fresh
+    // EffectWorker and verify it opens a brand-new session (does NOT resume the persisted
+    // Full native thread) AND injects bounded recent-turn handoff on session_epoch=1.
     worker.shutdown().await;
+    drop(orch);
+
+    let db2 = Database::open(&dir.path().join("cgear.db")).expect("reopen db");
+    let orch2 = Orchestrator::new(db2, OrchestratorConfig::default());
+    orch2.set_topic_scratch_root(dir.path().join("topic-scratch"));
+    ProviderRuntimeRecoveryService::recover_on_startup(&orch2)
+        .await
+        .expect("startup recovery");
+
+    let rev = orch2.get_topic_shell(&topic_id).unwrap().unwrap().revision;
+    let rec = orch2
+        .dispatch(OrchestrationCommand::TopicUpdate {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            expected_revision: Some(rev),
+            title: None,
+            lead_mode: Some(TopicLeadMode::ReadOnly),
+            strict_enforcement: None,
+            worker_runtime_ceiling: None,
+            automation_paused: None,
+            max_auto_turns_per_human_turn: None,
+            default_model_selection: None,
+            clear_default_model: false,
+            status: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(rec.status, CommandReceiptStatus::Accepted);
+
+    let worker2 = EffectWorker::start(orch2.clone(), registry);
+    let run_id_2 = RunId::generate();
+    orch2
+        .dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: lead_thread_id,
+            run_id: run_id_2.clone(),
+            text: "continue after restart".into(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: Some(ModelSelection {
+                instance_id: ProviderInstanceId::new("codex-full"),
+                model: "default".into(),
+                options: vec![],
+            }),
+            queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
+            attachments: vec![],
+            output_schema: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(wait_for_run_terminal(&orch2, &run_id_2).await.status, RunStatus::Completed);
+    {
+        let opens = adapter.opens.lock().await;
+        assert_eq!(opens.len(), 2, "must open fresh session after restart + mode toggle even with identical scratch cwd");
+        assert_eq!(opens[1].native_thread_id, None, "must NOT resume old Full native thread after restart");
+        assert_eq!(
+            opens[1].runtime_policy.lead_gating,
+            Some(LeadGatingPolicy::CoordinatorReadOnly)
+        );
+        assert_eq!(opens[1].runtime_policy.cwd.as_deref(), Some(scratch_cwd.as_str()));
+    }
+    {
+        let turns = adapter.turns.lock().await;
+        assert_eq!(turns.len(), 2);
+        assert!(
+            turns[1].message.text.contains("hello scratch full"),
+            "fresh session after mode switch on session_epoch=1 should carry bounded handoff context; got:\n{}",
+            turns[1].message.text
+        );
+    }
+
+    worker2.shutdown().await;
 }
