@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS threads (
     limit_recovery_json TEXT,
     snoozed_until TEXT,
     last_visited_at TEXT,
+    last_activity_at TEXT,
     unread_override INTEGER NOT NULL DEFAULT 0,
     tags_json TEXT NOT NULL DEFAULT '[]',
     group_json TEXT,

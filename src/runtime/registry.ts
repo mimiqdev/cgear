@@ -131,7 +131,11 @@ import type {
   UsageSummaryResponse,
   WorkspaceMode,
 } from "../contracts";
-import { EnvironmentStore } from "./environmentStore";
+import {
+  EnvironmentStore,
+  hasUnseenThreadActivity,
+  isThreadUnreadEffective,
+} from "./environmentStore";
 import {
   applyWorkspaceLocationChange,
   DEFAULT_WORKSPACE_VIEW,
@@ -365,6 +369,9 @@ import {
   type ConnectionWakeupReason,
   type SupervisorSubscriptionSnapshot,
 } from "./supervisor";
+
+/** How long new activity in the open thread waits before one shared visit report. */
+const ACTIVE_THREAD_VISIT_DELAY_MS = 1_000;
 
 type WithoutCommandId<T> = T extends { commandId: CommandId } ? Omit<T, "commandId"> : never;
 
@@ -611,6 +618,8 @@ export class ClientRegistry {
   readonly draftRevision: Signal<number> = signal<number>(0);
 
   private readonly connections = new Map<EnvironmentId, EnvironmentConnection>();
+  /** Open threads with a visit report scheduled or in flight, keyed by environment and thread. */
+  private readonly pendingThreadVisits = new Set<string>();
   private readonly connectionsRevision = signal<number>(0);
   private readonly environmentLocks = new Map<EnvironmentId, Promise<unknown>>();
   private pairAttemptSeq = 0;
@@ -820,6 +829,8 @@ export class ClientRegistry {
     initialSubscriptions?: SupervisorSubscriptionSnapshot,
   ): EnvironmentConnection {
     const store = existingStore ?? new EnvironmentStore(saved.environmentId);
+    store.onActiveThreadActivity = (threadId) =>
+      this.scheduleActiveThreadVisit(saved.environmentId, threadId);
     const target = targetOf(saved);
     if (target.serverPublicKey !== undefined) {
       registerServerPublicKey(buildHttpBaseUrl(target), target.serverPublicKey);
@@ -1519,9 +1530,11 @@ export class ClientRegistry {
       }
       if (nextConnection !== undefined) {
         nextConnection.store.setActiveThread(threadId);
-        if (threadId !== null) nextConnection.store.markThreadRead(threadId);
       }
     });
+    if (environmentId !== null && threadId !== null) {
+      this.visitThreadIfUnread(environmentId, threadId);
+    }
 
     this.setLastSelection({ environmentId, projectId, threadId });
   }
@@ -4188,6 +4201,45 @@ export class ClientRegistry {
       type: "threadVisit",
       threadId,
     });
+  }
+
+  /** Report a visit when opening a thread that is unread on the server. */
+  private visitThreadIfUnread(environmentId: EnvironmentId, threadId: ThreadId): void {
+    const thread = this.connections
+      .get(environmentId)
+      ?.store.threads()
+      .find((entry) => entry.id === threadId);
+    if (thread === undefined || !isThreadUnreadEffective(thread, false)) return;
+    void this.visitThread(environmentId, threadId).catch(() => {});
+  }
+
+  /**
+   * Report a visit for new activity in the open thread. Streaming output can
+   * update the shell many times a second, so updates within the delay share one
+   * report, and the report is skipped if the thread was left or already visited.
+   */
+  private scheduleActiveThreadVisit(environmentId: EnvironmentId, threadId: ThreadId): void {
+    const key = `${environmentId}\u0000${threadId}`;
+    if (this.pendingThreadVisits.has(key)) return;
+    this.pendingThreadVisits.add(key);
+    setTimeout(() => {
+      const store = this.connections.get(environmentId)?.store;
+      const thread = store?.threads().find((entry) => entry.id === threadId);
+      if (
+        store === undefined ||
+        thread === undefined ||
+        this.activeEnvironmentId() !== environmentId ||
+        store.activeThreadId() !== threadId ||
+        thread.unreadOverride === true ||
+        !hasUnseenThreadActivity(thread)
+      ) {
+        this.pendingThreadVisits.delete(key);
+        return;
+      }
+      void this.visitThread(environmentId, threadId)
+        .catch(() => {})
+        .finally(() => this.pendingThreadVisits.delete(key));
+    }, ACTIVE_THREAD_VISIT_DELAY_MS);
   }
 
   async markThreadUnread(

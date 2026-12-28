@@ -330,77 +330,73 @@ test("terminal output accumulates into buffers and records exit codes", () => {
   expect(store.getTerminalBuffer("term-2")?.output).toBe("other");
 });
 
-test("background thread activity marks unread and selection clears it", async () => {
+test("unread follows server activity and visits, except for the open thread", async () => {
   const store = new EnvironmentStore("env-1");
-  const active = { ...makeThread("t1"), status: "running" as const, itemCount: 1 };
-  const running = { ...makeThread("t2"), status: "running" as const, itemCount: 1 };
-  const waiting = { ...makeThread("t3"), status: "waiting_approval" as const, itemCount: 2 };
-  const waiting2 = { ...makeThread("t4"), status: "waiting_approval" as const, itemCount: 2 };
-  const idle = { ...makeThread("t5"), status: "idle" as const, itemCount: 1 };
-  store.applyShellMessage({
-    type: "snapshot",
-    seq: 1,
-    projects: [project],
-    threads: [active, running, waiting, waiting2, idle],
-  });
-  store.setActiveThread("t1");
+  const reported: string[] = [];
+  store.onActiveThreadActivity = (threadId) => reported.push(threadId);
+  const at = (minute: number) => `2026-01-01T00:${String(minute).padStart(2, "0")}:00.000Z`;
+  const open = { ...makeThread("t1"), lastActivityAt: at(1) };
+  const unseen = { ...makeThread("t2"), lastActivityAt: at(5), lastVisitedAt: at(4) };
+  const seen = { ...makeThread("t3"), lastActivityAt: at(5), lastVisitedAt: at(5) };
+  const quiet = { ...makeThread("t4"), lastVisitedAt: at(5) };
+  const marked = { ...seen, id: "t5", unreadOverride: true };
+  const threads = [open, unseen, seen, quiet, marked];
+  store.applyShellMessage({ type: "snapshot", seq: 1, projects: [project], threads });
 
-  // Running -> idle for a background thread marks it unread.
+  // A fresh snapshot (refresh, restart, reconnect) restores unread from the server.
+  expect(threads.map((thread) => store.isThreadUnread(thread.id))).toEqual([
+    true,
+    true,
+    false,
+    false,
+    true,
+  ]);
+  expect(reported).toEqual([]);
+
+  // The open thread never shows auto-unread and asks for a visit report instead.
+  store.setActiveThread("t1");
+  expect(store.isThreadUnread("t1")).toBe(false);
   store.applyShellMessage({
     type: "threadUpserted",
     seq: 2,
-    thread: { ...running, status: "idle" },
+    thread: { ...open, itemCount: 1, lastActivityAt: at(6) },
   });
-  expect(store.isThreadUnread("t2")).toBe(true);
-  expect(store.unreadThreadIds()["t2"]).toBe(true);
+  expect(reported).toEqual(["t1"]);
 
-  // Waiting approval -> error and interrupted both mark unread.
+  // Background activity is not reported; a visit from another device clears it.
   store.applyShellMessage({
     type: "threadUpserted",
     seq: 3,
-    thread: { ...waiting, status: "error" },
+    thread: { ...unseen, lastActivityAt: at(7) },
   });
-  expect(store.isThreadUnread("t3")).toBe(true);
+  expect(store.isThreadUnread("t2")).toBe(true);
   store.applyShellMessage({
     type: "threadUpserted",
     seq: 4,
-    thread: { ...waiting2, status: "interrupted" },
+    thread: { ...unseen, lastActivityAt: at(7), lastVisitedAt: at(8) },
   });
-  expect(store.isThreadUnread("t4")).toBe(true);
+  expect(store.isThreadUnread("t2")).toBe(false);
+  expect(reported).toEqual(["t1"]);
 
-  // The active thread never becomes unread, even when it settles or grows.
+  // Manual unread wins over the open thread and is never reported as visited.
+  store.setActiveThread("t5");
   store.applyShellMessage({
     type: "threadUpserted",
     seq: 5,
-    thread: { ...active, status: "idle", itemCount: 3 },
-  });
-  expect(store.isThreadUnread("t1")).toBe(false);
-
-  // Increasing itemCount on a background thread marks unread.
-  store.applyShellMessage({
-    type: "threadUpserted",
-    seq: 6,
-    thread: { ...idle, itemCount: 2 },
+    thread: { ...marked, lastActivityAt: at(9) },
   });
   expect(store.isThreadUnread("t5")).toBe(true);
+  expect(reported).toEqual(["t1"]);
 
-  store.markThreadRead("t2");
+  store.applyShellMessage({ type: "threadRemoved", seq: 6, threadId: "t2" });
   expect(store.isThreadUnread("t2")).toBe(false);
-  store.markThreadRead("t2");
 
-  // Removing a thread clears its unread flag.
-  store.applyShellMessage({ type: "threadRemoved", seq: 7, threadId: "t3" });
-  expect(store.isThreadUnread("t3")).toBe(false);
-
-  store.reset();
-  expect(store.isThreadUnread("t4")).toBe(false);
-  expect(store.unreadThreadIds()).toEqual({});
-
-  // Registry selection clears unread flags via selectThread and
-  // selectEnvironmentProjectThread.
+  // Opening an unread thread reports one visit at once; activity in the open
+  // thread shares one delayed report; opening a read thread reports nothing.
   await Storage.clear();
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = async (input: string | URL | Request) => {
+  const visits: string[] = [];
+  globalThis.fetch = async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
     const json = (value: unknown) =>
       new Response(JSON.stringify(value), {
@@ -423,6 +419,19 @@ test("background thread activity marks unread and selection clears it", async ()
         { status: 401, headers: { "content-type": "application/json" } },
       );
     }
+    if (url.endsWith("/api/rpc/dispatch")) {
+      const command = JSON.parse(String(init?.body)) as Record<string, string>;
+      if (command.type === "threadVisit") visits.push(command.threadId ?? "");
+      return json({
+        commandId: command.commandId,
+        aggregateKind: "thread",
+        aggregateId: command.threadId,
+        commandType: command.type,
+        acceptedAt: "2026-01-01T00:00:00Z",
+        resultSequence: 1,
+        status: "accepted",
+      });
+    }
     return new Response("not found", { status: 404 });
   };
   try {
@@ -437,38 +446,33 @@ test("background thread activity marks unread and selection clears it", async ()
     });
     const registryStore = registry.getStore("env-1");
     if (registryStore === null) throw new Error("missing store");
+    const r1 = { ...makeThread("r1"), lastActivityAt: at(1), lastVisitedAt: at(2) };
+    const r2 = { ...makeThread("r2"), lastActivityAt: at(3), lastVisitedAt: at(2) };
     registryStore.applyShellMessage({
       type: "snapshot",
       seq: 1,
       projects: [project],
-      threads: [
-        { ...makeThread("r1"), status: "running", itemCount: 1 },
-        { ...makeThread("r2"), status: "running", itemCount: 1 },
-      ],
-    });
-    registry.selectEnvironmentProjectThread("env-1", "p1", "r1");
-    registryStore.applyShellMessage({
-      type: "threadUpserted",
-      seq: 2,
-      thread: { ...makeThread("r2"), status: "idle", itemCount: 1 },
+      threads: [r1, r2],
     });
     expect(registry.isThreadUnread("env-1", "r2")).toBe(true);
     expect(registry.isThreadUnread("missing-env", "r2")).toBe(false);
 
+    registry.selectEnvironmentProjectThread("env-1", "p1", "r1");
     registry.selectThread("r2");
-    expect(registry.activeThreadId()).toBe("r2");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(visits).toEqual(["r2"]);
     expect(registry.isThreadUnread("env-1", "r2")).toBe(false);
 
     registry.selectThread("r1");
-    registryStore.applyShellMessage({
-      type: "threadUpserted",
-      seq: 3,
-      thread: { ...makeThread("r2"), status: "idle", itemCount: 2 },
-    });
-    expect(registry.isThreadUnread("env-1", "r2")).toBe(true);
-    registry.selectEnvironmentProjectThread("env-1", "p1", "r2");
-    expect(registry.activeThreadId()).toBe("r2");
-    expect(registry.isThreadUnread("env-1", "r2")).toBe(false);
+    for (let seq = 2; seq < 6; seq += 1) {
+      registryStore.applyShellMessage({
+        type: "threadUpserted",
+        seq,
+        thread: { ...r1, itemCount: seq, lastActivityAt: at(10 + seq) },
+      });
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    expect(visits).toEqual(["r2", "r1"]);
 
     await registry.forgetEnvironment("env-1");
   } finally {

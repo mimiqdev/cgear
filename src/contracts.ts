@@ -1483,6 +1483,8 @@ export interface ThreadShell {
   unsettledAt?: IsoDateTime;
   snoozedUntil?: IsoDateTime;
   lastVisitedAt?: IsoDateTime;
+  /** Server time of the latest activity worth surfacing as unread; auto-unread while newer than `lastVisitedAt`. */
+  lastActivityAt?: IsoDateTime;
   unreadOverride?: boolean;
   tags?: string[];
   group?: ThreadGroup;
