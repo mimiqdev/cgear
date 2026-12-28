@@ -2,11 +2,12 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cgear_contracts::{
-    Actor, CommandId, CommandReceiptStatus, CreationSource, InteractionMode, IsoDateTime,
-    ModelSelection, OrchestrationCommand, ProjectId, ProviderInstanceId, RunId, RuntimeMode,
-    ShellStreamMessage, ThreadGroup, ThreadId, ThreadShell,
+    Actor, AggregateKind, CommandId, CommandReceiptStatus, CreationSource, InteractionMode,
+    IsoDateTime, ModelSelection, OrchestrationCommand, OrchestrationEvent, ProjectId,
+    ProviderInstanceId, RunId, RuntimeMode, ShellStreamMessage, ThreadGroup, ThreadId,
+    ThreadShell, ThreadStatus,
 };
-use cgear_core::{Database, Orchestrator, OrchestratorConfig};
+use cgear_core::{Database, InternalWrite, Orchestrator, OrchestratorConfig, PendingEvent};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -265,6 +266,92 @@ async fn visit_and_mark_unread_update_shell() {
     let visited = orch.get_thread_shell(&thread_id).unwrap().unwrap();
     assert!(visited.last_visited_at.is_some());
     assert!(!visited.unread_override);
+}
+
+fn write_shell(orch: &Orchestrator, thread: ThreadShell) {
+    orch.event_sink()
+        .write_internal_with(|_| {
+            Ok(InternalWrite {
+                events: vec![PendingEvent {
+                    aggregate_kind: AggregateKind::Thread,
+                    stream_id: thread.id.to_string(),
+                    event: OrchestrationEvent::ThreadUpdated { thread },
+                }],
+                ..Default::default()
+            })
+        })
+        .expect("write thread shell");
+}
+
+async fn rename(orch: &Orchestrator, thread_id: &ThreadId, title: &str, pinned: Option<bool>) {
+    let receipt = orch
+        .dispatch(OrchestrationCommand::ThreadUpdate {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            title: Some(title.to_owned()),
+            pinned,
+            model_selection: None,
+            runtime_mode: None,
+            interaction_mode: None,
+        })
+        .await
+        .expect("thread update");
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+}
+
+#[tokio::test]
+async fn last_activity_tracks_new_items_and_settled_runs_only() {
+    let orch = make_orchestrator(Database::open_in_memory().expect("open db"));
+    let (_project_id, thread_id) = setup_thread(&orch, "Activity Thread").await;
+    let shell = || orch.get_thread_shell(&thread_id).unwrap().unwrap();
+    assert!(shell().last_activity_at.is_none());
+
+    // Starting a run is not activity; settling it is.
+    let mut running = shell();
+    running.status = ThreadStatus::Running;
+    write_shell(&orch, running);
+    assert!(shell().last_activity_at.is_none());
+    let mut settled = shell();
+    settled.status = ThreadStatus::Idle;
+    write_shell(&orch, settled);
+    let settled_at = shell().last_activity_at.expect("settle stamps activity");
+
+    // Visiting marks it seen without touching the activity stamp or sort order.
+    let before_visit = shell();
+    orch.dispatch(OrchestrationCommand::ThreadVisit {
+        command_id: CommandId::generate(),
+        thread_id: thread_id.clone(),
+    })
+    .await
+    .expect("visit");
+    let visited = shell();
+    assert_eq!(visited.updated_at, before_visit.updated_at);
+    assert_eq!(visited.last_activity_at.as_ref(), Some(&settled_at));
+    let visited_at = visited.last_visited_at.clone().expect("visited");
+    assert!(visited_at >= settled_at);
+
+    // Rename and pin are not activity, even when the caller's shell omits the stamp.
+    rename(&orch, &thread_id, "Renamed", Some(true)).await;
+    let mut stale = shell();
+    stale.last_activity_at = None;
+    stale.title = "Stale writer".to_owned();
+    write_shell(&orch, stale);
+    assert_eq!(shell().last_activity_at.as_ref(), Some(&settled_at));
+
+    // New items are activity newer than the visit, and the snapshot carries it.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let mut grew = shell();
+    grew.item_count += 1;
+    write_shell(&orch, grew);
+    let grew_at = shell().last_activity_at.expect("growth stamps activity");
+    assert!(grew_at > visited_at);
+    let snapshot = orch.get_shell_snapshot().expect("snapshot");
+    let listed = snapshot
+        .threads
+        .iter()
+        .find(|thread| thread.id == thread_id)
+        .expect("thread in snapshot");
+    assert_eq!(listed.last_activity_at.as_ref(), Some(&grew_at));
 }
 
 #[tokio::test]

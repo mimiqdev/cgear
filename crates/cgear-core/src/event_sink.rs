@@ -282,9 +282,13 @@ impl EventSink {
                     }
 
                     match build(tx)? {
-                        CommandDecision::Commit(commit) => {
-                            let (stored_events, last_seq) =
-                                append_and_apply(tx, Some(&commit.command_id), &commit.events, &now)?;
+                        CommandDecision::Commit(mut commit) => {
+                            let (stored_events, last_seq) = append_and_apply(
+                                tx,
+                                Some(&commit.command_id),
+                                &mut commit.events,
+                                &now,
+                            )?;
                             for entry in &commit.notifications {
                                 ProjectionStore::insert_notification_mailbox(tx, entry)?;
                             }
@@ -425,7 +429,7 @@ impl EventSink {
                     Vec<EffectLane>,
                     Option<(u64, Vec<cgear_contracts::PendingAttentionItem>)>,
                 )> {
-                    let write = build(tx)?;
+                    let mut write = build(tx)?;
                     if write.events.is_empty()
                         && write.effects.is_empty()
                         && write.notifications.is_empty()
@@ -433,7 +437,7 @@ impl EventSink {
                         return Ok((Vec::new(), Vec::new(), None));
                     }
                     let (stored, last_seq) =
-                        append_and_apply(tx, write.command_id.as_ref(), &write.events, &now)?;
+                        append_and_apply(tx, write.command_id.as_ref(), &mut write.events, &now)?;
                     if let (Some((kind, id, command_type)), Some(command_id)) =
                         (receipt, &write.command_id)
                     {
@@ -551,7 +555,7 @@ pub struct InternalWrite {
 fn append_and_apply(
     tx: &Transaction<'_>,
     command_id: Option<&CommandId>,
-    events: &[PendingEvent],
+    events: &mut [PendingEvent],
     now: &IsoDateTime,
 ) -> Result<(Vec<StoredEvent>, u64)> {
     let mut stored = Vec::with_capacity(events.len());
@@ -561,6 +565,9 @@ fn append_and_apply(
         0
     };
     for pending in events {
+        if let OrchestrationEvent::ThreadUpdated { thread } = &mut pending.event {
+            ProjectionStore::stamp_thread_activity(tx, thread, now)?;
+        }
         let event_id = format!("evt_{}", Uuid::new_v4());
         let saved = ProjectionStore::append_event(
             tx,

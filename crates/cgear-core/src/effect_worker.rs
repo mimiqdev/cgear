@@ -117,6 +117,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, error, warn};
 use uuid::Uuid;
 
+use crate::acceptance::EvidenceLookup;
 use crate::event_sink::{InternalWrite, PendingEvent};
 use crate::orchestrator::Orchestrator;
 use crate::projection::{ProjectionStore, ProviderSessionRecord, StoredOutboxEffect};
@@ -4090,6 +4091,12 @@ async fn execute_effect(
                     run_id = %run_id,
                     "captureCheckpoint skipped; no CheckpointEngine registered"
                 );
+                orchestrator
+                    .record_delegated_evidence(
+                        run_id,
+                        EvidenceLookup::Unavailable("no checkpoint engine is configured".to_owned()),
+                    )
+                    .await?;
                 return Ok(EffectOutcome::Completed);
             };
 
@@ -4113,10 +4120,15 @@ async fn execute_effect(
                 (existing, root_path)
             };
 
-            if existing_cp
+            if let Some(cp) = existing_cp
                 .as_ref()
-                .is_some_and(|cp| cp.status == CheckpointStatus::Captured)
+                .filter(|cp| cp.status == CheckpointStatus::Captured)
             {
+                // A retry after capture still owes the evidence check it may have missed.
+                if let (Some(root), Some(tree_sha)) = (root_path.as_deref(), cp.tree_sha.clone()) {
+                    record_checkpoint_evidence(orchestrator, engine.as_ref(), root, &cp.git_ref, tree_sha, run_id)
+                        .await?;
+                }
                 return Ok(EffectOutcome::Completed);
             }
 
@@ -4134,37 +4146,76 @@ async fn execute_effect(
             let Some(root_path) = root_path else {
                 checkpoint.status = CheckpointStatus::Failed;
                 checkpoint.error = Some("no workspace root path available for checkpoint".to_owned());
-                let mut db = orchestrator.db().lock().expect("database mutex poisoned");
-                db.transaction(|tx| -> Result<()> {
-                    ProjectionStore::upsert_checkpoint(tx, &checkpoint)
-                })?;
+                {
+                    let mut db = orchestrator.db().lock().expect("database mutex poisoned");
+                    db.transaction(|tx| -> Result<()> {
+                        ProjectionStore::upsert_checkpoint(tx, &checkpoint)
+                    })?;
+                }
+                orchestrator
+                    .record_delegated_evidence(
+                        run_id,
+                        EvidenceLookup::Unavailable("the workspace has no root path".to_owned()),
+                    )
+                    .await?;
                 anyhow::bail!("no workspace root path available for checkpoint");
             };
 
             match engine.capture(&root_path, thread_id, run_id).await {
                 Ok((git_ref, tree_sha)) => {
-                    checkpoint.git_ref = git_ref;
-                    checkpoint.tree_sha = Some(tree_sha);
+                    checkpoint.git_ref = git_ref.clone();
+                    checkpoint.tree_sha = Some(tree_sha.clone());
                     checkpoint.status = CheckpointStatus::Captured;
                     checkpoint.error = None;
-                    let mut db = orchestrator.db().lock().expect("database mutex poisoned");
-                    db.transaction(|tx| -> Result<()> {
-                        ProjectionStore::upsert_checkpoint(tx, &checkpoint)
-                    })?;
+                    {
+                        let mut db = orchestrator.db().lock().expect("database mutex poisoned");
+                        db.transaction(|tx| -> Result<()> {
+                            ProjectionStore::upsert_checkpoint(tx, &checkpoint)
+                        })?;
+                    }
+                    record_checkpoint_evidence(orchestrator, engine.as_ref(), &root_path, &git_ref, tree_sha, run_id)
+                        .await?;
                     Ok(EffectOutcome::Completed)
                 }
                 Err(err) => {
                     checkpoint.status = CheckpointStatus::Failed;
                     checkpoint.error = Some(err.to_string());
-                    let mut db = orchestrator.db().lock().expect("database mutex poisoned");
-                    db.transaction(|tx| -> Result<()> {
-                        ProjectionStore::upsert_checkpoint(tx, &checkpoint)
-                    })?;
+                    {
+                        let mut db = orchestrator.db().lock().expect("database mutex poisoned");
+                        db.transaction(|tx| -> Result<()> {
+                            ProjectionStore::upsert_checkpoint(tx, &checkpoint)
+                        })?;
+                    }
+                    orchestrator
+                        .record_delegated_evidence(
+                            run_id,
+                            EvidenceLookup::Unavailable(format!("checkpoint capture failed: {err:#}")),
+                        )
+                        .await?;
                     Err(err)
                 }
             }
         }
     }
+}
+
+/// Checks a delegated Worker run's evidence against its captured checkpoint, when owed.
+async fn record_checkpoint_evidence(
+    orchestrator: &Orchestrator,
+    engine: &dyn CheckpointEngine,
+    root_path: &str,
+    git_ref: &str,
+    tree_sha: String,
+    run_id: &RunId,
+) -> Result<()> {
+    let Some((paths, commits)) = orchestrator.delegated_evidence_request(run_id)? else {
+        return Ok(());
+    };
+    let lookup = match engine.inspect_evidence(root_path, git_ref, &paths, &commits).await {
+        Ok((paths, commits)) => EvidenceLookup::Checked { revision: tree_sha, paths, commits },
+        Err(err) => EvidenceLookup::Unavailable(format!("{err:#}")),
+    };
+    orchestrator.record_delegated_evidence(run_id, lookup).await
 }
 
 fn format_delegated_question_wake(

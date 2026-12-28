@@ -39,7 +39,7 @@ pub use checkpoint::{
     CHECKPOINT_DIFF_TRUNCATED_MARKER, EMPTY_TREE_SHA, baseline_checkpoint_ref,
     capture_baseline_checkpoint, capture_checkpoint, check_rollback_safety, checkpoint_base_ref,
     checkpoint_ref, diff_checkpoint_refs, diff_thread_repositories,
-    discover_nested_git_repositories, rollback_to_checkpoint,
+    discover_nested_git_repositories, inspect_checkpoint_evidence, rollback_to_checkpoint,
 };
 pub use filesystem::{
     browse_directory, discover_project_scripts, list_entries, list_ignored_files, read_file,

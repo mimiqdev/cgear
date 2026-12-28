@@ -347,6 +347,134 @@ pub enum DelegatedTaskWorkState {
     Cancelled,
 }
 
+/// Who may record the acceptance decision for a delegated result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DelegatedAcceptor {
+    #[default]
+    Lead,
+    User,
+    Reviewer,
+}
+
+/// Optional acceptance requirements declared when a task is delegated.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegatedAcceptancePolicy {
+    /// JSON Schema for the Worker's `result`, validated for shape only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_schema: Option<Value>,
+    /// Workspace-relative paths that must exist in the result's checkpoint.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_artifacts: Vec<String>,
+    /// Requirements the acceptor checks; not machine-verified.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub criteria: Vec<String>,
+    #[serde(default)]
+    pub acceptor: DelegatedAcceptor,
+}
+
+/// Acceptance disposition, independent of execution and delivery state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DelegatedAcceptanceState {
+    Pending,
+    Accepted,
+    ChangesRequested,
+    Blocked,
+}
+
+/// An artifact path or commit the server looked up in the result's checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegatedEvidenceRef {
+    pub reference: String,
+    #[serde(default)]
+    pub required: bool,
+    /// `None` when the server could not look it up.
+    pub present: Option<bool>,
+}
+
+/// A check the Worker reports running. The server records it but never re-runs it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegatedEvidenceCheck {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+}
+
+/// Evidence for one Worker run, verified against that run's checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegatedEvidence {
+    pub child_run_id: RunId,
+    /// Checkpoint tree SHA the evidence was checked against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    /// Why the server could not check the checkpoint, when it could not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+    /// Whether the Worker submitted the evidence envelope.
+    pub submitted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<DelegatedEvidenceRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commits: Vec<DelegatedEvidenceRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<DelegatedEvidenceCheck>,
+    /// Work the Worker says it did not verify.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unverified: Vec<String>,
+    /// Required items the evidence does not satisfy. Acceptance needs this empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
+    pub recorded_at: IsoDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegatedAcceptanceDecision {
+    pub state: DelegatedAcceptanceState,
+    pub actor: DelegatedAcceptor,
+    pub child_run_id: RunId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub decided_at: IsoDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegatedAcceptance {
+    pub policy: DelegatedAcceptancePolicy,
+    pub state: DelegatedAcceptanceState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<DelegatedEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<DelegatedAcceptanceDecision>,
+    /// Blind review task whose verdict is the only one this task accepts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_task_id: Option<DelegatedTaskId>,
+}
+
+/// The exact result a blind review task judges.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegatedReviewTarget {
+    pub task_id: DelegatedTaskId,
+    pub child_run_id: RunId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThreadGoalStatus {
@@ -439,6 +567,16 @@ impl TopicLeadMode {
             Self::Full => "full",
         }
     }
+}
+
+/// Why Topic automation is paused. Set exactly when `automation_paused` is true.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationPauseReason {
+    /// A person paused automation from Topic settings or a tool call.
+    Manual,
+    /// The Lead used its auto-turn budget for the current human turn.
+    AutoTurnBudget,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
@@ -622,6 +760,8 @@ pub struct TopicShell {
     pub worker_runtime_ceiling: RuntimeMode,
     #[serde(default)]
     pub automation_paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_pause_reason: Option<AutomationPauseReason>,
     pub max_auto_turns_per_human_turn: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model_selection: Option<ModelSelection>,
@@ -751,6 +891,11 @@ pub struct ThreadShell {
     pub snoozed_until: Option<IsoDateTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_visited_at: Option<IsoDateTime>,
+    /// Server time of the latest activity worth surfacing as unread (new items
+    /// or a run settling). The thread is auto-unread while this is newer than
+    /// `last_visited_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity_at: Option<IsoDateTime>,
     #[serde(default)]
     pub unread_override: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1068,6 +1213,13 @@ pub struct DelegatedTaskRecord {
     pub notification_disposed_at: Option<IsoDateTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<Box<DelegatedTaskPreset>>,
+    /// Present only when the delegation declared an acceptance policy. Boxed so
+    /// records without one stay small on the stack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance: Option<Box<DelegatedAcceptance>>,
+    /// Present only on a blind review task created with `reviews_task_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_target: Option<Box<DelegatedReviewTarget>>,
     pub created_at: IsoDateTime,
     pub updated_at: IsoDateTime,
     pub completed_at: Option<IsoDateTime>,
@@ -1477,6 +1629,11 @@ pub enum OrchestrationCommand {
         context_policy: Option<ThreadContextPolicy>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preset: Option<Box<DelegatedTaskPreset>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        acceptance: Option<Box<DelegatedAcceptancePolicy>>,
+        /// Makes this blind task the reviewer of another task's current result.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reviews_task_id: Option<DelegatedTaskId>,
     },
     #[serde(rename_all = "camelCase")]
     DelegatedTaskCancel {
@@ -1503,6 +1660,23 @@ pub enum OrchestrationCommand {
     DelegatedTaskAcknowledgeCompletion {
         command_id: CommandId,
         task_id: DelegatedTaskId,
+    },
+    /// Records an acceptance decision. `child_run_id` and `revision` name the
+    /// result being judged; a decision about any other result is rejected.
+    #[serde(rename_all = "camelCase")]
+    DelegatedTaskRecordAcceptance {
+        command_id: CommandId,
+        task_id: DelegatedTaskId,
+        child_run_id: RunId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<String>,
+        state: DelegatedAcceptanceState,
+        actor: DelegatedAcceptor,
+        /// Thread acting as Lead; `None` for the user.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor_thread_id: Option<ThreadId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     /// Schedules a Lead turn that reports results whose summary ended abnormally.
     /// Never re-runs a Worker.
@@ -1709,6 +1883,7 @@ impl OrchestrationCommand {
             | Self::DelegatedTaskUpdateWakePolicy { command_id, .. }
             | Self::DelegatedTaskDisposeNotification { command_id, .. }
             | Self::DelegatedTaskAcknowledgeCompletion { command_id, .. }
+            | Self::DelegatedTaskRecordAcceptance { command_id, .. }
             | Self::LeadResummarize { command_id, .. }
             | Self::CheckpointRollback { command_id, .. }
             | Self::ThreadGoalUpdate { command_id, .. }
@@ -1767,6 +1942,7 @@ impl OrchestrationCommand {
             Self::DelegatedTaskUpdateWakePolicy { .. } => "delegatedTaskUpdateWakePolicy",
             Self::DelegatedTaskDisposeNotification { .. } => "delegatedTaskDisposeNotification",
             Self::DelegatedTaskAcknowledgeCompletion { .. } => "delegatedTaskAcknowledgeCompletion",
+            Self::DelegatedTaskRecordAcceptance { .. } => "delegatedTaskRecordAcceptance",
             Self::LeadResummarize { .. } => "leadResummarize",
             Self::CheckpointRollback { .. } => "checkpointRollback",
             Self::ThreadGoalUpdate { .. } => "threadGoalUpdate",
@@ -1957,6 +2133,9 @@ pub struct PendingAttentionItem {
     /// Set only for `SummaryInterrupted`; `request_id` is then the task id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interrupted_summary: Option<InterruptedSummary>,
+    /// Set only for `AutomationPaused`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<AutomationPauseReason>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

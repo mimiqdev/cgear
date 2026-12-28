@@ -603,6 +603,7 @@ async fn topic_unlink_blocks_active_worker_and_ten_thousand_turn_hot_path_is_bou
                     unsettled_at: None,
                     snoozed_until: None,
                     last_visited_at: None,
+                    last_activity_at: None,
                     unread_override: false,
                     tags: Vec::new(),
                     group: None,
@@ -642,6 +643,8 @@ async fn topic_unlink_blocks_active_worker_and_ten_thousand_turn_hot_path_is_bou
                     wake_policy: DelegatedWakePolicy::OnComplete,
                     observed_by_parent_run_id: None,
                     notification_disposed_at: None,
+                    acceptance: None,
+                    review_target: None,
                     completion_delivery: None,
                     created_at: now.clone(),
                     updated_at: now.clone(),
@@ -1058,6 +1061,8 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
             target_thread_id: None,
             context_policy: None,
             preset: None,
+            acceptance: None,
+            reviews_task_id: None,
         })
         .await
         .unwrap();
@@ -1143,6 +1148,8 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
             target_thread_id: None,
             context_policy: None,
             preset: None,
+            acceptance: None,
+            reviews_task_id: None,
         })
         .await
         .unwrap();
@@ -1170,6 +1177,8 @@ async fn topic_scratch_path_exclusivity_bypass_guards_and_memory_shell_sync() {
             target_thread_id: None,
             context_policy: None,
             preset: None,
+            acceptance: None,
+            reviews_task_id: None,
         })
         .await
         .unwrap();
@@ -1305,6 +1314,7 @@ async fn outbox_indexed_fork_check_and_bounded_detail_retain_active_runs() {
                         unsettled_at: None,
                         snoozed_until: None,
                         last_visited_at: None,
+                        last_activity_at: None,
                         unread_override: false,
                         tags: Vec::new(),
                         group: None,

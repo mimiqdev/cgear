@@ -1,4 +1,4 @@
-use cgear_contracts::{DelegatedTaskRecord, RunStatus};
+use cgear_contracts::{DelegatedAcceptanceState, DelegatedTaskRecord, RunStatus};
 
 /// Strict total byte budget for merged/rebuilt delegated completion notifications
 /// (including any omitted reference index and pagination footer).
@@ -84,7 +84,14 @@ fn pagination_footer(remaining: usize) -> String {
 }
 
 fn format_single_task_within(task: &DelegatedTaskRecord, max_bytes: usize) -> String {
-    let status = status_label(task.status);
+    // Delivery is not acceptance: say so whenever the task's policy still owes a decision.
+    let status = match &task.acceptance {
+        Some(a) if a.state == DelegatedAcceptanceState::Pending => format!(
+            "{}; acceptance pending, see task_status acceptance",
+            status_label(task.status)
+        ),
+        _ => status_label(task.status).to_owned(),
+    };
     let title = task.title.split_whitespace().collect::<Vec<_>>().join(" ");
     let header = if title.is_empty() {
         format!(
@@ -239,6 +246,8 @@ mod tests {
             completion_delivery: None,
             observed_by_parent_run_id: None,
             notification_disposed_at: None,
+            acceptance: None,
+            review_target: None,
             created_at: IsoDateTime::now(),
             updated_at: IsoDateTime::now(),
             completed_at: Some(IsoDateTime::now()),

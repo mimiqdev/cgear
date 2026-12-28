@@ -865,6 +865,20 @@ async fn post_rpc_dispatch(
         }),
         _ => None,
     };
+    if let OrchestrationCommand::DelegatedTaskRecordAcceptance {
+        actor, actor_thread_id, ..
+    } = &command
+        && (*actor != cgear_contracts::DelegatedAcceptor::User
+            || actor_thread_id.is_some()
+            || link_origin.is_some())
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Clients record acceptance only as the user of this environment; Leads use cgear_task_accept.",
+            false,
+        ));
+    }
     if matches!(command, OrchestrationCommand::SecretRequestRecord { .. }) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,

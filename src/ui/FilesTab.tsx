@@ -135,6 +135,7 @@ import {
   type FilesSearchOutcome,
   type FilesSearchRequest,
 } from "./filesSearch";
+import { recallFilesViewState, rememberFilesViewState } from "./filesViewState";
 import {
   buildSearchLineHighlight,
   syntaxTokenClass,
@@ -740,6 +741,10 @@ export function FilesTab(props: FilesTabProps) {
   let sessionState: FilesContextState = emptyFilesContextState();
   let sessionEnv = "";
   let sessionTid = "";
+  let sessionTopicLead = false;
+  // The saved highlight while a restored search is still loading.
+  let restoringHighlight: { readonly key: string | null; readonly index: number | null } | null =
+    null;
   let hydrationKey = "";
   let hydrationPromise: Promise<FilesContextState> | null = null;
   let hasExplicitFileActivity = false;
@@ -849,6 +854,32 @@ export function FilesTab(props: FilesTabProps) {
   const persistCurrentSession = () => {
     if (!hydrated || sessionEnv === "" || sessionTid === "") return;
     void saveFilesContextState(sessionEnv, sessionTid, sessionState);
+  };
+
+  const rememberCurrentView = () => {
+    if (sessionEnv === "" || sessionTid === "" || sessionTopicLead) return;
+    const outcome = searchOutcome();
+    const highlight = outcome === null ? null : resolvedSearchHighlight();
+    const pending = outcome === null ? restoringHighlight : null;
+    rememberFilesViewState(sessionEnv, sessionTid, {
+      expandedDirs: expandedDirList(),
+      selectedTreeId: selectedTreeId(),
+      searchQuery: searchQuery(),
+      searchMode: searchMode(),
+      entryMode: entryMode(),
+      caseSensitive: searchCaseSensitive(),
+      wholeWord: searchWholeWord(),
+      regex: searchRegex(),
+      searchShown: searchActive(),
+      highlightKey:
+        pending?.key ??
+        (outcome === null || highlight === null ? null : searchOutcomeRowKey(outcome, highlight)),
+      highlightIndex: pending?.index ?? highlight,
+      collapsedSearchGroups: Object.keys(collapsedSearchGroups()).filter(
+        (path) => collapsedSearchGroups()[path] === true,
+      ),
+      visibleMatchCount: visibleMatchCount(),
+    });
   };
 
   const captureCurrentFileState = () => {
@@ -988,6 +1019,7 @@ export function FilesTab(props: FilesTabProps) {
   cleanup(() => {
     captureCurrentFileState();
     persistCurrentSession();
+    rememberCurrentView();
     mounted = false;
     abortTreeRequests();
     abortSearchRequest();
@@ -1061,7 +1093,13 @@ export function FilesTab(props: FilesTabProps) {
     });
   };
 
-  const loadDirectory = async (env: string, tid: string, dir: string | null) => {
+  /** `restored` marks a folder reopened from saved view state: if it no longer lists, collapse it quietly. */
+  const loadDirectory = async (
+    env: string,
+    tid: string,
+    dir: string | null,
+    restored = false,
+  ) => {
     if (isTopicLead()) return;
     const key = dir ?? "";
     const epoch = contextEpoch;
@@ -1092,6 +1130,15 @@ export function FilesTab(props: FilesTabProps) {
         generation !== treeGeneration ||
         !isCurrentContext(env, tid, epoch)
       ) {
+        return;
+      }
+      if (restored && key !== "") {
+        expandedDirs.update((current) => {
+          if (current[key] !== true) return current;
+          const next = { ...current };
+          delete next[key];
+          return next;
+        });
         return;
       }
       const message = describeError(listError);
@@ -1143,6 +1190,7 @@ export function FilesTab(props: FilesTabProps) {
   };
 
   const clearSearchResults = () => {
+    restoringHighlight = null;
     searchGeneration += 1;
     abortSearchRequest();
     searchOutcome.set(null);
@@ -1203,7 +1251,15 @@ export function FilesTab(props: FilesTabProps) {
     });
   };
 
-  const performSearch = async (request: FilesSearchRequest) => {
+  /**
+   * `restoreHighlight` reruns a search reopened from saved view state: it keeps
+   * the restored group collapse and match window, and highlights the saved row
+   * (by key, else by clamped index) instead of the first result.
+   */
+  const performSearch = async (
+    request: FilesSearchRequest,
+    restoreHighlight?: { readonly key: string | null; readonly index: number | null },
+  ) => {
     if (isTopicLead()) return;
     const env = environmentId();
     const tid = threadId();
@@ -1213,8 +1269,17 @@ export function FilesTab(props: FilesTabProps) {
     abortSearchRequest();
     const controller = new AbortController();
     searchController = controller;
+    restoringHighlight = restoreHighlight ?? null;
+    const initialHighlight = (outcome: FilesSearchOutcome, count: number): number | null => {
+      if (count <= 0) return null;
+      if (restoreHighlight === undefined) return 0;
+      for (let index = 0; index < count; index += 1) {
+        if (searchOutcomeRowKey(outcome, index) === restoreHighlight.key) return index;
+      }
+      return resolveSearchHighlightIndex(restoreHighlight.index, count);
+    };
     const sameRequest = searchOutcome()?.requestKey === request.key;
-    if (!sameRequest) {
+    if (!sameRequest && restoreHighlight === undefined) {
       searchOutcome.set(null);
       searchHighlight.set(null);
       visibleMatchCount.set(VISIBLE_MATCH_WINDOW);
@@ -1249,7 +1314,7 @@ export function FilesTab(props: FilesTabProps) {
           truncated: result.truncated,
         };
         searchOutcome.set(outcome);
-        searchHighlight.set(outcome.matches.length > 0 ? 0 : null);
+        searchHighlight.set(initialHighlight(outcome, outcome.matches.length));
       } else if (request.mode === "content") {
         const result = await props.registry.searchFiles(
           env,
@@ -1273,9 +1338,9 @@ export function FilesTab(props: FilesTabProps) {
           matches: result.matches,
           truncated: result.truncated,
         };
-        visibleMatchCount.set(VISIBLE_MATCH_WINDOW);
+        if (restoreHighlight === undefined) visibleMatchCount.set(VISIBLE_MATCH_WINDOW);
         searchOutcome.set(outcome);
-        searchHighlight.set(outcome.matches.length > 0 ? 0 : null);
+        searchHighlight.set(initialHighlight(outcome, outcome.matches.length));
       } else {
         const ignoredQuery = request.query === "" ? undefined : request.query;
         const result = await props.registry.listIgnoredFiles(
@@ -1300,8 +1365,9 @@ export function FilesTab(props: FilesTabProps) {
           truncated: result.truncated,
         };
         searchOutcome.set(outcome);
-        searchHighlight.set(outcome.files.length > 0 ? 0 : null);
+        searchHighlight.set(initialHighlight(outcome, outcome.files.length));
       }
+      if (mine === searchGeneration) restoringHighlight = null;
     } catch (searchFailure) {
       if (
         controller.signal.aborted ||
@@ -1323,6 +1389,18 @@ export function FilesTab(props: FilesTabProps) {
         isCurrentContext(env, tid, epoch)
       ) {
         searching.set(false);
+        const restored = searchOutcome();
+        const index = searchHighlight();
+        if (restoreHighlight !== undefined && restored !== null && index !== null) {
+          if (restored.kind === "content") {
+            visibleMatchCount.set(visibleMatchWindowForSelection(visibleMatchCount(), index));
+          }
+          const key = searchOutcomeRowKey(restored, index);
+          if (key !== null) {
+            pendingResultReveal = { key, focus: false };
+            revealResultRow(key, false);
+          }
+        }
       }
     }
   };
@@ -2158,6 +2236,29 @@ export function FilesTab(props: FilesTabProps) {
     void appendQuoteToDraft(file.path, startLine, endLine, excerpt, quoteNote());
   };
 
+  /** Reapplies the saved tree and search intent, then fetches listings and results again. */
+  const restoreView = (env: string, tid: string) => {
+    const saved = recallFilesViewState(env, tid);
+    if (saved === null) return;
+    expandedDirs.set(Object.fromEntries(saved.expandedDirs.map((dir) => [dir, true])));
+    selectedTreeId.set(saved.selectedTreeId);
+    searchQuery.set(saved.searchQuery);
+    searchMode.set(saved.searchMode);
+    entryMode.set(saved.entryMode);
+    searchCaseSensitive.set(saved.caseSensitive);
+    searchWholeWord.set(saved.wholeWord);
+    searchRegex.set(saved.regex);
+    collapsedSearchGroups.set(
+      Object.fromEntries(saved.collapsedSearchGroups.map((path) => [path, true])),
+    );
+    visibleMatchCount.set(saved.visibleMatchCount);
+    for (const dir of saved.expandedDirs) void loadDirectory(env, tid, dir, true);
+    const request = currentSearchRequest();
+    if (saved.searchShown && request !== null) {
+      void performSearch(request, { key: saved.highlightKey, index: saved.highlightIndex });
+    }
+  };
+
   effect(() => {
     const env = environmentId();
     const tid = threadId();
@@ -2167,6 +2268,7 @@ export function FilesTab(props: FilesTabProps) {
     const focusWasEditor = editorFocused;
     captureCurrentFileState();
     persistCurrentSession();
+    untracked(rememberCurrentView);
     lastContext = contextKey;
     contextEpoch += 1;
     treeGeneration += 1;
@@ -2193,6 +2295,7 @@ export function FilesTab(props: FilesTabProps) {
     searching.set(false);
     searchError.set(null);
     searchImeComposing.set(false);
+    restoringHighlight = null;
     resultRowRefs.clear();
     groupHeaderRefs.clear();
     lastRequestedPath = null;
@@ -2200,12 +2303,14 @@ export function FilesTab(props: FilesTabProps) {
     sessionState = emptyFilesContextState();
     sessionEnv = env ?? "";
     sessionTid = tid ?? "";
+    sessionTopicLead = topicLead;
     hydrated = false;
     hydrationKey = "";
     hydrationPromise = null;
     hasExplicitFileActivity = false;
     if (env !== null && tid !== null && !topicLead) {
       void loadDirectory(env, tid, null);
+      untracked(() => restoreView(env, tid));
       const epoch = contextEpoch;
       const hydrate = hydrateContext(env, tid, epoch);
       void hydrate.then((loaded) => {
