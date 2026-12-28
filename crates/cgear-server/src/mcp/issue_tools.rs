@@ -231,6 +231,7 @@ impl OrchestratorMcpService {
         self.ensure_issue_write_allowed(&thread_id)?;
         let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
         let target = self.resolve_issue_target_for_mcp(args, &root, Some(&thread_id))?;
+        self.ensure_lead_remote_matches_project(&root, &target.host, &target.repository)?;
 
         let root_for_call = root.clone();
         let remote = target.to_remote();
@@ -273,6 +274,7 @@ impl OrchestratorMcpService {
         self.ensure_issue_write_allowed(&thread_id)?;
         let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
         let target = self.resolve_issue_target_for_mcp(args, &root, Some(&thread_id))?;
+        self.ensure_lead_remote_matches_project(&root, &target.host, &target.repository)?;
 
         let was_linked = self
             .orchestrator
@@ -352,6 +354,7 @@ impl OrchestratorMcpService {
         }
         let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
         let target = self.resolve_issue_target_for_mcp(args, &root, Some(&thread_id))?;
+        self.ensure_lead_remote_matches_project(&root, &target.host, &target.repository)?;
 
         let remote = target.to_remote();
         let number = target.number;

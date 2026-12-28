@@ -790,7 +790,10 @@ impl OrchestratorMcpService {
         let source_id = optional_str(args, &["sourceThreadId", "source_thread_id"])?
             .map(ThreadId::new)
             .unwrap_or_else(|| self.scope.parent_thread_id.clone());
-        let source = self.ensure_thread_in_project(&source_id)?;
+        let source = match self.ensure_topic_lead_child_scope(&source_id)? {
+            Some(shell) => shell,
+            None => self.ensure_thread_in_project(&source_id)?,
+        };
         if source.link_origin.as_ref().is_some_and(|link| link.fenced) {
             return Err(McpToolError::forbidden(
                 "Worktree handoff is not allowed on fenced source threads.",
@@ -809,7 +812,10 @@ impl OrchestratorMcpService {
             optional_str(args, &["targetThreadId", "target_thread_id"])?
         {
             let tid = ThreadId::new(raw_target);
-            let target = self.ensure_thread_in_project(&tid)?;
+            let target = match self.ensure_topic_lead_child_scope(&tid)? {
+                Some(shell) => shell,
+                None => self.ensure_thread_in_project(&tid)?,
+            };
             if target.link_origin.as_ref().is_some_and(|link| link.fenced) {
                 return Err(McpToolError::forbidden(
                     "Worktree handoff is not allowed on fenced target threads.",
@@ -820,6 +826,24 @@ impl OrchestratorMcpService {
             }
             tid
         } else {
+            let is_topic_lead = {
+                let db = self
+                    .orchestrator
+                    .db()
+                    .lock()
+                    .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+                ProjectionStore::get_topic_by_lead_thread_id(
+                    db.connection(),
+                    &self.scope.parent_thread_id,
+                )
+                .map_err(|e| McpToolError::internal(e.to_string()))?
+                .is_some()
+            };
+            if is_topic_lead {
+                return Err(McpToolError::invalid(
+                    "Topic Lead must specify an explicit `targetThreadId` belonging to its Topic when calling `cgear_worktree_handoff`.",
+                ));
+            }
             let new_tid = ThreadId::generate();
             let title = optional_str(args, &["title"])?
                 .unwrap_or_else(|| format!("Handoff: {}", source.title));

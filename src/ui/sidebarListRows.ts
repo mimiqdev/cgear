@@ -63,11 +63,105 @@ export interface TopicTreeRowResult {
   readonly runningSubagentCount: number;
 }
 
+export interface TopicCompletedShelfMeta {
+  readonly key: string;
+  readonly environmentId: EnvironmentId;
+  readonly environmentName: string;
+  readonly topicId: string;
+  readonly topicTitle: string;
+  readonly count: number;
+  readonly expanded: boolean;
+  readonly threadIds: readonly ThreadId[];
+}
+
+export interface TopicCompletedHeaderRowResult {
+  readonly completedHeader: TopicCompletedShelfMeta;
+}
+
+export type TopicSectionItem = TopicTreeRowResult | TopicCompletedHeaderRowResult;
+
+export function isTopicCompletedHeaderItem(
+  item: TopicSectionItem,
+): item is TopicCompletedHeaderRowResult {
+  return "completedHeader" in item;
+}
+
+export function topicCompletedShelfKey(
+  environmentId: EnvironmentId,
+  topicId: string,
+): string {
+  return `${environmentId}:${topicId}`;
+}
+
+export async function archiveTopicCompletedThreads(input: {
+  readonly environmentId: EnvironmentId;
+  readonly threadIds: readonly ThreadId[];
+  readonly archiveThread: (
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+  ) => Promise<void>;
+  readonly formatError?: (error: unknown) => string;
+}): Promise<{
+  readonly archived: number;
+  readonly failed: number;
+  readonly firstError: string | null;
+}> {
+  let archived = 0;
+  let failed = 0;
+  let firstError: string | null = null;
+  for (const threadId of input.threadIds) {
+    try {
+      await input.archiveThread(input.environmentId, threadId);
+      archived += 1;
+    } catch (err) {
+      failed += 1;
+      if (firstError === null) {
+        firstError = input.formatError ? input.formatError(err) : String(err);
+      }
+    }
+  }
+  return { archived, failed, firstError };
+}
+
+export function isTopicChildActiveOrRelevant(
+  environmentId: EnvironmentId,
+  thread: ThreadShell,
+  activeThreadKey?: string | null,
+  attentionThreadIds?: ReadonlySet<ThreadId>,
+): boolean {
+  if (thread.status === "running" || thread.activeRunId !== null) return true;
+  if (thread.status === "waiting_approval" || thread.pendingRequestCount > 0) return true;
+  if (attentionThreadIds?.has(thread.id) === true) return true;
+  if (isPinnedThread(thread)) return true;
+  if (
+    activeThreadKey !== null &&
+    activeThreadKey !== undefined &&
+    threadIdentityKey(environmentId, thread.id) === activeThreadKey
+  ) {
+    return true;
+  }
+  const activePrLinks = (thread.pullRequests ?? []).filter(
+    (link) => link.source !== "stack-dismissed",
+  );
+  if (
+    activePrLinks.some(
+      (link) =>
+        link.snapshot === undefined ||
+        link.snapshot === null ||
+        link.snapshot.state === "open" ||
+        link.snapshot.state === "draft",
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export interface SidebarTopicsSectionInput {
   readonly collapsed: boolean;
   readonly showArchived: boolean;
   readonly totalCount: number;
-  readonly rows: readonly TopicTreeRowResult[];
+  readonly rows: readonly TopicSectionItem[];
   readonly showHeader: boolean;
   readonly showEmptyState: boolean;
 }
@@ -166,19 +260,119 @@ export function collectTopicThreadIdsByEnv(
 }
 
 /**
+ * Collects individually archived child/descendant thread IDs belonging to
+ * active (non-archived) Topics in each environment. Topic Lead threads and
+ * threads under archived Topics are excluded so they never duplicate the
+ * Topics section or archived Topics view.
+ */
+export function collectActiveTopicArchivedChildIdsByEnv(
+  topicsByEnv: ReadonlyMap<EnvironmentId, readonly TopicShell[]>,
+  threadsByEnv: ReadonlyMap<EnvironmentId, readonly ThreadShell[]>,
+): Map<EnvironmentId, ReadonlySet<ThreadId>> {
+  const result = new Map<EnvironmentId, ReadonlySet<ThreadId>>();
+  for (const [envId, topics] of topicsByEnv) {
+    if (topics.length === 0) continue;
+    const leadThreadIds = new Set<ThreadId>();
+    const activeTopicIds = new Set<string>();
+    const ownedByActive = new Set<ThreadId>();
+    const queue: ThreadId[] = [];
+    for (const topic of topics) {
+      leadThreadIds.add(topic.leadThreadId);
+      const isArchivedTopic = topic.status === "archived" || Boolean(topic.archivedAt);
+      if (!isArchivedTopic) {
+        activeTopicIds.add(topic.id);
+        if (!ownedByActive.has(topic.leadThreadId)) {
+          ownedByActive.add(topic.leadThreadId);
+          queue.push(topic.leadThreadId);
+        }
+      }
+    }
+    if (activeTopicIds.size === 0) continue;
+
+    const threads = threadsByEnv.get(envId) ?? [];
+    const byId = new Map<ThreadId, ThreadShell>();
+    const childrenByParent = new Map<ThreadId, ThreadId[]>();
+    for (const thread of threads) {
+      byId.set(thread.id, thread);
+      const parentId = thread.lineage.parentThreadId;
+      if (parentId !== null && parentId !== undefined) {
+        const list = childrenByParent.get(parentId);
+        if (list !== undefined) list.push(thread.id);
+        else childrenByParent.set(parentId, [thread.id]);
+      }
+      if (
+        thread.attachedTopicId !== undefined &&
+        activeTopicIds.has(thread.attachedTopicId) &&
+        !ownedByActive.has(thread.id)
+      ) {
+        ownedByActive.add(thread.id);
+        queue.push(thread.id);
+      }
+    }
+    let head = 0;
+    while (head < queue.length) {
+      const current = queue[head++]!;
+      const children = childrenByParent.get(current);
+      if (children === undefined) continue;
+      for (const childId of children) {
+        if (!ownedByActive.has(childId)) {
+          ownedByActive.add(childId);
+          queue.push(childId);
+        }
+      }
+    }
+
+    const archivedChildren = new Set<ThreadId>();
+    for (const id of ownedByActive) {
+      if (leadThreadIds.has(id)) continue;
+      const thread = byId.get(id);
+      if (thread !== undefined && isListedSidebarThread(thread) && thread.archivedAt !== null) {
+        archivedChildren.add(id);
+      }
+    }
+    if (archivedChildren.size > 0) {
+      result.set(envId, archivedChildren);
+    }
+  }
+  return result;
+}
+
+/**
  * Builds the flattened `ThreadTreeRow` list for a single Topic Lead and all
  * its descendant Workers/attached threads (supporting arbitrary nesting depth).
  * Aggregated running/approval state is always computed over all non-archived
  * members regardless of collapse state or search query.
  */
-export function buildTopicTreeRows(input: {
+export interface BuildTopicTreeRowsInput {
   readonly entry: TopicSidebarEntryInput;
   readonly showArchived: boolean;
   readonly searchQuery: string;
   readonly threadFilter: SidebarThreadFilter;
   readonly collapsedThreadKeys?: ReadonlySet<string>;
-}): TopicTreeRowResult[] {
-  const { entry, showArchived, searchQuery, threadFilter, collapsedThreadKeys } = input;
+  readonly activeThreadKey?: string | null;
+  readonly attentionThreadIds?: ReadonlySet<ThreadId>;
+  readonly expandedCompletedTopicKeys?: ReadonlySet<string>;
+}
+
+/**
+ * Builds the flattened `TopicSectionItem` list for a single Topic Lead and all
+ * its descendant Workers/attached threads (supporting arbitrary nesting depth).
+ * In non-archived views, unarchived idle/completed child threads fold into a
+ * collapsible `Completed (N)` row at the bottom of the Topic's children.
+ * Aggregated running/approval state is always computed over all non-archived
+ * members regardless of collapse state or search query.
+ */
+export function buildTopicSectionItems(input: BuildTopicTreeRowsInput): TopicSectionItem[] {
+  const {
+    entry,
+    showArchived,
+    searchQuery,
+    threadFilter,
+    collapsedThreadKeys,
+    activeThreadKey,
+    attentionThreadIds,
+    expandedCompletedTopicKeys,
+  } = input;
   const { environmentId, environmentName, connectionState, topic, threads, attentionCount } = entry;
   const leadThread =
     threads.find((t) => t.id === topic.leadThreadId) ?? synthesizeTopicLeadThread(topic);
@@ -332,7 +526,7 @@ export function buildTopicTreeRows(input: {
   if (included.get(leadNode) !== true) return [];
 
   const scopeKey = projectIdentityKey(environmentId, topic.scratchProjectId);
-  const results: TopicTreeRowResult[] = [];
+  const results: TopicSectionItem[] = [];
   const walk = (node: TopicTreeNode, depth: number, visited: Set<ThreadId>): void => {
     if (visited.has(node.thread.id) || included.get(node) !== true) return;
     visited.add(node.thread.id);
@@ -361,14 +555,101 @@ export function buildTopicTreeRows(input: {
     const isCollapsed =
       normalizedQuery === "" &&
       (collapsedThreadKeys?.has(threadIdentityKey(environmentId, node.thread.id)) ?? false);
-    if (!isCollapsed) {
+    if (isCollapsed) return;
+
+    if (depth === 0 && !showArchived && visibleChildren.length > 0) {
+      const nodeActiveMemo = new Map<ThreadId, boolean>();
+      const isNodeActive = (candidate: TopicTreeNode, visiting: Set<ThreadId>): boolean => {
+        const cached = nodeActiveMemo.get(candidate.thread.id);
+        if (cached !== undefined) return cached;
+        if (visiting.has(candidate.thread.id)) return false;
+        visiting.add(candidate.thread.id);
+        let active = isTopicChildActiveOrRelevant(
+          environmentId,
+          candidate.thread,
+          activeThreadKey,
+          attentionThreadIds,
+        );
+        if (!active) {
+          for (const child of candidate.children) {
+            if (isNodeActive(child, visiting)) {
+              active = true;
+              break;
+            }
+          }
+        }
+        visiting.delete(candidate.thread.id);
+        nodeActiveMemo.set(candidate.thread.id, active);
+        return active;
+      };
+
+      const activeChildren: TopicTreeNode[] = [];
+      const completedChildren: TopicTreeNode[] = [];
       for (const child of visibleChildren) {
+        if (isNodeActive(child, new Set([leadNode.thread.id]))) {
+          activeChildren.push(child);
+        } else {
+          completedChildren.push(child);
+        }
+      }
+
+      for (const child of activeChildren) {
         walk(child, depth + 1, visited);
       }
+
+      if (completedChildren.length > 0) {
+        const completedThreadIds: ThreadId[] = [];
+        const seenCompleted = new Set<ThreadId>();
+        const collectCompletedIds = (nodeItem: TopicTreeNode): void => {
+          if (seenCompleted.has(nodeItem.thread.id)) return;
+          seenCompleted.add(nodeItem.thread.id);
+          if (included.get(nodeItem) === true && nodeItem.thread.archivedAt === null) {
+            completedThreadIds.push(nodeItem.thread.id);
+          }
+          for (const sub of nodeItem.children) {
+            collectCompletedIds(sub);
+          }
+        };
+        for (const child of completedChildren) {
+          collectCompletedIds(child);
+        }
+
+        const shelfKey = topicCompletedShelfKey(environmentId, topic.id);
+        const expanded =
+          normalizedQuery !== "" || (expandedCompletedTopicKeys?.has(shelfKey) ?? false);
+        results.push({
+          completedHeader: {
+            key: `topic-completed:${shelfKey}`,
+            environmentId,
+            environmentName,
+            topicId: topic.id,
+            topicTitle: topic.title,
+            count: completedThreadIds.length,
+            expanded,
+            threadIds: completedThreadIds,
+          },
+        });
+        if (expanded) {
+          for (const child of completedChildren) {
+            walk(child, depth + 1, visited);
+          }
+        }
+      }
+      return;
+    }
+
+    for (const child of visibleChildren) {
+      walk(child, depth + 1, visited);
     }
   };
   walk(leadNode, 0, new Set());
   return results;
+}
+
+export function buildTopicTreeRows(input: BuildTopicTreeRowsInput): TopicTreeRowResult[] {
+  return buildTopicSectionItems(input).filter(
+    (item): item is TopicTreeRowResult => !isTopicCompletedHeaderItem(item),
+  );
 }
 
 export interface SidebarListEnvironmentInput {
@@ -415,6 +696,11 @@ export type SidebarListRow =
       readonly kind: "topics_empty";
       readonly key: "empty:topics";
       readonly showArchived: boolean;
+    }
+  | {
+      readonly kind: "topic_completed_header";
+      readonly key: string;
+      readonly completed: TopicCompletedShelfMeta;
     }
   | {
       readonly kind: "section_divider";
@@ -624,6 +910,14 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
         }
       } else {
         for (const item of input.topicsSection.rows) {
+          if (isTopicCompletedHeaderItem(item)) {
+            rows.push({
+              kind: "topic_completed_header",
+              key: item.completedHeader.key,
+              completed: item.completedHeader,
+            });
+            continue;
+          }
           rows.push({
             kind: "tree_thread",
             key: `topic:${item.environmentId}:${item.topicId}:${item.row.thread.id}`,

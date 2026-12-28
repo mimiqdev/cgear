@@ -108,7 +108,9 @@ impl OrchestratorMcpService {
             .map(ThreadId::new)
             .unwrap_or_else(|| self.scope.parent_thread_id.clone());
         let action = required_str(args, &["action"])?;
-        self.ensure_thread_accessible(&thread_id)?;
+        if self.ensure_topic_lead_child_scope(&thread_id)?.is_none() {
+            self.ensure_thread_accessible(&thread_id)?;
+        }
 
         let command_id = CommandId::generate();
         let command = match action.as_str() {

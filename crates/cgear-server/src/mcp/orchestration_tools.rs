@@ -547,7 +547,9 @@ impl OrchestratorMcpService {
                 "Supply at least one of `title`, `pinned`, or `archived`.",
             ));
         }
-        self.ensure_thread_accessible(&thread_id)?;
+        if self.ensure_topic_lead_child_scope(&thread_id)?.is_none() {
+            self.ensure_thread_accessible(&thread_id)?;
+        }
         let mut command_ids = Vec::new();
         let mut last_status = CommandReceiptStatus::Accepted;
 

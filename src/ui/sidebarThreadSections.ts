@@ -49,6 +49,7 @@ export interface PartitionSidebarThreadSectionsInput {
   readonly threadFilter?: SidebarThreadFilter;
   readonly activeThreadKey?: string | null;
   readonly settledVisibleCount?: number;
+  readonly archivedTopicChildKeys?: ReadonlySet<string>;
 }
 
 export interface SidebarThreadSectionPartition {
@@ -212,6 +213,7 @@ export function partitionSidebarThreadSections(
     threadFilter = "all",
     activeThreadKey = null,
     settledVisibleCount,
+    archivedTopicChildKeys,
   } = input;
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
@@ -253,7 +255,9 @@ export function partitionSidebarThreadSections(
       const isCurrentlyActive = activeThreadKey !== null && key === activeThreadKey;
       const matchesQuery = matchesSearchQuery(thread, projectTitle, normalizedQuery);
 
-      if (isSubagentChild) {
+      const isArchivedTopicChild =
+        thread.archivedAt !== null && (archivedTopicChildKeys?.has(key) ?? false);
+      if (isSubagentChild && !isArchivedTopicChild) {
         if (!isCurrentlyActive && !(isSearching && matchesQuery)) continue;
       } else if (isSearching && !matchesQuery) {
         continue;
