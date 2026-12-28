@@ -5478,6 +5478,27 @@ function ThreadRow(props: ThreadRowProps) {
                 class="flex-1 min-w-0 flex-col justify-center"
               >
                 <View class="flex-row items-center gap-1.5 min-w-0">
+                  {/* Leads the title: hover actions overlay the end of the row. */}
+                  <If when={resolveTopicProjectsIndicator(topicLead()?.topic.projects?.length ?? 0)}>
+                    {(indicator) => (
+                      <UiTooltip
+                        text={indicator().label}
+                        side="top"
+                        trigger={
+                          <View
+                            testID={`sidebar-topic-projects-${topicLead()?.topic.id}`}
+                            accessibilityLabel={indicator().label}
+                            class="shrink-0 flex-row items-center gap-0.5"
+                          >
+                            <UiIcon name="folder" class="size-3 shrink-0 tint-muted-foreground" />
+                            <Text class="text-[10px] font-medium tabular-nums text-muted-foreground">
+                              {indicator().count}
+                            </Text>
+                          </View>
+                        }
+                      />
+                    )}
+                  </If>
                   <Text
                     class="flex-1 min-w-0 truncate text-[13px]"
                     classList={{
@@ -5498,26 +5519,6 @@ function ThreadRow(props: ThreadRowProps) {
                         </If>
                         <If when={meta().isStale}>
                           <Badge variant="outline" label="Stale" />
-                        </If>
-                        <If when={resolveTopicProjectsIndicator(meta().topic.projects?.length ?? 0)}>
-                          {(indicator) => (
-                            <UiTooltip
-                              text={indicator().label}
-                              side="top"
-                              trigger={
-                                <View
-                                  testID={`sidebar-topic-projects-${meta().topic.id}`}
-                                  accessibilityLabel={indicator().label}
-                                  class="shrink-0 flex-row items-center gap-0.5"
-                                >
-                                  <UiIcon name="folder" class="size-3 shrink-0 tint-muted-foreground" />
-                                  <Text class="text-[10px] font-medium tabular-nums text-muted-foreground">
-                                    {indicator().count}
-                                  </Text>
-                                </View>
-                              }
-                            />
-                          )}
                         </If>
                       </>
                     )}
