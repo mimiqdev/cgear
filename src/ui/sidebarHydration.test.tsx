@@ -20,4 +20,22 @@ describe("Sidebar shell snapshot hydration", () => {
       app.dispose();
     }
   });
+
+  test("marks only multi-project Topics, and pressing the marker opens the Topic", async () => {
+    const app = await open("./sidebarHydration.fixture.tsx", {
+      platform: "linux",
+      width: 400,
+      height: 800,
+    });
+    try {
+      await app.waitFor("id:sidebar-topic-projects-topic-2");
+      expect(app.count("id:sidebar-topic-projects-topic-1")).toBe(0);
+      expect(app.texts()).not.toContain("1p");
+      expect(app.texts()).not.toContain("2p");
+      await app.press("id:sidebar-topic-projects-topic-2");
+      expect(app.texts("id:active-thread")).toContain("thread-lead-2");
+    } finally {
+      app.dispose();
+    }
+  });
 });
