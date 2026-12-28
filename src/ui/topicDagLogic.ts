@@ -62,20 +62,32 @@ export function shouldShowStatusPill(
   return needsYou || status === "running" || status === "failed";
 }
 
-export function buildTopicWorkerWaveGroups(dag: TopicWorkerDag): {
+export function buildTopicWorkerWaveGroups(
+  dag: TopicWorkerDag,
+  viewportWidth?: number,
+): {
   lead: TopicDagNode | null;
   waves: TopicWorkerWaveGroup[];
 } {
+  const width = viewportWidth ?? Number.POSITIVE_INFINITY;
   const lead = dag.layers[0]?.[0] ?? null;
   const waves: TopicWorkerWaveGroup[] = [];
   for (let i = 1; i < dag.layers.length; i += 1) {
     const nodes = dag.layers[i] ?? [];
     if (nodes.length === 0) continue;
     const isParallel = nodes.length > 1;
+    const layout: TopicWorkerWaveGroup["layout"] =
+      nodes.length === 1
+        ? "single"
+        : nodes.length === 2 && width >= 680
+          ? "columns"
+          : nodes.length === 3 && width >= 900
+            ? "columns"
+            : "rail";
     waves.push({
       index: waves.length + 1,
       isParallel,
-      layout: nodes.length === 1 ? "single" : nodes.length <= 3 ? "columns" : "rail",
+      layout,
       nodes,
     });
   }

@@ -143,4 +143,46 @@ describe("topicDagLogic", () => {
     expect(shouldShowStatusPill("running", false)).toBe(true);
     expect(shouldShowStatusPill("failed", false)).toBe(true);
   });
+
+  test("switches parallel waves between columns and rail based on viewport width", () => {
+    const workers = [
+      makeWorker("p1", "th_p1", "run_2", "2026-12-26T10:00:00Z"),
+      makeWorker("p2", "th_p2", "run_2", "2026-12-26T10:00:01Z"),
+      makeWorker("c1", "th_c1", "run_3", "2026-12-26T10:01:00Z"),
+      makeWorker("c2", "th_c2", "run_3", "2026-12-26T10:01:01Z"),
+      makeWorker("c3", "th_c3", "run_3", "2026-12-26T10:01:02Z"),
+    ];
+    const dag = buildTopicWorkerDag({
+      topic: {
+        id: "topic_1",
+        title: "Responsive Graph",
+        leadThreadId: "th_lead",
+        automationPaused: false,
+      },
+      leadThread: { id: "th_lead", status: "idle" },
+      workers,
+      attentionItems: [],
+    });
+
+    expect(buildTopicWorkerWaveGroups(dag, 390).waves.map((w) => w.layout)).toEqual([
+      "rail",
+      "rail",
+    ]);
+    expect(buildTopicWorkerWaveGroups(dag, 679).waves.map((w) => w.layout)).toEqual([
+      "rail",
+      "rail",
+    ]);
+    expect(buildTopicWorkerWaveGroups(dag, 680).waves.map((w) => w.layout)).toEqual([
+      "columns",
+      "rail",
+    ]);
+    expect(buildTopicWorkerWaveGroups(dag, 899).waves.map((w) => w.layout)).toEqual([
+      "columns",
+      "rail",
+    ]);
+    expect(buildTopicWorkerWaveGroups(dag, 900).waves.map((w) => w.layout)).toEqual([
+      "columns",
+      "columns",
+    ]);
+  });
 });

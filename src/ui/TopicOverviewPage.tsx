@@ -1,4 +1,4 @@
-import { computed, effect, Scroll, signal, Text, untracked, View } from "nsh";
+import { computed, effect, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
 import { Input } from "nsh/base";
 import {
   Alert,
@@ -752,7 +752,11 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       projectTitlesByThread: multiRepoProjectTitleByThread(),
     }),
   );
-  const workerWaveGroups = computed(() => buildTopicWorkerWaveGroups(workerDag()));
+  const viewportWidth = computed(() => windowSize().width);
+  const showSecondaryMeta = computed(() => viewportWidth() >= 520);
+  const workerWaveGroups = computed(() =>
+    buildTopicWorkerWaveGroups(workerDag(), viewportWidth()),
+  );
 
   const renderDagNode = (node: TopicDagNode) => {
     const roleLabel = displayWorkerRole(node.role);
@@ -788,6 +792,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
           />
         </If>
         <Text
+          testID={`topic-dag-node-title-${node.threadId}`}
           class="min-w-0 flex-1 truncate text-xs text-foreground"
           classList={{
             "font-semibold": isLead,
@@ -797,17 +802,23 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
           {node.label}
         </Text>
         <View class="shrink-0 flex-row items-center gap-1.5">
-          <If when={roleLabel !== null}>
-            <Text class="text-[11px] text-muted-foreground">{roleLabel ?? ""}</Text>
+          <If when={showSecondaryMeta() && roleLabel !== null}>
+            <Text class="max-w-[96px] truncate text-[11px] text-muted-foreground">
+              {roleLabel ?? ""}
+            </Text>
           </If>
-          <If when={node.projectTitle !== undefined}>
-            <Text class="text-[11px] text-muted-foreground/80">{node.projectTitle ?? ""}</Text>
+          <If when={showSecondaryMeta() && node.projectTitle !== undefined}>
+            <Text class="max-w-[96px] truncate text-[11px] text-muted-foreground/80">
+              {node.projectTitle ?? ""}
+            </Text>
           </If>
           <If when={showStatus}>
-            <Badge
-              variant={node.needsYou || node.status === "failed" ? "destructive" : "default"}
-              label={node.needsYou ? `Needs You (${node.attentionCount})` : node.status}
-            />
+            <View testID={`topic-dag-node-badge-${node.threadId}`} class="shrink-0">
+              <Badge
+                variant={node.needsYou || node.status === "failed" ? "destructive" : "default"}
+                label={node.needsYou ? `Needs You (${node.attentionCount})` : node.status}
+              />
+            </View>
           </If>
         </View>
       </View>
@@ -962,13 +973,13 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
                           {task().title || task().role || task().childThreadId}
                         </Text>
                         <View class="shrink-0 flex-row items-center gap-2">
-                          <If when={roleLabel() !== null}>
-                            <Text class="text-[11px] text-muted-foreground">
+                          <If when={showSecondaryMeta() && roleLabel() !== null}>
+                            <Text class="max-w-[96px] truncate text-[11px] text-muted-foreground">
                               {roleLabel() ?? ""}
                             </Text>
                           </If>
-                          <If when={projectTitle() !== undefined}>
-                            <Text class="text-[11px] text-muted-foreground/80">
+                          <If when={showSecondaryMeta() && projectTitle() !== undefined}>
+                            <Text class="max-w-[96px] truncate text-[11px] text-muted-foreground/80">
                               {projectTitle() ?? ""}
                             </Text>
                           </If>
@@ -1001,10 +1012,17 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
                   const hasWaves = () => workerWaveGroups().waves.length > 0;
                   return (
                     <View class="min-w-0 w-full flex-row items-stretch">
-                      <View class="w-5 shrink-0 flex-col items-center">
-                        <View class="h-[9px] w-px bg-transparent" />
+                      <View class="relative w-[21px] shrink-0">
+                        <If when={hasWaves()}>
+                          <View
+                            class="absolute bottom-0 w-px bg-border"
+                            style={{ left: 10, top: 14 }}
+                            testID="topic-dag-connector-lead-spine"
+                          />
+                        </If>
                         <View
-                          class="size-2.5 shrink-0 rounded-full"
+                          class="absolute size-[9px] rounded-full"
+                          style={{ left: 6, top: 9 }}
                           classList={{
                             "bg-destructive": lead().needsYou || lead().status === "failed",
                             "bg-primary": !lead().needsYou && lead().status === "running",
@@ -1014,12 +1032,6 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
                               lead().status !== "failed",
                           }}
                         />
-                        <If when={hasWaves()}>
-                          <View
-                            class="w-px flex-1 bg-border"
-                            testID="topic-dag-connector-lead-spine"
-                          />
-                        </If>
                       </View>
                       <View class="min-w-0 flex-1 pb-1">
                         {renderDagNode(lead())}
@@ -1043,20 +1055,26 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
                       class="min-w-0 w-full flex-row items-stretch"
                       testID={`topic-dag-wave-${wave().index}`}
                     >
-                      {/* Main vertical spine + junction dot + horizontal elbow */}
-                      <View class="w-5 shrink-0 flex-col items-center">
-                        <View class="h-[10px] w-px bg-border" />
+                      {/* Main continuous vertical spine + overlaid junction dot + horizontal elbow */}
+                      <View
+                        class="relative w-[21px] shrink-0"
+                        testID={`topic-dag-connector-junction-${wave().index}`}
+                      >
                         <View
-                          class="h-2 w-full flex-row items-center"
-                          testID={`topic-dag-connector-junction-${wave().index}`}
-                        >
-                          <View class="w-[7px] shrink-0" />
-                          <View class="size-1.5 shrink-0 rounded-full bg-border" />
-                          <View class="h-px flex-1 bg-border" />
-                        </View>
-                        <If when={!isLast()}>
-                          <View class="w-px flex-1 bg-border" />
-                        </If>
+                          class="absolute top-0 w-px bg-border"
+                          style={isLast() ? { left: 10, height: 14 } : { left: 10, bottom: 0 }}
+                          testID={`topic-dag-connector-spine-${wave().index}`}
+                        />
+                        <View
+                          class="absolute right-0 h-px bg-border"
+                          style={{ left: 10, top: 13 }}
+                          testID={`topic-dag-connector-elbow-${wave().index}`}
+                        />
+                        <View
+                          class="absolute size-[7px] rounded-full bg-border"
+                          style={{ left: 7, top: 10 }}
+                          testID={`topic-dag-connector-dot-${wave().index}`}
+                        />
                       </View>
 
                       {/* Sequential single worker */}
@@ -1066,7 +1084,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
                         </View>
                       </If>
 
-                      {/* Parallel fork (2-3 siblings): horizontal branch bar into columns */}
+                      {/* Parallel fork (2-3 siblings on wide viewports): horizontal branch bar into columns */}
                       <If when={wave().layout === "columns"}>
                         <View
                           class="min-w-0 flex-1 flex-row items-start pb-1"
@@ -1077,19 +1095,26 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
                               const hasNext = () => siblingIdx() < wave().nodes.length - 1;
                               return (
                                 <View class="min-w-0 flex-1 flex-col">
-                                  <View class="w-full flex-col">
-                                    <View class="h-[13px]" />
-                                    <View class="h-px w-full flex-row">
-                                      <View class="h-px w-3 shrink-0 bg-border" />
+                                  <View class="relative w-full" style={{ height: 24 }}>
+                                    <View
+                                      class="absolute left-0 h-px bg-border"
+                                      style={{ top: 13, width: 12 }}
+                                      testID={
+                                        siblingIdx() === 0
+                                          ? `topic-dag-connector-fork-bar-${wave().index}`
+                                          : undefined
+                                      }
+                                    />
+                                    <If when={hasNext()}>
                                       <View
-                                        class="h-px flex-1"
-                                        classList={{ "bg-border": hasNext() }}
+                                        class="absolute right-0 h-px bg-border"
+                                        style={{ left: 12, top: 13 }}
                                       />
-                                    </View>
-                                    <View class="h-2.5 flex-row">
-                                      <View class="w-[11px] shrink-0" />
-                                      <View class="h-full w-px bg-border" />
-                                    </View>
+                                    </If>
+                                    <View
+                                      class="absolute bottom-0 w-px bg-border"
+                                      style={{ left: 11, top: 14 }}
+                                    />
                                   </View>
                                   <View
                                     class="min-w-0 w-full"
@@ -1104,7 +1129,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
                         </View>
                       </If>
 
-                      {/* Parallel fork (4+ siblings): vertical sub-rail to preserve title width */}
+                      {/* Parallel fork (narrow viewports or 4+ siblings): vertical sub-rail to preserve title width */}
                       <If when={wave().layout === "rail"}>
                         <View
                           class="min-w-0 flex-1 flex-col pb-1"
@@ -1116,22 +1141,28 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
                               const hasNext = () => siblingIdx() < wave().nodes.length - 1;
                               return (
                                 <View class="min-w-0 w-full flex-row items-stretch">
-                                  <View class="w-3 shrink-0 flex-row items-stretch">
-                                    <View class="w-px shrink-0 flex-col">
+                                  <View class="relative w-3 shrink-0">
+                                    <If when={hasPrev() || hasNext()}>
                                       <View
-                                        class="h-[13px] w-px"
-                                        classList={{ "bg-border": hasPrev() }}
+                                        class="absolute w-px bg-border"
+                                        style={
+                                          !hasPrev()
+                                            ? { left: 0, top: 13, bottom: 0 }
+                                            : hasNext()
+                                              ? { left: 0, top: 0, bottom: 0 }
+                                              : { left: 0, top: 0, height: 14 }
+                                        }
                                       />
-                                      <View class="h-px w-px bg-border" />
-                                      <View
-                                        class="w-px flex-1"
-                                        classList={{ "bg-border": hasNext() }}
-                                      />
-                                    </View>
-                                    <View class="flex-1 flex-col">
-                                      <View class="h-[13px]" />
-                                      <View class="h-px w-full bg-border" />
-                                    </View>
+                                    </If>
+                                    <View
+                                      class="absolute left-0 right-0 h-px bg-border"
+                                      style={{ top: 13 }}
+                                      testID={
+                                        siblingIdx() === 0
+                                          ? `topic-dag-connector-rail-arm-${wave().index}`
+                                          : undefined
+                                      }
+                                    />
                                   </View>
                                   <View class="min-w-0 flex-1 pb-0.5 pl-0.5">
                                     {renderDagNode(node())}

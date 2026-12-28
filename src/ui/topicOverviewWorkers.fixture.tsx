@@ -176,6 +176,21 @@ const TASKS: DelegatedTaskRecord[] = [
     status: "completed",
     hasPendingApproval: true,
   }),
+  makeTask("c1", "th-w-c1" as ThreadId, "run_2b", "2026-12-26T10:01:30Z", {
+    title: "Column worker one with a longer descriptive title",
+    role: "implementation",
+    status: "completed",
+  }),
+  makeTask("c2", "th-w-c2" as ThreadId, "run_2b", "2026-12-26T10:01:31Z", {
+    title: "Column worker two",
+    role: "research",
+    status: "completed",
+  }),
+  makeTask("c3", "th-w-c3" as ThreadId, "run_2b", "2026-12-26T10:01:32Z", {
+    title: "Column worker three",
+    role: "review",
+    status: "completed",
+  }),
   makeTask("r1", "th-w-r1" as ThreadId, "run_3", "2026-12-26T10:02:00Z", {
     title: "Rail worker one",
     status: "completed",
@@ -210,6 +225,9 @@ export default function TopicOverviewWorkersFixture() {
     makeThread("th-w-seq1" as ThreadId, PROJECT_A_ID, LONG_TITLE),
     makeThread("th-w-par1" as ThreadId, PROJECT_A_ID, LONG_TITLE),
     makeThread("th-w-par2" as ThreadId, PROJECT_B_ID, "Await approval for schema migration"),
+    makeThread("th-w-c1" as ThreadId, PROJECT_A_ID, "Column worker one with a longer descriptive title"),
+    makeThread("th-w-c2" as ThreadId, PROJECT_B_ID, "Column worker two"),
+    makeThread("th-w-c3" as ThreadId, PROJECT_A_ID, "Column worker three"),
     makeThread("th-w-r1" as ThreadId, PROJECT_A_ID, "Rail worker one"),
     makeThread("th-w-r2" as ThreadId, PROJECT_B_ID, "Rail worker two"),
     makeThread("th-w-r3" as ThreadId, PROJECT_A_ID, "Rail worker three"),
