@@ -88,14 +88,14 @@ pub fn utf8_safe_truncate(text: &str, max_bytes: usize) -> (&str, bool) {
 
 /// Neutralizes any XML/HTML closing tag sequence (`</...`) inside untrusted data blocks so
 /// whitespace or case variants (e.g. `</topic_brief >`, `</TOPIC_BRIEF>`) can never break out.
-fn escape_untrusted_tags(content: &str) -> String {
+pub fn escape_untrusted_tags(content: &str) -> String {
     if !content.contains("</") {
         return content.to_owned();
     }
     content.replace("</", "<\\/")
 }
 
-fn sanitize_inline_field(value: &str) -> String {
+pub fn sanitize_inline_field(value: &str) -> String {
     let collapsed = value.trim().replace(['\r', '\n'], " ");
     escape_untrusted_tags(&collapsed)
 }

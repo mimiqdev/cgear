@@ -1274,6 +1274,14 @@ export interface TopicDetail {
   memoryEntries: TopicMemoryEntry[];
 }
 
+export type TopicStarterSuggestionsSource = "generated" | "fallback";
+
+export interface TopicStarterSuggestionsResponse {
+  orientation: string;
+  suggestions: string[];
+  source: TopicStarterSuggestionsSource;
+}
+
 export interface TopicProjectLinkInput {
   projectId: ProjectId;
   isPrimary?: boolean;
@@ -2595,6 +2603,7 @@ export interface ProviderRuntimePolicy {
   maxRuntimeMode?: RuntimeMode;
   env: Record<string, string>;
   leadGating?: LeadGatingPolicy;
+  isolateExternalMcp?: boolean;
 }
 
 export interface ProviderOpenSessionInput {

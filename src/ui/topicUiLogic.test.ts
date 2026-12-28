@@ -9,12 +9,18 @@ import type {
 import {
   allowedWorkerCeilingModes,
   filterVisibleTopics,
+  formatEnvironmentChoiceLabel,
+  formatLeadModeLabel,
   formatRuntimeCeilingLabel,
   isOptimisticLockConflict,
-  formatLeadModeLabel,
   isTopicLeadScratchThread,
+  listEligibleLeadModelOptions,
+  loadLastUsedLeadModel,
   narrowRuntimeModeToCeiling,
+  reconcileLeadModelSelection,
+  resolveDefaultLeadEnvironmentId,
   resolveTopicEnforcementBadge,
+  saveLastUsedLeadModel,
   selectLeadProviderAndModel,
   slugifyTopicInput,
   sortSidebarTopics,
@@ -240,6 +246,54 @@ describe("topicUiLogic", () => {
     ]);
   });
 
+  test("resolveDefaultLeadEnvironmentId prefers primary project env, then local, then active", () => {
+    const envs = [
+      { environmentId: "env_remote", host: "10.0.0.12" },
+      { environmentId: "env_local", host: "127.0.0.1" },
+      { environmentId: "env_remote_2", host: "192.168.1.40" },
+    ];
+
+    expect(
+      resolveDefaultLeadEnvironmentId({
+        environments: envs,
+        primaryProjectEnvironmentId: "env_remote_2",
+        activeEnvironmentId: "env_local",
+      }),
+    ).toBe("env_remote_2");
+
+    // Unbound topic falls back to local environment even if a remote env is active.
+    expect(
+      resolveDefaultLeadEnvironmentId({
+        environments: envs,
+        primaryProjectEnvironmentId: null,
+        activeEnvironmentId: "env_remote",
+      }),
+    ).toBe("env_local");
+
+    // When no local environment exists, fall back to active environment.
+    expect(
+      resolveDefaultLeadEnvironmentId({
+        environments: [envs[0]!, envs[2]!],
+        primaryProjectEnvironmentId: null,
+        activeEnvironmentId: "env_remote_2",
+      }),
+    ).toBe("env_remote_2");
+
+    expect(formatEnvironmentChoiceLabel({ displayName: "Dev Box", host: "localhost" })).toBe(
+      "Dev Box (Local)",
+    );
+    expect(formatEnvironmentChoiceLabel({ displayName: "Build", host: "10.0.0.12" })).toBe(
+      "Build",
+    );
+    // Colliding display names include host:port for disambiguation.
+    const dupEnvs = [
+      { displayName: "Build", host: "10.0.0.12", port: 7319 },
+      { displayName: "Build", host: "10.0.0.13", port: 7320 },
+    ];
+    expect(formatEnvironmentChoiceLabel(dupEnvs[0]!, dupEnvs)).toBe("Build (10.0.0.12:7319)");
+    expect(formatEnvironmentChoiceLabel(dupEnvs[1]!, dupEnvs)).toBe("Build (10.0.0.13:7320)");
+  });
+
   test("isTopicLeadScratchThread matches lead threads and topic_scratch projects only", () => {
     const topic = makeTopic({ leadThreadId: "th_lead_1", scratchProjectId: "proj_scratch_1" });
     expect(isTopicLeadScratchThread({ threadId: null, topicByLeadThread: topic })).toBe(false);
@@ -319,5 +373,208 @@ describe("topicUiLogic", () => {
       providerInstanceId: "pi",
       modelSelection: { instanceId: "pi", model: "m1", options: [] },
     });
+    expect(
+      listEligibleLeadModelOptions([unsupported], {}, true, "full").map((o) => o.modelId),
+    ).toEqual(["m1"]);
+  });
+
+  test("lead model options, preferences, and reconciliation handle env switch and strict mode", () => {
+    const makeProvider = (
+      instanceId: string,
+      displayName: string,
+      leadEnforcement: "enforced" | "advisory" | "unsupported",
+      models: Array<{ id: string; label?: string; isDefault?: boolean }>,
+    ): ProviderInstanceDescriptor => ({
+      instanceId,
+      driver: instanceId === "codex" ? "codex" : instanceId === "pi" ? "pi" : "antigravity",
+      displayName,
+      enabled: true,
+      status: { type: "ready" },
+      capabilities: {
+        sessions: {
+          supportsModelSwitchInSession: true,
+          supportsRuntimeModeSwitchInSession: true,
+          canResumeAfterRestart: true,
+        },
+        turns: {
+          supportsInterrupt: true,
+          supportsActiveSteering: true,
+          supportsQueuedMessages: true,
+          emitsTurnStarted: true,
+          emitsTurnCompleted: true,
+        },
+        streaming: {
+          streamsAssistantText: true,
+          streamsReasoning: true,
+          streamsToolOutput: true,
+        },
+        tools: {
+          emitsToolStarted: true,
+          emitsToolCompleted: true,
+          supportsMcpTools: true,
+        },
+        approvals: {
+          supportsCommandApproval: true,
+          supportsFileChangeApproval: true,
+          supportsStructuredQuestions: true,
+        },
+        runtimePolicyEnforcement: "native",
+        leadEnforcement,
+      },
+      models: models.map((m) => ({
+        id: m.id,
+        label: m.label ?? m.id,
+        isDefault: m.isDefault,
+        options: [],
+      })),
+    });
+
+    const codex = makeProvider("codex", "Codex", "enforced", [
+      { id: "gpt-5.4", isDefault: true },
+      { id: "gpt-5.4-mini" },
+    ]);
+    const agy = makeProvider("agy", "Antigravity", "advisory", [
+      { id: "gemini-neon", isDefault: true },
+    ]);
+    const unsupported = makeProvider("raw", "Unsupported", "unsupported", [{ id: "x" }]);
+
+    // Eligible options exclude unsupported always and advisory in strict mode.
+    expect(
+      listEligibleLeadModelOptions([codex, agy, unsupported], {}, false).map((o) => o.modelId),
+    ).toEqual(["gpt-5.4", "gpt-5.4-mini", "gemini-neon"]);
+    expect(
+      listEligibleLeadModelOptions([codex, agy, unsupported], {}, true).map((o) => o.modelId),
+    ).toEqual(["gpt-5.4", "gpt-5.4-mini"]);
+    expect(
+      listEligibleLeadModelOptions([codex, agy, unsupported], {}, true, "full").map(
+        (o) => o.modelId,
+      ),
+    ).toEqual(["gpt-5.4", "gpt-5.4-mini", "gemini-neon", "x"]);
+
+    // Colliding display labels on the same provider are disambiguated with model IDs.
+    const collidingPi = makeProvider("pi", "Pi", "enforced", [
+      { id: "verify/lab/pro", label: "Pro" },
+      { id: "other/pro", label: "Pro" },
+      { id: "unique-id", label: "Unique" },
+    ]);
+    expect(
+      listEligibleLeadModelOptions([collidingPi], {}, true).map((o) => o.label),
+    ).toEqual(["Pro (verify/lab/pro)", "Pro (other/pro)", "Unique"]);
+
+    // Preferred model overrides default when eligible and preserves compatible options.
+    const codexWithOpt: ProviderInstanceDescriptor = {
+      ...codex,
+      models: [
+        {
+          id: "gpt-5.4",
+          label: "gpt-5.4",
+          isDefault: true,
+          options: [{ id: "effort", values: ["low", "high"], default: "low" }],
+        },
+        { id: "gpt-5.4-mini", label: "gpt-5.4-mini", options: [] },
+      ],
+    };
+    const withOptions = selectLeadProviderAndModel([codexWithOpt], {}, true, "read_only", {
+      preferredModel: {
+        instanceId: "codex",
+        model: "gpt-5.4",
+        options: [
+          { id: "effort", value: "high" },
+          { id: "stale_opt", value: true },
+        ],
+      },
+    });
+    expect(withOptions.ok && withOptions.modelSelection.options).toEqual([
+      { id: "effort", value: "high" },
+    ]);
+
+    // Disallowed option values for a valid option ID must also be stripped.
+    const withInvalidValue = selectLeadProviderAndModel([codexWithOpt], {}, true, "read_only", {
+      preferredModel: {
+        instanceId: "codex",
+        model: "gpt-5.4",
+        options: [{ id: "effort", value: "extreme" }],
+      },
+    });
+    expect(withInvalidValue.ok && withInvalidValue.modelSelection.options).toEqual([]);
+
+    // Explicit current selection in reconcileLeadModelSelection uses the same option-value validation.
+    const reconciledInvalid = reconcileLeadModelSelection(
+      {
+        instanceId: "codex",
+        model: "gpt-5.4",
+        options: [
+          { id: "effort", value: "high" },
+          { id: "effort", value: "invalid" },
+          { id: "unknown", value: true },
+        ],
+      },
+      [codexWithOpt],
+      {},
+      true,
+      "read_only",
+    );
+    expect(reconciledInvalid.ok && reconciledInvalid.modelSelection.options).toEqual([
+      { id: "effort", value: "high" },
+    ]);
+
+    // Preferred model overrides default when eligible; last-used overrides recent.
+    const preferred = selectLeadProviderAndModel([codex, agy], {}, false, "read_only", {
+      preferredModel: { instanceId: "agy", model: "gemini-neon", options: [] },
+      lastUsedLeadModel: { instanceId: "codex", model: "gpt-5.4-mini", options: [] },
+    });
+    expect(preferred.ok && preferred.modelSelection.model).toBe("gemini-neon");
+
+    // In strict mode, advisory preferred model is skipped and last-used enforced model wins.
+    const strictPref = selectLeadProviderAndModel([codex, agy], {}, true, "read_only", {
+      preferredModel: { instanceId: "agy", model: "gemini-neon", options: [] },
+      lastUsedLeadModel: { instanceId: "codex", model: "gpt-5.4-mini", options: [] },
+    });
+    expect(strictPref.ok && strictPref.modelSelection.model).toBe("gpt-5.4-mini");
+
+    // Switching to an environment where the previously selected model does not exist resets cleanly.
+    const remotePi = makeProvider("pi", "Pi", "enforced", [{ id: "deepseek-flash", isDefault: true }]);
+    const switched = reconcileLeadModelSelection(
+      { instanceId: "codex", model: "gpt-5.4-mini", options: [] },
+      [remotePi],
+      {},
+      true,
+      "read_only",
+    );
+    expect(switched.ok).toBe(true);
+    if (switched.ok) {
+      expect(switched.providerInstanceId).toBe("pi");
+      expect(switched.modelSelection.model).toBe("deepseek-flash");
+    }
+
+    // Keeping a valid model across environment switch preserves it.
+    const kept = reconcileLeadModelSelection(
+      { instanceId: "codex", model: "gpt-5.4-mini", options: [] },
+      [codex],
+      {},
+      true,
+      "read_only",
+    );
+    expect(kept.ok && kept.modelSelection.model).toBe("gpt-5.4-mini");
+
+    // Memory-backed storage persists last-used Lead model per environment.
+    const backing = new Map<string, string>();
+    const fakeStorage = {
+      getItem: (key: string) => backing.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        backing.set(key, value);
+      },
+    };
+    saveLastUsedLeadModel(
+      "env_a",
+      { instanceId: "codex", model: "gpt-5.4-mini", options: [] },
+      fakeStorage,
+    );
+    expect(loadLastUsedLeadModel("env_a", fakeStorage)).toEqual({
+      instanceId: "codex",
+      model: "gpt-5.4-mini",
+      options: [],
+    });
+    expect(loadLastUsedLeadModel("env_b", fakeStorage)).toBeNull();
   });
 });

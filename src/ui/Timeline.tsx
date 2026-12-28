@@ -156,6 +156,8 @@ import {
 } from "./toolCallPresentation";
 import { ProposedPlanCard } from "./ProposedPlanCard";
 import { ThreadFindBar } from "./ThreadFindBar";
+import { TopicOnboardingEmptyState } from "./TopicOnboardingEmptyState";
+import { isEmptyTopicLeadThread, type StarterPromptSendRequest } from "./topicOnboardingLogic";
 import {
   extractTurnItemSearchText,
   findMatches,
@@ -193,6 +195,9 @@ export interface TimelineProps {
   requestedCitation?: AssistantCitationJumpRequest | null;
   onClearRequestedCitation?: () => void;
   onVimController?: (controller: TimelineVimController | null) => void;
+  sendingStarterPrompt?: boolean;
+  onboardingDismissed?: boolean;
+  onSelectStarterPrompt?: (request: StarterPromptSendRequest) => void;
 }
 
 type UserMessageItem = Extract<TurnItem, { type: "user_message" }>;
@@ -2590,20 +2595,68 @@ export function Timeline(props: TimelineProps) {
             </If>
           </View>
         )}
-        empty={() => (
-          <View
-            class={props.embedded === true ? "w-full px-3.5" : "w-full self-center px-5"}
-            style={props.embedded === true ? undefined : { maxWidth: 736 }}
-          >
-            <Empty class="py-16">
-              <EmptyHeader>
-                <EmptyMedia variant="icon" icon="sparkles" />
-                <EmptyTitle title="No messages yet" />
-                <EmptyDescription description="Send a message below to begin. Use @ to reference workspace files." />
-              </EmptyHeader>
-            </Empty>
-          </View>
-        )}
+        empty={() => {
+          const onboardingCtx = computed(() => {
+            if (props.embedded === true || props.onSelectStarterPrompt === undefined) {
+              return null;
+            }
+            const activeEnvId = props.registry.activeEnvironmentId();
+            const currentThread = thread();
+            if (activeEnvId === null || currentThread === null) return null;
+            // Read reactive draftRevision so typing or restored drafts (including whitespace)
+            // immediately dismiss onboarding.
+            props.registry.draftRevision();
+            const hasDraft = props.registry.getDraft(activeEnvId, currentThread.id).length > 0;
+            const topic = props.registry.getTopicForThread(activeEnvId, currentThread.id);
+            if (
+              !isEmptyTopicLeadThread({
+                activeTopic: topic,
+                activeThreadId: currentThread.id,
+                itemCount: currentThread.itemCount,
+                hasItems: items().length > 0,
+                hasActiveRun: currentThread.activeRunId !== null,
+                hasDraft,
+                dismissed: props.onboardingDismissed === true,
+              })
+            ) {
+              return null;
+            }
+            return {
+              environmentId: activeEnvId,
+              topic: topic!,
+              leadProviderInstanceId: currentThread.providerInstanceId,
+              leadModel: currentThread.modelSelection?.model ?? null,
+            };
+          });
+          return (
+            <View
+              class={props.embedded === true ? "w-full px-3.5" : "w-full self-center px-5"}
+              style={props.embedded === true ? undefined : { maxWidth: 736 }}
+            >
+              <If when={onboardingCtx() !== null}>
+                <TopicOnboardingEmptyState
+                  registry={props.registry}
+                  environmentId={onboardingCtx()!.environmentId}
+                  topic={onboardingCtx()!.topic}
+                  leadProviderInstanceId={onboardingCtx()!.leadProviderInstanceId}
+                  leadModel={onboardingCtx()!.leadModel}
+                  sending={props.sendingStarterPrompt}
+                  dismissed={props.onboardingDismissed === true}
+                  onSelectPrompt={(request) => props.onSelectStarterPrompt?.(request)}
+                />
+              </If>
+              <If when={onboardingCtx() === null}>
+                <Empty class="py-16">
+                  <EmptyHeader>
+                    <EmptyMedia variant="icon" icon="sparkles" />
+                    <EmptyTitle title="No messages yet" />
+                    <EmptyDescription description="Send a message below to begin. Use @ to reference workspace files." />
+                  </EmptyHeader>
+                </Empty>
+              </If>
+            </View>
+          );
+        }}
         footer={() => (
           <View style={{ height: props.embedded === true ? 12 : 20 }} />
         )}

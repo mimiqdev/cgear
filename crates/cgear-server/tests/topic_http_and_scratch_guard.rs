@@ -126,7 +126,7 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
             topic_id: topic_id.clone(),
             slug: "http-topic".to_owned(),
             title: "HTTP Topic".to_owned(),
-            brief_md: "Brief body".to_owned(),
+            brief_md: "Coordinate the HTTP security guards and direct-access boundaries across bound repositories.".to_owned(),
             lead_thread_id: lead_thread_id.clone(),
             scratch_project_id: scratch_project_id.clone(),
             provider_instance_id: ProviderInstanceId::new("pi"),
@@ -256,6 +256,37 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
     let history: Vec<TopicMemoryHistoryRecord> = serde_json::from_slice(&body).unwrap();
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].snapshot.slug, "api-style");
+
+    // 5b. POST /api/topics/{id}/starter-suggestions with a non-trivial Brief exercises the
+    //     unavailable-provider fallback path and returns 200 OK with generic starters.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/topics/{topic_id}/starter-suggestions"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let starters: cgear_contracts::TopicStarterSuggestionsResponse =
+        serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        starters.source,
+        cgear_contracts::TopicStarterSuggestionsSource::Fallback
+    );
+    assert_eq!(starters.suggestions.len(), 3);
+    assert_eq!(
+        starters.suggestions[1],
+        "Inspect bound repositories and map key files"
+    );
 
     // 6. MCP cgear_project_read on scratch_project_id:
     //    - Allowed for owning Topic's Lead thread
@@ -641,4 +672,277 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
         .unwrap();
     assert_eq!(clone_resp.status(), StatusCode::FORBIDDEN);
     assert!(!clone_target.exists(), "rejected clone must not write into scratch");
+}
+
+#[tokio::test]
+async fn starter_suggestions_http_cases_404_409_fallback_and_generated() {
+    use async_trait::async_trait;
+    use cgear_contracts::{
+        IsoDateTime, LeadEnforcementLevel, ProviderAdapter, ProviderAdapterError,
+        ProviderApprovalCapabilities, ProviderCapabilities, ProviderDriverKind, ProviderEvent,
+        ProviderInterruptTurnInput, ProviderModelInfo, ProviderOpenSessionInput,
+        ProviderOpenSessionOutput, ProviderRespondRequestInput, ProviderSessionCapabilities,
+        ProviderStartTurnInput, ProviderSteerTurnInput, ProviderStreamingCapabilities,
+        ProviderToolCapabilities, ProviderTurnCapabilities, RuntimePolicyEnforcement, SessionId,
+        TurnItemId,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::{Mutex, mpsc};
+
+    #[derive(Clone)]
+    struct FakeAdapter {
+        id: ProviderInstanceId,
+        open_count: Arc<AtomicUsize>,
+        tx: Arc<Mutex<Option<mpsc::UnboundedSender<ProviderEvent>>>>,
+    }
+    #[async_trait]
+    impl ProviderAdapter for FakeAdapter {
+        fn instance_id(&self) -> &ProviderInstanceId {
+            &self.id
+        }
+        fn driver(&self) -> ProviderDriverKind {
+            ProviderDriverKind::Pi
+        }
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities {
+                sessions: ProviderSessionCapabilities {
+                    supports_model_switch_in_session: true,
+                    supports_runtime_mode_switch_in_session: true,
+                    can_resume_after_restart: true,
+                },
+                turns: ProviderTurnCapabilities {
+                    supports_interrupt: true,
+                    supports_active_steering: true,
+                    supports_queued_messages: true,
+                    emits_turn_started: true,
+                    emits_turn_completed: true,
+                },
+                streaming: ProviderStreamingCapabilities {
+                    streams_assistant_text: true,
+                    streams_reasoning: false,
+                    streams_tool_output: false,
+                },
+                tools: ProviderToolCapabilities {
+                    emits_tool_started: false,
+                    emits_tool_completed: false,
+                    supports_mcp_tools: true,
+                },
+                approvals: ProviderApprovalCapabilities {
+                    supports_command_approval: true,
+                    supports_file_change_approval: true,
+                    supports_structured_questions: false,
+                },
+                runtime_policy_enforcement: RuntimePolicyEnforcement::Native,
+                lead_enforcement: LeadEnforcementLevel::Enforced,
+            }
+        }
+        async fn list_models(&self) -> Result<Vec<ProviderModelInfo>, ProviderAdapterError> {
+            Ok(vec![ProviderModelInfo {
+                id: "deepseek-flash".to_owned(),
+                label: None,
+                description: None,
+                options: Vec::new(),
+                context_window: None,
+                is_default: Some(true),
+            }])
+        }
+        async fn open_session(
+            &self,
+            _: ProviderOpenSessionInput,
+            events: mpsc::UnboundedSender<ProviderEvent>,
+        ) -> Result<ProviderOpenSessionOutput, ProviderAdapterError> {
+            self.open_count.fetch_add(1, Ordering::SeqCst);
+            *self.tx.lock().await = Some(events);
+            Ok(ProviderOpenSessionOutput::created("fake"))
+        }
+        async fn start_turn(
+            &self,
+            input: ProviderStartTurnInput,
+        ) -> Result<(), ProviderAdapterError> {
+            let tx = self.tx.lock().await.clone().expect("events tx");
+            let _ = tx.send(ProviderEvent::TextDelta {
+                thread_id: input.thread_id.clone(),
+                run_id: input.run_id.clone(),
+                item_id: TurnItemId::new("i1"),
+                delta: r#"{"orientation":"Ready.","suggestions":["Map repo","Plan work"]}"#
+                    .to_owned(),
+            });
+            let _ = tx.send(ProviderEvent::TurnSettled {
+                thread_id: input.thread_id,
+                run_id: input.run_id,
+                native_turn_id: None,
+                summary: None,
+                usage: None,
+                completed_at: IsoDateTime::now(),
+            });
+            Ok(())
+        }
+        async fn steer_turn(&self, _: ProviderSteerTurnInput) -> Result<(), ProviderAdapterError> {
+            Ok(())
+        }
+        async fn interrupt_turn(
+            &self,
+            _: ProviderInterruptTurnInput,
+        ) -> Result<(), ProviderAdapterError> {
+            Ok(())
+        }
+        async fn respond_to_request(
+            &self,
+            _: ProviderRespondRequestInput,
+        ) -> Result<(), ProviderAdapterError> {
+            Ok(())
+        }
+        async fn close_session(&self, _: &SessionId) -> Result<(), ProviderAdapterError> {
+            Ok(())
+        }
+    }
+
+    let tmp = TestTempDir::new();
+    let db = Database::open_in_memory().expect("db");
+    let orchestrator = Orchestrator::new(db, OrchestratorConfig::default());
+    orchestrator.set_topic_scratch_root(tmp.path().join("topic-scratch"));
+    let fake = FakeAdapter {
+        id: ProviderInstanceId::new("pi"),
+        open_count: Arc::new(AtomicUsize::new(0)),
+        tx: Arc::new(Mutex::new(None)),
+    };
+    let registry = ProviderRegistry::new();
+    registry.register(Arc::new(fake.clone()), "Pi", true);
+    registry.warm_descriptors().await;
+
+    let state = AppState::new(
+        orchestrator.clone(),
+        registry,
+        "127.0.0.1:0".parse().unwrap(),
+    );
+    let app = build_router(state.clone());
+    let meta = orchestrator.get_or_init_environment_meta().unwrap();
+    let env_desc = EnvironmentDescriptor {
+        environment_id: meta.environment_id,
+        name: meta.display_name,
+        version: state.version.clone(),
+        protocol_version: cgear_contracts::PROTOCOL_VERSION,
+        listen_addr: state.listen_addr.clone(),
+        requires_pairing: true,
+        server_public_key: None,
+        providers: vec![],
+    };
+    let token = {
+        let mut db = state.orchestrator.db().lock().expect("db lock");
+        let invite = create_invite(
+            &mut db,
+            Some("test".to_owned()),
+            vec![AuthScope::OrchestrationRead, AuthScope::OrchestrationOperate],
+            RuntimeMode::FullAccess,
+            300,
+        )
+        .expect("invite");
+        exchange_invite(
+            &mut db,
+            &PairingExchangeRequest {
+                code: invite.code,
+                device_label: "test-device".to_owned(),
+                device_os: None,
+                device_type: None,
+            },
+            env_desc,
+        )
+        .expect("exchange")
+        .access_token
+    };
+
+    let call = |topic_id: &str| {
+        let app = app.clone();
+        let token = token.clone();
+        let uri = format!("/api/topics/{topic_id}/starter-suggestions");
+        async move {
+            app.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    // 1. Missing topic returns 404.
+    assert_eq!(call("missing_topic").await.status(), StatusCode::NOT_FOUND);
+
+    // 2. Empty brief returns fallback with zero opens.
+    let model = ModelSelection {
+        instance_id: ProviderInstanceId::new("pi"),
+        model: "deepseek-flash".to_owned(),
+        options: Vec::new(),
+    };
+    let create_topic = |id: &str, brief: &str| {
+        orchestrator.dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id: TopicId::new(id),
+            slug: id.to_owned(),
+            title: id.to_owned(),
+            brief_md: brief.to_owned(),
+            lead_thread_id: ThreadId::new(format!("lead_{id}")),
+            scratch_project_id: ProjectId::new(format!("scratch_{id}")),
+            provider_instance_id: ProviderInstanceId::new("pi"),
+            model_selection: model.clone(),
+            lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
+            strict_enforcement: false,
+            worker_runtime_ceiling: None,
+            max_auto_turns_per_human_turn: None,
+            projects: Vec::new(),
+        })
+    };
+    assert_eq!(
+        create_topic("topic_short", "").await.unwrap().status,
+        CommandReceiptStatus::Accepted
+    );
+    let resp = call("topic_short").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: cgear_contracts::TopicStarterSuggestionsResponse =
+        serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(body.source, cgear_contracts::TopicStarterSuggestionsSource::Fallback);
+    assert_eq!(fake.open_count.load(Ordering::SeqCst), 0);
+
+    // 3. Valid empty Lead with sufficient brief returns generated response.
+    assert_eq!(
+        create_topic("topic_gen", "Migrate pairing auth tokens cleanly.")
+            .await
+            .unwrap()
+            .status,
+        CommandReceiptStatus::Accepted
+    );
+    let resp = call("topic_gen").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: cgear_contracts::TopicStarterSuggestionsResponse =
+        serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(body.source, cgear_contracts::TopicStarterSuggestionsSource::Generated);
+    assert_eq!(body.suggestions, vec!["Map repo", "Plan work"]);
+    assert_eq!(fake.open_count.load(Ordering::SeqCst), 1);
+
+    // 4. Ineligible Lead thread (wrong project) returns 409 Conflict.
+    assert_eq!(
+        create_topic("topic_bad_lead", "Migrate pairing auth tokens cleanly.")
+            .await
+            .unwrap()
+            .status,
+        CommandReceiptStatus::Accepted
+    );
+    {
+        let db = state.orchestrator.db().lock().expect("db lock");
+        db.connection()
+            .execute(
+                "UPDATE threads SET project_id = 'scratch_topic_short' WHERE id = 'lead_topic_bad_lead'",
+                [],
+            )
+            .expect("corrupt lead project_id");
+    }
+    assert_eq!(call("topic_bad_lead").await.status(), StatusCode::CONFLICT);
 }

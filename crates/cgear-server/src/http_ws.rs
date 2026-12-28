@@ -72,6 +72,7 @@ pub struct AppState {
     pub saved_secrets_key: crate::saved_secrets::SavedSecretsKey,
     pub secret_requests: crate::secret_requests::SecretRequestManager,
     pub pr_watcher: PrWatcher,
+    pub topic_starter_cache: crate::topic_onboarding::TopicStarterCache,
     pub resource_telemetry: Arc<std::sync::RwLock<crate::resource_telemetry::ResourceTelemetryStore>>,
     pub(crate) keep_awake_notify: Arc<tokio::sync::Notify>,
     pub(crate) tailscale_cache: crate::exposure::TailscaleCache,
@@ -205,6 +206,7 @@ impl AppState {
             saved_secrets_key: crate::saved_secrets::SavedSecretsKey::new(),
             secret_requests,
             pr_watcher: PrWatcher::new(),
+            topic_starter_cache: crate::topic_onboarding::TopicStarterCache::new(),
             resource_telemetry: Arc::new(std::sync::RwLock::new(
                 crate::resource_telemetry::ResourceTelemetryStore::new(),
             )),
@@ -952,6 +954,70 @@ async fn get_topic_detail(
         .map_err(|err| ApiError::internal(err.to_string()))?
         .ok_or_else(|| ApiError::not_found(format!("Topic {tid} not found.")))?;
     Ok(Json(detail))
+}
+
+async fn post_topic_starter_suggestions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(topic_id): Path<String>,
+) -> ApiResult<cgear_contracts::TopicStarterSuggestionsResponse> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationOperate)?;
+    let tid = cgear_contracts::TopicId::new(topic_id);
+    let topic = state
+        .orchestrator
+        .get_topic_shell(&tid)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .ok_or_else(|| ApiError::not_found(format!("Topic {tid} not found.")))?;
+    let (bound_projects, lead_item_count, lead_provider_instance_id, lead_model_selection) = {
+        let db = state.db();
+        let conn = db.connection();
+        let lead_thread = ProjectionStore::get_thread_shell(conn, &topic.lead_thread_id)
+            .map_err(|err| ApiError::internal(err.to_string()))?
+            .ok_or_else(|| {
+                ApiError::not_found(format!(
+                    "Lead thread {} for topic {tid} not found.",
+                    topic.lead_thread_id
+                ))
+            })?;
+        if lead_thread.project_id != topic.scratch_project_id
+            || lead_thread.lineage.parent_thread_id.is_some()
+        {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "invalid_lead_thread",
+                format!(
+                    "Thread {} is not an eligible Lead thread for topic {tid}.",
+                    lead_thread.id
+                ),
+                false,
+            ));
+        }
+        let mut projects = Vec::with_capacity(topic.projects.len());
+        for binding in &topic.projects {
+            if let Some(proj) = ProjectionStore::get_project_shell(conn, &binding.project_id)
+                .map_err(|err| ApiError::internal(err.to_string()))?
+            {
+                projects.push((proj.id.to_string(), proj.title));
+            }
+        }
+        (
+            projects,
+            lead_thread.item_count,
+            lead_thread.provider_instance_id,
+            lead_thread.model_selection,
+        )
+    };
+    let response = crate::topic_onboarding::generate_topic_starter_suggestions(
+        &state.registry,
+        &state.topic_starter_cache,
+        &topic,
+        &bound_projects,
+        lead_item_count as usize,
+        Some(&lead_provider_instance_id),
+        Some(&lead_model_selection),
+    )
+    .await;
+    Ok(Json(response))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -2305,6 +2371,10 @@ fn build_inner_router(state: AppState) -> Router {
         .route("/api/projects", get(get_projects))
         .route("/api/topics", get(get_topics))
         .route("/api/topics/{topic_id}", get(get_topic_detail))
+        .route(
+            "/api/topics/{topic_id}/starter-suggestions",
+            post(post_topic_starter_suggestions),
+        )
         .route("/api/topics/{topic_id}/export", post(export_topic_markdown))
         .route(
             "/api/topics/{topic_id}/memory/{entry_id}/history",

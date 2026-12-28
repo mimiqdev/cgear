@@ -643,6 +643,21 @@ pub struct TopicDetail {
     pub memory_entries: Vec<TopicMemoryEntry>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TopicStarterSuggestionsSource {
+    Generated,
+    Fallback,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicStarterSuggestionsResponse {
+    pub orientation: String,
+    pub suggestions: Vec<String>,
+    pub source: TopicStarterSuggestionsSource,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TopicProjectLinkInput {
