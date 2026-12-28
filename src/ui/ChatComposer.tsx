@@ -6020,7 +6020,7 @@ export function ChatComposer(props: ChatComposerProps) {
                 <TooltipContent text={stashPanelOpen() ? "Hide stashed drafts" : "Stashed drafts"} />
               </Tooltip>
             </If>
-            <If when={activeTopicInfo() === null}>
+            <If when={activeTopicInfo() === null || activeTopicInfo()!.topic.leadMode === "full"}>
               <If when={runtimeWarningLabel()}>
                 {(label) => (
                   <View

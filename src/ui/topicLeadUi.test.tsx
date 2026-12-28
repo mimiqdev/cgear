@@ -16,6 +16,20 @@ describe("Topic Lead UI polish", () => {
       expect(app.shows("id:branch-toolbar")).toBe(false);
       expect(app.shows("id:composer-topic-worker-ceiling")).toBe(true);
       expect(app.shows("id:composer-permission-pill")).toBe(false);
+      expect(app.texts("id:topic-lead-mode-badge")).toContain("Read-only");
+      expect(app.texts("id:header-topic-controls").some((t) => t.includes("Enforced"))).toBe(true);
+
+      // Toggle Lead mode to Full: badge flips to Full, Enforced badge hides, permission pill returns.
+      await app.press("id:toggle-lead-mode");
+      await app.waitUntil(() => app.texts("id:topic-lead-mode-badge").includes("Full"));
+      expect(app.texts("id:header-topic-controls").some((t) => t.includes("Enforced"))).toBe(false);
+      await app.waitFor("id:composer-permission-pill");
+
+      // Toggle back to Read-only before checking the remaining empty-state assertions.
+      await app.press("id:toggle-lead-mode");
+      await app.waitUntil(() => app.texts("id:topic-lead-mode-badge").includes("Read-only"));
+      expect(app.texts("id:header-topic-controls").some((t) => t.includes("Enforced"))).toBe(true);
+      expect(app.shows("id:composer-permission-pill")).toBe(false);
 
       // Open Overview action from empty state works.
       await app.press("id:vcs-topic-lead-open-overview");

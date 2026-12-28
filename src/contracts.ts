@@ -1190,6 +1190,7 @@ export interface TokenUsage {
 
 export type ProjectKind = "user" | "topic_scratch";
 export type ThreadContextPolicy = "normal" | "blind";
+export type TopicLeadMode = "read_only" | "full";
 export type TopicStatus = "active" | "done" | "archived";
 export type TopicMemoryKind = "decision" | "constraint" | "fact" | "open_question";
 export type TopicMemoryStatus = "active" | "superseded";
@@ -1254,6 +1255,7 @@ export interface TopicShell {
   briefRevision: number;
   leadThreadId: ThreadId;
   scratchProjectId: ProjectId;
+  leadMode: TopicLeadMode;
   strictEnforcement: boolean;
   workerRuntimeCeiling: RuntimeMode;
   automationPaused: boolean;
@@ -1985,6 +1987,7 @@ export type OrchestrationCommand =
       scratchProjectId: ProjectId;
       providerInstanceId: ProviderInstanceId;
       modelSelection: ModelSelection;
+      leadMode?: TopicLeadMode;
       strictEnforcement?: boolean;
       workerRuntimeCeiling?: RuntimeMode;
       maxAutoTurnsPerHumanTurn?: number;
@@ -1996,6 +1999,7 @@ export type OrchestrationCommand =
       topicId: TopicId;
       expectedRevision?: number;
       title?: string;
+      leadMode?: TopicLeadMode;
       strictEnforcement?: boolean;
       workerRuntimeCeiling?: RuntimeMode;
       automationPaused?: boolean;

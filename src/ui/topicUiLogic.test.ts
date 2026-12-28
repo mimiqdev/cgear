@@ -11,6 +11,7 @@ import {
   filterVisibleTopics,
   formatRuntimeCeilingLabel,
   isOptimisticLockConflict,
+  formatLeadModeLabel,
   isTopicLeadScratchThread,
   narrowRuntimeModeToCeiling,
   resolveTopicEnforcementBadge,
@@ -30,6 +31,7 @@ function makeTopic(overrides: Partial<TopicShell> = {}): TopicShell {
     briefRevision: 1,
     leadThreadId: "th_lead_1",
     scratchProjectId: "proj_scratch_1",
+    leadMode: "read_only",
     strictEnforcement: true,
     workerRuntimeCeiling: "full-access",
     automationPaused: false,
@@ -263,5 +265,59 @@ describe("topicUiLogic", () => {
         topicByLeadThread: null,
       }),
     ).toBe(false);
+  });
+
+  test("formatLeadModeLabel and selectLeadProviderAndModel support full mode", () => {
+    expect(formatLeadModeLabel("read_only")).toBe("Read-only");
+    expect(formatLeadModeLabel("full")).toBe("Full");
+
+    const unsupported: ProviderInstanceDescriptor = {
+      instanceId: "pi",
+      driver: "pi",
+      displayName: "pi",
+      enabled: true,
+      status: { type: "ready" },
+      capabilities: {
+        sessions: {
+          supportsModelSwitchInSession: true,
+          supportsRuntimeModeSwitchInSession: true,
+          canResumeAfterRestart: true,
+        },
+        turns: {
+          supportsInterrupt: true,
+          supportsActiveSteering: true,
+          supportsQueuedMessages: true,
+          emitsTurnStarted: true,
+          emitsTurnCompleted: true,
+        },
+        streaming: {
+          streamsAssistantText: true,
+          streamsReasoning: true,
+          streamsToolOutput: true,
+        },
+        tools: {
+          emitsToolStarted: true,
+          emitsToolCompleted: true,
+          supportsMcpTools: true,
+        },
+        approvals: {
+          supportsCommandApproval: true,
+          supportsFileChangeApproval: true,
+          supportsStructuredQuestions: true,
+        },
+        runtimePolicyEnforcement: "native",
+        leadEnforcement: "unsupported",
+      },
+      models: [{ id: "m1", label: "M1", isDefault: true, options: [] }],
+    };
+    const roResult = selectLeadProviderAndModel([unsupported], {}, true, "read_only");
+    expect(roResult.ok).toBe(false);
+
+    const fullResult = selectLeadProviderAndModel([unsupported], {}, true, "full");
+    expect(fullResult).toEqual({
+      ok: true,
+      providerInstanceId: "pi",
+      modelSelection: { instanceId: "pi", model: "m1", options: [] },
+    });
   });
 });

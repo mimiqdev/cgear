@@ -74,6 +74,7 @@ const TOPIC: TopicShell = {
   briefRevision: 1,
   leadThreadId: LEAD_THREAD_ID,
   scratchProjectId: SCRATCH_PROJECT_ID,
+  leadMode: "read_only",
   strictEnforcement: true,
   workerRuntimeCeiling: "full-access",
   automationPaused: false,
@@ -320,11 +321,25 @@ export default function TopicLeadUiFixture() {
     }
   };
 
+  const toggleLeadMode = () => {
+    const current = store.topics()[0]!;
+    store.topics.set([
+      {
+        ...current,
+        leadMode: current.leadMode === "full" ? "read_only" : "full",
+        revision: current.revision + 1,
+      },
+    ]);
+  };
+
   return (
     <View class="h-full w-full flex-col bg-background">
       <View class="flex-row flex-wrap gap-2 border-b border-border p-1">
         <View role="button" focusable testID="switch-lead" onPress={() => selectMode("lead")}>
           <Text class="text-xs">Lead</Text>
+        </View>
+        <View role="button" focusable testID="toggle-lead-mode" onPress={toggleLeadMode}>
+          <Text class="text-xs">ToggleLeadMode</Text>
         </View>
         <View role="button" focusable testID="switch-worker" onPress={() => selectMode("worker")}>
           <Text class="text-xs">Worker</Text>

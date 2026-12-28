@@ -201,7 +201,7 @@ export function ChatHeader(props: ChatHeaderProps) {
 
   const activeTopicEnforcement = computed(() => {
     const info = activeTopicInfo();
-    if (!info) return null;
+    if (!info || info.topic.leadMode === "full") return null;
     const store = props.registry.getStore(info.environmentId);
     const thread = store?.threads().find((t) => t.id === info.topic.leadThreadId);
     const provider = thread
@@ -1879,6 +1879,13 @@ export function ChatHeader(props: ChatHeaderProps) {
                 class="shrink-0"
               />
             </If>
+
+            <Badge
+              variant={info().topic.leadMode === "full" ? "default" : "outline"}
+              label={info().topic.leadMode === "full" ? "Full" : "Read-only"}
+              testID="topic-lead-mode-badge"
+              class="shrink-0"
+            />
 
             <If when={activeTopicEnforcement()}>
               {(enf) => (

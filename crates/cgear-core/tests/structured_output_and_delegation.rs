@@ -129,6 +129,7 @@ async fn seed_active_provider_session(orch: &Orchestrator, thread_id: &ThreadId)
                 interaction_mode: InteractionMode::Default,
                 model_selection: Some(model_selection()),
                 cwd: Some("/tmp/structured-output-workspace".to_owned()),
+                    lead_gating: None,
                 created_at: now.clone(),
                 updated_at: now.clone(),
                 closed_at: None,

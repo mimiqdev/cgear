@@ -131,6 +131,7 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
             scratch_project_id: scratch_project_id.clone(),
             provider_instance_id: ProviderInstanceId::new("pi"),
             model_selection: test_model(),
+            lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
             strict_enforcement: false,
             worker_runtime_ceiling: None,
             max_auto_turns_per_human_turn: None,

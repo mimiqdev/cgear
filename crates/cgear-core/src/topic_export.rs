@@ -55,6 +55,7 @@ pub fn render_topic_markdown_export(
         "- **Worker Runtime Ceiling**: `{:?}`",
         topic.worker_runtime_ceiling
     );
+    let _ = writeln!(out, "- **Lead Mode**: `{}`", topic.lead_mode.as_str());
     let _ = writeln!(
         out,
         "- **Strict Lead Enforcement**: {}",
