@@ -1,5 +1,6 @@
 import type { ScriptPreviewRequest } from "./previewTarget";
 import type { ClosedPanelView, createClosedPanelViews } from "./closedPanelViews";
+import type { JumpRequest } from "./jumpRequest";
 import {
   cleanup,
   computed,
@@ -81,18 +82,22 @@ import {
 
 export type RightPanelSurface = AnyRightPanelSurface;
 
-export interface RequestedSideChat {
-  readonly threadId: ThreadId;
-  readonly initialDraft?: string;
-  readonly initialCitation?: AssistantCitation;
-  readonly nonce: number;
-}
-
-export interface RequestedPullRequest {
-  readonly nonce: number;
-  readonly reference?: string;
-  readonly url?: string;
-}
+/** Where a right panel jump request lands. */
+export type RightPanelJumpTarget =
+  | { readonly kind: "view"; readonly view: ClosedPanelView }
+  | { readonly kind: "file"; readonly path: string; readonly line?: number }
+  | { readonly kind: "preview"; readonly preview: ScriptPreviewRequest }
+  | { readonly kind: "terminal"; readonly terminalId: string }
+  | { readonly kind: "subagent"; readonly threadId: ThreadId | null }
+  | {
+      readonly kind: "sideChat";
+      readonly threadId: ThreadId;
+      readonly initialDraft?: string;
+      readonly initialCitation?: AssistantCitation;
+    }
+  | { readonly kind: "pullRequest"; readonly reference?: string; readonly url?: string }
+  | { readonly kind: "issue"; readonly issue: Omit<RequestedIssueTarget, "nonce"> }
+  | { readonly kind: "surface"; readonly surface: "changes" | "files" | "terminal" };
 
 export interface RightPanelProps {
   registry: ClientRegistry;
@@ -102,31 +107,13 @@ export interface RightPanelProps {
   panelMode?: "inline" | "overlay";
   onResetWidth?: () => void;
   closedViews?: ReturnType<typeof createClosedPanelViews>;
-  requestedView?: ClosedPanelView | null;
-  onViewRestored?: () => void;
-  requestedPreview?: ScriptPreviewRequest | null;
-  onPreviewOpened?: () => void;
-  requestedTerminalId?: string | null;
-  onTerminalOpened?: () => void;
-  requestedFilePath?: string | null;
-  requestedFileLine?: number;
-  onClearRequestedFile?: () => void;
-  requestedSubagent?: { threadId: ThreadId | null } | null;
-  onClearRequestedSubagent?: () => void;
-  requestedSideChat?: RequestedSideChat | null;
-  onClearRequestedSideChat?: () => void;
+  /** The pending jump for this panel's thread. Call `onJumpHandled` once it ran. */
+  jumpRequest?: JumpRequest<RightPanelJumpTarget> | null;
+  onJumpHandled?: (nonce: number) => void;
   onAddSideChat?: () => void;
   sideChatAvailable?: boolean;
   sideChatDisabledReason?: string | null;
   onAddSideChatToParent?: (thread: ThreadShell) => void;
-  requestedPullRequest?: RequestedPullRequest | null;
-  onClearRequestedPullRequest?: () => void;
-  requestedIssue?: RequestedIssueTarget | null;
-  onClearRequestedIssue?: () => void;
-  requestedChanges?: { nonce: number } | null;
-  onClearRequestedChanges?: () => void;
-  requestedSurface?: { kind: "changes" | "files" | "terminal"; nonce: number } | null;
-  onClearRequestedSurface?: () => void;
   onTerminalFocusChange?: (focused: boolean) => void;
   onCreatePullRequest?: () => void;
   onOpenFile?: (path: string, line?: number) => void;
@@ -248,7 +235,6 @@ export function RightPanel(props: RightPanelProps) {
     Record<string, { initialDraft?: string; initialCitation?: AssistantCitation }>
   >({});
   const hintedSideChatIds = signal<Record<string, boolean>>({});
-  let lastSideChatNonce = -1;
   const hoveredTabId = signal<string | null>(null);
   const focusedTabId = signal<string | null>(null);
   const selection = signal<RightPanelSelection | null>(null);
@@ -922,115 +908,84 @@ export function RightPanel(props: RightPanelProps) {
     });
   }
 
+  // Child tabs finish file, preview and terminal jumps once they have opened the target.
+  const pendingJump = <K extends RightPanelJumpTarget["kind"]>(kind: K) => {
+    const request = props.jumpRequest ?? null;
+    return request !== null && request.target.kind === kind
+      ? (request.target as Extract<RightPanelJumpTarget, { kind: K }>)
+      : null;
+  };
+  const finishJump = (kind: RightPanelJumpTarget["kind"]) => {
+    const request = untracked(() => props.jumpRequest ?? null);
+    if (request !== null && request.target.kind === kind) props.onJumpHandled?.(request.nonce);
+  };
+
   effect(() => {
-    const view = props.requestedView;
-    if (!view || view.environmentId !== environmentId() || view.threadId !== threadId()) return;
+    const request = props.jumpRequest ?? null;
+    if (request === null) return;
     untracked(() => {
-      if (canReopenSurface(view.surface)) openOrActivateSurface(view.surface, { focus: true });
-      props.onViewRestored?.();
-    });
-  });
-
-  effect(() => {
-    if (props.requestedPreview) openOrActivateSurface({ id: "preview", kind: "preview" });
-  });
-
-  effect(() => {
-    if (props.requestedTerminalId) openOrActivateSurface({ id: "terminal", kind: "terminal" });
-  });
-
-  effect(() => {
-    const requested = props.requestedFilePath ?? null;
-    if (requested !== null) {
-      openOrActivateSurface({ id: "files", kind: "files" });
-    }
-  });
-
-  effect(() => {
-    const requested = props.requestedSubagent ?? null;
-    if (requested !== null) {
-      openOrActivateSurface(
-        requested.threadId === null
-          ? { id: "subagents", kind: "subagents" }
-          : threadSurface(requested.threadId),
-      );
-      props.onClearRequestedSubagent?.();
-    }
-  });
-
-  effect(() => {
-    const requested = props.requestedSideChat ?? null;
-    if (requested === null || requested.nonce === lastSideChatNonce) return;
-    lastSideChatNonce = requested.nonce;
-    untracked(() => {
-      hintedSideChatIds.update((current) => ({ ...current, [requested.threadId]: true }));
-      if (requested.initialDraft !== undefined || requested.initialCitation !== undefined) {
-        pendingSideChatInit.update((current) => ({
-          ...current,
-          [requested.threadId]: {
-            ...(requested.initialDraft !== undefined
-              ? { initialDraft: requested.initialDraft }
-              : {}),
-            ...(requested.initialCitation !== undefined
-              ? { initialCitation: requested.initialCitation }
-              : {}),
-          },
-        }));
-      }
-      openOrActivateSurface(threadSurface(requested.threadId), { focus: true });
-      props.onClearRequestedSideChat?.();
-    });
-  });
-
-  effect(() => {
-    const requested = props.requestedPullRequest ?? null;
-    if (requested !== null) {
-      untracked(() => {
-        const reference = requested.reference?.trim();
-        if (reference !== undefined && reference !== "") {
-          requestedPrTarget.set({
-            reference,
-            ...(requested.url !== undefined ? { url: requested.url } : {}),
-            nonce: requested.nonce,
-          });
-        } else {
-          requestedPrTarget.set(null);
+      const target = request.target;
+      switch (target.kind) {
+        case "view":
+          if (canReopenSurface(target.view.surface)) {
+            openOrActivateSurface(target.view.surface, { focus: true });
+          }
+          break;
+        case "file":
+          openOrActivateSurface({ id: "files", kind: "files" });
+          return;
+        case "preview":
+          openOrActivateSurface({ id: "preview", kind: "preview" });
+          return;
+        case "terminal":
+          openOrActivateSurface({ id: "terminal", kind: "terminal" });
+          return;
+        case "subagent":
+          openOrActivateSurface(
+            target.threadId === null
+              ? { id: "subagents", kind: "subagents" }
+              : threadSurface(target.threadId),
+          );
+          break;
+        case "sideChat":
+          hintedSideChatIds.update((current) => ({ ...current, [target.threadId]: true }));
+          if (target.initialDraft !== undefined || target.initialCitation !== undefined) {
+            pendingSideChatInit.update((current) => ({
+              ...current,
+              [target.threadId]: {
+                ...(target.initialDraft !== undefined ? { initialDraft: target.initialDraft } : {}),
+                ...(target.initialCitation !== undefined
+                  ? { initialCitation: target.initialCitation }
+                  : {}),
+              },
+            }));
+          }
+          openOrActivateSurface(threadSurface(target.threadId), { focus: true });
+          break;
+        case "pullRequest": {
+          const reference = target.reference?.trim();
+          requestedPrTarget.set(
+            reference !== undefined && reference !== ""
+              ? {
+                  reference,
+                  ...(target.url !== undefined ? { url: target.url } : {}),
+                  nonce: request.nonce,
+                }
+              : null,
+          );
+          openOrActivateSurface({ id: "pull-request", kind: "pull-request" });
+          break;
         }
-        openOrActivateSurface({ id: "pull-request", kind: "pull-request" });
-        props.onClearRequestedPullRequest?.();
-      });
-    }
-  });
-
-  effect(() => {
-    const requested = props.requestedIssue ?? null;
-    if (requested !== null) {
-      untracked(() => {
-        requestedIssueTarget.set(requested);
-        openOrActivateSurface({ id: "issue", kind: "issue" });
-        props.onClearRequestedIssue?.();
-      });
-    }
-  });
-
-  effect(() => {
-    const requested = props.requestedChanges ?? null;
-    if (requested !== null) {
-      untracked(() => {
-        openOrActivateSurface({ id: "changes", kind: "changes" });
-        props.onClearRequestedChanges?.();
-      });
-    }
-  });
-
-  effect(() => {
-    const requested = props.requestedSurface ?? null;
-    if (requested !== null) {
-      untracked(() => {
-        openOrActivateSurface({ id: requested.kind, kind: requested.kind });
-        props.onClearRequestedSurface?.();
-      });
-    }
+        case "issue":
+          requestedIssueTarget.set({ ...target.issue, nonce: request.nonce });
+          openOrActivateSurface({ id: "issue", kind: "issue" });
+          break;
+        case "surface":
+          openOrActivateSurface({ id: target.surface, kind: target.surface });
+          break;
+      }
+      props.onJumpHandled?.(request.nonce);
+    });
   });
 
   const activeSurface = computed<RightPanelSurface>(
@@ -1666,9 +1621,9 @@ export function RightPanel(props: RightPanelProps) {
           <If when={activeSurface().kind === "files"}>
             <FilesTab
               registry={props.registry}
-              requestedFilePath={props.requestedFilePath ?? null}
-              requestedFileLine={props.requestedFileLine}
-              onFileOpened={() => props.onClearRequestedFile?.()}
+              requestedFilePath={pendingJump("file")?.path ?? null}
+              requestedFileLine={pendingJump("file")?.line}
+              onFileOpened={() => finishJump("file")}
               onOpenTopicOverview={props.onOpenTopicOverview}
             />
           </If>
@@ -1686,13 +1641,14 @@ export function RightPanel(props: RightPanelProps) {
             />
           </If>
           <If when={activeSurface().kind === "preview"}>
-            <PreviewPanel registry={props.registry} requestedPreview={props.requestedPreview}
-              onPreviewOpened={props.onPreviewOpened} />
+            <PreviewPanel registry={props.registry} requestedPreview={pendingJump("preview")?.preview ?? null}
+              onPreviewOpened={() => finishJump("preview")} />
           </If>
           <If when={activeSurface().kind === "terminal"}>
             <TerminalTab registry={props.registry}
               onOpenFile={props.onOpenFile === undefined ? undefined : openPanelFile}
-              requestedTerminalId={props.requestedTerminalId} onTerminalOpened={props.onTerminalOpened}
+              requestedTerminalId={pendingJump("terminal")?.terminalId ?? null}
+              onTerminalOpened={() => finishJump("terminal")}
               onAttachTerminalContext={props.onAttachTerminalContext}
               onTerminalFocusChange={props.onTerminalFocusChange}
               onOpenTopicOverview={props.onOpenTopicOverview} />

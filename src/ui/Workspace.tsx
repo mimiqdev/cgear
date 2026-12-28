@@ -1,5 +1,6 @@
-import { scriptPreviewRequest, type ScriptPreviewRequest } from "./previewTarget";
-import { createClosedPanelViews, type ClosedPanelView } from "./closedPanelViews";
+import { scriptPreviewRequest } from "./previewTarget";
+import { createClosedPanelViews } from "./closedPanelViews";
+import { createJumpChannel } from "./jumpRequest";
 import { onEnvironmentForgotten } from "../runtime/storage";
 import { createNotificationSettings } from "./threadNotifications";
 import type { SettingsTargetId } from "./settingsSearch";
@@ -77,9 +78,8 @@ import {
   type DesktopMenuActions,
 } from "./desktopShell";
 import { PairingDialog } from "./PairingDialog";
-import { RightPanel, type RequestedPullRequest } from "./RightPanel";
+import { RightPanel, type RightPanelJumpTarget } from "./RightPanel";
 import type { TerminalContextChip } from "./terminalContextChips";
-import type { RequestedIssueTarget } from "./IssueDetailPanel";
 import { SettingsDialog } from "./SettingsDialog";
 import { IssuesPage } from "./IssuesPage";
 import { PullRequestsPage } from "./PullRequestsPage";
@@ -97,7 +97,6 @@ import { Sidebar, type SidebarMainPage, type SidebarVimController } from "./Side
 import {
   formatAssistantCitationsForPrompt,
   type AssistantCitation,
-  type AssistantCitationJumpRequest,
 } from "./assistantCitations";
 import {
   formatSideChatThreadReference,
@@ -105,7 +104,12 @@ import {
   resolveThreadOpenRoute,
 } from "./sideChat";
 import { createSideChatController } from "./useSideChat";
-import { Timeline, type QuotedSnippet, type TimelineVimController } from "./Timeline";
+import {
+  Timeline,
+  type QuotedSnippet,
+  type TimelineJumpTarget,
+  type TimelineVimController,
+} from "./Timeline";
 import { VimModeOverlay } from "./VimModeOverlay";
 import { vimModeStore as defaultVimModeStore, type VimAction, type VimModeStore } from "./vimMode";
 import { UiIcon, UiIconButton } from "./icons";
@@ -182,7 +186,6 @@ export function Workspace(props: WorkspaceProps) {
   const activeKeybindings = props.keybindings ?? defaultKeybindingsStore;
   const activeVimMode = props.vimMode ?? defaultVimModeStore;
   const closedViews = createClosedPanelViews(storage);
-  const requestedView = signal<ClosedPanelView | null>(null);
   const activeMainPage = signal<SidebarMainPage>("chat");
   const topicViewMode = signal<TopicViewMode>("chat");
   const activeTopicInfo = computed(() => registry.getActiveTopic());
@@ -828,29 +831,22 @@ export function Workspace(props: WorkspaceProps) {
   const settingsInitialSection = signal<string | undefined>(undefined);
   const settingsInitialProjectId = signal<ProjectId | null>(null);
   const openAddProjectCounter = signal(0);
-  const requestedFile = signal<{ path: string; line?: number } | null>(null);
-  const requestedPreview = signal<ScriptPreviewRequest | null>(null);
-  effect(() => {
-    const req = requestedPreview();
-    if (req && scriptPreviewRequest(registry, req.raw)?.key !== req.key) requestedPreview.set(null);
+  // One-shot jumps into the right panel and the Timeline. Each request belongs to
+  // the thread that was active when it was sent and is dropped when that changes.
+  const activeJumpScope = () => ({
+    environmentId: registry.activeEnvironmentId(),
+    threadId: registry.activeThreadId(),
   });
-  const requestedTerminal = signal<string | null>(null);
-  const requestedSubagent = signal<{ threadId: ThreadId | null } | null>(null);
-  const requestedSideChat = signal<{
-    threadId: ThreadId;
-    initialDraft?: string;
-    initialCitation?: AssistantCitation;
-    nonce: number;
-  } | null>(null);
-  let sideChatRequestNonce = 0;
+  const panelJump = createJumpChannel<RightPanelJumpTarget>(activeJumpScope);
+  const timelineJump = createJumpChannel<TimelineJumpTarget>(activeJumpScope);
+  effect(() => {
+    const request = panelJump.current();
+    if (request?.target.kind !== "preview") return;
+    const { raw, key } = request.target.preview;
+    if (scriptPreviewRequest(registry, raw)?.key !== key) panelJump.handled(request.nonce);
+  });
   const sideChatErrorBanner = signal<string | null>(null);
-  const requestedPullRequest = signal<RequestedPullRequest | null>(null);
-  const requestedIssue = signal<RequestedIssueTarget | null>(null);
-  const requestedChanges = signal<{ nonce: number } | null>(null);
-  const requestedSurface = signal<{ kind: "changes" | "files" | "terminal"; nonce: number } | null>(null);
   const createPrRequestNonce = signal(0);
-  const requestedItemId = signal<TurnItemId | null>(null);
-  let citationActivationCounter = 0;
   let citationInsertNonce = 0;
   const plainQuote = signal<QuotedSnippet | null>(null);
   const terminalContextsByScope = signal<Record<string, TerminalContextChip[]>>({});
@@ -908,7 +904,6 @@ export function Workspace(props: WorkspaceProps) {
       return { ...prev, [key]: next };
     });
   };
-  const requestedCitation = signal<AssistantCitationJumpRequest | null>(null);
   const citationEditorOpen = signal(false);
   const citationInsertRequest = signal<CitationInsertRequest | null>(null);
   const composerSendNonce = signal(0);
@@ -939,7 +934,8 @@ export function Workspace(props: WorkspaceProps) {
 
   const clearActiveQuote = () => {
     plainQuote.set(null);
-    requestedCitation.set(null);
+    const request = timelineJump.current();
+    if (request?.target.kind === "citation") timelineJump.handled(request.nonce);
   };
 
   const openSideChatTabInInspector = (input: {
@@ -947,13 +943,7 @@ export function Workspace(props: WorkspaceProps) {
     initialDraft?: string;
     initialCitation?: AssistantCitation;
   }) => {
-    sideChatRequestNonce += 1;
-    requestedSideChat.set({
-      threadId: input.threadId,
-      ...(input.initialDraft !== undefined ? { initialDraft: input.initialDraft } : {}),
-      ...(input.initialCitation !== undefined ? { initialCitation: input.initialCitation } : {}),
-      nonce: sideChatRequestNonce,
-    });
+    panelJump.request({ kind: "sideChat", ...input });
     openInspector();
   };
 
@@ -978,12 +968,11 @@ export function Workspace(props: WorkspaceProps) {
       }
     }
     if (itemId !== undefined && itemId !== null) {
-      requestedItemId.set(itemId);
+      timelineJump.request({ kind: "item", itemId });
     }
   };
 
   const jumpToCitationSource = (citation: AssistantCitation) => {
-    citationActivationCounter += 1;
     const envId = citation.environmentId;
     const targetShell = findThreadShell(envId, citation.threadId);
     if (targetShell !== null && targetShell.sideChat === true && targetShell.lineage.parentThreadId) {
@@ -998,14 +987,13 @@ export function Workspace(props: WorkspaceProps) {
         registry.selectEnvironmentProjectThread(envId, targetShell.projectId, targetShell.id);
       }
     }
-    requestedCitation.set({ citation, activation: citationActivationCounter });
+    timelineJump.request({ kind: "citation", citation });
   };
 
   effect(() => {
     registry.activeEnvironmentId();
     registry.activeThreadId();
     plainQuote.set(null);
-    requestedCitation.set(null);
     citationEditorOpen.set(false);
     sideChatErrorBanner.set(null);
   });
@@ -1258,38 +1246,40 @@ export function Workspace(props: WorkspaceProps) {
   };
 
   const openFileInInspector = (path: string, line?: number) => {
-    requestedFile.set({ path, line });
+    panelJump.request({ kind: "file", path, ...(line !== undefined ? { line } : {}) });
     openInspector();
   };
 
   const openSubagentInInspector = (childThreadId: ThreadId | null) => {
-    requestedSubagent.set({ threadId: childThreadId });
+    panelJump.request({ kind: "subagent", threadId: childThreadId });
     openInspector();
   };
 
   const openPullRequestInInspector = (target?: { reference?: string; url?: string }) => {
-    requestedPullRequest.update((prev) => ({
-      nonce: (prev?.nonce ?? 0) + 1,
+    panelJump.request({
+      kind: "pullRequest",
       ...(target?.reference ? { reference: target.reference } : {}),
       ...(target?.url ? { url: target.url } : {}),
-    }));
+    });
     openInspector();
   };
 
   const openIssueInInspector = (link: ThreadIssueLink) => {
-    requestedIssue.update((prev) => ({
-      number: link.number,
-      host: link.host,
-      repository: link.repository,
-      url: link.url,
-      title: link.title,
-      nonce: (prev?.nonce ?? 0) + 1,
-    }));
+    panelJump.request({
+      kind: "issue",
+      issue: {
+        number: link.number,
+        host: link.host,
+        repository: link.repository,
+        url: link.url,
+        title: link.title,
+      },
+    });
     openInspector();
   };
 
   const openChangesInInspector = () => {
-    requestedChanges.update((prev) => ({ nonce: (prev?.nonce ?? 0) + 1 }));
+    panelJump.request({ kind: "surface", surface: "changes" });
     openInspector();
   };
 
@@ -1312,7 +1302,6 @@ export function Workspace(props: WorkspaceProps) {
       activeId !== lastMobileThreadId ||
       isCompact !== lastCompact
     ) {
-      if (activeEnvId !== lastMobileEnvId || activeId !== lastMobileThreadId) requestedTerminal.set(null);
       const compactChanged = isCompact !== lastCompact;
       lastMobileEnvId = activeEnvId;
       lastMobileProjectId = activeProjectId;
@@ -1562,7 +1551,7 @@ export function Workspace(props: WorkspaceProps) {
         activeVimMode.activePane.set("timeline");
         return;
       case "openRightPanelTab":
-        requestedSurface.update((prev) => ({ kind: action.tab, nonce: (prev?.nonce ?? 0) + 1 }));
+        panelJump.request({ kind: "surface", surface: action.tab });
         openInspector();
         activeVimMode.activePane.set("right");
         return;
@@ -1735,7 +1724,8 @@ export function Workspace(props: WorkspaceProps) {
         handled = true;
         break;
       case "view.reopenClosed": {
-        if (isAnyDialogOpen() || citationEditorOpen() || requestedView()) return false;
+        if (isAnyDialogOpen() || citationEditorOpen() ||
+          panelJump.current()?.target.kind === "view") return false;
         const view = closedViews.take(({ environmentId, threadId, surface }) => {
           const store = registry.getStore(environmentId);
           if (!store) return registry.initialized() ? "skip" : "pending";
@@ -1754,7 +1744,7 @@ export function Workspace(props: WorkspaceProps) {
         const owner = registry.getStore(view.environmentId)?.threads().find(thread => thread.id === view.threadId);
         if (!owner) return false;
         registry.selectEnvironmentProjectThread(view.environmentId, owner.projectId, owner.id);
-        requestedView.set(view);
+        panelJump.request({ kind: "view", view });
         openInspector();
         handled = true;
         break;
@@ -1971,6 +1961,33 @@ export function Workspace(props: WorkspaceProps) {
       });
     }
   });
+
+  // The inline and overlay inspectors differ only in mode, close action and focus.
+  const renderRightPanel = (panelMode: "inline" | "overlay", onClose: () => void) => (
+    <RightPanel
+      registry={registry}
+      panelMode={panelMode}
+      autoFocusOnMount={panelMode === "overlay"}
+      onClose={onClose}
+      maximized={layout().effectiveInspectorMaximized}
+      onToggleMaximize={() => inspectorMaximized.update((m) => !m)}
+      onResetWidth={resetRightPanelWidth}
+      jumpRequest={panelJump.current()}
+      onJumpHandled={panelJump.handled}
+      onAddSideChat={() => void sideChatController.open()}
+      sideChatAvailable={sideChatAvailable()}
+      sideChatDisabledReason={sideChatDisabledReason()}
+      onAddSideChatToParent={handleAddSideChatToParent}
+      onTerminalFocusChange={(focused) => terminalFocused.set(focused)}
+      onCreatePullRequest={requestCreatePullRequest}
+      onOpenFile={openFileInInspector}
+      onOpenTopicOverview={() => topicViewMode.set("overview")}
+      onAttachTerminalContext={attachTerminalContext}
+      storage={storage}
+      closedViews={closedViews}
+      sessionCache={panelSessionCache}
+    />
+  );
 
   return (
     <View
@@ -2193,8 +2210,8 @@ export function Workspace(props: WorkspaceProps) {
               }}
               onOpenHandoff={openHandoffDialog}
               onOpenCommandPalette={openCommandPaletteDialog}
-              onOpenTerminal={id => { requestedPreview.set(null); requestedTerminal.set(id); openInspector(); }}
-              onOpenScriptPreview={req => { requestedTerminal.set(null); requestedPreview.set(req); openInspector(); }}
+              onOpenTerminal={terminalId => { panelJump.request({ kind: "terminal", terminalId }); openInspector(); }}
+              onOpenScriptPreview={preview => { panelJump.request({ kind: "preview", preview }); openInspector(); }}
               titleBarLeftInset={
                 titleBarInsets().headerLeftInset > 0
                   ? titleBarInsets().headerLeftInset + (!sidebarOpen() ? 36 : 0)
@@ -2387,10 +2404,8 @@ export function Workspace(props: WorkspaceProps) {
                         : undefined
                     }
                     onJumpToCitation={jumpToCitationSource}
-                    requestedItemId={requestedItemId()}
-                    onClearRequestedItem={() => requestedItemId.set(null)}
-                    requestedCitation={requestedCitation()}
-                    onClearRequestedCitation={() => requestedCitation.set(null)}
+                    jumpRequest={timelineJump.current()}
+                    onJumpHandled={timelineJump.handled}
                     onVimController={(controller) => {
                       timelineVimController = controller;
                     }}
@@ -2516,47 +2531,7 @@ export function Workspace(props: WorkspaceProps) {
             testID="workspace-inspector-panel"
           >
             <If when={layout().inlineInspectorVisible}>
-              <RightPanel
-                registry={registry}
-                panelMode="inline"
-                onClose={() => closeInspector(true)}
-                maximized={layout().effectiveInspectorMaximized}
-                onToggleMaximize={() => inspectorMaximized.update((m) => !m)}
-                onResetWidth={resetRightPanelWidth}
-                requestedFilePath={requestedFile()?.path}
-                requestedFileLine={requestedFile()?.line}
-                onClearRequestedFile={() => requestedFile.set(null)}
-                requestedPreview={requestedPreview()}
-                onPreviewOpened={() => requestedPreview.set(null)}
-                requestedTerminalId={requestedTerminal()}
-                onTerminalOpened={() => requestedTerminal.set(null)}
-                requestedSubagent={requestedSubagent()}
-                onClearRequestedSubagent={() => requestedSubagent.set(null)}
-                requestedSideChat={requestedSideChat()}
-                onClearRequestedSideChat={() => requestedSideChat.set(null)}
-                onAddSideChat={() => void sideChatController.open()}
-                sideChatAvailable={sideChatAvailable()}
-                sideChatDisabledReason={sideChatDisabledReason()}
-                onAddSideChatToParent={handleAddSideChatToParent}
-                requestedPullRequest={requestedPullRequest()}
-                onClearRequestedPullRequest={() => requestedPullRequest.set(null)}
-                requestedIssue={requestedIssue()}
-                onClearRequestedIssue={() => requestedIssue.set(null)}
-                requestedChanges={requestedChanges()}
-                onClearRequestedChanges={() => requestedChanges.set(null)}
-                requestedSurface={requestedSurface()}
-                onClearRequestedSurface={() => requestedSurface.set(null)}
-                onTerminalFocusChange={(focused) => terminalFocused.set(focused)}
-                onCreatePullRequest={requestCreatePullRequest}
-                onOpenFile={openFileInInspector}
-                onOpenTopicOverview={() => topicViewMode.set("overview")}
-                onAttachTerminalContext={attachTerminalContext}
-                storage={storage}
-                closedViews={closedViews}
-                requestedView={requestedView()}
-                onViewRestored={() => requestedView.set(null)}
-                sessionCache={panelSessionCache}
-              />
+                {renderRightPanel("inline", () => closeInspector(true))}
             </If>
           </View>
         </ResizablePanel>
@@ -2671,48 +2646,7 @@ export function Workspace(props: WorkspaceProps) {
             class="h-full shrink-0 border-l border-border bg-background shadow-lg"
             testID="inspector-overlay-drawer"
           >
-            <RightPanel
-              registry={registry}
-              panelMode="overlay"
-              autoFocusOnMount
-              onClose={() => closeInspectorOverlay(true)}
-              maximized={layout().effectiveInspectorMaximized}
-              onToggleMaximize={() => inspectorMaximized.update((m) => !m)}
-              onResetWidth={resetRightPanelWidth}
-              requestedFilePath={requestedFile()?.path}
-              requestedFileLine={requestedFile()?.line}
-              onClearRequestedFile={() => requestedFile.set(null)}
-              requestedPreview={requestedPreview()}
-              onPreviewOpened={() => requestedPreview.set(null)}
-              requestedTerminalId={requestedTerminal()}
-              onTerminalOpened={() => requestedTerminal.set(null)}
-              requestedSubagent={requestedSubagent()}
-              onClearRequestedSubagent={() => requestedSubagent.set(null)}
-              requestedSideChat={requestedSideChat()}
-              onClearRequestedSideChat={() => requestedSideChat.set(null)}
-              onAddSideChat={() => void sideChatController.open()}
-              sideChatAvailable={sideChatAvailable()}
-              sideChatDisabledReason={sideChatDisabledReason()}
-              onAddSideChatToParent={handleAddSideChatToParent}
-              requestedPullRequest={requestedPullRequest()}
-              onClearRequestedPullRequest={() => requestedPullRequest.set(null)}
-              requestedIssue={requestedIssue()}
-              onClearRequestedIssue={() => requestedIssue.set(null)}
-              requestedChanges={requestedChanges()}
-              onClearRequestedChanges={() => requestedChanges.set(null)}
-              requestedSurface={requestedSurface()}
-              onClearRequestedSurface={() => requestedSurface.set(null)}
-              onTerminalFocusChange={(focused) => terminalFocused.set(focused)}
-              onCreatePullRequest={requestCreatePullRequest}
-              onOpenFile={openFileInInspector}
-              onOpenTopicOverview={() => topicViewMode.set("overview")}
-              onAttachTerminalContext={attachTerminalContext}
-              storage={storage}
-              closedViews={closedViews}
-              requestedView={requestedView()}
-              onViewRestored={() => requestedView.set(null)}
-              sessionCache={panelSessionCache}
-            />
+            {renderRightPanel("overlay", () => closeInspectorOverlay(true))}
           </View>
         </View>
       </If>
@@ -2759,7 +2693,7 @@ export function Workspace(props: WorkspaceProps) {
               return;
             }
             registry.selectEnvironmentProjectThread(envId, projectId, threadId);
-            requestedItemId.set(itemId);
+            if (itemId !== null) timelineJump.request({ kind: "item", itemId });
           }}
         />
       </If>
