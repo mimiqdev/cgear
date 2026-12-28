@@ -121,11 +121,6 @@ function inferThreadId(msg: ThreadStreamMessage): ThreadId | null {
   }
 }
 
-/**
- * Reactive per-environment state store: connection metadata, shell lists, and
- * per-thread detail caches keyed by thread id so a late event for an old
- * selection can never overwrite the newly selected thread.
- */
 const threadRemovedListeners = new Set<
   (environmentId: EnvironmentId, threadId: ThreadId) => void
 >();
@@ -138,6 +133,11 @@ export function onThreadRemoved(
   return () => { threadRemovedListeners.delete(listener); };
 }
 
+/**
+ * Reactive per-environment state store: connection metadata, shell lists, and
+ * per-thread detail caches keyed by thread id so a late event for an old
+ * selection can never overwrite the newly selected thread.
+ */
 export class EnvironmentStore {
   private readonly gitActions = new Map<string, { threadId: ThreadId; report: (phase: string, hook?: GitHookProgress) => void }>();
 
