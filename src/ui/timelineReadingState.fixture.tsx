@@ -11,7 +11,8 @@ import type {
 } from "../contracts";
 import { EnvironmentStore } from "../runtime/environmentStore";
 import { ClientRegistry } from "../runtime/registry";
-import { Timeline } from "./Timeline";
+import { Timeline, type TimelineJumpTarget } from "./Timeline";
+import type { JumpRequest } from "./jumpRequest";
 
 const ENV_ID = "env-reading-test" as EnvironmentId;
 const PROJECT_ID = "proj-reading" as ProjectId;
@@ -113,7 +114,8 @@ function Fixture() {
   internal.activeThreadId.set("a" as ThreadId);
 
   const shown = signal(true);
-  const requested = signal<TurnItemId | null>(null);
+  const requested = signal<JumpRequest<TimelineJumpTarget> | null>(null);
+  let nonce = 0;
 
   const select = (threadId: ThreadId) => internal.activeThreadId.set(threadId);
   const appendToA = () => {
@@ -143,7 +145,7 @@ function Fixture() {
         <Control
           id="open-a-target"
           onPress={() => {
-            requested.set("a-n5" as TurnItemId);
+            requested.set({ target: { kind: "item", itemId: "a-n5" as TurnItemId }, nonce: ++nonce });
             select("a" as ThreadId);
           }}
         />
@@ -153,8 +155,8 @@ function Fixture() {
           shown() ? (
             <Timeline
               registry={registry}
-              requestedItemId={requested()}
-              onClearRequestedItem={() => requested.set(null)}
+              jumpRequest={requested()}
+              onJumpHandled={() => requested.set(null)}
             />
           ) : null
         }

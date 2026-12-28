@@ -8,6 +8,7 @@ import type {
 } from "../contracts";
 import {
   allowedWorkerCeilingModes,
+  describeDelegationChange,
   filterVisibleTopics,
   formatEnvironmentChoiceLabel,
   formatLeadModeLabel,
@@ -576,5 +577,19 @@ describe("topicUiLogic", () => {
       options: [],
     });
     expect(loadLastUsedLeadModel("env_b", fakeStorage)).toBeNull();
+  });
+});
+
+describe("describeDelegationChange", () => {
+  test("names the constraint and both revisions, and says a withdrawn rule no longer applies", () => {
+    expect(
+      describeDelegationChange({ kind: "constraint_revised", slug: "api-v2", fromRevision: 1, toRevision: 3 }),
+    ).toBe("Constraint api-v2 revised (rev 1 → 3)");
+    expect(describeDelegationChange({ kind: "constraint_withdrawn", slug: "api-v1", fromRevision: 2 })).toBe(
+      "Constraint api-v1 withdrawn (was rev 2)",
+    );
+    expect(describeDelegationChange({ kind: "correction_added", itemId: "item_1" })).toBe(
+      "New message to the Lead",
+    );
   });
 });

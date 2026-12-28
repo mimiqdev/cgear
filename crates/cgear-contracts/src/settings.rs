@@ -46,6 +46,10 @@ pub struct ServerSettings {
     /// Automatically continue interrupted threads after a server restart (default true, matching T3 Code).
     #[serde(default = "default_true")]
     pub continue_threads_after_server_update: bool,
+    /// Lets a full-access peer link get a one-time client pairing code for this host,
+    /// so a person viewing a linked thread can connect here in one step (default true, matching T3 Code).
+    #[serde(default = "default_true")]
+    pub allow_peer_client_pairing: bool,
     /// Milliseconds between active Git status fetches. Zero disables background fetch.
     #[serde(default = "default_git_fetch_interval")]
     pub automatic_git_fetch_interval: u64,
@@ -73,6 +77,7 @@ impl Default for ServerSettings {
             auto_title_enabled: true,
             keep_awake_while_agents_work: true,
             continue_threads_after_server_update: true,
+            allow_peer_client_pairing: true,
             automatic_git_fetch_interval: default_git_fetch_interval(),
             pi_bin: None,
             codex_bin: None,
@@ -111,6 +116,33 @@ pub struct McpServerConfig {
     pub name: String,
     pub transport: McpTransport,
     pub enabled: bool,
+    pub created_at: IsoDateTime,
+    pub updated_at: IsoDateTime,
+}
+
+/// A reusable Worker role saved in the Lead's environment. Every field only fills or narrows a
+/// `delegate_task` call; a preset never carries Topic, project, task, or secret content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerPreset {
+    pub id: String,
+    pub name: String,
+    /// Role and responsibility text added to the Worker's instructions.
+    #[serde(default)]
+    pub responsibility: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_selection: Option<ModelSelection>,
+    /// Upper bound for the Worker's runtime mode; never raises the delegation ceiling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_ceiling: Option<RuntimeMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interaction_mode: Option<crate::permissions::InteractionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<WorkspaceMode>,
+    /// Blind reviewers get fresh context and default-deny MCP isolation.
+    #[serde(default)]
+    pub blind: bool,
+    pub revision: u32,
     pub created_at: IsoDateTime,
     pub updated_at: IsoDateTime,
 }

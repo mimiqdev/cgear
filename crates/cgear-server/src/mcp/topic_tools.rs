@@ -126,6 +126,10 @@ pub(super) fn definitions() -> Vec<Value> {
                             "required": ["threadId", "sentAt"],
                             "additionalProperties": false
                         }
+                    },
+                    "projectId": {
+                        "type": "string",
+                        "description": "Optional bound project this entry applies to. Workers in other projects never receive it. Omit for a Topic-wide entry; an update without it makes the entry Topic-wide."
                     }
                 },
                 "required": ["slug", "kind", "content"],
@@ -194,6 +198,44 @@ pub(super) fn definitions() -> Vec<Value> {
                     }
                 },
                 "required": ["threadId"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "cgear_task_context_get",
+            "description": "Read the delegation context C-Gear attached to this Worker's task: the user's messages behind it and the Topic constraints it must follow, at the revisions used. Without itemId, slug or brief it returns an index with byte sizes and any requirements that changed since (stale). With one of them it returns that text in full, paged by offset. Only reads this thread's own tasks.",
+            "annotations": { "readOnlyHint": true },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "taskId": {
+                        "type": "string",
+                        "description": "Optional task ID; defaults to the latest task this thread ran."
+                    },
+                    "itemId": {
+                        "type": "string",
+                        "description": "Return the full text of this source message."
+                    },
+                    "slug": {
+                        "type": "string",
+                        "description": "Return the full content of this constraint."
+                    },
+                    "brief": {
+                        "type": "boolean",
+                        "description": "Return the full Topic Brief the context used."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Byte offset into the text (default 0); use nextOffset to continue."
+                    },
+                    "maxBytes": {
+                        "type": "integer",
+                        "minimum": 256,
+                        "maximum": 24000,
+                        "description": "Maximum text bytes to return (default 16000)."
+                    }
+                },
                 "additionalProperties": false
             }
         }),
@@ -445,6 +487,12 @@ impl OrchestratorMcpService {
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
         let source_anchors = parse_source_anchors(args.get("sourceAnchors"))?;
+        let project_id = args
+            .get("projectId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(cgear_contracts::ProjectId::new);
 
         let receipt = self
             .orchestrator
@@ -460,6 +508,7 @@ impl OrchestratorMcpService {
                     source_anchors,
                     event_date,
                     review_after,
+                    project_id,
                 },
             )
             .await
@@ -533,4 +582,141 @@ impl OrchestratorMcpService {
         };
         Ok(json!({ "action": "superseded", "entry": updated }))
     }
+}
+
+const TASK_CONTEXT_ARGUMENTS: &[&str] =
+    &["taskId", "itemId", "slug", "brief", "offset", "maxBytes"];
+
+/// One page of `text` starting at byte `offset`, moved forward to a character boundary.
+fn text_page(text: &str, offset: usize, max_bytes: usize) -> Value {
+    let mut start = offset.min(text.len());
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let rest = &text[start..];
+    let (slice, truncated) = cgear_core::topic_prompt::utf8_safe_truncate(rest, max_bytes);
+    json!({
+        "text": slice,
+        "offset": start,
+        "totalBytes": text.len(),
+        "nextOffset": truncated.then_some(start + slice.len()),
+    })
+}
+
+impl OrchestratorMcpService {
+    pub(super) fn cgear_task_context_get(&self, args: &Value) -> Result<Value, McpToolError> {
+        if let Some(unknown) = args
+            .as_object()
+            .and_then(|map| map.keys().find(|key| !TASK_CONTEXT_ARGUMENTS.contains(&key.as_str())))
+        {
+            return Err(McpToolError::invalid(format!("Unknown argument `{unknown}`.")));
+        }
+        let item_id = args.get("itemId").and_then(Value::as_str);
+        let slug = args.get("slug").and_then(Value::as_str);
+        let brief = args.get("brief").and_then(Value::as_bool).unwrap_or(false);
+        if [item_id.is_some(), slug.is_some(), brief].iter().filter(|b| **b).count() > 1 {
+            return Err(McpToolError::invalid(
+                "Pass at most one of `itemId`, `slug` or `brief`.",
+            ));
+        }
+        let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let max_bytes = match args.get("maxBytes").and_then(Value::as_u64) {
+            None => 16_000,
+            Some(n @ 256..=24_000) => n as usize,
+            Some(_) => return Err(McpToolError::invalid("`maxBytes` must be from 256 to 24000")),
+        };
+
+        let caller = &self.scope.parent_thread_id;
+        let context = {
+            let db = self
+                .orchestrator
+                .db()
+                .lock()
+                .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+            let conn = db.connection();
+            match args.get("taskId").and_then(Value::as_str) {
+                Some(task_id) => ProjectionStore::get_delegation_context(
+                    conn,
+                    &DelegatedTaskId::new(task_id),
+                )
+                .map_err(|e| McpToolError::internal(e.to_string()))?
+                .filter(|ctx| &ctx.child_thread_id == caller),
+                None => ProjectionStore::list_delegation_contexts_for_child(conn, caller, 1)
+                    .map_err(|e| McpToolError::internal(e.to_string()))?
+                    .pop(),
+            }
+        }
+        .ok_or_else(|| {
+            McpToolError::not_found("No delegation context exists for a task in this thread.")
+        })?;
+
+        if let Some(item_id) = item_id {
+            let source = context
+                .sources
+                .iter()
+                .find(|s| s.item_id.as_str() == item_id)
+                .ok_or_else(|| McpToolError::not_found(format!("Source `{item_id}` is not part of this context.")))?;
+            let mut page = text_page(&source.text, offset, max_bytes);
+            page["itemId"] = json!(source.item_id);
+            page["role"] = json!(source.role);
+            page["sentAt"] = json!(source.sent_at);
+            return Ok(page);
+        }
+        if let Some(slug) = slug {
+            let constraint = context
+                .constraints
+                .iter()
+                .find(|c| c.slug == slug)
+                .ok_or_else(|| McpToolError::not_found(format!("Constraint `{slug}` is not part of this context.")))?;
+            let mut page = text_page(&constraint.content, offset, max_bytes);
+            page["slug"] = json!(constraint.slug);
+            page["revision"] = json!(constraint.revision);
+            page["locked"] = json!(constraint.locked);
+            return Ok(page);
+        }
+        if brief {
+            let text = context.brief.as_deref().ok_or_else(|| {
+                McpToolError::not_found("This context carries no Topic Brief.")
+            })?;
+            let mut page = text_page(text, offset, max_bytes);
+            page["briefRevision"] = json!(context.brief_revision);
+            return Ok(page);
+        }
+        Ok(delegation_context_index(&context))
+    }
+}
+
+/// Index of a delegation context without long text: identities, revisions, sizes, staleness.
+pub(super) fn delegation_context_index(context: &cgear_contracts::DelegationContextRecord) -> Value {
+    json!({
+        "taskId": context.task_id,
+        "revision": context.revision,
+        "runId": context.run_id,
+        "originRunId": context.origin_run_id,
+        "projectId": context.project_id,
+        "contextPolicy": context.context_policy,
+        "assembledAt": context.assembled_at,
+        "topicRevision": context.topic_revision,
+        "briefRevision": context.brief_revision,
+        "sources": context.sources.iter().map(|s| json!({
+            "itemId": s.item_id,
+            "role": s.role,
+            "sentAt": s.sent_at,
+            "bytes": s.text.len(),
+        })).collect::<Vec<_>>(),
+        "constraints": context.constraints.iter().map(|c| json!({
+            "slug": c.slug,
+            "kind": c.kind,
+            "revision": c.revision,
+            "locked": c.locked,
+            "projectId": c.project_id,
+            "bytes": c.content.len(),
+        })).collect::<Vec<_>>(),
+        "changes": context.changes,
+        "stale": context.stale.as_ref().map(|stale| json!({
+            "since": stale.since,
+            "changes": stale.changes,
+            "summary": cgear_core::delegation_context::describe_stale(stale),
+        })),
+    })
 }

@@ -1628,6 +1628,7 @@ mod tests {
                         unsettled_at: None,
                         snoozed_until: None,
                         last_visited_at: None,
+                        last_activity_at: None,
                         unread_override: false,
                         tags: Vec::new(),
                         group: None,

@@ -298,6 +298,7 @@ test("pending shell reconciliation resists older WS threadUpserted without marki
     itemCount: 3,
     title: "After takeover",
     updatedAt: "2026-01-01T00:04:00Z",
+    lastActivityAt: "2026-01-01T00:04:00Z",
     linkOrigin: { sourceEnvironmentId: "env-remote", linkId: "link-1", fenced: false },
   });
   store.applyShellMessage({ type: "threadUpserted", seq: 13, thread: newerWs });
@@ -330,7 +331,12 @@ test("deleted threads ignore late thread stream and HTTP reconcile updates until
   store.applyShellMessage({
     type: "threadUpserted",
     seq: 6,
-    thread: { ...t1, itemCount: 2, updatedAt: "2026-01-01T00:02:00Z" },
+    thread: {
+      ...t1,
+      itemCount: 2,
+      updatedAt: "2026-01-01T00:02:00Z",
+      lastActivityAt: "2026-01-01T00:02:00Z",
+    },
   });
   expect(store.isThreadUnread("t1")).toBe(true);
 

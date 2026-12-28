@@ -1,31 +1,13 @@
 import { NotificationOptions } from "./ThreadNotificationsControl";
 import { createNotificationSettings, type NotificationSettings } from "./threadNotifications";
-import type { InputRef, JSX, ViewRef } from "nsh";
+import type { InputRef, ViewRef } from "nsh";
 import { cleanup, colorScheme, computed, effect, Scroll, setColorScheme, signal, Text, View } from "nsh";
 import { isAvailable as isDesktopAvailable } from "nsh/desktop";
 import { Button as BaseButton, Dialog, Input as BaseInput, NumberInput } from "nsh/base";
 import {
-  Alert,
-  AlertDescription,
   Badge,
   Button,
-  Card,
-  CardAction,
   CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-  Empty,
-  EmptyContent,
-  EmptyDescription,
-  EmptyHeader,
-  EmptyMedia,
-  EmptyTitle,
-  Field,
-  FieldContent,
-  FieldDescription,
-  FieldLabel,
-  Input,
   Select,
   Separator,
   Spinner,
@@ -33,7 +15,6 @@ import {
   Tabs,
   TabsList,
   TabsTrigger,
-  Textarea,
   toast,
   type IconName as ShadcnIconName,
 } from "nsh-shadcn";
@@ -49,8 +30,6 @@ import type {
   ProviderInstanceDescriptor,
   ProviderStatus,
   RuntimeMode,
-  ScheduledTaskRecord,
-  ScheduledThreadStrategy,
   ServerSettings,
   WorkspaceMode,
 } from "../contracts";
@@ -73,7 +52,6 @@ import {
   runtimeModeDescription,
   runtimeModeLabel,
   type StatusMeta,
-  type Tone,
 } from "./logic";
 import { AppearanceSettings } from "./AppearanceSettings";
 import {
@@ -103,8 +81,11 @@ import { ImportSessionsDialog } from "./ImportSessionsDialog";
 import { LocalServerSettingsCard } from "./LocalServerSettingsCard";
 import { DesktopUpdatesCard } from "./DesktopUpdatesCard";
 import { McpSettingsPanel } from "./McpSettingsPanel";
+import { ScheduledTasksSettingsPanel } from "./ScheduledTasksSettingsPanel";
+import { createScheduledTasksSettings } from "./scheduledTasksSettings";
 import { ProjectProfilePanel } from "./ProjectProfilePanel";
 import { SecretsSettingsPanel } from "./SecretsSettingsPanel";
+import { WorkerPresetsPanel } from "./WorkerPresetsPanel";
 import { StorageSettingsPanel } from "./StorageSettingsPanel";
 import { UsagePanel } from "./UsagePanel";
 import { UiIcon } from "./icons";
@@ -131,14 +112,29 @@ import {
   projectResetScopeKey,
   searchSettingsItems,
   settingsScopeBadgeLabel,
-  settingsScopeBadgeTone,
   shouldApplyScopedModelResult,
   shouldClearSearchOnEscape,
-  type SettingsFieldScope,
   type SettingsSearchItem,
   type SettingsSection,
   type SettingsTargetId,
 } from "./settingsSearch";
+import {
+  NoServerNotice,
+  RUNTIME_MODE_ITEMS,
+  SettingsField,
+  SettingsGroup,
+  SettingsRow,
+  SettingsSectionHeading,
+  SettingsShortInput,
+  SettingsSwitch,
+  TargetAnchor,
+  ToneAlert,
+  WORKSPACE_MODES,
+  WORKSPACE_MODE_ITEMS,
+  badgeToneClass,
+  badgeVariantForTone,
+  formatTimestamp,
+} from "./SettingsPrimitives";
 
 export interface SettingsDialogProps {
   keybindings?: KeybindingsStore;
@@ -162,6 +158,7 @@ const VALID_SECTIONS: readonly SettingsSection[] = [
   "providers",
   "mcp",
   "secrets",
+  "workers",
   "environments",
   "scheduler",
   "storage",
@@ -175,8 +172,6 @@ function resolveInitialSection(value: string | undefined): SettingsSection | nul
     ? (value as SettingsSection)
     : null;
 }
-
-type ScheduleKind = "cron" | "one-shot";
 
 interface SectionNavItem {
   readonly id: SettingsSection;
@@ -224,6 +219,12 @@ const SECTION_NAV: readonly SectionNavItem[] = [
     icon: "keyRound",
   },
   {
+    id: "workers",
+    label: SETTINGS_SECTION_LABELS.workers,
+    description: "Reusable Worker roles",
+    icon: "bot",
+  },
+  {
     id: "environments",
     label: SETTINGS_SECTION_LABELS.environments,
     description: "Invites & sessions",
@@ -265,7 +266,7 @@ const NAV_GROUPS: readonly SectionNavGroup[] = [
   {
     id: "agents",
     heading: "Agents",
-    items: ["providers", "mcp", "secrets", "scheduler"],
+    items: ["providers", "mcp", "secrets", "workers", "scheduler"],
   },
   {
     id: "code",
@@ -297,23 +298,6 @@ const THEME_ITEMS = [
   { value: "light", title: "Light" },
 ];
 
-const RUNTIME_MODE_ITEMS = RUNTIME_MODES.map((mode) => ({
-  value: mode,
-  title: runtimeModeLabel(mode),
-}));
-
-const WORKSPACE_MODES: readonly WorkspaceMode[] = ["shared", "worktree"];
-
-const WORKSPACE_MODE_ITEMS = [
-  { value: "shared", title: "Shared workspace" },
-  { value: "worktree", title: "Isolated git worktree" },
-];
-
-const SCHEDULE_KIND_ITEMS = [
-  { value: "cron", title: "Cron expression" },
-  { value: "one-shot", title: "One-shot ISO" },
-];
-
 const AUTO_COMPACT_ITEMS = [
   { value: "off", title: "Off" },
   { value: "60000", title: "60k tokens" },
@@ -340,33 +324,13 @@ function autoCompactIdleValue(minutes: number | null): string {
   return String(minutes);
 }
 
-const SCHEDULED_THREAD_STRATEGY_ITEMS = [
-  { value: "reuse", title: "Reuse thread" },
-  { value: "new_thread", title: "New thread per run" },
-];
-
-function threadStrategyBadgeLabel(strategy: ScheduledThreadStrategy | undefined): string {
-  return strategy === "new_thread" ? "New thread" : "Reuse thread";
-}
-
-const DEFAULT_OVERRIDE_VALUE = "__default__";
-
-const OPTIONAL_RUNTIME_MODE_ITEMS = [
-  { value: DEFAULT_OVERRIDE_VALUE, title: "Server default" },
-  ...RUNTIME_MODE_ITEMS,
-];
-
-const OPTIONAL_WORKSPACE_MODE_ITEMS = [
-  { value: DEFAULT_OVERRIDE_VALUE, title: "Server default" },
-  ...WORKSPACE_MODE_ITEMS,
-];
-
 const DEFAULT_SETTINGS: ServerSettings = {
   defaultRuntimeMode: "approval-required",
   defaultWorkspaceMode: "shared",
   autoTitleEnabled: true,
   keepAwakeWhileAgentsWork: true,
   continueThreadsAfterServerUpdate: true,
+  allowPeerClientPairing: true,
   automaticGitFetchInterval: 30_000,
   piBin: null,
   codexBin: null,
@@ -401,47 +365,6 @@ function providerStatusDetail(status: ProviderStatus): string | null {
   return null;
 }
 
-function formatTimestamp(iso: string | null | undefined): string {
-  if (iso === undefined || iso === null || iso === "") return "—";
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleString();
-}
-
-const SHADCN_INPUT_CLASS =
-  "shrink h-9 w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs transition outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30";
-
-const SHADCN_TEXTAREA_CLASS =
-  "w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-2 text-sm shadow-xs transition outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30";
-
-function badgeVariantForTone(tone: Tone): "default" | "secondary" | "destructive" | "outline" {
-  switch (tone) {
-    case "danger":
-      return "destructive";
-    case "accent":
-      return "default";
-    case "success":
-    case "warning":
-    case "info":
-      return "outline";
-    case "neutral":
-      return "secondary";
-  }
-}
-
-function badgeToneClass(tone: Tone): string | undefined {
-  switch (tone) {
-    case "success":
-      return "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:border-emerald-400/30 dark:text-emerald-300";
-    case "warning":
-      return "border-amber-500/30 bg-amber-500/10 text-amber-800 dark:border-amber-400/30 dark:text-amber-300";
-    case "info":
-      return "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:border-sky-400/30 dark:text-sky-300";
-    default:
-      return undefined;
-  }
-}
-
 function shadcnNavIcon(id: SettingsSection): ShadcnIconName {
   switch (id) {
     case "general":
@@ -454,6 +377,8 @@ function shadcnNavIcon(id: SettingsSection): ShadcnIconName {
       return "terminal";
     case "secrets":
       return "lock";
+    case "workers":
+      return "bot";
     case "environments":
       return "lock";
     case "scheduler":
@@ -465,251 +390,6 @@ function shadcnNavIcon(id: SettingsSection): ShadcnIconName {
     case "diagnostics":
       return "command";
   }
-}
-
-function ToneAlert(props: {
-  message: string | null | undefined;
-  tone?: "error" | "warning" | "info" | "success";
-  actionLabel?: string;
-  onAction?: () => void;
-}) {
-  return (
-    <If when={props.message}>
-      {(message) => {
-        const tone = props.tone ?? "error";
-        const icon: ShadcnIconName =
-          tone === "error"
-            ? "octagon-x"
-            : tone === "warning"
-              ? "triangle-alert"
-              : tone === "success"
-                ? "circle-check"
-                : "info";
-        const cls =
-          tone === "warning"
-            ? "border-amber-500/35 bg-amber-500/10 text-amber-800 dark:border-amber-400/30 dark:text-amber-300"
-            : tone === "success"
-              ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:border-emerald-400/30 dark:text-emerald-300"
-              : undefined;
-        return (
-          <Alert
-            variant={tone === "error" ? "destructive" : "default"}
-            icon={icon}
-            class={cls}
-          >
-            <View class="flex-row items-center justify-between gap-3">
-              <AlertDescription description={message()} class="flex-1" />
-              <If when={props.actionLabel && props.onAction}>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  label={props.actionLabel}
-                  onPress={() => props.onAction?.()}
-                />
-              </If>
-            </View>
-          </Alert>
-        );
-      }}
-    </If>
-  );
-}
-
-interface SettingsFieldProps {
-  label?: string;
-  value: string;
-  onChange: (value: string) => void;
-  placeholder?: string;
-  multiline?: boolean;
-  minHeight?: number;
-  hint?: string;
-  mono?: boolean;
-  testID?: string;
-  onSubmit?: () => void;
-  onInputRef?: (el: InputRef | null) => void;
-}
-
-function SettingsField(props: SettingsFieldProps) {
-  return (
-    <View class="gap-1.5 min-w-0">
-      <If when={props.label}>
-        {(label) => <FieldLabel label={label()} />}
-      </If>
-      <BaseInput
-        ref={(el) => props.onInputRef?.(el)}
-        testID={props.testID}
-        value={props.value}
-        onChange={({ value }) => props.onChange(value)}
-        onSubmit={() => props.onSubmit?.()}
-        placeholder={props.placeholder}
-        multiline={props.multiline}
-        submitBehavior={props.multiline ? "newline" : "submit"}
-        autoCapitalize="none"
-        autoCorrect={false}
-        style={
-          props.multiline
-            ? { minHeight: props.minHeight ?? 84 }
-            : undefined
-        }
-        class={`${props.multiline ? SHADCN_TEXTAREA_CLASS : SHADCN_INPUT_CLASS}${props.mono ? " font-mono" : ""}`}
-      />
-      <If when={props.hint}>
-        {(hint) => <FieldDescription label={hint()} />}
-      </If>
-    </View>
-  );
-}
-
-function SettingsSwitch(props: {
-  checked: boolean;
-  onChange: (checked: boolean) => void;
-  accessibilityLabel: string;
-  testID?: string;
-}) {
-  return (
-    <Switch
-      checked={props.checked}
-      onCheckedChange={({ checked }) => props.onChange(checked)}
-      accessibilityLabel={props.accessibilityLabel}
-      testID={props.testID}
-    />
-  );
-}
-
-function SettingsShortInput(props: {
-  value: string;
-  onChange: (value: string) => void;
-  placeholder: string;
-  testID: string;
-  width?: number;
-  mono?: boolean;
-  onInputRef?: (el: InputRef | null) => void;
-}) {
-  return (
-    <View style={{ width: props.width ?? 248 }}>
-      <BaseInput
-        ref={(el) => props.onInputRef?.(el)}
-        value={props.value}
-        onChange={({ value }) => props.onChange(value)}
-        placeholder={props.placeholder}
-        autoCapitalize="none"
-        autoCorrect={false}
-        submitBehavior="submit"
-        testID={props.testID}
-        class={`${SHADCN_INPUT_CLASS}${props.mono ? " font-mono" : ""}`}
-      />
-    </View>
-  );
-}
-
-interface SettingsGroupProps {
-  label?: string;
-  description?: string;
-  action?: JSX.Element;
-  children?: JSX.Element;
-}
-
-function SettingsGroup(props: SettingsGroupProps) {
-  return (
-    <Card class="gap-0 overflow-hidden pb-0">
-      <If when={props.label}>
-        {(label) => (
-          <View>
-            <CardHeader
-              action={props.action ? <CardAction>{props.action}</CardAction> : undefined}
-              class="pb-4"
-            >
-              <CardTitle title={label()} />
-              <If when={props.description}>
-                {(description) => <CardDescription description={description()} />}
-              </If>
-            </CardHeader>
-            <Separator />
-          </View>
-        )}
-      </If>
-      {props.children}
-    </Card>
-  );
-}
-
-interface SettingsRowProps {
-  title: string;
-  description?: string;
-  control?: JSX.Element;
-  children?: JSX.Element;
-  testID?: string;
-  targetId?: SettingsTargetId;
-  scope?: SettingsFieldScope;
-  showScopeBadge?: boolean;
-  mixed?: boolean;
-  highlighted?: boolean;
-  onTargetRef?: (id: SettingsTargetId, el: ViewRef | null) => void;
-}
-
-function SettingsRow(props: SettingsRowProps) {
-  return (
-    <View
-      ref={(el) => {
-        if (props.targetId) props.onTargetRef?.(props.targetId, el);
-      }}
-      testID={props.testID ?? (props.targetId ? `settings-row-${props.targetId}` : undefined)}
-      class="gap-3 border-b border-border/60 px-6 py-4 last:border-b-0 transition-colors"
-      classList={{
-        "bg-accent/55 ring-2 ring-inset ring-ring": props.highlighted === true,
-      }}
-    >
-      <Field orientation="horizontal">
-        <FieldContent>
-          <View class="flex-row flex-wrap items-center gap-2">
-            <FieldLabel label={props.title} />
-            <If when={props.showScopeBadge === true && props.scope !== undefined}>
-              <Badge
-                label={settingsScopeBadgeLabel(props.scope!)}
-                variant={badgeVariantForTone(settingsScopeBadgeTone(props.scope!))}
-                class={badgeToneClass(settingsScopeBadgeTone(props.scope!))}
-              />
-            </If>
-            <If when={props.mixed === true}>
-              <Badge
-                label={MIXED_SETTING_LABEL}
-                variant="outline"
-                class={badgeToneClass("warning")}
-                testID={props.targetId ? `settings-mixed-${props.targetId}` : undefined}
-              />
-            </If>
-          </View>
-          <If when={props.description}>
-            {(description) => <FieldDescription label={description()} />}
-          </If>
-        </FieldContent>
-        <If when={props.control !== undefined}>
-          <View class="shrink-0 flex-row items-center gap-2">{props.control}</View>
-        </If>
-      </Field>
-      {props.children}
-    </View>
-  );
-}
-
-function TargetAnchor(props: {
-  id: SettingsTargetId;
-  highlighted: boolean;
-  onTargetRef: (id: SettingsTargetId, el: ViewRef | null) => void;
-  children?: JSX.Element;
-}) {
-  return (
-    <View
-      ref={(el) => props.onTargetRef(props.id, el)}
-      testID={`settings-target-${props.id}`}
-      class="rounded-xl transition-colors"
-      classList={{
-        "ring-2 ring-ring": props.highlighted,
-      }}
-    >
-      {props.children}
-    </View>
-  );
 }
 
 function SettingsScopeNotice(props: {
@@ -803,65 +483,6 @@ function SettingsScopeBanner(props: {
         </View>
       </If>
     </View>
-  );
-}
-
-function SettingsSectionHeading(props: {
-  title: string;
-  description: string;
-  actionLabel?: string;
-  actionBusy?: boolean;
-  actionDisabled?: boolean;
-  onAction?: () => void;
-  actionTestID?: string;
-}) {
-  return (
-    <View class="flex-row items-start justify-between gap-3 px-0.5">
-      <View class="flex-1 min-w-0 gap-1">
-        <Text class="text-lg font-semibold tracking-tight text-foreground">{props.title}</Text>
-        <Text class="text-sm text-muted-foreground">{props.description}</Text>
-      </View>
-      <If when={props.actionLabel && props.onAction}>
-        <Button
-          size="default"
-          variant="outline"
-          label={props.actionLabel}
-          disabled={props.actionDisabled || props.actionBusy}
-          leading={
-            props.actionBusy ? (
-              <UiIcon name="refresh" motion="spin" class="size-3.5 shrink-0 tint-foreground" />
-            ) : undefined
-          }
-          onPress={() => props.onAction?.()}
-          testID={props.actionTestID}
-        />
-      </If>
-    </View>
-  );
-}
-
-function NoServerNotice(props: { onOpenPairing?: () => void }) {
-  return (
-    <Card>
-      <Empty>
-        <EmptyHeader>
-          <EmptyMedia variant="icon" icon="info" />
-          <EmptyTitle title="No active server selected" />
-          <EmptyDescription description="Pair or select a cgear-server environment to edit server settings, manage providers, configure MCP servers, and schedule tasks." />
-        </EmptyHeader>
-        <If when={props.onOpenPairing !== undefined}>
-          <EmptyContent>
-            <Button
-              size="default"
-              variant="default"
-              label="Pair a server"
-              onPress={() => props.onOpenPairing?.()}
-              testID="settings-empty-pair"
-            />
-          </EmptyContent>
-        </If>
-      </Empty>
-    </Card>
   );
 }
 
@@ -1013,6 +634,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const continueThreadsAfterServerUpdate = signal<boolean>(
     DEFAULT_SETTINGS.continueThreadsAfterServerUpdate,
   );
+  const allowPeerClientPairing = signal<boolean>(DEFAULT_SETTINGS.allowPeerClientPairing);
   const autoCompactThresholdTokens = signal<number | null>(
     DEFAULT_SETTINGS.autoCompactThresholdTokens ?? null,
   );
@@ -1104,32 +726,12 @@ export function SettingsDialog(props: SettingsDialogProps) {
   };
   cleanup(resetInviteCopyStatus);
 
-  // Scheduled Tasks state.
-  const scheduledTasks = signal<ScheduledTaskRecord[]>([]);
-  const tasksLoading = signal(false);
-  const tasksError = signal<string | null>(null);
-  const tasksSuccess = signal<string | null>(null);
-  const taskBusyId = signal<string | null>(null);
-  const taskRunningId = signal<string | null>(null);
-  const taskCreating = signal(false);
-  const taskNewProjectId = signal<string | null>(null);
-  const taskNewName = signal("");
-  const taskNewScheduleKind = signal<ScheduleKind>("cron");
-  const taskNewScheduleValue = signal("");
-  const taskNewPrompt = signal("");
-  const taskNewThreadStrategy = signal<ScheduledThreadStrategy>("reuse");
-  const taskNewRuntimeMode = signal<RuntimeMode | null>(null);
-  const taskNewWorkspaceMode = signal<WorkspaceMode | null>(null);
-
-  const editingTaskId = signal<string | null>(null);
-  const editTaskName = signal("");
-  const editTaskScheduleKind = signal<ScheduleKind>("cron");
-  const editTaskScheduleValue = signal("");
-  const editTaskPrompt = signal("");
-  const editTaskThreadStrategy = signal<ScheduledThreadStrategy>("reuse");
-  const editTaskRuntimeMode = signal<RuntimeMode | null>(null);
-  const editTaskWorkspaceMode = signal<WorkspaceMode | null>(null);
-  const editTaskSaving = signal(false);
+  // Scheduled Tasks state (list feeds the nav badge; drafts persist across sections).
+  const scheduledTasks = createScheduledTasksSettings({
+    registry: props.registry,
+    environmentId: activeEnvironmentId,
+    projects,
+  });
 
   let loadGeneration = 0;
   let allSettingsGeneration = 0;
@@ -1148,6 +750,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
     autoTitleEnabled.set(loaded.autoTitleEnabled);
     keepAwakeWhileAgentsWork.set(loaded.keepAwakeWhileAgentsWork);
     continueThreadsAfterServerUpdate.set(loaded.continueThreadsAfterServerUpdate);
+    allowPeerClientPairing.set(loaded.allowPeerClientPairing);
     fetchMs.set(loaded.automaticGitFetchInterval);
     fetchDraft.set(loaded.automaticGitFetchInterval / 1000);
     autoCompactThresholdTokens.set(loaded.autoCompactThresholdTokens ?? null);
@@ -1171,8 +774,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
     sessionsError.set(null);
     sessionsSuccess.set(null);
     inviteError.set(null);
-    tasksError.set(null);
-    tasksSuccess.set(null);
+    scheduledTasks.clearFeedback();
   };
 
   const loadSettings = async (envId: EnvironmentId, gen: number) => {
@@ -1275,20 +877,8 @@ export function SettingsDialog(props: SettingsDialogProps) {
     }
   };
 
-  const loadTasks = async (envId: EnvironmentId, gen: number) => {
-    tasksLoading.set(true);
-    tasksError.set(null);
-    try {
-      const items = await props.registry.listScheduledTasks(envId);
-      if (gen !== loadGeneration) return;
-      scheduledTasks.set(items);
-    } catch (error) {
-      if (gen !== loadGeneration) return;
-      tasksError.set(describeError(error));
-    } finally {
-      if (gen === loadGeneration) tasksLoading.set(false);
-    }
-  };
+  const loadTasks = (envId: EnvironmentId, gen: number) =>
+    scheduledTasks.load(envId, () => gen === loadGeneration);
 
   const loadAll = (envId: EnvironmentId) => {
     const gen = ++loadGeneration;
@@ -1325,7 +915,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
       modelInheritanceError.set(null);
       modelInheritanceSuccess.set(null);
       pendingModelReset.set(null);
-      editingTaskId.set(null);
+      scheduledTasks.editingId.set(null);
       savedPill.set(false);
       if (savedPillTimer !== null) {
         clearTimeout(savedPillTimer);
@@ -1360,7 +950,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
     generatedInvite.set(null);
     resetInviteCopyStatus();
     resetEndpointCopyStatus();
-    editingTaskId.set(null);
+    scheduledTasks.editingId.set(null);
     inheritanceExpanded.set(false);
     modelInheritanceError.set(null);
     modelInheritanceSuccess.set(null);
@@ -1371,13 +961,13 @@ export function SettingsDialog(props: SettingsDialogProps) {
       mcpServers.set([]);
       endpoints.set([]);
       sessions.set([]);
-      scheduledTasks.set([]);
+      scheduledTasks.tasks.set([]);
       scopedProjectId.set(null);
       return;
     }
     const defaultTaskProject =
       initialProj ?? props.registry.activeProjectId() ?? projects()[0]?.id ?? null;
-    taskNewProjectId.set(defaultTaskProject);
+    scheduledTasks.draft.projectId.set(defaultTaskProject);
     if (!isInitialOpenLoad) {
       // Environment changed while Settings stayed open: clear stale project scope.
       scopedProjectId.set(null);
@@ -1599,33 +1189,6 @@ export function SettingsDialog(props: SettingsDialogProps) {
     }
   };
 
-  // Ensure default project selection tracks available projects once loaded.
-  effect(() => {
-    const list = projects();
-    const current = taskNewProjectId();
-    if (current !== null && list.some((project) => project.id === current)) return;
-    const fallback = props.registry.activeProjectId();
-    if (fallback !== null && list.some((project) => project.id === fallback)) {
-      taskNewProjectId.set(fallback);
-    } else {
-      taskNewProjectId.set(list[0]?.id ?? null);
-    }
-  });
-
-  const projectItems = computed(() =>
-    projects().map((project) => ({ value: project.id, title: project.title })),
-  );
-
-  const selectedProjectLabel = computed(() => {
-    const id = taskNewProjectId();
-    if (id === null) return "Select project";
-    return projects().find((project) => project.id === id)?.title ?? id;
-  });
-
-  const projectTitleFor = (projectId: string): string => {
-    return projects().find((project) => project.id === projectId)?.title ?? projectId;
-  };
-
   const navBadgeFor = (id: SettingsSection): string | null => {
     if (activeEnvironmentId() === null) return null;
     switch (id) {
@@ -1638,9 +1201,10 @@ export function SettingsDialog(props: SettingsDialogProps) {
       case "environments":
         return sessions().length > 0 ? String(sessions().length) : null;
       case "scheduler":
-        return scheduledTasks().length > 0 ? String(scheduledTasks().length) : null;
+        return scheduledTasks.tasks().length > 0 ? String(scheduledTasks.tasks().length) : null;
       case "general":
       case "secrets":
+      case "workers":
       case "storage":
       case "usage":
       case "diagnostics":
@@ -1806,6 +1370,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
           autoTitleEnabled: autoTitleEnabled(),
           keepAwakeWhileAgentsWork: keepAwakeWhileAgentsWork(),
           continueThreadsAfterServerUpdate: continueThreadsAfterServerUpdate(),
+          allowPeerClientPairing: allowPeerClientPairing(),
           automaticGitFetchInterval: fetchMs(),
           autoCompactThresholdTokens: autoCompactThresholdTokens(),
           autoCompactIdleMinutes: autoCompactIdleMinutes(),
@@ -2066,187 +1631,6 @@ export function SettingsDialog(props: SettingsDialogProps) {
       sessionsError.set(describeError(error));
     } finally {
       revokingSessionId.set(null);
-    }
-  };
-
-  // --- Handlers: Scheduled Tasks -------------------------------------------
-
-  const toggleScheduledTask = async (task: ScheduledTaskRecord, enabled: boolean) => {
-    const envId = activeEnvironmentId();
-    if (envId === null || taskBusyId() !== null) return;
-    taskBusyId.set(task.id);
-    tasksError.set(null);
-    tasksSuccess.set(null);
-    try {
-      const updated = await props.registry.updateScheduledTask(envId, task.id, { enabled });
-      scheduledTasks.update((list) =>
-        list.map((item) => (item.id === updated.id ? updated : item)),
-      );
-      const msg = `${updated.name} ${updated.enabled ? "enabled" : "paused"}.`;
-      tasksSuccess.set(msg);
-      toast.success(msg);
-    } catch (error) {
-      tasksError.set(describeError(error));
-    } finally {
-      taskBusyId.set(null);
-    }
-  };
-
-  const runTaskNow = async (task: ScheduledTaskRecord) => {
-    const envId = activeEnvironmentId();
-    if (envId === null || taskRunningId() !== null) return;
-    taskRunningId.set(task.id);
-    tasksError.set(null);
-    tasksSuccess.set(null);
-    try {
-      const response = await props.registry.runScheduledTaskNow(envId, task.id);
-      scheduledTasks.update((list) =>
-        list.map((item) => (item.id === response.task.id ? response.task : item)),
-      );
-      const msg = `Started "${task.name}" (thread ${response.threadId.slice(0, 8)}).`;
-      tasksSuccess.set(msg);
-      toast.success(msg);
-    } catch (error) {
-      tasksError.set(describeError(error));
-    } finally {
-      taskRunningId.set(null);
-    }
-  };
-
-  const removeScheduledTask = async (task: ScheduledTaskRecord) => {
-    const envId = activeEnvironmentId();
-    if (envId === null || taskBusyId() !== null) return;
-    taskBusyId.set(task.id);
-    tasksError.set(null);
-    tasksSuccess.set(null);
-    try {
-      await props.registry.deleteScheduledTask(envId, task.id);
-      scheduledTasks.update((list) => list.filter((item) => item.id !== task.id));
-      if (editingTaskId() === task.id) editingTaskId.set(null);
-      const msg = `Deleted "${task.name}".`;
-      tasksSuccess.set(msg);
-      toast.success(msg);
-    } catch (error) {
-      tasksError.set(describeError(error));
-    } finally {
-      taskBusyId.set(null);
-    }
-  };
-
-  const toggleEditTask = (task: ScheduledTaskRecord) => {
-    tasksError.set(null);
-    tasksSuccess.set(null);
-    if (editingTaskId() === task.id) {
-      editingTaskId.set(null);
-      return;
-    }
-    const isOneShot =
-      (task.cronExpression === null || task.cronExpression.trim() === "") &&
-      task.runAt !== null &&
-      task.runAt.trim() !== "";
-    editTaskName.set(task.name);
-    editTaskPrompt.set(task.prompt);
-    editTaskScheduleKind.set(isOneShot ? "one-shot" : "cron");
-    editTaskScheduleValue.set(isOneShot ? (task.runAt ?? "") : (task.cronExpression ?? ""));
-    editTaskThreadStrategy.set(task.threadStrategy ?? "reuse");
-    editTaskRuntimeMode.set(task.runtimeMode ?? null);
-    editTaskWorkspaceMode.set(task.workspaceMode ?? null);
-    editingTaskId.set(task.id);
-  };
-
-  const saveEditTask = async (task: ScheduledTaskRecord) => {
-    const envId = activeEnvironmentId();
-    if (envId === null || editTaskSaving()) return;
-    const prompt = editTaskPrompt().trim();
-    if (prompt === "") {
-      tasksError.set("Prompt is required for a scheduled task.");
-      return;
-    }
-    const scheduleValue = editTaskScheduleValue().trim();
-    if (scheduleValue === "") {
-      tasksError.set(
-        editTaskScheduleKind() === "cron"
-          ? "Cron expression is required (e.g. 0 9 * * *)."
-          : "One-shot ISO timestamp is required (e.g. 2026-12-24T09:00:00Z).",
-      );
-      return;
-    }
-    const name = editTaskName().trim();
-    editTaskSaving.set(true);
-    tasksError.set(null);
-    tasksSuccess.set(null);
-    try {
-      const updated = await props.registry.updateScheduledTask(envId, task.id, {
-        ...(name !== "" ? { name } : {}),
-        prompt,
-        cronExpression: editTaskScheduleKind() === "cron" ? scheduleValue : null,
-        runAt: editTaskScheduleKind() === "one-shot" ? scheduleValue : null,
-        threadStrategy: editTaskThreadStrategy(),
-        runtimeMode: editTaskRuntimeMode(),
-        workspaceMode: editTaskWorkspaceMode(),
-      });
-      scheduledTasks.update((list) =>
-        list.map((item) => (item.id === updated.id ? updated : item)),
-      );
-      editingTaskId.set(null);
-      const msg = `Updated "${updated.name}".`;
-      tasksSuccess.set(msg);
-      toast.success(msg);
-    } catch (error) {
-      tasksError.set(describeError(error));
-    } finally {
-      editTaskSaving.set(false);
-    }
-  };
-
-  const createTask = async () => {
-    const envId = activeEnvironmentId();
-    if (envId === null || taskCreating()) return;
-    const prompt = taskNewPrompt().trim();
-    if (prompt === "") {
-      tasksError.set("Prompt is required for a scheduled task.");
-      return;
-    }
-    const scheduleValue = taskNewScheduleValue().trim();
-    if (scheduleValue === "") {
-      tasksError.set(
-        taskNewScheduleKind() === "cron"
-          ? "Cron expression is required (e.g. 0 9 * * *)."
-          : "One-shot ISO timestamp is required (e.g. 2026-12-24T09:00:00Z).",
-      );
-      return;
-    }
-    const name = taskNewName().trim();
-    const projectId = taskNewProjectId();
-    taskCreating.set(true);
-    tasksError.set(null);
-    tasksSuccess.set(null);
-    try {
-      const created = await props.registry.createScheduledTask(envId, {
-        ...(name !== "" ? { name } : {}),
-        ...(projectId !== null ? { projectId } : {}),
-        prompt,
-        cronExpression: taskNewScheduleKind() === "cron" ? scheduleValue : null,
-        runAt: taskNewScheduleKind() === "one-shot" ? scheduleValue : null,
-        enabled: true,
-        threadStrategy: taskNewThreadStrategy(),
-        ...(taskNewRuntimeMode() !== null ? { runtimeMode: taskNewRuntimeMode() } : {}),
-        ...(taskNewWorkspaceMode() !== null ? { workspaceMode: taskNewWorkspaceMode() } : {}),
-      });
-      scheduledTasks.update((list) => [...list, created]);
-      taskNewName.set("");
-      taskNewScheduleValue.set("");
-      taskNewPrompt.set("");
-      taskNewThreadStrategy.set("reuse");
-      taskNewRuntimeMode.set(null);
-      taskNewWorkspaceMode.set(null);
-      const msg = `Created "${created.name}".`;
-      tasksSuccess.set(msg);
-      toast.success(msg);
-    } catch (error) {
-      tasksError.set(describeError(error));
-    } finally {
-      taskCreating.set(false);
     }
   };
 
@@ -3610,6 +2994,20 @@ export function SettingsDialog(props: SettingsDialogProps) {
               </TargetAnchor>
             </If>
 
+            <If when={section() === "workers"}>
+              <TargetAnchor
+                id="worker-presets"
+                highlighted={highlightedTargetId() === "worker-presets"}
+                onTargetRef={registerTargetRef}
+              >
+                <WorkerPresetsPanel
+                  registry={props.registry}
+                  environmentId={activeEnvironmentId()}
+                  open={props.open && section() === "workers"}
+                />
+              </TargetAnchor>
+            </If>
+
             {/* 4. Environments & Sessions */}
             <If when={section() === "environments"}>
               <View class="gap-5">
@@ -3921,6 +3319,33 @@ export function SettingsDialog(props: SettingsDialogProps) {
                       </SettingsGroup>
                     </TargetAnchor>
 
+                    <SettingsGroup
+                      label="Linked Hosts"
+                      description="How hosts that link to this server may help people connect to it."
+                    >
+                      <SettingsRow
+                        targetId="peer-client-pairing"
+                        scope="environment"
+                        showScopeBadge={scopedProject() !== null}
+                        mixed={hasMixedSettingKey(mixedSettingKeys(), "allowPeerClientPairing")}
+                        highlighted={highlightedTargetId() === "peer-client-pairing"}
+                        onTargetRef={registerTargetRef}
+                        title="Let Full-access links help clients connect"
+                        description="When someone views one of this server's threads through a host linked here with Full access, that host can get a one-time pairing code so their device connects here in one step. The device gets no more access than it has on the linked host. Turn off to require a code from this server."
+                        control={
+                          <SettingsSwitch
+                            checked={allowPeerClientPairing()}
+                            onChange={(checked) => {
+                              allowPeerClientPairing.set(checked);
+                              saveGeneralDefaults({ allowPeerClientPairing: checked });
+                            }}
+                            accessibilityLabel="Let Full-access links help clients connect"
+                            testID="settings-peer-client-pairing"
+                          />
+                        }
+                      />
+                    </SettingsGroup>
+
                     <TargetAnchor
                       id="authorized-sessions"
                       highlighted={highlightedTargetId() === "authorized-sessions"}
@@ -4036,498 +3461,19 @@ export function SettingsDialog(props: SettingsDialogProps) {
 
             {/* 5. Scheduled Tasks */}
             <If when={section() === "scheduler"}>
-              <View class="gap-5">
-                <SettingsSectionHeading
-                  title="Scheduled Tasks"
-                  description="Automate recurring cron prompts or one-shot runs on the active server."
-                  actionLabel={tasksLoading() ? "Loading…" : "Refresh"}
-                  actionBusy={tasksLoading()}
-                  actionDisabled={tasksLoading() || activeEnvironmentId() === null}
-                  onAction={() => {
-                    const envId = activeEnvironmentId();
-                    if (envId !== null) void loadTasks(envId, loadGeneration);
-                  }}
-                  actionTestID="settings-tasks-refresh"
-                />
-
-                <If
-                  when={activeEnvironmentId() !== null}
-                  else={<NoServerNotice onOpenPairing={props.onOpenPairing ? openPairing : undefined} />}
-                >
-                  <View class="gap-5">
-                    <ToneAlert message={tasksError()} />
-                    <ToneAlert message={tasksSuccess()} tone="success" />
-
-                    <TargetAnchor
-                      id="scheduled-tasks"
-                      highlighted={highlightedTargetId() === "scheduled-tasks"}
-                      onTargetRef={registerTargetRef}
-                    >
-                      <SettingsGroup
-                        label={`Tasks (${scheduledTasks().length})`}
-                        description="Enable, trigger immediately, or delete scheduled prompts."
-                      >
-                        <If
-                          when={scheduledTasks().length > 0}
-                          else={
-                            <CardContent class="py-6">
-                              <Text class="text-sm text-muted-foreground">
-                                {tasksLoading()
-                                  ? "Loading scheduled tasks…"
-                                  : "No scheduled tasks yet. Create one below."}
-                              </Text>
-                            </CardContent>
-                          }
-                        >
-                          <Each of={scheduledTasks()} key={(task) => task.id}>
-                            {(task, index) => (
-                              <View>
-                                <If when={index() > 0}>
-                                  <Separator />
-                                </If>
-                                <View class="gap-3 px-6 py-4">
-                                  <View class="flex-row items-start justify-between gap-4">
-                                    <View class="flex-1 min-w-0 gap-1.5">
-                                      <View class="flex-row flex-wrap items-center gap-2">
-                                        <Text class="text-sm font-medium text-foreground truncate">
-                                          {task().name}
-                                        </Text>
-                                        <Badge
-                                          label={projectTitleFor(task().projectId)}
-                                          variant="secondary"
-                                        />
-                                        <If when={task().cronExpression}>
-                                          {(cron) => (
-                                            <Badge
-                                              label={cron()}
-                                              variant="outline"
-                                              class={`font-mono ${badgeToneClass("info")}`}
-                                            />
-                                          )}
-                                        </If>
-                                        <If when={!task().cronExpression}>
-                                          <If when={task().runAt}>
-                                            {(runAt) => (
-                                              <Badge
-                                                label={`At ${formatTimestamp(runAt())}`}
-                                                variant="outline"
-                                                class={badgeToneClass("info")}
-                                              />
-                                            )}
-                                          </If>
-                                        </If>
-                                        <Badge
-                                          label={threadStrategyBadgeLabel(task().threadStrategy)}
-                                          variant="secondary"
-                                        />
-                                        <If when={task().runtimeMode}>
-                                          {(mode) => (
-                                            <Badge
-                                              label={mode()}
-                                              variant="secondary"
-                                              class="font-mono"
-                                            />
-                                          )}
-                                        </If>
-                                        <If when={task().workspaceMode}>
-                                          {(mode) => (
-                                            <Badge
-                                              label={mode()}
-                                              variant="secondary"
-                                              class="font-mono"
-                                            />
-                                          )}
-                                        </If>
-                                      </View>
-                                      <Text class="text-sm text-foreground/90 select-text">
-                                        {task().prompt}
-                                      </Text>
-                                      <Text class="text-xs text-muted-foreground">
-                                        {`Last run: ${formatTimestamp(task().lastRunAt)} · Next run: ${formatTimestamp(task().nextRunAt)}`}
-                                      </Text>
-                                      <If when={task().lastError}>
-                                        {(err) => (
-                                          <Text class="text-xs text-destructive select-text">
-                                            {`Last error: ${err()}`}
-                                          </Text>
-                                        )}
-                                      </If>
-                                    </View>
-                                    <View class="shrink-0 flex-row items-center gap-2">
-                                      <Button
-                                        size="icon-sm"
-                                        variant={editingTaskId() === task().id ? "secondary" : "ghost"}
-                                        icon="square-pen"
-                                        accessibilityLabel={`Edit ${task().name}`}
-                                        onPress={() => toggleEditTask(task())}
-                                        testID={`schedule-edit-${task().id}`}
-                                      />
-                                      <SettingsSwitch
-                                        checked={task().enabled}
-                                        onChange={(checked) => void toggleScheduledTask(task(), checked)}
-                                        accessibilityLabel={`Toggle ${task().name}`}
-                                        testID={`settings-task-toggle-${task().id}`}
-                                      />
-                                    </View>
-                                  </View>
-
-                                  <View class="flex-row items-center gap-2">
-                                    <Button
-                                      size="sm"
-                                      variant="outline"
-                                      label={taskRunningId() === task().id ? "Running…" : "Run now"}
-                                      disabled={taskRunningId() !== null}
-                                      leading={
-                                        taskRunningId() === task().id ? (
-                                          <Spinner class="size-3.5" />
-                                        ) : undefined
-                                      }
-                                      onPress={() => void runTaskNow(task())}
-                                      testID={`settings-task-run-${task().id}`}
-                                    />
-                                    <Button
-                                      size="sm"
-                                      variant="destructive"
-                                      label={taskBusyId() === task().id ? "Deleting…" : "Delete"}
-                                      disabled={taskBusyId() !== null}
-                                      leading={
-                                        taskBusyId() === task().id ? (
-                                          <Spinner class="size-3.5" />
-                                        ) : undefined
-                                      }
-                                      onPress={() => void removeScheduledTask(task())}
-                                      testID={`settings-task-delete-${task().id}`}
-                                    />
-                                  </View>
-
-                                  <If when={editingTaskId() === task().id}>
-                                    <View class="mt-1 gap-3 rounded-lg border border-border bg-muted/30 p-4">
-                                      <View class="flex-row flex-wrap items-start gap-3">
-                                        <View class="flex-1 min-w-0 gap-1.5">
-                                          <FieldLabel label="Task name" />
-                                          <Input
-                                            value={editTaskName()}
-                                            onChange={({ value }) => editTaskName.set(value)}
-                                            placeholder="e.g. Daily repo triage"
-                                            testID={`schedule-edit-name-${task().id}`}
-                                          />
-                                        </View>
-                                        <View class="gap-1.5">
-                                          <FieldLabel label="Schedule mode" />
-                                          <Select
-                                            items={SCHEDULE_KIND_ITEMS}
-                                            value={editTaskScheduleKind()}
-                                            onValueChange={({ value }) => {
-                                              if (value === "cron" || value === "one-shot") {
-                                                editTaskScheduleKind.set(value);
-                                              }
-                                            }}
-                                            accessibilityLabel="Edit schedule mode"
-                                            class="w-[172px]"
-                                          />
-                                        </View>
-                                      </View>
-
-                                      <View class="gap-1.5">
-                                        <FieldLabel
-                                          label={
-                                            editTaskScheduleKind() === "cron"
-                                              ? "Cron expression"
-                                              : "Run at (ISO timestamp)"
-                                          }
-                                        />
-                                        <Input
-                                          value={editTaskScheduleValue()}
-                                          onChange={({ value }) => editTaskScheduleValue.set(value)}
-                                          placeholder={
-                                            editTaskScheduleKind() === "cron"
-                                              ? "0 9 * * *"
-                                              : "2026-12-24T09:00:00Z"
-                                          }
-                                          class="font-mono"
-                                          testID={`schedule-edit-value-${task().id}`}
-                                        />
-                                      </View>
-
-                                      <View class="flex-row flex-wrap items-start gap-3">
-                                        <View class="gap-1.5">
-                                          <FieldLabel label="Thread strategy" />
-                                          <Select
-                                            items={SCHEDULED_THREAD_STRATEGY_ITEMS}
-                                            value={editTaskThreadStrategy()}
-                                            onValueChange={({ value }) => {
-                                              if (value === "reuse" || value === "new_thread") {
-                                                editTaskThreadStrategy.set(value);
-                                              }
-                                            }}
-                                            accessibilityLabel="Edit thread strategy"
-                                            class="w-[180px]"
-                                          />
-                                        </View>
-                                        <View class="gap-1.5">
-                                          <FieldLabel label="Runtime mode" />
-                                          <Select
-                                            items={OPTIONAL_RUNTIME_MODE_ITEMS}
-                                            value={editTaskRuntimeMode() ?? DEFAULT_OVERRIDE_VALUE}
-                                            onValueChange={({ value }) => {
-                                              if (value === null || value === DEFAULT_OVERRIDE_VALUE) {
-                                                editTaskRuntimeMode.set(null);
-                                              } else if (RUNTIME_MODES.includes(value as RuntimeMode)) {
-                                                editTaskRuntimeMode.set(value as RuntimeMode);
-                                              }
-                                            }}
-                                            accessibilityLabel="Edit runtime mode"
-                                            class="w-[196px]"
-                                          />
-                                        </View>
-                                        <View class="gap-1.5">
-                                          <FieldLabel label="Workspace mode" />
-                                          <Select
-                                            items={OPTIONAL_WORKSPACE_MODE_ITEMS}
-                                            value={editTaskWorkspaceMode() ?? DEFAULT_OVERRIDE_VALUE}
-                                            onValueChange={({ value }) => {
-                                              if (value === null || value === DEFAULT_OVERRIDE_VALUE) {
-                                                editTaskWorkspaceMode.set(null);
-                                              } else if (
-                                                WORKSPACE_MODES.includes(value as WorkspaceMode)
-                                              ) {
-                                                editTaskWorkspaceMode.set(value as WorkspaceMode);
-                                              }
-                                            }}
-                                            accessibilityLabel="Edit workspace mode"
-                                            class="w-[196px]"
-                                          />
-                                        </View>
-                                      </View>
-
-                                      <View class="gap-1.5">
-                                        <FieldLabel label="Prompt" />
-                                        <Textarea
-                                          value={editTaskPrompt()}
-                                          onChange={({ value }) => editTaskPrompt.set(value)}
-                                          placeholder="Summarize failing checks and open PRs…"
-                                          class="min-h-[84px]"
-                                          testID={`schedule-edit-prompt-${task().id}`}
-                                        />
-                                      </View>
-
-                                      <View class="flex-row items-center justify-end gap-2 pt-1">
-                                        <Button
-                                          size="default"
-                                          variant="ghost"
-                                          label="Cancel"
-                                          disabled={editTaskSaving()}
-                                          onPress={() => editingTaskId.set(null)}
-                                        />
-                                        <Button
-                                          size="default"
-                                          variant="default"
-                                          label={editTaskSaving() ? "Saving…" : "Save changes"}
-                                          disabled={editTaskSaving()}
-                                          leading={editTaskSaving() ? <Spinner class="size-3.5" /> : undefined}
-                                          onPress={() => void saveEditTask(task())}
-                                          testID={`schedule-edit-save-${task().id}`}
-                                        />
-                                      </View>
-                                    </View>
-                                  </If>
-                                </View>
-                              </View>
-                            )}
-                          </Each>
-                        </If>
-                      </SettingsGroup>
-                    </TargetAnchor>
-
-                    <TargetAnchor
-                      id="scheduled-task-new"
-                      highlighted={highlightedTargetId() === "scheduled-task-new"}
-                      onTargetRef={registerTargetRef}
-                    >
-                      <SettingsGroup
-                        label="New Scheduled Task"
-                        description="Schedule a prompt using a cron expression or a single ISO timestamp."
-                      >
-                        <SettingsRow
-                          title="Project"
-                          description="Project context for the scheduled run."
-                          control={
-                            <Select
-                              items={projectItems()}
-                              value={taskNewProjectId()}
-                              onValueChange={({ value }) => taskNewProjectId.set(value)}
-                              disabled={projectItems().length === 0}
-                              placeholder={selectedProjectLabel()}
-                              accessibilityLabel="Task project"
-                              testID="settings-task-new-project"
-                              class="w-[220px]"
-                            />
-                          }
-                        />
-                        <SettingsRow
-                          title="Task name"
-                          description="Shown in the task list and notifications."
-                          control={
-                            <View style={{ width: 248 }}>
-                              <Input
-                                value={taskNewName()}
-                                onChange={({ value }) => taskNewName.set(value)}
-                                placeholder="e.g. Daily repo triage"
-                                testID="settings-task-new-name"
-                              />
-                            </View>
-                          }
-                        />
-                        <SettingsRow
-                          title="Schedule mode"
-                          description="Choose a recurring cron expression or a one-shot timestamp."
-                          control={
-                            <Select
-                              items={SCHEDULE_KIND_ITEMS}
-                              value={taskNewScheduleKind()}
-                              onValueChange={({ value }) => {
-                                if (value === "cron" || value === "one-shot") {
-                                  taskNewScheduleKind.set(value);
-                                }
-                              }}
-                              accessibilityLabel="Schedule mode"
-                              testID="settings-task-new-schedule-kind"
-                              class="w-[180px]"
-                            />
-                          }
-                        />
-                        <SettingsRow
-                          title={
-                            taskNewScheduleKind() === "cron"
-                              ? "Cron expression"
-                              : "Run at (ISO timestamp)"
-                          }
-                          description={
-                            taskNewScheduleKind() === "cron"
-                              ? "Five-field cron expression in UTC."
-                              : "ISO-8601 timestamp for the one-shot run."
-                          }
-                          control={
-                            <View style={{ width: 228 }}>
-                              <Input
-                                value={taskNewScheduleValue()}
-                                onChange={({ value }) => taskNewScheduleValue.set(value)}
-                                placeholder={
-                                  taskNewScheduleKind() === "cron"
-                                    ? "0 9 * * *"
-                                    : "2026-12-24T09:00:00Z"
-                                }
-                                class="font-mono"
-                                testID="settings-task-new-schedule-value"
-                              />
-                            </View>
-                          }
-                        />
-                        <SettingsRow
-                          title="Thread strategy"
-                          description="Reuse the same thread across runs or create a fresh thread each time."
-                          control={
-                            <Select
-                              items={SCHEDULED_THREAD_STRATEGY_ITEMS}
-                              value={taskNewThreadStrategy()}
-                              onValueChange={({ value }) => {
-                                if (value === "reuse" || value === "new_thread") {
-                                  taskNewThreadStrategy.set(value);
-                                }
-                              }}
-                              accessibilityLabel="Task thread strategy"
-                              testID="settings-task-new-thread-strategy"
-                              class="w-[220px]"
-                            />
-                          }
-                        />
-                        <SettingsRow
-                          targetId="scheduled-task-runtime-mode"
-                          scope="project-or-environment"
-                          showScopeBadge
-                          highlighted={highlightedTargetId() === "scheduled-task-runtime-mode"}
-                          onTargetRef={registerTargetRef}
-                          title="Runtime mode"
-                          description="Optional permission mode override for scheduled runs."
-                          control={
-                            <Select
-                              items={OPTIONAL_RUNTIME_MODE_ITEMS}
-                              value={taskNewRuntimeMode() ?? DEFAULT_OVERRIDE_VALUE}
-                              onValueChange={({ value }) => {
-                                if (value === null || value === DEFAULT_OVERRIDE_VALUE) {
-                                  taskNewRuntimeMode.set(null);
-                                } else if (RUNTIME_MODES.includes(value as RuntimeMode)) {
-                                  taskNewRuntimeMode.set(value as RuntimeMode);
-                                }
-                              }}
-                              accessibilityLabel="Task runtime mode"
-                              testID="settings-task-new-runtime-mode"
-                              class="w-[220px]"
-                            />
-                          }
-                        />
-                        <SettingsRow
-                          targetId="scheduled-task-workspace-mode"
-                          scope="project-or-environment"
-                          showScopeBadge
-                          highlighted={highlightedTargetId() === "scheduled-task-workspace-mode"}
-                          onTargetRef={registerTargetRef}
-                          title="Workspace mode"
-                          description="Optional workspace isolation override for scheduled runs."
-                          control={
-                            <Select
-                              items={OPTIONAL_WORKSPACE_MODE_ITEMS}
-                              value={taskNewWorkspaceMode() ?? DEFAULT_OVERRIDE_VALUE}
-                              onValueChange={({ value }) => {
-                                if (value === null || value === DEFAULT_OVERRIDE_VALUE) {
-                                  taskNewWorkspaceMode.set(null);
-                                } else if (WORKSPACE_MODES.includes(value as WorkspaceMode)) {
-                                  taskNewWorkspaceMode.set(value as WorkspaceMode);
-                                }
-                              }}
-                              accessibilityLabel="Task workspace mode"
-                              testID="settings-task-new-workspace-mode"
-                              class="w-[220px]"
-                            />
-                          }
-                        />
-                        <SettingsRow
-                          targetId="scheduled-task-prompt"
-                          scope="environment"
-                          showScopeBadge={scopedProject() !== null}
-                          highlighted={highlightedTargetId() === "scheduled-task-prompt"}
-                          onTargetRef={registerTargetRef}
-                          title="Prompt"
-                          description="What the agent should do when the task runs."
-                        >
-                          <View class="gap-3">
-                            <SettingsField
-                              onInputRef={(el) => registerControlRef("scheduled-task-prompt", el)}
-                              value={taskNewPrompt()}
-                              onChange={taskNewPrompt.set}
-                              placeholder="Summarize failing checks and open PRs…"
-                              multiline
-                              minHeight={84}
-                              testID="settings-task-new-prompt"
-                            />
-                            <View class="flex-row items-center justify-end gap-2">
-                              <Button
-                                variant="default"
-                                size="default"
-                                label={taskCreating() ? "Creating…" : "Create task"}
-                                disabled={taskCreating()}
-                                leading={taskCreating() ? <Spinner class="size-3.5" /> : undefined}
-                                onPress={() => void createTask()}
-                                testID="settings-task-create"
-                              />
-                            </View>
-                          </View>
-                        </SettingsRow>
-                      </SettingsGroup>
-                    </TargetAnchor>
-                  </View>
-                </If>
-              </View>
+              <ScheduledTasksSettingsPanel
+                tasks={scheduledTasks}
+                environmentId={activeEnvironmentId()}
+                showPromptScopeBadge={scopedProject() !== null}
+                highlightedTargetId={highlightedTargetId()}
+                onTargetRef={registerTargetRef}
+                onControlRef={registerControlRef}
+                onRefresh={() => {
+                  const envId = activeEnvironmentId();
+                  if (envId !== null) void loadTasks(envId, loadGeneration);
+                }}
+                onOpenPairing={props.onOpenPairing ? openPairing : undefined}
+              />
             </If>
 
             {/* 6. Storage */}

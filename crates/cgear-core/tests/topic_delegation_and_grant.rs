@@ -240,6 +240,9 @@ async fn cross_project_delegation_resolves_bound_user_project_and_rejects_ambigu
             target_project_id: None,
             target_thread_id: None,
             context_policy: None,
+            preset: None,
+            acceptance: None,
+            reviews_task_id: None,
         })
         .await
         .unwrap();
@@ -266,6 +269,9 @@ async fn cross_project_delegation_resolves_bound_user_project_and_rejects_ambigu
             target_project_id: Some(proj_unbound),
             target_thread_id: None,
             context_policy: None,
+            preset: None,
+            acceptance: None,
+            reviews_task_id: None,
         })
         .await
         .unwrap();
@@ -292,6 +298,9 @@ async fn cross_project_delegation_resolves_bound_user_project_and_rejects_ambigu
             target_project_id: Some(scratch_pid),
             target_thread_id: None,
             context_policy: None,
+            preset: None,
+            acceptance: None,
+            reviews_task_id: None,
         })
         .await
         .unwrap();
@@ -319,6 +328,9 @@ async fn cross_project_delegation_resolves_bound_user_project_and_rejects_ambigu
             target_project_id: Some(proj_b.clone()),
             target_thread_id: None,
             context_policy: None,
+            preset: None,
+            acceptance: None,
+            reviews_task_id: None,
         })
         .await
         .unwrap();
@@ -464,6 +476,9 @@ async fn delegation_grant_prevents_escalation_on_auto_wake_steer_and_revocation(
             target_project_id: None,
             target_thread_id: None,
             context_policy: None,
+            preset: None,
+            acceptance: None,
+            reviews_task_id: None,
         })
         .await
         .unwrap();
@@ -515,6 +530,9 @@ async fn delegation_grant_prevents_escalation_on_auto_wake_steer_and_revocation(
                 target_project_id: None,
                 target_thread_id: None,
             context_policy: None,
+            preset: None,
+            acceptance: None,
+            reviews_task_id: None,
             },
             RuntimeMode::ApprovalRequired,
             Some("sess_low".to_owned()),
@@ -577,6 +595,9 @@ async fn delegation_grant_prevents_escalation_on_auto_wake_steer_and_revocation(
             target_project_id: None,
             target_thread_id: None,
             context_policy: None,
+            preset: None,
+            acceptance: None,
+            reviews_task_id: None,
         })
         .await
         .unwrap();
@@ -632,6 +653,9 @@ async fn idle_worker_followup_enforces_single_active_task_and_produces_new_retur
             target_project_id: None,
             target_thread_id: None,
             context_policy: None,
+            preset: None,
+            acceptance: None,
+            reviews_task_id: None,
         })
         .await
         .unwrap()
@@ -660,6 +684,9 @@ async fn idle_worker_followup_enforces_single_active_task_and_produces_new_retur
             target_project_id: None,
             target_thread_id: Some(worker_tid.clone()),
             context_policy: None,
+            preset: None,
+            acceptance: None,
+            reviews_task_id: None,
         })
         .await
         .unwrap();
@@ -700,6 +727,9 @@ async fn idle_worker_followup_enforces_single_active_task_and_produces_new_retur
             target_project_id: None,
             target_thread_id: Some(worker_tid.clone()),
             context_policy: None,
+            preset: None,
+            acceptance: None,
+            reviews_task_id: None,
         })
         .await
         .unwrap();
@@ -765,6 +795,9 @@ async fn high_risk_approval_guard_blocks_agent_accept_skips_lead_wake_and_redact
             target_project_id: None,
             target_thread_id: None,
             context_policy: None,
+            preset: None,
+            acceptance: None,
+            reviews_task_id: None,
         })
         .await
         .unwrap()
@@ -934,4 +967,324 @@ async fn high_risk_approval_guard_blocks_agent_accept_skips_lead_wake_and_redact
     let proxy_serialized = serde_json::to_string(&proxy_out).unwrap();
     assert!(!proxy_serialized.contains("proxied-secret-xyz"));
     assert!(proxy_serialized.contains("[REDACTED]"));
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn delegate(
+    orch: &Orchestrator,
+    lead_tid: &ThreadId,
+    parent_run: &RunId,
+    task_id: &DelegatedTaskId,
+    child_tid: &ThreadId,
+    child_run: &RunId,
+    task: &str,
+    target_project_id: Option<ProjectId>,
+    target_thread_id: Option<ThreadId>,
+    context_policy: Option<cgear_contracts::ThreadContextPolicy>,
+) -> cgear_contracts::CommandReceipt {
+    orch.dispatch(OrchestrationCommand::DelegatedTaskCreate {
+        command_id: CommandId::generate(),
+        task_id: task_id.clone(),
+        parent_thread_id: lead_tid.clone(),
+        parent_run_id: parent_run.clone(),
+        child_thread_id: child_tid.clone(),
+        child_run_id: child_run.clone(),
+        title: task.to_owned(),
+        task: task.to_owned(),
+        role: None,
+        model_selection: test_model(),
+        runtime_mode: RuntimeMode::Auto,
+        interaction_mode: InteractionMode::Default,
+        client_request_id: None,
+        isolation: None,
+        wake_policy: DelegatedWakePolicy::OnComplete,
+        target_project_id,
+        target_thread_id,
+        context_policy,
+        preset: None,
+        acceptance: None,
+        reviews_task_id: None,
+    })
+    .await
+    .expect("delegate")
+}
+
+/// Creates (or, with `expected_revision`, updates) a memory entry as the user.
+async fn user_memory(
+    orch: &Orchestrator,
+    topic_id: &TopicId,
+    slug: &str,
+    kind: cgear_contracts::TopicMemoryKind,
+    content: &str,
+    locked: bool,
+    project_id: Option<ProjectId>,
+) -> cgear_contracts::TopicMemoryEntry {
+    let existing = {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::get_topic_memory_entry_by_slug(db.connection(), topic_id, slug).unwrap()
+    };
+    let receipt = orch
+        .dispatch(OrchestrationCommand::TopicMemoryUpsert {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            slug: slug.to_owned(),
+            kind,
+            content: content.to_owned(),
+            author: cgear_contracts::TopicMemoryAuthor::User,
+            locked: Some(locked),
+            expected_revision: existing.map(|e| e.revision),
+            source_anchors: Vec::new(),
+            event_date: None,
+            review_after: None,
+            project_id,
+        })
+        .await
+        .expect("memory upsert");
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted, "{:?}", receipt.error);
+    let db = orch.db().lock().unwrap();
+    ProjectionStore::get_topic_memory_entry_by_slug(db.connection(), topic_id, slug)
+        .unwrap()
+        .unwrap()
+}
+
+fn context_of(orch: &Orchestrator, task_id: &DelegatedTaskId) -> cgear_contracts::DelegationContextRecord {
+    let db = orch.db().lock().unwrap();
+    ProjectionStore::get_delegation_context(db.connection(), task_id)
+        .unwrap()
+        .expect("delegation context")
+}
+
+fn slugs(ctx: &cgear_contracts::DelegationContextRecord) -> Vec<(&str, bool)> {
+    ctx.constraints.iter().map(|c| (c.slug.as_str(), c.locked)).collect()
+}
+
+#[tokio::test]
+async fn delegation_context_carries_request_and_scoped_constraints_the_lead_omitted() {
+    use cgear_contracts::{DelegationSourceRole, ThreadContextPolicy, TopicMemoryKind};
+    let (orch, dir) = new_orchestrator();
+    let proj_a = create_user_project(&orch, "proj_ctx_a", dir.path()).await;
+    let proj_b = create_user_project(&orch, "proj_ctx_b", dir.path()).await;
+    let link = |pid: &ProjectId, primary| TopicProjectLinkInput {
+        project_id: pid.clone(),
+        is_primary: primary,
+        note: String::new(),
+    };
+    let (topic_id, lead_tid, _) = create_topic(
+        &orch,
+        "topic_ctx",
+        "thread_lead_ctx",
+        "proj_scratch_ctx",
+        vec![link(&proj_a, true), link(&proj_b, false)],
+        RuntimeMode::FullAccess,
+    )
+    .await;
+    // A second Topic bound to the same project must never leak its rules into this one.
+    let (other_topic, _, _) = create_topic(
+        &orch,
+        "topic_ctx_other",
+        "thread_lead_ctx_other",
+        "proj_scratch_ctx_other",
+        vec![link(&proj_a, true)],
+        RuntimeMode::FullAccess,
+    )
+    .await;
+    user_memory(&orch, &other_topic, "other-topic-rule", TopicMemoryKind::Constraint, "Other topic only", true, None).await;
+    user_memory(&orch, &topic_id, "no-force-push", TopicMemoryKind::Constraint, "Never force-push shared branches.", true, None).await;
+    user_memory(&orch, &topic_id, "b-api-frozen", TopicMemoryKind::Constraint, "Repo B public API is frozen.", true, Some(proj_b.clone())).await;
+    user_memory(&orch, &topic_id, "a-prefers-sqlite", TopicMemoryKind::Decision, "Repo A stores state in SQLite.", false, Some(proj_a.clone())).await;
+    user_memory(&orch, &topic_id, "ci-is-slow", TopicMemoryKind::Fact, "CI takes 20 minutes.", false, None).await;
+
+    let request = "Fix the login redirect loop. Keep the session cookie name unchanged.";
+    let human_run = send_human_turn(&orch, &lead_tid, request, RuntimeMode::FullAccess, Some("sess_ctx")).await;
+    let lead_sid = seed_active_session(&orch, &lead_tid);
+
+    // The Lead's task paraphrases and drops every constraint.
+    let task_a = DelegatedTaskId::generate();
+    let worker_a = ThreadId::generate();
+    let run_a = RunId::generate();
+    let receipt = delegate(&orch, &lead_tid, &human_run, &task_a, &worker_a, &run_a, "fix login", Some(proj_a.clone()), None, None).await;
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted, "{:?}", receipt.error);
+    let ctx_a = context_of(&orch, &task_a);
+    assert_eq!(ctx_a.origin_run_id.as_ref(), Some(&human_run));
+    assert_eq!(ctx_a.sources.len(), 1);
+    assert_eq!(ctx_a.sources[0].role, DelegationSourceRole::Request);
+    assert_eq!(ctx_a.sources[0].text, request);
+    // Topic-wide locked + repo A decision; never repo B's rule, facts, or the other Topic.
+    assert_eq!(slugs(&ctx_a), vec![("no-force-push", true), ("a-prefers-sqlite", false)]);
+    assert_eq!(ctx_a.project_id, proj_a);
+    assert!(ctx_a.brief.is_some());
+
+    // Blind review of repo B: request and locked rules for B only; no unlocked memory or Brief.
+    let task_b = DelegatedTaskId::generate();
+    let receipt = delegate(&orch, &lead_tid, &human_run, &task_b, &ThreadId::generate(), &RunId::generate(), "review", Some(proj_b.clone()), None, Some(ThreadContextPolicy::Blind)).await;
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted, "{:?}", receipt.error);
+    let ctx_b = context_of(&orch, &task_b);
+    assert_eq!(ctx_b.sources[0].text, request);
+    assert_eq!(slugs(&ctx_b), vec![("b-api-frozen", true), ("no-force-push", true)]);
+    assert_eq!(ctx_b.brief, None);
+    assert_eq!(ctx_b.brief_revision, None);
+
+    // Automatic wake: a task delegated from the wake run keeps the human request, not the
+    // completion notice that started the wake.
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: lead_tid.clone(),
+        run_id: human_run.clone(),
+        native_turn_id: None,
+        summary: Some("delegated".to_owned()),
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: worker_a.clone(),
+        run_id: run_a,
+        native_turn_id: None,
+        summary: Some("fixed".to_owned()),
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+    orch.deliver_delegated_result(&lead_tid, &task_a, Some(&lead_sid)).await.unwrap();
+    let wake_run = orch
+        .get_delegated_task(&task_a)
+        .unwrap()
+        .unwrap()
+        .observed_by_parent_run_id
+        .expect("wake run");
+    assert_ne!(wake_run, human_run);
+    let task_wake = DelegatedTaskId::generate();
+    let receipt = delegate(&orch, &lead_tid, &wake_run, &task_wake, &ThreadId::generate(), &RunId::generate(), "verify fix", Some(proj_a.clone()), None, None).await;
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted, "{:?}", receipt.error);
+    let ctx_wake = context_of(&orch, &task_wake);
+    assert_eq!(ctx_wake.origin_run_id.as_ref(), Some(&human_run));
+    assert_eq!(ctx_wake.sources.len(), 1);
+    assert_eq!(ctx_wake.sources[0].text, request);
+
+    // The context is durable: a fresh connection after restart reads the same record.
+    let reopened = Database::open(&dir.path().join("cgear.db")).expect("reopen db");
+    let after_restart = ProjectionStore::get_delegation_context(reopened.connection(), &task_wake)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_restart, ctx_wake);
+}
+
+#[tokio::test]
+async fn corrections_and_withdrawn_constraints_mark_active_context_stale_and_reach_followups() {
+    use cgear_contracts::{DelegationContextChangeKind as Kind, DelegationSourceRole, TopicMemoryKind};
+    let (orch, dir) = new_orchestrator();
+    let proj = create_user_project(&orch, "proj_stale", dir.path()).await;
+    let (topic_id, lead_tid, _) = create_topic(
+        &orch,
+        "topic_stale",
+        "thread_lead_stale",
+        "proj_scratch_stale",
+        vec![TopicProjectLinkInput { project_id: proj.clone(), is_primary: true, note: String::new() }],
+        RuntimeMode::FullAccess,
+    )
+    .await;
+    let v1 = user_memory(&orch, &topic_id, "target-v1", TopicMemoryKind::Constraint, "Target API v1.", true, None).await;
+
+    let human_run = send_human_turn(&orch, &lead_tid, "Port the client to the new API.", RuntimeMode::FullAccess, Some("sess_stale")).await;
+    let task1 = DelegatedTaskId::generate();
+    let worker = ThreadId::generate();
+    let run1 = RunId::generate();
+    let receipt = delegate(&orch, &lead_tid, &human_run, &task1, &worker, &run1, "port client", None, None, None).await;
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted, "{:?}", receipt.error);
+    assert_eq!(context_of(&orch, &task1).stale, None);
+
+    // The user corrects the request while the Worker runs, and withdraws the v1 rule.
+    let correction_run = send_human_turn(&orch, &lead_tid, "Correction: target API v2, not v1.", RuntimeMode::FullAccess, Some("sess_stale")).await;
+    let receipt = orch
+        .dispatch(OrchestrationCommand::TopicMemorySupersede {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            entry_id: v1.id.clone(),
+            author: cgear_contracts::TopicMemoryAuthor::User,
+            expected_revision: v1.revision,
+        })
+        .await
+        .unwrap();
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted, "{:?}", receipt.error);
+    user_memory(&orch, &topic_id, "target-v2", TopicMemoryKind::Constraint, "Target API v2.", true, None).await;
+
+    let ctx1 = context_of(&orch, &task1);
+    let stale = ctx1.stale.clone().expect("context is stale after the correction");
+    let kinds: Vec<(Kind, Option<&str>)> =
+        stale.changes.iter().map(|c| (c.kind, c.slug.as_deref())).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            (Kind::CorrectionAdded, None),
+            (Kind::ConstraintWithdrawn, Some("target-v1")),
+            (Kind::ConstraintAdded, Some("target-v2")),
+        ]
+    );
+    // The assembled requirements themselves are unchanged until the context is rebuilt.
+    assert_eq!(slugs(&ctx1), vec![("target-v1", true)]);
+
+    // A follow-up on the same Worker gets current rules and lists what changed for it.
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: worker.clone(),
+        run_id: run1,
+        native_turn_id: None,
+        summary: Some("ported to v1".to_owned()),
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+    let task2 = DelegatedTaskId::generate();
+    let receipt = delegate(&orch, &lead_tid, &correction_run, &task2, &worker, &RunId::generate(), "redo for v2", None, Some(worker.clone()), None).await;
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted, "{:?}", receipt.error);
+    let ctx2 = context_of(&orch, &task2);
+    assert_eq!(ctx2.stale, None);
+    assert_eq!(slugs(&ctx2), vec![("target-v2", true)]);
+    assert_eq!(ctx2.sources[0].role, DelegationSourceRole::Request);
+    assert_eq!(ctx2.sources[0].text, "Correction: target API v2, not v1.");
+    let changes: Vec<(Kind, Option<&str>)> =
+        ctx2.changes.iter().map(|c| (c.kind, c.slug.as_deref())).collect();
+    assert_eq!(
+        changes,
+        vec![(Kind::ConstraintWithdrawn, Some("target-v1")), (Kind::ConstraintAdded, Some("target-v2"))]
+    );
+    // The finished task's context is no longer active, so later edits leave it alone.
+    let settled = context_of(&orch, &task1);
+    user_memory(&orch, &topic_id, "target-v2", TopicMemoryKind::Constraint, "Target API v2.1.", true, None).await;
+    assert_eq!(context_of(&orch, &task1), settled);
+}
+
+#[tokio::test]
+async fn locked_constraints_over_the_budget_refuse_dispatch_instead_of_dropping_one() {
+    use cgear_contracts::TopicMemoryKind;
+    let (orch, dir) = new_orchestrator();
+    let proj_a = create_user_project(&orch, "proj_over_a", dir.path()).await;
+    let proj_b = create_user_project(&orch, "proj_over_b", dir.path()).await;
+    let (topic_id, lead_tid, _) = create_topic(
+        &orch,
+        "topic_over",
+        "thread_lead_over",
+        "proj_scratch_over",
+        vec![
+            TopicProjectLinkInput { project_id: proj_a.clone(), is_primary: true, note: String::new() },
+            TopicProjectLinkInput { project_id: proj_b.clone(), is_primary: false, note: String::new() },
+        ],
+        RuntimeMode::FullAccess,
+    )
+    .await;
+    let half = "x".repeat(cgear_core::delegation_context::MAX_LOCKED_BYTES / 2);
+    user_memory(&orch, &topic_id, "shared", TopicMemoryKind::Constraint, &half, true, None).await;
+    user_memory(&orch, &topic_id, "repo-b", TopicMemoryKind::Constraint, &format!("{half}yy"), true, Some(proj_b.clone())).await;
+    let human_run = send_human_turn(&orch, &lead_tid, "Go", RuntimeMode::FullAccess, Some("sess_over")).await;
+
+    // Repo A's locked rules fit exactly at the limit; repo B's exceed it by two bytes.
+    let ok = delegate(&orch, &lead_tid, &human_run, &DelegatedTaskId::generate(), &ThreadId::generate(), &RunId::generate(), "a", Some(proj_a), None, None).await;
+    assert_eq!(ok.status, CommandReceiptStatus::Accepted, "{:?}", ok.error);
+    let refused_task = DelegatedTaskId::generate();
+    let refused = delegate(&orch, &lead_tid, &human_run, &refused_task, &ThreadId::generate(), &RunId::generate(), "b", Some(proj_b), None, None).await;
+    assert_eq!(refused.status, CommandReceiptStatus::Rejected);
+    let error = refused.error.unwrap_or_default();
+    assert!(error.contains("`repo-b`") && error.contains("`shared`"), "{error}");
+    assert!(orch.get_delegated_task(&refused_task).unwrap().is_none());
 }

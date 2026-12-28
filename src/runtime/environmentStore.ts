@@ -16,6 +16,7 @@ import type {
   ProviderInstanceId,
   ProviderModelInfo,
   ProjectShell,
+  RpcError,
   RunId,
   ShellStreamMessage,
   TerminalId,
@@ -33,6 +34,25 @@ import type {
   TopicShell,
   TurnItem,
 } from "../contracts";
+
+/** Server-recorded activity newer than the last visit from any device. */
+export function hasUnseenThreadActivity(
+  thread: Pick<ThreadShell, "lastActivityAt" | "lastVisitedAt">,
+): boolean {
+  if (thread.lastActivityAt == null) return false;
+  return thread.lastVisitedAt == null || thread.lastActivityAt > thread.lastVisitedAt;
+}
+
+/**
+ * Manual "mark unread" always shows. Unseen activity shows unless the thread is
+ * open here, where the client reports the visit instead.
+ */
+export function isThreadUnreadEffective(
+  thread: Pick<ThreadShell, "unreadOverride" | "lastActivityAt" | "lastVisitedAt">,
+  open: boolean,
+): boolean {
+  return thread.unreadOverride === true || (!open && hasUnseenThreadActivity(thread));
+}
 
 export type ConnectionState =
   | "disconnected"
@@ -114,6 +134,8 @@ function inferThreadId(msg: ThreadStreamMessage): ThreadId | null {
       return msg.request.threadId;
     case "delegatedTaskUpdated":
       return msg.task.parentThreadId;
+    case "delegationContextUpdated":
+      return msg.context.childThreadId;
     case "previewStateUpdated":
       return msg.state.threadId;
     case "synchronized":
@@ -180,10 +202,8 @@ export class EnvironmentStore {
 
   readonly activeThreadId: Signal<ThreadId | null> = signal<ThreadId | null>(null);
   readonly activeThreadDetail: Accessor<ThreadDetail | null>;
-  /** Threads with background activity not yet seen, keyed by thread id. */
-  readonly unreadThreadIds: Signal<Record<ThreadId, boolean>> = signal<
-    Record<ThreadId, boolean>
-  >({});
+  /** Called when the open thread has activity it has not reported as visited yet. */
+  onActiveThreadActivity: ((threadId: ThreadId) => void) | null = null;
 
   /** Remote peer links associated with this environment. */
   readonly peerLinks: Signal<PeerLinkRecord[]> = signal<PeerLinkRecord[]>([]);
@@ -191,6 +211,8 @@ export class EnvironmentStore {
   readonly peerThreadDetails: Signal<Record<string, ThreadDetail>> = signal<
     Record<string, ThreadDetail>
   >({});
+  /** Why a relayed peer thread stream stopped, keyed like `peerThreadDetails`; cleared by its next event. */
+  readonly peerThreadErrors: Signal<Record<string, RpcError>> = signal<Record<string, RpcError>>({});
   /** Terminal output buffers, keyed by terminal id. */
   readonly terminalBuffers: Signal<Record<TerminalId, TerminalBuffer>> = signal<
     Record<TerminalId, TerminalBuffer>
@@ -324,8 +346,9 @@ export class EnvironmentStore {
         this.threads.set(nextThreads);
         this.shellSeq.set(msg.seq);
         this.shellHydrated.set(true);
-        this.pruneUnreadThreads(present);
       });
+      const activeShell = nextThreads.find((thread) => thread.id === this.activeThreadId());
+      if (activeShell !== undefined) this.noteActiveThreadShell(activeShell);
       let topicDetailsChanged = false;
       for (const topicId of [...this.topicDetails.keys()]) {
         if (!incomingTopicIds.has(topicId)) {
@@ -438,7 +461,6 @@ export class EnvironmentStore {
         for (const threadId of removedThreadIds) {
           this.recordRemovedThread(threadId, msg.seq);
           this.removeThreadFromCache(threadId);
-          this.markThreadRead(threadId);
         }
         return;
       }
@@ -460,7 +482,6 @@ export class EnvironmentStore {
         if (reconciled !== undefined) {
           this.reconciledThreadShells.delete(msg.thread.id);
         }
-        const previous = this.threads().find((thread) => thread.id === msg.thread.id);
         batch(() => {
           this.threads.update((threads) =>
             upsertById(threads, msg.thread, (thread) => thread.id),
@@ -468,7 +489,7 @@ export class EnvironmentStore {
           this.shellSeq.set(msg.seq);
         });
         this.updateCachedThreadShell(msg.thread);
-        this.noteIncomingThreadShell(previous, msg.thread);
+        this.noteActiveThreadShell(msg.thread);
         return;
       }
 
@@ -479,7 +500,6 @@ export class EnvironmentStore {
         });
         this.recordRemovedThread(msg.threadId, msg.seq);
         this.removeThreadFromCache(msg.threadId);
-        this.markThreadRead(msg.threadId);
         return;
 
       case "synchronized":
@@ -600,6 +620,7 @@ export class EnvironmentStore {
         this.updateCachedThreadShell(updated);
       }
     });
+    if (applyToList) this.noteActiveThreadShell(updated);
   }
 
   private updateCachedThreadShell(thread: ThreadShell): void {
@@ -610,50 +631,16 @@ export class EnvironmentStore {
     this.detailsRevision.update((revision) => revision + 1);
   }
 
-  private noteIncomingThreadShell(previous: ThreadShell | undefined, next: ThreadShell): void {
-    if (next.id === this.activeThreadId()) return;
-    const wasBusy =
-      previous !== undefined &&
-      (previous.status === "running" || previous.status === "waiting_approval");
-    const nowSettled =
-      next.status === "idle" || next.status === "error" || next.status === "interrupted";
-    const settled = wasBusy && nowSettled;
-    const grew = next.itemCount > (previous?.itemCount ?? 0);
-    if (settled || grew) {
-      this.markThreadUnread(next.id);
-    }
+  private noteActiveThreadShell(thread: ThreadShell): void {
+    if (thread.id !== this.activeThreadId()) return;
+    if (thread.unreadOverride === true || !hasUnseenThreadActivity(thread)) return;
+    this.onActiveThreadActivity?.(thread.id);
   }
 
-  private markThreadUnread(threadId: ThreadId): void {
-    const current = this.unreadThreadIds();
-    if (current[threadId] === true) return;
-    this.unreadThreadIds.set({ ...current, [threadId]: true });
-  }
-
-  private pruneUnreadThreads(present: ReadonlySet<ThreadId>): void {
-    const current = this.unreadThreadIds();
-    let changed = false;
-    const next: Record<ThreadId, boolean> = {};
-    for (const [threadId, value] of Object.entries(current)) {
-      if (value && present.has(threadId)) {
-        next[threadId] = true;
-      } else {
-        changed = true;
-      }
-    }
-    if (changed) this.unreadThreadIds.set(next);
-  }
-
-  markThreadRead(threadId: ThreadId): void {
-    const current = this.unreadThreadIds();
-    if (!(threadId in current)) return;
-    const next = { ...current };
-    delete next[threadId];
-    this.unreadThreadIds.set(next);
-  }
-
+  /** Whether the sidebar shows the thread as unread: marked by hand, or with activity not seen while it was open. */
   isThreadUnread(threadId: ThreadId): boolean {
-    return this.unreadThreadIds()[threadId] === true;
+    const thread = this.threads().find((entry) => entry.id === threadId);
+    return thread !== undefined && isThreadUnreadEffective(thread, threadId === this.activeThreadId());
   }
 
   // --- thread stream -------------------------------------------------------
@@ -722,6 +709,20 @@ export class EnvironmentStore {
       this.peerThreadSnapshotKeys.add(key);
     }
     this.peerThreadDetails.set({ ...current, [key]: result.detail });
+    this.setPeerThreadError(linkId, remoteThreadId, null);
+  }
+
+  setPeerThreadError(linkId: PeerLinkId, remoteThreadId: ThreadId, error: RpcError | null): void {
+    const key = peerThreadKey(linkId, remoteThreadId);
+    const current = this.peerThreadErrors();
+    if (error === null) {
+      if (!(key in current)) return;
+      const next = { ...current };
+      delete next[key];
+      this.peerThreadErrors.set(next);
+      return;
+    }
+    this.peerThreadErrors.set({ ...current, [key]: error });
   }
 
   private applyStreamMessage(
@@ -839,6 +840,17 @@ export class EnvironmentStore {
         return {
           ...detail,
           delegatedTasks: upsertById(detail.delegatedTasks, msg.task, (task) => task.taskId),
+          seq: msg.seq,
+        };
+
+      case "delegationContextUpdated":
+        return {
+          ...detail,
+          delegationContexts: upsertById(
+            detail.delegationContexts ?? [],
+            msg.context,
+            (context) => context.taskId,
+          ),
           seq: msg.seq,
         };
 
@@ -1323,7 +1335,6 @@ export class EnvironmentStore {
       this.threads.set([]);
       this.shellSeq.set(0);
       this.activeThreadId.set(null);
-      this.unreadThreadIds.set({});
       this.peerLinks.set([]);
       this.peerThreadDetails.set({});
       this.terminalBuffers.set({});

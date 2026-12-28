@@ -25,6 +25,8 @@ import {
 } from "nsh-shadcn";
 
 import type {
+  DelegatedAcceptanceState,
+  DelegatedTaskRecord,
   EnvironmentId,
   ProjectId,
   RuntimeMode,
@@ -37,6 +39,7 @@ import type {
   TopicShell,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
+import { DelegatedResultCard } from "./DelegatedResultCard";
 import { UiIcon } from "./icons";
 import { describeError, dispatchChecked, environmentById } from "./logic";
 import { CompactSelect, UiErrorBanner } from "./primitives";
@@ -95,6 +98,8 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
   const memKind = signal<TopicMemoryKind>("decision");
   const memContent = signal("");
   const memLocked = signal(false);
+  /** Bound project the entry applies to; "" applies Topic-wide. */
+  const memProjectId = signal("");
   const memBusy = signal(false);
   const memError = signal<string | null>(null);
 
@@ -143,6 +148,21 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
   );
 
   const boundProjects = computed(() => liveTopic().projects ?? []);
+  const projectTitleById = computed(
+    () => new Map((store()?.projects() ?? []).map((p) => [p.id, p.title] as const)),
+  );
+  const memoryScopeItems = computed(() => {
+    const ids = boundProjects().map((b) => b.projectId);
+    const current = memProjectId();
+    if (current !== "" && !ids.includes(current)) ids.push(current);
+    return [
+      { value: "", title: "All projects in this Topic" },
+      ...ids.map((id) => ({
+        value: id,
+        title: projectTitleById().get(id) ?? id,
+      })),
+    ];
+  });
 
   const leadThreadDetail = computed(() => {
     const s = store();
@@ -366,6 +386,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     memKind.set("decision");
     memContent.set("");
     memLocked.set(false);
+    memProjectId.set("");
     memError.set(null);
     memoryDialogOpen.set(true);
   };
@@ -376,6 +397,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     memKind.set(entry.kind);
     memContent.set(entry.content);
     memLocked.set(entry.locked);
+    memProjectId.set(entry.projectId ?? "");
     memError.set(null);
     memoryDialogOpen.set(true);
   };
@@ -401,6 +423,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
         author: "user",
         locked: memLocked(),
         expectedRevision: editing?.revision,
+        ...(memProjectId() !== "" ? { projectId: memProjectId() } : {}),
         ...(editing
           ? {
               sourceAnchors: editing.sourceAnchors,
@@ -434,6 +457,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
         sourceAnchors: entry.sourceAnchors,
         eventDate: entry.eventDate,
         reviewAfter: entry.reviewAfter,
+        projectId: entry.projectId,
       });
       lastFetchedKey = "";
       await refreshDetail();
@@ -645,6 +669,36 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
         };
       });
   });
+
+  const acceptanceBusyTaskId = signal<string | null>(null);
+  const recordUserAcceptance = async (
+    task: DelegatedTaskRecord,
+    state: Exclude<DelegatedAcceptanceState, "pending">,
+  ) => {
+    if (acceptanceBusyTaskId() !== null || task.childRunId === null) return;
+    acceptanceBusyTaskId.set(task.taskId);
+    try {
+      await dispatchChecked(props.registry, props.environmentId, {
+        type: "delegatedTaskRecordAcceptance",
+        taskId: task.taskId,
+        childRunId: task.childRunId,
+        revision: task.acceptance?.evidence?.revision,
+        state,
+        actor: "user",
+      });
+      toast.success(
+        state === "accepted"
+          ? "Result accepted"
+          : state === "changes_requested"
+            ? "Changes requested"
+            : "Result marked blocked",
+      );
+    } catch (err) {
+      toast.error(describeError(err));
+    } finally {
+      acceptanceBusyTaskId.set(null);
+    }
+  };
 
   const workersViewMode = signal<"list" | "dag">("list");
   const rolloverBusy = signal(false);
@@ -997,6 +1051,11 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
                           />
                         </View>
                       </View>
+                      <DelegatedResultCard
+                        task={task}
+                        busy={() => acceptanceBusyTaskId() !== null}
+                        onDecide={(state) => void recordUserAcceptance(task(), state)}
+                      />
                     </View>
                   );
                 }}
@@ -1297,6 +1356,14 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
                         <Text class="text-xs font-semibold text-foreground">{entry().slug}</Text>
                         <Badge variant="outline" label={formatMemoryKindLabel(entry().kind)} />
                         <Badge variant="secondary" label={`rev ${entry().revision}`} />
+                        <If when={entry().projectId}>
+                          {(projectId) => (
+                            <Badge
+                              variant="outline"
+                              label={projectTitleById().get(projectId()) ?? projectId()}
+                            />
+                          )}
+                        </If>
                         <If when={entry().locked}>
                           <Badge variant="default" label="Locked" />
                         </If>
@@ -1599,6 +1666,16 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
                 }))}
               />
             </Field>
+            <If when={memoryScopeItems().length > 1}>
+              <Field>
+                <FieldLabel label="Applies to" />
+                <CompactSelect
+                  value={memProjectId()}
+                  onValueChange={({ value }) => memProjectId.set(value ?? "")}
+                  items={memoryScopeItems()}
+                />
+              </Field>
+            </If>
             <Field>
               <FieldLabel label="Content" />
               <Textarea

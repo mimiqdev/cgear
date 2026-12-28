@@ -14,7 +14,8 @@ use async_trait::async_trait;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use cgear_contracts::{
-    Actor, ApprovalDecision, CommandId, CommandReceiptStatus, CreationSource, DelegatedTaskId,
+    Actor, ApprovalDecision, CommandId, CommandReceiptStatus, CreationSource,
+    DelegatedAcceptanceState, DelegatedAcceptor, DelegatedTaskId,
     DelegatedTaskWorkState, InteractionMode, IsoDateTime, LinkOrigin, ModelSelection,
     OrchestrationCommand, ProjectId, ProviderInstanceId, ProviderOptionSelection,
     ProviderOptionValue, RemoteDelegationRecord, RequestId, RunId, RunStatus, RuntimeMode,
@@ -149,6 +150,14 @@ const TOOL_SPECS: &[ToolSpec] = &[
         is_meta: false,
         hidden_from_subagents: false,
         search_aliases: &[],
+    },
+    ToolSpec {
+        name: "cgear_task_accept",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["accept", "acceptance", "verify", "evidence", "review"],
     },
     ToolSpec {
         name: "cgear_thread_list",
@@ -799,6 +808,14 @@ const TOOL_SPECS: &[ToolSpec] = &[
         search_aliases: &["topic", "thread", "read", "item", "history", "rollover"],
     },
     ToolSpec {
+        name: "cgear_task_context_get",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["task", "context", "request", "constraints", "requirements", "user"],
+    },
+    ToolSpec {
         name: "cgear_git_status",
         exposure: ToolExposure::Deferred,
         requires_mcp_instance: true,
@@ -881,6 +898,7 @@ const RESULT_RECOVERY_ALLOWED_TOOLS: &[&str] = &[
 /// delegation, thread creation, and pending request inspection.
 const BLIND_WORKER_ALLOWED_TOOLS: &[&str] = &[
     "cgear_submit_output",
+    "cgear_task_context_get",
     "tool_search",
     "tool_call",
 ];
@@ -931,6 +949,7 @@ const TOPIC_LEAD_ALLOWED_TOOLS: &[&str] = &[
     "task_cancel",
     "cgear_task_wake_policy",
     "cgear_task_dispose",
+    "cgear_task_accept",
     "tool_search",
     "tool_call",
     "cgear_topic_get",
@@ -1101,6 +1120,7 @@ pub const DEFERRED_TOOL_NAMES: &[&str] = &[
     "task_cancel",
     "cgear_task_wake_policy",
     "cgear_task_dispose",
+    "cgear_task_accept",
     "cgear_thread_list",
     "cgear_thread_read",
     "cgear_thread_import",
@@ -1182,6 +1202,7 @@ pub const DEFERRED_TOOL_NAMES: &[&str] = &[
     "cgear_topic_memory_upsert",
     "cgear_topic_memory_supersede",
     "cgear_topic_thread_read",
+    "cgear_task_context_get",
     "cgear_git_status",
     "cgear_git_diff",
     "cgear_git_log",
@@ -1197,6 +1218,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "task_cancel",
     "cgear_task_wake_policy",
     "cgear_task_dispose",
+    "cgear_task_accept",
     "cgear_thread_list",
     "cgear_thread_read",
     "cgear_thread_import",
@@ -1278,6 +1300,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "cgear_topic_memory_upsert",
     "cgear_topic_memory_supersede",
     "cgear_topic_thread_read",
+    "cgear_task_context_get",
     "cgear_git_status",
     "cgear_git_diff",
     "cgear_git_log",
@@ -1768,11 +1791,13 @@ impl OrchestratorMcpService {
     ) -> Result<Value, McpToolError> {
         match name {
             "orchestrator_capabilities" => self.capabilities_tool(args).await,
-            "delegate_task" => self.delegate_task(args).await,
+            // Boxed so these large futures do not enlarge every tool call's future.
+            "delegate_task" => Box::pin(self.delegate_task(args)).await,
             "task_status" => self.task_status(args).await,
             "task_cancel" => self.task_cancel(args).await,
             "cgear_task_wake_policy" => self.task_wake_policy(args).await,
             "cgear_task_dispose" => self.task_dispose(args).await,
+            "cgear_task_accept" => Box::pin(self.task_accept(args)).await,
             "tool_search" => self.tool_search(args, access),
             "tool_call" => Err(McpToolError::invalid(
                 "Cannot invoke `tool_call` via tool_call.",
@@ -1783,6 +1808,7 @@ impl OrchestratorMcpService {
             "cgear_topic_memory_upsert" => self.cgear_topic_memory_upsert(args, access).await,
             "cgear_topic_memory_supersede" => self.cgear_topic_memory_supersede(args, access).await,
             "cgear_topic_thread_read" => self.cgear_topic_thread_read(args, access),
+            "cgear_task_context_get" => self.cgear_task_context_get(args),
             "cgear_git_status" => self.cgear_git_status(args).await,
             "cgear_git_diff" => self.cgear_git_diff(args).await,
             "cgear_git_log" => self.cgear_git_log(args).await,
@@ -2811,6 +2837,9 @@ impl OrchestratorMcpService {
     }
 
     async fn delegate_task(&self, args: &Value) -> Result<Value, McpToolError> {
+        // Boxed and resolved out of line: this future already sits near the debug test-thread stack limit.
+        let preset_application = self.resolve_preset_application(args)?;
+        let args = preset_application.as_ref().map_or(args, |app| &app.args);
         let task = required_str(args, &["task"])?;
         let title = optional_str(args, &["title"])?
             .filter(|s| !s.trim().is_empty())
@@ -2839,6 +2868,16 @@ impl OrchestratorMcpService {
                 )));
             }
         };
+
+        let acceptance = match args.get("acceptance") {
+            None | Some(Value::Null) => None,
+            Some(raw) => Some(
+                serde_json::from_value::<cgear_contracts::DelegatedAcceptancePolicy>(raw.clone())
+                    .map_err(|e| McpToolError::invalid(format!("Invalid acceptance: {e}")))?,
+            ),
+        };
+        let reviews_task_id =
+            optional_str(args, &["reviewsTaskId", "reviews_task_id"])?.map(DelegatedTaskId::new);
 
         let (parent_run_grant, is_topic_lead) = {
             let db = self
@@ -2879,7 +2918,10 @@ impl OrchestratorMcpService {
             Some(raw) => parse_runtime_mode_arg(&raw)?,
             None => dispatch_ceiling,
         };
-        let effective_mode = narrow_runtime_mode(dispatch_ceiling, requested_mode);
+        let mut effective_mode = narrow_runtime_mode(dispatch_ceiling, requested_mode);
+        if let Some(cap) = preset_application.as_ref().and_then(|app| app.cap) {
+            effective_mode = narrow_runtime_mode(effective_mode, cap);
+        }
         let interaction_mode = match optional_str(args, &["interactionMode", "interaction_mode"])? {
             Some(raw) => parse_interaction_mode_arg(&raw)?,
             None => InteractionMode::Default,
@@ -2930,6 +2972,11 @@ impl OrchestratorMcpService {
             if target_thread_id.is_some() {
                 return Err(McpToolError::invalid(
                     "Cross-machine Peer delegation does not support reusing `targetThreadId`.",
+                ));
+            }
+            if acceptance.is_some() || reviews_task_id.is_some() {
+                return Err(McpToolError::invalid(
+                    "Cross-machine Peer delegation does not support `acceptance` or `reviewsTaskId`; delegate locally.",
                 ));
             }
             let mut remote_effective_mode = effective_mode;
@@ -3048,7 +3095,10 @@ impl OrchestratorMcpService {
             }
         }
 
-        let model_selection = self.resolve_model_selection(args).await?;
+        let model_selection = self
+            .resolve_model_selection(args)
+            .await
+            .map_err(|err| preset_model_error(preset_application.as_deref(), err))?;
         let task_id = DelegatedTaskId::generate();
         let child_thread_id = target_thread_id.clone().unwrap_or_else(ThreadId::generate);
         let child_run_id = RunId::generate();
@@ -3071,6 +3121,9 @@ impl OrchestratorMcpService {
             target_project_id,
             target_thread_id,
             context_policy,
+            preset: preset_application.map(|app| app.snapshot),
+            acceptance: acceptance.map(Box::new),
+            reviews_task_id,
         };
         let receipt = self
             .orchestrator
@@ -3453,7 +3506,21 @@ impl OrchestratorMcpService {
                     task = updated;
                 }
             }
-            return serde_json::to_value(&task).map_err(|e| McpToolError::internal(e.to_string()));
+            let context = {
+                let db = self
+                    .orchestrator
+                    .db()
+                    .lock()
+                    .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+                ProjectionStore::get_delegation_context(db.connection(), &task_id)
+                    .map_err(|e| McpToolError::internal(e.to_string()))?
+            };
+            let mut value =
+                serde_json::to_value(&task).map_err(|e| McpToolError::internal(e.to_string()))?;
+            if let Some(context) = context {
+                value["delegationContext"] = topic_tools::delegation_context_index(&context);
+            }
+            return Ok(value);
         }
 
         // Check remote delegations table.
@@ -3636,6 +3703,61 @@ impl OrchestratorMcpService {
                 "receiptStatus": receipt.status,
             }),
         )
+    }
+
+    async fn task_accept(&self, args: &Value) -> Result<Value, McpToolError> {
+        let task_id = DelegatedTaskId::new(required_str(args, &["taskId", "task_id"])?);
+        let child_run_id = RunId::new(required_str(args, &["childRunId", "child_run_id"])?);
+        let revision = optional_str(args, &["revision"])?;
+        let state = match required_str(args, &["decision"])?.as_str() {
+            "accepted" => DelegatedAcceptanceState::Accepted,
+            "changes_requested" => DelegatedAcceptanceState::ChangesRequested,
+            "blocked" => DelegatedAcceptanceState::Blocked,
+            other => {
+                return Err(McpToolError::invalid(format!(
+                    "Invalid decision `{other}`; expected `accepted`, `changes_requested`, or `blocked`."
+                )));
+            }
+        };
+        let note = optional_str(args, &["note"])?;
+        let task = self
+            .orchestrator
+            .get_delegated_task(&task_id)
+            .map_err(|e| McpToolError::internal(e.to_string()))?
+            .ok_or_else(|| McpToolError::not_found(format!("Delegated task {task_id} not found.")))?;
+        if task.parent_thread_id != self.scope.parent_thread_id {
+            return Err(McpToolError::forbidden(
+                "Delegated task belongs to a different parent thread.",
+            ));
+        }
+        let receipt = self
+            .orchestrator
+            .dispatch_with_ceiling(
+                OrchestrationCommand::DelegatedTaskRecordAcceptance {
+                    command_id: CommandId::generate(),
+                    task_id: task_id.clone(),
+                    child_run_id,
+                    revision,
+                    state,
+                    actor: DelegatedAcceptor::Lead,
+                    actor_thread_id: Some(self.scope.parent_thread_id.clone()),
+                    note,
+                },
+                self.scope.effective_runtime_mode,
+            )
+            .await
+            .map_err(|e| McpToolError::new("orchestration_error", e.to_string()))?;
+        if receipt.status == CommandReceiptStatus::Rejected {
+            return Err(McpToolError::invalid(
+                receipt.error.unwrap_or_else(|| "acceptance decision rejected".to_owned()),
+            ));
+        }
+        let updated = self
+            .orchestrator
+            .get_delegated_task(&task_id)
+            .map_err(|e| McpToolError::internal(e.to_string()))?
+            .unwrap_or(task);
+        serde_json::to_value(&updated).map_err(|e| McpToolError::internal(e.to_string()))
     }
 
     async fn task_cancel(&self, args: &Value) -> Result<Value, McpToolError> {
@@ -4524,6 +4646,70 @@ impl OrchestratorMcpService {
         Ok(())
     }
 
+    #[inline(never)]
+    fn resolve_preset_application(
+        &self,
+        args: &Value,
+    ) -> Result<Option<Box<PresetApplication>>, McpToolError> {
+        let Some(needle) = optional_str(args, &["presetId", "preset_id", "preset"])? else {
+            return Ok(None);
+        };
+        let preset = self.find_worker_preset(&needle)?;
+        if has_any_arg(args, &["targetThreadId", "target_thread_id"]) {
+            return Err(McpToolError::invalid(
+                "Worker presets apply to new Workers; omit `presetId` when reusing `targetThreadId`.",
+            ));
+        }
+        if has_any_arg(args, &["environmentId", "environment_id", "linkId", "link_id"]) {
+            return Err(McpToolError::invalid(
+                "Worker presets run on this machine; omit `presetId` for cross-machine delegation.",
+            ));
+        }
+        let (merged, overrides) = apply_worker_preset(args, &preset);
+        Ok(Some(Box::new(PresetApplication {
+            args: merged,
+            cap: preset.runtime_ceiling,
+            snapshot: Box::new(cgear_contracts::DelegatedTaskPreset {
+                preset_id: preset.id,
+                name: preset.name,
+                revision: preset.revision,
+                responsibility: preset.responsibility,
+                overrides,
+            }),
+        })))
+    }
+
+    fn find_worker_preset(
+        &self,
+        needle: &str,
+    ) -> Result<cgear_contracts::WorkerPreset, McpToolError> {
+        let presets = {
+            let db = self
+                .orchestrator
+                .db()
+                .lock()
+                .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+            SettingsStore::list_worker_presets(db.connection())
+                .map_err(|e| McpToolError::internal(e.to_string()))?
+        };
+        let needle = needle.trim();
+        if let Some(found) = presets
+            .iter()
+            .find(|p| p.id == needle || p.name.eq_ignore_ascii_case(needle))
+        {
+            return Ok(found.clone());
+        }
+        let names = presets
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        Err(McpToolError::not_found(format!(
+            "Worker preset `{needle}` not found. Saved presets: {}",
+            if names.is_empty() { "none" } else { &names }
+        )))
+    }
+
     async fn resolve_model_selection(&self, args: &Value) -> Result<ModelSelection, McpToolError> {
         let target_obj = arg_value(args, &["target"]).and_then(Value::as_object);
         let requested_provider = optional_str(
@@ -4788,10 +4974,35 @@ impl OrchestratorMcpService {
                 }
             }
         }
+        let worker_presets: Vec<Value> = {
+            let db = self
+                .orchestrator
+                .db()
+                .lock()
+                .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+            SettingsStore::list_worker_presets(db.connection())
+                .map_err(|e| McpToolError::internal(e.to_string()))?
+                .into_iter()
+                .map(|preset| {
+                    json!({
+                        "presetId": preset.id,
+                        "name": preset.name,
+                        "responsibility": preset.responsibility,
+                        "modelSelection": preset.model_selection,
+                        "runtimeCeiling": preset.runtime_ceiling.map(runtime_mode_to_str),
+                        "interactionMode": preset.interaction_mode,
+                        "isolation": preset.isolation,
+                        "blind": preset.blind,
+                        "revision": preset.revision,
+                    })
+                })
+                .collect()
+        };
         Ok(json!({
             "parentThreadId": self.scope.parent_thread_id,
             "parentRunId": self.scope.parent_run_id,
             "maxRuntimeMode": runtime_mode_to_str(self.scope.effective_runtime_mode),
+            "workerPresets": worker_presets,
             "runtimeModes": runtime_modes,
             "thinkingLevels": PI_THINKING_LEVELS,
             "note": "Short model list shown per provider. Pass `search` to filter large catalogs; any advertised catalog model works with delegate_task.",
@@ -4808,6 +5019,113 @@ impl OrchestratorMcpService {
             },
             "providers": providers,
         }))
+    }
+}
+
+const PRESET_MODEL_KEYS: &[&str] = &[
+    "providerInstanceId",
+    "provider_instance_id",
+    "provider",
+    "driverKind",
+    "driver_kind",
+    "model",
+    "target",
+];
+const PRESET_EFFORT_KEYS: &[&str] = &[
+    "thinking",
+    "reasoningEffort",
+    "reasoning_effort",
+    "thought_level",
+    "thoughtLevel",
+    "options",
+];
+
+fn has_any_arg(args: &Value, keys: &[&str]) -> bool {
+    keys.iter()
+        .any(|key| args.get(*key).is_some_and(|value| !value.is_null()))
+}
+
+/// Fills `delegate_task` arguments the caller left unset from a Worker preset and lists the
+/// preset fields the caller overrode. The runtime cap is applied separately because it narrows
+/// rather than fills. A blind preset always stays blind.
+fn apply_worker_preset(args: &Value, preset: &cgear_contracts::WorkerPreset) -> (Value, Vec<String>) {
+    let mut merged = args.clone();
+    let mut overrides = Vec::new();
+    let Some(map) = merged.as_object_mut() else {
+        return (merged, overrides);
+    };
+    if let Some(ref selection) = preset.model_selection {
+        if has_any_arg(args, PRESET_MODEL_KEYS) {
+            overrides.push("model".to_owned());
+        } else {
+            map.insert("providerInstanceId".to_owned(), json!(selection.instance_id));
+            map.insert("model".to_owned(), json!(selection.model));
+            if has_any_arg(args, PRESET_EFFORT_KEYS) {
+                overrides.push("thinking".to_owned());
+            } else if !selection.options.is_empty() {
+                let options: serde_json::Map<String, Value> = selection
+                    .options
+                    .iter()
+                    .map(|opt| {
+                        let value = match &opt.value {
+                            ProviderOptionValue::String(s) => json!(s),
+                            ProviderOptionValue::Bool(b) => json!(b),
+                        };
+                        (opt.id.clone(), value)
+                    })
+                    .collect();
+                map.insert("options".to_owned(), Value::Object(options));
+            }
+        }
+    }
+    if preset.runtime_ceiling.is_some()
+        && has_any_arg(args, &["runtimeMode", "runtime_mode"])
+    {
+        overrides.push("runtimeMode".to_owned());
+    }
+    if let Some(mode) = preset.interaction_mode {
+        if has_any_arg(args, &["interactionMode", "interaction_mode"]) {
+            overrides.push("interactionMode".to_owned());
+        } else {
+            map.insert("interactionMode".to_owned(), json!(mode));
+        }
+    }
+    if let Some(isolation) = preset.isolation {
+        if has_any_arg(args, &["isolation"]) {
+            overrides.push("isolation".to_owned());
+        } else {
+            map.insert("isolation".to_owned(), json!(isolation));
+        }
+    }
+    if preset.blind {
+        map.remove("context_policy");
+        map.insert("contextPolicy".to_owned(), json!("blind"));
+    }
+    if !has_any_arg(args, &["role"]) {
+        map.insert("role".to_owned(), json!(preset.name));
+    }
+    (merged, overrides)
+}
+
+/// A Worker preset merged into one `delegate_task` call.
+struct PresetApplication {
+    args: Value,
+    cap: Option<RuntimeMode>,
+    snapshot: Box<cgear_contracts::DelegatedTaskPreset>,
+}
+
+/// Names the preset when its own model is unavailable, so the Lead asks instead of substituting.
+#[inline(never)]
+fn preset_model_error(app: Option<&PresetApplication>, err: McpToolError) -> McpToolError {
+    match app {
+        Some(app) if !app.snapshot.overrides.iter().any(|f| f == "model") => McpToolError::new(
+            err.code,
+            format!(
+                "Worker preset `{}`: {} Ask the user to pick another model or update the preset; do not substitute one silently.",
+                app.snapshot.name, err.message
+            ),
+        ),
+        _ => err,
     }
 }
 
@@ -4910,6 +5228,7 @@ fn sync_remote_attention_to_local(
                 summary,
                 created_at: req.created_at.clone(),
                 interrupted_summary: None,
+                pause_reason: None,
             });
         }
         for item in &detail.items {
@@ -4936,6 +5255,7 @@ fn sync_remote_attention_to_local(
                     summary: (!reason.trim().is_empty()).then(|| reason.clone()),
                     created_at: created_at.clone(),
                     interrupted_summary: None,
+                    pause_reason: None,
                 });
             }
         }
@@ -5175,13 +5495,14 @@ pub fn all_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "delegate_task",
-            "description": "Start one child agent with only `task` and no parent history. Returns a taskId for task_status and task_cancel. Omit runtimeMode to inherit the parent run's mode.",
+            "description": "Start one child agent with `task` and no parent conversation history. From a Topic Lead, C-Gear also attaches the user's messages behind this turn and the Topic constraints for the target project, so `task` can focus on the plan. Returns a taskId for task_status and task_cancel. Omit runtimeMode to inherit the parent run's mode.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "task": { "type": "string", "description": "The complete task prompt for the child agent." },
                     "title": { "type": "string", "description": "Short child thread title." },
-                    "role": { "type": "string", "description": "Optional child role label." },
+                    "role": { "type": "string", "description": "Optional child role label. Defaults to the preset name." },
+                    "presetId": { "type": "string", "description": "Saved Worker preset id or name from orchestrator_capabilities `workerPresets`. Fills unset model, interaction, isolation, and blind fields, adds its responsibility to the Worker's instructions, and caps runtimeMode. Explicit fields override it for this call. Local new Workers only." },
                     "clientRequestId": { "type": "string", "description": "Idempotency key for this parent run." },
                     "requestId": { "type": "string", "description": "Alias for clientRequestId." },
                     "providerInstanceId": { "type": "string", "description": "Optional provider instance id (e.g. pi, codex, antigravity)." },
@@ -5198,7 +5519,19 @@ pub fn all_tool_definitions() -> Vec<Value> {
                     "linkId": { "type": "string", "description": "Alias for environmentId." },
                     "projectId": { "type": "string", "description": "Target project id (bound Topic project or remote peer project)." },
                     "targetThreadId": { "type": "string", "description": "Existing idle Worker thread id to reuse for a tracked follow-up DelegatedTask." },
-                    "contextPolicy": { "type": "string", "enum": ["normal", "blind"], "description": "Set to `blind` for an independent reviewer with default-deny MCP isolation and fresh context." }
+                    "contextPolicy": { "type": "string", "enum": ["normal", "blind"], "description": "Set to `blind` for an independent reviewer with default-deny MCP isolation and fresh context." },
+                    "acceptance": {
+                        "type": "object",
+                        "description": "Optional. Makes acceptance a separate decision from delivery: the Worker must submit evidence, the server checks it against the result's checkpoint, and only `acceptor` can accept with cgear_task_accept. Omit for informational tasks.",
+                        "properties": {
+                            "resultSchema": { "type": "object", "description": "JSON Schema the Worker's `result` must match (shape only)." },
+                            "requiredArtifacts": { "type": "array", "items": { "type": "string" }, "description": "Workspace-relative paths that must exist in the result." },
+                            "criteria": { "type": "array", "items": { "type": "string" }, "description": "Requirements the acceptor checks." },
+                            "acceptor": { "type": "string", "enum": ["lead", "user", "reviewer"], "description": "Who decides (default lead). `reviewer` means a later blind task started with reviewsTaskId." }
+                        },
+                        "additionalProperties": false
+                    },
+                    "reviewsTaskId": { "type": "string", "description": "With contextPolicy `blind`: review this task's checked result. The reviewer's submitted verdict becomes the task's acceptance decision." }
                 },
                 "required": ["task"],
                 "additionalProperties": false
@@ -5211,7 +5544,7 @@ pub fn all_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "task_status",
-            "description": "Read one delegated task started by this run. Reading a finished result marks it delivered.",
+            "description": "Read one delegated task started by this run. Reading a finished result marks it delivered; it never accepts it. With an acceptance policy, `acceptance` holds the checked evidence and decision.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -5310,6 +5643,27 @@ pub fn all_tool_definitions() -> Vec<Value> {
             },
             "annotations": {
                 "title": "Dispose delegated task notification",
+                "destructiveHint": false,
+                "idempotentHint": true
+            }
+        }),
+        json!({
+            "name": "cgear_task_accept",
+            "description": "Record your acceptance decision for a delegated task whose acceptance policy names the Lead. Name the result you checked: childRunId and the evidence revision from task_status `acceptance.evidence`. Accepting fails while evidence is still being checked, when anything in `acceptance.evidence.missing` remains, or when the run or revision is stale.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "taskId": { "type": "string" },
+                    "childRunId": { "type": "string" },
+                    "revision": { "type": "string", "description": "acceptance.evidence.revision; omit only when it is absent." },
+                    "decision": { "type": "string", "enum": ["accepted", "changes_requested", "blocked"] },
+                    "note": { "type": "string", "maxLength": 2000 }
+                },
+                "required": ["taskId", "childRunId", "decision"],
+                "additionalProperties": false
+            },
+            "annotations": {
+                "title": "Record delegated result acceptance",
                 "destructiveHint": false,
                 "idempotentHint": true
             }

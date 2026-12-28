@@ -70,6 +70,7 @@ export function sectionSupportsAllMachines(section: SettingsSection): boolean {
     case "providers":
     case "mcp":
     case "secrets":
+    case "workers":
     case "projects":
     case "environments":
     case "scheduler":
@@ -88,6 +89,7 @@ export function sectionSupportsProjectScope(section: SettingsSection): boolean {
     case "providers":
     case "mcp":
     case "secrets":
+    case "workers":
     case "environments":
     case "storage":
     case "usage":
