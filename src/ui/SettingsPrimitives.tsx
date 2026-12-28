@@ -1,0 +1,397 @@
+// Shared layout primitives for Settings sections (SettingsDialog and its section panels).
+
+import type { InputRef, JSX, ViewRef } from "nsh";
+import { Text, View } from "nsh";
+import { Input as BaseInput } from "nsh/base";
+import {
+  Alert,
+  AlertDescription,
+  Badge,
+  Button,
+  Card,
+  CardAction,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+  Empty,
+  EmptyContent,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+  Field,
+  FieldContent,
+  FieldDescription,
+  FieldLabel,
+  Separator,
+  Switch,
+  type IconName as ShadcnIconName,
+} from "nsh-shadcn";
+
+import type { WorkspaceMode } from "../contracts";
+import { RUNTIME_MODES, runtimeModeLabel, type Tone } from "./logic";
+import { UiIcon } from "./icons";
+import { MIXED_SETTING_LABEL } from "./settingsScopeLogic";
+import {
+  settingsScopeBadgeLabel,
+  settingsScopeBadgeTone,
+  type SettingsFieldScope,
+  type SettingsTargetId,
+} from "./settingsSearch";
+
+export const RUNTIME_MODE_ITEMS = RUNTIME_MODES.map((mode) => ({
+  value: mode,
+  title: runtimeModeLabel(mode),
+}));
+
+export const WORKSPACE_MODES: readonly WorkspaceMode[] = ["shared", "worktree"];
+
+export const WORKSPACE_MODE_ITEMS = [
+  { value: "shared", title: "Shared workspace" },
+  { value: "worktree", title: "Isolated git worktree" },
+];
+
+export function formatTimestamp(iso: string | null | undefined): string {
+  if (iso === undefined || iso === null || iso === "") return "—";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleString();
+}
+
+const SHADCN_INPUT_CLASS =
+  "shrink h-9 w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs transition outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30";
+
+const SHADCN_TEXTAREA_CLASS =
+  "w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-2 text-sm shadow-xs transition outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30";
+
+export function badgeVariantForTone(tone: Tone): "default" | "secondary" | "destructive" | "outline" {
+  switch (tone) {
+    case "danger":
+      return "destructive";
+    case "accent":
+      return "default";
+    case "success":
+    case "warning":
+    case "info":
+      return "outline";
+    case "neutral":
+      return "secondary";
+  }
+}
+
+export function badgeToneClass(tone: Tone): string | undefined {
+  switch (tone) {
+    case "success":
+      return "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:border-emerald-400/30 dark:text-emerald-300";
+    case "warning":
+      return "border-amber-500/30 bg-amber-500/10 text-amber-800 dark:border-amber-400/30 dark:text-amber-300";
+    case "info":
+      return "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:border-sky-400/30 dark:text-sky-300";
+    default:
+      return undefined;
+  }
+}
+
+export function ToneAlert(props: {
+  message: string | null | undefined;
+  tone?: "error" | "warning" | "info" | "success";
+  actionLabel?: string;
+  onAction?: () => void;
+}) {
+  return (
+    <If when={props.message}>
+      {(message) => {
+        const tone = props.tone ?? "error";
+        const icon: ShadcnIconName =
+          tone === "error"
+            ? "octagon-x"
+            : tone === "warning"
+              ? "triangle-alert"
+              : tone === "success"
+                ? "circle-check"
+                : "info";
+        const cls =
+          tone === "warning"
+            ? "border-amber-500/35 bg-amber-500/10 text-amber-800 dark:border-amber-400/30 dark:text-amber-300"
+            : tone === "success"
+              ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:border-emerald-400/30 dark:text-emerald-300"
+              : undefined;
+        return (
+          <Alert
+            variant={tone === "error" ? "destructive" : "default"}
+            icon={icon}
+            class={cls}
+          >
+            <View class="flex-row items-center justify-between gap-3">
+              <AlertDescription description={message()} class="flex-1" />
+              <If when={props.actionLabel && props.onAction}>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  label={props.actionLabel}
+                  onPress={() => props.onAction?.()}
+                />
+              </If>
+            </View>
+          </Alert>
+        );
+      }}
+    </If>
+  );
+}
+
+interface SettingsFieldProps {
+  label?: string;
+  value: string;
+  onChange: (value: string) => void;
+  placeholder?: string;
+  multiline?: boolean;
+  minHeight?: number;
+  hint?: string;
+  mono?: boolean;
+  testID?: string;
+  onSubmit?: () => void;
+  onInputRef?: (el: InputRef | null) => void;
+}
+
+export function SettingsField(props: SettingsFieldProps) {
+  return (
+    <View class="gap-1.5 min-w-0">
+      <If when={props.label}>
+        {(label) => <FieldLabel label={label()} />}
+      </If>
+      <BaseInput
+        ref={(el) => props.onInputRef?.(el)}
+        testID={props.testID}
+        value={props.value}
+        onChange={({ value }) => props.onChange(value)}
+        onSubmit={() => props.onSubmit?.()}
+        placeholder={props.placeholder}
+        multiline={props.multiline}
+        submitBehavior={props.multiline ? "newline" : "submit"}
+        autoCapitalize="none"
+        autoCorrect={false}
+        style={
+          props.multiline
+            ? { minHeight: props.minHeight ?? 84 }
+            : undefined
+        }
+        class={`${props.multiline ? SHADCN_TEXTAREA_CLASS : SHADCN_INPUT_CLASS}${props.mono ? " font-mono" : ""}`}
+      />
+      <If when={props.hint}>
+        {(hint) => <FieldDescription label={hint()} />}
+      </If>
+    </View>
+  );
+}
+
+export function SettingsSwitch(props: {
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+  accessibilityLabel: string;
+  testID?: string;
+}) {
+  return (
+    <Switch
+      checked={props.checked}
+      onCheckedChange={({ checked }) => props.onChange(checked)}
+      accessibilityLabel={props.accessibilityLabel}
+      testID={props.testID}
+    />
+  );
+}
+
+export function SettingsShortInput(props: {
+  value: string;
+  onChange: (value: string) => void;
+  placeholder: string;
+  testID: string;
+  width?: number;
+  mono?: boolean;
+  onInputRef?: (el: InputRef | null) => void;
+}) {
+  return (
+    <View style={{ width: props.width ?? 248 }}>
+      <BaseInput
+        ref={(el) => props.onInputRef?.(el)}
+        value={props.value}
+        onChange={({ value }) => props.onChange(value)}
+        placeholder={props.placeholder}
+        autoCapitalize="none"
+        autoCorrect={false}
+        submitBehavior="submit"
+        testID={props.testID}
+        class={`${SHADCN_INPUT_CLASS}${props.mono ? " font-mono" : ""}`}
+      />
+    </View>
+  );
+}
+
+interface SettingsGroupProps {
+  label?: string;
+  description?: string;
+  action?: JSX.Element;
+  children?: JSX.Element;
+}
+
+export function SettingsGroup(props: SettingsGroupProps) {
+  return (
+    <Card class="gap-0 overflow-hidden pb-0">
+      <If when={props.label}>
+        {(label) => (
+          <View>
+            <CardHeader
+              action={props.action ? <CardAction>{props.action}</CardAction> : undefined}
+              class="pb-4"
+            >
+              <CardTitle title={label()} />
+              <If when={props.description}>
+                {(description) => <CardDescription description={description()} />}
+              </If>
+            </CardHeader>
+            <Separator />
+          </View>
+        )}
+      </If>
+      {props.children}
+    </Card>
+  );
+}
+
+interface SettingsRowProps {
+  title: string;
+  description?: string;
+  control?: JSX.Element;
+  children?: JSX.Element;
+  testID?: string;
+  targetId?: SettingsTargetId;
+  scope?: SettingsFieldScope;
+  showScopeBadge?: boolean;
+  mixed?: boolean;
+  highlighted?: boolean;
+  onTargetRef?: (id: SettingsTargetId, el: ViewRef | null) => void;
+}
+
+export function SettingsRow(props: SettingsRowProps) {
+  return (
+    <View
+      ref={(el) => {
+        if (props.targetId) props.onTargetRef?.(props.targetId, el);
+      }}
+      testID={props.testID ?? (props.targetId ? `settings-row-${props.targetId}` : undefined)}
+      class="gap-3 border-b border-border/60 px-6 py-4 last:border-b-0 transition-colors"
+      classList={{
+        "bg-accent/55 ring-2 ring-inset ring-ring": props.highlighted === true,
+      }}
+    >
+      <Field orientation="horizontal">
+        <FieldContent>
+          <View class="flex-row flex-wrap items-center gap-2">
+            <FieldLabel label={props.title} />
+            <If when={props.showScopeBadge === true && props.scope !== undefined}>
+              <Badge
+                label={settingsScopeBadgeLabel(props.scope!)}
+                variant={badgeVariantForTone(settingsScopeBadgeTone(props.scope!))}
+                class={badgeToneClass(settingsScopeBadgeTone(props.scope!))}
+              />
+            </If>
+            <If when={props.mixed === true}>
+              <Badge
+                label={MIXED_SETTING_LABEL}
+                variant="outline"
+                class={badgeToneClass("warning")}
+                testID={props.targetId ? `settings-mixed-${props.targetId}` : undefined}
+              />
+            </If>
+          </View>
+          <If when={props.description}>
+            {(description) => <FieldDescription label={description()} />}
+          </If>
+        </FieldContent>
+        <If when={props.control !== undefined}>
+          <View class="shrink-0 flex-row items-center gap-2">{props.control}</View>
+        </If>
+      </Field>
+      {props.children}
+    </View>
+  );
+}
+
+export function TargetAnchor(props: {
+  id: SettingsTargetId;
+  highlighted: boolean;
+  onTargetRef: (id: SettingsTargetId, el: ViewRef | null) => void;
+  children?: JSX.Element;
+}) {
+  return (
+    <View
+      ref={(el) => props.onTargetRef(props.id, el)}
+      testID={`settings-target-${props.id}`}
+      class="rounded-xl transition-colors"
+      classList={{
+        "ring-2 ring-ring": props.highlighted,
+      }}
+    >
+      {props.children}
+    </View>
+  );
+}
+
+export function SettingsSectionHeading(props: {
+  title: string;
+  description: string;
+  actionLabel?: string;
+  actionBusy?: boolean;
+  actionDisabled?: boolean;
+  onAction?: () => void;
+  actionTestID?: string;
+}) {
+  return (
+    <View class="flex-row items-start justify-between gap-3 px-0.5">
+      <View class="flex-1 min-w-0 gap-1">
+        <Text class="text-lg font-semibold tracking-tight text-foreground">{props.title}</Text>
+        <Text class="text-sm text-muted-foreground">{props.description}</Text>
+      </View>
+      <If when={props.actionLabel && props.onAction}>
+        <Button
+          size="default"
+          variant="outline"
+          label={props.actionLabel}
+          disabled={props.actionDisabled || props.actionBusy}
+          leading={
+            props.actionBusy ? (
+              <UiIcon name="refresh" motion="spin" class="size-3.5 shrink-0 tint-foreground" />
+            ) : undefined
+          }
+          onPress={() => props.onAction?.()}
+          testID={props.actionTestID}
+        />
+      </If>
+    </View>
+  );
+}
+
+export function NoServerNotice(props: { onOpenPairing?: () => void }) {
+  return (
+    <Card>
+      <Empty>
+        <EmptyHeader>
+          <EmptyMedia variant="icon" icon="info" />
+          <EmptyTitle title="No active server selected" />
+          <EmptyDescription description="Pair or select a cgear-server environment to edit server settings, manage providers, configure MCP servers, and schedule tasks." />
+        </EmptyHeader>
+        <If when={props.onOpenPairing !== undefined}>
+          <EmptyContent>
+            <Button
+              size="default"
+              variant="default"
+              label="Pair a server"
+              onPress={() => props.onOpenPairing?.()}
+              testID="settings-empty-pair"
+            />
+          </EmptyContent>
+        </If>
+      </Empty>
+    </Card>
+  );
+}

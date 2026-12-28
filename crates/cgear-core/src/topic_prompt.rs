@@ -324,6 +324,7 @@ mod tests {
             source_anchors: Vec::new(),
             event_date: None,
             review_after: None,
+            project_id: None,
             created_at: IsoDateTime::new(updated_at),
             updated_at: IsoDateTime::new(updated_at),
         }

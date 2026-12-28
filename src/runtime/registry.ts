@@ -58,6 +58,8 @@ import type {
   IsoDateTime,
   LinkPullRequestRequest,
   McpServerConfig,
+  WorkerPreset,
+  WorkerPresetInput,
   McpServerProbeResult,
   ModelSelection,
   OrchestrationCommand,
@@ -137,21 +139,33 @@ import {
   withoutResolutions,
   withResolutions,
 } from "./attentionResolution";
-import { EnvironmentStore } from "./environmentStore";
 import {
+  EnvironmentStore,
+  hasUnseenThreadActivity,
+  isThreadUnreadEffective,
+} from "./environmentStore";
+import {
+  applyWorkspaceLocationChange,
+  DEFAULT_WORKSPACE_VIEW,
   findNavigationStep,
-  isNavigationTargetNavigable,
+  isWorkspaceLocationNavigable,
   MAX_NAVIGATION_HISTORY,
+  nextWorkspaceView,
   pruneDeletedNavigationEntries,
   pruneNavigationForEnvironment,
   pushNavigationEntry,
-  resolveNavigationTarget,
+  resolveWorkspaceLocation,
   type NavigationDirection,
   type NavigationEvent,
   type NavigationHistoryState,
   type NavigationResolution,
   type NavigationStep,
-  type NavigationTarget,
+  type NeedsYouTopicFilter,
+  type TopicViewMode,
+  type WorkspaceLocation,
+  type WorkspaceLocationChange,
+  type WorkspacePage,
+  type WorkspaceViewState,
 } from "./navigationHistory";
 import {
   adoptThreadHandoff as adoptThreadHandoffHttp,
@@ -173,6 +187,10 @@ import {
   createTerminal as createTerminalHttp,
   createThreadPullRequest as createThreadPullRequestHttp,
   deleteMcpServer as deleteMcpServerHttp,
+  createWorkerPreset as createWorkerPresetHttp,
+  deleteWorkerPreset as deleteWorkerPresetHttp,
+  fetchWorkerPresets as fetchWorkerPresetsHttp,
+  updateWorkerPreset as updateWorkerPresetHttp,
   probeMcpServer as probeMcpServerHttp,
   deleteScheduledTask as deleteScheduledTaskHttp,
   clearTerminalHistory as clearTerminalHistoryHttp,
@@ -254,6 +272,7 @@ import {
   listVcsCommits as listVcsCommitsHttp,
   pairPeerLink as pairPeerLinkHttp,
   probePeerLink as probePeerLinkHttp,
+  requestPeerClientPairing as requestPeerClientPairingHttp,
   fetchThreadShell as fetchThreadShellHttp,
   cancelUsageLimitRecovery as cancelUsageLimitRecoveryHttp,
   retryUsageLimitRecoveryNow as retryUsageLimitRecoveryNowHttp,
@@ -359,10 +378,17 @@ import {
   type ThemePreference,
 } from "./storage";
 import {
+  connectLinkedEnvironment,
+  type LinkedConnectOutcome,
+} from "./linkedEnvironmentConnect";
+import {
   EnvironmentSupervisor,
   type ConnectionWakeupReason,
   type SupervisorSubscriptionSnapshot,
 } from "./supervisor";
+
+/** How long new activity in the open thread waits before one shared visit report. */
+const ACTIVE_THREAD_VISIT_DELAY_MS = 1_000;
 
 type WithoutCommandId<T> = T extends { commandId: CommandId } ? Omit<T, "commandId"> : never;
 
@@ -390,6 +416,8 @@ export interface PairAndConnectInput {
   serverPublicKey?: string;
   /** When explicitly re-pairing an existing environment, rejects mismatched server identities. */
   expectedEnvironmentId?: EnvironmentId;
+  /** False keeps the current selection when a new environment connects. */
+  selectOnConnect?: boolean;
 }
 
 export interface EnvironmentConnection {
@@ -404,12 +432,6 @@ export interface ForkThreadOptions {
   title?: string;
   workspaceMode?: WorkspaceMode;
   sideChat?: boolean;
-}
-
-export interface NavigationEntry {
-  environmentId: EnvironmentId;
-  projectId: ProjectId | null;
-  threadId: ThreadId | null;
 }
 
 export interface RemoteThreadTarget {
@@ -600,6 +622,13 @@ export class ClientRegistry {
   readonly modelCatalogStatuses: Signal<Record<string, ModelCatalogStatus>> = signal<
     Record<string, ModelCatalogStatus>
   >({});
+  /** Main page, Topic view, and Needs You filter; change them through `navigate`. */
+  readonly activePage: Signal<WorkspacePage> = signal<WorkspacePage>(DEFAULT_WORKSPACE_VIEW.page);
+  readonly activeTopicView: Signal<TopicViewMode> = signal<TopicViewMode>(
+    DEFAULT_WORKSPACE_VIEW.topicView,
+  );
+  readonly needsYouTopicFilter: Signal<NeedsYouTopicFilter | null> =
+    signal<NeedsYouTopicFilter | null>(DEFAULT_WORKSPACE_VIEW.needsYouTopic);
   readonly canGoBack: Accessor<boolean>;
   readonly canGoForward: Accessor<boolean>;
   readonly lastNavigationEvent: Signal<NavigationEvent | null> = signal<NavigationEvent | null>(
@@ -610,6 +639,8 @@ export class ClientRegistry {
   readonly locallyResolvedAttention = signal<ReadonlySet<string>>(new Set());
 
   private readonly connections = new Map<EnvironmentId, EnvironmentConnection>();
+  /** Open threads with a visit report scheduled or in flight, keyed by environment and thread. */
+  private readonly pendingThreadVisits = new Set<string>();
   private readonly connectionsRevision = signal<number>(0);
   private readonly environmentLocks = new Map<EnvironmentId, Promise<unknown>>();
   private pairAttemptSeq = 0;
@@ -623,7 +654,7 @@ export class ClientRegistry {
   private readonly modelPreferences = new Map<EnvironmentId, ModelSelection[]>();
   private readonly recentModelsWriteSeq = new Map<EnvironmentId, number>();
   private readonly projectModelWriteSeq = new Map<string, number>();
-  private readonly navHistory = signal<NavigationEntry[]>([]);
+  private readonly navHistory = signal<WorkspaceLocation[]>([]);
   private readonly navIndex = signal<number>(-1);
   private navEventSeq = 0;
   private isTraversingHistory = false;
@@ -763,7 +794,7 @@ export class ClientRegistry {
       this.activeProjectId.set(projectId);
       this.activeThreadId.set(threadId);
       if (environmentId !== null) {
-        this.navHistory.set([{ environmentId, projectId, threadId }]);
+        this.navHistory.set([{ ...DEFAULT_WORKSPACE_VIEW, environmentId, projectId, threadId }]);
         this.navIndex.set(0);
       } else {
         this.navHistory.set([]);
@@ -819,6 +850,8 @@ export class ClientRegistry {
     initialSubscriptions?: SupervisorSubscriptionSnapshot,
   ): EnvironmentConnection {
     const store = existingStore ?? new EnvironmentStore(saved.environmentId);
+    store.onActiveThreadActivity = (threadId) =>
+      this.scheduleActiveThreadVisit(saved.environmentId, threadId);
     const target = targetOf(saved);
     if (target.serverPublicKey !== undefined) {
       registerServerPublicKey(buildHttpBaseUrl(target), target.serverPublicKey);
@@ -1060,7 +1093,7 @@ export class ClientRegistry {
       );
 
       if (existing === undefined) {
-        this.applySelection(saved.environmentId, null, null);
+        if (input.selectOnConnect !== false) this.applySelection(saved.environmentId, null, null);
       } else if (this.activeEnvironmentId() === null) {
         const restoreProjectId =
           this.lastSelection.environmentId === saved.environmentId
@@ -1266,7 +1299,36 @@ export class ClientRegistry {
     return { entries, index: this.navIndex() };
   }
 
-  getNavigationEntryAt(direction: NavigationDirection): NavigationEntry | null {
+  /** The current location, or null while no environment is active. */
+  currentLocation(): WorkspaceLocation | null {
+    const environmentId = this.activeEnvironmentId();
+    if (environmentId === null) return null;
+    return {
+      page: this.activePage(),
+      environmentId,
+      projectId: this.activeProjectId(),
+      threadId: this.activeThreadId(),
+      topicView: this.activeTopicView(),
+      needsYouTopic: this.needsYouTopicFilter(),
+    };
+  }
+
+  /**
+   * The single entry point for moving between pages, threads, and views: updates
+   * page, selection, and Topic view together and records one history entry.
+   */
+  navigate(change: WorkspaceLocationChange): void {
+    if (change.environmentId !== undefined && !this.connections.has(change.environmentId)) return;
+    const next = applyWorkspaceLocationChange(this.currentLocation(), this.currentView(), change);
+    if (next === null) {
+      // No environment yet: pages still switch, but there is nothing to record.
+      this.applyView(nextWorkspaceView(this.currentView(), change, false));
+      return;
+    }
+    this.applyLocation(next);
+  }
+
+  getNavigationEntryAt(direction: NavigationDirection): WorkspaceLocation | null {
     const step = this.findHistoryStep(direction);
     return step !== null ? { ...step.entry } : null;
   }
@@ -1298,15 +1360,7 @@ export class ClientRegistry {
   private stepHistory(direction: NavigationDirection): boolean {
     const step = this.findHistoryStep(direction);
     if (step === null) return false;
-    const fromEnv = this.activeEnvironmentId();
-    const from: NavigationTarget | null =
-      fromEnv !== null
-        ? {
-            environmentId: fromEnv,
-            projectId: this.activeProjectId(),
-            threadId: this.activeThreadId(),
-          }
-        : null;
+    const from = this.currentLocation();
     this.traverseHistoryTo(step.index, step.entry);
     this.navEventSeq += 1;
     this.lastNavigationEvent.set({
@@ -1320,16 +1374,16 @@ export class ClientRegistry {
     return true;
   }
 
-  private resolveNavigationEntry(entry: NavigationTarget): NavigationResolution {
+  private resolveNavigationEntry(entry: WorkspaceLocation): NavigationResolution {
     this.connectionsRevision();
     const connection = this.connections.get(entry.environmentId);
     if (connection === undefined) {
-      return resolveNavigationTarget(entry, null);
+      return resolveWorkspaceLocation(entry, null);
     }
     const projects = connection.store.projects();
     const threads = connection.store.threads();
     const shellSeq = connection.store.shellSeq();
-    return resolveNavigationTarget(entry, {
+    return resolveWorkspaceLocation(entry, {
       shellReady: shellSeq > 0 || projects.length > 0 || threads.length > 0,
       projects,
       threads,
@@ -1341,20 +1395,11 @@ export class ClientRegistry {
       entries: this.navHistory(),
       index: this.navIndex(),
     };
-    const activeEnv = this.activeEnvironmentId();
-    const currentTarget: NavigationTarget | null =
-      activeEnv !== null
-        ? {
-            environmentId: activeEnv,
-            projectId: this.activeProjectId(),
-            threadId: this.activeThreadId(),
-          }
-        : null;
     return findNavigationStep(
       state,
       direction,
       (entry) => this.resolveNavigationEntry(entry),
-      currentTarget,
+      this.currentLocation(),
     );
   }
 
@@ -1365,7 +1410,7 @@ export class ClientRegistry {
     const current = entries[index];
     if (current !== undefined) {
       const resolved = this.resolveNavigationEntry(current);
-      if (isNavigationTargetNavigable(resolved.status)) {
+      if (isWorkspaceLocationNavigable(resolved.status)) {
         this.traverseHistoryTo(index, resolved.target);
         return true;
       }
@@ -1383,17 +1428,17 @@ export class ClientRegistry {
     return false;
   }
 
-  private traverseHistoryTo(index: number, entry: NavigationEntry): void {
+  private traverseHistoryTo(index: number, entry: WorkspaceLocation): void {
     this.isTraversingHistory = true;
     try {
       this.navIndex.set(index);
-      this.applySelection(entry.environmentId, entry.projectId, entry.threadId);
+      this.applyLocation(entry);
     } finally {
       this.isTraversingHistory = false;
     }
   }
 
-  private pushNavigationHistory(entry: NavigationEntry): void {
+  private pushNavigationHistory(entry: WorkspaceLocation): void {
     if (this.isTraversingHistory) return;
     const current: NavigationHistoryState = {
       entries: this.navHistory(),
@@ -1428,11 +1473,44 @@ export class ClientRegistry {
     });
   }
 
+  private currentView(): WorkspaceViewState {
+    return {
+      page: this.activePage(),
+      topicView: this.activeTopicView(),
+      needsYouTopic: this.needsYouTopicFilter(),
+    };
+  }
+
+  private applyView(view: WorkspaceViewState): void {
+    batch(() => {
+      this.activePage.set(view.page);
+      this.activeTopicView.set(view.topicView);
+      this.needsYouTopicFilter.set(view.needsYouTopic);
+    });
+  }
+
+  /** Selection-only moves keep the current page; a new thread opens in its Chat view. */
   private applySelection(
     environmentId: EnvironmentId | null,
     projectId: ProjectId | null,
     threadId: ThreadId | null,
   ): void {
+    this.applyLocation(
+      environmentId === null
+        ? null
+        : applyWorkspaceLocationChange(this.currentLocation(), this.currentView(), {
+            environmentId,
+            projectId,
+            threadId,
+          }),
+    );
+  }
+
+  /** Applies a location, or clears the selection when there is none. */
+  private applyLocation(location: WorkspaceLocation | null): void {
+    const environmentId = location?.environmentId ?? null;
+    const projectId = location?.projectId ?? null;
+    const threadId = location?.threadId ?? null;
     const previousEnvironmentId = this.activeEnvironmentId();
     const previousThreadId = this.activeThreadId();
     const previousConnection =
@@ -1467,14 +1545,17 @@ export class ClientRegistry {
       this.activeEnvironmentId.set(environmentId);
       this.activeProjectId.set(projectId);
       this.activeThreadId.set(threadId);
-      if (environmentId !== null) {
-        this.pushNavigationHistory({ environmentId, projectId, threadId });
+      if (location !== null) {
+        this.applyView(location);
+        this.pushNavigationHistory(location);
       }
       if (nextConnection !== undefined) {
         nextConnection.store.setActiveThread(threadId);
-        if (threadId !== null) nextConnection.store.markThreadRead(threadId);
       }
     });
+    if (environmentId !== null && threadId !== null) {
+      this.visitThreadIfUnread(environmentId, threadId);
+    }
 
     this.setLastSelection({ environmentId, projectId, threadId });
   }
@@ -3431,6 +3512,66 @@ export class ClientRegistry {
   }
 
   /**
+   * Connects this client directly to the host a linked thread runs on ("Connect to act").
+   * Reuses a working connection, probes reachability from this device, and only then asks the
+   * linking host for a one-time code when its link has Full access and this session manages
+   * access there. Never changes the selection and never answers any request.
+   */
+  async connectLinkedEnvironment(
+    target: RemoteThreadTarget,
+    deviceLabel: string,
+  ): Promise<LinkedConnectOutcome> {
+    const via = this.connections.get(target.viaEnvironmentId);
+    const link = via?.store.getPeerLink(target.linkId) ?? null;
+    if (via === undefined || link === null || via.store.isPeerLinkRevoked(target.linkId)) {
+      return { type: "revoked", message: "The link this view reads through was removed." };
+    }
+    const environmentId = link.peerEnvironmentId;
+    return connectLinkedEnvironment({
+      label: link.peerName,
+      baseUrl: link.peerBaseUrl,
+      environmentId,
+      connected: () => this.resolveRemoteThreadRoute(target).reason === "direct_connected",
+      reaches: async () => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 8_000);
+        try {
+          const descriptor = await fetchEnvironmentDescriptor(link.peerBaseUrl, controller.signal);
+          return descriptor.environmentId === environmentId ? "ok" : "mismatch";
+        } catch {
+          return "unreachable";
+        } finally {
+          clearTimeout(timer);
+        }
+      },
+      pairingBlocker: () =>
+        link.maxRuntimeMode !== "full-access"
+          ? "not_full_access"
+          : via.store.sessionScopes().includes("access:write")
+            ? null
+            : "cannot_manage_access",
+      requestPairing: () =>
+        requestPeerClientPairingHttp(
+          buildHttpBaseUrl(targetOf(via.saved)),
+          via.saved.token,
+          target.linkId,
+        ),
+      pair: async (grant, prefill) => {
+        await this.pairAndConnect({
+          host: prefill.host,
+          port: prefill.port,
+          useTls: prefill.useTls,
+          code: grant.code,
+          deviceLabel,
+          expectedEnvironmentId: environmentId,
+          ...(grant.serverPublicKey !== undefined ? { serverPublicKey: grant.serverPublicKey } : {}),
+          selectOnConnect: false,
+        });
+      },
+    });
+  }
+
+  /**
    * Routes an approval or user-input response for a remote thread strictly to
    * its execution host. Never falls back to `viaEnvironmentId` or the active
    * environment when the execution host is not directly paired, because C-Gear
@@ -3678,6 +3819,49 @@ export class ClientRegistry {
       buildHttpBaseUrl(targetOf(connection.saved)),
       connection.saved.token,
       settings,
+    );
+  }
+
+  async listWorkerPresets(environmentId: EnvironmentId): Promise<WorkerPreset[]> {
+    const connection = this.requireConnection(environmentId);
+    return fetchWorkerPresetsHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+    );
+  }
+
+  async createWorkerPreset(
+    environmentId: EnvironmentId,
+    body: WorkerPresetInput,
+  ): Promise<WorkerPreset> {
+    const connection = this.requireConnection(environmentId);
+    return createWorkerPresetHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      body,
+    );
+  }
+
+  async updateWorkerPreset(
+    environmentId: EnvironmentId,
+    id: string,
+    body: WorkerPresetInput,
+  ): Promise<WorkerPreset> {
+    const connection = this.requireConnection(environmentId);
+    return updateWorkerPresetHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      id,
+      body,
+    );
+  }
+
+  async deleteWorkerPreset(environmentId: EnvironmentId, id: string): Promise<void> {
+    const connection = this.requireConnection(environmentId);
+    await deleteWorkerPresetHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      id,
     );
   }
 
@@ -4190,6 +4374,45 @@ export class ClientRegistry {
       type: "threadVisit",
       threadId,
     });
+  }
+
+  /** Report a visit when opening a thread that is unread on the server. */
+  private visitThreadIfUnread(environmentId: EnvironmentId, threadId: ThreadId): void {
+    const thread = this.connections
+      .get(environmentId)
+      ?.store.threads()
+      .find((entry) => entry.id === threadId);
+    if (thread === undefined || !isThreadUnreadEffective(thread, false)) return;
+    void this.visitThread(environmentId, threadId).catch(() => {});
+  }
+
+  /**
+   * Report a visit for new activity in the open thread. Streaming output can
+   * update the shell many times a second, so updates within the delay share one
+   * report, and the report is skipped if the thread was left or already visited.
+   */
+  private scheduleActiveThreadVisit(environmentId: EnvironmentId, threadId: ThreadId): void {
+    const key = `${environmentId}\u0000${threadId}`;
+    if (this.pendingThreadVisits.has(key)) return;
+    this.pendingThreadVisits.add(key);
+    setTimeout(() => {
+      const store = this.connections.get(environmentId)?.store;
+      const thread = store?.threads().find((entry) => entry.id === threadId);
+      if (
+        store === undefined ||
+        thread === undefined ||
+        this.activeEnvironmentId() !== environmentId ||
+        store.activeThreadId() !== threadId ||
+        thread.unreadOverride === true ||
+        !hasUnseenThreadActivity(thread)
+      ) {
+        this.pendingThreadVisits.delete(key);
+        return;
+      }
+      void this.visitThread(environmentId, threadId)
+        .catch(() => {})
+        .finally(() => this.pendingThreadVisits.delete(key));
+    }, ACTIVE_THREAD_VISIT_DELAY_MS);
   }
 
   async markThreadUnread(

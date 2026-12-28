@@ -191,6 +191,22 @@ pub fn default_scopes() -> Vec<AuthScope> {
     ]
 }
 
+/// `deviceType` a host sends when it exchanges an invite to create a peer link.
+pub const PEER_SERVER_DEVICE_TYPE: &str = "peer-server";
+
+/// Peer link sessions never manage access on the linked host: they cannot mint invites,
+/// list or revoke other sessions, or create further links. Client pairing assisted by a link
+/// goes through the dedicated `/api/peer/client-pairing` route, which checks the host policy.
+fn session_scopes_for(device_type: Option<&str>, scopes: Vec<AuthScope>) -> Vec<AuthScope> {
+    if device_type != Some(PEER_SERVER_DEVICE_TYPE) {
+        return scopes;
+    }
+    scopes
+        .into_iter()
+        .filter(|scope| !matches!(scope, AuthScope::AccessRead | AuthScope::AccessWrite))
+        .collect()
+}
+
 /// Authenticated principal resolved from a bearer token (or a WS ticket minted for one).
 #[derive(Debug, Clone)]
 pub struct AuthenticatedSession {
@@ -199,6 +215,8 @@ pub struct AuthenticatedSession {
     pub max_runtime_mode: RuntimeMode,
     pub device_label: String,
     pub expires_at: IsoDateTime,
+    /// True when another host holds this session for a peer link.
+    pub is_peer_link: bool,
 }
 
 impl AuthenticatedSession {
@@ -325,8 +343,11 @@ pub fn exchange_invite(
     if is_expired(&expires_at, &now_str) {
         return Err(AuthError::InviteExpired);
     }
-    let scopes: Vec<AuthScope> =
-        serde_json::from_str(&scopes_json).map_err(|e| AuthError::Internal(e.to_string()))?;
+    let scopes = session_scopes_for(
+        req.device_type.as_deref(),
+        serde_json::from_str(&scopes_json).map_err(|e| AuthError::Internal(e.to_string()))?,
+    );
+    let scopes_json = serde_json::to_string(&scopes)?;
     let max_runtime_mode = runtime_mode_from_str(&mode_str).ok_or_else(|| {
         AuthError::Internal(format!("invalid max_runtime_mode stored: {mode_str}"))
     })?;
@@ -383,7 +404,8 @@ pub fn authenticate_bearer(db: &Database, token: &str) -> Result<AuthenticatedSe
     let row = db
         .connection()
         .query_row(
-            "SELECT session_id, device_label, scopes_json, max_runtime_mode, expires_at, revoked_at
+            "SELECT session_id, device_label, scopes_json, max_runtime_mode, expires_at, revoked_at,
+                    device_type
              FROM auth_sessions WHERE token_hash = ?1",
             [&token_hash],
             |row| {
@@ -394,11 +416,13 @@ pub fn authenticate_bearer(db: &Database, token: &str) -> Result<AuthenticatedSe
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
                     row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
                 ))
             },
         )
         .optional()?;
-    let Some((session_id_raw, device_label, scopes_json, mode_str, expires_at, revoked_at)) = row
+    let Some((session_id_raw, device_label, scopes_json, mode_str, expires_at, revoked_at, device_type)) =
+        row
     else {
         return Err(AuthError::InvalidToken);
     };
@@ -408,8 +432,10 @@ pub fn authenticate_bearer(db: &Database, token: &str) -> Result<AuthenticatedSe
     if is_expired(&expires_at, now.as_str()) {
         return Err(AuthError::SessionExpired);
     }
-    let scopes: Vec<AuthScope> =
-        serde_json::from_str(&scopes_json).map_err(|e| AuthError::Internal(e.to_string()))?;
+    let scopes = session_scopes_for(
+        device_type.as_deref(),
+        serde_json::from_str(&scopes_json).map_err(|e| AuthError::Internal(e.to_string()))?,
+    );
     let max_runtime_mode = runtime_mode_from_str(&mode_str).ok_or_else(|| {
         AuthError::Internal(format!("invalid max_runtime_mode stored: {mode_str}"))
     })?;
@@ -425,6 +451,7 @@ pub fn authenticate_bearer(db: &Database, token: &str) -> Result<AuthenticatedSe
         max_runtime_mode,
         device_label,
         expires_at: IsoDateTime::new(expires_at),
+        is_peer_link: device_type.as_deref() == Some(PEER_SERVER_DEVICE_TYPE),
     })
 }
 

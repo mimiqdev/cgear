@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use cgear_contracts::{
     ProjectId, ProjectScriptSettings, SaveProjectScriptsRequest,
     IsoDateTime, McpServerConfig, McpTransport, ModelSelection, RuntimeMode,
-    ScheduledTaskRecord, ScheduledThreadStrategy, ServerSettings, WorkspaceMode,
+    ScheduledTaskRecord, ScheduledThreadStrategy, ServerSettings, WorkerPreset, WorkspaceMode,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -118,6 +118,43 @@ impl SettingsStore {
 
     pub fn delete_mcp_server(conn: &Connection, id: &str) -> Result<bool> {
         let deleted = conn.execute("DELETE FROM mcp_servers WHERE id = ?1", [id])?;
+        Ok(deleted > 0)
+    }
+
+    pub fn list_worker_presets(conn: &Connection) -> Result<Vec<WorkerPreset>> {
+        let mut stmt = conn.prepare(
+            "SELECT preset_json FROM worker_presets ORDER BY name COLLATE NOCASE ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(serde_json::from_str(&row?)?);
+        }
+        Ok(out)
+    }
+
+    /// Inserts or replaces a preset. Fails on a case-insensitive name collision.
+    pub fn upsert_worker_preset(conn: &Connection, preset: &WorkerPreset) -> Result<()> {
+        conn.execute(
+            "INSERT INTO worker_presets (id, name, preset_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                preset_json = excluded.preset_json,
+                updated_at = excluded.updated_at",
+            params![
+                preset.id,
+                preset.name,
+                serde_json::to_string(preset)?,
+                preset.created_at.as_str(),
+                preset.updated_at.as_str(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_worker_preset(conn: &Connection, id: &str) -> Result<bool> {
+        let deleted = conn.execute("DELETE FROM worker_presets WHERE id = ?1", [id])?;
         Ok(deleted > 0)
     }
 

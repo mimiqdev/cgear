@@ -102,6 +102,7 @@ fn seed_thread(orch: &Orchestrator, project_id: &str, thread_id: &str, run_id: &
                                 unsettled_at: None,
                                 snoozed_until: None,
                                 last_visited_at: None,
+                                last_activity_at: None,
                                 unread_override: false,
                                 tags: Vec::new(),
                                 group: None,

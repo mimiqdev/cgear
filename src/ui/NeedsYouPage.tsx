@@ -9,6 +9,7 @@ import {
   filterAttentionByTopic,
   formatAttentionKindLabel,
   isHighAttentionKind,
+  linkedAttentionTarget,
   remoteAttentionBlocker,
   resummarizeAction,
   type ScopedAttentionItem,
@@ -25,6 +26,16 @@ export interface NeedsYouPageProps {
 }
 
 export function NeedsYouPage(props: NeedsYouPageProps) {
+  // A request on a host this client is not connected to opens read-only through the link.
+  const attentionOpenHint = (entry: ScopedAttentionItem): string => {
+    const blocker = remoteAttentionBlocker(
+      entry,
+      props.registry.getStore(entry.item.targetEnvironmentId ?? entry.environmentId),
+    );
+    if (blocker === null) return "Open in Chat →";
+    const linked = linkedAttentionTarget(entry, props.registry.getStore(entry.environmentId)?.peerLinks() ?? []);
+    return linked === null ? blocker : `View read-only · runs on ${linked.link.peerName} →`;
+  };
   const resumingKey = signal<string | null>(null);
   const errorMessage = signal<string | null>(null);
   const resummarizingKey = signal<string | null>(null);
@@ -192,14 +203,11 @@ export function NeedsYouPage(props: NeedsYouPageProps) {
                   </If>
 
                   <View class="flex-row items-center justify-between gap-2">
-                    <Text class="truncate text-[11px] text-muted-foreground/75">
+                    <Text class="min-w-0 flex-1 truncate text-[11px] text-muted-foreground/75">
                       {`${entry().threadTitle ?? entry().item.threadId} · ${entry().environmentName}`}
                     </Text>
-                    <Text class="text-[11px] text-muted-foreground/65">
-                      {remoteAttentionBlocker(
-                        entry(),
-                        props.registry.getStore(entry().item.targetEnvironmentId ?? entry().environmentId),
-                      ) ?? "Open in Chat →"}
+                    <Text class="shrink-0 text-[11px] text-muted-foreground/65" testID="needs-you-open-hint">
+                      {attentionOpenHint(entry())}
                     </Text>
                   </View>
                 </View>

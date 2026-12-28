@@ -158,6 +158,7 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
             source_anchors: Vec::new(),
             event_date: None,
             review_after: None,
+            project_id: None,
         })
         .await
         .unwrap();

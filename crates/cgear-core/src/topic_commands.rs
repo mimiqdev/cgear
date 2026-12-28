@@ -384,6 +384,7 @@ pub(crate) fn build_topic_command(
                 unsettled_at: None,
                 snoozed_until: None,
                 last_visited_at: None,
+                last_activity_at: None,
                 unread_override: false,
                 tags: Vec::new(),
                 group: None,
@@ -413,6 +414,7 @@ pub(crate) fn build_topic_command(
                 strict_enforcement,
                 worker_runtime_ceiling: worker_runtime_ceiling.unwrap_or(RuntimeMode::FullAccess),
                 automation_paused: false,
+                automation_pause_reason: None,
                 max_auto_turns_per_human_turn: max_auto_turns_per_human_turn.unwrap_or(15),
                 default_model_selection: Some(model_selection),
                 status: TopicStatus::Active,
@@ -511,8 +513,12 @@ pub(crate) fn build_topic_command(
                 topic.worker_runtime_ceiling = ceiling;
             }
             let was_paused = topic.automation_paused;
-            if let Some(paused) = automation_paused {
+            if let Some(paused) = automation_paused
+                && paused != topic.automation_paused
+            {
                 topic.automation_paused = paused;
+                topic.automation_pause_reason =
+                    paused.then_some(cgear_contracts::AutomationPauseReason::Manual);
             }
             if let Some(max_turns) = max_auto_turns_per_human_turn {
                 topic.max_auto_turns_per_human_turn = max_turns;
@@ -858,6 +864,7 @@ pub(crate) fn build_topic_command(
             source_anchors,
             event_date,
             review_after,
+            project_id,
         } => {
             if let Some(origin) = fencing_origin {
                 return Ok(reject(
@@ -882,6 +889,15 @@ pub(crate) fn build_topic_command(
                     &topic_id,
                     command_type,
                     "memory entry slug cannot be empty",
+                ));
+            }
+            if let Some(ref pid) = project_id
+                && !topic.projects.iter().any(|binding| &binding.project_id == pid)
+            {
+                return Ok(reject(
+                    &topic_id,
+                    command_type,
+                    format!("memory entry project {pid} is not bound to topic {topic_id}"),
                 ));
             }
 
@@ -938,6 +954,7 @@ pub(crate) fn build_topic_command(
                     source_anchors,
                     event_date,
                     review_after,
+                    project_id,
                     created_at: existing.created_at,
                     updated_at: now.clone(),
                 };
@@ -972,6 +989,7 @@ pub(crate) fn build_topic_command(
                     source_anchors,
                     event_date,
                     review_after,
+                    project_id,
                     created_at: now.clone(),
                     updated_at: now.clone(),
                 };

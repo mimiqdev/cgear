@@ -1,0 +1,5 @@
+[env]
+# Debug builds give `Orchestrator::build_command` a stack frame of roughly 1 MB,
+# so tests that dispatch commands in-process sit near libtest's 2 MiB default
+# thread stack. Release builds (the live server) are unaffected.
+RUST_MIN_STACK = "8388608"

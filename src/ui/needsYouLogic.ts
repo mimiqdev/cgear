@@ -3,6 +3,7 @@ import type {
   CommandReceipt,
   EnvironmentId,
   OrchestrationCommand,
+  PeerLinkRecord,
   PendingAttentionItem,
   ThreadDetail,
   ThreadId,
@@ -42,6 +43,21 @@ export function remoteAttentionBlocker(
     return `Worker unavailable on ${id}. Check access or wait for sync.`;
   }
   return null;
+}
+
+/**
+ * The read-only route to a request on a host this client is not connected to: through the peer
+ * link that the reporting environment holds to the execution host. Null when the request is local,
+ * already reachable directly, or no active link leads there.
+ */
+export function linkedAttentionTarget(
+  entry: ScopedAttentionItem,
+  viaLinks: readonly PeerLinkRecord[],
+): { viaEnvironmentId: EnvironmentId; link: PeerLinkRecord; remoteThreadId: ThreadId } | null {
+  const id = entry.item.targetEnvironmentId;
+  if (!id || id === entry.environmentId) return null;
+  const link = viaLinks.find((candidate) => candidate.peerEnvironmentId === id && !candidate.revokedAt);
+  return link ? { viaEnvironmentId: entry.environmentId, link, remoteThreadId: entry.item.threadId } : null;
 }
 
 export interface AttentionFocusResolution {

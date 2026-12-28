@@ -945,6 +945,22 @@ export interface PeerLinkRecord {
   lastError?: string | null;
 }
 
+export interface PeerClientPairingRequest {
+  scopes: AuthScope[];
+  maxRuntimeMode: RuntimeMode;
+  label?: string;
+}
+
+export interface PeerClientPairingGrant {
+  environmentId: EnvironmentId;
+  code: string;
+  expiresAt: IsoDateTime;
+  scopes: AuthScope[];
+  maxRuntimeMode: RuntimeMode;
+  serverPublicKey?: string;
+  baseUrl?: string;
+}
+
 export interface LinkOrigin {
   sourceEnvironmentId: EnvironmentId;
   linkId: PeerLinkId;
@@ -1165,6 +1181,71 @@ export type DelegatedTaskWorkState =
   | "failed"
   | "cancelled";
 
+export type DelegatedAcceptor = "lead" | "user" | "reviewer";
+
+export interface DelegatedAcceptancePolicy {
+  resultSchema?: unknown;
+  requiredArtifacts?: string[];
+  criteria?: string[];
+  acceptor: DelegatedAcceptor;
+}
+
+export type DelegatedAcceptanceState =
+  | "pending"
+  | "accepted"
+  | "changes_requested"
+  | "blocked";
+
+export interface DelegatedEvidenceRef {
+  reference: string;
+  required: boolean;
+  present: boolean | null;
+}
+
+export interface DelegatedEvidenceCheck {
+  name: string;
+  command?: string;
+  exitCode?: number;
+  output?: string;
+}
+
+export interface DelegatedEvidence {
+  childRunId: RunId;
+  revision?: string;
+  unavailableReason?: string;
+  submitted: boolean;
+  result?: unknown;
+  artifacts?: DelegatedEvidenceRef[];
+  commits?: DelegatedEvidenceRef[];
+  checks?: DelegatedEvidenceCheck[];
+  unverified?: string[];
+  missing?: string[];
+  recordedAt: IsoDateTime;
+}
+
+export interface DelegatedAcceptanceDecision {
+  state: DelegatedAcceptanceState;
+  actor: DelegatedAcceptor;
+  childRunId: RunId;
+  revision?: string;
+  note?: string;
+  decidedAt: IsoDateTime;
+}
+
+export interface DelegatedAcceptance {
+  policy: DelegatedAcceptancePolicy;
+  state: DelegatedAcceptanceState;
+  evidence?: DelegatedEvidence;
+  decision?: DelegatedAcceptanceDecision;
+  reviewerTaskId?: DelegatedTaskId;
+}
+
+export interface DelegatedReviewTarget {
+  taskId: DelegatedTaskId;
+  childRunId: RunId;
+  revision?: string;
+}
+
 export type ThreadGoalStatus = "active" | "paused" | "completed" | "cancelled";
 
 export interface ThreadGoal {
@@ -1232,8 +1313,70 @@ export interface TopicMemoryEntry {
   sourceAnchors?: TopicMemorySourceAnchor[];
   eventDate?: string;
   reviewAfter?: string;
+  /** Bound project this entry applies to; absent applies Topic-wide. */
+  projectId?: ProjectId;
   createdAt: IsoDateTime;
   updatedAt: IsoDateTime;
+}
+
+export type DelegationSourceRole = "request" | "correction";
+
+export interface DelegationSourceMessage {
+  itemId: TurnItemId;
+  runId?: RunId;
+  role: DelegationSourceRole;
+  sentAt: IsoDateTime;
+  text: string;
+}
+
+export interface DelegationConstraint {
+  entryId: TopicMemoryEntryId;
+  slug: string;
+  kind: TopicMemoryKind;
+  revision: number;
+  locked: boolean;
+  projectId?: ProjectId;
+  content: string;
+}
+
+export type DelegationContextChangeKind =
+  | "constraint_added"
+  | "constraint_revised"
+  | "constraint_withdrawn"
+  | "correction_added"
+  | "brief_revised";
+
+export interface DelegationContextChange {
+  kind: DelegationContextChangeKind;
+  slug?: string;
+  itemId?: TurnItemId;
+  fromRevision?: number;
+  toRevision?: number;
+}
+
+export interface DelegationContextStale {
+  since: IsoDateTime;
+  changes: DelegationContextChange[];
+}
+
+export interface DelegationContextRecord {
+  taskId: DelegatedTaskId;
+  parentThreadId: ThreadId;
+  childThreadId: ThreadId;
+  topicId: TopicId;
+  projectId: ProjectId;
+  contextPolicy: ThreadContextPolicy;
+  revision: number;
+  runId?: RunId;
+  originRunId?: RunId;
+  sources: DelegationSourceMessage[];
+  constraints: DelegationConstraint[];
+  briefRevision?: number;
+  brief?: string;
+  topicRevision: number;
+  changes?: DelegationContextChange[];
+  stale?: DelegationContextStale;
+  assembledAt: IsoDateTime;
 }
 
 export interface TopicMemoryHistoryRecord {
@@ -1247,6 +1390,9 @@ export interface TopicMemoryHistoryRecord {
   createdAt: IsoDateTime;
 }
 
+/** Why Topic automation is paused: a person paused it, or the Lead used its auto-turn budget. */
+export type AutomationPauseReason = "manual" | "auto_turn_budget";
+
 export interface TopicShell {
   id: TopicId;
   slug: string;
@@ -1259,6 +1405,8 @@ export interface TopicShell {
   strictEnforcement: boolean;
   workerRuntimeCeiling: RuntimeMode;
   automationPaused: boolean;
+  /** Set exactly when `automationPaused` is true. */
+  automationPauseReason?: AutomationPauseReason;
   maxAutoTurnsPerHumanTurn: number;
   defaultModelSelection?: ModelSelection;
   status: TopicStatus;
@@ -1413,6 +1561,8 @@ export interface ThreadShell {
   unsettledAt?: IsoDateTime;
   snoozedUntil?: IsoDateTime;
   lastVisitedAt?: IsoDateTime;
+  /** Server time of the latest activity worth surfacing as unread; auto-unread while newer than `lastVisitedAt`. */
+  lastActivityAt?: IsoDateTime;
   unreadOverride?: boolean;
   tags?: string[];
   group?: ThreadGroup;
@@ -1616,9 +1766,22 @@ export interface DelegatedTaskRecord {
     | { state: "acknowledged"; observedByRunId: RunId | null };
   observedByParentRunId?: RunId;
   notificationDisposedAt?: IsoDateTime | null;
+  preset?: DelegatedTaskPreset;
+  acceptance?: DelegatedAcceptance;
+  reviewTarget?: DelegatedReviewTarget;
   createdAt: IsoDateTime;
   updatedAt: IsoDateTime;
   completedAt: IsoDateTime | null;
+}
+
+/** The Worker preset as it was applied to one delegation; later edits never change it. */
+export interface DelegatedTaskPreset {
+  presetId: string;
+  name: string;
+  revision: number;
+  responsibility: string;
+  /** `delegate_task` fields set explicitly instead of taken from the preset. */
+  overrides?: string[];
 }
 
 export interface ThreadItemsPage {
@@ -1643,6 +1806,7 @@ export interface ThreadDetail {
   items: TurnItem[];
   pendingRequests: RuntimeRequest[];
   delegatedTasks: DelegatedTaskRecord[];
+  delegationContexts?: DelegationContextRecord[];
   checkpoints: CheckpointRecord[];
   hasEarlierItems?: boolean;
   totalItemCount?: number;
@@ -1916,6 +2080,8 @@ export type OrchestrationCommand =
       targetProjectId?: ProjectId;
       targetThreadId?: ThreadId;
       contextPolicy?: ThreadContextPolicy;
+      acceptance?: DelegatedAcceptancePolicy;
+      reviewsTaskId?: DelegatedTaskId;
     }
   | {
       type: "delegatedTaskCancel";
@@ -1941,6 +2107,17 @@ export type OrchestrationCommand =
       type: "delegatedTaskAcknowledgeCompletion";
       commandId: CommandId;
       taskId: DelegatedTaskId;
+    }
+  | {
+      type: "delegatedTaskRecordAcceptance";
+      commandId: CommandId;
+      taskId: DelegatedTaskId;
+      childRunId: RunId;
+      revision?: string;
+      state: DelegatedAcceptanceState;
+      actor: DelegatedAcceptor;
+      actorThreadId?: ThreadId;
+      note?: string;
     }
   | {
       type: "leadResummarize";
@@ -2055,6 +2232,7 @@ export type OrchestrationCommand =
       sourceAnchors?: TopicMemorySourceAnchor[];
       eventDate?: string;
       reviewAfter?: string;
+      projectId?: ProjectId;
     }
   | {
       type: "topicMemorySupersede";
@@ -2113,7 +2291,8 @@ export type OrchestrationEvent =
       entry: TopicMemoryEntry;
       history: TopicMemoryHistoryRecord;
     }
-  | { type: "topicThreadAttachmentChanged"; topicId: TopicId; thread: ThreadShell };
+  | { type: "topicThreadAttachmentChanged"; topicId: TopicId; thread: ThreadShell }
+  | { type: "delegationContextUpdated"; context: DelegationContextRecord };
 
 export type EffectLane = "turnStart" | "control" | "notification";
 
@@ -2191,6 +2370,8 @@ export interface PendingAttentionItem {
   createdAt: IsoDateTime;
   /** Set only for `summary_interrupted`; `requestId` is then the task id. */
   interruptedSummary?: InterruptedSummary;
+  /** Set only for `automation_paused`. */
+  pauseReason?: AutomationPauseReason;
 }
 
 export interface InterruptedSummary {
@@ -2294,6 +2475,11 @@ export type ThreadStreamMessage =
       type: "delegatedTaskUpdated";
       seq: number;
       task: DelegatedTaskRecord;
+    }
+  | {
+      type: "delegationContextUpdated";
+      seq: number;
+      context: DelegationContextRecord;
     }
   | {
       type: "previewStateUpdated";
@@ -2406,6 +2592,7 @@ export interface ServerSettings {
   autoTitleEnabled: boolean;
   keepAwakeWhileAgentsWork: boolean;
   continueThreadsAfterServerUpdate: boolean;
+  allowPeerClientPairing: boolean;
   automaticGitFetchInterval: number;
   piBin: string | null;
   codexBin: string | null;
@@ -2436,6 +2623,33 @@ export interface McpServerConfig {
   enabled: boolean;
   createdAt: IsoDateTime;
   updatedAt: IsoDateTime;
+}
+
+/** A reusable Worker role saved in the Lead's environment. It only fills or narrows delegations. */
+export interface WorkerPreset {
+  id: string;
+  name: string;
+  responsibility: string;
+  modelSelection?: ModelSelection;
+  /** Upper bound for the Worker's runtime mode. */
+  runtimeCeiling?: RuntimeMode;
+  interactionMode?: InteractionMode;
+  isolation?: WorkspaceMode;
+  blind: boolean;
+  revision: number;
+  createdAt: IsoDateTime;
+  updatedAt: IsoDateTime;
+}
+
+/** Editable preset fields; update replaces all of them. */
+export interface WorkerPresetInput {
+  name: string;
+  responsibility: string;
+  modelSelection?: ModelSelection;
+  runtimeCeiling?: RuntimeMode;
+  interactionMode?: InteractionMode;
+  isolation?: WorkspaceMode;
+  blind: boolean;
 }
 
 export type McpServerProbeStatus = "connected" | "disabled" | "error";
