@@ -58,6 +58,7 @@ import type {
   InteractionMode,
   RunId,
   RunRecord,
+  DelegationContextRecord,
   ThreadId,
   ToolCallStatus,
   TurnItem,
@@ -156,6 +157,7 @@ import {
   type ToolCallCategory,
 } from "./toolCallPresentation";
 import { ProposedPlanCard } from "./ProposedPlanCard";
+import { DelegationContextCard } from "./DelegationContextCard";
 import { ThreadFindBar } from "./ThreadFindBar";
 import { TopicOnboardingEmptyState } from "./TopicOnboardingEmptyState";
 import { isEmptyTopicLeadThread, type StarterPromptSendRequest } from "./topicOnboardingLogic";
@@ -953,6 +955,13 @@ export function Timeline(props: TimelineProps) {
     return remaining !== null
       ? `Load earlier messages (${remaining} more)`
       : "Load earlier messages";
+  });
+  const delegationContextsByRun = computed(() => {
+    const map = new Map<RunId, DelegationContextRecord>();
+    for (const context of detail()?.delegationContexts ?? []) {
+      if (context.runId !== undefined) map.set(context.runId, context);
+    }
+    return map;
   });
   const runsById = computed(() => {
     const map = new Map<RunId, RunRecord>();
@@ -2842,6 +2851,7 @@ export function Timeline(props: TimelineProps) {
                           resolveMarkdownImage={resolveMarkdownImage}
                           onPreviewMarkdownImage={openMarkdownImagePreview}
                           runsById={runsById}
+                          delegationContextsByRun={delegationContextsByRun}
                           showFork={canForkItem(item())}
                           forking={item().runId !== null && forkingRunId() === item().runId}
                           onFork={() => {
@@ -3384,6 +3394,7 @@ function NonWorkTimelineItem(props: {
   resolveMarkdownImage: (target: string) => ReturnType<typeof resolveMarkdownImageTarget>;
   onPreviewMarkdownImage: (image: { url: string; alt: string; path?: string }) => void;
   runsById: Accessor<Map<RunId, RunRecord>>;
+  delegationContextsByRun: Accessor<Map<RunId, DelegationContextRecord>>;
   showFork: boolean;
   forking: boolean;
   onFork: () => void;
@@ -3394,8 +3405,20 @@ function NonWorkTimelineItem(props: {
         {() => {
           const msgItem = computed(() => props.item() as UserMessageItem);
           const nonUserMeta = computed(() => classifyNonUserTimelineMessage(msgItem()));
+          // The Lead's delegated prompt opens each task's run in a Worker thread.
+          const delegationContext = computed(() => {
+            const item = msgItem();
+            if (item.runId === null || item.senderThreadId === undefined) return null;
+            const context = props.delegationContextsByRun().get(item.runId);
+            return context !== undefined && context.parentThreadId === item.senderThreadId
+              ? context
+              : null;
+          });
           return (
             <>
+              <If when={delegationContext()}>
+                {(context) => <DelegationContextCard context={context} />}
+              </If>
               <If when={nonUserMeta()}>
                 {(meta) => (
                   <NonUserPromptRow

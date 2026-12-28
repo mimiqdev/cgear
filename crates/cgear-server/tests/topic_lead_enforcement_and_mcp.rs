@@ -607,6 +607,7 @@ async fn topic_lead_mcp_tools_are_eager_enforced_and_block_mutating_tools() {
         source_anchors: vec![],
         event_date: None,
         review_after: None,
+        project_id: None,
     })
     .await
     .unwrap();
@@ -1521,4 +1522,234 @@ async fn full_mode_lead_falls_back_to_scratch_cwd_when_no_projects_bound() {
     }
 
     worker2.shutdown().await;
+}
+
+#[tokio::test]
+async fn workers_read_their_own_delegation_context_and_lead_sees_it_in_task_status() {
+    let dir = TempDir::new("cgear-task-context-mcp");
+    let db = Database::open(&dir.path().join("cgear.db")).expect("db");
+    let orch = Orchestrator::new(db, OrchestratorConfig::default());
+    orch.set_topic_scratch_root(dir.path().join("scratch"));
+    let registry = ProviderRegistry::new();
+    registry.register(
+        Arc::new(RecordingLeadAdapter::new(
+            "codex-enforced",
+            LeadEnforcementLevel::Enforced,
+            SessionOpenDisposition::Created,
+        )),
+        "Codex Enforced",
+        true,
+    );
+    let model = ModelSelection {
+        instance_id: ProviderInstanceId::new("codex-enforced"),
+        model: "default".into(),
+        options: vec![],
+    };
+    let project_id = ProjectId::new("proj_ctx_mcp");
+    let unbound_id = ProjectId::new("proj_ctx_mcp_unbound");
+    for pid in [&project_id, &unbound_id] {
+        let root = dir.path().join(pid.as_str());
+        std::fs::create_dir_all(&root).unwrap();
+        orch.dispatch(OrchestrationCommand::ProjectCreate {
+            command_id: CommandId::generate(),
+            project_id: pid.clone(),
+            title: pid.to_string(),
+            workspace_root: root.to_string_lossy().to_string(),
+            default_model_selection: None,
+        })
+        .await
+        .unwrap();
+    }
+    let topic_id = TopicId::generate();
+    let lead = ThreadId::generate();
+    let receipt = orch
+        .dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            slug: "ctx-mcp".into(),
+            title: "Context MCP".into(),
+            brief_md: "Private brief".into(),
+            lead_thread_id: lead.clone(),
+            scratch_project_id: ProjectId::generate(),
+            provider_instance_id: ProviderInstanceId::new("codex-enforced"),
+            model_selection: model.clone(),
+            lead_mode: cgear_contracts::TopicLeadMode::ReadOnly,
+            strict_enforcement: false,
+            worker_runtime_ceiling: Some(RuntimeMode::FullAccess),
+            max_auto_turns_per_human_turn: Some(15),
+            projects: vec![TopicProjectLinkInput {
+                project_id: project_id.clone(),
+                is_primary: true,
+                note: String::new(),
+            }],
+        })
+        .await
+        .unwrap();
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted, "{:?}", receipt.error);
+    orch.dispatch(OrchestrationCommand::TopicMemoryUpsert {
+        command_id: CommandId::generate(),
+        topic_id: topic_id.clone(),
+        slug: "hard-rule".into(),
+        kind: TopicMemoryKind::Constraint,
+        content: "Never push directly to main".into(),
+        author: TopicMemoryAuthor::User,
+        locked: Some(true),
+        expected_revision: None,
+        source_anchors: vec![],
+        event_date: None,
+        review_after: None,
+        project_id: None,
+    })
+    .await
+    .unwrap();
+
+    let lead_run = RunId::generate();
+    let request = format!("Audit the login flow. {}", "Details. ".repeat(40));
+    orch.dispatch_with_session(
+        OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: lead.clone(),
+            run_id: lead_run.clone(),
+            text: request.clone(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: None,
+            queue_if_running: true,
+            fresh_context: false,
+            restart_active: false,
+            attachments: Vec::new(),
+            output_schema: None,
+        },
+        RuntimeMode::FullAccess,
+        None,
+    )
+    .await
+    .unwrap();
+    let scope = |thread: &ThreadId, run: &RunId| McpRunScope {
+        parent_thread_id: thread.clone(),
+        parent_run_id: run.clone(),
+        session_epoch: 1,
+        effective_runtime_mode: RuntimeMode::FullAccess,
+        active: true,
+    };
+    let lead_svc = OrchestratorMcpService::new(orch.clone(), registry.clone(), scope(&lead, &lead_run));
+
+    // The Lead scopes an advisory decision to the bound project; an unbound project is refused.
+    let scoped = lead_svc
+        .call_tool(
+            "cgear_topic_memory_upsert",
+            &json!({ "slug": "repo-uses-sqlite", "kind": "decision", "content": "Use SQLite.", "projectId": project_id }),
+        )
+        .await
+        .expect("scoped upsert");
+    assert_eq!(scoped["entry"]["projectId"], json!(project_id));
+    let unbound = lead_svc
+        .call_tool(
+            "cgear_topic_memory_upsert",
+            &json!({ "slug": "elsewhere", "kind": "decision", "content": "x", "projectId": unbound_id }),
+        )
+        .await
+        .expect_err("unbound project");
+    assert_eq!(unbound.code, "rejected");
+
+    let mut workers = Vec::new();
+    for policy in [ThreadContextPolicy::Blind, ThreadContextPolicy::Normal] {
+        let (task_id, child, run) = (DelegatedTaskId::generate(), ThreadId::generate(), RunId::generate());
+        let receipt = orch
+            .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+                command_id: CommandId::generate(),
+                task_id: task_id.clone(),
+                parent_thread_id: lead.clone(),
+                parent_run_id: lead_run.clone(),
+                child_thread_id: child.clone(),
+                child_run_id: run.clone(),
+                title: "Review".into(),
+                task: "review".into(),
+                role: None,
+                model_selection: model.clone(),
+                runtime_mode: RuntimeMode::FullAccess,
+                interaction_mode: InteractionMode::Default,
+                client_request_id: None,
+                isolation: None,
+                wake_policy: DelegatedWakePolicy::OnComplete,
+                target_project_id: None,
+                target_thread_id: None,
+                context_policy: Some(policy),
+                preset: None,
+                acceptance: None,
+                reviews_task_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(receipt.status, CommandReceiptStatus::Accepted, "{:?}", receipt.error);
+        workers.push((task_id, OrchestratorMcpService::new(orch.clone(), registry.clone(), scope(&child, &run))));
+    }
+    let (blind_task, blind_svc) = &workers[0];
+    let (normal_task, normal_svc) = &workers[1];
+
+    // A blind reviewer reads the request and locked rule, through the proxy too, but no
+    // unlocked memory, Brief, or Topic memory tools.
+    let index = blind_svc
+        .call_tool("tool_call", &json!({ "name": "cgear_task_context_get", "arguments": {} }))
+        .await
+        .expect("blind index");
+    assert_eq!(index["taskId"], json!(blind_task));
+    assert_eq!(index["sources"][0]["role"], "request");
+    assert_eq!(index["sources"][0]["bytes"], request.len());
+    let constraint_slugs: Vec<&str> = index["constraints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["slug"].as_str().unwrap())
+        .collect();
+    assert_eq!(constraint_slugs, vec!["hard-rule"]);
+    let item_id = index["sources"][0]["itemId"].as_str().unwrap().to_owned();
+    let first = blind_svc
+        .call_tool("cgear_task_context_get", &json!({ "itemId": item_id, "maxBytes": 256 }))
+        .await
+        .expect("first page");
+    let second = blind_svc
+        .call_tool("cgear_task_context_get", &json!({ "itemId": item_id, "offset": first["nextOffset"] }))
+        .await
+        .expect("second page");
+    assert_eq!(
+        format!("{}{}", first["text"].as_str().unwrap(), second["text"].as_str().unwrap()),
+        request
+    );
+    assert_eq!(second["nextOffset"], Value::Null);
+    for hidden in [json!({ "slug": "repo-uses-sqlite" }), json!({ "brief": true })] {
+        let err = blind_svc.call_tool("cgear_task_context_get", &hidden).await.expect_err("hidden from blind");
+        assert_eq!(err.code, "not_found", "{hidden}");
+    }
+    let memory = blind_svc
+        .call_tool("cgear_topic_memory_get", &json!({ "slug": "hard-rule" }))
+        .await
+        .expect_err("blind stays isolated from Topic memory");
+    assert_eq!(memory.code, "tool_unavailable");
+
+    // A Worker cannot read another Worker's task context.
+    let foreign = normal_svc
+        .call_tool("cgear_task_context_get", &json!({ "taskId": blind_task }))
+        .await
+        .expect_err("foreign task");
+    assert_eq!(foreign.code, "not_found");
+    let normal = normal_svc.call_tool("cgear_task_context_get", &json!({})).await.expect("normal index");
+    assert_eq!(normal["briefRevision"], 1);
+
+    // The Lead sees which revisions each Worker received.
+    let status = lead_svc
+        .call_tool("task_status", &json!({ "taskId": normal_task }))
+        .await
+        .expect("task_status");
+    let ctx = &status["delegationContext"];
+    assert_eq!(ctx["revision"], 1);
+    assert_eq!(ctx["stale"], Value::Null);
+    let used: Vec<(&str, u64)> = ctx["constraints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["slug"].as_str().unwrap(), c["revision"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(used, vec![("hard-rule", 1), ("repo-uses-sqlite", 1)]);
 }

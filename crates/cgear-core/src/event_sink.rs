@@ -558,31 +558,42 @@ fn append_and_apply(
     events: &mut [PendingEvent],
     now: &IsoDateTime,
 ) -> Result<(Vec<StoredEvent>, u64)> {
+    if events.is_empty() {
+        return Ok((Vec::new(), ProjectionStore::latest_seq(tx)?));
+    }
     let mut stored = Vec::with_capacity(events.len());
-    let mut last_seq = if events.is_empty() {
-        ProjectionStore::latest_seq(tx)?
-    } else {
-        0
-    };
-    for pending in events {
+    for pending in events.iter_mut() {
         if let OrchestrationEvent::ThreadUpdated { thread } = &mut pending.event {
             ProjectionStore::stamp_thread_activity(tx, thread, now)?;
         }
-        let event_id = format!("evt_{}", Uuid::new_v4());
-        let saved = ProjectionStore::append_event(
-            tx,
-            &event_id,
-            pending.aggregate_kind,
-            &pending.stream_id,
-            &pending.event,
-            command_id,
-            now,
-        )?;
-        ProjectionStore::apply_event(tx, &pending.event)?;
-        last_seq = saved.seq;
-        stored.push(saved);
+        stored.push(append_and_apply_one(tx, command_id, pending, now)?);
     }
+    // Contexts this commit's own events made stale follow them in the same transaction.
+    for pending in &crate::delegation_context::stale_updates(tx, events)? {
+        stored.push(append_and_apply_one(tx, command_id, pending, now)?);
+    }
+    let last_seq = stored.last().map_or(0, |event| event.seq);
     Ok((stored, last_seq))
+}
+
+fn append_and_apply_one(
+    tx: &Transaction<'_>,
+    command_id: Option<&CommandId>,
+    pending: &PendingEvent,
+    now: &IsoDateTime,
+) -> Result<StoredEvent> {
+    let event_id = format!("evt_{}", Uuid::new_v4());
+    let saved = ProjectionStore::append_event(
+        tx,
+        &event_id,
+        pending.aggregate_kind,
+        &pending.stream_id,
+        &pending.event,
+        command_id,
+        now,
+    )?;
+    ProjectionStore::apply_event(tx, &pending.event)?;
+    Ok(saved)
 }
 
 fn events_may_change_attention(events: &[StoredEvent]) -> bool {

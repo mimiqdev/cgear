@@ -808,6 +808,14 @@ const TOOL_SPECS: &[ToolSpec] = &[
         search_aliases: &["topic", "thread", "read", "item", "history", "rollover"],
     },
     ToolSpec {
+        name: "cgear_task_context_get",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: false,
+        search_aliases: &["task", "context", "request", "constraints", "requirements", "user"],
+    },
+    ToolSpec {
         name: "cgear_git_status",
         exposure: ToolExposure::Deferred,
         requires_mcp_instance: true,
@@ -890,6 +898,7 @@ const RESULT_RECOVERY_ALLOWED_TOOLS: &[&str] = &[
 /// delegation, thread creation, and pending request inspection.
 const BLIND_WORKER_ALLOWED_TOOLS: &[&str] = &[
     "cgear_submit_output",
+    "cgear_task_context_get",
     "tool_search",
     "tool_call",
 ];
@@ -1193,6 +1202,7 @@ pub const DEFERRED_TOOL_NAMES: &[&str] = &[
     "cgear_topic_memory_upsert",
     "cgear_topic_memory_supersede",
     "cgear_topic_thread_read",
+    "cgear_task_context_get",
     "cgear_git_status",
     "cgear_git_diff",
     "cgear_git_log",
@@ -1290,6 +1300,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "cgear_topic_memory_upsert",
     "cgear_topic_memory_supersede",
     "cgear_topic_thread_read",
+    "cgear_task_context_get",
     "cgear_git_status",
     "cgear_git_diff",
     "cgear_git_log",
@@ -1797,6 +1808,7 @@ impl OrchestratorMcpService {
             "cgear_topic_memory_upsert" => self.cgear_topic_memory_upsert(args, access).await,
             "cgear_topic_memory_supersede" => self.cgear_topic_memory_supersede(args, access).await,
             "cgear_topic_thread_read" => self.cgear_topic_thread_read(args, access),
+            "cgear_task_context_get" => self.cgear_task_context_get(args),
             "cgear_git_status" => self.cgear_git_status(args).await,
             "cgear_git_diff" => self.cgear_git_diff(args).await,
             "cgear_git_log" => self.cgear_git_log(args).await,
@@ -3494,7 +3506,21 @@ impl OrchestratorMcpService {
                     task = updated;
                 }
             }
-            return serde_json::to_value(&task).map_err(|e| McpToolError::internal(e.to_string()));
+            let context = {
+                let db = self
+                    .orchestrator
+                    .db()
+                    .lock()
+                    .map_err(|_| McpToolError::internal("database lock poisoned"))?;
+                ProjectionStore::get_delegation_context(db.connection(), &task_id)
+                    .map_err(|e| McpToolError::internal(e.to_string()))?
+            };
+            let mut value =
+                serde_json::to_value(&task).map_err(|e| McpToolError::internal(e.to_string()))?;
+            if let Some(context) = context {
+                value["delegationContext"] = topic_tools::delegation_context_index(&context);
+            }
+            return Ok(value);
         }
 
         // Check remote delegations table.
@@ -5469,7 +5495,7 @@ pub fn all_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "delegate_task",
-            "description": "Start one child agent with only `task` and no parent history. Returns a taskId for task_status and task_cancel. Omit runtimeMode to inherit the parent run's mode.",
+            "description": "Start one child agent with `task` and no parent conversation history. From a Topic Lead, C-Gear also attaches the user's messages behind this turn and the Topic constraints for the target project, so `task` can focus on the plan. Returns a taskId for task_status and task_cancel. Omit runtimeMode to inherit the parent run's mode.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

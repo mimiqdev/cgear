@@ -4,6 +4,7 @@ pub mod assistant_citations;
 pub mod attachments;
 pub mod compaction;
 pub mod context_handoff;
+pub mod delegation_context;
 pub mod effect_worker;
 pub mod event_sink;
 pub mod orchestrator;

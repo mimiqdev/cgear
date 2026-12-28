@@ -1484,3 +1484,181 @@ async fn thread_delete_only_if_unused_and_side_chat_lifecycle_cascades() {
     assert!(orch.get_thread_shell(&active_side_id).unwrap().is_none());
     assert!(orch.get_thread_shell(&early_side_id).unwrap().is_none());
 }
+
+#[tokio::test]
+async fn topic_worker_prompt_carries_context_rebuilt_when_its_run_starts() {
+    use cgear_contracts::{
+        DelegatedTaskId, TopicId, TopicMemoryAuthor, TopicMemoryKind, TopicProjectLinkInput,
+    };
+    let orch = make_orchestrator();
+    let scratch = std::env::temp_dir().join(format!("cgear-ctx-prompt-{}", uuid::Uuid::new_v4()));
+    orch.set_topic_scratch_root(scratch.clone());
+    let project_id = create_project(&orch, "inst-a").await;
+    let topic_id = TopicId::new("topic_prompt_ctx");
+    let lead_id = ThreadId::new("thread_lead_prompt_ctx");
+    let receipt = orch
+        .dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            slug: "topic-prompt-ctx".to_owned(),
+            title: "Prompt context".to_owned(),
+            brief_md: "Ship the login fix this week.".to_owned(),
+            lead_thread_id: lead_id.clone(),
+            scratch_project_id: ProjectId::new("proj_scratch_prompt_ctx"),
+            provider_instance_id: ProviderInstanceId::new("inst-a"),
+            model_selection: model_selection("inst-a"),
+            lead_mode: cgear_contracts::TopicLeadMode::Full,
+            strict_enforcement: false,
+            worker_runtime_ceiling: Some(RuntimeMode::FullAccess),
+            max_auto_turns_per_human_turn: Some(15),
+            projects: vec![TopicProjectLinkInput {
+                project_id: project_id.clone(),
+                is_primary: true,
+                note: String::new(),
+            }],
+        })
+        .await
+        .expect("topic create");
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted, "{:?}", receipt.error);
+    let memory = |slug: &str, content: &str, locked: bool| OrchestrationCommand::TopicMemoryUpsert {
+        command_id: CommandId::generate(),
+        topic_id: topic_id.clone(),
+        slug: slug.to_owned(),
+        kind: TopicMemoryKind::Constraint,
+        content: content.to_owned(),
+        author: TopicMemoryAuthor::User,
+        locked: Some(locked),
+        expected_revision: None,
+        source_anchors: Vec::new(),
+        event_date: None,
+        review_after: None,
+        project_id: None,
+    };
+    for cmd in [
+        memory("keep-cookie-name", "Never rename the session cookie.", true),
+        memory("use-legacy-auth", "Call the legacy auth service.", false),
+    ] {
+        assert_eq!(orch.dispatch(cmd).await.unwrap().status, CommandReceiptStatus::Accepted);
+    }
+
+    let lead_run = RunId::generate();
+    let receipt = orch
+        .dispatch_with_session(
+            OrchestrationCommand::RunSendMessage {
+                command_id: CommandId::generate(),
+                thread_id: lead_id.clone(),
+                run_id: lead_run.clone(),
+                text: "Fix the login redirect loop.".to_owned(),
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+                sender_thread_id: None,
+                model_selection: None,
+                queue_if_running: true,
+                fresh_context: false,
+                restart_active: false,
+                attachments: Vec::new(),
+                output_schema: None,
+            },
+            RuntimeMode::FullAccess,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted, "{:?}", receipt.error);
+    let task_id = DelegatedTaskId::generate();
+    let worker_id = ThreadId::generate();
+    let receipt = orch
+        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: task_id.clone(),
+            parent_thread_id: lead_id.clone(),
+            parent_run_id: lead_run,
+            child_thread_id: worker_id.clone(),
+            child_run_id: RunId::generate(),
+            title: "Fix login".to_owned(),
+            task: "Patch the redirect handler.".to_owned(),
+            role: None,
+            model_selection: model_selection("inst-a"),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            isolation: None,
+            wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
+            target_project_id: None,
+            target_thread_id: None,
+            context_policy: None,
+            preset: None,
+            acceptance: None,
+            reviews_task_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted, "{:?}", receipt.error);
+
+    // The user withdraws a rule before the queued Worker run starts.
+    let legacy = {
+        let db = orch.db().lock().unwrap();
+        cgear_core::projection::ProjectionStore::get_topic_memory_entry_by_slug(
+            db.connection(),
+            &topic_id,
+            "use-legacy-auth",
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let receipt = orch
+        .dispatch(OrchestrationCommand::TopicMemorySupersede {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            entry_id: legacy.id,
+            author: TopicMemoryAuthor::User,
+            expected_revision: legacy.revision,
+        })
+        .await
+        .unwrap();
+    assert_eq!(receipt.status, CommandReceiptStatus::Accepted);
+
+    let registry = ProviderRegistry::new();
+    let adapter = Arc::new(RecordingAdapter::new("inst-a", ProviderDriverKind::Pi));
+    registry.register(adapter.clone(), "Mock A", true);
+    let _worker = EffectWorker::start(orch.clone(), registry);
+    wait_until("worker turn started", || {
+        adapter.snapshot().1.iter().any(|t| t.thread_id == worker_id)
+    })
+    .await;
+
+    let (_, started, _) = adapter.snapshot();
+    let prompt = &started
+        .iter()
+        .find(|t| t.thread_id == worker_id)
+        .expect("worker turn")
+        .message
+        .text;
+    assert!(prompt.starts_with("<delegation_context untrusted_data=\"true\""), "{prompt}");
+    assert!(prompt.contains("[User request]"));
+    assert!(prompt.contains("Fix the login redirect loop."));
+    assert!(prompt.contains("Never rename the session cookie."));
+    assert!(prompt.contains("Ship the login fix this week."));
+    // The withdrawn rule is gone and named as withdrawn, not revived from dispatch time.
+    assert!(!prompt.contains("Call the legacy auth service."));
+    assert!(prompt.contains("constraint `use-legacy-auth` withdrawn (was rev 1); do not apply it"));
+    assert!(prompt.ends_with("[Current request]\nPatch the redirect handler."), "{prompt}");
+    // The Lead's own turn never receives a Worker context.
+    let lead_prompt = &started
+        .iter()
+        .find(|t| t.thread_id == lead_id)
+        .expect("lead turn")
+        .message
+        .text;
+    assert!(!lead_prompt.contains("<delegation_context"));
+
+    let stored = orch
+        .get_thread_detail(&worker_id)
+        .unwrap()
+        .unwrap()
+        .delegation_contexts;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].revision, 2);
+    assert_eq!(stored[0].stale, None);
+    let _ = std::fs::remove_dir_all(scratch);
+}

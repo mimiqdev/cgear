@@ -2,7 +2,8 @@ use anyhow::{Context, Result};
 use cgear_contracts::{
     Actor, AggregateKind, ChatAttachment, CheckpointRecord, CheckpointStatus, CommandId,
     CommandReceipt, CommandReceiptStatus, CreationSource, DelegatedTaskId, DelegatedTaskRecord,
-    DelegatedTaskWorkState, DelegatedWakePolicy, DelegationGrant, EffectLane, EnvironmentId,
+    DelegatedTaskWorkState, DelegatedWakePolicy, DelegationContextRecord, DelegationGrant,
+    EffectLane, EnvironmentId,
     ForgeKind, InboxLinkedThread, InteractionMode, IsoDateTime, IssueLinkSource, IssueState,
     LimitRecoveryState, LinkOrigin, ModelSelection, OrchestrationEvent, OutboxEffect, ProjectId,
     ProjectKind, ProjectShell, ProviderDriverKind, ProviderInstanceId, PullRequestInfo,
@@ -1224,6 +1225,11 @@ impl ProjectionStore {
             Self::list_recent_delegated_tasks(conn, thread_id, INITIAL_THREAD_RUN_LIMIT)?;
         let checkpoints =
             Self::list_recent_checkpoints(conn, thread_id, INITIAL_THREAD_RUN_LIMIT)?;
+        let delegation_contexts = Self::list_delegation_contexts_for_child(
+            conn,
+            thread_id,
+            INITIAL_THREAD_RUN_LIMIT,
+        )?;
         let seq = Self::latest_seq(conn)?;
         let import_source = query_row_cached(
             conn,
@@ -1243,6 +1249,7 @@ impl ProjectionStore {
             items: page.items,
             pending_requests,
             delegated_tasks,
+            delegation_contexts,
             checkpoints,
             has_earlier_items: page.has_earlier_items,
             total_item_count: page.total_item_count,
@@ -2889,7 +2896,97 @@ impl ProjectionStore {
             OrchestrationEvent::TopicThreadAttachmentChanged { thread, .. } => {
                 Self::upsert_thread(tx, thread)
             }
+            OrchestrationEvent::DelegationContextUpdated { context } => {
+                Self::upsert_delegation_context(tx, context)
+            }
         }
+    }
+
+    pub fn upsert_delegation_context(
+        tx: &Transaction<'_>,
+        context: &DelegationContextRecord,
+    ) -> Result<()> {
+        execute_cached(
+            tx,
+            "INSERT INTO delegated_task_contexts (
+                task_id, child_thread_id, parent_thread_id, context_json, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(task_id) DO UPDATE SET
+                context_json = excluded.context_json,
+                updated_at = excluded.updated_at",
+            params![
+                context.task_id.as_str(),
+                context.child_thread_id.as_str(),
+                context.parent_thread_id.as_str(),
+                serde_json::to_string(context)?,
+                context
+                    .stale
+                    .as_ref()
+                    .map_or(context.assembled_at.as_str(), |stale| stale.since.as_str()),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_delegation_context(
+        conn: &Connection,
+        task_id: &DelegatedTaskId,
+    ) -> Result<Option<DelegationContextRecord>> {
+        let json: Option<String> = query_row_cached(
+            conn,
+            "SELECT context_json FROM delegated_task_contexts WHERE task_id = ?1",
+            [task_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+        json.map(|json| serde_json::from_str(&json).context("invalid delegation context"))
+            .transpose()
+    }
+
+    /// Contexts of tasks that run in `child_thread_id`, oldest first, keeping the latest `limit`.
+    pub fn list_delegation_contexts_for_child(
+        conn: &Connection,
+        child_thread_id: &ThreadId,
+        limit: usize,
+    ) -> Result<Vec<DelegationContextRecord>> {
+        let mut stmt = conn.prepare_cached(
+            "SELECT c.context_json FROM delegated_task_contexts c
+             JOIN delegated_tasks t ON t.task_id = c.task_id
+             WHERE c.child_thread_id = ?1
+             ORDER BY t.created_at DESC, t.task_id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![child_thread_id.as_str(), limit as i64],
+            |row| row.get::<_, String>(0),
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(serde_json::from_str(&row?).context("invalid delegation context")?);
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    /// Contexts of a Lead's tasks that are still queued or running.
+    pub fn list_active_delegation_contexts(
+        conn: &Connection,
+        parent_thread_id: &ThreadId,
+    ) -> Result<Vec<DelegationContextRecord>> {
+        let mut stmt = conn.prepare_cached(
+            "SELECT c.context_json FROM delegated_task_contexts c
+             JOIN delegated_tasks t ON t.task_id = c.task_id
+             WHERE c.parent_thread_id = ?1
+               AND (t.status IN ('queued', 'running')
+                    OR t.work_state IN ('working', 'waiting_for_children'))
+             ORDER BY t.created_at ASC, t.task_id ASC",
+        )?;
+        let rows = stmt.query_map([parent_thread_id.as_str()], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(serde_json::from_str(&row?).context("invalid delegation context")?);
+        }
+        Ok(out)
     }
 
     pub fn upsert_topic(tx: &Transaction<'_>, topic: &TopicShell) -> Result<()> {
@@ -3234,13 +3331,13 @@ impl ProjectionStore {
     ) -> Result<Vec<TopicMemoryEntry>> {
         let sql = if include_superseded {
             "SELECT id, topic_id, slug, kind, content, status, locked, author, revision,
-                    source_anchors_json, event_date, review_after, created_at, updated_at
+                    source_anchors_json, event_date, review_after, created_at, updated_at, project_id
              FROM topic_memory_entries
              WHERE topic_id = ?1
              ORDER BY locked DESC, status ASC, updated_at DESC"
         } else {
             "SELECT id, topic_id, slug, kind, content, status, locked, author, revision,
-                    source_anchors_json, event_date, review_after, created_at, updated_at
+                    source_anchors_json, event_date, review_after, created_at, updated_at, project_id
              FROM topic_memory_entries
              WHERE topic_id = ?1 AND status = 'active'
              ORDER BY locked DESC, updated_at DESC"
@@ -3261,7 +3358,7 @@ impl ProjectionStore {
         query_row_cached(
             conn,
             "SELECT id, topic_id, slug, kind, content, status, locked, author, revision,
-                    source_anchors_json, event_date, review_after, created_at, updated_at
+                    source_anchors_json, event_date, review_after, created_at, updated_at, project_id
              FROM topic_memory_entries WHERE id = ?1",
             [entry_id.as_str()],
             map_topic_memory_entry_row,
@@ -3278,7 +3375,7 @@ impl ProjectionStore {
         query_row_cached(
             conn,
             "SELECT id, topic_id, slug, kind, content, status, locked, author, revision,
-                    source_anchors_json, event_date, review_after, created_at, updated_at
+                    source_anchors_json, event_date, review_after, created_at, updated_at, project_id
              FROM topic_memory_entries WHERE topic_id = ?1 AND slug = ?2",
             params![topic_id.as_str(), slug],
             map_topic_memory_entry_row,
@@ -3296,8 +3393,8 @@ impl ProjectionStore {
             tx,
             "INSERT INTO topic_memory_entries (
                 id, topic_id, slug, kind, content, status, locked, author, revision,
-                source_anchors_json, event_date, review_after, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                source_anchors_json, event_date, review_after, created_at, updated_at, project_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(id) DO UPDATE SET
                 kind = excluded.kind,
                 content = excluded.content,
@@ -3308,6 +3405,7 @@ impl ProjectionStore {
                 source_anchors_json = excluded.source_anchors_json,
                 event_date = excluded.event_date,
                 review_after = excluded.review_after,
+                project_id = excluded.project_id,
                 updated_at = excluded.updated_at",
             params![
                 entry.id.as_str(),
@@ -3324,6 +3422,7 @@ impl ProjectionStore {
                 entry.review_after,
                 entry.created_at.as_str(),
                 entry.updated_at.as_str(),
+                entry.project_id.as_ref().map(ProjectId::as_str),
             ],
         )?;
         Ok(())
@@ -4725,6 +4824,7 @@ fn map_topic_memory_entry_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Topic
         review_after: row.get(11)?,
         created_at: IsoDateTime::new(row.get::<_, String>(12)?),
         updated_at: IsoDateTime::new(row.get::<_, String>(13)?),
+        project_id: row.get::<_, Option<String>>(14)?.map(ProjectId::new),
     })
 }
 
@@ -5482,6 +5582,7 @@ pub fn orchestration_event_type(event: &OrchestrationEvent) -> &'static str {
         OrchestrationEvent::TopicProjectUnlinked { .. } => "topicProjectUnlinked",
         OrchestrationEvent::TopicMemoryChanged { .. } => "topicMemoryChanged",
         OrchestrationEvent::TopicThreadAttachmentChanged { .. } => "topicThreadAttachmentChanged",
+        OrchestrationEvent::DelegationContextUpdated { .. } => "delegationContextUpdated",
     }
 }
 
@@ -5769,6 +5870,13 @@ pub fn thread_message_from_event(
             cgear_contracts::ThreadStreamMessage::DelegatedTaskUpdated {
                 seq,
                 task: task.clone(),
+            },
+        )),
+        OrchestrationEvent::DelegationContextUpdated { context } => Some((
+            context.child_thread_id.clone(),
+            cgear_contracts::ThreadStreamMessage::DelegationContextUpdated {
+                seq,
+                context: context.clone(),
             },
         )),
         OrchestrationEvent::ProjectUpserted { .. }
