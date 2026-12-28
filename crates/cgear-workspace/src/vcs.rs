@@ -2093,6 +2093,16 @@ pub(crate) use cache::invalidate_vcs_cache;
 mod metadata;
 pub use metadata::{git_diff_group, git_review_file_contents};
 
+mod readonly;
+pub use readonly::{
+    DEFAULT_READONLY_DIFF_MAX_BYTES, DEFAULT_READONLY_LOG_LIMIT, DEFAULT_READONLY_LOG_MAX_BYTES,
+    DEFAULT_READONLY_STATUS_MAX_FILES, MAX_READONLY_DIFF_MAX_BYTES, MAX_READONLY_LOG_LIMIT,
+    MAX_READONLY_LOG_MAX_BYTES, MAX_READONLY_STATUS_MAX_FILES, MIN_READONLY_DIFF_MAX_BYTES,
+    MIN_READONLY_LOG_MAX_BYTES, ReadOnlyGitDiff, ReadOnlyGitDiffRequest, ReadOnlyGitLog,
+    ReadOnlyGitLogRequest, ReadOnlyGitStatus, ReadOnlyGitStatusCounts, readonly_git_diff,
+    readonly_git_log, readonly_git_status, validate_readonly_git_ref, validate_readonly_repo_path,
+};
+
 /// List changes without generating a patch, including untracked files in mutable scopes.
 pub fn git_diff_metadata(
     root: impl AsRef<Path>,

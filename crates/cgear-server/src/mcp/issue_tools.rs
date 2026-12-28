@@ -67,6 +67,7 @@ pub(super) fn definitions() -> Vec<Value> {
                     "number": { "type": "integer", "minimum": 1 },
                     "repository": { "type": "string" },
                     "host": { "type": "string" },
+                    "projectId": { "type": "string" },
                     "threadId": { "type": "string" }
                 },
                 "additionalProperties": false
@@ -88,6 +89,7 @@ pub(super) fn definitions() -> Vec<Value> {
                     "state": { "type": "string", "enum": ["open", "closed", "all"], "description": "Default: open." },
                     "query": { "type": "string", "maxLength": 200 },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Default: 30." },
+                    "projectId": { "type": "string" },
                     "threadId": { "type": "string" }
                 },
                 "additionalProperties": false
@@ -176,7 +178,7 @@ impl OrchestratorMcpService {
         &self,
         args: &Value,
         root: &str,
-        thread_id: &ThreadId,
+        thread_id: Option<&ThreadId>,
     ) -> Result<ParsedIssueTarget, McpToolError> {
         let url = optional_str(args, &["url"])?;
         let reference = optional_str(args, &["reference", "ref", "key"])?;
@@ -190,9 +192,10 @@ impl OrchestratorMcpService {
             && repository.is_none()
             && host.is_none()
             && let Some(num) = number
+            && let Some(tid) = thread_id
         {
             let linked = self.orchestrator.db().lock().ok().and_then(|db| {
-                ProjectionStore::list_thread_issues(db.connection(), thread_id)
+                ProjectionStore::list_thread_issues(db.connection(), tid)
                     .ok()?
                     .into_iter()
                     .find(|link| link.number == num)
@@ -227,7 +230,7 @@ impl OrchestratorMcpService {
             .unwrap_or_else(|| self.scope.parent_thread_id.clone());
         self.ensure_issue_write_allowed(&thread_id)?;
         let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
-        let target = self.resolve_issue_target_for_mcp(args, &root, &thread_id)?;
+        let target = self.resolve_issue_target_for_mcp(args, &root, Some(&thread_id))?;
 
         let root_for_call = root.clone();
         let remote = target.to_remote();
@@ -269,7 +272,7 @@ impl OrchestratorMcpService {
             .unwrap_or_else(|| self.scope.parent_thread_id.clone());
         self.ensure_issue_write_allowed(&thread_id)?;
         let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
-        let target = self.resolve_issue_target_for_mcp(args, &root, &thread_id)?;
+        let target = self.resolve_issue_target_for_mcp(args, &root, Some(&thread_id))?;
 
         let was_linked = self
             .orchestrator
@@ -286,12 +289,10 @@ impl OrchestratorMcpService {
     }
 
     pub(super) async fn issue_read(&self, args: &Value) -> Result<Value, McpToolError> {
-        let thread_id = optional_str(args, &["threadId", "thread_id"])?
-            .map(ThreadId::new)
-            .unwrap_or_else(|| self.scope.parent_thread_id.clone());
-        self.ensure_thread_in_project(&thread_id)?;
-        let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
-        let target = self.resolve_issue_target_for_mcp(args, &root, &thread_id)?;
+        let repo_target = self.resolve_readonly_repo_target(args)?;
+        let root = repo_target.root;
+        let target =
+            self.resolve_issue_target_for_mcp(args, &root, repo_target.thread_id.as_ref())?;
 
         let remote = target.to_remote();
         let number = target.number;
@@ -306,11 +307,7 @@ impl OrchestratorMcpService {
     }
 
     pub(super) async fn issue_list(&self, args: &Value) -> Result<Value, McpToolError> {
-        let thread_id = optional_str(args, &["threadId", "thread_id"])?
-            .map(ThreadId::new)
-            .unwrap_or_else(|| self.scope.parent_thread_id.clone());
-        self.ensure_thread_in_project(&thread_id)?;
-        let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
+        let root = self.resolve_readonly_repo_target(args)?.root;
 
         let state = match optional_str(args, &["state"])?.as_deref() {
             Some(raw) => {
@@ -353,7 +350,7 @@ impl OrchestratorMcpService {
             )));
         }
         let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
-        let target = self.resolve_issue_target_for_mcp(args, &root, &thread_id)?;
+        let target = self.resolve_issue_target_for_mcp(args, &root, Some(&thread_id))?;
 
         let remote = target.to_remote();
         let number = target.number;

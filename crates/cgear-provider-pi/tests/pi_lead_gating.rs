@@ -60,6 +60,13 @@ const server = http.createServer((req, res) => {{
           tools: [
             {{ name: "cgear_topic_get", description: "get topic", inputSchema: {{ type: "object" }} }},
             {{ name: "delegate_task", description: "delegate", inputSchema: {{ type: "object" }} }},
+            {{ name: "tool_search", description: "search", inputSchema: {{ type: "object" }} }},
+            {{ name: "tool_call", description: "call", inputSchema: {{ type: "object" }} }},
+            {{ name: "cgear_git_status", description: "git status", inputSchema: {{ type: "object" }} }},
+            {{ name: "cgear_git_diff", description: "git diff", inputSchema: {{ type: "object" }} }},
+            {{ name: "cgear_git_log", description: "git log", inputSchema: {{ type: "object" }} }},
+            {{ name: "pull_request_read", description: "read pr", inputSchema: {{ type: "object" }} }},
+            {{ name: "issue_read", description: "read issue", inputSchema: {{ type: "object" }} }},
           ]
         }}
       }}));
@@ -125,6 +132,11 @@ const grepRes = await toolCallHandler({{ toolName: "grep", input: {{ pattern: "f
 const shadowedFindRes = await toolCallHandler({{ toolName: "find", input: {{ pattern: "*" }} }}, ctx);
 const topicGetRes = await toolCallHandler({{ toolName: "mcp__t3-code__cgear_topic_get", input: {{}} }}, ctx);
 const delegateRes = await toolCallHandler({{ toolName: "mcp__t3-code__delegate_task", input: {{}} }}, ctx);
+const gitStatusRes = await toolCallHandler({{ toolName: "mcp__t3-code__cgear_git_status", input: {{}} }}, ctx);
+const prReadRes = await toolCallHandler({{ toolName: "mcp__t3-code__pull_request_read", input: {{}} }}, ctx);
+const issueReadRes = await toolCallHandler({{ toolName: "mcp__t3-code__issue_read", input: {{}} }}, ctx);
+const toolSearchRes = await toolCallHandler({{ toolName: "mcp__t3-code__tool_search", input: {{}} }}, ctx);
+const toolCallProxyRes = await toolCallHandler({{ toolName: "mcp__t3-code__tool_call", input: {{}} }}, ctx);
 const spoofRes = await toolCallHandler({{ toolName: "mcp__cgear__evil", input: {{}} }}, ctx);
 
 server.close();
@@ -139,6 +151,11 @@ console.log(JSON.stringify({{
   shadowedFindBlocked: shadowedFindRes?.block === true,
   topicGetAllowed: topicGetRes === undefined,
   delegateAllowed: delegateRes === undefined,
+  gitStatusAllowed: gitStatusRes === undefined,
+  prReadAllowed: prReadRes === undefined,
+  issueReadAllowed: issueReadRes === undefined,
+  toolSearchAllowed: toolSearchRes === undefined,
+  toolCallProxyAllowed: toolCallProxyRes === undefined,
   spoofBlocked: spoofRes?.block === true,
 }}));
 "#,
@@ -164,10 +181,26 @@ console.log(JSON.stringify({{
     assert_eq!(result["shadowedFindBlocked"], true, "shadowed auto extension tool must be blocked: {result}");
     assert_eq!(result["topicGetAllowed"], true, "built-in cgear_topic_get must be allowed: {result}");
     assert_eq!(result["delegateAllowed"], true, "built-in delegate_task must be allowed: {result}");
+    assert_eq!(result["gitStatusAllowed"], true, "built-in cgear_git_status must be allowed: {result}");
+    assert_eq!(result["prReadAllowed"], true, "built-in pull_request_read must be allowed: {result}");
+    assert_eq!(result["issueReadAllowed"], true, "built-in issue_read must be allowed: {result}");
+    assert_eq!(result["toolSearchAllowed"], true, "built-in tool_search must be allowed: {result}");
+    assert_eq!(result["toolCallProxyAllowed"], true, "built-in tool_call must be allowed: {result}");
     assert_eq!(result["spoofBlocked"], true, "spoofed external tool must be blocked: {result}");
     let names = result["registeredNames"].as_array().unwrap();
-    assert!(names.iter().any(|v| v == "mcp__t3-code__cgear_topic_get"));
-    assert!(names.iter().any(|v| v == "mcp__t3-code__delegate_task"));
+    for expected in [
+        "mcp__t3-code__cgear_topic_get",
+        "mcp__t3-code__delegate_task",
+        "mcp__t3-code__tool_search",
+        "mcp__t3-code__tool_call",
+        "mcp__t3-code__cgear_git_status",
+        "mcp__t3-code__cgear_git_diff",
+        "mcp__t3-code__cgear_git_log",
+        "mcp__t3-code__pull_request_read",
+        "mcp__t3-code__issue_read",
+    ] {
+        assert!(names.iter().any(|v| v == expected), "missing {expected} in {names:?}");
+    }
     assert!(!names.iter().any(|v| v.as_str().unwrap_or("").starts_with("mcp__cgear__")));
 }
 
