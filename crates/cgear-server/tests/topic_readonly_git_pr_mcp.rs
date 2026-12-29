@@ -100,23 +100,30 @@ fn init_repo(dir: &Path, remote_slug: &str) {
 
 fn install_fake_gh(dir: &Path) -> EnvGuard {
     let script = dir.join("fake-gh");
+    let log_file = dir.join("gh.log");
     std::fs::write(
         &script,
-        r#"#!/usr/bin/env bash
+        format!(
+            r#"#!/usr/bin/env bash
 set -euo pipefail
+echo "$*" >> "{log}"
 if [[ "$1" == "pr" && "$2" == "list" ]]; then
-  echo '[{"number":77,"title":"Add readonly git tools","state":"OPEN","isDraft":false,"url":"https://github.com/acme/bound/pull/77","headRefName":"feat/git","baseRefName":"main","updatedAt":"2026-12-28T00:00:00Z","author":{"login":"alice"},"reviewDecision":"APPROVED","statusCheckRollup":[]}]'
+  echo '[{{"number":77,"title":"Add readonly git tools","state":"OPEN","isDraft":false,"url":"https://github.com/acme/bound/pull/77","headRefName":"feat/git","baseRefName":"main","updatedAt":"2026-12-28T00:00:00Z","author":{{"login":"alice"}},"reviewDecision":"APPROVED","statusCheckRollup":[]}}]'
   exit 0
 fi
 if [[ "$1" == "pr" && "$2" == "view" && "$3" == "77" ]]; then
-  echo '{"number":77,"title":"Add readonly git tools","url":"https://github.com/acme/bound/pull/77","state":"OPEN","isDraft":false,"headRefName":"feat/git","headRefOid":"0123456789abcdef0123456789abcdef01234567","isCrossRepository":false,"headRepository":{"name":"bound"},"headRepositoryOwner":{"login":"acme"},"baseRefName":"main","reviewDecision":"APPROVED","statusCheckRollup":[],"updatedAt":"2026-12-28T00:00:00Z","body":"PR body text","author":{"login":"alice"},"additions":10,"deletions":2,"changedFiles":1,"mergeable":"MERGEABLE","mergeCommit":null,"mergedBy":null}'
+  echo '{{"number":77,"title":"Add readonly git tools","url":"https://github.com/acme/bound/pull/77","state":"OPEN","isDraft":false,"headRefName":"feat/git","headRefOid":"0123456789abcdef0123456789abcdef01234567","isCrossRepository":false,"headRepository":{{"name":"bound"}},"headRepositoryOwner":{{"login":"acme"}},"baseRefName":"main","reviewDecision":"APPROVED","statusCheckRollup":[],"updatedAt":"2026-12-28T00:00:00Z","body":"PR body text","author":{{"login":"alice"}},"additions":10,"deletions":2,"changedFiles":1,"mergeable":"MERGEABLE","mergeCommit":null,"mergedBy":null}}'
   exit 0
 fi
 if [[ "$1" == "pr" && "$2" == "merge" && "$3" == "77" ]]; then
+  if [[ "$4" != "--repo" || "$5" != "github.com/acme/bound" ]]; then
+    echo "missing or wrong --repo on gh pr merge: $*" >&2
+    exit 1
+  fi
   exit 0
 fi
 if [[ "$1" == "api" && "$2" == "repos/acme/bound/issues/145" ]]; then
-  echo '{"number":145,"title":"Expose readonly git and PR MCP tools","state":"open","html_url":"https://github.com/acme/bound/issues/145","user":{"login":"tony"},"labels":[{"name":"enhancement"}],"assignees":[],"body":"Issue body","created_at":"2026-12-27T00:00:00Z","updated_at":"2026-12-28T00:00:00Z","closed_at":null,"comments":0}'
+  echo '{{"number":145,"title":"Expose readonly git and PR MCP tools","state":"open","html_url":"https://github.com/acme/bound/issues/145","user":{{"login":"tony"}},"labels":[{{"name":"enhancement"}}],"assignees":[],"body":"Issue body","created_at":"2026-12-27T00:00:00Z","updated_at":"2026-12-28T00:00:00Z","closed_at":null,"comments":0}}'
   exit 0
 fi
 if [[ "$1" == "api" && "$2" == repos/acme/bound/issues/145/comments* ]]; then
@@ -124,12 +131,14 @@ if [[ "$1" == "api" && "$2" == repos/acme/bound/issues/145/comments* ]]; then
   exit 0
 fi
 if [[ "$1" == "issue" && "$2" == "list" ]]; then
-  echo '[{"number":145,"title":"Expose readonly git and PR MCP tools","state":"OPEN","url":"https://github.com/acme/bound/issues/145","author":{"login":"tony"},"assignees":[],"labels":[{"name":"enhancement"}],"updatedAt":"2026-12-28T00:00:00Z","comments":[]}]'
+  echo '[{{"number":145,"title":"Expose readonly git and PR MCP tools","state":"OPEN","url":"https://github.com/acme/bound/issues/145","author":{{"login":"tony"}},"assignees":[],"labels":[{{"name":"enhancement"}}],"updatedAt":"2026-12-28T00:00:00Z","comments":[]}}]'
   exit 0
 fi
 echo "unexpected gh args: $*" >&2
 exit 1
 "#,
+            log = log_file.display()
+        ),
     )
     .expect("write fake gh");
     let mut perms = std::fs::metadata(&script).expect("meta").permissions();
@@ -1347,13 +1356,15 @@ async fn topic_lead_merge_and_thread_list_target_bound_projects() {
     }
 
     // 2. pull_request_merge succeeds for Read-only Lead targeting:
-    //    (a) its own full-access child Worker,
+    //    (a) its own full-access child Worker (with expectedHeadSha to exercise pre-merge gh pr view),
     //    (b) an explicit bound projectId,
     //    (c) omitted threadId/projectId auto-resolving the primary bound project.
+    let _gh_repo_guard = EnvGuard::set("GH_REPO", "acme/unbound");
+    let gh_log_path = tmp.path().join("gh.log");
     for (label, args) in [
         (
             "child worker",
-            json!({ "threadId": worker_tid, "number": 77, "method": "squash" }),
+            json!({ "threadId": worker_tid, "number": 77, "method": "squash", "expectedHeadSha": "0123456789abcdef0123456789abcdef01234567" }),
         ),
         (
             "bound projectId",
@@ -1368,6 +1379,23 @@ async fn topic_lead_merge_and_thread_list_target_bound_projects() {
         assert!(!is_err, "Lead pull_request_merge ({label}) failed: {merged}");
         assert_eq!(merged["repository"], "acme/bound");
         assert_eq!(merged["number"], 77);
+    }
+    let gh_log = std::fs::read_to_string(&gh_log_path).expect("read fake-gh log");
+    let merge_lines: Vec<&str> = gh_log
+        .lines()
+        .filter(|line| line.starts_with("pr merge 77 "))
+        .collect();
+    let view_lines: Vec<&str> = gh_log
+        .lines()
+        .filter(|line| line.starts_with("pr view 77 "))
+        .collect();
+    assert_eq!(merge_lines.len(), 3, "expected 3 gh pr merge calls: {gh_log}");
+    assert_eq!(view_lines.len(), 4, "expected 1 pre-merge + 3 post-merge gh pr view calls: {gh_log}");
+    for line in merge_lines.iter().chain(view_lines.iter()) {
+        assert!(
+            line.contains(" --repo github.com/acme/bound "),
+            "expected explicit --repo github.com/acme/bound in `{line}`"
+        );
     }
 
     // 3. Reject mutually exclusive args, unbound/scratch projects, other Topic workers,
