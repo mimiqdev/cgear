@@ -254,6 +254,7 @@ async fn shell_snapshot_and_live_attention_cover_runtime_secret_paused_and_summa
             delivery: SecretDeliveryMode::File,
             placeholder: None,
             url: None,
+            fields: Vec::new(),
             ttl_seconds: 300,
             status: SecretRequestStatus::Pending,
             created_at: IsoDateTime::now(),

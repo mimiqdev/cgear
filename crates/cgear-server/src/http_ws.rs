@@ -2436,6 +2436,10 @@ fn build_inner_router(state: AppState) -> Router {
                 .post(crate::saved_secrets::post_save_secret),
         )
         .route(
+            "/api/secrets/ephemeral-file",
+            post(crate::secret_requests::post_ephemeral_secret_file),
+        )
+        .route(
             "/api/secrets/{id}",
             delete(crate::saved_secrets::delete_saved_secret),
         )

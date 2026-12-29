@@ -151,7 +151,8 @@ type PendingAttempt =
   | {
       readonly kind: "answers";
       readonly answers: Record<string, unknown>;
-      readonly payloadKey: string;
+      readonly payloadKey: string | null;
+      readonly containsSecret?: boolean;
     };
 
 interface RequestAttemptState {
@@ -1266,6 +1267,18 @@ function RequestCard(props: RequestCardProps) {
   cleanup(() => {
     disposed = true;
     clearAutoAdvance();
+    const secretIds = (untracked(() => props.request().questions) ?? [])
+      .filter((q) => q.isSecret === true)
+      .map((q) => q.id);
+    if (secretIds.length > 0) {
+      updateQuestionDraftState(props.tracker, targetKey, (state) => {
+        const nextAnswers = { ...state.answers };
+        for (const id of secretIds) {
+          delete nextAnswers[id];
+        }
+        return { ...state, answers: nextAnswers };
+      });
+    }
     if (untracked(() => props.tracker.focusedCardKey()) === targetKey) {
       props.tracker.focusedCardKey.set(null);
     }
@@ -1278,10 +1291,18 @@ function RequestCard(props: RequestCardProps) {
   const localError = signal<string | null>(null);
   const optionsFocusWithin = signal(false);
   const customInputFocused = signal(false);
+  const revealedSecretQuestions = signal<Record<string, boolean>>({});
   const optimisticSingleSelect = signal<{
     questionId: string;
     optionValue: string;
   } | null>(null);
+
+  const isSecretQuestionRevealed = (questionId: string): boolean =>
+    revealedSecretQuestions()[questionId] === true;
+  const toggleSecretQuestionReveal = (questionId: string) => {
+    const current = revealedSecretQuestions();
+    revealedSecretQuestions.set({ ...current, [questionId]: !current[questionId] });
+  };
 
   const themeStyle = computed(() => props.registry.themeStyle());
   const topicAttention = computed(() => props.topicAttention?.() ?? null);
@@ -1540,9 +1561,18 @@ function RequestCard(props: RequestCardProps) {
     }));
   };
 
+  const allowsCustomInput = (question: UserInputQuestion): boolean =>
+    question.allowCustomAnswer !== false || question.options.length === 0;
+
   const hasAnswerFor = (question: UserInputQuestion): boolean => {
     const current = draftFor(question.id);
-    if (question.allowCustomAnswer !== false && current.custom.trim() !== "") return true;
+    if (allowsCustomInput(question)) {
+      const hasCustom =
+        question.isSecret === true
+          ? current.custom.length > 0
+          : current.custom.trim() !== "";
+      if (hasCustom) return true;
+    }
     return current.selected.length > 0;
   };
 
@@ -1758,9 +1788,12 @@ function RequestCard(props: RequestCardProps) {
       return;
     }
 
+    const containsSecret = attempt.kind === "answers" && attempt.containsSecret === true;
     const commandId =
+      !containsSecret &&
       existing !== undefined &&
       existing.pendingCommandId !== null &&
+      attempt.payloadKey !== null &&
       existing.pendingPayloadKey === attempt.payloadKey
         ? existing.pendingCommandId
         : crypto.randomUUID();
@@ -1774,9 +1807,10 @@ function RequestCard(props: RequestCardProps) {
       state.inFlight = true;
       state.error = null;
       state.retryable = false;
-      state.lastAttempt = attempt;
-      state.pendingCommandId = commandId;
-      state.pendingPayloadKey = attempt.payloadKey;
+      // Never retain secret-bearing payloads in retry state or serialized payload keys.
+      state.lastAttempt = containsSecret ? null : attempt;
+      state.pendingCommandId = containsSecret ? null : commandId;
+      state.pendingPayloadKey = containsSecret ? null : attempt.payloadKey;
     });
 
     try {
@@ -1805,10 +1839,15 @@ function RequestCard(props: RequestCardProps) {
         const classified = classifyRejectedReceipt(receipt.error);
         updateAttemptState(props.tracker, targetKey, (state) => {
           state.inFlight = false;
-          state.error = classified.message;
-          state.retryable = classified.retryable;
+          state.error = containsSecret
+            ? `${classified.message} Re-enter your secret answer to try again.`
+            : classified.message;
+          state.retryable = containsSecret ? false : classified.retryable;
           state.stale = classified.stale;
-          if (!classified.keepCommandId) {
+          if (containsSecret || !classified.retryable) {
+            state.lastAttempt = null;
+          }
+          if (containsSecret || !classified.keepCommandId) {
             state.pendingCommandId = null;
             state.pendingPayloadKey = null;
           }
@@ -1834,10 +1873,15 @@ function RequestCard(props: RequestCardProps) {
       const classified = classifyDispatchFailure(respondError);
       updateAttemptState(props.tracker, targetKey, (state) => {
         state.inFlight = false;
-        state.error = classified.message;
-        state.retryable = classified.retryable;
+        state.error = containsSecret
+          ? `${classified.message} Re-enter your secret answer to try again.`
+          : classified.message;
+        state.retryable = containsSecret ? false : classified.retryable;
         state.stale = classified.stale;
-        if (!classified.keepCommandId) {
+        if (containsSecret || !classified.retryable) {
+          state.lastAttempt = null;
+        }
+        if (containsSecret || !classified.keepCommandId) {
           state.pendingCommandId = null;
           state.pendingPayloadKey = null;
         }
@@ -1864,6 +1908,7 @@ function RequestCard(props: RequestCardProps) {
     const request = props.request();
     const questionList = request.questions ?? [];
     let answers: Record<string, unknown>;
+    let containsSecret = false;
     if (questionList.length === 0) {
       const text = draftFor("__fallback").custom.trim();
       if (text === "") {
@@ -1877,9 +1922,11 @@ function RequestCard(props: RequestCardProps) {
         const question = questionList[idx];
         if (question === undefined) continue;
         const current = draftFor(question.id);
-        const custom = current.custom.trim();
+        const isSecret = question.isSecret === true;
+        // Preserve leading/trailing whitespace verbatim for secret answers.
+        const custom = isSecret ? current.custom : current.custom.trim();
         let answer: string | string[] | null = null;
-        if (question.allowCustomAnswer !== false && custom !== "") {
+        if (allowsCustomInput(question) && custom !== "") {
           answer = custom;
         } else if (question.multiSelect) {
           answer = current.selected.length > 0 ? current.selected : null;
@@ -1901,11 +1948,26 @@ function RequestCard(props: RequestCardProps) {
         }
         answers[question.id] = answer;
       }
+      const secretIds = questionList
+        .filter((q) => q.isSecret === true)
+        .map((q) => q.id);
+      if (secretIds.length > 0) {
+        containsSecret = true;
+        updateQuestionDraftState(props.tracker, targetKey, (state) => {
+          const nextAnswers = { ...state.answers };
+          for (const id of secretIds) {
+            delete nextAnswers[id];
+          }
+          return { ...state, answers: nextAnswers };
+        });
+        revealedSecretQuestions.set({});
+      }
     }
     await dispatchAttempt({
       kind: "answers",
       answers,
-      payloadKey: answersPayloadKey(answers),
+      payloadKey: containsSecret ? null : answersPayloadKey(answers),
+      containsSecret,
     });
   };
 
@@ -2291,34 +2353,59 @@ function RequestCard(props: RequestCardProps) {
                         </View>
                       </If>
 
-                      <If when={question().allowCustomAnswer !== false}>
-                        <BaseInput
-                          ref={(el) => {
-                            rowCustomRef = el;
-                            if (activeRenderedQuestionId === rowQuestionId) {
-                              activeCustomInputRef = el;
+                      <If when={allowsCustomInput(question())}>
+                        <View class="flex-row items-center gap-1">
+                          <BaseInput
+                            ref={(el) => {
+                              rowCustomRef = el;
+                              if (activeRenderedQuestionId === rowQuestionId) {
+                                activeCustomInputRef = el;
+                              }
+                            }}
+                            masked={question().isSecret === true && !isSecretQuestionRevealed(question().id)}
+                            value={draftFor(question().id).custom}
+                            autoCapitalize={question().isSecret === true ? "none" : undefined}
+                            autoCorrect={question().isSecret === true ? false : undefined}
+                            autoComplete={question().isSecret === true ? "off" : undefined}
+                            onFocus={() => customInputFocused.set(true)}
+                            onBlur={() => {
+                              if (activeRenderedQuestionId === rowQuestionId) {
+                                customInputFocused.set(false);
+                              }
+                            }}
+                            onChange={({ value }) => updateCustom(question().id, value)}
+                            onSubmit={() => {
+                              if (!isLastStep() && hasAnswerFor(question())) {
+                                setQuestionStep(safeStep() + 1, true);
+                              } else if (isLastStep()) {
+                                void submitAnswers();
+                              }
+                            }}
+                            placeholder={
+                              question().isSecret === true
+                                ? "Enter secret answer…"
+                                : "Or type a custom answer…"
                             }
-                          }}
-                          value={draftFor(question().id).custom}
-                          onFocus={() => customInputFocused.set(true)}
-                          onBlur={() => {
-                            if (activeRenderedQuestionId === rowQuestionId) {
-                              customInputFocused.set(false);
-                            }
-                          }}
-                          onChange={({ value }) => updateCustom(question().id, value)}
-                          onSubmit={() => {
-                            if (!isLastStep() && hasAnswerFor(question())) {
-                              setQuestionStep(safeStep() + 1, true);
-                            } else if (isLastStep()) {
-                              void submitAnswers();
-                            }
-                          }}
-                          placeholder="Or type a custom answer…"
-                          disabled={actionsDisabled()}
-                          testID={`answer-custom-${targetRequestId}-${question().id}`}
-                          class={SHADCN_INPUT_CLASS}
-                        />
+                            disabled={actionsDisabled()}
+                            testID={`answer-custom-${targetRequestId}-${question().id}`}
+                            class={`${SHADCN_INPUT_CLASS} flex-1`}
+                          />
+                          <If when={question().isSecret === true}>
+                            <Button
+                              variant="ghost"
+                              size="icon-xs"
+                              icon={isSecretQuestionRevealed(question().id) ? "eye-off" : "eye"}
+                              disabled={actionsDisabled()}
+                              testID={`answer-secret-toggle-${targetRequestId}-${question().id}`}
+                              accessibilityLabel={
+                                isSecretQuestionRevealed(question().id)
+                                  ? "Hide secret answer"
+                                  : "Show secret answer"
+                              }
+                              onPress={() => toggleSecretQuestionReveal(question().id)}
+                            />
+                          </If>
+                        </View>
                       </If>
                     </Scroll>
                   </If>

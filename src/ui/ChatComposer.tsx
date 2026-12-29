@@ -220,8 +220,10 @@ import {
   type ContextChipSpec,
 } from "./composerRichEditor";
 import { PastedSecretChips } from "./PastedSecretChips";
+import { findPasteRedirectSecretRequest } from "./secretRequest";
 import {
   detectPastedSecrets,
+  hasAnySecretRemaining,
   redactSecretOccurrences,
   type DetectedPastedSecret,
 } from "./pastedSecretDetection";
@@ -575,10 +577,10 @@ export function ChatComposer(props: ChatComposerProps) {
   const handleRedactSecrets = (
     targets: readonly DetectedPastedSecret[],
     replacementFor: (secret: DetectedPastedSecret) => string,
-  ) => {
+  ): boolean => {
     const current = draft();
     const next = redactSecretOccurrences(current, targets, replacementFor);
-    if (next === current) return;
+    if (next === current) return false;
     draft.set(next);
     activeRowSetDraft?.(next);
     const envId = props.registry.activeEnvironmentId();
@@ -588,6 +590,7 @@ export function ChatComposer(props: ChatComposerProps) {
         error.set(describeError(persistError));
       });
     }
+    return !hasAnySecretRemaining(next, targets);
   };
   const targetThreadId = computed<ThreadId | null>(() =>
     props.threadId !== undefined ? props.threadId : props.registry.activeThreadId(),
@@ -5368,6 +5371,7 @@ export function ChatComposer(props: ChatComposerProps) {
               registry={props.registry}
               environmentId={props.registry.activeEnvironmentId()}
               secrets={detectedSecrets()}
+              pendingSecretRequest={findPasteRedirectSecretRequest(detail()?.items ?? [])}
               onRedact={handleRedactSecrets}
             />
           </If>

@@ -1318,6 +1318,7 @@ async fn direct_ip_http_ws_mcp_and_revocation_end_to_end() {
                 options: Vec::new(),
                 allow_custom_answer: Some(true),
                 multi_select: false,
+                is_secret: None,
             }],
             created_at: cgear_contracts::IsoDateTime::now(),
         })

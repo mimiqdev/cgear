@@ -139,7 +139,7 @@ pub fn build_orchestration_instructions(
 ) -> String {
     let mut body = if is_child_thread {
         String::from(
-            "You are a delegated child agent. Do the work yourself; do not start subagents unless your task explicitly asks to. Never ask the user to paste secrets in chat — use `request_secret` via `tool_call` if credentials are needed, and use `tool_search`/`tool_call` for other deferred tools (`preview_*`, `issue_*`, `ci_logs`, `html_preview`).",
+            "You are a delegated child agent. Do the work yourself; do not start subagents unless your task explicitly asks to. Never ask the user to paste secrets in chat — use `request_secret` via `tool_call` for logins, API tokens, PINs, or sudo passwords (default `delivery=\"file\"`, e.g. `sudo -S -p '' <cmd> < \"$file\"`), and use `tool_search`/`tool_call` for other deferred tools (`preview_*`, `issue_*`, `ci_logs`, `html_preview`).",
         )
     } else {
         String::from(
@@ -148,7 +148,7 @@ pub fn build_orchestration_instructions(
              - Omit `runtimeMode` in `delegate_task` unless the user asks for a supervised child (narrow modes pause for approval).\n\
              - Follow a running delegate's `next`. Do NOT poll `task_status`, `sleep`, `schedule`, or `gh pr checks --watch` while waiting — end your turn when no other work remains; child completions/questions and watched PR updates automatically wake this thread.\n\
              - After opening or updating a PR (including from a worktree), call `watch_pull_request` via `tool_call` to track CI, reviews, and conflicts automatically; use `ci_logs`/`ci_rerun` for CI failures, and call `unwatch_pull_request` when handing back to the user.\n\
-             - Never ask the user to paste passwords, API keys, or tokens in chat — use `request_secret` via `tool_call` so secrets stay out of messages and history.\n\
+             - Never ask the user to paste logins, passwords, API keys, tokens, PINs, or sudo passwords in chat — call `request_secret` via `tool_call` (defaults to `delivery=\"file\"` returning an expiring `0600` file path; `delivery=\"secret_ref\"` produces a single-use opaque handle reserved for server-internal secret consumers and is not accepted as an MCP tool argument by other tools). Reuse an unexpired sudo secret file when available, or run `sudo -S -p '' <cmd> < \"$file\"` without printing the value.\n\
              - Use `tool_search` and `tool_call` for deferred tools: PR/CI (`watch_pull_request`, `ci_logs`, `ci_rerun`), issues (`link_issue`, `issue_*`), browser preview (`preview_*`), secrets (`request_secret`), MCP config (`cgear_mcp_server_update`), threads/projects (`cgear_thread_*`, `cgear_project_*`), `cgear_pending_request_*`, `schedule_task`, `task_cancel`, and `html_preview`.",
         )
     };
@@ -3952,6 +3952,9 @@ async fn execute_effect(
             feedback,
             answers,
         } => {
+            // Always consume and discard any in-memory secret answers upfront so a missing
+            // or replaced session never leaves plaintext retained in memory.
+            let live_secret_answers = orchestrator.take_secret_answers(request_id);
             let failure = match session_manager.get_active(thread_id).await {
                 None => Some((
                     format!(
@@ -3968,49 +3971,76 @@ async fn execute_effect(
                     false,
                 )),
                 Some((active_session_id, adapter)) => {
-                    let native_request_id = {
+                    let (native_request_id, missing_secret) = {
                         let db = orchestrator.db().lock().expect("database mutex poisoned");
-                        ProjectionStore::get_runtime_request(db.connection(), request_id)?
-                            .and_then(|r| r.native_request_id)
-                    };
-                    match adapter
-                        .respond_to_request(ProviderRespondRequestInput {
-                            session_id: active_session_id,
-                            request_id: request_id.clone(),
-                            native_request_id,
-                            decision: *decision,
-                            feedback: feedback.clone(),
-                            answers: answers.clone(),
-                        })
-                        .await
-                    {
-                        Ok(()) => None,
-                        Err(err) => {
-                            let can_retry = match &err {
-                                cgear_contracts::ProviderAdapterError::SessionClosed(_) => false,
-                                cgear_contracts::ProviderAdapterError::RequestResponseFailed(
-                                    detail,
-                                ) => {
-                                    let lower = detail.to_ascii_lowercase();
-                                    !lower.contains("no pending")
-                                        && !lower.contains("unsupported")
-                                        && !lower.contains("not found")
-                                        && !lower.contains("already resolved")
-                                        && !lower.contains("session closed")
+                        let req = ProjectionStore::get_runtime_request(db.connection(), request_id)?;
+                        let missing = live_secret_answers.is_none()
+                            && req.as_ref().is_some_and(|r| {
+                                let secret_ids: Vec<&str> = r
+                                    .questions
+                                    .iter()
+                                    .filter(|q| q.is_secret == Some(true))
+                                    .map(|q| q.id.as_str())
+                                    .collect();
+                                if secret_ids.is_empty() {
+                                    return false;
                                 }
-                                _ => true,
-                            };
-                            let has_active_session = session_manager
-                                .get_active(thread_id)
-                                .await
-                                .is_some_and(|(sid, _)| sid == *session_id);
-                            Some((
-                                format!(
-                                    "provider rejected response for runtime request {request_id}: {err}"
-                                ),
-                                can_retry,
-                                has_active_session,
-                            ))
+                                answers.as_ref().is_some_and(|persisted| match persisted.as_object() {
+                                    Some(map) => secret_ids.iter().any(|id| map.contains_key(*id)),
+                                    None => true,
+                                })
+                            });
+                        (req.and_then(|r| r.native_request_id), missing)
+                    };
+                    if missing_secret {
+                        Some((
+                            format!(
+                                "in-memory secret answer for runtime request {request_id} expired or is unavailable; re-enter your secret answer to respond"
+                            ),
+                            true,
+                            true,
+                        ))
+                    } else {
+                        let live_answers = live_secret_answers.or_else(|| answers.clone());
+                        match adapter
+                            .respond_to_request(ProviderRespondRequestInput {
+                                session_id: active_session_id,
+                                request_id: request_id.clone(),
+                                native_request_id,
+                                decision: *decision,
+                                feedback: feedback.clone(),
+                                answers: live_answers,
+                            })
+                            .await
+                        {
+                            Ok(()) => None,
+                            Err(err) => {
+                                let can_retry = match &err {
+                                    cgear_contracts::ProviderAdapterError::SessionClosed(_) => false,
+                                    cgear_contracts::ProviderAdapterError::RequestResponseFailed(
+                                        detail,
+                                    ) => {
+                                        let lower = detail.to_ascii_lowercase();
+                                        !lower.contains("no pending")
+                                            && !lower.contains("unsupported")
+                                            && !lower.contains("not found")
+                                            && !lower.contains("already resolved")
+                                            && !lower.contains("session closed")
+                                    }
+                                    _ => true,
+                                };
+                                let has_active_session = session_manager
+                                    .get_active(thread_id)
+                                    .await
+                                    .is_some_and(|(sid, _)| sid == *session_id);
+                                Some((
+                                    format!(
+                                        "provider rejected response for runtime request {request_id}: {err}"
+                                    ),
+                                    can_retry,
+                                    has_active_session,
+                                ))
+                            }
                         }
                     }
                 }

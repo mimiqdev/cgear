@@ -22,6 +22,7 @@ pub mod provider_config;
 pub mod resource_telemetry;
 pub mod saved_secrets;
 pub mod scheduler;
+pub mod secret_exec;
 pub mod secret_requests;
 mod settle_scripts;
 mod worktree_setup;
@@ -62,6 +63,10 @@ pub use resource_telemetry::{
     parse_proc_stat_cpu, sample_disk_metrics,
 };
 pub use scheduler::TaskScheduler;
+pub use secret_exec::{
+    EphemeralAskpass, SecretCommandOutput, SecretExecError, SecretInjectionMode, SecretSource,
+    run_command_with_secret,
+};
 pub use secret_requests::SecretRequestManager;
 pub use storage_cleanup::{
     StorageCleanupOptions, StorageCleanupWorker, inspect_storage, inspect_storage_with_options,

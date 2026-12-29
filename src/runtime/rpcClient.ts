@@ -106,6 +106,8 @@ import type {
   RunId,
   RuntimeMode,
   DeleteSavedSecretResponse,
+  EphemeralSecretFileRequest,
+  EphemeralSecretFileResponse,
   SaveSecretRequest,
   SavedSecretSummary,
   SavedSecretsListResponse,
@@ -1970,6 +1972,18 @@ export async function respondSecretRequest(
     postJsonInit(token, request),
   );
   return expectRecord<SecretRequestRespondResponse>(payload, "secret request respond");
+}
+
+export async function storeEphemeralSecretFile(
+  baseUrl: string,
+  token: string,
+  request: EphemeralSecretFileRequest,
+): Promise<EphemeralSecretFileResponse> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, "/api/secrets/ephemeral-file"),
+    postJsonInit(token, request),
+  );
+  return expectRecord<EphemeralSecretFileResponse>(payload, "ephemeral secret file");
 }
 
 export async function listSavedSecrets(
