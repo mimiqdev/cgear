@@ -808,6 +808,14 @@ const TOOL_SPECS: &[ToolSpec] = &[
         search_aliases: &["topic", "thread", "read", "item", "history", "rollover"],
     },
     ToolSpec {
+        name: "cgear_topic_ask",
+        exposure: ToolExposure::Deferred,
+        requires_mcp_instance: true,
+        is_meta: false,
+        hidden_from_subagents: true,
+        search_aliases: &["topic", "ask", "cross-topic", "question", "lead", "summary"],
+    },
+    ToolSpec {
         name: "cgear_task_context_get",
         exposure: ToolExposure::Deferred,
         requires_mcp_instance: true,
@@ -891,6 +899,20 @@ const RESULT_RECOVERY_ALLOWED_TOOLS: &[&str] = &[
     "cgear_topic_memory_list",
     "cgear_topic_memory_get",
     "cgear_topic_thread_read",
+    "cgear_topic_ask",
+];
+
+/// Default-deny allowlist for a target Lead run answering an incoming cross-Topic ask:
+/// read-only access to its own Topic Brief, Memory, and history. No delegation, no
+/// Memory mutations, and no nested cross-Topic asks.
+const TOPIC_ASK_ALLOWED_TOOLS: &[&str] = &[
+    "orchestrator_capabilities",
+    "tool_search",
+    "tool_call",
+    "cgear_topic_get",
+    "cgear_topic_memory_list",
+    "cgear_topic_memory_get",
+    "cgear_topic_thread_read",
 ];
 
 /// Default-deny minimal MCP allowlist for `contextPolicy: "blind"` sessions.
@@ -927,6 +949,7 @@ const TOPIC_READ_TOOL_NAMES: &[&str] = &[
 const TOPIC_WRITE_TOOL_NAMES: &[&str] = &[
     "cgear_topic_memory_upsert",
     "cgear_topic_memory_supersede",
+    "cgear_topic_ask",
 ];
 
 /// Read-only repository, PR, and Issue tools exposed eagerly to Topic Lead sessions.
@@ -958,6 +981,7 @@ const TOPIC_LEAD_ALLOWED_TOOLS: &[&str] = &[
     "cgear_topic_memory_upsert",
     "cgear_topic_memory_supersede",
     "cgear_topic_thread_read",
+    "cgear_topic_ask",
     "cgear_git_status",
     "cgear_git_diff",
     "cgear_git_log",
@@ -1013,6 +1037,7 @@ struct ResolvedToolAccess {
     is_subagent: bool,
     role: ThreadToolRole,
     result_recovery: bool,
+    topic_ask: bool,
 }
 
 impl ResolvedToolAccess {
@@ -1084,6 +1109,12 @@ impl ResolvedToolAccess {
         if self.result_recovery && !RESULT_RECOVERY_ALLOWED_TOOLS.contains(&spec.name) {
             return Some(format!(
                 "Tool `{}` is blocked while re-summarizing: report the persisted results without starting or messaging Workers.",
+                spec.name
+            ));
+        }
+        if self.topic_ask && !TOPIC_ASK_ALLOWED_TOOLS.contains(&spec.name) {
+            return Some(format!(
+                "Tool `{}` is blocked while answering a cross-Topic ask: only read-only access to this Topic is allowed.",
                 spec.name
             ));
         }
@@ -1207,6 +1238,7 @@ pub const DEFERRED_TOOL_NAMES: &[&str] = &[
     "cgear_topic_memory_upsert",
     "cgear_topic_memory_supersede",
     "cgear_topic_thread_read",
+    "cgear_topic_ask",
     "cgear_task_context_get",
     "cgear_git_status",
     "cgear_git_diff",
@@ -1305,6 +1337,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "cgear_topic_memory_upsert",
     "cgear_topic_memory_supersede",
     "cgear_topic_thread_read",
+    "cgear_topic_ask",
     "cgear_task_context_get",
     "cgear_git_status",
     "cgear_git_diff",
@@ -1624,7 +1657,7 @@ impl OrchestratorMcpService {
     }
 
     fn resolve_tool_access(&self) -> Result<ResolvedToolAccess, McpToolError> {
-        let (instance_id, is_subagent, role, result_recovery) = {
+        let (instance_id, is_subagent, role, result_recovery, topic_ask) = {
             let db = self
                 .orchestrator
                 .db()
@@ -1687,7 +1720,13 @@ impl OrchestratorMcpService {
                 &self.scope.parent_run_id,
             )
             .map_err(|e| McpToolError::internal(e.to_string()))?;
-            (instance_id, is_subagent, role, result_recovery)
+            let topic_ask = cgear_core::is_topic_ask_run(
+                conn,
+                &self.scope.parent_thread_id,
+                &self.scope.parent_run_id,
+            )
+            .map_err(|e| McpToolError::internal(e.to_string()))?;
+            (instance_id, is_subagent, role, result_recovery, topic_ask)
         };
         let instance_status = match instance_id
             .as_ref()
@@ -1706,6 +1745,7 @@ impl OrchestratorMcpService {
             is_subagent,
             role,
             result_recovery,
+            topic_ask,
         })
     }
 
@@ -1813,6 +1853,7 @@ impl OrchestratorMcpService {
             "cgear_topic_memory_upsert" => self.cgear_topic_memory_upsert(args, access).await,
             "cgear_topic_memory_supersede" => self.cgear_topic_memory_supersede(args, access).await,
             "cgear_topic_thread_read" => self.cgear_topic_thread_read(args, access),
+            "cgear_topic_ask" => Box::pin(self.cgear_topic_ask(args, access)).await,
             "cgear_task_context_get" => self.cgear_task_context_get(args),
             "cgear_git_status" => self.cgear_git_status(args).await,
             "cgear_git_diff" => self.cgear_git_diff(args).await,
@@ -5258,6 +5299,7 @@ fn sync_remote_attention_to_local(
                 created_at: req.created_at.clone(),
                 interrupted_summary: None,
                 pause_reason: None,
+                topic_ask: None,
             });
         }
         for item in &detail.items {
@@ -5285,6 +5327,7 @@ fn sync_remote_attention_to_local(
                     created_at: created_at.clone(),
                     interrupted_summary: None,
                     pause_reason: None,
+                    topic_ask: None,
                 });
             }
         }

@@ -202,6 +202,25 @@ pub(super) fn definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "cgear_topic_ask",
+            "description": "Ask another Topic's Lead in the same environment a read-only question and receive a bounded attributed summary back in this Topic's timeline. Requires prior user approval for the target Topic; never exposes raw target Memory, scratch directories, or transcripts; counts against this Topic's auto-turn budget.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "targetTopicId": {
+                        "type": "string",
+                        "description": "ID of the target Topic in the same environment."
+                    },
+                    "question": {
+                        "type": "string",
+                        "description": "Concise question for the target Topic's Lead (max 4000 UTF-8 bytes)."
+                    }
+                },
+                "required": ["targetTopicId", "question"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
             "name": "cgear_task_context_get",
             "description": "Read the delegation context C-Gear attached to this Worker's task: the user's messages behind it and the Topic constraints it must follow, at the revisions used. Without itemId, slug or brief it returns an index with byte sizes and any requirements that changed since (stale). With one of them it returns that text in full, paged by offset. Only reads this thread's own tasks.",
             "annotations": { "readOnlyHint": true },
@@ -581,6 +600,81 @@ impl OrchestratorMcpService {
                 .map_err(|e| McpToolError::internal(e.to_string()))?
         };
         Ok(json!({ "action": "superseded", "entry": updated }))
+    }
+
+    #[inline(never)]
+    pub(super) async fn cgear_topic_ask(
+        &self,
+        args: &Value,
+        access: &ResolvedToolAccess,
+    ) -> Result<Value, McpToolError> {
+        let source_topic_id = require_lead_topic_id(access)?;
+        let target_topic_id = args
+            .get("targetTopicId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| McpToolError::invalid("`targetTopicId` is required and must be non-empty"))?;
+        let question = args
+            .get("question")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| McpToolError::invalid("`question` is required and must be non-empty"))?;
+        let target_id = TopicId::new(target_topic_id);
+
+        match self
+            .orchestrator
+            .submit_topic_ask(
+                &source_topic_id,
+                &self.scope.parent_thread_id,
+                &self.scope.parent_run_id,
+                &target_id,
+                question,
+            )
+            .await
+            .map_err(|e| McpToolError::internal(e.to_string()))?
+        {
+            cgear_core::orchestrator::TopicAskSubmitOutcome::ApprovalRequired(ask) => {
+                Err(McpToolError::new(
+                    "approval_required",
+                    format!(
+                        "Cross-Topic ask `{}` to Topic `{}` ({}) requires explicit user approval. A pending approval request is now shown in Needs You.",
+                        ask.id, ask.target_topic_title, ask.target_topic_id
+                    ),
+                ))
+            }
+            cgear_core::orchestrator::TopicAskSubmitOutcome::Rejected { code, message } => {
+                Err(McpToolError::new(code, message))
+            }
+            cgear_core::orchestrator::TopicAskSubmitOutcome::Dispatched {
+                ask,
+                target_paused,
+            } => {
+                let message = if target_paused {
+                    format!(
+                        "Target Topic `{}` is paused; ask `{}` is queued and will run when the target Topic resumes. You will receive a bounded attributed summary when it completes.",
+                        ask.target_topic_title, ask.id
+                    )
+                } else {
+                    format!(
+                        "Ask `{}` sent to Topic `{}` ({}). You will receive a bounded attributed summary in this thread when its Lead responds.",
+                        ask.id, ask.target_topic_title, ask.target_topic_id
+                    )
+                };
+                // Never expose targetThreadId, scratchProjectId, or raw target data.
+                Ok(json!({
+                    "askId": ask.id,
+                    "status": if target_paused { "target_paused" } else { ask.status.as_str() },
+                    "sourceTopicId": ask.source_topic_id,
+                    "targetTopicId": ask.target_topic_id,
+                    "targetTopicTitle": ask.target_topic_title,
+                    "targetPaused": target_paused,
+                    "createdAt": ask.created_at,
+                    "message": message,
+                }))
+            }
+        }
     }
 }
 

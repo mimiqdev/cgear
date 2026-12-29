@@ -143,6 +143,12 @@ import type {
   ThreadShell,
   ThreadStreamMessage,
   ThreadTurnDiff,
+  TopicAskApprovalDecision,
+  TopicAskGrant,
+  TopicAskGrantId,
+  TopicAskGrantScope,
+  TopicAskId,
+  TopicAskRecord,
   TopicDetail,
   TopicId,
   TopicMemoryEntryId,
@@ -932,6 +938,93 @@ export async function listTopicMemoryHistoryHttp(
   );
   if (Array.isArray(payload)) return payload;
   return Array.isArray(payload?.history) ? payload.history : [];
+}
+
+export async function listTopicAsksHttp(
+  baseUrl: string,
+  token: string,
+  topicId: TopicId,
+  limit = 50,
+): Promise<TopicAskRecord[]> {
+  const payload = await requestJson<TopicAskRecord[]>(
+    joinUrl(baseUrl, `/api/topics/${encodeURIComponent(topicId)}/asks?limit=${limit}`),
+    {
+      method: "GET",
+      headers: authGetHeaders(token),
+    },
+  );
+  return Array.isArray(payload) ? payload : [];
+}
+
+export async function respondTopicAskApprovalHttp(
+  baseUrl: string,
+  token: string,
+  topicId: TopicId,
+  askId: TopicAskId,
+  decision: TopicAskApprovalDecision,
+): Promise<TopicAskRecord> {
+  return requestJson<TopicAskRecord>(
+    joinUrl(
+      baseUrl,
+      `/api/topics/${encodeURIComponent(topicId)}/asks/${encodeURIComponent(askId)}/respond`,
+    ),
+    {
+      method: "POST",
+      headers: authJsonHeaders(token),
+      body: JSON.stringify({ decision }),
+    },
+  );
+}
+
+export async function listTopicAskGrantsHttp(
+  baseUrl: string,
+  token: string,
+  topicId: TopicId,
+): Promise<TopicAskGrant[]> {
+  const payload = await requestJson<TopicAskGrant[]>(
+    joinUrl(baseUrl, `/api/topics/${encodeURIComponent(topicId)}/ask-grants`),
+    {
+      method: "GET",
+      headers: authGetHeaders(token),
+    },
+  );
+  return Array.isArray(payload) ? payload : [];
+}
+
+export async function createTopicAskGrantHttp(
+  baseUrl: string,
+  token: string,
+  sourceTopicId: TopicId,
+  targetTopicId: TopicId,
+  scope: TopicAskGrantScope,
+): Promise<TopicAskGrant> {
+  return requestJson<TopicAskGrant>(
+    joinUrl(baseUrl, `/api/topics/${encodeURIComponent(sourceTopicId)}/ask-grants`),
+    {
+      method: "POST",
+      headers: authJsonHeaders(token),
+      body: JSON.stringify({ targetTopicId, scope }),
+    },
+  );
+}
+
+export async function revokeTopicAskGrantHttp(
+  baseUrl: string,
+  token: string,
+  sourceTopicId: TopicId,
+  grantId: TopicAskGrantId,
+): Promise<TopicAskGrant> {
+  return requestJson<TopicAskGrant>(
+    joinUrl(
+      baseUrl,
+      `/api/topics/${encodeURIComponent(sourceTopicId)}/ask-grants/${encodeURIComponent(grantId)}/revoke`,
+    ),
+    {
+      method: "POST",
+      headers: authJsonHeaders(token),
+      body: JSON.stringify({}),
+    },
+  );
 }
 
 export async function exchangePairingCode(

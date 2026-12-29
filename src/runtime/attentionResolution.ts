@@ -31,7 +31,8 @@ export function commandResolvesAttention(
         item.requestId === command.requestId &&
         item.requestKind !== "secret_request" &&
         item.requestKind !== "summary_interrupted" &&
-        item.requestKind !== "automation_paused"
+        item.requestKind !== "automation_paused" &&
+        item.requestKind !== "topic_ask_approval"
       );
     case "topicUpdate":
       return (

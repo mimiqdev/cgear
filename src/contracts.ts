@@ -20,6 +20,8 @@ export type SessionId = string;
 export type TopicId = string;
 export type TopicMemoryEntryId = string;
 export type TopicMemoryHistoryId = string;
+export type TopicAskId = string;
+export type TopicAskGrantId = string;
 export type TerminalId = string;
 export type PeerLinkId = string;
 export type HandoffId = string;
@@ -1441,6 +1443,61 @@ export interface TopicDetail {
   memoryEntries: TopicMemoryEntry[];
 }
 
+export type TopicAskGrantScope = "once" | "always";
+
+export interface TopicAskGrant {
+  id: TopicAskGrantId;
+  sourceTopicId: TopicId;
+  targetTopicId: TopicId;
+  scope: TopicAskGrantScope;
+  createdAt: IsoDateTime;
+  consumedAt?: IsoDateTime;
+  revokedAt?: IsoDateTime;
+}
+
+export type TopicAskStatus =
+  | "pending_approval"
+  | "queued"
+  | "running"
+  | "answered"
+  | "denied"
+  | "failed";
+
+export type TopicAskApprovalDecision = "allow_once" | "allow_always" | "deny";
+
+export interface TopicAskRecord {
+  id: TopicAskId;
+  sourceTopicId: TopicId;
+  sourceTopicTitle: string;
+  sourceThreadId: ThreadId;
+  sourceRunId: RunId;
+  targetTopicId: TopicId;
+  targetTopicTitle: string;
+  targetThreadId: ThreadId;
+  targetRunId?: RunId;
+  question: string;
+  status: TopicAskStatus;
+  answerSummary?: string;
+  answerTruncated: boolean;
+  answerTotalBytes?: number;
+  answerItemId?: TurnItemId;
+  error?: string;
+  grantId?: TopicAskGrantId;
+  createdAt: IsoDateTime;
+  updatedAt: IsoDateTime;
+  answeredAt?: IsoDateTime;
+}
+
+export interface TopicAskApprovalSummary {
+  askId: TopicAskId;
+  sourceTopicId: TopicId;
+  sourceTopicTitle: string;
+  targetTopicId: TopicId;
+  targetTopicTitle: string;
+  questionPreview: string;
+  targetPaused?: boolean;
+}
+
 export type TopicStarterSuggestionsSource = "generated" | "fallback";
 
 export interface TopicStarterSuggestionsResponse {
@@ -1629,7 +1686,9 @@ export interface RunRecord {
 export type DelegatedNotification =
   | { kind: "delegated_task"; title: string; taskIds: DelegatedTaskId[]; parentRunId: RunId; status: RunStatus }
   | { kind: "delegated_question"; title: string; taskId: DelegatedTaskId; requestId: RequestId; requestKind: RuntimeRequestKind }
-  | { kind: "result_recovery"; results: DelegatedResultRef[] };
+  | { kind: "result_recovery"; results: DelegatedResultRef[] }
+  | { kind: "topic_ask"; askId: TopicAskId; sourceTopicId: TopicId; sourceTopicTitle: string; askedAt: IsoDateTime }
+  | { kind: "topic_ask_answer"; askId: TopicAskId; targetTopicId: TopicId; targetTopicTitle: string; answeredAt: IsoDateTime; truncated: boolean; totalBytes?: number; answerItemId?: TurnItemId };
 
 /** Identity of one delegated result: the task and the child run that produced it. */
 export interface DelegatedResultRef {
@@ -2376,7 +2435,8 @@ export type AttentionRequestKind =
   | "user_input"
   | "secret_request"
   | "automation_paused"
-  | "summary_interrupted";
+  | "summary_interrupted"
+  | "topic_ask_approval";
 
 export interface PendingAttentionItem {
   threadId: ThreadId;
@@ -2391,6 +2451,8 @@ export interface PendingAttentionItem {
   interruptedSummary?: InterruptedSummary;
   /** Set only for `automation_paused`. */
   pauseReason?: AutomationPauseReason;
+  /** Set only for `topic_ask_approval`. */
+  topicAsk?: TopicAskApprovalSummary;
 }
 
 export interface InterruptedSummary {

@@ -7,6 +7,10 @@ import type {
   ProjectId,
   ProjectShell,
   RuntimeMode,
+  TopicAskGrant,
+  TopicAskGrantId,
+  TopicAskGrantScope,
+  TopicId,
   TopicLeadMode,
   TopicProjectBinding,
   TopicShell,
@@ -41,6 +45,12 @@ export interface TopicOverviewScopeSectionProps {
     workerRuntimeCeiling?: RuntimeMode;
     automationPaused?: boolean;
   }) => void;
+  askGrants?: Accessor<readonly TopicAskGrant[]>;
+  otherTopics?: Accessor<readonly TopicShell[]>;
+  grantTargetTopicId?: Accessor<string>;
+  onChangeGrantTargetTopicId?: (value: string) => void;
+  onCreateAskGrant?: (targetTopicId: TopicId, scope: TopicAskGrantScope) => void;
+  onRevokeAskGrant?: (grantId: TopicAskGrantId) => void;
 }
 
 export function TopicOverviewScopeSection(props: TopicOverviewScopeSectionProps) {
@@ -324,6 +334,118 @@ export function TopicOverviewScopeSection(props: TopicOverviewScopeSectionProps)
           </View>
         </View>
       </View>
+
+      {/* Cross-Topic Ask Permissions */}
+      <If when={props.askGrants !== undefined}>
+        <View
+          class="min-w-0 flex flex-col gap-2 border-t border-border/50 pt-5"
+          testID="topic-ask-grants-section"
+        >
+          <View class="flex-row items-center gap-2">
+            <Text class="text-xs font-medium text-foreground">Cross-Topic Ask Access</Text>
+            <Text class="font-mono text-[11px] tabular-nums text-muted-foreground/75">
+              {`${(props.askGrants?.() ?? []).filter((g) => !g.revokedAt && (g.scope === "always" || !g.consumedAt)).length}`}
+            </Text>
+          </View>
+          <Text class="text-[11px] leading-relaxed text-muted-foreground">
+            Control which other Topics in this environment this Lead is allowed to ask read-only questions. Revoking takes effect immediately.
+          </Text>
+
+          <If
+            when={
+              (props.askGrants?.() ?? []).filter(
+                (g) => !g.revokedAt && (g.scope === "always" || !g.consumedAt),
+              ).length === 0
+            }
+          >
+            <Text class="py-1 text-xs text-muted-foreground">
+              No active grants. First ask to another Topic will prompt for approval in Needs You.
+            </Text>
+          </If>
+
+          <View class="min-w-0 flex flex-col" testID="topic-ask-grants-list">
+            <Each
+              of={(props.askGrants?.() ?? []).filter(
+                (g) => !g.revokedAt && (g.scope === "always" || !g.consumedAt),
+              )}
+              key={(g) => g.id}
+            >
+              {(grant, idx) => {
+                const targetTitle = computed(
+                  () =>
+                    (props.otherTopics?.() ?? []).find((t) => t.id === grant().targetTopicId)
+                      ?.title ?? grant().targetTopicId,
+                );
+                return (
+                  <View class="min-w-0 flex-col">
+                    <If when={idx() > 0}>
+                      <View class="h-px bg-border/40" />
+                    </If>
+                    <View
+                      class="flex-row items-center justify-between gap-2 py-2"
+                      testID={`topic-ask-grant-row-${grant().targetTopicId}`}
+                    >
+                      <View class="min-w-0 flex-1 flex-row items-center gap-2">
+                        <Text class="truncate text-xs font-medium text-foreground">
+                          {targetTitle()}
+                        </Text>
+                        <View class="shrink-0 rounded bg-muted px-1.5 py-0.5">
+                          <Text class="text-[10px] font-medium leading-none text-muted-foreground">
+                            {grant().scope === "always" ? "Always" : "Once"}
+                          </Text>
+                        </View>
+                      </View>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        label="Revoke"
+                        disabled={props.scopeBusy()}
+                        class="h-6 px-2 text-[11px] text-muted-foreground hover:text-destructive"
+                        testID={`topic-ask-grant-revoke-${grant().id}`}
+                        onPress={() => props.onRevokeAskGrant?.(grant().id)}
+                      />
+                    </View>
+                  </View>
+                );
+              }}
+            </Each>
+          </View>
+
+          <If
+            when={
+              props.onCreateAskGrant !== undefined &&
+              (props.otherTopics?.() ?? []).filter((t) => t.status !== "archived").length > 0
+            }
+          >
+            <View class="flex-row flex-wrap items-center gap-2 pt-1">
+              <CompactSelect
+                size="sm"
+                class="w-56"
+                value={props.grantTargetTopicId?.() ?? ""}
+                onValueChange={({ value }) => props.onChangeGrantTargetTopicId?.(value ?? "")}
+                items={[
+                  { value: "", title: "Allow asking Topic..." },
+                  ...(props.otherTopics?.() ?? [])
+                    .filter((t) => t.status !== "archived")
+                    .map((t) => ({ value: t.id, title: t.title })),
+                ]}
+              />
+              <Button
+                size="xs"
+                variant="outline"
+                label="Allow Always"
+                disabled={props.scopeBusy() || !(props.grantTargetTopicId?.() ?? "")}
+                class="h-7 px-2.5 text-xs"
+                testID="topic-ask-grant-add-always"
+                onPress={() => {
+                  const target = props.grantTargetTopicId?.() ?? "";
+                  if (target) props.onCreateAskGrant?.(target, "always");
+                }}
+              />
+            </View>
+          </If>
+        </View>
+      </If>
     </View>
   );
 }

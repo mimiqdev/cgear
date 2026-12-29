@@ -495,6 +495,7 @@ impl ProjectionStore {
                     created_at: IsoDateTime::new(created_at),
                     interrupted_summary: None,
                     pause_reason: None,
+                    topic_ask: None,
                 });
             }
         }
@@ -544,6 +545,7 @@ impl ProjectionStore {
                     created_at: IsoDateTime::new(created_at),
                     interrupted_summary: None,
                     pause_reason: None,
+                    topic_ask: None,
                 });
             }
         }
@@ -567,6 +569,7 @@ impl ProjectionStore {
                 created_at: IsoDateTime::new(updated_at),
                 interrupted_summary: None,
                 pause_reason: reason,
+                topic_ask: None,
             });
         }
 
@@ -598,8 +601,12 @@ impl ProjectionStore {
                     recovery_run_id: result.recovery_run_id,
                 }),
                 pause_reason: None,
+                topic_ask: None,
             });
         }
+
+        // 4b. Pending cross-Topic ask approval requests.
+        items.extend(crate::topic_asks::list_pending_approval_attention(conn)?);
 
         // 5. Synced pending attention items from active cross-machine Peer remote delegations.
         // Do NOT filter by local Lead archived_at so active remote Workers keep their pending

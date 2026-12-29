@@ -120,6 +120,12 @@ import type {
   ThreadSearchResult,
   ThreadShell,
   ThreadTurnDiff,
+  TopicAskApprovalDecision,
+  TopicAskGrant,
+  TopicAskGrantId,
+  TopicAskGrantScope,
+  TopicAskId,
+  TopicAskRecord,
   TopicDetail,
   TopicId,
   TopicMemoryEntryId,
@@ -310,6 +316,11 @@ import {
   fetchTopicStarterSuggestionsHttp,
   getTopicDetailHttp,
   listTopicMemoryHistoryHttp,
+  listTopicAsksHttp,
+  respondTopicAskApprovalHttp,
+  listTopicAskGrantsHttp,
+  createTopicAskGrantHttp,
+  revokeTopicAskGrantHttp,
   type TopicMarkdownExportResponse,
   verifyAttachment as verifyAttachmentHttp,
   type AttachmentBytesResult,
@@ -4916,6 +4927,80 @@ export class ClientRegistry {
       connection.saved.token,
       topicId,
       entryId,
+    );
+  }
+
+  async listTopicAsks(
+    environmentId: EnvironmentId,
+    topicId: TopicId,
+    limit = 50,
+  ): Promise<TopicAskRecord[]> {
+    const connection = this.requireConnection(environmentId);
+    return listTopicAsksHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      topicId,
+      limit,
+    );
+  }
+
+  async respondTopicAskApproval(
+    environmentId: EnvironmentId,
+    topicId: TopicId,
+    askId: TopicAskId,
+    decision: TopicAskApprovalDecision,
+  ): Promise<TopicAskRecord> {
+    const connection = this.requireConnection(environmentId);
+    const result = await respondTopicAskApprovalHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      topicId,
+      askId,
+      decision,
+    );
+    await this.refreshShell(environmentId);
+    return result;
+  }
+
+  async listTopicAskGrants(
+    environmentId: EnvironmentId,
+    topicId: TopicId,
+  ): Promise<TopicAskGrant[]> {
+    const connection = this.requireConnection(environmentId);
+    return listTopicAskGrantsHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      topicId,
+    );
+  }
+
+  async createTopicAskGrant(
+    environmentId: EnvironmentId,
+    sourceTopicId: TopicId,
+    targetTopicId: TopicId,
+    scope: TopicAskGrantScope,
+  ): Promise<TopicAskGrant> {
+    const connection = this.requireConnection(environmentId);
+    return createTopicAskGrantHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      sourceTopicId,
+      targetTopicId,
+      scope,
+    );
+  }
+
+  async revokeTopicAskGrant(
+    environmentId: EnvironmentId,
+    sourceTopicId: TopicId,
+    grantId: TopicAskGrantId,
+  ): Promise<TopicAskGrant> {
+    const connection = this.requireConnection(environmentId);
+    return revokeTopicAskGrantHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      sourceTopicId,
+      grantId,
     );
   }
 

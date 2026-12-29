@@ -332,6 +332,7 @@ describe("needsYouLogic", () => {
     ]);
     expect(formatAttentionKindLabel("secret_request")).toBe("Secret");
     expect(formatAttentionKindLabel("summary_interrupted")).toBe("Summary interrupted");
+    expect(formatAttentionKindLabel("topic_ask_approval")).toBe("Cross-Topic ask");
   });
 
   test("re-summarize is offered per result, disabled while pending, and reports refusals", async () => {

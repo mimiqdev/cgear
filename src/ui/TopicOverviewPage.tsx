@@ -8,7 +8,11 @@ import type {
   ProjectId,
   RuntimeMode,
   ThreadId,
+  TopicAskGrant,
+  TopicAskGrantId,
+  TopicAskGrantScope,
   TopicDetail,
+  TopicId,
   TopicLeadMode,
   TopicMemoryEntry,
   TopicMemoryHistoryRecord,
@@ -83,6 +87,8 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
   const historyError = signal<string | null>(null);
 
   const linkProjectId = signal("");
+  const grantTargetTopicId = signal("");
+  const askGrants = signal<TopicAskGrant[]>([]);
   const scopeBusy = signal(false);
   const scopeError = signal<string | null>(null);
 
@@ -263,6 +269,18 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       if (!untracked(briefDirty)) {
         briefDraft.set(fetched.topic.briefMd);
         briefBaseRevision.set(fetched.topic.briefRevision);
+      }
+      try {
+        const grants = await props.registry.listTopicAskGrants(targetEnvId, targetTopicId);
+        if (
+          reqSeq === detailRequestSeq &&
+          props.environmentId === targetEnvId &&
+          props.topic.id === targetTopicId
+        ) {
+          askGrants.set(grants);
+        }
+      } catch {
+        // Non-fatal: keep existing grant list when offline or unavailable.
       }
     } catch (err) {
       if (
@@ -592,6 +610,56 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       });
       lastFetchedKey = "";
       await refreshDetail();
+    } catch (err) {
+      scopeError.set(describeError(err));
+    } finally {
+      scopeBusy.set(false);
+    }
+  };
+
+  const otherTopics = computed<TopicShell[]>(() =>
+    (store()?.topics() ?? []).filter((t) => t.id !== liveTopic().id),
+  );
+
+  const createAskGrant = async (targetTopicId: TopicId, scope: TopicAskGrantScope) => {
+    scopeBusy.set(true);
+    scopeError.set(null);
+    try {
+      await props.registry.createTopicAskGrant(
+        props.environmentId,
+        liveTopic().id,
+        targetTopicId,
+        scope,
+      );
+      grantTargetTopicId.set("");
+      const grants = await props.registry.listTopicAskGrants(
+        props.environmentId,
+        liveTopic().id,
+      );
+      askGrants.set(grants);
+      toast.success("Cross-Topic ask access granted");
+    } catch (err) {
+      scopeError.set(describeError(err));
+    } finally {
+      scopeBusy.set(false);
+    }
+  };
+
+  const revokeAskGrant = async (grantId: TopicAskGrantId) => {
+    scopeBusy.set(true);
+    scopeError.set(null);
+    try {
+      await props.registry.revokeTopicAskGrant(
+        props.environmentId,
+        liveTopic().id,
+        grantId,
+      );
+      const grants = await props.registry.listTopicAskGrants(
+        props.environmentId,
+        liveTopic().id,
+      );
+      askGrants.set(grants);
+      toast.success("Cross-Topic ask access revoked");
     } catch (err) {
       scopeError.set(describeError(err));
     } finally {
@@ -1043,6 +1111,12 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
             }
             onUnlinkProject={(projectId) => void unlinkProject(projectId)}
             onUpdateTopicSetting={(patch) => void updateTopicSetting(patch)}
+            askGrants={askGrants}
+            otherTopics={otherTopics}
+            grantTargetTopicId={grantTargetTopicId}
+            onChangeGrantTargetTopicId={(value) => grantTargetTopicId.set(value)}
+            onCreateAskGrant={(targetTopicId, scope) => void createAskGrant(targetTopicId, scope)}
+            onRevokeAskGrant={(grantId) => void revokeAskGrant(grantId)}
           />
         </View>
       </Scroll>

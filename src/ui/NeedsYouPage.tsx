@@ -1,7 +1,7 @@
 import { Scroll, Text, View, computed, signal } from "nsh";
 import { Alert, AlertDescription, Badge, Button } from "nsh-shadcn";
 
-import type { EnvironmentId, TopicId } from "../contracts";
+import type { EnvironmentId, TopicAskApprovalDecision, TopicId } from "../contracts";
 import type { ClientRegistry } from "../runtime/registry";
 import { CGearHexField } from "./CGearHexField";
 import { UiIcon } from "./icons";
@@ -40,6 +40,7 @@ export function NeedsYouPage(props: NeedsYouPageProps) {
   const resumingKey = signal<string | null>(null);
   const errorMessage = signal<string | null>(null);
   const resummarizingKey = signal<string | null>(null);
+  const answeringAskKey = signal<string | null>(null);
 
   const allItems = computed<ScopedAttentionItem[]>(() => props.registry.getAllPendingAttention());
   const visibleItems = computed<ScopedAttentionItem[]>(() =>
@@ -84,6 +85,28 @@ export function NeedsYouPage(props: NeedsYouPageProps) {
     );
     errorMessage.set(error);
     resummarizingKey.set(null);
+  }
+
+  async function handleTopicAskDecision(
+    entry: ScopedAttentionItem,
+    decision: TopicAskApprovalDecision,
+  ): Promise<void> {
+    const ask = entry.item.topicAsk;
+    if (!ask || answeringAskKey() !== null) return;
+    answeringAskKey.set(entry.key);
+    errorMessage.set(null);
+    try {
+      await props.registry.respondTopicAskApproval(
+        entry.environmentId,
+        ask.sourceTopicId,
+        ask.askId,
+        decision,
+      );
+    } catch (err) {
+      errorMessage.set(err instanceof Error ? err.message : String(err));
+    } finally {
+      answeringAskKey.set(null);
+    }
   }
 
   return (
@@ -243,6 +266,40 @@ export function NeedsYouPage(props: NeedsYouPageProps) {
                     testID={`needs-you-resummarize-${entry().item.requestId}`}
                     onPress={() => void handleResummarize(entry())}
                   />
+                </If>
+                <If
+                  when={
+                    entry().item.requestKind === "topic_ask_approval" &&
+                    entry().item.topicAsk !== undefined &&
+                    !entry().stale
+                  }
+                >
+                  <View class="shrink-0 flex-row items-center gap-1">
+                    <Button
+                      variant="default"
+                      size="xs"
+                      label="Allow once"
+                      disabled={answeringAskKey() === entry().key}
+                      testID={`needs-you-ask-allow-once-${entry().item.requestId}`}
+                      onPress={() => void handleTopicAskDecision(entry(), "allow_once")}
+                    />
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      label="Always allow"
+                      disabled={answeringAskKey() === entry().key}
+                      testID={`needs-you-ask-allow-always-${entry().item.requestId}`}
+                      onPress={() => void handleTopicAskDecision(entry(), "allow_always")}
+                    />
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      label="Deny"
+                      disabled={answeringAskKey() === entry().key}
+                      testID={`needs-you-ask-deny-${entry().item.requestId}`}
+                      onPress={() => void handleTopicAskDecision(entry(), "deny")}
+                    />
+                  </View>
                 </If>
               </View>
             )}

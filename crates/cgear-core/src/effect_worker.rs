@@ -2485,7 +2485,8 @@ async fn continue_interrupted_threads_on_startup(orchestrator: &Orchestrator) ->
                 continue;
             }
             if let Some(ref run_id) = state.interrupted_run_id
-                && crate::result_reports::is_result_recovery_run(conn, &state.thread_id, run_id)?
+                && (crate::result_reports::is_result_recovery_run(conn, &state.thread_id, run_id)?
+                    || crate::topic_asks::is_topic_ask_run(conn, &state.thread_id, run_id)?)
             {
                 continue;
             }
@@ -4420,6 +4421,7 @@ pub(crate) fn is_usage_limit_retry_eligible(
         || failed_run.status != RunStatus::Failed
         || thread.provider_instance_id != failed_run.provider_instance_id
         || crate::result_reports::is_result_recovery_run(conn, thread_id, failed_run_id)?
+        || crate::topic_asks::is_topic_ask_run(conn, thread_id, failed_run_id)?
     {
         return Ok(false);
     }

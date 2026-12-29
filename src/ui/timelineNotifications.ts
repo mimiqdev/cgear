@@ -67,7 +67,24 @@ export function deriveDelegationNotification(
       label: status.charAt(0).toUpperCase() + status.slice(1),
       tone: status === "failed" ? "danger" : status === "completed" ? "success" : "neutral",
     };
+  } else if (source?.kind === "topic_ask") {
+    badge = { label: `Ask · ${source.sourceTopicTitle}`, tone: "warning" };
+  } else if (source?.kind === "topic_ask_answer") {
+    badge = {
+      label: source.truncated
+        ? `Answer · ${source.targetTopicTitle} (truncated)`
+        : `Answer · ${source.targetTopicTitle}`,
+      tone: "success",
+    };
   }
+  const preview =
+    source?.kind === "topic_ask"
+      ? `Cross-Topic ask from ${source.sourceTopicTitle}`
+      : source?.kind === "topic_ask_answer"
+        ? `Cross-Topic answer from ${source.targetTopicTitle}`
+        : source
+          ? (source.title.replace(/\s+/g, " ").trim() || "Subagent update")
+          : delegationNotificationPreview(item.text);
   return {
     ...(badge ? { badge } : {}),
     ...(source?.kind === "delegated_task" && source.status === "completed" && source.taskIds.length > 0
@@ -79,8 +96,7 @@ export function deriveDelegationNotification(
       ? null : item.senderThreadId ?? null,
     createdAt: item.createdAt,
     text: item.text,
-    preview: source ? (source.title.replace(/\s+/g, " ").trim() || "Subagent update")
-      : delegationNotificationPreview(item.text),
+    preview,
     attachments: item.attachments ?? [],
   };
 }

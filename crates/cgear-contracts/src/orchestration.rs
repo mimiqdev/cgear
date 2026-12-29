@@ -3,7 +3,8 @@ use serde_json::Value;
 
 use crate::ids::{
     CommandId, DelegatedTaskId, IsoDateTime, ProjectId, ProviderInstanceId, RequestId, RunId,
-    SessionId, ThreadId, TopicId, TopicMemoryEntryId, TopicMemoryHistoryId, TurnItemId,
+    SessionId, ThreadId, TopicAskGrantId, TopicAskId, TopicId, TopicMemoryEntryId,
+    TopicMemoryHistoryId, TurnItemId,
 };
 
 use crate::peer::{LinkOrigin, ThreadHandoffRecord};
@@ -925,6 +926,114 @@ pub struct TopicDetail {
     pub memory_entries: Vec<TopicMemoryEntry>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TopicAskGrantScope {
+    Once,
+    Always,
+}
+
+impl TopicAskGrantScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Once => "once",
+            Self::Always => "always",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicAskGrant {
+    pub id: TopicAskGrantId,
+    pub source_topic_id: TopicId,
+    pub target_topic_id: TopicId,
+    pub scope: TopicAskGrantScope,
+    pub created_at: IsoDateTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumed_at: Option<IsoDateTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<IsoDateTime>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TopicAskStatus {
+    PendingApproval,
+    Queued,
+    Running,
+    Answered,
+    Denied,
+    Failed,
+}
+
+impl TopicAskStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PendingApproval => "pending_approval",
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Answered => "answered",
+            Self::Denied => "denied",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TopicAskApprovalDecision {
+    AllowOnce,
+    AllowAlways,
+    Deny,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicAskRecord {
+    pub id: TopicAskId,
+    pub source_topic_id: TopicId,
+    pub source_topic_title: String,
+    pub source_thread_id: ThreadId,
+    pub source_run_id: RunId,
+    pub target_topic_id: TopicId,
+    pub target_topic_title: String,
+    pub target_thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_run_id: Option<RunId>,
+    pub question: String,
+    pub status: TopicAskStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_summary: Option<String>,
+    #[serde(default)]
+    pub answer_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_total_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_item_id: Option<TurnItemId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<TopicAskGrantId>,
+    pub created_at: IsoDateTime,
+    pub updated_at: IsoDateTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_at: Option<IsoDateTime>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicAskApprovalSummary {
+    pub ask_id: TopicAskId,
+    pub source_topic_id: TopicId,
+    pub source_topic_title: String,
+    pub target_topic_id: TopicId,
+    pub target_topic_title: String,
+    pub question_preview: String,
+    #[serde(default)]
+    pub target_paused: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TopicStarterSuggestionsSource {
@@ -1131,6 +1240,25 @@ pub enum DelegatedNotification {
     },
     /// A human-requested re-summarize turn built from persisted Worker results.
     ResultRecovery { results: Vec<DelegatedResultRef> },
+    /// A read-only question received from another Topic's Lead within the same environment.
+    TopicAsk {
+        ask_id: TopicAskId,
+        source_topic_id: TopicId,
+        source_topic_title: String,
+        asked_at: IsoDateTime,
+    },
+    /// A bounded summary answer returned to the asking Topic's Lead.
+    TopicAskAnswer {
+        ask_id: TopicAskId,
+        target_topic_id: TopicId,
+        target_topic_title: String,
+        answered_at: IsoDateTime,
+        truncated: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_bytes: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer_item_id: Option<TurnItemId>,
+    },
 }
 
 /// Identity of one delegated result: the task and the child run that produced it.
@@ -2261,6 +2389,7 @@ pub enum AttentionRequestKind {
     SecretRequest,
     AutomationPaused,
     SummaryInterrupted,
+    TopicAskApproval,
 }
 
 /// Server-projected summary of an actionable item requiring human attention.
@@ -2286,6 +2415,9 @@ pub struct PendingAttentionItem {
     /// Set only for `AutomationPaused`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_reason: Option<AutomationPauseReason>,
+    /// Set only for `TopicAskApproval`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_ask: Option<TopicAskApprovalSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

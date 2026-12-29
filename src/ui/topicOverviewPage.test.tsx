@@ -60,6 +60,13 @@ describe("TopicOverviewPage layout and interactions", () => {
       expect(scopeTexts.some((t) => t.includes("Topic Revision:"))).toBe(false);
       expect(scopeTexts.some((t) => t.includes("Lead Session Epoch:"))).toBe(false);
 
+      // Cross-Topic ask grants render and revoke cleanly.
+      await app.waitFor("id:topic-ask-grants-section");
+      await app.waitFor("id:topic-ask-grant-row-topic-other");
+      await app.press("id:topic-ask-grant-revoke-tqag_fixture_1");
+      await app.waitUntil(() => app.texts("id:overview-page-events")[0]?.includes("grant:revoke:tqag_fixture_1"));
+      await app.waitUntil(() => !app.shows("id:topic-ask-grant-row-topic-other"));
+
       // Paused Topic with an automation_paused attention item displays Paused (not Waiting).
       await app.press("id:fixture-toggle-paused-attention");
       await app.waitUntil(() => app.texts("id:topic-overview-status").join(" ").includes("Paused"));

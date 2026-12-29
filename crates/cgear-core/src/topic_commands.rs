@@ -617,6 +617,14 @@ pub(crate) fn build_topic_command(
                         ));
                     }
                 }
+                // Dispatch any cross-Topic asks queued while this Topic was paused.
+                crate::topic_asks::enqueue_queued_asks_for_target_tx(
+                    tx,
+                    &topic,
+                    &now,
+                    &mut events,
+                    &mut effects,
+                )?;
             }
             Ok(CommandDecision::Commit(CommandCommit {
                 command_id,
