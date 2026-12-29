@@ -888,7 +888,9 @@ fn forbidden(code: &str, message: impl Into<String>) -> ApiError {
 /// Linked-host side: mints a one-time client pairing code for the person who asked the
 /// linking host. Only a full-access peer link may ask, and only while this host's
 /// `allowPeerClientPairing` policy is on. The grant never exceeds the scopes and mode the
-/// linking host reports for that person, nor this host's own ceiling.
+/// linking host reports for that person, nor this host's own ceiling. When the person's
+/// client is a browser, the link vouches for its web origin, which this host then answers
+/// CORS for while the link stays active.
 pub(crate) async fn post_peer_client_pairing(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -940,10 +942,23 @@ pub(crate) async fn post_peer_client_pairing(
         .map(|label| label.trim().to_owned())
         .filter(|label| !label.is_empty())
         .or_else(|| Some(format!("Client via {}", session.device_label)));
+    let web_origin = match req.web_origin.as_deref() {
+        None => None,
+        Some(raw) => Some(
+            crate::cors::normalize_web_origin(raw)
+                .ok_or_else(|| ApiError::bad_request("`webOrigin` must be an http(s) origin."))?,
+        ),
+    };
     let invite = {
         let mut db = state.db();
-        create_invite(&mut db, label, scopes, max_runtime_mode, PEER_CLIENT_PAIRING_TTL_SECS)
-            .map_err(ApiError::from_auth)?
+        let invite =
+            create_invite(&mut db, label, scopes, max_runtime_mode, PEER_CLIENT_PAIRING_TTL_SECS)
+                .map_err(ApiError::from_auth)?;
+        if let Some(origin) = web_origin.as_deref() {
+            crate::cors::record_link_web_origin(&db, &session.session_id, origin)
+                .map_err(|err| ApiError::internal(err.to_string()))?;
+        }
+        invite
     };
     Ok(Json(PeerClientPairingGrant {
         environment_id,
@@ -1002,6 +1017,10 @@ pub(crate) async fn post_peer_link_client_pairing(
             session.max_runtime_mode,
         ),
         label: Some(format!("{} via {local_name}", session.device_label)),
+        // A browser can only send this request from this host's own page or from an origin
+        // this host already answers CORS for, so the linked host trusts no origin this host
+        // does not already trust.
+        web_origin: crate::cors::request_web_origin(&headers),
     };
     let base = record.peer_base_url.trim_end_matches('/').to_owned();
     let url = format!("{base}/api/peer/client-pairing");

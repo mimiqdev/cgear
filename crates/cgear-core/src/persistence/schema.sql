@@ -577,6 +577,18 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
 CREATE INDEX IF NOT EXISTS idx_auth_sessions_active
     ON auth_sessions(revoked_at, expires_at, issued_at);
 
+-- Web origins a peer link vouched for when it asked for a client pairing code. This host
+-- answers CORS for an origin only while a peer link session that vouched for it is active.
+CREATE TABLE IF NOT EXISTS peer_link_web_origins (
+    session_id TEXT NOT NULL REFERENCES auth_sessions(session_id) ON DELETE CASCADE,
+    origin TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, origin)
+);
+
+CREATE INDEX IF NOT EXISTS idx_peer_link_web_origins_origin
+    ON peer_link_web_origins(origin);
+
 CREATE TABLE IF NOT EXISTS checkpoints (
     id TEXT PRIMARY KEY,
     thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,

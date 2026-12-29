@@ -239,6 +239,77 @@ async fn full_access_link_gets_a_client_code_within_the_callers_access() -> Resu
     Ok(())
 }
 
+/// Sends one request through B's real router and returns its status and CORS headers.
+async fn cors_probe(host: &Host, method: &str, path: &str, origin: &str) -> (u16, Option<String>, Option<String>) {
+    use tower::ServiceExt;
+    let mut request = axum::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{}", host.port))
+        .header("origin", origin);
+    if method == "OPTIONS" {
+        request = request
+            .header("access-control-request-method", "POST")
+            .header("access-control-request-headers", "authorization,content-type");
+    }
+    let response = cgear_server::http_ws::build_router(host.state.clone())
+        .oneshot(request.body(axum::body::Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let header = |name: &str| response.headers().get(name).map(|v| v.to_str().unwrap().to_owned());
+    assert_eq!(header("access-control-allow-credentials"), None, "credentials are never allowed");
+    (
+        response.status().as_u16(),
+        header("access-control-allow-origin"),
+        header("access-control-allow-headers"),
+    )
+}
+
+#[tokio::test]
+async fn linked_host_answers_cors_only_for_origins_its_links_vouch_for() -> Result<()> {
+    let (dir_a, dir_b) = (TempDir::new("cgear-pair-a"), TempDir::new("cgear-pair-b"));
+    let a = spawn_host(dir_a.path(), "Host A").await?;
+    let b = spawn_host(dir_b.path(), "Host B").await?;
+    let record = link(&a, &b, RuntimeMode::FullAccess, None).await?;
+    let web_a = "http://host-a.test:7400";
+
+    // Before any link vouches for A's web origin, B answers it no CORS at all.
+    assert_eq!(cors_probe(&b, "OPTIONS", "/api/environment", web_a).await.1, None);
+
+    // A native client sends no Origin, so A vouches for nothing.
+    let native = call("POST", &client_pairing_url(&a, &record), &a.admin_token, None).await?;
+    assert!(native.is_success(), "{}", native.text());
+    assert_eq!(cors_probe(&b, "GET", "/api/environment", web_a).await.1, None);
+
+    // The browser on A's page asks A for a code; A passes its origin to B through the link.
+    let response = PeerHttpClient::default()
+        .post(&client_pairing_url(&a, &record))
+        .bearer_auth(&a.admin_token)
+        .header("Origin", web_a)
+        .json(&json!({}))
+        .send()
+        .await?;
+    assert!(response.is_success(), "{}", response.text());
+
+    let (status, origin, headers) = cors_probe(&b, "OPTIONS", "/api/pairing/exchange", web_a).await;
+    assert_eq!((status, origin.as_deref()), (204, Some(web_a)));
+    assert!(headers.unwrap_or_default().contains("authorization"));
+    let (status, origin, _) = cors_probe(&b, "GET", "/api/environment", web_a).await;
+    assert_eq!((status, origin.as_deref()), (200, Some(web_a)));
+    // Errors carry the header too, so the page can read why B refused.
+    let (status, origin, _) = cors_probe(&b, "GET", "/api/projects", web_a).await;
+    assert_eq!((status, origin.as_deref()), (401, Some(web_a)));
+    // Any other origin, and the same host on another port, stay blocked.
+    assert_eq!(cors_probe(&b, "OPTIONS", "/api/environment", "http://evil.test").await.1, None);
+    assert_eq!(cors_probe(&b, "GET", "/api/environment", "http://host-a.test:7401").await.1, None);
+
+    // Removing the link ends B's trust in the origin it vouched for.
+    let removed = call("DELETE", &format!("{}/api/peer-links/{}", a.base_url, record.id), &a.admin_token, None).await?;
+    assert!(removed.is_success(), "{}", removed.text());
+    assert_eq!(cors_probe(&b, "GET", "/api/environment", web_a).await.1, None);
+    Ok(())
+}
+
 #[tokio::test]
 async fn client_pairing_is_refused_without_full_access_policy_or_a_person() -> Result<()> {
     let (dir_a, dir_b, dir_c) = (

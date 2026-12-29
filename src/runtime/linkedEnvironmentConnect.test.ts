@@ -59,12 +59,31 @@ describe("connectLinkedEnvironment", () => {
     expect(calls.requestPairing).toBe(0);
   });
 
-  test("an unreachable or impostor host mints no code and keeps the address for retry", async () => {
+  test("asks for the code before probing, so the link vouches for this origin first", async () => {
+    const order: string[] = [];
+    const { steps: s } = steps({
+      requestPairing: async () => {
+        order.push("code");
+        return GRANT;
+      },
+      reaches: async () => {
+        order.push("probe");
+        return "ok";
+      },
+      pair: async () => {
+        order.push("pair");
+      },
+    });
+    expect(await connectLinkedEnvironment(s)).toEqual({ type: "connected" });
+    expect(order).toEqual(["code", "probe", "pair"]);
+  });
+
+  test("an unreachable or impostor host never gets the code and keeps the address for retry", async () => {
     for (const reach of ["unreachable", "mismatch"] as const) {
       const { steps: s, calls } = steps({ reaches: async () => reach });
       const outcome = await connectLinkedEnvironment(s);
       expect(outcome.type).toBe("unreachable");
-      expect(calls.requestPairing).toBe(0);
+      expect(calls.pair).toEqual([]);
       if (outcome.type === "unreachable") {
         expect(outcome.prefill?.port).toBe(7400);
         expect(outcome.message.includes(reach === "mismatch" ? "Another server" : "can't reach")).toBe(true);
@@ -78,6 +97,10 @@ describe("connectLinkedEnvironment", () => {
       const outcome = await connectLinkedEnvironment(s);
       expect(outcome.type === "manual" && outcome.reason).toBe(blocker);
       expect(calls.requestPairing).toBe(0);
+      const unreachable = await connectLinkedEnvironment(
+        steps({ pairingBlocker: () => blocker, reaches: async () => "unreachable" }).steps,
+      );
+      expect(unreachable.type).toBe("unreachable");
     }
   });
 

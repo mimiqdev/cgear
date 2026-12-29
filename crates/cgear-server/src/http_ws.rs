@@ -678,8 +678,10 @@ async fn post_pairing_exchange(
 async fn post_e2e(
     State(state): State<AppState>,
     axum::Extension(inner_router): axum::Extension<Router>,
+    headers: HeaderMap,
     payload: Result<Json<E2eAnyRequestEnvelope>, JsonRejection>,
 ) -> Result<Response, ApiError> {
+    let outer_origin = headers.get(axum::http::header::ORIGIN).cloned();
     let Json(envelope) = payload.map_err(|err| {
         ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -730,7 +732,7 @@ async fn post_e2e(
             .map_err(|err| ApiError::bad_request(format!("Invalid decrypted HTTP request: {err}")))?;
         let inner_method = inner_req.method.trim().to_ascii_uppercase();
         let inner_path = inner_req.path.clone();
-        let inner_resp = e2e::dispatch_inner_http(inner_router, inner_req)
+        let inner_resp = e2e::dispatch_inner_http(inner_router, inner_req, outer_origin.clone())
             .await
             .map_err(ApiError::bad_request)?;
         let response_bytes =
@@ -807,7 +809,7 @@ async fn post_e2e(
     let inner_req: InnerHttpRequest = serde_json::from_slice(&opened.plaintext).map_err(|err| {
         ApiError::bad_request(format!("Invalid decrypted HTTP request: {err}"))
     })?;
-    let inner_resp = e2e::dispatch_inner_http(inner_router, inner_req)
+    let inner_resp = e2e::dispatch_inner_http(inner_router, inner_req, outer_origin.clone())
         .await
         .map_err(ApiError::bad_request)?;
     let response_bytes =
@@ -2787,8 +2789,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/e2e", post(post_e2e))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_E2E_BODY_BYTES))
         .layer(axum::Extension(inner_router.clone()))
-        .with_state(state)
+        .with_state(state.clone())
         .merge(inner_router)
+        .layer(axum::middleware::from_fn_with_state(state, crate::cors::apply))
         .layer(tower_http::compression::CompressionLayer::new())
 }
 
