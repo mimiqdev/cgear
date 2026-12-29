@@ -8,6 +8,7 @@ import {
   buildTopicTreeRows,
   collectActiveTopicArchivedChildIdsByEnv,
   collectTopicThreadIdsByEnv,
+  isStandaloneThreadsCollapsed,
   isTopicChildActiveOrRelevant,
   isTopicCompletedHeaderItem,
   resolveTopicLeadStatus,
@@ -23,6 +24,7 @@ import {
 } from "./sidebarOrganization";
 import { buildOrderedVisibleThreadEntries } from "./sidebarSelection";
 import {
+  getVisibleUnifiedEntries,
   partitionSidebarThreadSections,
   SETTLED_SHELF_PAGE_SIZE,
 } from "./sidebarThreadSections";
@@ -661,6 +663,115 @@ test("buildSidebarListRows emits collapsible THREADS section below Topics, auto-
     threadsByEnv: new Map([[env.environmentId, [regular]]]),
   });
   expect(projectsMode.some((r) => r.kind === "threads_section_header")).toBe(false);
+
+  // Filtered view stays visible and never collapses behind THREADS even when unifiedThreadsCollapsed is true.
+  const runningThread = makeThread("run-1", "p1", { title: "Running Alpha", status: "running" });
+  const runningFiltered = partitionSidebarThreadSections({
+    environments: [
+      {
+        environmentId: env.environmentId,
+        environmentName: env.displayName,
+        projects: env.projects,
+        threads: [runningThread],
+      },
+    ],
+    snoozedKeys: new Set(),
+    snoozeEntries: {},
+    scopedProjectKey: null,
+    searchQuery: "",
+    threadFilter: "running",
+    activeThreadKey: null,
+    settledVisibleCount: SETTLED_SHELF_PAGE_SIZE,
+  });
+  const filteredRows = buildSidebarListRows({
+    ...base,
+    threadFilter: "running",
+    unifiedSections: runningFiltered,
+    unifiedThreadsCollapsed: true,
+    threadsByEnv: new Map([[env.environmentId, [runningThread]]]),
+  });
+  expect(filteredRows.some((r) => r.kind === "threads_section_header")).toBe(false);
+  expect(filteredRows.some((r) => r.kind === "unified_thread" && r.entry.thread.id === "run-1")).toBe(true);
+});
+
+test("collapsed THREADS keeps filtered threads and expanded Archived dock entries visible for navigation", () => {
+  const envId = "env1" as EnvironmentId;
+  const p1 = makeProject("p1", "Alpha");
+  const active = makeThread("act-1", "p1", { title: "Active" });
+  const archived = makeThread("arc-1", "p1", {
+    title: "Archived",
+    archivedAt: "2026-01-03T00:00:00Z",
+  });
+  const running = makeThread("run-1", "p1", { title: "Running", status: "running" });
+
+  // All view with THREADS collapsed hides standalone active rows but preserves expanded Archived dock entries.
+  const allPartition = partitionSidebarThreadSections({
+    environments: [{ environmentId: envId, environmentName: "Local", projects: [p1], threads: [active, archived] }],
+    snoozedKeys: new Set(),
+    snoozeEntries: {},
+    scopedProjectKey: null,
+    searchQuery: "",
+    threadFilter: "all",
+    activeThreadKey: null,
+    settledVisibleCount: SETTLED_SHELF_PAGE_SIZE,
+  });
+  const collapsedAll = isStandaloneThreadsCollapsed({
+    hasTopicsSection: true,
+    threadFilter: "all",
+    standaloneCount: allPartition.active.length,
+    threadsCollapsed: true,
+    searchQuery: "",
+  });
+  expect(collapsedAll).toBe(true);
+  expect(
+    getVisibleUnifiedEntries(allPartition, {
+      threadFilter: "all",
+      snoozedExpanded: false,
+      settledExpanded: false,
+      archivedExpanded: true,
+      threadsCollapsed: collapsedAll,
+    }).map((e) => e.thread.id),
+  ).toEqual(["arc-1"]);
+
+  // Filtered view never collapses standalone threads even when threadsCollapsed is true.
+  const runningPartition = partitionSidebarThreadSections({
+    environments: [{ environmentId: envId, environmentName: "Local", projects: [p1], threads: [running, archived] }],
+    snoozedKeys: new Set(),
+    snoozeEntries: {},
+    scopedProjectKey: null,
+    searchQuery: "",
+    threadFilter: "running",
+    activeThreadKey: null,
+    settledVisibleCount: SETTLED_SHELF_PAGE_SIZE,
+  });
+  const collapsedFiltered = isStandaloneThreadsCollapsed({
+    hasTopicsSection: true,
+    threadFilter: "running",
+    standaloneCount: runningPartition.active.length,
+    threadsCollapsed: true,
+    searchQuery: "",
+  });
+  expect(collapsedFiltered).toBe(false);
+  expect(
+    getVisibleUnifiedEntries(runningPartition, {
+      threadFilter: "running",
+      snoozedExpanded: false,
+      settledExpanded: false,
+      archivedExpanded: false,
+      threadsCollapsed: collapsedFiltered,
+    }).map((e) => e.thread.id),
+  ).toEqual(["run-1"]);
+
+  // Without a Topics section, threadsCollapsed has no effect.
+  expect(
+    isStandaloneThreadsCollapsed({
+      hasTopicsSection: false,
+      threadFilter: "all",
+      standaloneCount: allPartition.active.length,
+      threadsCollapsed: true,
+      searchQuery: "",
+    }),
+  ).toBe(false);
 });
 
 test("resolveTopicLeadStatus maps aggregated Topic state with running > waiting > paused > idle precedence", () => {
@@ -673,6 +784,7 @@ test("resolveTopicLeadStatus maps aggregated Topic state with running > waiting 
       isRunning: true,
       isWaitingApproval: true,
       attentionCount: 2,
+      actionableAttentionCount: 2,
     }),
   ).toMatchObject({ kind: "running", label: "Running", accessibilityLabel: "Status: Running" });
 
@@ -682,6 +794,7 @@ test("resolveTopicLeadStatus maps aggregated Topic state with running > waiting 
       isRunning: false,
       isWaitingApproval: true,
       attentionCount: 0,
+      actionableAttentionCount: 0,
     }),
   ).toMatchObject({
     kind: "waiting",
@@ -696,6 +809,7 @@ test("resolveTopicLeadStatus maps aggregated Topic state with running > waiting 
       isRunning: false,
       isWaitingApproval: false,
       attentionCount: 3,
+      actionableAttentionCount: 3,
     }),
   ).toMatchObject({
     kind: "waiting",
@@ -704,12 +818,45 @@ test("resolveTopicLeadStatus maps aggregated Topic state with running > waiting 
     accessibilityLabel: "Status: Waiting for approval (3)",
   });
 
+  // Paused Topic with only an `automation_paused` pending attention item resolves to Paused, not Waiting.
+  expect(
+    resolveTopicLeadStatus({
+      topic: pausedTopic,
+      isRunning: false,
+      isWaitingApproval: false,
+      attentionCount: 1,
+      actionableAttentionCount: 0,
+    }),
+  ).toMatchObject({
+    kind: "paused",
+    label: "Paused",
+    tooltip: "Automation paused",
+    accessibilityLabel: "Status: Paused",
+  });
+
+  // Paused Topic with an actual actionable approval/attention request still resolves to Waiting.
+  expect(
+    resolveTopicLeadStatus({
+      topic: pausedTopic,
+      isRunning: false,
+      isWaitingApproval: false,
+      attentionCount: 2,
+      actionableAttentionCount: 1,
+    }),
+  ).toMatchObject({
+    kind: "waiting",
+    label: "Waiting",
+    tooltip: "Waiting for approval (1)",
+    accessibilityLabel: "Status: Waiting for approval (1)",
+  });
+
   expect(
     resolveTopicLeadStatus({
       topic: pausedTopic,
       isRunning: false,
       isWaitingApproval: false,
       attentionCount: 0,
+      actionableAttentionCount: 0,
     }),
   ).toMatchObject({
     kind: "paused",
@@ -724,6 +871,7 @@ test("resolveTopicLeadStatus maps aggregated Topic state with running > waiting 
       isRunning: false,
       isWaitingApproval: false,
       attentionCount: 0,
+      actionableAttentionCount: 0,
     }),
   ).toMatchObject({ kind: "idle", label: "Idle", tooltip: "Idle", accessibilityLabel: "Status: Idle" });
 });

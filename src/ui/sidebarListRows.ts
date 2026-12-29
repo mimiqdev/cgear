@@ -38,6 +38,7 @@ export interface TopicLeadMeta {
   readonly environmentId: EnvironmentId;
   readonly topic: TopicShell;
   readonly attentionCount: number;
+  readonly actionableAttentionCount?: number;
   readonly isRunning: boolean;
   readonly isWaitingApproval: boolean;
   readonly activeActivity: ThreadActivityKind | null;
@@ -56,7 +57,10 @@ export interface TopicLeadStatusPresentation {
 }
 
 export function resolveTopicLeadStatus(
-  meta: Pick<TopicLeadMeta, "isRunning" | "isWaitingApproval" | "attentionCount" | "topic">,
+  meta: Pick<
+    TopicLeadMeta,
+    "isRunning" | "isWaitingApproval" | "attentionCount" | "actionableAttentionCount" | "topic"
+  >,
 ): TopicLeadStatusPresentation {
   if (meta.isRunning) {
     return {
@@ -68,10 +72,11 @@ export function resolveTopicLeadStatus(
       textClass: "text-emerald-600 dark:text-emerald-400",
     };
   }
-  if (meta.isWaitingApproval || meta.attentionCount > 0) {
+  const waitingAttentionCount = meta.actionableAttentionCount ?? meta.attentionCount;
+  if (meta.isWaitingApproval || waitingAttentionCount > 0) {
     const waitingLabel =
-      meta.attentionCount > 0
-        ? `Waiting for approval (${meta.attentionCount})`
+      waitingAttentionCount > 0
+        ? `Waiting for approval (${waitingAttentionCount})`
         : "Waiting for approval";
     return {
       kind: "waiting",
@@ -109,6 +114,7 @@ export interface TopicSidebarEntryInput {
   readonly topic: TopicShell;
   readonly threads: readonly ThreadShell[];
   readonly attentionCount: number;
+  readonly actionableAttentionCount?: number;
 }
 
 export interface TopicTreeRowResult {
@@ -420,7 +426,15 @@ export function buildTopicSectionItems(input: BuildTopicTreeRowsInput): TopicSec
     attentionThreadIds,
     expandedCompletedTopicKeys,
   } = input;
-  const { environmentId, environmentName, connectionState, topic, threads, attentionCount } = entry;
+  const {
+    environmentId,
+    environmentName,
+    connectionState,
+    topic,
+    threads,
+    attentionCount,
+    actionableAttentionCount,
+  } = entry;
   const leadThread =
     threads.find((t) => t.id === topic.leadThreadId) ?? synthesizeTopicLeadThread(topic);
 
@@ -492,6 +506,7 @@ export function buildTopicSectionItems(input: BuildTopicTreeRowsInput): TopicSec
     environmentId,
     topic,
     attentionCount,
+    ...(actionableAttentionCount !== undefined ? { actionableAttentionCount } : {}),
     isRunning,
     isWaitingApproval,
     activeActivity,
@@ -932,6 +947,22 @@ function buildGroupMemberChips(group: SidebarProjectGroup): SidebarGroupMemberCh
   });
 }
 
+export function isStandaloneThreadsCollapsed(input: {
+  readonly hasTopicsSection: boolean;
+  readonly threadFilter: SidebarThreadFilter;
+  readonly standaloneCount: number;
+  readonly threadsCollapsed: boolean;
+  readonly searchQuery: string;
+}): boolean {
+  return (
+    input.hasTopicsSection &&
+    input.threadFilter === "all" &&
+    input.standaloneCount > 0 &&
+    input.threadsCollapsed &&
+    input.searchQuery.trim() === ""
+  );
+}
+
 export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarListRow[] {
   const rows: SidebarListRow[] = [];
   const searching = input.searchQuery.trim() !== "";
@@ -945,7 +976,6 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
 
   const topicsHeaderShown =
     input.topicsSection !== undefined && input.topicsSection.showHeader;
-  const threadsCollapsed = !searching && (input.unifiedThreadsCollapsed ?? false);
 
   if (topicsHeaderShown) {
     rows.push({
@@ -1020,15 +1050,22 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
       const { pinned, active, snoozed, settled, visibleSettled, remainingSettledCount, archived } =
         input.unifiedSections;
       const standaloneCount = pinned.length + active.length + snoozed.length + settled.length;
+      const collapsedStandalone = isStandaloneThreadsCollapsed({
+        hasTopicsSection: topicsHeaderShown,
+        threadFilter: input.threadFilter,
+        standaloneCount,
+        threadsCollapsed: input.unifiedThreadsCollapsed ?? false,
+        searchQuery: input.searchQuery,
+      });
 
       if (topicsHeaderShown && standaloneCount > 0) {
         rows.push({
           kind: "threads_section_header",
           key: "sec:threads",
           count: standaloneCount,
-          collapsed: threadsCollapsed,
+          collapsed: collapsedStandalone,
         });
-        if (threadsCollapsed) {
+        if (collapsedStandalone) {
           return rows;
         }
       }
@@ -1164,19 +1201,8 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
       return rows;
     }
 
-    // Unified filtered view
+    // Unified filtered view — keep matching threads visible without a collapsible THREADS gate.
     const filteredCount = input.unifiedSections.filtered.length;
-    if (topicsHeaderShown && filteredCount > 0) {
-      rows.push({
-        kind: "threads_section_header",
-        key: "sec:threads",
-        count: filteredCount,
-        collapsed: threadsCollapsed,
-      });
-      if (threadsCollapsed) {
-        return rows;
-      }
-    }
     if (filteredCount === 0) {
       rows.push({
         kind: "empty_state",

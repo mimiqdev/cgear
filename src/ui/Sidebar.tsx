@@ -130,6 +130,7 @@ import {
   buildTopicSectionItems,
   collectActiveTopicArchivedChildIdsByEnv,
   collectTopicThreadIdsByEnv,
+  isStandaloneThreadsCollapsed,
   isTopicCompletedHeaderItem,
   topicCompletedShelfKey,
   type SidebarListEnvironmentInput,
@@ -635,8 +636,12 @@ export function Sidebar(props: SidebarProps) {
           topic.id,
         );
         const attentionThreadIds = new Set<ThreadId>();
+        let actionableAttentionCount = 0;
         for (const attention of attentionItems) {
           attentionThreadIds.add(attention.item.threadId);
+          if (attention.item.requestKind !== "automation_paused") {
+            actionableAttentionCount += 1;
+          }
         }
         const treeRows = buildTopicSectionItems({
           entry: {
@@ -646,6 +651,7 @@ export function Sidebar(props: SidebarProps) {
             topic,
             threads: envThreads,
             attentionCount: attentionItems.length,
+            actionableAttentionCount,
           },
           showArchived,
           searchQuery: query,
@@ -1547,16 +1553,27 @@ export function Sidebar(props: SidebarProps) {
       (entry) => !topicLeadThreadKeys().has(entry.key),
     );
     if (isUnifiedMode()) {
-      if (threadsCollapsed() && searchQuery().trim() === "") {
-        return topicWorkers;
-      }
+      const sections = unifiedSections();
+      const standaloneCount =
+        sections.pinned.length +
+        sections.active.length +
+        sections.snoozed.length +
+        sections.settled.length;
+      const standaloneCollapsed = isStandaloneThreadsCollapsed({
+        hasTopicsSection: topicsSection().showHeader,
+        threadFilter: threadFilter(),
+        standaloneCount,
+        threadsCollapsed: threadsCollapsed(),
+        searchQuery: searchQuery(),
+      });
       return [
         ...topicWorkers,
-        ...getVisibleUnifiedEntries(unifiedSections(), {
+        ...getVisibleUnifiedEntries(sections, {
           threadFilter: threadFilter(),
           snoozedExpanded: unifiedSnoozedExpanded(),
           settledExpanded: unifiedSettledExpanded(),
           archivedExpanded: showArchivedDock() && unifiedArchivedExpanded(),
+          threadsCollapsed: standaloneCollapsed,
         }),
       ];
     }
