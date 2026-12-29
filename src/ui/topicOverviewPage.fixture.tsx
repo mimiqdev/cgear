@@ -6,11 +6,13 @@ import type {
   EnvironmentId,
   ProjectId,
   ProjectShell,
+  ProviderInstanceId,
   ThreadId,
   ThreadShell,
   TopicDetail,
   TopicMemoryEntry,
   TopicShell,
+  TopicUsageSummaryResponse,
 } from "../contracts";
 import { EnvironmentStore } from "../runtime/environmentStore";
 import { ClientRegistry } from "../runtime/registry";
@@ -197,6 +199,112 @@ export default function TopicOverviewPageFixture() {
     topic: store.topics()[0] ?? INITIAL_TOPIC,
     memoryEntries: MEMORIES,
   });
+
+  registry.fetchTopicUsageSummary = async (
+    _envId,
+    topicId,
+    query,
+  ): Promise<TopicUsageSummaryResponse> => {
+    const isWeek = query?.days === 7;
+    return {
+      topicId,
+      ...(query?.days !== undefined ? { days: query.days } : {}),
+      includesArchivedWorkers: false,
+      workerCount: 2,
+      archivedWorkerCount: 1,
+      remoteDelegationCount: isWeek ? 0 : 1,
+      totals: {
+        inputTokens: isWeek ? 1_200 : 10_000,
+        outputTokens: isWeek ? 300 : 2_000,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        totalTokens: isWeek ? 1_500 : 12_000,
+        runCount: isWeek ? 2 : 6,
+        threadCount: isWeek ? 2 : 3,
+      },
+      lead: {
+        inputTokens: isWeek ? 400 : 3_000,
+        outputTokens: isWeek ? 100 : 1_000,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        totalTokens: isWeek ? 500 : 4_000,
+        runCount: isWeek ? 1 : 2,
+        threadCount: 1,
+      },
+      workers: {
+        inputTokens: isWeek ? 800 : 7_000,
+        outputTokens: isWeek ? 200 : 1_000,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        totalTokens: isWeek ? 1_000 : 8_000,
+        runCount: isWeek ? 1 : 4,
+        threadCount: isWeek ? 1 : 2,
+      },
+      human: {
+        inputTokens: isWeek ? 400 : 2_000,
+        outputTokens: isWeek ? 100 : 500,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        totalTokens: isWeek ? 500 : 2_500,
+        runCount: 1,
+        threadCount: 1,
+      },
+      auto: {
+        inputTokens: isWeek ? 800 : 8_000,
+        outputTokens: isWeek ? 200 : 1_500,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        totalTokens: isWeek ? 1_000 : 9_500,
+        runCount: isWeek ? 1 : 5,
+        threadCount: isWeek ? 1 : 3,
+      },
+      leadAuto: {
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        totalTokens: isWeek ? 0 : 1_500,
+        runCount: isWeek ? 0 : 1,
+        threadCount: isWeek ? 0 : 1,
+      },
+      unknownRuns: {
+        total: isWeek ? 0 : 2,
+        lead: isWeek ? 0 : 1,
+        workers: isWeek ? 0 : 1,
+        human: 0,
+        auto: isWeek ? 0 : 2,
+        leadAuto: isWeek ? 0 : 1,
+      },
+      byModel: [
+        {
+          providerInstanceId: "codex" as ProviderInstanceId,
+          modelId: "gpt-5.4",
+          totals: {
+            inputTokens: isWeek ? 800 : 7_000,
+            outputTokens: isWeek ? 200 : 1_000,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            totalTokens: isWeek ? 1_000 : 8_000,
+            runCount: isWeek ? 1 : 4,
+            threadCount: isWeek ? 1 : 2,
+          },
+        },
+        {
+          providerInstanceId: "claude" as ProviderInstanceId,
+          modelId: "claude-sonnet-4-6",
+          totals: {
+            inputTokens: isWeek ? 400 : 3_000,
+            outputTokens: isWeek ? 100 : 1_000,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            totalTokens: isWeek ? 500 : 4_000,
+            runCount: isWeek ? 1 : 2,
+            threadCount: 1,
+          },
+        },
+      ],
+    };
+  };
 
   registry.dispatchCommand = async (_envId, cmd): Promise<CommandReceipt> => {
     record(`cmd:${cmd.type}`);

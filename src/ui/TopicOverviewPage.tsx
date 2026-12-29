@@ -1025,6 +1025,8 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
 
           {/* Section 4: Scope & Sessions */}
           <TopicOverviewScopeSection
+            registry={props.registry}
+            environmentId={props.environmentId}
             topic={liveTopic}
             boundProjects={boundProjects}
             allUserProjects={allUserProjects}

@@ -2388,6 +2388,10 @@ fn build_inner_router(state: AppState) -> Router {
         .route("/api/topics", get(get_topics))
         .route("/api/topics/{topic_id}", get(get_topic_detail))
         .route(
+            "/api/topics/{topic_id}/usage",
+            get(settings_api::get_topic_usage_summary),
+        )
+        .route(
             "/api/topics/{topic_id}/starter-suggestions",
             post(post_topic_starter_suggestions),
         )
