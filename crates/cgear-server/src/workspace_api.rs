@@ -1609,6 +1609,20 @@ fn is_sensitive_raw_image_path(path: &std::path::Path) -> bool {
     false
 }
 
+fn expand_leading_tilde(candidate: &str) -> Option<String> {
+    let rest = candidate.strip_prefix("~/")?;
+    if rest.is_empty() || std::path::Path::new(rest).is_absolute() || rest.starts_with('\\') {
+        return None;
+    }
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)?;
+    if !home.is_absolute() {
+        return None;
+    }
+    home.join(rest).to_str().map(ToOwned::to_owned)
+}
+
 fn ensure_topic_scratch_raster_image(path: &std::path::Path) -> Result<(), ApiError> {
     if is_sensitive_raw_image_path(path) || !is_safe_raster_image_extension(path) {
         return Err(ApiError::new(
@@ -1648,7 +1662,15 @@ fn resolve_raw_file_path(
     let is_absolute = is_file_url || input.is_absolute();
     let canonical_target = match access {
         RawFileAccess::TopicScratchRasterOnly => {
-            if !is_absolute {
+            let expanded_home = if !is_file_url {
+                expand_leading_tilde(candidate_str)
+            } else {
+                None
+            };
+            let resolved_candidate = expanded_home.as_deref().unwrap_or(candidate_str);
+            let candidate_is_absolute =
+                is_file_url || std::path::Path::new(resolved_candidate).is_absolute();
+            if !candidate_is_absolute {
                 return Err(ApiError::new(
                     StatusCode::FORBIDDEN,
                     "topic_scratch_private",
@@ -1656,7 +1678,7 @@ fn resolve_raw_file_path(
                     false,
                 ));
             }
-            let normalized = validate_absolute_local_path(candidate_str)?;
+            let normalized = validate_absolute_local_path(resolved_candidate)?;
             if internal_ctx.is_internal(&normalized) {
                 return Err(server_internal_error());
             }

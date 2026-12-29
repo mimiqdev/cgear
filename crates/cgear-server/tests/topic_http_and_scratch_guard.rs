@@ -792,6 +792,102 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 
+    // 14b. Leading `~/` expands to HOME before TopicScratchRasterOnly validation,
+    //      allowing safe raster images while keeping non-raster, sensitive, internal,
+    //      symlink, traversal, and malformed `~//` paths forbidden.
+    {
+        struct EnvGuard {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl EnvGuard {
+            fn set(key: &'static str, val: &std::ffi::OsStr) -> Self {
+                let prev = std::env::var_os(key);
+                unsafe {
+                    std::env::set_var(key, val);
+                }
+                Self { key, prev }
+            }
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    match self.prev.take() {
+                        Some(v) => std::env::set_var(self.key, v),
+                        None => std::env::remove_var(self.key),
+                    }
+                }
+            }
+        }
+
+        let _home_guard = EnvGuard::set("HOME", tmp.path().as_os_str());
+        let tilde_jpg_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/threads/{lead_thread_id}/files/raw?path=~/providers/antigravity/brain/conv-123/mockup.jpg"
+                    ))
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tilde_jpg_resp.status(), StatusCode::OK);
+        assert_eq!(
+            tilde_jpg_resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("image/jpeg")
+        );
+        let tilde_jpg_body = axum::body::to_bytes(tilde_jpg_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(tilde_jpg_body.as_ref(), jpg_bytes);
+
+        let scratch_rel = std::path::Path::new(&scratch_root)
+            .strip_prefix(tmp.path())
+            .expect("scratch under tmp");
+        let scratch_tilde_path = format!("~/{}/scratch.png", scratch_rel.to_string_lossy());
+        let mut blocked_tilde_paths = vec![
+            "~/cgear.db".to_owned(),
+            "~/data.sqlite".to_owned(),
+            "~/auth.json".to_owned(),
+            "~/.env".to_owned(),
+            "~/secrets/token.png".to_owned(),
+            scratch_tilde_path,
+            "~/../outside.png".to_owned(),
+            "~//etc/passwd.png".to_owned(),
+            "~/".to_owned(),
+        ];
+        #[cfg(unix)]
+        blocked_tilde_paths.push(
+            "~/providers/antigravity/brain/conv-123/evil.png".to_owned(),
+        );
+        for tilde_path in &blocked_tilde_paths {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!(
+                            "/api/threads/{lead_thread_id}/files/raw?path={tilde_path}"
+                        ))
+                        .header("authorization", format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "lead raw fetch must block {tilde_path}"
+            );
+        }
+    }
+
     // 15. Topic Lead MCP sessions are allowed to call visual/attachment tools:
     //     html_preview, html_render, cgear_attachment_prepare_upload,
     //     cgear_attachment_discard, cgear_thread_send_attachments.

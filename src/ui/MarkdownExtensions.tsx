@@ -343,13 +343,15 @@ export function MarkdownCodeBlock(props: MarkdownCodeBlockProps) {
           testID="markdown-code-svg-preview"
           class="items-center justify-center bg-background p-3"
         >
-          <Image
-            src={svgPreview()!.dataUrl!}
-            accessibilityLabel={meta().fenceTitle ?? "SVG preview"}
-            style={{ maxWidth: 640, maxHeight: 360 }}
-            class="rounded object-contain"
-            onError={() => svgLoadFailed.set(true)}
-          />
+          <View class="items-center justify-center rounded-md bg-white p-2">
+            <Image
+              src={svgPreview()!.dataUrl!}
+              accessibilityLabel={meta().fenceTitle ?? "SVG preview"}
+              style={{ maxWidth: 640, maxHeight: 360 }}
+              class="rounded object-contain"
+              onError={() => svgLoadFailed.set(true)}
+            />
+          </View>
         </View>
       </If>
     </Card>
