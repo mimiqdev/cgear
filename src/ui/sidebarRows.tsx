@@ -87,6 +87,8 @@ import type { SidebarProps } from "./Sidebar";
 const DEFAULT_BRANCH_NAMES = new Set(["main", "master"]);
 const UNIFIED_ROW_PADDING_LEFT_PX = 10;
 const TOPIC_LEAD_PADDING_LEFT_PX = 6;
+/** Center of the Topic Lead's `size-4` chevron (6px padding + 8px half-width -> viewport `x = 22px`). */
+export const TOPIC_TREE_GUIDE_LEFT_PX = TOPIC_LEAD_PADDING_LEFT_PX + 8;
 export const TOPIC_CHILD_PADDING_LEFT_PX = 28;
 const THREAD_DEPTH_INDENT_PX = 14;
 
@@ -1133,6 +1135,15 @@ export function ThreadRow(props: ThreadRowProps) {
           menuOpen.set(true);
         }}
       >
+        <If when={isTopicInset() && depth() >= 1 && !inSelectionMode()}>
+          <View
+            testID={`topic-tree-guide-${thread().id}`}
+            importantForAccessibility="no"
+            class="absolute inset-y-0 w-px bg-border/45"
+            style={{ left: TOPIC_TREE_GUIDE_LEFT_PX, pointerEvents: "none" }}
+          />
+        </If>
+
         <If when={inSelectionMode()}>
           <Button
             variant="ghost"
