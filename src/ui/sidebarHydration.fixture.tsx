@@ -21,6 +21,7 @@ const PROJ_B_ID = "proj-cgear-2" as ProjectId;
 const LEAD_ID = "thread-lead-1" as ThreadId;
 const MULTI_LEAD_ID = "thread-lead-2" as ThreadId;
 const WORKER_ID = "thread-worker-1" as ThreadId;
+const COMPLETED_WORKER_ID = "thread-completed-1" as ThreadId;
 const NORMAL_ID = "thread-normal-1" as ThreadId;
 
 const store = new EnvironmentStore(ENV_ID);
@@ -175,6 +176,7 @@ setTimeout(() => {
       makeThread(LEAD_ID, SCRATCH_ID, "C-Gear UI & UX Polish — Lead", null),
       makeThread(MULTI_LEAD_ID, MULTI_SCRATCH_ID, "Cross-repo Topic — Lead", null),
       makeThread(WORKER_ID, PROJ_ID, "Implement Issue #139", LEAD_ID),
+      makeThread(COMPLETED_WORKER_ID, PROJ_ID, "Completed task", LEAD_ID),
       makeThread(NORMAL_ID, PROJ_ID, "Normal thread", null),
     ],
     topics: [topic, multiProjectTopic],
