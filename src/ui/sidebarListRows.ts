@@ -8,12 +8,16 @@ import type {
 } from "../contracts";
 import type { ConnectionState } from "../runtime";
 import { buildSameTitleProjectMap } from "./AddProjectDialog";
-import { formatHostPort, type ThreadTreeRow } from "./logic";
+import {
+  compareDescTimestamps,
+  formatHostPort,
+  parseSortableTimestamp,
+  type ThreadTreeRow,
+} from "./logic";
 import { isListedSidebarThread } from "./sideChat";
 import {
   buildGroupedThreadRows,
   buildSidebarThreadRows,
-  compareSidebarThreads,
   isPinnedThread,
   makeSidebarProjectEntry,
   projectIdentityKey,
@@ -542,8 +546,39 @@ export function buildTopicSectionItems(input: BuildTopicTreeRowsInput): TopicSec
     (parent ?? leadNode).children.push(node);
   }
 
+  const isTopicChildRunningOrWaiting = (thread: ThreadShell): boolean =>
+    thread.status === "running" ||
+    thread.status === "waiting_approval" ||
+    thread.pendingRequestCount > 0;
+
+  const compareTopicChildThreads = (a: ThreadShell, b: ThreadShell): number => {
+    const aPinned = isPinnedThread(a);
+    const bPinned = isPinnedThread(b);
+    if (aPinned !== bPinned) return aPinned ? -1 : 1;
+    const aSettled = a.settledOverride === "settled";
+    const bSettled = b.settledOverride === "settled";
+    if (aSettled !== bSettled) return aSettled ? 1 : -1;
+    if (aSettled) {
+      const settledCmp = compareDescTimestamps(
+        parseSortableTimestamp(a.settledAt) ?? parseSortableTimestamp(a.createdAt),
+        parseSortableTimestamp(b.settledAt) ?? parseSortableTimestamp(b.createdAt),
+      );
+      if (settledCmp !== 0) return settledCmp;
+    } else {
+      const aLive = isTopicChildRunningOrWaiting(a);
+      const bLive = isTopicChildRunningOrWaiting(b);
+      if (aLive !== bLive) return aLive ? -1 : 1;
+    }
+    const createdCmp = compareDescTimestamps(
+      parseSortableTimestamp(a.createdAt),
+      parseSortableTimestamp(b.createdAt),
+    );
+    if (createdCmp !== 0) return createdCmp;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  };
+
   const sortNodes = (nodes: TopicTreeNode[], seen: Set<ThreadId>): void => {
-    nodes.sort((a, b) => compareSidebarThreads(a.thread, b.thread));
+    nodes.sort((a, b) => compareTopicChildThreads(a.thread, b.thread));
     for (const node of nodes) {
       if (seen.has(node.thread.id)) continue;
       seen.add(node.thread.id);

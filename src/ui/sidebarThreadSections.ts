@@ -1,5 +1,10 @@
 import type { EnvironmentId, ProjectId, ProjectShell, ThreadShell } from "../contracts";
 import {
+  activeThreadAnchorTimestampMs,
+  compareDescTimestamps,
+  parseSortableTimestamp,
+} from "./logic";
+import {
   isPinnedThread,
   matchesThreadFilter,
   projectIdentityKey,
@@ -9,8 +14,10 @@ import {
   type WebStorageLike,
 } from "./sidebarOrganization";
 
-// Upstream reference: /tmp/t3code@739704f1
+// Upstream reference: /tmp/t3code@ac5b1a90 (earlier baseline @739704f1)
 // - packages/client-runtime/src/state/threadList.ts (resolveThreadListSection, filterVisibleThreadListThreads)
+// - packages/client-runtime/src/state/threadSort.ts (activeThreadAnchorTimestampMs, sortSettledThreads)
+// - packages/client-runtime/src/state/threadInbox.ts (stable order while working)
 // - packages/client-runtime/src/state/threadShell.ts (isShownUnderParent)
 // - apps/web/src/components/Sidebar.tsx (useSidebarThreads, SETTLED_SHELF_EXPANDED_KEY, settledVisibleCount)
 
@@ -140,33 +147,45 @@ function resolveLifecycleSection(
   return "active";
 }
 
-function compareByRecency(a: UnifiedThreadEntry, b: UnifiedThreadEntry): number {
-  if (a.thread.updatedAt !== b.thread.updatedAt) {
-    return a.thread.updatedAt < b.thread.updatedAt ? 1 : -1;
-  }
-  if (a.thread.createdAt !== b.thread.createdAt) {
-    return a.thread.createdAt < b.thread.createdAt ? 1 : -1;
-  }
+function compareByAnchor(a: UnifiedThreadEntry, b: UnifiedThreadEntry): number {
+  const anchorCmp = compareDescTimestamps(
+    activeThreadAnchorTimestampMs(a.thread),
+    activeThreadAnchorTimestampMs(b.thread),
+  );
+  if (anchorCmp !== 0) return anchorCmp;
+  const createdCmp = compareDescTimestamps(
+    parseSortableTimestamp(a.thread.createdAt),
+    parseSortableTimestamp(b.thread.createdAt),
+  );
+  if (createdCmp !== 0) return createdCmp;
   return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
 }
 
 function compareSettled(a: UnifiedThreadEntry, b: UnifiedThreadEntry): number {
-  const aTs = a.thread.settledAt ?? a.thread.updatedAt;
-  const bTs = b.thread.settledAt ?? b.thread.updatedAt;
-  if (aTs !== bTs) return aTs < bTs ? 1 : -1;
-  if (a.thread.createdAt !== b.thread.createdAt) {
-    return a.thread.createdAt < b.thread.createdAt ? 1 : -1;
-  }
+  const settledCmp = compareDescTimestamps(
+    parseSortableTimestamp(a.thread.settledAt) ?? parseSortableTimestamp(a.thread.createdAt),
+    parseSortableTimestamp(b.thread.settledAt) ?? parseSortableTimestamp(b.thread.createdAt),
+  );
+  if (settledCmp !== 0) return settledCmp;
+  const createdCmp = compareDescTimestamps(
+    parseSortableTimestamp(a.thread.createdAt),
+    parseSortableTimestamp(b.thread.createdAt),
+  );
+  if (createdCmp !== 0) return createdCmp;
   return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
 }
 
 function compareArchived(a: UnifiedThreadEntry, b: UnifiedThreadEntry): number {
-  const aTs = a.thread.archivedAt ?? a.thread.updatedAt;
-  const bTs = b.thread.archivedAt ?? b.thread.updatedAt;
-  if (aTs !== bTs) return aTs < bTs ? 1 : -1;
-  if (a.thread.createdAt !== b.thread.createdAt) {
-    return a.thread.createdAt < b.thread.createdAt ? 1 : -1;
-  }
+  const archivedCmp = compareDescTimestamps(
+    parseSortableTimestamp(a.thread.archivedAt) ?? parseSortableTimestamp(a.thread.createdAt),
+    parseSortableTimestamp(b.thread.archivedAt) ?? parseSortableTimestamp(b.thread.createdAt),
+  );
+  if (archivedCmp !== 0) return archivedCmp;
+  const createdCmp = compareDescTimestamps(
+    parseSortableTimestamp(a.thread.createdAt),
+    parseSortableTimestamp(b.thread.createdAt),
+  );
+  if (createdCmp !== 0) return createdCmp;
   return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
 }
 
@@ -303,8 +322,8 @@ export function partitionSidebarThreadSections(
     }
   }
 
-  pinned.sort(compareByRecency);
-  active.sort(compareByRecency);
+  pinned.sort(compareByAnchor);
+  active.sort(compareByAnchor);
   snoozed.sort((a, b) => compareSnoozed(a, b, snoozeEntries));
   settled.sort(compareSettled);
   archived.sort(compareArchived);
@@ -316,7 +335,7 @@ export function partitionSidebarThreadSections(
   } else if (threadFilter === "archived") {
     filtered.sort(compareArchived);
   } else if (threadFilter !== "all") {
-    filtered.sort(compareByRecency);
+    filtered.sort(compareByAnchor);
   }
 
   const limit = resolveSettledLimit(settledVisibleCount);

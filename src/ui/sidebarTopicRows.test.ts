@@ -892,11 +892,11 @@ test("buildTopicSectionItems partitions active vs completed children, collapses 
       ...overrides,
     });
 
-  const running = childOfLead("w-running", { status: "running", updatedAt: "2026-01-08T00:00:00Z" });
-  const waiting = childOfLead("w-waiting", { pendingRequestCount: 1, updatedAt: "2026-01-07T00:00:00Z" });
-  const attention = childOfLead("w-attention", { status: "idle", updatedAt: "2026-01-06T12:00:00Z" });
-  const pinned = childOfLead("w-pinned", { pinnedAt: "2026-01-06T00:00:00Z", updatedAt: "2026-01-06T00:00:00Z" });
-  const selected = childOfLead("w-selected", { status: "idle", updatedAt: "2026-01-05T00:00:00Z" });
+  const running = childOfLead("w-running", { status: "running", createdAt: "2026-01-08T00:00:00Z", updatedAt: "2026-01-08T00:00:00Z" });
+  const waiting = childOfLead("w-waiting", { pendingRequestCount: 1, createdAt: "2026-01-07T00:00:00Z", updatedAt: "2026-01-07T00:00:00Z" });
+  const attention = childOfLead("w-attention", { status: "idle", createdAt: "2026-01-06T12:00:00Z", updatedAt: "2026-01-06T12:00:00Z" });
+  const pinned = childOfLead("w-pinned", { pinnedAt: "2026-01-06T00:00:00Z", createdAt: "2026-01-06T00:00:00Z", updatedAt: "2026-01-06T00:00:00Z" });
+  const selected = childOfLead("w-selected", { status: "idle", createdAt: "2026-01-05T00:00:00Z", updatedAt: "2026-01-05T00:00:00Z" });
   const makePrLink = (
     threadId: string,
     number: number,
@@ -930,18 +930,21 @@ test("buildTopicSectionItems partitions active vs completed children, collapses 
 
   const openPr = childOfLead("w-open-pr", {
     status: "idle",
+    createdAt: "2026-01-04T00:00:00Z",
     updatedAt: "2026-01-04T00:00:00Z",
     pullRequests: [makePrLink("w-open-pr", 42, "open")],
   });
-  const activeParent = childOfLead("w-parent", { status: "idle", updatedAt: "2026-01-03T12:00:00Z" });
+  const activeParent = childOfLead("w-parent", { status: "idle", createdAt: "2026-01-03T12:00:00Z", updatedAt: "2026-01-03T12:00:00Z" });
   const activeGrand = makeThread("w-grand-active", "p1", {
     status: "running",
+    createdAt: "2026-01-03T12:00:00Z",
     updatedAt: "2026-01-03T12:00:00Z",
     lineage: { parentThreadId: "w-parent", relationshipToParent: "subagent", rootThreadId: "lead-1" },
   });
   const doneMergedPr = childOfLead("w-merged", {
     title: "Merged Feature X",
     status: "idle",
+    createdAt: "2026-01-03T00:00:00Z",
     updatedAt: "2026-01-03T00:00:00Z",
     pullRequests: [makePrLink("w-merged", 41, "merged")],
   });
@@ -949,11 +952,13 @@ test("buildTopicSectionItems partitions active vs completed children, collapses 
     title: "Completed Cleanup Task",
     status: "idle",
     settledAt: "2026-01-02T12:00:00Z",
+    createdAt: "2026-01-02T12:00:00Z",
     updatedAt: "2026-01-02T12:00:00Z",
   });
   const doneGrand = makeThread("w-settled-grand", "p1", {
     title: "Completed Subtask",
     status: "idle",
+    createdAt: "2026-01-02T00:00:00Z",
     updatedAt: "2026-01-02T00:00:00Z",
     lineage: { parentThreadId: "w-settled", relationshipToParent: "subagent", rootThreadId: "lead-1" },
   });
@@ -1076,6 +1081,115 @@ test("archiveTopicCompletedThreads batch-archives completed child threads and re
   });
   expect(archivedCalls).toEqual(["env1:w-1", "env1:w-3"]);
   expect(result).toEqual({ archived: 2, failed: 1, firstError: "locked" });
+});
+
+test("Topic child threads and project-mode sidebar threads do not reorder when updatedAt streams", () => {
+  const envId = "env1" as EnvironmentId;
+  const topic = makeTopic();
+  const lead = makeThread("lead-1", "scratch-1");
+  const childOfLead = (id: string, overrides: Partial<ThreadShell> = {}) =>
+    makeThread(id, "p1", {
+      lineage: { parentThreadId: "lead-1", relationshipToParent: "subagent", rootThreadId: "lead-1" },
+      ...overrides,
+    });
+
+  const workerOld = childOfLead("w-old", {
+    status: "running",
+    createdAt: "2026-01-01T10:00:00Z",
+    updatedAt: "2026-01-01T10:00:00Z",
+  });
+  const workerNew = childOfLead("w-new", {
+    status: "running",
+    createdAt: "2026-01-01T11:00:00Z",
+    updatedAt: "2026-01-01T11:00:00Z",
+  });
+  const workerWaiting = childOfLead("w-wait", {
+    status: "idle",
+    pendingRequestCount: 1,
+    createdAt: "2026-01-01T09:30:00Z",
+    updatedAt: "2026-01-01T09:30:00Z",
+  });
+  const workerIdleAttention = childOfLead("w-attn", {
+    status: "idle",
+    createdAt: "2026-01-01T12:00:00Z",
+    updatedAt: "2026-01-01T12:00:00Z",
+  });
+  const attentionIds = new Set<ThreadId>(["w-attn" as ThreadId]);
+
+  const initial = buildTopicTreeRows({
+    entry: {
+      environmentId: envId,
+      environmentName: "Local",
+      connectionState: "connected",
+      topic,
+      threads: [lead, workerOld, workerNew, workerWaiting, workerIdleAttention],
+      attentionCount: 1,
+    },
+    showArchived: false,
+    searchQuery: "",
+    threadFilter: "all",
+    attentionThreadIds: attentionIds,
+  });
+  expect(initial.map((r) => r.row.thread.id)).toEqual([
+    "lead-1",
+    "w-new",
+    "w-old",
+    "w-wait",
+    "w-attn",
+  ]);
+
+  // Streaming updatedAt jumps far ahead on w-old and w-wait; order stays locked.
+  const streamed = buildTopicTreeRows({
+    entry: {
+      environmentId: envId,
+      environmentName: "Local",
+      connectionState: "connected",
+      topic,
+      threads: [
+        lead,
+        { ...workerOld, updatedAt: "2026-01-09T23:59:59Z" },
+        { ...workerNew, updatedAt: "2026-01-01T11:00:01Z" },
+        { ...workerWaiting, updatedAt: "2026-01-10T00:00:00Z" },
+        { ...workerIdleAttention, updatedAt: "2026-01-11T00:00:00Z" },
+      ],
+      attentionCount: 1,
+    },
+    showArchived: false,
+    searchQuery: "",
+    threadFilter: "all",
+    attentionThreadIds: attentionIds,
+  });
+  expect(streamed.map((r) => r.row.thread.id)).toEqual([
+    "lead-1",
+    "w-new",
+    "w-old",
+    "w-wait",
+    "w-attn",
+  ]);
+
+  // Project-mode sidebar rows stay anchored by createdAt/unsettledAt rather than updatedAt.
+  const projA = makeThread("proj-a", "p1", {
+    status: "running",
+    createdAt: "2026-01-01T08:00:00Z",
+    updatedAt: "2026-01-05T00:00:00Z",
+  });
+  const projB = makeThread("proj-b", "p1", {
+    status: "running",
+    createdAt: "2026-01-01T09:00:00Z",
+    updatedAt: "2026-01-01T09:00:00Z",
+  });
+  expect(buildSidebarThreadRows([projA, projB], "", "all", "P1").map((r) => r.thread.id)).toEqual([
+    "proj-b",
+    "proj-a",
+  ]);
+  expect(
+    buildSidebarThreadRows(
+      [{ ...projA, unsettledAt: "2026-01-02T00:00:00Z" }, projB],
+      "",
+      "all",
+      "P1",
+    ).map((r) => r.thread.id),
+  ).toEqual(["proj-a", "proj-b"]);
 });
 
 test("individually archived child of an active Topic appears in Archived dock and filter and excludes Leads and archived Topics", () => {

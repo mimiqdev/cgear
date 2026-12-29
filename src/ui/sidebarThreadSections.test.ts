@@ -135,6 +135,7 @@ test("partitions threads into pinned, active, snoozed, settled and excludes arch
     projectId: "p1",
     title: "Pinned Older",
     pinnedAt: "2026-12-01T08:00:00.000Z",
+    createdAt: "2026-12-01T07:00:00.000Z",
     updatedAt: "2026-12-01T09:00:00.000Z",
   });
   const pinnedNewer = makeThread({
@@ -142,6 +143,7 @@ test("partitions threads into pinned, active, snoozed, settled and excludes arch
     projectId: "p1",
     title: "Pinned Newer",
     pinnedAt: "2026-12-01T08:00:00.000Z",
+    createdAt: "2026-12-01T08:00:00.000Z",
     updatedAt: "2026-12-01T12:00:00.000Z",
   });
   const activeRunning = makeThread({
@@ -149,12 +151,14 @@ test("partitions threads into pinned, active, snoozed, settled and excludes arch
     projectId: "p1",
     title: "Running Task",
     status: "running",
+    createdAt: "2026-12-01T09:00:00.000Z",
     updatedAt: "2026-12-01T11:00:00.000Z",
   });
   const activeNewer = makeThread({
     id: "act-2",
     projectId: "p1",
     title: "Latest Chat",
+    createdAt: "2026-12-01T10:00:00.000Z",
     updatedAt: "2026-12-01T13:00:00.000Z",
   });
   const snoozedLater = makeThread({
@@ -250,6 +254,7 @@ test("suppresses subagent children unless searching or active while keeping fork
     id: "parent",
     projectId: "p1",
     title: "Parent task",
+    createdAt: "2026-12-01T09:00:00.000Z",
     updatedAt: "2026-12-01T10:00:00.000Z",
   });
   const subagent = makeThread({
@@ -262,6 +267,7 @@ test("suppresses subagent children unless searching or active while keeping fork
       relationshipToParent: "subagent",
       rootThreadId: "parent",
     },
+    createdAt: "2026-12-01T12:00:00.000Z",
     updatedAt: "2026-12-01T12:00:00.000Z",
   });
   const fork = makeThread({
@@ -273,6 +279,7 @@ test("suppresses subagent children unless searching or active while keeping fork
       relationshipToParent: "fork",
       rootThreadId: "parent",
     },
+    createdAt: "2026-12-01T11:00:00.000Z",
     updatedAt: "2026-12-01T11:00:00.000Z",
   });
 
@@ -437,4 +444,67 @@ test("CustomSnoozeDialog DatePicker/TimeField helpers normalize values and valid
   if (!past.ok) {
     expect(past.field).toBe("time");
   }
+});
+
+test("streaming updatedAt mutations do not reorder unified active, pinned, settled, or archived threads", () => {
+  const proj = makeProject({ id: "p1", title: "Core" });
+  const activeOld = makeThread({
+    id: "a-old",
+    projectId: "p1",
+    title: "Older Running",
+    status: "running",
+    createdAt: "2026-12-01T09:00:00.000Z",
+    updatedAt: "2026-12-01T09:00:00.000Z",
+  });
+  const activeNew = makeThread({
+    id: "a-new",
+    projectId: "p1",
+    title: "Newer Running",
+    status: "running",
+    createdAt: "2026-12-01T10:00:00.000Z",
+    updatedAt: "2026-12-01T10:00:00.000Z",
+  });
+  const settledOld = makeThread({
+    id: "s-old",
+    projectId: "p1",
+    title: "Settled Old",
+    settledOverride: "settled",
+    settledAt: "2026-12-01T08:00:00.000Z",
+    createdAt: "2026-12-01T07:00:00.000Z",
+    updatedAt: "2026-12-01T23:00:00.000Z",
+  });
+  const settledFallback = makeThread({
+    id: "s-fallback",
+    projectId: "p1",
+    title: "Settled No Timestamp",
+    settledOverride: "settled",
+    createdAt: "2026-12-01T11:00:00.000Z",
+    updatedAt: "2026-12-01T11:00:00.000Z",
+  });
+
+  const before = partitionSidebarThreadSections({
+    environments: [makeEnv("env-1", "Local", [proj], [activeOld, activeNew, settledOld, settledFallback])],
+  });
+  expect(before.active.map((e) => e.thread.id)).toEqual(["a-new", "a-old"]);
+  expect(before.settled.map((e) => e.thread.id)).toEqual(["s-fallback", "s-old"]);
+
+  const afterStreamTick = partitionSidebarThreadSections({
+    environments: [
+      makeEnv("env-1", "Local", [proj], [
+        { ...activeOld, updatedAt: "2026-12-02T00:00:00.000Z" },
+        { ...activeNew, updatedAt: "2026-12-01T10:00:05.000Z" },
+        { ...settledOld, updatedAt: "2026-12-02T05:00:00.000Z" },
+        settledFallback,
+      ]),
+    ],
+  });
+  expect(afterStreamTick.active.map((e) => e.thread.id)).toEqual(["a-new", "a-old"]);
+  expect(afterStreamTick.settled.map((e) => e.thread.id)).toEqual(["s-fallback", "s-old"]);
+
+  // Explicit unsettledAt anchors an active thread above newer createdAt threads without relying on updatedAt.
+  const unsettledOld = { ...activeOld, unsettledAt: "2026-12-01T12:00:00.000Z" };
+  const afterUnsettle = partitionSidebarThreadSections({
+    environments: [makeEnv("env-1", "Local", [proj], [unsettledOld, activeNew])],
+  });
+  expect(afterUnsettle.active.map((e) => e.thread.id)).toEqual(["a-old", "a-new"]);
 });
