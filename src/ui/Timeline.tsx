@@ -3985,7 +3985,7 @@ function UserMessageRow(props: {
                   "rounded-br-md": props.groupedWithNext(),
                 }}
               >
-                <View class="min-w-0 gap-1.5" selectable>
+                <View class="min-w-0 max-w-full gap-1.5" selectable>
                   <FileQuoteLinks
                     text={props.item().text}
                     testPrefix={`timeline-file-quote-${props.item().id}`}
@@ -3997,7 +3997,7 @@ function UserMessageRow(props: {
                     </Text>
                   </If>
                   <If when={hasCitations()}>
-                    <View class="min-w-0">
+                    <View class="min-w-0 max-w-full">
                       <Each of={textSegments()} key={(_, idx) => `seg:${idx}`}>
                         {(seg, idx) => (
                           <>

@@ -1,6 +1,7 @@
 import { expect, test } from "nsh/test";
 
 import {
+  assistantCitationContextSnippet,
   collectAssistantCitations,
   createAssistantCitationFromMessage,
   findExactCitationUtf16Range,
@@ -153,4 +154,26 @@ test("findExactCitationUtf16Range returns exact UTF-16 indices across whitespace
     end: 1,
   });
   expect(disambiguated).toEqual({ start: 16, end: 22 });
+});
+
+test("assistantCitationContextSnippet trims long CJK and ASCII context symmetrically", () => {
+  expect(assistantCitationContextSnippet("", "prefix")).toBe("");
+  expect(assistantCitationContextSnippet("short ", "prefix", 20)).toBe("short ");
+
+  const longCjkPrefix = "你方便的话请确认一下当前方案，我直接新建 Issue 并派 ";
+  const trimmedPrefix = assistantCitationContextSnippet(longCjkPrefix, "prefix", 20);
+  expect(trimmedPrefix.endsWith("并派 ")).toBe(true);
+  expect(trimmedPrefix).not.toContain("你方便");
+  expect(trimmedPrefix.length).toBeLessThan(longCjkPrefix.length);
+
+  const longCjkSuffix = " 来处理这个消息气泡里引用卡片溢出和右边缘截断的问题。";
+  const trimmedSuffix = assistantCitationContextSnippet(longCjkSuffix, "suffix", 20);
+  expect(trimmedSuffix.startsWith(" 来处理")).toBe(true);
+  expect(trimmedSuffix).not.toContain("截断的问题");
+  expect(trimmedSuffix.length).toBeLessThan(longCjkSuffix.length);
+
+  // Surrogate pairs (emoji) are preserved intact.
+  const emojiPrefix = "前缀🚀测试🔥内容 ";
+  const emojiTrimmed = assistantCitationContextSnippet(emojiPrefix, "prefix", 10);
+  expect(() => encodeURIComponent(emojiTrimmed)).not.toThrow();
 });

@@ -385,6 +385,83 @@ export function assistantCitationExcerptPreview(text: string, maxLength = 140): 
   return `${flat.slice(0, splitsSurrogatePair(flat, maxLength) ? maxLength - 1 : maxLength)}…`;
 }
 
+function charDisplayWidth(codePoint: number): number {
+  if (
+    (codePoint >= 0x1100 && codePoint <= 0x115f) ||
+    (codePoint >= 0x2e80 && codePoint <= 0xa4cf) ||
+    (codePoint >= 0xac00 && codePoint <= 0xd7a3) ||
+    (codePoint >= 0xf900 && codePoint <= 0xfaff) ||
+    (codePoint >= 0xfe10 && codePoint <= 0xfe6f) ||
+    (codePoint >= 0xff00 && codePoint <= 0xff60) ||
+    (codePoint >= 0xffe0 && codePoint <= 0xffe6) ||
+    (codePoint >= 0x1f300 && codePoint <= 0x1faff) ||
+    (codePoint >= 0x20000 && codePoint <= 0x3ffff)
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+/**
+ * Trims citation prefix/suffix context to a compact approximate display width
+ * (counting full-width CJK/emoji characters as 2 units) so long prefixes cannot
+ * crowd out the highlighted quoted text inside narrow chat bubbles.
+ */
+export function assistantCitationContextSnippet(
+  text: string,
+  side: "prefix" | "suffix",
+  maxDisplayUnits = 20,
+): string {
+  const flat = normalizeWhitespace(text);
+  if (flat === "" || maxDisplayUnits <= 0) return "";
+  const chars = Array.from(flat);
+  let width = 0;
+
+  if (side === "prefix") {
+    let start = chars.length;
+    while (start > 0) {
+      const cp = chars[start - 1]!.codePointAt(0) ?? 0;
+      const w = charDisplayWidth(cp);
+      if (width + w > maxDisplayUnits) break;
+      width += w;
+      start -= 1;
+    }
+    if (start === 0) return flat;
+    const raw = chars.slice(start).join("");
+    const firstSpace = raw.indexOf(" ");
+    if (
+      firstSpace > 0 &&
+      firstSpace <= 8 &&
+      /[A-Za-z0-9]/.test(chars[start - 1] ?? "") &&
+      /[A-Za-z0-9]/.test(chars[start] ?? "")
+    ) {
+      return raw.slice(firstSpace + 1);
+    }
+    return raw.trimStart() || raw;
+  }
+
+  let end = 0;
+  while (end < chars.length) {
+    const cp = chars[end]!.codePointAt(0) ?? 0;
+    const w = charDisplayWidth(cp);
+    if (width + w > maxDisplayUnits) break;
+    width += w;
+    end += 1;
+  }
+  if (end === chars.length) return flat;
+  const raw = chars.slice(0, end).join("");
+  const lastSpace = raw.lastIndexOf(" ");
+  if (
+    lastSpace > 0 &&
+    raw.length - lastSpace <= 8 &&
+    /[A-Za-z0-9]/.test(chars[end - 1] ?? "") &&
+    /[A-Za-z0-9]/.test(chars[end] ?? "")
+  ) {
+    return raw.slice(0, lastSpace);
+  }
+  return raw.trimEnd() || raw;
+}
+
 export function formatAssistantCitationHref(citation: AssistantCitation): string {
   const path = [citation.environmentId, citation.threadId, citation.messageId]
     .map(encodePart)

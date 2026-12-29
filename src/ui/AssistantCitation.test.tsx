@@ -88,3 +88,101 @@ describe("AssistantCitationCommentEditor", () => {
     }
   });
 });
+
+function expectContained(
+  inner: { x: number; y: number; width: number; height: number } | null,
+  outer: { x: number; y: number; width: number; height: number } | null,
+  label: string,
+) {
+  expect(inner).not.toBeNull();
+  expect(outer).not.toBeNull();
+  if (!inner || !outer) throw new Error(`${label}: missing layout bounds`);
+  expect({
+    label,
+    leftOk: inner.x >= outer.x - 1,
+    rightOk: inner.x + inner.width <= outer.x + outer.width + 1,
+    topOk: inner.y >= outer.y - 1,
+    bottomOk: inner.y + inner.height <= outer.y + outer.height + 1,
+  }).toEqual({
+    label,
+    leftOk: true,
+    rightOk: true,
+    topOk: true,
+    bottomOk: true,
+  });
+}
+
+describe("AssistantCitationEmbed", () => {
+  for (const colorScheme of ["light", "dark"] as const) {
+    test(`wraps long CJK and ASCII citations inside user message bubbles without overflowing (${colorScheme})`, async () => {
+      const app = await open("./AssistantCitation.fixture.tsx", {
+        platform: "linux",
+        width: 960,
+        height: 700,
+        colorScheme,
+      });
+      try {
+        await app.waitFor("id:fixture-mode-embed");
+        await app.press("id:fixture-mode-embed");
+        await app.waitFor("id:embed-cjk");
+
+        const lane = app.layout("id:embed-narrow-lane");
+        const cjkBubble = app.layout("id:embed-bubble-cjk");
+        const cjkEmbed = app.layout("id:embed-cjk");
+        const cjkLink = app.layout("id:embed-cjk >> id:assistant-citation-embed-link");
+        const cjkText = app.layout("id:embed-cjk >> id:assistant-citation-embed-text");
+        const cjkComment = app.layout("id:embed-cjk >> id:assistant-citation-embed-comment");
+
+        expectContained(cjkBubble, lane, "cjk bubble in lane");
+        expectContained(cjkEmbed, cjkBubble, "cjk embed in bubble");
+        expectContained(cjkLink, cjkBubble, "cjk link in bubble");
+        expectContained(cjkText, cjkLink, "cjk text in link");
+        expectContained(cjkComment, cjkBubble, "cjk comment in bubble");
+
+        const cjkRendered = app.texts("id:embed-cjk >> id:assistant-citation-embed-text").join("");
+        expect(cjkRendered).toContain("Neon");
+        expect(cjkRendered).not.toContain("你方便");
+
+        const mixedBubble = app.layout("id:embed-bubble-mixed");
+        const mixedEmbed = app.layout("id:embed-mixed");
+        const mixedLink = app.layout("id:embed-mixed >> id:assistant-citation-embed-link");
+        const mixedText = app.layout("id:embed-mixed >> id:assistant-citation-embed-text");
+        const mixedComment = app.layout("id:embed-mixed >> id:assistant-citation-embed-comment");
+
+        expectContained(mixedBubble, lane, "mixed bubble in lane");
+        expectContained(mixedEmbed, mixedBubble, "mixed embed in bubble");
+        expectContained(mixedLink, mixedBubble, "mixed link in bubble");
+        expectContained(mixedText, mixedLink, "mixed text in link");
+        expectContained(mixedComment, mixedBubble, "mixed comment in bubble");
+
+        const mixedRendered = app.texts("id:embed-mixed >> id:assistant-citation-embed-text").join("");
+        expect(mixedRendered).toContain("min-w-0 max-w-full overflow-hidden");
+        expect(mixedRendered).not.toContain("在执行 git rebase");
+
+        const wholeBubble = app.layout("id:embed-bubble-whole");
+        const wholeEmbed = app.layout("id:embed-whole");
+        const wholeLink = app.layout("id:embed-whole >> id:assistant-citation-embed-link");
+        const wholeText = app.layout("id:embed-whole >> id:assistant-citation-embed-text");
+
+        expectContained(wholeBubble, lane, "whole bubble in lane");
+        expectContained(wholeEmbed, wholeBubble, "whole embed in bubble");
+        expectContained(wholeLink, wholeBubble, "whole link in bubble");
+        expectContained(wholeText, wholeLink, "whole text in link");
+
+        // Multi-line wrapping actually occurred inside the narrow bubble.
+        if (wholeText) {
+          expect(wholeText.height).toBeGreaterThan(24);
+        }
+        if (mixedText) {
+          expect(mixedText.height).toBeGreaterThan(24);
+        }
+
+        // Clicking the quote card triggers jump callback.
+        await app.press("id:embed-cjk >> id:assistant-citation-embed-link");
+        expect(app.texts("id:fixture-events")[0]).toContain("jump:msg-citation-cjk");
+      } finally {
+        app.dispose();
+      }
+    });
+  }
+});
