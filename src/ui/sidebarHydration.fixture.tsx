@@ -189,7 +189,24 @@ mount(() => (
     <View style={{ width: 280 }} class="h-full flex-col">
       <Sidebar registry={registry} onOpenPairing={() => {}} onOpenSettings={() => {}} />
     </View>
-    <Text testID="active-thread">{registry.activeThreadId() ?? "none"}</Text>
+    <View class="flex-col gap-2">
+      <Text testID="active-thread">{registry.activeThreadId() ?? "none"}</Text>
+      <View
+        role="button"
+        focusable
+        testID="open-completed-thread"
+        onPress={() => {
+          registry.navigate({
+            page: "chat",
+            environmentId: ENV_ID,
+            projectId: PROJ_ID,
+            threadId: COMPLETED_WORKER_ID,
+          });
+        }}
+      >
+        <Text>Open completed</Text>
+      </View>
+    </View>
     <Toaster />
   </View>
 ));

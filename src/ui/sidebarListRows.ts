@@ -124,22 +124,13 @@ export async function archiveTopicCompletedThreads(input: {
 }
 
 export function isTopicChildActiveOrRelevant(
-  environmentId: EnvironmentId,
   thread: ThreadShell,
-  activeThreadKey?: string | null,
   attentionThreadIds?: ReadonlySet<ThreadId>,
 ): boolean {
   if (thread.status === "running" || thread.activeRunId !== null) return true;
   if (thread.status === "waiting_approval" || thread.pendingRequestCount > 0) return true;
   if (attentionThreadIds?.has(thread.id) === true) return true;
   if (isPinnedThread(thread)) return true;
-  if (
-    activeThreadKey !== null &&
-    activeThreadKey !== undefined &&
-    threadIdentityKey(environmentId, thread.id) === activeThreadKey
-  ) {
-    return true;
-  }
   const activePrLinks = (thread.pullRequests ?? []).filter(
     (link) => link.source !== "stack-dismissed",
   );
@@ -349,7 +340,6 @@ export interface BuildTopicTreeRowsInput {
   readonly searchQuery: string;
   readonly threadFilter: SidebarThreadFilter;
   readonly collapsedThreadKeys?: ReadonlySet<string>;
-  readonly activeThreadKey?: string | null;
   readonly attentionThreadIds?: ReadonlySet<ThreadId>;
   readonly expandedCompletedTopicKeys?: ReadonlySet<string>;
 }
@@ -369,7 +359,6 @@ export function buildTopicSectionItems(input: BuildTopicTreeRowsInput): TopicSec
     searchQuery,
     threadFilter,
     collapsedThreadKeys,
-    activeThreadKey,
     attentionThreadIds,
     expandedCompletedTopicKeys,
   } = input;
@@ -565,9 +554,7 @@ export function buildTopicSectionItems(input: BuildTopicTreeRowsInput): TopicSec
         if (visiting.has(candidate.thread.id)) return false;
         visiting.add(candidate.thread.id);
         let active = isTopicChildActiveOrRelevant(
-          environmentId,
           candidate.thread,
-          activeThreadKey,
           attentionThreadIds,
         );
         if (!active) {
