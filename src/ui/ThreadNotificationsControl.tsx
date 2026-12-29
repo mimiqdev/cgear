@@ -16,6 +16,8 @@ import {
   toast,
 } from "nsh-shadcn";
 
+import type { CGearChromePalette } from "./cgearTheme";
+import { CGearHexButton } from "./CGearHexButton";
 import { UiIcon } from "./icons";
 import { UiTooltip } from "./primitives";
 import {
@@ -44,6 +46,8 @@ export interface ThreadNotificationsControlProps {
   onToggleInApp: (enabled: boolean) => void;
   onToggleOnlyWhenNeeded: (enabled: boolean) => void;
   onClearAll: () => void;
+  /** Draws the trigger as a C-Gear hexagon button in this palette, for the C-Gear bottom row. */
+  cgearPalette?: CGearChromePalette;
 }
 
 function permissionBadge(state: NotificationPermissionState): {
@@ -110,6 +114,11 @@ export function ThreadNotificationsControl(props: ThreadNotificationsControlProp
     () => props.preferences.mode !== "off" || props.preferences.inAppEnabled,
   );
   const badgeCount = computed(() => props.pendingCount);
+  const triggerLabel = computed(() =>
+    badgeCount() > 0
+      ? `Notifications: ${NOTIFICATION_MODE_LABELS[props.preferences.mode]}, ${badgeCount()} unread`
+      : `Notifications: ${NOTIFICATION_MODE_LABELS[props.preferences.mode]}`,
+  );
   return (
     <UiTooltip
       text="Notifications"
@@ -120,19 +129,26 @@ export function ThreadNotificationsControl(props: ThreadNotificationsControlProp
           open={open()}
           onOpenChange={({ open: nextOpen }) => open.set(nextOpen)}
           side="top"
-          align="start"
+          align={props.cgearPalette !== undefined ? "end" : "start"}
           sideOffset={6}
           trigger={
+            props.cgearPalette !== undefined ? (
+              <CGearHexButton
+                palette={props.cgearPalette}
+                icon="bell"
+                label={triggerLabel()}
+                testID="cgear-toggle-notifications"
+                active={isActive()}
+                badge={badgeCount()}
+                accessibilityState={{ selected: isActive(), expanded: open() }}
+              />
+            ) : (
             <View
               role="button"
               focusable
               testID="sidebar-toggle-notifications"
               accessibilityState={{ selected: isActive(), expanded: open() }}
-              accessibilityLabel={
-                badgeCount() > 0
-                  ? `Notifications: ${NOTIFICATION_MODE_LABELS[props.preferences.mode]}, ${badgeCount()} unread`
-                  : `Notifications: ${NOTIFICATION_MODE_LABELS[props.preferences.mode]}`
-              }
+              accessibilityLabel={triggerLabel()}
               class="relative size-7 shrink-0 cursor-pointer items-center justify-center rounded-md transition active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
               classList={{
                 "bg-accent text-foreground": isActive(),
@@ -156,6 +172,7 @@ export function ThreadNotificationsControl(props: ThreadNotificationsControlProp
             />
           </If>
         </View>
+            )
       }
     >
       <PopoverContent

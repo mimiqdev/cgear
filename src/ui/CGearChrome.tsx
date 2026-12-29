@@ -1,17 +1,23 @@
 import type { JSX } from "nsh";
-import { cleanup, colorScheme, computed, effect, Image, signal, Text, View } from "nsh";
+import { cleanup, colorScheme, computed, effect, Image, reduceMotion, signal, Text, View } from "nsh";
 import type { TitleBarArea } from "nsh/desktop";
 
 import type { ClientRegistry } from "../runtime";
+import type { WorkspacePage } from "../runtime/navigationHistory";
 import {
   CGEAR_CHROME,
   countThreadStatuses,
   formatLcdClock,
-  hexagonPoints,
   litSegments,
+  withAlpha,
   type CGearChromePalette,
 } from "./cgearTheme";
-import { CGearMark, UiIcon, type IconName } from "./icons";
+import { CGearHexButton } from "./CGearHexButton";
+import { HostPressureIndicator } from "./HostPressureIndicator";
+import { CGearMark } from "./icons";
+import { nextTheme, themeIconName } from "./Sidebar";
+import type { NotificationSettings, ThreadNotificationCoordinator } from "./threadNotifications";
+import { ThreadNotificationsControl } from "./ThreadNotificationsControl";
 
 const FRAME_INSET = 30;
 const ROW_MIN_HEIGHT = 36;
@@ -26,6 +32,11 @@ export interface CGearFrameProps {
   onOpenSettings: () => void;
   onOpenCommandPalette: () => void;
   onOpenServers: () => void;
+  /** The sidebar's footer tools, which the bottom row shows in its place. */
+  activePage: WorkspacePage;
+  onOpenPage: (page: WorkspacePage) => void;
+  notifications: NotificationSettings;
+  notificationCoordinator: ThreadNotificationCoordinator | null;
   children: JSX.Element;
 }
 
@@ -56,12 +67,12 @@ export function CGearFrame(props: CGearFrameProps) {
           backgroundImage: active()
             ? `linear-gradient(160deg, ${palette().edgeLight}, ${palette().edgeBlue} 40%, ${palette().edgeLight} 75%, ${palette().edgeBlue})`
             : undefined,
-          clipPath: active() ? bottomChamfer(FRAME_INSET) : "none",
+          clipPath: active() ? chamfer(FRAME_INSET, props.titleBar) : "none",
         }}
       >
         <View
           class="flex-1 flex-col bg-background"
-          style={{ clipPath: active() ? bottomChamfer(FRAME_INSET - 1) : "none" }}
+          style={{ clipPath: active() ? chamfer(FRAME_INSET - 1, props.titleBar) : "none" }}
         >
           <If when={active()}>
             <CGearTopRow
@@ -79,6 +90,10 @@ export function CGearFrame(props: CGearFrameProps) {
               onOpenSettings={props.onOpenSettings}
               onOpenCommandPalette={props.onOpenCommandPalette}
               onOpenServers={props.onOpenServers}
+              activePage={props.activePage}
+              onOpenPage={props.onOpenPage}
+              notifications={props.notifications}
+              notificationCoordinator={props.notificationCoordinator}
             />
           </If>
         </View>
@@ -87,11 +102,16 @@ export function CGearFrame(props: CGearFrameProps) {
   );
 }
 
-/** The top edge stays square: it sits under the window controls, which a cut corner would crowd. */
-function bottomChamfer(inset: number): string {
+/**
+ * Cuts all four corners, like the device's slanted frame. A top corner stays square where the
+ * desktop window buttons sit (a title bar inset on that side), since a cut would crowd them.
+ */
+function chamfer(inset: number, titleBar: TitleBarArea): string {
   const c = `${inset}px`;
   const far = `calc(100% - ${inset}px)`;
-  return `polygon(0 0, 100% 0, 100% ${far}, ${far} 100%, ${c} 100%, 0 ${far})`;
+  const topLeft = titleBar.left > 0 ? "0 0" : `0 ${c}, ${c} 0`;
+  const topRight = titleBar.right > 0 ? "100% 0" : `${far} 0, 100% ${c}`;
+  return `polygon(${topLeft}, ${topRight}, 100% ${far}, ${far} 100%, ${c} 100%, 0 ${far})`;
 }
 
 function useThreadCounts(registry: ClientRegistry) {
@@ -141,8 +161,9 @@ function CGearTopRow(props: {
       class="shrink-0 flex-row items-center gap-3"
       style={{
         height: height(),
-        paddingLeft: props.titleBar.left + 18,
-        paddingRight: props.titleBar.right + 18,
+        // Clear of the window buttons, or of the cut corner where there are none.
+        paddingLeft: props.titleBar.left > 0 ? props.titleBar.left + 18 : FRAME_INSET + 10,
+        paddingRight: props.titleBar.right > 0 ? props.titleBar.right + 18 : FRAME_INSET + 10,
         backgroundColor: p().chrome,
         borderBottomWidth: 1,
         borderBottomColor: p().chromeLine,
@@ -160,6 +181,7 @@ function CGearTopRow(props: {
           accessibilityLabel={`${needsYou()} need you. Open Needs You`}
           onPress={props.onOpenNeedsYou}
           class="flex-row items-center gap-1.5 rounded px-1.5 py-0.5"
+          style={pulse(2200)}
         >
           <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: p().red, boxShadow: `0 0 6px ${p().red}` }} />
           <Text style={capText(p().red)}>{`${needsYou()} NEED YOU`}</Text>
@@ -226,8 +248,15 @@ function CGearBottomRow(props: {
   onOpenSettings: () => void;
   onOpenCommandPalette: () => void;
   onOpenServers: () => void;
+  activePage: WorkspacePage;
+  onOpenPage: (page: WorkspacePage) => void;
+  notifications: NotificationSettings;
+  notificationCoordinator: ThreadNotificationCoordinator | null;
 }) {
   const counts = useThreadCounts(props.registry);
+  const theme = computed(() => props.registry.theme());
+  // A second press on a lit page button goes back to the chat, as the sidebar's buttons do.
+  const togglePage = (page: WorkspacePage) => props.onOpenPage(props.activePage === page ? "chat" : page);
   const lit = computed(() => litSegments(counts().running, counts().total, METER_SEGMENTS));
   const p = () => props.palette;
   const pieGradient = computed(() => {
@@ -291,43 +320,72 @@ function CGearBottomRow(props: {
               borderRadius: 1,
               transform: [{ skewX: "-20deg" }],
               backgroundColor: index < lit() ? p().lcd : withAlpha(p().lcd, 0.2),
+              // While threads run, the lit segments ripple left to right.
+              ...(index < lit() && counts().running > 0 ? pulse(1600, index * 110) : {}),
             }}
           />
         ))}
       </View>
       <View class="flex-1" />
-      <CGearHexButton palette={p()} icon="settings" label="Settings" testID="cgear-open-settings" onPress={props.onOpenSettings} />
-      <CGearHexButton palette={p()} icon="command" label="Command palette" testID="cgear-open-commands" onPress={props.onOpenCommandPalette} />
-      <CGearHexButton palette={p()} icon="server" label="Servers" testID="cgear-open-servers" onPress={props.onOpenServers} />
+      <HostPressureIndicator registry={props.registry} />
+      <View class="flex-row items-center gap-1.5">
+        <CGearHexButton palette={p()} icon="settings" label="Open settings" testID="cgear-open-settings" onPress={props.onOpenSettings} />
+        <CGearHexButton
+          palette={p()}
+          icon="gitPullRequest"
+          label={props.activePage === "pull-requests" ? "Return to chat from Pull Requests" : "Open Pull Requests inbox"}
+          testID="cgear-nav-pull-requests"
+          active={props.activePage === "pull-requests"}
+          onPress={() => togglePage("pull-requests")}
+        />
+        <CGearHexButton
+          palette={p()}
+          icon="circleDot"
+          label={props.activePage === "issues" ? "Return to chat from Issues" : "Open Issues inbox"}
+          testID="cgear-nav-issues"
+          active={props.activePage === "issues"}
+          onPress={() => togglePage("issues")}
+        />
+        <If when={props.notificationCoordinator !== null}>
+          <ThreadNotificationsControl
+            cgearPalette={p()}
+            preferences={props.notifications.preferences()}
+            permissionState={props.notifications.permission()}
+            permissionMessage={props.notifications.message()}
+            pendingCount={props.notificationCoordinator?.pendingCount() ?? 0}
+            toastCount={props.notificationCoordinator?.toasts().length ?? 0}
+            onSelectMode={props.notifications.selectMode}
+            onToggleInApp={(inAppEnabled) => void props.notifications.update({ inAppEnabled })}
+            onToggleOnlyWhenNeeded={(onlyWhenNeeded) => void props.notifications.update({ onlyWhenNeeded })}
+            onClearAll={() => props.notificationCoordinator?.clearAll()}
+          />
+        </If>
+        <CGearHexButton
+          palette={p()}
+          icon={themeIconName(theme())}
+          label={`Color theme: ${theme()}. Switch to ${nextTheme(theme())}`}
+          testID="cgear-theme-toggle"
+          onPress={() => void props.registry.setTheme(nextTheme(theme())).catch(() => {})}
+        />
+        <CGearHexButton palette={p()} icon="command" label="Open command palette" testID="cgear-open-commands" onPress={props.onOpenCommandPalette} />
+        <CGearHexButton palette={p()} icon="server" label="Pair server" testID="cgear-open-servers" onPress={props.onOpenServers} />
+      </View>
     </View>
   );
 }
 
-function CGearHexButton(props: {
-  palette: CGearChromePalette;
-  icon: IconName;
-  label: string;
-  testID: string;
-  onPress: () => void;
-}) {
-  return (
-    <View
-      role="button"
-      focusable
-      testID={props.testID}
-      accessibilityLabel={props.label}
-      onPress={props.onPress}
-      class="items-center justify-center opacity-90 hover:opacity-100 active:opacity-70"
-      style={{ width: 32, height: 30 }}
-    >
-      <Image
-        src={hexOutlineSvg(props.palette.lcd)}
-        class="absolute inset-0"
-        style={{ filter: `drop-shadow(0 0 3px ${withAlpha(props.palette.lcd, 0.6)})` }}
-      />
-      <UiIcon name={props.icon} class="size-3.5 shrink-0 tint-emerald-400" />
-    </View>
-  );
+/** NSH's native pulse, for the live parts of the chrome; still when the user asks for less motion. */
+export function pulse(durationMs: number, delayMs = 0) {
+  return reduceMotion()
+    ? {}
+    : {
+        animationName: "pulse" as const,
+        animationDuration: durationMs,
+        animationDelay: delayMs,
+        animationIterationCount: "infinite" as const,
+        animationTimingFunction: "ease-in-out" as const,
+        animationFrameRate: 30,
+      };
 }
 
 function lcdText(p: CGearChromePalette, size: number) {
@@ -349,24 +407,8 @@ function svgUri(svg: string): string {
   return `data:image/svg+xml,${encodeURIComponent(svg)}`;
 }
 
-function hexOutlineSvg(color: string): string {
-  return svgUri(
-    `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 30'><polygon points='${hexagonPoints(16, 15, 13.5)}' fill='none' stroke='${color}' stroke-width='1.8'/></svg>`,
-  );
-}
-
 function meterFrameSvg(color: string): string {
   return svgUri(
     `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 220 18' preserveAspectRatio='none'><polygon points='8,1 212,1 219,9 212,17 8,17 1,9' fill='none' stroke='${color}' stroke-width='1.5' vector-effect='non-scaling-stroke'/></svg>`,
   );
 }
-
-/** `#rrggbb` with an alpha in 0..1, as `rgb()` so NSH reads it in every appearance. */
-export function withAlpha(hex: string, alpha: number): string {
-  if (!hex.startsWith("#") || hex.length !== 7) return hex;
-  const r = Number.parseInt(hex.slice(1, 3), 16);
-  const g = Number.parseInt(hex.slice(3, 5), 16);
-  const b = Number.parseInt(hex.slice(5, 7), 16);
-  return `rgb(${r} ${g} ${b} / ${Math.round(alpha * 100)}%)`;
-}
-

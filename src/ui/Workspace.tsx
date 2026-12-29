@@ -2,7 +2,7 @@ import { scriptPreviewRequest } from "./previewTarget";
 import { createClosedPanelViews } from "./closedPanelViews";
 import { createJumpChannel } from "./jumpRequest";
 import { onEnvironmentForgotten } from "../runtime/storage";
-import { createNotificationSettings } from "./threadNotifications";
+import { createNotificationSettings, type ThreadNotificationCoordinator } from "./threadNotifications";
 import type { SettingsTargetId } from "./settingsSearch";
 import { type Accessor, type Bounds, type InputRef, cleanup, computed, effect, keymap, signal, Text, untracked, View, windowSize } from "nsh";
 import { Button, ResizablePanel, ResizablePanelGroup } from "nsh/base";
@@ -50,7 +50,7 @@ import { ChatHeader, type ChatHeaderProjectScriptActions } from "./ChatHeader";
 import { ThreadDetailsInlineCard } from "./ThreadDetailsPanel";
 import { createThreadDetailsVisibility } from "./threadDetailsVisibility";
 import { CGearFrame } from "./CGearChrome";
-import { CGearHexField } from "./CGearHexField";
+import { CGearEdgeFragment, CGearHexField } from "./CGearHexField";
 import { CommandPalette } from "./CommandPalette";
 import { HandoffDialog } from "./HandoffDialog";
 import { connectionMeta, describeError, dispatchChecked, resolvePiModelSelection } from "./logic";
@@ -489,6 +489,12 @@ export function Workspace(props: WorkspaceProps) {
   const handoffOpen = signal(false);
   const commandPaletteOpen = signal(false);
   const notifications = createNotificationSettings();
+  // The mounted sidebar's coordinator, so the C-Gear bottom row can show its bell.
+  const notificationCoordinator = signal<ThreadNotificationCoordinator | null>(null);
+  const trackNotificationCoordinator = (coordinator: ThreadNotificationCoordinator, mounted: boolean) => {
+    if (mounted) notificationCoordinator.set(coordinator);
+    else if (notificationCoordinator() === coordinator) notificationCoordinator.set(null);
+  };
   const settingsInitialTarget = signal<SettingsTargetId | undefined>(undefined);
   const settingsOpen = signal(false);
   const settingsInitialSection = signal<string | undefined>(undefined);
@@ -1668,6 +1674,10 @@ export function Workspace(props: WorkspaceProps) {
       onOpenSettings={() => openGeneralSettings()}
       onOpenCommandPalette={openCommandPaletteDialog}
       onOpenServers={openPairingDialog}
+      activePage={activeMainPage()}
+      onOpenPage={(page) => registry.navigate({ page, needsYouTopic: null })}
+      notifications={notifications}
+      notificationCoordinator={notificationCoordinator()}
     >
     <View
       class="relative flex-1 flex-col bg-background text-foreground"
@@ -1749,6 +1759,7 @@ export function Workspace(props: WorkspaceProps) {
                 onVimController={(controller) => {
                   sidebarVimController = controller;
                 }}
+                onNotificationCoordinator={trackNotificationCoordinator}
                 onOpenSideChat={({ environmentId, parentThreadId, threadId }) => {
                   const parent = findThreadShell(environmentId, parentThreadId);
                   registry.navigate(
@@ -1760,6 +1771,7 @@ export function Workspace(props: WorkspaceProps) {
                 }}
               />
             </If>
+            <CGearEdgeFragment registry={registry} edge="right" bottom={96} />
           </View>
         </ResizablePanel>
 
@@ -2225,6 +2237,7 @@ export function Workspace(props: WorkspaceProps) {
             <If when={layout().inlineInspectorVisible}>
                 {renderRightPanel("inline", () => closeInspector(true))}
             </If>
+            <CGearEdgeFragment registry={registry} edge="left" bottom={150} />
           </View>
         </ResizablePanel>
       </ResizablePanelGroup>
@@ -2285,6 +2298,7 @@ export function Workspace(props: WorkspaceProps) {
               onVimController={(controller) => {
                 sidebarVimController = controller;
               }}
+              onNotificationCoordinator={trackNotificationCoordinator}
               onOpenSideChat={({ environmentId, parentThreadId, threadId }) => {
                 closeMobileSidebar(false);
                 const parent = findThreadShell(environmentId, parentThreadId);
