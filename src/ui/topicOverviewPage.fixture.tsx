@@ -157,9 +157,18 @@ const LEAD_THREAD: ThreadShell = {
   archivedAt: null,
 };
 
+const OTHER_TOPIC: TopicShell = {
+  ...INITIAL_TOPIC,
+  id: "topic-other",
+  slug: "other-topic",
+  title: "Other Failing Topic",
+};
+
 export default function TopicOverviewPageFixture() {
   const events = signal<string[]>([]);
   const record = (ev: string) => events.update((prev) => [...prev, ev]);
+  const activeTopic = signal<TopicShell>(INITIAL_TOPIC);
+  let failNextUsage = false;
 
   const store = new EnvironmentStore(ENV_ID);
   store.projects.set(PROJECTS);
@@ -205,6 +214,16 @@ export default function TopicOverviewPageFixture() {
     topicId,
     query,
   ): Promise<TopicUsageSummaryResponse> => {
+    if (failNextUsage) {
+      failNextUsage = false;
+      throw new Error("Manual refresh failed");
+    }
+    if (topicId === OTHER_TOPIC.id) {
+      throw new Error("Topic usage unavailable");
+    }
+    if (query?.days === 90) {
+      throw new Error("90d usage failed");
+    }
     const isWeek = query?.days === 7;
     return {
       topicId,
@@ -386,6 +405,28 @@ export default function TopicOverviewPageFixture() {
         <View
           role="button"
           focusable
+          testID="fixture-fail-next-usage"
+          onPress={() => {
+            failNextUsage = true;
+          }}
+        >
+          <Text class="text-[10px]">Fail Next Usage</Text>
+        </View>
+        <View
+          role="button"
+          focusable
+          testID="fixture-switch-topic"
+          onPress={() => {
+            const next = activeTopic().id === INITIAL_TOPIC.id ? OTHER_TOPIC : INITIAL_TOPIC;
+            activeTopic.set(next);
+            store.topics.set([next]);
+          }}
+        >
+          <Text class="text-[10px]">Switch Topic</Text>
+        </View>
+        <View
+          role="button"
+          focusable
           testID="fixture-toggle-paused-attention"
           onPress={() => {
             const cur = store.topics()[0]!;
@@ -422,7 +463,7 @@ export default function TopicOverviewPageFixture() {
         <TopicOverviewPage
           registry={registry}
           environmentId={ENV_ID}
-          topic={INITIAL_TOPIC}
+          topic={activeTopic()}
           onBackToChat={() => record("back")}
           onOpenWorkerThread={(tid) => record(`worker:${tid}`)}
         />

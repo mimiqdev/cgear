@@ -834,3 +834,135 @@ async fn topic_usage_summary_isolates_topic_splits_origins_and_tracks_unknown_ru
     assert_eq!(all.auto.total_tokens, 1300);
     assert_eq!(all.remote_delegation_count, 2);
 }
+
+#[tokio::test]
+async fn topic_usage_summary_classifies_degenerate_usage_json_and_excludes_invalid_dates_from_bounded_ranges() {
+    let app = setup_app();
+    let today = chrono::Utc::now().date_naive();
+    let today_ts = format!("{today}T10:00:00Z");
+
+    seed_project(&app, "proj-edge", "Edge", ProjectKind::User, &today_ts);
+    seed_project(
+        &app,
+        "scratch-edge",
+        "Edge Scratch",
+        ProjectKind::TopicScratch,
+        &today_ts,
+    );
+    seed_thread(&app, "lead-edge", "scratch-edge", None, None, None, &today_ts);
+    seed_topic(
+        &app,
+        "topic-edge",
+        "topic-edge",
+        "scratch-edge",
+        "lead-edge",
+        "proj-edge",
+        &today_ts,
+    );
+
+    // Known explicit zero usage must stay known.
+    seed_run(
+        &app,
+        "r-explicit-zero",
+        "lead-edge",
+        1,
+        RunStatus::Completed,
+        Actor::User,
+        CreationSource::Client,
+        "claude-main",
+        "claude-sonnet-4-6",
+        &today_ts,
+        None,
+    );
+    // Degenerate JSON payloads without recognized token fields must be unknownRuns.
+    for (ord, (id, json)) in [
+        ("r-empty-obj", "{}"),
+        ("r-empty-arr", "[]"),
+        ("r-bad-field", r#"{"bad":1}"#),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        seed_run(
+            &app,
+            id,
+            "lead-edge",
+            (ord as u64) + 2,
+            RunStatus::Completed,
+            Actor::Agent,
+            CreationSource::Server,
+            "claude-main",
+            "claude-sonnet-4-6",
+            &today_ts,
+            None,
+        );
+        let db = app.state.orchestrator.db().lock().expect("db lock");
+        db.connection()
+            .execute(
+                "UPDATE runs SET usage_json = ?1 WHERE id = ?2",
+                params![json, id],
+            )
+            .expect("update usage_json");
+    }
+    // Invalid-timestamp run and remote delegation must be excluded from bounded ranges, included in All.
+    seed_run(
+        &app,
+        "r-invalid-date",
+        "lead-edge",
+        5,
+        RunStatus::Completed,
+        Actor::User,
+        CreationSource::Client,
+        "claude-main",
+        "claude-sonnet-4-6",
+        "not-a-timestamp",
+        Some(TokenUsage {
+            input_tokens: 400,
+            output_tokens: 100,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            total_tokens: 500,
+        }),
+    );
+    seed_remote_delegation(
+        &app,
+        "rem-invalid-date",
+        "lead-edge",
+        "r-explicit-zero",
+        "9999-99-99T00:00:00Z",
+    );
+    {
+        let db = app.state.orchestrator.db().lock().expect("db lock");
+        db.connection()
+            .execute(
+                "UPDATE runs SET usage_json = ?1 WHERE id = 'r-explicit-zero'",
+                params![r#"{"totalTokens": 0}"#],
+            )
+            .expect("set explicit zero");
+    }
+
+    let (status, body) = get_json(
+        &app,
+        "/api/topics/topic-edge/usage?days=7",
+        Some(&app.read_token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let week: TopicUsageSummaryResponse = serde_json::from_slice(&body).expect("json");
+    assert_eq!(week.totals.run_count, 1);
+    assert_eq!(week.totals.total_tokens, 0);
+    assert_eq!(week.unknown_runs.total, 3);
+    assert_eq!(week.unknown_runs.lead, 3);
+    assert_eq!(week.unknown_runs.auto, 3);
+    assert_eq!(week.unknown_runs.lead_auto, 3);
+    assert_eq!(week.remote_delegation_count, 0);
+
+    let (status, body) =
+        get_json(&app, "/api/topics/topic-edge/usage", Some(&app.read_token)).await;
+    assert_eq!(status, StatusCode::OK);
+    let all: TopicUsageSummaryResponse = serde_json::from_slice(&body).expect("json");
+    assert_eq!(all.totals.run_count, 2);
+    assert_eq!(all.totals.total_tokens, 500);
+    assert_eq!(all.unknown_runs.total, 3);
+    assert_eq!(all.remote_delegation_count, 1);
+}

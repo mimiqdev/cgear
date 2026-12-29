@@ -1,4 +1,4 @@
-import { computed, effect, signal, Text, View, type Accessor } from "nsh";
+import { computed, effect, signal, Text, untracked, View, type Accessor } from "nsh";
 import { Button as BaseButton, Toggle, ToggleGroup } from "nsh/base";
 import { Spinner } from "nsh-shadcn";
 
@@ -107,6 +107,7 @@ export function TopicOverviewUsageSection(props: TopicOverviewUsageSectionProps)
   const loadError = signal<string | null>(null);
 
   let requestSeq = 0;
+  let lastQueryKey: string | null = null;
 
   const activeDays = computed(() =>
     USAGE_RANGE_OPTIONS.find((opt) => opt.key === range())?.days,
@@ -124,6 +125,12 @@ export function TopicOverviewUsageSection(props: TopicOverviewUsageSectionProps)
     days: number | undefined,
   ): Promise<void> {
     const seq = ++requestSeq;
+    const queryKey = `${envId}\0${tid}\0${days ?? "all"}`;
+    // Clear stale totals when switching Topic/environment/range; keep them on same-query manual refresh.
+    if (queryKey !== lastQueryKey) {
+      lastQueryKey = queryKey;
+      rawSummary.set(null);
+    }
     loading.set(true);
     loadError.set(null);
     try {
@@ -148,7 +155,9 @@ export function TopicOverviewUsageSection(props: TopicOverviewUsageSectionProps)
     const envId = props.environmentId;
     const tid = props.topicId();
     const days = activeDays();
-    void fetchUsage(envId, tid, days);
+    untracked(() => {
+      void fetchUsage(envId, tid, days);
+    });
   });
 
   const leadSide = computed<SplitSideData>(() => {

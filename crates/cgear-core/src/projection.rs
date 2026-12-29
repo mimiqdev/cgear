@@ -4528,9 +4528,9 @@ impl ProjectionStore {
             let Ok(usage) = serde_json::from_str::<TokenUsage>(&usage_json) else {
                 continue;
             };
-            let date = usage_utc_date(&event_at);
+            let date = parse_usage_utc_date(&event_at);
             if let Some(cutoff) = cutoff_date.as_deref()
-                && date.as_str() < cutoff
+                && date.as_deref().is_none_or(|d| d < cutoff)
             {
                 continue;
             }
@@ -4539,7 +4539,7 @@ impl ProjectionStore {
 
             total_acc.record(&thread_id, &usage, effective_total);
             daily_map
-                .entry(date)
+                .entry(date.unwrap_or_else(|| "unknown".to_owned()))
                 .or_insert_with(UsageBucketAcc::new)
                 .record(&thread_id, &usage, effective_total);
             model_map
@@ -4628,7 +4628,9 @@ impl ProjectionStore {
         for row in remote_rows {
             let event_at = row?;
             if let Some(cutoff) = cutoff_date.as_deref()
-                && usage_utc_date(&event_at).as_str() < cutoff
+                && parse_usage_utc_date(&event_at)
+                    .as_deref()
+                    .is_none_or(|d| d < cutoff)
             {
                 continue;
             }
@@ -4676,9 +4678,9 @@ impl ProjectionStore {
 
         for row in rows {
             let (thread_id, status, created_by, inst_id, model_json, usage_json, event_at) = row?;
-            let date = usage_utc_date(&event_at);
+            let date = parse_usage_utc_date(&event_at);
             if let Some(cutoff) = cutoff_date.as_deref()
-                && date.as_str() < cutoff
+                && date.as_deref().is_none_or(|d| d < cutoff)
             {
                 continue;
             }
@@ -4686,11 +4688,7 @@ impl ProjectionStore {
             let is_lead = thread_id == lead_id;
             let is_human = created_by == "user";
 
-            let parsed_usage = usage_json
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .and_then(|s| serde_json::from_str::<TokenUsage>(s).ok());
+            let parsed_usage = usage_json.as_deref().and_then(parse_token_usage);
 
             let Some(usage) = parsed_usage else {
                 // Only count terminal runs without valid usage as unknown; in-flight runs have not reported yet.
@@ -4841,24 +4839,38 @@ fn finalize_usage_model_buckets(
     by_model
 }
 
-fn usage_utc_date(timestamp: &str) -> String {
+fn parse_token_usage(raw: &str) -> Option<TokenUsage> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let obj = value.as_object()?;
+    const TOKEN_FIELDS: &[&str] = &[
+        "inputTokens",
+        "outputTokens",
+        "cacheReadTokens",
+        "cacheWriteTokens",
+        "totalTokens",
+    ];
+    if !TOKEN_FIELDS.iter().any(|field| obj.contains_key(*field)) {
+        return None;
+    }
+    serde_json::from_value::<TokenUsage>(value).ok()
+}
+
+fn parse_usage_utc_date(timestamp: &str) -> Option<String> {
     let trimmed = timestamp.trim();
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
-        return dt.with_timezone(&chrono::Utc).format("%Y-%m-%d").to_string();
+        return Some(dt.with_timezone(&chrono::Utc).format("%Y-%m-%d").to_string());
     }
     if trimmed.len() >= 10 {
         let prefix = &trimmed[..10];
-        let bytes = prefix.as_bytes();
-        if bytes[4] == b'-'
-            && bytes[7] == b'-'
-            && bytes[..4].iter().all(u8::is_ascii_digit)
-            && bytes[5..7].iter().all(u8::is_ascii_digit)
-            && bytes[8..10].iter().all(u8::is_ascii_digit)
-        {
-            return prefix.to_owned();
+        if chrono::NaiveDate::parse_from_str(prefix, "%Y-%m-%d").is_ok() {
+            return Some(prefix.to_owned());
         }
     }
-    "unknown".to_owned()
+    None
 }
 
 fn parse_usage_model_id(model_selection_json: &str) -> String {
@@ -6491,5 +6503,39 @@ mod tests {
             }
             other => panic!("expected ToolCall, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_token_usage_requires_recognized_field_and_preserves_explicit_zero() {
+        assert_eq!(parse_token_usage(""), None);
+        assert_eq!(parse_token_usage("{}"), None);
+        assert_eq!(parse_token_usage("[]"), None);
+        assert_eq!(parse_token_usage(r#"{"bad":1}"#), None);
+        assert_eq!(parse_token_usage(r#"{"totalTokens":"oops"}"#), None);
+        assert_eq!(parse_token_usage(r#"{"totalTokens":null}"#), None);
+
+        let zero = parse_token_usage(r#"{"totalTokens":0}"#).expect("explicit zero usage");
+        assert_eq!(zero, TokenUsage::default());
+
+        let partial = parse_token_usage(r#"{"inputTokens":12,"outputTokens":8}"#).expect("partial");
+        assert_eq!(partial.input_tokens, 12);
+        assert_eq!(partial.output_tokens, 8);
+        assert_eq!(partial.total_tokens, 0);
+    }
+
+    #[test]
+    fn parse_usage_utc_date_rejects_invalid_or_unparseable_timestamps() {
+        assert_eq!(
+            parse_usage_utc_date("2026-12-29T01:30:00+08:00").as_deref(),
+            Some("2026-12-28")
+        );
+        assert_eq!(
+            parse_usage_utc_date("2026-12-29 10:00:00").as_deref(),
+            Some("2026-12-29")
+        );
+        assert_eq!(parse_usage_utc_date(""), None);
+        assert_eq!(parse_usage_utc_date("not-a-date"), None);
+        assert_eq!(parse_usage_utc_date("9999-99-99T00:00:00Z"), None);
+        assert_eq!(parse_usage_utc_date("2026-02-30T00:00:00Z"), None);
     }
 }

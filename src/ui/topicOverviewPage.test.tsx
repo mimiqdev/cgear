@@ -87,6 +87,35 @@ describe("TopicOverviewPage layout and interactions", () => {
         app.texts("id:topic-usage-total-tokens").join(" ").includes("12.0k"),
       );
 
+      // Same-query manual refresh error preserves previously loaded totals.
+      await app.press("id:fixture-fail-next-usage");
+      await app.press("id:topic-usage-refresh-btn");
+      await app.waitFor("id:topic-usage-error");
+      expect(app.texts("id:topic-usage-error").join(" ")).toContain("Manual refresh failed");
+      expect(app.texts("id:topic-usage-total-tokens").join(" ")).toContain("12.0k");
+
+      // Switching range to a failing query clears stale totals from the previous range.
+      await app.press("id:topic-usage-range-90d");
+      await app.waitUntil(() =>
+        app.texts("id:topic-usage-error").join(" ").includes("90d usage failed"),
+      );
+      expect(app.shows("id:topic-usage-total-tokens")).toBe(false);
+
+      // Recover back to 30d, then verify switching Topics to a failing Topic also clears stale totals.
+      await app.press("id:topic-usage-range-30d");
+      await app.waitUntil(() =>
+        app.texts("id:topic-usage-total-tokens").join(" ").includes("12.0k"),
+      );
+      await app.press("id:fixture-switch-topic");
+      await app.waitUntil(() =>
+        app.texts("id:topic-usage-error").join(" ").includes("Topic usage unavailable"),
+      );
+      expect(app.shows("id:topic-usage-total-tokens")).toBe(false);
+      await app.press("id:fixture-switch-topic");
+      await app.waitUntil(() =>
+        app.texts("id:topic-usage-total-tokens").join(" ").includes("12.0k"),
+      );
+
       // Paused Topic with an automation_paused attention item displays Paused (not Waiting).
       await app.press("id:fixture-toggle-paused-attention");
       await app.waitUntil(() => app.texts("id:topic-overview-status").join(" ").includes("Paused"));
