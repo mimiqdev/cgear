@@ -70,6 +70,7 @@ export interface TopicStatusIndicatorProps {
   meta: Accessor<TopicLeadMeta>;
   /** Draws the dot as a hexagon under the C-Gear theme. */
   themeStyle?: ThemeStyle;
+  testID?: string;
 }
 
 /**
@@ -100,7 +101,7 @@ export function TopicStatusIndicator(props: TopicStatusIndicatorProps) {
       side="top"
       trigger={
         <View
-          testID={`topic-status-${props.meta().topic.id}`}
+          testID={props.testID ?? `topic-status-${props.meta().topic.id}`}
           accessible={true}
           role="status"
           accessibilityLabel={status().accessibilityLabel}

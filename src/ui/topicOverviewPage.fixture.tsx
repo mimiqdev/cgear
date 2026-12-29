@@ -1,0 +1,294 @@
+import { mount, signal, Text, View } from "nsh";
+import { Toaster } from "nsh-shadcn";
+
+import type {
+  CommandReceipt,
+  EnvironmentId,
+  ProjectId,
+  ProjectShell,
+  ThreadId,
+  ThreadShell,
+  TopicDetail,
+  TopicMemoryEntry,
+  TopicShell,
+} from "../contracts";
+import { EnvironmentStore } from "../runtime/environmentStore";
+import { ClientRegistry } from "../runtime/registry";
+import { TopicOverviewPage } from "./TopicOverviewPage";
+
+const ENV_ID = "env-overview-page-test" as EnvironmentId;
+const SCRATCH_PROJECT_ID = "proj-scratch" as ProjectId;
+const PROJECT_A_ID = "proj-a" as ProjectId;
+const PROJECT_B_ID = "proj-b" as ProjectId;
+const LEAD_ID = "th-lead" as ThreadId;
+
+const INITIAL_TOPIC: TopicShell = {
+  id: "topic-design-system",
+  slug: "design-system-overhaul",
+  title: "Unify C-Gear Workspace Surfaces",
+  briefMd: "Keep all workspace pages flat and hairline-separated.",
+  briefRevision: 3,
+  leadThreadId: LEAD_ID,
+  scratchProjectId: SCRATCH_PROJECT_ID,
+  leadMode: "read_only",
+  strictEnforcement: true,
+  workerRuntimeCeiling: "full-access",
+  automationPaused: false,
+  maxAutoTurnsPerHumanTurn: 15,
+  status: "active",
+  revision: 7,
+  projects: [
+    {
+      topicId: "topic-design-system",
+      projectId: PROJECT_A_ID,
+      isPrimary: true,
+      note: "Web UI",
+      addedAt: "2026-12-26T10:00:00Z",
+    },
+    {
+      topicId: "topic-design-system",
+      projectId: PROJECT_B_ID,
+      isPrimary: false,
+      note: "Backend API",
+      addedAt: "2026-12-26T10:00:00Z",
+    },
+  ],
+  createdAt: "2026-12-26T10:00:00Z",
+  updatedAt: "2026-12-26T10:00:00Z",
+};
+
+const PROJECTS: ProjectShell[] = [
+  {
+    id: SCRATCH_PROJECT_ID,
+    title: "Topic Scratch",
+    workspaceRoot: "/tmp/topic-scratch",
+    projectKind: "topic_scratch",
+    defaultModelSelection: null,
+    archivedAt: null,
+    createdAt: "2026-12-26T10:00:00Z",
+    updatedAt: "2026-12-26T10:00:00Z",
+  },
+  {
+    id: PROJECT_A_ID,
+    title: "cgear-web",
+    workspaceRoot: "/repo/cgear-web",
+    projectKind: "user",
+    defaultModelSelection: null,
+    archivedAt: null,
+    createdAt: "2026-12-26T10:00:00Z",
+    updatedAt: "2026-12-26T10:00:00Z",
+  },
+  {
+    id: PROJECT_B_ID,
+    title: "cgear-api",
+    workspaceRoot: "/repo/cgear-api",
+    projectKind: "user",
+    defaultModelSelection: null,
+    archivedAt: null,
+    createdAt: "2026-12-26T10:00:00Z",
+    updatedAt: "2026-12-26T10:00:00Z",
+  },
+];
+
+const MEMORIES: TopicMemoryEntry[] = [
+  {
+    id: "mem-1",
+    topicId: INITIAL_TOPIC.id,
+    slug: "flat-hairline-layout",
+    kind: "decision",
+    content: "Use hairline borders instead of nested cards across overview sections.",
+    status: "active",
+    locked: true,
+    author: "user",
+    revision: 2,
+    createdAt: "2026-12-26T10:00:00Z",
+    updatedAt: "2026-12-26T10:05:00Z",
+    projectId: PROJECT_A_ID,
+  },
+  {
+    id: "mem-2",
+    topicId: INITIAL_TOPIC.id,
+    slug: "legacy-card-grid",
+    kind: "constraint",
+    content: "Superseded boxed card layout.",
+    status: "superseded",
+    locked: false,
+    author: "lead",
+    revision: 1,
+    createdAt: "2026-12-25T10:00:00Z",
+    updatedAt: "2026-12-26T09:00:00Z",
+  },
+];
+
+const LEAD_THREAD: ThreadShell = {
+  id: LEAD_ID,
+  projectId: SCRATCH_PROJECT_ID,
+  title: INITIAL_TOPIC.title,
+  createdBy: "user",
+  creationSource: "client",
+  status: "idle",
+  sessionEpoch: 2,
+  activeRunId: null,
+  latestRunId: null,
+  activeProviderThreadId: null,
+  pendingRequestCount: 0,
+  itemCount: 0,
+  lastError: null,
+  latestMessagePreview: null,
+  providerInstanceId: "codex",
+  modelSelection: { instanceId: "codex", model: "gpt-5.4", options: [] },
+  runtimeMode: "approval-required",
+  interactionMode: "default",
+  workspace: {
+    mode: "shared",
+    backend: "git-worktree",
+    rootPath: "/repo/cgear",
+    branch: "main",
+  },
+  lineage: {
+    parentThreadId: null,
+    relationshipToParent: null,
+    rootThreadId: LEAD_ID,
+  },
+  createdAt: "2026-12-26T10:00:00Z",
+  updatedAt: "2026-12-26T10:00:00Z",
+  archivedAt: null,
+};
+
+export default function TopicOverviewPageFixture() {
+  const events = signal<string[]>([]);
+  const record = (ev: string) => events.update((prev) => [...prev, ev]);
+
+  const store = new EnvironmentStore(ENV_ID);
+  store.projects.set(PROJECTS);
+  store.topics.set([INITIAL_TOPIC]);
+  store.providers.set([]);
+  store.peerLinks.set([]);
+  store.pendingAttention.set([]);
+  store.threads.set([LEAD_THREAD]);
+
+  const registry = new ClientRegistry();
+  const regAny = registry as unknown as {
+    connections: Map<EnvironmentId, { store: EnvironmentStore }>;
+    environments: { set: (v: unknown[]) => void };
+    activeEnvironmentId: { set: (v: EnvironmentId | null) => void };
+    activeProjectId: { set: (v: ProjectId | null) => void };
+    activeThreadId: { set: (v: ThreadId | null) => void };
+  };
+  regAny.environments.set([
+    {
+      environmentId: ENV_ID,
+      displayName: "Test Host",
+      host: "127.0.0.1",
+      port: 7319,
+      scheme: "http",
+      sessionId: "sess-1",
+      maxRuntimeMode: "full-access",
+      scopes: ["orchestration:read", "orchestration:operate"],
+      expiresAt: "2027-01-01T00:00:00Z",
+      lastConnectedAt: null,
+    },
+  ]);
+  regAny.connections.set(ENV_ID, { store });
+  regAny.activeEnvironmentId.set(ENV_ID);
+  regAny.activeProjectId.set(SCRATCH_PROJECT_ID);
+  regAny.activeThreadId.set(LEAD_ID);
+
+  registry.fetchTopicDetail = async (): Promise<TopicDetail> => ({
+    topic: store.topics()[0] ?? INITIAL_TOPIC,
+    memoryEntries: MEMORIES,
+  });
+
+  registry.dispatchCommand = async (_envId, cmd): Promise<CommandReceipt> => {
+    record(`cmd:${cmd.type}`);
+    if (cmd.type === "topicBriefUpdate") {
+      const current = store.topics()[0] ?? INITIAL_TOPIC;
+      store.topics.set([
+        {
+          ...current,
+          briefMd: cmd.briefMd,
+          briefRevision: current.briefRevision + 1,
+          revision: current.revision + 1,
+        },
+      ]);
+    }
+    return {
+      commandId: cmd.commandId ?? "cmd-test",
+      aggregateKind: "topic",
+      aggregateId: INITIAL_TOPIC.id,
+      commandType: cmd.type,
+      status: "accepted",
+      acceptedAt: "2026-12-27T00:00:00Z",
+      resultSequence: 1,
+    };
+  };
+
+  return (
+    <View class="h-full w-full flex-col bg-background">
+      <View class="shrink-0 flex-row items-center gap-2 border-b border-border/40 px-2 py-1">
+        <Text testID="overview-page-events" class="text-[10px]">
+          {() => events().join(",") || "NONE"}
+        </Text>
+        <View
+          role="button"
+          focusable
+          testID="fixture-toggle-archive"
+          onPress={() => {
+            const cur = store.topics()[0]!;
+            const nextArchived = cur.status !== "archived";
+            store.topics.set([
+              {
+                ...cur,
+                status: nextArchived ? "archived" : "active",
+                archivedAt: nextArchived ? "2026-12-27T00:00:00Z" : undefined,
+                revision: cur.revision + 1,
+              },
+            ]);
+          }}
+        >
+          <Text class="text-[10px]">Toggle Archive</Text>
+        </View>
+        <View
+          role="button"
+          focusable
+          testID="fixture-bump-remote-brief"
+          onPress={() => {
+            const cur = store.topics()[0]!;
+            store.topics.set([
+              {
+                ...cur,
+                briefMd: "Remote update from Lead Coordinator.",
+                briefRevision: cur.briefRevision + 1,
+                revision: cur.revision + 1,
+              },
+            ]);
+          }}
+        >
+          <Text class="text-[10px]">Bump Remote Brief</Text>
+        </View>
+        <View
+          role="button"
+          focusable
+          testID="fixture-toggle-cgear"
+          onPress={() => {
+            registry.themeStyle.set(registry.themeStyle() === "cgear" ? "clean" : "cgear");
+          }}
+        >
+          <Text class="text-[10px]">Toggle Theme</Text>
+        </View>
+      </View>
+      <View class="flex-1 min-h-0">
+        <TopicOverviewPage
+          registry={registry}
+          environmentId={ENV_ID}
+          topic={INITIAL_TOPIC}
+          onBackToChat={() => record("back")}
+          onOpenWorkerThread={(tid) => record(`worker:${tid}`)}
+        />
+      </View>
+      <Toaster />
+    </View>
+  );
+}
+
+mount(TopicOverviewPageFixture);
