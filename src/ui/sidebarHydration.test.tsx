@@ -50,6 +50,24 @@ describe("Sidebar shell snapshot hydration", () => {
     }
   });
 
+  test("the New split button's menu opens the New Topic dialog", async () => {
+    const app = await open("./sidebarHydration.fixture.tsx", {
+      platform: "linux",
+      width: 400,
+      height: 800,
+    });
+    try {
+      await app.waitFor("id:sidebar-topic-topic-1");
+      expect(app.count("id:new-topic-title-input")).toBe(0);
+      await app.press("id:sidebar-new-menu");
+      await app.waitFor("id:sidebar-new-topic");
+      await app.press("id:sidebar-new-topic");
+      await app.waitFor("id:new-topic-title-input");
+    } finally {
+      app.dispose();
+    }
+  });
+
   test("hover actions leave the multi-project marker uncovered", async () => {
     const app = await open("./sidebarHydration.fixture.tsx", {
       platform: "linux",
@@ -116,8 +134,7 @@ describe("Sidebar shell snapshot hydration", () => {
       if (completedArchive === null) {
         throw new Error("sidebar-topic-archive-completed is not on screen");
       }
-      const newTopicBtn = frameOf(app, "sidebar-new-topic");
-      const newThreadSectionBtn = frameOf(app, "sidebar-threads-new");
+      const allTopicsBtn = frameOf(app, "sidebar-all-topics");
       const topicsLabel = firstTextNode(topicsToggle);
       const threadsLabel = firstTextNode(threadsToggle);
       const leadToggle = frameOf(app, "thread-toggle-thread-lead-1");
@@ -159,9 +176,12 @@ describe("Sidebar shell snapshot hydration", () => {
         true,
       );
 
-      // Right-edge alignment across TOPICS "+", THREADS "+", Completed archive button, and hovered thread row action.
-      expect(Math.abs(rightEdge(newTopicBtn) - rightEdge(newThreadSectionBtn)) <= 2).toBe(true);
-      expect(Math.abs(rightEdge(newTopicBtn) - rightEdge(completedArchive.frame)) <= 2).toBe(true);
+      // Right-edge alignment across TOPICS "All", Completed archive button, and hovered thread row action.
+      expect(Math.abs(rightEdge(allTopicsBtn) - rightEdge(completedArchive.frame)) <= 2).toBe(true);
+      // Both section headers keep one row height without a trailing action.
+      expect(frameOf(app, "sidebar-threads-section").height).toBe(
+        frameOf(app, "sidebar-topics-section").height,
+      );
       await app.hover("id:thread-thread-normal-1");
       await app.waitFor("id:archive-thread-thread-normal-1");
       const normalArchiveBtn = frameOf(app, "archive-thread-thread-normal-1");

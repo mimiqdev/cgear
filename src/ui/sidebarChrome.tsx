@@ -27,7 +27,7 @@ export function SidebarSectionHeader(props: SidebarSectionHeaderProps) {
   return (
     <View
       testID={props.testID}
-      class="flex-row items-center justify-between pl-1.5 pr-0.5 py-1"
+      class="min-h-8 flex-row items-center justify-between pl-1.5 pr-0.5 py-1"
     >
       <View
         role="button"
