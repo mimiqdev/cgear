@@ -924,6 +924,34 @@ async fn topic_usage_summary_classifies_degenerate_usage_json_and_excludes_inval
             total_tokens: 500,
         }),
     );
+    // Future-dated run and remote delegation must be excluded from bounded ranges, included in All.
+    let tomorrow_ts = format!("{}T10:00:00Z", today + chrono::Duration::days(1));
+    seed_run(
+        &app,
+        "r-future-date",
+        "lead-edge",
+        6,
+        RunStatus::Completed,
+        Actor::User,
+        CreationSource::Client,
+        "claude-main",
+        "claude-sonnet-4-6",
+        &tomorrow_ts,
+        Some(TokenUsage {
+            input_tokens: 200,
+            output_tokens: 50,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            total_tokens: 250,
+        }),
+    );
+    seed_remote_delegation(
+        &app,
+        "rem-future-date",
+        "lead-edge",
+        "r-explicit-zero",
+        &tomorrow_ts,
+    );
     seed_remote_delegation(
         &app,
         "rem-invalid-date",
@@ -961,8 +989,8 @@ async fn topic_usage_summary_classifies_degenerate_usage_json_and_excludes_inval
         get_json(&app, "/api/topics/topic-edge/usage", Some(&app.read_token)).await;
     assert_eq!(status, StatusCode::OK);
     let all: TopicUsageSummaryResponse = serde_json::from_slice(&body).expect("json");
-    assert_eq!(all.totals.run_count, 2);
-    assert_eq!(all.totals.total_tokens, 500);
+    assert_eq!(all.totals.run_count, 3);
+    assert_eq!(all.totals.total_tokens, 750);
     assert_eq!(all.unknown_runs.total, 3);
-    assert_eq!(all.remote_delegation_count, 1);
+    assert_eq!(all.remote_delegation_count, 2);
 }

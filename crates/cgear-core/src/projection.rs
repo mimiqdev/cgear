@@ -4477,7 +4477,7 @@ impl ProjectionStore {
     ) -> Result<UsageSummaryResponse> {
         use std::collections::{BTreeMap, HashMap};
 
-        let cutoff_date = usage_cutoff_date(days);
+        let date_range = usage_date_range(days);
 
         let mut sql = String::from(
             "SELECT r.thread_id,
@@ -4529,9 +4529,7 @@ impl ProjectionStore {
                 continue;
             };
             let date = parse_usage_utc_date(&event_at);
-            if let Some(cutoff) = cutoff_date.as_deref()
-                && date.as_deref().is_none_or(|d| d < cutoff)
-            {
+            if !date_in_usage_range(date.as_deref(), date_range.as_ref()) {
                 continue;
             }
             let effective_total = effective_usage_total(&usage);
@@ -4604,7 +4602,7 @@ impl ProjectionStore {
             return Ok(None);
         };
         let lead_id = topic.lead_thread_id.as_str();
-        let cutoff_date = usage_cutoff_date(days);
+        let date_range = usage_date_range(days);
 
         let (worker_count, archived_worker_count): (i64, i64) = conn.query_row(
             "SELECT
@@ -4627,11 +4625,10 @@ impl ProjectionStore {
         let mut remote_delegation_count: u64 = 0;
         for row in remote_rows {
             let event_at = row?;
-            if let Some(cutoff) = cutoff_date.as_deref()
-                && parse_usage_utc_date(&event_at)
-                    .as_deref()
-                    .is_none_or(|d| d < cutoff)
-            {
+            if !date_in_usage_range(
+                parse_usage_utc_date(&event_at).as_deref(),
+                date_range.as_ref(),
+            ) {
                 continue;
             }
             remote_delegation_count = remote_delegation_count.saturating_add(1);
@@ -4679,9 +4676,7 @@ impl ProjectionStore {
         for row in rows {
             let (thread_id, status, created_by, inst_id, model_json, usage_json, event_at) = row?;
             let date = parse_usage_utc_date(&event_at);
-            if let Some(cutoff) = cutoff_date.as_deref()
-                && date.as_deref().is_none_or(|d| d < cutoff)
-            {
+            if !date_in_usage_range(date.as_deref(), date_range.as_ref()) {
                 continue;
             }
 
@@ -4793,13 +4788,23 @@ impl UsageBucketAcc {
     }
 }
 
-fn usage_cutoff_date(days: Option<u32>) -> Option<String> {
+fn usage_date_range(days: Option<u32>) -> Option<(String, String)> {
     days.filter(|d| *d > 0).map(|d| {
+        let today = chrono::Utc::now().date_naive();
         let lookback = (d.min(36_500).saturating_sub(1)) as i64;
-        (chrono::Utc::now().date_naive() - chrono::Duration::days(lookback))
-            .format("%Y-%m-%d")
-            .to_string()
+        let cutoff = today - chrono::Duration::days(lookback);
+        (
+            cutoff.format("%Y-%m-%d").to_string(),
+            today.format("%Y-%m-%d").to_string(),
+        )
     })
+}
+
+fn date_in_usage_range(date: Option<&str>, range: Option<&(String, String)>) -> bool {
+    match range {
+        None => true,
+        Some((cutoff, today)) => date.is_some_and(|d| d >= cutoff.as_str() && d <= today.as_str()),
+    }
 }
 
 fn effective_usage_total(usage: &TokenUsage) -> u64 {
@@ -4864,11 +4869,14 @@ fn parse_usage_utc_date(timestamp: &str) -> Option<String> {
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
         return Some(dt.with_timezone(&chrono::Utc).format("%Y-%m-%d").to_string());
     }
-    if trimmed.len() >= 10 {
-        let prefix = &trimmed[..10];
-        if chrono::NaiveDate::parse_from_str(prefix, "%Y-%m-%d").is_ok() {
-            return Some(prefix.to_owned());
-        }
+    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%.f") {
+        return Some(dt.date().format("%Y-%m-%d").to_string());
+    }
+    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
+        return Some(dt.date().format("%Y-%m-%d").to_string());
+    }
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        return Some(date.format("%Y-%m-%d").to_string());
     }
     None
 }
@@ -6533,9 +6541,32 @@ mod tests {
             parse_usage_utc_date("2026-12-29 10:00:00").as_deref(),
             Some("2026-12-29")
         );
+        assert_eq!(
+            parse_usage_utc_date("2026-12-29 10:00:00.250").as_deref(),
+            Some("2026-12-29")
+        );
+        assert_eq!(
+            parse_usage_utc_date("2026-12-29").as_deref(),
+            Some("2026-12-29")
+        );
         assert_eq!(parse_usage_utc_date(""), None);
         assert_eq!(parse_usage_utc_date("not-a-date"), None);
+        assert_eq!(parse_usage_utc_date("2026-12-2日"), None);
+        assert_eq!(parse_usage_utc_date("2026-12-29T25:99:00Z"), None);
+        assert_eq!(parse_usage_utc_date("2026-12-29garbage"), None);
         assert_eq!(parse_usage_utc_date("9999-99-99T00:00:00Z"), None);
         assert_eq!(parse_usage_utc_date("2026-02-30T00:00:00Z"), None);
+    }
+
+    #[test]
+    fn date_in_usage_range_excludes_missing_old_and_future_dates_when_bounded() {
+        let range = ("2026-12-23".to_owned(), "2026-12-29".to_owned());
+        assert!(date_in_usage_range(Some("2026-12-23"), Some(&range)));
+        assert!(date_in_usage_range(Some("2026-12-29"), Some(&range)));
+        assert!(!date_in_usage_range(Some("2026-12-22"), Some(&range)));
+        assert!(!date_in_usage_range(Some("2026-12-30"), Some(&range)));
+        assert!(!date_in_usage_range(None, Some(&range)));
+        assert!(date_in_usage_range(Some("2026-12-30"), None));
+        assert!(date_in_usage_range(None, None));
     }
 }
