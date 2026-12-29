@@ -1439,7 +1439,7 @@ export function ThreadRow(props: ThreadRowProps) {
             }}
           >
             <If when={topicLead()}>
-              {(meta) => <TopicStatusIndicator meta={meta} />}
+              {(meta) => <TopicStatusIndicator meta={meta} themeStyle={props.registry.themeStyle()} />}
             </If>
             <If when={!isTopicLead()}>
               <If when={thread().status === "running"}>

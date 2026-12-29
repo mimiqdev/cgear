@@ -1,10 +1,11 @@
-import { cleanup, mount, signal, View } from "nsh";
+import { cleanup, effect, mount, setTheme, signal, View } from "nsh";
 import { Window } from "nsh/desktop";
 import { Toaster } from "nsh-shadcn";
 
 import { createLocalBackendManager } from "./runtime/localBackendManager";
 import { clientRegistry } from "./runtime/registry";
 import { bindHostWakeups } from "./runtime/hostWakeups";
+import { themeForStyle } from "./ui/cgearTheme";
 import { createDesktopMenuBridge, installDesktopLifecycle } from "./ui/desktopShell";
 import { Workspace } from "./ui/Workspace";
 
@@ -15,6 +16,7 @@ function App() {
     includeLocalServer: localBackendManager.isSupported,
   });
   bindHostWakeups(reason => clientRegistry.notifyWakeup(reason));
+  effect(() => setTheme(themeForStyle(clientRegistry.themeStyle())));
   if (localBackendManager.isSupported) {
     void localBackendManager.start();
   }

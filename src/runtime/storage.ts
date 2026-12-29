@@ -98,6 +98,9 @@ export interface LastSelection {
 
 export type ThemePreference = "system" | "dark" | "light";
 
+/** The look applied over the color mode: the neutral Clean theme or the C-Gear homage. */
+export type ThemeStyle = "clean" | "cgear";
+
 export interface RecentModelEntry {
   instanceId: ProviderInstanceId;
   model: string;
@@ -108,6 +111,7 @@ const ENVIRONMENTS_KEY = "cgear.environments";
 const LAST_SELECTION_KEY = "cgear.lastSelection";
 const DRAFTS_KEY = "cgear.drafts";
 const THEME_KEY = "cgear.theme";
+const THEME_STYLE_KEY = "cgear.themeStyle";
 const COLLAPSED_PROJECTS_KEY = "cgear.collapsedProjects";
 const RECENT_MODELS_KEY_PREFIX = "cgear.recentModels.";
 const PROJECT_MODELS_KEY_PREFIX = "cgear.projectModels.";
@@ -115,6 +119,7 @@ const RUNTIME_MODE_KEY_PREFIX = "cgear.runtimeMode.";
 
 export const MAX_RECENT_MODELS = 8;
 export const DEFAULT_THEME: ThemePreference = "system";
+export const DEFAULT_THEME_STYLE: ThemeStyle = "clean";
 
 const RUNTIME_MODES: ReadonlySet<string> = new Set<RuntimeMode>([
   "approval-required",
@@ -915,6 +920,17 @@ export async function loadTheme(): Promise<ThemePreference> {
 export async function saveTheme(theme: ThemePreference): Promise<void> {
   return enqueueMutation(async () => {
     await Storage.setItem(THEME_KEY, JSON.stringify(theme));
+  });
+}
+
+export async function loadThemeStyle(): Promise<ThemeStyle> {
+  const value = await readStorageJson(THEME_STYLE_KEY);
+  return value === "cgear" || value === "clean" ? value : DEFAULT_THEME_STYLE;
+}
+
+export async function saveThemeStyle(style: ThemeStyle): Promise<void> {
+  return enqueueMutation(async () => {
+    await Storage.setItem(THEME_STYLE_KEY, JSON.stringify(style));
   });
 }
 

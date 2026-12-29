@@ -345,6 +345,32 @@ function rel(file) {
   }
 }
 
+// 9. The C-Gear theme replaces nsh.json's theme whole at runtime (setTheme), so a token it
+// leaves out falls back to stock shadcn instead of c-gear's value. Keep its key set in step.
+{
+  const themeFile = "src/ui/cgearTheme.ts";
+  const full = path.join(REPO_ROOT, themeFile);
+  const config = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "nsh.json"), "utf8"));
+  if (fs.existsSync(full)) {
+    const source = fs.readFileSync(full, "utf8");
+    for (const scope of ["theme", "light", "dark"]) {
+      const block = source.match(new RegExp(`\\n    ${scope}: \\{([\\s\\S]*?)\\n    \\}`));
+      const ours = new Set(block ? [...block[1].matchAll(/^\s+"?([a-z0-9-]+)"?:/gm)].map((m) => m[1]) : []);
+      const expected = Object.keys(config.theme?.cssVars?.[scope] ?? {});
+      const missing = expected.filter((key) => !ours.has(key));
+      if (missing.length > 0) {
+        fail(
+          "cgear-theme-token-parity",
+          themeFile,
+          null,
+          `CGEAR_THEME.cssVars.${scope} lacks ${missing.join(", ")} from nsh.json.`,
+          "Add the token to both C-Gear appearances so switching styles never drops to shadcn's default.",
+        );
+      }
+    }
+  }
+}
+
 if (failures.length > 0) {
   console.error(`check-repo FAILED (${failures.length} issue${failures.length === 1 ? "" : "s"}):\n`);
   for (const f of failures) {
@@ -355,4 +381,4 @@ if (failures.length > 0) {
   process.exit(1);
 }
 
-console.log("✓ check-repo passed (8 structural checks, 0 violations)");
+console.log("✓ check-repo passed (9 structural checks, 0 violations)");

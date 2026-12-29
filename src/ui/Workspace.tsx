@@ -49,6 +49,8 @@ import { ChatComposer, type CitationInsertRequest, type ComposerVimHandle } from
 import { ChatHeader, type ChatHeaderProjectScriptActions } from "./ChatHeader";
 import { ThreadDetailsInlineCard } from "./ThreadDetailsPanel";
 import { createThreadDetailsVisibility } from "./threadDetailsVisibility";
+import { CGearFrame } from "./CGearChrome";
+import { CGearHexField } from "./CGearHexField";
 import { CommandPalette } from "./CommandPalette";
 import { HandoffDialog } from "./HandoffDialog";
 import { connectionMeta, describeError, dispatchChecked, resolvePiModelSelection } from "./logic";
@@ -259,11 +261,15 @@ export function Workspace(props: WorkspaceProps) {
     if (!isAvailable || hostWindow === null) return ZERO_TITLE_BAR;
     return hostWindow.titleBar();
   });
+  // The C-Gear top row takes the title bar's place, so the panes below it need no insets.
+  const paneTitleBar = computed(() =>
+    registry.themeStyle() === "cgear" ? ZERO_TITLE_BAR : rawTitleBar(),
+  );
   const titleBarInsets = computed(() =>
-    computeTitleBarInsets(rawTitleBar(), !layout().inlineSidebarVisible),
+    computeTitleBarInsets(paneTitleBar(), !layout().inlineSidebarVisible),
   );
   const expandedSidebarLeftInset = computed(() =>
-    computeTitleBarInsets(rawTitleBar(), false).sidebarLeftInset,
+    computeTitleBarInsets(paneTitleBar(), false).sidebarLeftInset,
   );
   const inspectorOpen = computed(() => layout().inspectorVisible);
 
@@ -1655,65 +1661,600 @@ export function Workspace(props: WorkspaceProps) {
   );
 
   return (
-    <View
-      class="relative flex-1 flex-col bg-background text-foreground"
-      testID="workspace-root"
+    <CGearFrame
+      registry={registry}
+      titleBar={rawTitleBar()}
+      onOpenNeedsYou={() => registry.navigate({ page: "needs-you", needsYouTopic: null })}
+      onOpenSettings={() => openGeneralSettings()}
+      onOpenCommandPalette={openCommandPaletteDialog}
+      onOpenServers={openPairingDialog}
     >
-      <If when={initError()}>
-        {(error) => (
-          <Alert
-            variant="destructive"
-            icon="circle-alert"
-            class="shrink-0 rounded-none border-x-0 border-t-0 border-b border-destructive/30 bg-destructive/10 px-3 py-1.5"
-          >
-            <AlertDescription
-              description={`Failed to initialize workspace state: ${error()}`}
-              class="text-xs"
-            />
-          </Alert>
-        )}
-      </If>
-
-      <ResizablePanelGroup
-        axis="horizontal"
-        class="flex-1 min-h-0"
-        handleClass="bg-sidebar-border group-hover:bg-ring group-active:bg-primary"
-        handleAccessibilityLabel="Resize sidebar"
+      <View
+        class="relative flex-1 flex-col bg-background text-foreground"
+        testID="workspace-root"
       >
-        <ResizablePanel
-          size={sidebarWidth()}
-          minSize={SIDEBAR_MIN_WIDTH}
-          maxSize={SIDEBAR_MAX_WIDTH}
-          fixed
-          visible={layout().inlineSidebarVisible}
-          onResize={({ size }) => {
-            if (!layout().inlineSidebarVisible) return;
-            const clamped = clampSidebarWidth(size);
-            sidebarWidth.set(clamped);
-            writeSidebarWidth(clamped, storage);
-          }}
-          class="h-full"
+        <If when={initError()}>
+          {(error) => (
+            <Alert
+              variant="destructive"
+              icon="circle-alert"
+              class="shrink-0 rounded-none border-x-0 border-t-0 border-b border-destructive/30 bg-destructive/10 px-3 py-1.5"
+            >
+              <AlertDescription
+                description={`Failed to initialize workspace state: ${error()}`}
+                class="text-xs"
+              />
+            </Alert>
+          )}
+        </If>
+
+        <ResizablePanelGroup
+          axis="horizontal"
+          class="flex-1 min-h-0"
+          handleClass="bg-sidebar-border group-hover:bg-ring group-active:bg-primary"
+          handleAccessibilityLabel="Resize sidebar"
         >
-          <View
-            ref={(el) => {
-              sidebarContainer = el as FocusableElementLike | null;
+          <ResizablePanel
+            size={sidebarWidth()}
+            minSize={SIDEBAR_MIN_WIDTH}
+            maxSize={SIDEBAR_MAX_WIDTH}
+            fixed
+            visible={layout().inlineSidebarVisible}
+            onResize={({ size }) => {
+              if (!layout().inlineSidebarVisible) return;
+              const clamped = clampSidebarWidth(size);
+              sidebarWidth.set(clamped);
+              writeSidebarWidth(clamped, storage);
             }}
-            onFocusIn={() => {
-              sidebarFocusWithin = true;
-              if (activeVimMode.enabled()) activeVimMode.activePane.set("sidebar");
-            }}
-            onFocusOut={() => {
-              handleContainerFocusOut(
-                () => sidebarContainer,
-                (within) => {
-                  sidebarFocusWithin = within;
-                },
-              );
-            }}
-            class="relative h-full w-full"
-            testID="workspace-sidebar-panel"
+            class="h-full"
           >
-            <If when={!compact()}>
+            <View
+              ref={(el) => {
+                sidebarContainer = el as FocusableElementLike | null;
+              }}
+              onFocusIn={() => {
+                sidebarFocusWithin = true;
+                if (activeVimMode.enabled()) activeVimMode.activePane.set("sidebar");
+              }}
+              onFocusOut={() => {
+                handleContainerFocusOut(
+                  () => sidebarContainer,
+                  (within) => {
+                    sidebarFocusWithin = within;
+                  },
+                );
+              }}
+              class="relative h-full w-full"
+              testID="workspace-sidebar-panel"
+            >
+              <If when={!compact()}>
+                <Sidebar
+                  notifications={notifications}
+                  registry={registry}
+                  onOpenPairing={openPairingDialog}
+                  onOpenCommandPalette={openCommandPaletteDialog}
+                  onOpenSettings={openGeneralSettings}
+                  onOpenProjectSettings={openProjectSettings}
+                  activePage={activeMainPage}
+                  onOpenPage={(page) => registry.navigate({ page, needsYouTopic: null })}
+                  onOpenTopicOverview={openTopicOverview}
+                  onOpenAttentionItem={openAttentionItemInChat}
+                  openAddProjectSignal={openAddProjectCounter}
+                  onCollapseSidebar={() => setSidebarOpen(false)}
+                  onResetSidebarWidth={resetSidebarWidth}
+                  titleBarLeftInset={titleBarInsets().sidebarLeftInset}
+                  vimActive={computed(() => vimPaneIndicatorVisible("sidebar"))}
+                  vimCursorKey={vimCursorKey}
+                  onVimCursorKeyChange={(key) => vimCursorKey.set(key)}
+                  onVimController={(controller) => {
+                    sidebarVimController = controller;
+                  }}
+                  onOpenSideChat={({ environmentId, parentThreadId, threadId }) => {
+                    const parent = findThreadShell(environmentId, parentThreadId);
+                    registry.navigate(
+                      parent !== null
+                        ? { page: "chat", environmentId, projectId: parent.projectId, threadId: parent.id }
+                        : { page: "chat" },
+                    );
+                    openSideChatTabInInspector({ threadId });
+                  }}
+                />
+              </If>
+            </View>
+          </ResizablePanel>
+
+          <ResizablePanel
+            class="h-full min-w-0"
+            visible={!layout().chatColumnMaximizedAway}
+          >
+            <View
+              class="relative h-full flex-1 flex-col min-w-0 bg-background"
+              testID="workspace-chat-panel"
+              onFocusIn={() => {
+                if (activeVimMode.enabled()) activeVimMode.activePane.set("timeline");
+              }}
+            >
+              <If when={!sidebarOpen()}>
+                <View
+                  class="absolute left-3 top-2.5 z-20 rounded-md bg-background/90"
+                  style={
+                    titleBarInsets().headerLeftInset > 0
+                      ? { left: titleBarInsets().headerLeftInset }
+                      : undefined
+                  }
+                >
+                  <UiIconButton
+                    icon="panelLeft"
+                    size="sm"
+                    accessibilityLabel="Show sidebar"
+                    onPress={() => setSidebarOpen(true)}
+                    testID="workspace-show-sidebar"
+                  />
+                </View>
+              </If>
+
+              <If when={activeMainPage() === "all-topics"}>
+                <AllTopicsPage
+                  registry={registry}
+                  onOpenTopicOverview={openTopicOverview}
+                  onOpenTopicNeedsYou={(environmentId, topicId, title) => {
+                    registry.navigate({ page: "needs-you", needsYouTopic: { environmentId, topicId, title } });
+                  }}
+                  onBackToChat={() => registry.navigate({ page: "chat" })}
+                  titleBarLeftInset={
+                    titleBarInsets().headerLeftInset > 0
+                      ? titleBarInsets().headerLeftInset + (!sidebarOpen() ? 36 : 0)
+                      : !sidebarOpen()
+                        ? 44
+                        : 0
+                  }
+                  titleBarRightInset={titleBarInsets().headerRightInset}
+                />
+              </If>
+
+              <If when={activeMainPage() === "needs-you"}>
+                <NeedsYouPage
+                  registry={registry}
+                  topicFilter={needsYouTopicFilter()}
+                  onClearTopicFilter={() => registry.navigate({ needsYouTopic: null })}
+                  onOpenAttentionItem={openAttentionItemInChat}
+                  onBackToChat={() => registry.navigate({ page: "chat" })}
+                  titleBarLeftInset={
+                    titleBarInsets().headerLeftInset > 0
+                      ? titleBarInsets().headerLeftInset + (!sidebarOpen() ? 36 : 0)
+                      : !sidebarOpen()
+                        ? 44
+                        : 0
+                  }
+                  titleBarRightInset={titleBarInsets().headerRightInset}
+                />
+              </If>
+
+              <If when={activeMainPage() === "pull-requests"}>
+                <PullRequestsPage
+                  registry={registry}
+                  titleBarLeftInset={
+                    titleBarInsets().headerLeftInset > 0
+                      ? titleBarInsets().headerLeftInset + (!sidebarOpen() ? 36 : 0)
+                      : !sidebarOpen()
+                        ? 44
+                        : 0
+                  }
+                  titleBarRightInset={titleBarInsets().headerRightInset}
+                  onOpenThread={(envId, projId, tid) => {
+                    registry.navigate({ page: "chat", environmentId: envId, projectId: projId, threadId: tid });
+                  }}
+                />
+              </If>
+
+              <If when={activeMainPage() === "issues"}>
+                <IssuesPage
+                  registry={registry}
+                  titleBarLeftInset={
+                    titleBarInsets().headerLeftInset > 0
+                      ? titleBarInsets().headerLeftInset + (!sidebarOpen() ? 36 : 0)
+                      : !sidebarOpen()
+                        ? 44
+                        : 0
+                  }
+                  titleBarRightInset={titleBarInsets().headerRightInset}
+                  onOpenThread={(envId, projId, tid) => {
+                    registry.navigate({ page: "chat", environmentId: envId, projectId: projId, threadId: tid });
+                  }}
+                />
+              </If>
+
+              <If when={activeMainPage() === "chat" ? remoteThreadView() : null}>
+                {(view) => (
+                  <RemoteThreadView
+                    registry={registry}
+                    state={view().state}
+                    titleBarLeftInset={
+                      titleBarInsets().headerLeftInset > 0
+                        ? titleBarInsets().headerLeftInset + (!sidebarOpen() ? 36 : 0)
+                        : !sidebarOpen()
+                          ? 44
+                          : 0
+                    }
+                    titleBarRightInset={titleBarInsets().headerRightInset}
+                    onClose={() => remoteThreadView.set(null)}
+                    onConnected={(state) => void handleRemoteConnected(state)}
+                    onPairWithCode={(prefill) => {
+                      remotePairingPrefill.set(prefill);
+                      pairingOpen.set(true);
+                    }}
+                  />
+                )}
+              </If>
+
+              <If when={activeMainPage() === "chat" && remoteThreadView() === null}>
+              <ChatHeader
+                onOpenSubagent={openSubagentInInspector}
+                onOpenPullRequest={openPullRequestInInspector}
+                onOpenIssue={openIssueInInspector}
+                onOpenChanges={openChangesInInspector}
+                createPrRequestNonce={createPrRequestNonce()}
+                registry={registry}
+                inspectorOpen={inspectorOpen()}
+                onToggleInspector={toggleInspector}
+                threadDetailsPresentation={threadDetailsLayout().mode}
+                threadDetailsOpen={threadDetailsOpen()}
+                onToggleThreadDetailsInline={toggleThreadDetailsInline}
+                onThreadDetailsPopoverOpenChange={setThreadDetailsPopoverOpen}
+                onRegisterProjectScriptActions={(actions) => {
+                  headerProjectScriptActions = actions;
+                }}
+                onOpenHandoff={openHandoffDialog}
+                onOpenCommandPalette={openCommandPaletteDialog}
+                onOpenTerminal={terminalId => { panelJump.request({ kind: "terminal", terminalId }); openInspector(); }}
+                onOpenScriptPreview={preview => { panelJump.request({ kind: "preview", preview }); openInspector(); }}
+                titleBarLeftInset={
+                  titleBarInsets().headerLeftInset > 0
+                    ? titleBarInsets().headerLeftInset + (!sidebarOpen() ? 36 : 0)
+                    : 0
+                }
+                titleBarRightInset={titleBarInsets().headerRightInset}
+                titleBarLeadingOffset={
+                  !sidebarOpen() && titleBarInsets().headerLeftInset > 0 ? 24 : 0
+                }
+                topicViewMode={topicViewMode}
+                onChangeTopicViewMode={(mode) => registry.navigate({ topicView: mode })}
+              />
+
+              <If when={updater.bannerVisible()}>
+                <Alert
+                  icon="download"
+                  testID="workspace-update-banner"
+                  class="shrink-0 flex-row items-center justify-between gap-2 rounded-none border-x-0 border-t-0 border-b border-border/70 bg-primary/8 px-3 py-1"
+                >
+                  <View class="flex-1 min-w-0 flex-row items-center gap-2">
+                    <UiBadge
+                      label={`v${updater.state().availableVersion ?? ""}`}
+                      tone={updater.state().status === "ready" ? "success" : "accent"}
+                      mono
+                    />
+                    <AlertDescription
+                      description={
+                        updater.state().status === "ready"
+                          ? "Update downloaded and ready to install."
+                          : "A new version of c-gear is available."
+                      }
+                      class="flex-1 min-w-0 truncate text-xs text-foreground"
+                    />
+                  </View>
+                  <View class="shrink-0 flex-row items-center gap-1">
+                    <If when={updater.state().status === "available" && updater.state().canInstall}>
+                      <ShadcnButton
+                        size="xs"
+                        variant="default"
+                        label="Download"
+                        onPress={() => void updater.downloadUpdate()}
+                        testID="workspace-update-banner-download"
+                        class="h-6 px-2 text-xs"
+                      />
+                    </If>
+                    <If when={updater.state().status === "ready"}>
+                      <ShadcnButton
+                        size="xs"
+                        variant="default"
+                        label="Restart to Update"
+                        onPress={() => void updater.installAndRestart()}
+                        testID="workspace-update-banner-restart"
+                        class="h-6 px-2 text-xs"
+                      />
+                    </If>
+                    <UiIconButton
+                      icon="x"
+                      size="xs"
+                      accessibilityLabel="Dismiss update notice"
+                      onPress={() => updater.dismissBanner(updater.state().availableVersion ?? undefined)}
+                      testID="workspace-update-banner-dismiss"
+                    />
+                  </View>
+                </Alert>
+              </If>
+
+              <If when={skippedNavBanner()}>
+                {(message) => (
+                  <Alert
+                    testID="workspace-nav-skipped-banner"
+                    class="shrink-0 flex-row items-center justify-between gap-2 rounded-none border-x-0 border-t-0 border-b border-border bg-muted/60 px-3 py-1"
+                  >
+                    <AlertDescription
+                      description={message()}
+                      class="flex-1 min-w-0 truncate text-xs text-muted-foreground"
+                    />
+                    <UiIconButton
+                      icon="x"
+                      size="xs"
+                      accessibilityLabel="Dismiss navigation notice"
+                      onPress={dismissSkippedNavBanner}
+                      testID="workspace-nav-skipped-dismiss"
+                    />
+                  </Alert>
+                )}
+              </If>
+
+              <If when={!registry.initialized()}>
+                <View class="flex-1 flex-row items-center justify-center gap-2 p-8">
+                  <Spinner class="size-4 text-muted-foreground" accessibilityLabel="Starting workspace" />
+                  <Text class="text-xs text-muted-foreground">Starting workspace…</Text>
+                </View>
+              </If>
+
+              <If when={registry.initialized() && activeThread() !== null && activeTopicInfo() !== null && topicViewMode() === "overview"}>
+                <TopicOverviewPage
+                  registry={registry}
+                  environmentId={activeTopicInfo()!.environmentId}
+                  topic={activeTopicInfo()!.topic}
+                  onOpenWorkerThread={(tid) => {
+                    const info = activeTopicInfo();
+                    if (info !== null) {
+                      const worker = registry
+                        .getStore(info.environmentId)
+                        ?.threads()
+                        .find((t) => t.id === tid);
+                      if (worker !== undefined) {
+                        registry.navigate({
+                          topicView: "chat",
+                          environmentId: info.environmentId,
+                          projectId: worker.projectId,
+                          threadId: tid,
+                        });
+                        return;
+                      }
+                    }
+                    openSubagentInInspector(tid);
+                  }}
+                  onBackToChat={() => openTopicLeadChat()}
+                  onOpenLeadMessage={(itemId) => openTopicLeadChat(itemId)}
+                />
+              </If>
+
+              <If when={registry.initialized() && activeThread() !== null && !(activeTopicInfo() !== null && topicViewMode() === "overview")}>
+                <View
+                  testID="workspace-chat-canvas"
+                  class="relative flex-1 min-h-0"
+                  onLayout={({ bounds }) => {
+                    if (bounds.size.width > 0 && bounds.size.height > 0) {
+                      measuredChatCanvasSize.set({
+                        width: bounds.size.width,
+                        height: bounds.size.height,
+                      });
+                    }
+                  }}
+                >
+                  <View
+                    class="flex-1 min-h-0"
+                    style={
+                      threadDetailsLayout().chatLanePaddingRight > 0
+                        ? { paddingRight: threadDetailsLayout().chatLanePaddingRight }
+                        : undefined
+                    }
+                  >
+                    <If when={sideChatErrorBanner() !== null}>
+                      <Alert
+                        variant="destructive"
+                        icon="circle-alert"
+                        testID="workspace-side-chat-error"
+                        class="shrink-0 flex-row items-center justify-between gap-2 rounded-none border-x-0 border-t-0 border-b border-destructive/30 bg-destructive/10 px-3 py-1"
+                      >
+                        <AlertDescription
+                          description={sideChatErrorBanner() ?? ""}
+                          class="flex-1 min-w-0 text-xs"
+                        />
+                        <UiIconButton
+                          icon="x"
+                          size="xs"
+                          accessibilityLabel="Dismiss side chat error"
+                          onPress={() => sideChatErrorBanner.set(null)}
+                        />
+                      </Alert>
+                    </If>
+                    <Timeline
+                      registry={registry}
+                      onOpenThread={openSubagentInInspector}
+                      onOpenFile={openFileInInspector}
+                      onOpenPullRequest={openPullRequestInInspector}
+                      focusedEditor={() => focusedEditor}
+                      onQuoteText={(quote) => {
+                        plainQuote.set(quote);
+                      }}
+                      citationEditorOpen={citationEditorOpen()}
+                      modalOpen={isAnyDialogOpen()}
+                      onQuoteCitation={addActiveCitation}
+                      onAskInSideChat={
+                        sideChatAvailable()
+                          ? (citation) => {
+                              void sideChatController.openDraft({ citation });
+                            }
+                          : undefined
+                      }
+                      onJumpToCitation={jumpToCitationSource}
+                      jumpRequest={timelineJump.current()}
+                      onJumpHandled={timelineJump.handled}
+                      onVimController={(controller) => {
+                        timelineVimController = controller;
+                      }}
+                      sendingStarterPrompt={sendingStarterPrompt()}
+                      onboardingDismissed={onboardingDismissed()}
+                      onSelectStarterPrompt={(request) => void handleSendTopicStarterPrompt(request)}
+                    />
+                    <If when={activeThread()?.lineage.relationshipToParent === "subagent"}>
+                      <MainSubagentStatus registry={registry} />
+                    </If>
+                    <ApprovalBar
+                      registry={registry}
+                      attentionFocus={attentionFocus}
+                      attentionView={attentionView}
+                      onSelectAttentionItem={openAttentionItemInChat}
+                      onReturnToLead={returnToTopicLead}
+                      onDismissAttentionNotice={() =>
+                        attentionFocus.update((state) => ({ ...state, anchor: null }))
+                      }
+                    />
+                    <ChatComposer
+                      registry={registry}
+                      onOpenFile={openFileInInspector}
+                      onEditorFocus={(editor) => {
+                        focusedEditor = editor;
+                        composerFocused.set(editor !== null);
+                      }}
+                      onVimHandle={(handle) => {
+                        composerVimHandle = handle;
+                      }}
+                      onUserInputActivity={markOnboardingDismissed}
+                      pendingQuote={pendingQuote()}
+                      onClearQuote={clearActiveQuote}
+                      pendingTerminalContexts={pendingTerminalContexts()}
+                      onRemoveTerminalContext={removeTerminalContext}
+                      onClearTerminalContexts={clearTerminalContexts}
+                      citationInsertRequest={citationInsertRequest()}
+                      onCitationEditorOpenChange={(open) => citationEditorOpen.set(open)}
+                      onJumpToCitation={jumpToCitationSource}
+                      onSideChat={({ prompt, citations }) => {
+                        if (prompt === "" && (citations?.length ?? 0) > 0) {
+                          return sideChatController.openDraft({ citation: citations![0]! });
+                        }
+                        const finalPrompt =
+                          citations && citations.length > 0
+                            ? formatAssistantCitationsForPrompt(citations, prompt)
+                            : prompt;
+                        return sideChatController.open(
+                          finalPrompt !== "" ? { prompt: finalPrompt } : undefined,
+                        );
+                      }}
+                      sideChatAvailable={sideChatAvailable()}
+                      sideChatDisabledReason={sideChatDisabledReason()}
+                      sendRequestNonce={composerSendNonce()}
+                    />
+                  </View>
+
+                  <If when={threadDetailsLayout().inlineVisible}>
+                    <ThreadDetailsInlineCard
+                      registry={registry}
+                      width={threadDetailsLayout().cardWidth}
+                      gap={threadDetailsLayout().cardGap}
+                      maxHeight={threadDetailsLayout().cardMaxHeight}
+                      onOpenSubagent={openSubagentInInspector}
+                      onOpenPullRequest={openPullRequestInInspector}
+                      onOpenIssue={openIssueInInspector}
+                      onOpenChanges={openChangesInInspector}
+                      onRunProjectScript={(script) => headerProjectScriptActions?.runScript(script)}
+                      onOpenProjectScripts={() => headerProjectScriptActions?.openAddScriptEditor()}
+                    />
+                  </If>
+                </View>
+              </If>
+
+              <If when={registry.initialized() && activeThread() === null}>
+                <WorkspaceEmpty
+                  registry={registry}
+                  onOpenPairing={openPairingDialog}
+                />
+              </If>
+              </If>
+            </View>
+          </ResizablePanel>
+
+          <ResizablePanel
+            size={
+              layout().effectiveInspectorMaximized
+                ? undefined
+                : layout().displayedInspectorWidth
+            }
+            minSize={RIGHT_PANEL_MIN_WIDTH}
+            maxSize={
+              layout().effectiveInspectorMaximized ? undefined : layout().rightPanelMaxWidth
+            }
+            fixed={!layout().effectiveInspectorMaximized}
+            visible={layout().inlineInspectorVisible}
+            onResize={({ size }) => {
+              if (!layout().inlineInspectorVisible || layout().effectiveInspectorMaximized) return;
+              const maxW = layout().rightPanelMaxWidth;
+              const clamped = Math.max(
+                RIGHT_PANEL_MIN_WIDTH,
+                Math.min(maxW, Math.round(size)),
+              );
+              // Do not permanently clobber a wider desktop preference during a narrow window clamp.
+              if (clamped === maxW && inspectorWidth() > maxW) return;
+              inspectorWidth.set(clamped);
+              writeRightPanelWidth(clamped, storage);
+            }}
+            class="h-full min-w-0"
+          >
+            <View
+              ref={(el) => {
+                inspectorContainer = el as FocusableElementLike | null;
+              }}
+              onFocusIn={() => {
+                inspectorFocusWithin = true;
+                if (activeVimMode.enabled()) activeVimMode.activePane.set("right");
+              }}
+              onFocusOut={() => {
+                handleContainerFocusOut(
+                  () => inspectorContainer,
+                  (within) => {
+                    inspectorFocusWithin = within;
+                  },
+                );
+              }}
+              class="relative h-full w-full"
+              testID="workspace-inspector-panel"
+            >
+              <If when={layout().inlineInspectorVisible}>
+                  {renderRightPanel("inline", () => closeInspector(true))}
+              </If>
+            </View>
+          </ResizablePanel>
+        </ResizablePanelGroup>
+
+        <If when={layout().mobileSidebarVisible}>
+          <View class="absolute inset-0 z-30 flex-row" testID="mobile-sidebar-overlay">
+            <View
+              ref={(el) => {
+                sidebarContainer = el as FocusableElementLike | null;
+              }}
+              onFocusIn={() => {
+                sidebarFocusWithin = true;
+              }}
+              onFocusOut={() => {
+                handleContainerFocusOut(
+                  () => sidebarContainer,
+                  (within) => {
+                    sidebarFocusWithin = within;
+                  },
+                );
+              }}
+              style={{
+                width: layout().overlaySidebarWidth,
+                ...(panelAnimation().active
+                  ? { transitionDuration: `${panelAnimation().durationMs}ms` }
+                  : {}),
+              }}
+              class="h-full shrink-0 border-r border-sidebar-border bg-sidebar shadow-lg"
+              testID="mobile-sidebar-drawer"
+            >
               <Sidebar
                 notifications={notifications}
                 registry={registry}
@@ -1722,13 +2263,22 @@ export function Workspace(props: WorkspaceProps) {
                 onOpenSettings={openGeneralSettings}
                 onOpenProjectSettings={openProjectSettings}
                 activePage={activeMainPage}
-                onOpenPage={(page) => registry.navigate({ page, needsYouTopic: null })}
-                onOpenTopicOverview={openTopicOverview}
-                onOpenAttentionItem={openAttentionItemInChat}
+                onOpenPage={(page) => {
+                  registry.navigate({ page, needsYouTopic: null });
+                  closeMobileSidebar(false);
+                }}
+                onOpenTopicOverview={(environmentId, topicId) => {
+                  openTopicOverview(environmentId, topicId);
+                  closeMobileSidebar(false);
+                }}
+                onOpenAttentionItem={(entry) => {
+                  openAttentionItemInChat(entry);
+                  closeMobileSidebar(false);
+                }}
                 openAddProjectSignal={openAddProjectCounter}
-                onCollapseSidebar={() => setSidebarOpen(false)}
+                onCollapseSidebar={() => closeMobileSidebar(true)}
                 onResetSidebarWidth={resetSidebarWidth}
-                titleBarLeftInset={titleBarInsets().sidebarLeftInset}
+                titleBarLeftInset={expandedSidebarLeftInset()}
                 vimActive={computed(() => vimPaneIndicatorVisible("sidebar"))}
                 vimCursorKey={vimCursorKey}
                 onVimCursorKeyChange={(key) => vimCursorKey.set(key)}
@@ -1736,6 +2286,7 @@ export function Workspace(props: WorkspaceProps) {
                   sidebarVimController = controller;
                 }}
                 onOpenSideChat={({ environmentId, parentThreadId, threadId }) => {
+                  closeMobileSidebar(false);
                   const parent = findThreadShell(environmentId, parentThreadId);
                   registry.navigate(
                     parent !== null
@@ -1745,676 +2296,140 @@ export function Workspace(props: WorkspaceProps) {
                   openSideChatTabInInspector({ threadId });
                 }}
               />
-            </If>
-          </View>
-        </ResizablePanel>
-
-        <ResizablePanel
-          class="h-full min-w-0"
-          visible={!layout().chatColumnMaximizedAway}
-        >
-          <View
-            class="relative h-full flex-1 flex-col min-w-0 bg-background"
-            testID="workspace-chat-panel"
-            onFocusIn={() => {
-              if (activeVimMode.enabled()) activeVimMode.activePane.set("timeline");
-            }}
-          >
-            <If when={!sidebarOpen()}>
-              <View
-                class="absolute left-3 top-2.5 z-20 rounded-md bg-background/90"
-                style={
-                  titleBarInsets().headerLeftInset > 0
-                    ? { left: titleBarInsets().headerLeftInset }
-                    : undefined
-                }
-              >
-                <UiIconButton
-                  icon="panelLeft"
-                  size="sm"
-                  accessibilityLabel="Show sidebar"
-                  onPress={() => setSidebarOpen(true)}
-                  testID="workspace-show-sidebar"
-                />
-              </View>
-            </If>
-
-            <If when={activeMainPage() === "all-topics"}>
-              <AllTopicsPage
-                registry={registry}
-                onOpenTopicOverview={openTopicOverview}
-                onOpenTopicNeedsYou={(environmentId, topicId, title) => {
-                  registry.navigate({ page: "needs-you", needsYouTopic: { environmentId, topicId, title } });
-                }}
-                onBackToChat={() => registry.navigate({ page: "chat" })}
-                titleBarLeftInset={
-                  titleBarInsets().headerLeftInset > 0
-                    ? titleBarInsets().headerLeftInset + (!sidebarOpen() ? 36 : 0)
-                    : !sidebarOpen()
-                      ? 44
-                      : 0
-                }
-                titleBarRightInset={titleBarInsets().headerRightInset}
-              />
-            </If>
-
-            <If when={activeMainPage() === "needs-you"}>
-              <NeedsYouPage
-                registry={registry}
-                topicFilter={needsYouTopicFilter()}
-                onClearTopicFilter={() => registry.navigate({ needsYouTopic: null })}
-                onOpenAttentionItem={openAttentionItemInChat}
-                onBackToChat={() => registry.navigate({ page: "chat" })}
-                titleBarLeftInset={
-                  titleBarInsets().headerLeftInset > 0
-                    ? titleBarInsets().headerLeftInset + (!sidebarOpen() ? 36 : 0)
-                    : !sidebarOpen()
-                      ? 44
-                      : 0
-                }
-                titleBarRightInset={titleBarInsets().headerRightInset}
-              />
-            </If>
-
-            <If when={activeMainPage() === "pull-requests"}>
-              <PullRequestsPage
-                registry={registry}
-                titleBarLeftInset={
-                  titleBarInsets().headerLeftInset > 0
-                    ? titleBarInsets().headerLeftInset + (!sidebarOpen() ? 36 : 0)
-                    : !sidebarOpen()
-                      ? 44
-                      : 0
-                }
-                titleBarRightInset={titleBarInsets().headerRightInset}
-                onOpenThread={(envId, projId, tid) => {
-                  registry.navigate({ page: "chat", environmentId: envId, projectId: projId, threadId: tid });
-                }}
-              />
-            </If>
-
-            <If when={activeMainPage() === "issues"}>
-              <IssuesPage
-                registry={registry}
-                titleBarLeftInset={
-                  titleBarInsets().headerLeftInset > 0
-                    ? titleBarInsets().headerLeftInset + (!sidebarOpen() ? 36 : 0)
-                    : !sidebarOpen()
-                      ? 44
-                      : 0
-                }
-                titleBarRightInset={titleBarInsets().headerRightInset}
-                onOpenThread={(envId, projId, tid) => {
-                  registry.navigate({ page: "chat", environmentId: envId, projectId: projId, threadId: tid });
-                }}
-              />
-            </If>
-
-            <If when={activeMainPage() === "chat" ? remoteThreadView() : null}>
-              {(view) => (
-                <RemoteThreadView
-                  registry={registry}
-                  state={view().state}
-                  titleBarLeftInset={
-                    titleBarInsets().headerLeftInset > 0
-                      ? titleBarInsets().headerLeftInset + (!sidebarOpen() ? 36 : 0)
-                      : !sidebarOpen()
-                        ? 44
-                        : 0
-                  }
-                  titleBarRightInset={titleBarInsets().headerRightInset}
-                  onClose={() => remoteThreadView.set(null)}
-                  onConnected={(state) => void handleRemoteConnected(state)}
-                  onPairWithCode={(prefill) => {
-                    remotePairingPrefill.set(prefill);
-                    pairingOpen.set(true);
-                  }}
-                />
-              )}
-            </If>
-
-            <If when={activeMainPage() === "chat" && remoteThreadView() === null}>
-            <ChatHeader
-              onOpenSubagent={openSubagentInInspector}
-              onOpenPullRequest={openPullRequestInInspector}
-              onOpenIssue={openIssueInInspector}
-              onOpenChanges={openChangesInInspector}
-              createPrRequestNonce={createPrRequestNonce()}
-              registry={registry}
-              inspectorOpen={inspectorOpen()}
-              onToggleInspector={toggleInspector}
-              threadDetailsPresentation={threadDetailsLayout().mode}
-              threadDetailsOpen={threadDetailsOpen()}
-              onToggleThreadDetailsInline={toggleThreadDetailsInline}
-              onThreadDetailsPopoverOpenChange={setThreadDetailsPopoverOpen}
-              onRegisterProjectScriptActions={(actions) => {
-                headerProjectScriptActions = actions;
-              }}
-              onOpenHandoff={openHandoffDialog}
-              onOpenCommandPalette={openCommandPaletteDialog}
-              onOpenTerminal={terminalId => { panelJump.request({ kind: "terminal", terminalId }); openInspector(); }}
-              onOpenScriptPreview={preview => { panelJump.request({ kind: "preview", preview }); openInspector(); }}
-              titleBarLeftInset={
-                titleBarInsets().headerLeftInset > 0
-                  ? titleBarInsets().headerLeftInset + (!sidebarOpen() ? 36 : 0)
-                  : 0
-              }
-              titleBarRightInset={titleBarInsets().headerRightInset}
-              titleBarLeadingOffset={
-                !sidebarOpen() && titleBarInsets().headerLeftInset > 0 ? 24 : 0
-              }
-              topicViewMode={topicViewMode}
-              onChangeTopicViewMode={(mode) => registry.navigate({ topicView: mode })}
-            />
-
-            <If when={updater.bannerVisible()}>
-              <Alert
-                icon="download"
-                testID="workspace-update-banner"
-                class="shrink-0 flex-row items-center justify-between gap-2 rounded-none border-x-0 border-t-0 border-b border-border/70 bg-primary/8 px-3 py-1"
-              >
-                <View class="flex-1 min-w-0 flex-row items-center gap-2">
-                  <UiBadge
-                    label={`v${updater.state().availableVersion ?? ""}`}
-                    tone={updater.state().status === "ready" ? "success" : "accent"}
-                    mono
-                  />
-                  <AlertDescription
-                    description={
-                      updater.state().status === "ready"
-                        ? "Update downloaded and ready to install."
-                        : "A new version of c-gear is available."
-                    }
-                    class="flex-1 min-w-0 truncate text-xs text-foreground"
-                  />
-                </View>
-                <View class="shrink-0 flex-row items-center gap-1">
-                  <If when={updater.state().status === "available" && updater.state().canInstall}>
-                    <ShadcnButton
-                      size="xs"
-                      variant="default"
-                      label="Download"
-                      onPress={() => void updater.downloadUpdate()}
-                      testID="workspace-update-banner-download"
-                      class="h-6 px-2 text-xs"
-                    />
-                  </If>
-                  <If when={updater.state().status === "ready"}>
-                    <ShadcnButton
-                      size="xs"
-                      variant="default"
-                      label="Restart to Update"
-                      onPress={() => void updater.installAndRestart()}
-                      testID="workspace-update-banner-restart"
-                      class="h-6 px-2 text-xs"
-                    />
-                  </If>
-                  <UiIconButton
-                    icon="x"
-                    size="xs"
-                    accessibilityLabel="Dismiss update notice"
-                    onPress={() => updater.dismissBanner(updater.state().availableVersion ?? undefined)}
-                    testID="workspace-update-banner-dismiss"
-                  />
-                </View>
-              </Alert>
-            </If>
-
-            <If when={skippedNavBanner()}>
-              {(message) => (
-                <Alert
-                  testID="workspace-nav-skipped-banner"
-                  class="shrink-0 flex-row items-center justify-between gap-2 rounded-none border-x-0 border-t-0 border-b border-border bg-muted/60 px-3 py-1"
-                >
-                  <AlertDescription
-                    description={message()}
-                    class="flex-1 min-w-0 truncate text-xs text-muted-foreground"
-                  />
-                  <UiIconButton
-                    icon="x"
-                    size="xs"
-                    accessibilityLabel="Dismiss navigation notice"
-                    onPress={dismissSkippedNavBanner}
-                    testID="workspace-nav-skipped-dismiss"
-                  />
-                </Alert>
-              )}
-            </If>
-
-            <If when={!registry.initialized()}>
-              <View class="flex-1 flex-row items-center justify-center gap-2 p-8">
-                <Spinner class="size-4 text-muted-foreground" accessibilityLabel="Starting workspace" />
-                <Text class="text-xs text-muted-foreground">Starting workspace…</Text>
-              </View>
-            </If>
-
-            <If when={registry.initialized() && activeThread() !== null && activeTopicInfo() !== null && topicViewMode() === "overview"}>
-              <TopicOverviewPage
-                registry={registry}
-                environmentId={activeTopicInfo()!.environmentId}
-                topic={activeTopicInfo()!.topic}
-                onOpenWorkerThread={(tid) => {
-                  const info = activeTopicInfo();
-                  if (info !== null) {
-                    const worker = registry
-                      .getStore(info.environmentId)
-                      ?.threads()
-                      .find((t) => t.id === tid);
-                    if (worker !== undefined) {
-                      registry.navigate({
-                        topicView: "chat",
-                        environmentId: info.environmentId,
-                        projectId: worker.projectId,
-                        threadId: tid,
-                      });
-                      return;
-                    }
-                  }
-                  openSubagentInInspector(tid);
-                }}
-                onBackToChat={() => openTopicLeadChat()}
-                onOpenLeadMessage={(itemId) => openTopicLeadChat(itemId)}
-              />
-            </If>
-
-            <If when={registry.initialized() && activeThread() !== null && !(activeTopicInfo() !== null && topicViewMode() === "overview")}>
-              <View
-                testID="workspace-chat-canvas"
-                class="relative flex-1 min-h-0"
-                onLayout={({ bounds }) => {
-                  if (bounds.size.width > 0 && bounds.size.height > 0) {
-                    measuredChatCanvasSize.set({
-                      width: bounds.size.width,
-                      height: bounds.size.height,
-                    });
-                  }
-                }}
-              >
-                <View
-                  class="flex-1 min-h-0"
-                  style={
-                    threadDetailsLayout().chatLanePaddingRight > 0
-                      ? { paddingRight: threadDetailsLayout().chatLanePaddingRight }
-                      : undefined
-                  }
-                >
-                  <If when={sideChatErrorBanner() !== null}>
-                    <Alert
-                      variant="destructive"
-                      icon="circle-alert"
-                      testID="workspace-side-chat-error"
-                      class="shrink-0 flex-row items-center justify-between gap-2 rounded-none border-x-0 border-t-0 border-b border-destructive/30 bg-destructive/10 px-3 py-1"
-                    >
-                      <AlertDescription
-                        description={sideChatErrorBanner() ?? ""}
-                        class="flex-1 min-w-0 text-xs"
-                      />
-                      <UiIconButton
-                        icon="x"
-                        size="xs"
-                        accessibilityLabel="Dismiss side chat error"
-                        onPress={() => sideChatErrorBanner.set(null)}
-                      />
-                    </Alert>
-                  </If>
-                  <Timeline
-                    registry={registry}
-                    onOpenThread={openSubagentInInspector}
-                    onOpenFile={openFileInInspector}
-                    onOpenPullRequest={openPullRequestInInspector}
-                    focusedEditor={() => focusedEditor}
-                    onQuoteText={(quote) => {
-                      plainQuote.set(quote);
-                    }}
-                    citationEditorOpen={citationEditorOpen()}
-                    modalOpen={isAnyDialogOpen()}
-                    onQuoteCitation={addActiveCitation}
-                    onAskInSideChat={
-                      sideChatAvailable()
-                        ? (citation) => {
-                            void sideChatController.openDraft({ citation });
-                          }
-                        : undefined
-                    }
-                    onJumpToCitation={jumpToCitationSource}
-                    jumpRequest={timelineJump.current()}
-                    onJumpHandled={timelineJump.handled}
-                    onVimController={(controller) => {
-                      timelineVimController = controller;
-                    }}
-                    sendingStarterPrompt={sendingStarterPrompt()}
-                    onboardingDismissed={onboardingDismissed()}
-                    onSelectStarterPrompt={(request) => void handleSendTopicStarterPrompt(request)}
-                  />
-                  <If when={activeThread()?.lineage.relationshipToParent === "subagent"}>
-                    <MainSubagentStatus registry={registry} />
-                  </If>
-                  <ApprovalBar
-                    registry={registry}
-                    attentionFocus={attentionFocus}
-                    attentionView={attentionView}
-                    onSelectAttentionItem={openAttentionItemInChat}
-                    onReturnToLead={returnToTopicLead}
-                    onDismissAttentionNotice={() =>
-                      attentionFocus.update((state) => ({ ...state, anchor: null }))
-                    }
-                  />
-                  <ChatComposer
-                    registry={registry}
-                    onOpenFile={openFileInInspector}
-                    onEditorFocus={(editor) => {
-                      focusedEditor = editor;
-                      composerFocused.set(editor !== null);
-                    }}
-                    onVimHandle={(handle) => {
-                      composerVimHandle = handle;
-                    }}
-                    onUserInputActivity={markOnboardingDismissed}
-                    pendingQuote={pendingQuote()}
-                    onClearQuote={clearActiveQuote}
-                    pendingTerminalContexts={pendingTerminalContexts()}
-                    onRemoveTerminalContext={removeTerminalContext}
-                    onClearTerminalContexts={clearTerminalContexts}
-                    citationInsertRequest={citationInsertRequest()}
-                    onCitationEditorOpenChange={(open) => citationEditorOpen.set(open)}
-                    onJumpToCitation={jumpToCitationSource}
-                    onSideChat={({ prompt, citations }) => {
-                      if (prompt === "" && (citations?.length ?? 0) > 0) {
-                        return sideChatController.openDraft({ citation: citations![0]! });
-                      }
-                      const finalPrompt =
-                        citations && citations.length > 0
-                          ? formatAssistantCitationsForPrompt(citations, prompt)
-                          : prompt;
-                      return sideChatController.open(
-                        finalPrompt !== "" ? { prompt: finalPrompt } : undefined,
-                      );
-                    }}
-                    sideChatAvailable={sideChatAvailable()}
-                    sideChatDisabledReason={sideChatDisabledReason()}
-                    sendRequestNonce={composerSendNonce()}
-                  />
-                </View>
-
-                <If when={threadDetailsLayout().inlineVisible}>
-                  <ThreadDetailsInlineCard
-                    registry={registry}
-                    width={threadDetailsLayout().cardWidth}
-                    gap={threadDetailsLayout().cardGap}
-                    maxHeight={threadDetailsLayout().cardMaxHeight}
-                    onOpenSubagent={openSubagentInInspector}
-                    onOpenPullRequest={openPullRequestInInspector}
-                    onOpenIssue={openIssueInInspector}
-                    onOpenChanges={openChangesInInspector}
-                    onRunProjectScript={(script) => headerProjectScriptActions?.runScript(script)}
-                    onOpenProjectScripts={() => headerProjectScriptActions?.openAddScriptEditor()}
-                  />
-                </If>
-              </View>
-            </If>
-
-            <If when={registry.initialized() && activeThread() === null}>
-              <WorkspaceEmpty
-                registry={registry}
-                onOpenPairing={openPairingDialog}
-              />
-            </If>
-            </If>
-          </View>
-        </ResizablePanel>
-
-        <ResizablePanel
-          size={
-            layout().effectiveInspectorMaximized
-              ? undefined
-              : layout().displayedInspectorWidth
-          }
-          minSize={RIGHT_PANEL_MIN_WIDTH}
-          maxSize={
-            layout().effectiveInspectorMaximized ? undefined : layout().rightPanelMaxWidth
-          }
-          fixed={!layout().effectiveInspectorMaximized}
-          visible={layout().inlineInspectorVisible}
-          onResize={({ size }) => {
-            if (!layout().inlineInspectorVisible || layout().effectiveInspectorMaximized) return;
-            const maxW = layout().rightPanelMaxWidth;
-            const clamped = Math.max(
-              RIGHT_PANEL_MIN_WIDTH,
-              Math.min(maxW, Math.round(size)),
-            );
-            // Do not permanently clobber a wider desktop preference during a narrow window clamp.
-            if (clamped === maxW && inspectorWidth() > maxW) return;
-            inspectorWidth.set(clamped);
-            writeRightPanelWidth(clamped, storage);
-          }}
-          class="h-full min-w-0"
-        >
-          <View
-            ref={(el) => {
-              inspectorContainer = el as FocusableElementLike | null;
-            }}
-            onFocusIn={() => {
-              inspectorFocusWithin = true;
-              if (activeVimMode.enabled()) activeVimMode.activePane.set("right");
-            }}
-            onFocusOut={() => {
-              handleContainerFocusOut(
-                () => inspectorContainer,
-                (within) => {
-                  inspectorFocusWithin = within;
-                },
-              );
-            }}
-            class="relative h-full w-full"
-            testID="workspace-inspector-panel"
-          >
-            <If when={layout().inlineInspectorVisible}>
-                {renderRightPanel("inline", () => closeInspector(true))}
-            </If>
-          </View>
-        </ResizablePanel>
-      </ResizablePanelGroup>
-
-      <If when={layout().mobileSidebarVisible}>
-        <View class="absolute inset-0 z-30 flex-row" testID="mobile-sidebar-overlay">
-          <View
-            ref={(el) => {
-              sidebarContainer = el as FocusableElementLike | null;
-            }}
-            onFocusIn={() => {
-              sidebarFocusWithin = true;
-            }}
-            onFocusOut={() => {
-              handleContainerFocusOut(
-                () => sidebarContainer,
-                (within) => {
-                  sidebarFocusWithin = within;
-                },
-              );
-            }}
-            style={{
-              width: layout().overlaySidebarWidth,
-              ...(panelAnimation().active
-                ? { transitionDuration: `${panelAnimation().durationMs}ms` }
-                : {}),
-            }}
-            class="h-full shrink-0 border-r border-sidebar-border bg-sidebar shadow-lg"
-            testID="mobile-sidebar-drawer"
-          >
-            <Sidebar
-              notifications={notifications}
-              registry={registry}
-              onOpenPairing={openPairingDialog}
-              onOpenCommandPalette={openCommandPaletteDialog}
-              onOpenSettings={openGeneralSettings}
-              onOpenProjectSettings={openProjectSettings}
-              activePage={activeMainPage}
-              onOpenPage={(page) => {
-                registry.navigate({ page, needsYouTopic: null });
-                closeMobileSidebar(false);
-              }}
-              onOpenTopicOverview={(environmentId, topicId) => {
-                openTopicOverview(environmentId, topicId);
-                closeMobileSidebar(false);
-              }}
-              onOpenAttentionItem={(entry) => {
-                openAttentionItemInChat(entry);
-                closeMobileSidebar(false);
-              }}
-              openAddProjectSignal={openAddProjectCounter}
-              onCollapseSidebar={() => closeMobileSidebar(true)}
-              onResetSidebarWidth={resetSidebarWidth}
-              titleBarLeftInset={expandedSidebarLeftInset()}
-              vimActive={computed(() => vimPaneIndicatorVisible("sidebar"))}
-              vimCursorKey={vimCursorKey}
-              onVimCursorKeyChange={(key) => vimCursorKey.set(key)}
-              onVimController={(controller) => {
-                sidebarVimController = controller;
-              }}
-              onOpenSideChat={({ environmentId, parentThreadId, threadId }) => {
-                closeMobileSidebar(false);
-                const parent = findThreadShell(environmentId, parentThreadId);
-                registry.navigate(
-                  parent !== null
-                    ? { page: "chat", environmentId, projectId: parent.projectId, threadId: parent.id }
-                    : { page: "chat" },
-                );
-                openSideChatTabInInspector({ threadId });
-              }}
-            />
-          </View>
-          <Button
-            onPress={() => closeMobileSidebar(true)}
-            accessibilityLabel="Dismiss sidebar"
-            class="flex-1 bg-black/35"
-            testID="mobile-sidebar-backdrop"
-          />
-        </View>
-      </If>
-
-      <If when={layout().overlayInspectorVisible}>
-        <View class="absolute inset-0 z-30 flex-row" testID="inspector-overlay">
-          <If when={layout().overlayInspectorWidth < (effectiveViewportWidth() ?? Infinity)}>
+            </View>
             <Button
-              onPress={() => closeInspectorOverlay(true)}
-              accessibilityLabel="Dismiss inspector"
+              onPress={() => closeMobileSidebar(true)}
+              accessibilityLabel="Dismiss sidebar"
               class="flex-1 bg-black/35"
-              testID="inspector-overlay-backdrop"
+              testID="mobile-sidebar-backdrop"
             />
-          </If>
-          <View
-            ref={(el) => {
-              inspectorContainer = el as FocusableElementLike | null;
-            }}
-            onFocusIn={() => {
-              inspectorFocusWithin = true;
-            }}
-            onFocusOut={() => {
-              handleContainerFocusOut(
-                () => inspectorContainer,
-                (within) => {
-                  inspectorFocusWithin = within;
-                },
-              );
-            }}
-            style={{
-              width: layout().overlayInspectorWidth,
-              ...(panelAnimation().active
-                ? { transitionDuration: `${panelAnimation().durationMs}ms` }
-                : {}),
-            }}
-            class="h-full shrink-0 border-l border-border bg-background shadow-lg"
-            testID="inspector-overlay-drawer"
-          >
-            {renderRightPanel("overlay", () => closeInspectorOverlay(true))}
           </View>
-        </View>
-      </If>
+        </If>
 
-      <If when={pairingOpen()}>
-        <PairingDialog
-          registry={registry}
-          open={pairingOpen()}
-          onOpenChange={(open) => {
-            pairingOpen.set(open);
-            if (!open) remotePairingPrefill.set(null);
-          }}
-          prefill={remotePairingPrefill()}
-          onPaired={(environmentId) => {
-            const view = remoteThreadView();
-            if (view !== null && view.state.target.remoteEnvironmentId === environmentId) {
-              void handleRemoteConnected(view.state);
-            }
-          }}
-        />
-      </If>
-      <If when={handoffOpen()}>
-        <HandoffDialog
-          registry={registry}
-          open={handoffOpen()}
-          onOpenChange={(open) => handoffOpen.set(open)}
-        />
-      </If>
-      <If when={commandPaletteOpen()}>
-        <CommandPalette
-          keybindings={activeKeybindings}
-          onOpenSettingsTarget={(target) => {
-            if (target.environmentId !== registry.activeEnvironmentId()) return;
-            closeOverlaysForDialog();
-            settingsInitialSection.set(target.section);
-            settingsInitialProjectId.set(target.projectId ?? null);
-            settingsInitialTarget.set(target.targetId);
-            settingsOpen.set(true);
-          }}
-          registry={registry}
-          open={commandPaletteOpen()}
-          onOpenChange={(open) => commandPaletteOpen.set(open)}
-          onOpenPairing={openPairingDialog}
-          onToggleInspector={toggleInspector}
-          onOpenSettings={openGeneralSettings}
-          onOpenPage={(page) => registry.navigate({ page, needsYouTopic: null })}
-          onOpenAddProject={openAddProject}
-          onCreateScratchProject={createScratchProject}
-          onSelectSearchHit={(envId, projectId, threadId, itemId) => {
-            const targetShell = findThreadShell(envId, threadId);
-            if (targetShell !== null && targetShell.sideChat === true && targetShell.lineage.parentThreadId) {
-              openThreadWithSideChatRoute(envId, threadId, itemId);
-              return;
-            }
-            registry.navigate({ page: "chat", environmentId: envId, projectId, threadId });
-            if (itemId !== null) timelineJump.request({ kind: "item", itemId });
-          }}
-        />
-      </If>
-      <If when={settingsOpen()}>
-        <SettingsDialog
-          notifications={notifications}
-          initialTarget={settingsInitialTarget()}
-          keybindings={activeKeybindings}
-          vimMode={activeVimMode}
-          registry={registry}
-          localBackendManager={props.localBackendManager}
-          updater={updater}
-          open={settingsOpen()}
-          initialSection={settingsInitialSection()}
-          initialProjectId={settingsInitialProjectId()}
-          onOpenAddProject={openAddProject}
-          onOpenChange={(open) => {
-            settingsOpen.set(open);
-            if (!open) {
-              settingsInitialTarget.set(undefined);
-              settingsInitialSection.set(undefined);
-              settingsInitialProjectId.set(null);
-            }
-          }}
-          onOpenPairing={() => {
-            settingsOpen.set(false);
-            openPairingDialog();
-          }}
-        />
-      </If>
-      <VimModeOverlay vimMode={activeVimMode} />
-    </View>
+        <If when={layout().overlayInspectorVisible}>
+          <View class="absolute inset-0 z-30 flex-row" testID="inspector-overlay">
+            <If when={layout().overlayInspectorWidth < (effectiveViewportWidth() ?? Infinity)}>
+              <Button
+                onPress={() => closeInspectorOverlay(true)}
+                accessibilityLabel="Dismiss inspector"
+                class="flex-1 bg-black/35"
+                testID="inspector-overlay-backdrop"
+              />
+            </If>
+            <View
+              ref={(el) => {
+                inspectorContainer = el as FocusableElementLike | null;
+              }}
+              onFocusIn={() => {
+                inspectorFocusWithin = true;
+              }}
+              onFocusOut={() => {
+                handleContainerFocusOut(
+                  () => inspectorContainer,
+                  (within) => {
+                    inspectorFocusWithin = within;
+                  },
+                );
+              }}
+              style={{
+                width: layout().overlayInspectorWidth,
+                ...(panelAnimation().active
+                  ? { transitionDuration: `${panelAnimation().durationMs}ms` }
+                  : {}),
+              }}
+              class="h-full shrink-0 border-l border-border bg-background shadow-lg"
+              testID="inspector-overlay-drawer"
+            >
+              {renderRightPanel("overlay", () => closeInspectorOverlay(true))}
+            </View>
+          </View>
+        </If>
+
+        <If when={pairingOpen()}>
+          <PairingDialog
+            registry={registry}
+            open={pairingOpen()}
+            onOpenChange={(open) => {
+              pairingOpen.set(open);
+              if (!open) remotePairingPrefill.set(null);
+            }}
+            prefill={remotePairingPrefill()}
+            onPaired={(environmentId) => {
+              const view = remoteThreadView();
+              if (view !== null && view.state.target.remoteEnvironmentId === environmentId) {
+                void handleRemoteConnected(view.state);
+              }
+            }}
+          />
+        </If>
+        <If when={handoffOpen()}>
+          <HandoffDialog
+            registry={registry}
+            open={handoffOpen()}
+            onOpenChange={(open) => handoffOpen.set(open)}
+          />
+        </If>
+        <If when={commandPaletteOpen()}>
+          <CommandPalette
+            keybindings={activeKeybindings}
+            onOpenSettingsTarget={(target) => {
+              if (target.environmentId !== registry.activeEnvironmentId()) return;
+              closeOverlaysForDialog();
+              settingsInitialSection.set(target.section);
+              settingsInitialProjectId.set(target.projectId ?? null);
+              settingsInitialTarget.set(target.targetId);
+              settingsOpen.set(true);
+            }}
+            registry={registry}
+            open={commandPaletteOpen()}
+            onOpenChange={(open) => commandPaletteOpen.set(open)}
+            onOpenPairing={openPairingDialog}
+            onToggleInspector={toggleInspector}
+            onOpenSettings={openGeneralSettings}
+            onOpenPage={(page) => registry.navigate({ page, needsYouTopic: null })}
+            onOpenAddProject={openAddProject}
+            onCreateScratchProject={createScratchProject}
+            onSelectSearchHit={(envId, projectId, threadId, itemId) => {
+              const targetShell = findThreadShell(envId, threadId);
+              if (targetShell !== null && targetShell.sideChat === true && targetShell.lineage.parentThreadId) {
+                openThreadWithSideChatRoute(envId, threadId, itemId);
+                return;
+              }
+              registry.navigate({ page: "chat", environmentId: envId, projectId, threadId });
+              if (itemId !== null) timelineJump.request({ kind: "item", itemId });
+            }}
+          />
+        </If>
+        <If when={settingsOpen()}>
+          <SettingsDialog
+            notifications={notifications}
+            initialTarget={settingsInitialTarget()}
+            keybindings={activeKeybindings}
+            vimMode={activeVimMode}
+            registry={registry}
+            localBackendManager={props.localBackendManager}
+            updater={updater}
+            open={settingsOpen()}
+            initialSection={settingsInitialSection()}
+            initialProjectId={settingsInitialProjectId()}
+            onOpenAddProject={openAddProject}
+            onOpenChange={(open) => {
+              settingsOpen.set(open);
+              if (!open) {
+                settingsInitialTarget.set(undefined);
+                settingsInitialSection.set(undefined);
+                settingsInitialProjectId.set(null);
+              }
+            }}
+            onOpenPairing={() => {
+              settingsOpen.set(false);
+              openPairingDialog();
+            }}
+          />
+        </If>
+        <VimModeOverlay vimMode={activeVimMode} />
+      </View>
+    </CGearFrame>
   );
 }
 
@@ -2439,6 +2454,12 @@ function WorkspaceEmpty(props: WorkspaceEmptyProps) {
 
   return (
     <View class="flex-1 min-h-0 items-center justify-center bg-background p-8">
+      <If when={props.registry.themeStyle() === "cgear"}>
+        <CGearHexField
+          registry={props.registry}
+          onOpenNeedsYou={() => props.registry.navigate({ page: "needs-you", needsYouTopic: null })}
+        />
+      </If>
       <Empty class="w-full max-w-sm border-0">
         <If when={environments().length === 0}>
           <EmptyHeader>

@@ -54,6 +54,7 @@ import {
   type StatusMeta,
 } from "./logic";
 import { AppearanceSettings } from "./AppearanceSettings";
+import { THEME_STYLE_ITEMS, ThemeStyleSettings, applyThemeStyle, isThemeStyle } from "./ThemeStyleSettings";
 import {
   activeAppearanceTheme,
   beginThemePreview,
@@ -2088,6 +2089,29 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         registerControlRef("theme", handle);
                       }}
                     />
+                  </SettingsRow>
+                  <SettingsRow
+                    targetId="theme-style"
+                    scope="device"
+                    showScopeBadge
+                    highlighted={highlightedTargetId() === "theme-style"}
+                    onTargetRef={registerTargetRef}
+                    title="Style"
+                    description="Clean keeps the neutral look. C-Gear adds the handheld frame, LCD rows and neon hexagons."
+                    control={
+                      <Select
+                        items={THEME_STYLE_ITEMS}
+                        value={props.registry.themeStyle()}
+                        onValueChange={({ value }) => {
+                          if (value !== null && isThemeStyle(value)) void applyThemeStyle(props.registry, value);
+                        }}
+                        accessibilityLabel="Theme style"
+                        testID="settings-theme-style"
+                        class="w-[140px]"
+                      />
+                    }
+                  >
+                    <ThemeStyleSettings registry={props.registry} />
                   </SettingsRow>
                 </SettingsGroup>
 

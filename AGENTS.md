@@ -50,5 +50,6 @@ Choose the smallest relevant checks per change. For documentation, check the dif
 | `/api/rpc/dispatch` & `/api/peer/handoff/receive` raise Axum 2 MiB body limit | `scripts/check-repo.mjs` (`large-body-limit`) |
 | Organize & name tests by module/feature (never dev phases, waves, batches, slices, or ticket IDs) | `scripts/check-repo.mjs` (`no-phase-named-tests`) |
 | `ChangesTab`, `ChatComposer`, `Sidebar`, `FilesTab`, `SettingsDialog`, `Workspace` stay under per-file line ceilings; split a responsibility out instead of raising one (#160) | `scripts/check-repo.mjs` (`ui-component-size-ceiling`) |
+| `CGEAR_THEME` in `src/ui/cgearTheme.ts` defines every `nsh.json` theme token, because `setTheme` replaces the theme whole | `scripts/check-repo.mjs` (`cgear-theme-token-parity`) |
 | `src/contracts.ts` wire parity & UI type safety | `nsh check && nsh test` |
 | Rust workspace correctness & zero warnings | `cargo test --offline --workspace -- --test-threads=1` |

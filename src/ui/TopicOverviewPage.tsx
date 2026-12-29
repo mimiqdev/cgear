@@ -40,6 +40,7 @@ import type {
   TurnItemId,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
+import { statusMarkStyle } from "./cgearTheme";
 import { DelegatedResultCard } from "./DelegatedResultCard";
 import { UiIcon } from "./icons";
 import { describeError, dispatchChecked, environmentById } from "./logic";
@@ -840,6 +841,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
         <If when={!isLead}>
           <View
             class="size-2 shrink-0 rounded-full"
+            style={statusMarkStyle(props.registry.themeStyle())}
             classList={{
               "bg-destructive": node.needsYou || node.status === "failed",
               "bg-primary": !node.needsYou && node.status === "running",
@@ -1020,6 +1022,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
                       >
                         <View
                           class="size-2 shrink-0 rounded-full"
+                          style={statusMarkStyle(props.registry.themeStyle())}
                           classList={{
                             "bg-destructive": needsYou() || status() === "failed",
                             "bg-primary": !needsYou() && status() === "running",
@@ -1085,7 +1088,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
                         </If>
                         <View
                           class="absolute size-[9px] rounded-full"
-                          style={{ left: 6, top: 9 }}
+                          style={{ left: 6, top: 9, ...statusMarkStyle(props.registry.themeStyle()) }}
                           classList={{
                             "bg-destructive": lead().needsYou || lead().status === "failed",
                             "bg-primary": !lead().needsYou && lead().status === "running",
