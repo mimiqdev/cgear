@@ -56,6 +56,14 @@ export interface CodeBlockDisplayMeta {
   readonly canPreviewHtml: boolean;
 }
 
+export interface SanitizedSvgResult {
+  readonly svg: string | null;
+  readonly dataUrl: string | null;
+  readonly safe: boolean;
+  readonly reason: string | null;
+  readonly stripped: readonly string[];
+}
+
 const FENCE_TITLE_ATTR_REGEX =
   /(?:^|\s)(?:title|file(?:name)?)=(?:"(?!\s*")([^"]+)"|'(?!\s*')([^']+)'|([^\s"']\S*))/i;
 const FENCE_FILENAME_CHAR = String.raw`[\p{L}\p{M}\p{N}_@./+$\-]`;
@@ -227,6 +235,511 @@ export function resolveCodeBlockDisplayMeta(
     kind,
     codeForCopy: codeBlockTextForCopy(block.code),
     canPreviewHtml: kind === "html" && !streaming && block.code.trim().length > 0,
+  };
+}
+
+const FORBIDDEN_SVG_TAGS = new Set([
+  "script",
+  "foreignobject",
+  "iframe",
+  "frame",
+  "frameset",
+  "object",
+  "embed",
+  "applet",
+  "portal",
+  "image",
+  "audio",
+  "video",
+  "source",
+  "track",
+  "form",
+  "input",
+  "button",
+  "select",
+  "textarea",
+  "link",
+  "meta",
+  "base",
+  "handler",
+  "animate",
+  "set",
+  "animatemotion",
+  "animatetransform",
+]);
+
+const FORBIDDEN_SVG_ATTRS = new Set([
+  "srcdoc",
+  "formaction",
+  "action",
+  "ping",
+  "src",
+  "poster",
+  "data",
+  "srcset",
+  "target",
+  "xlink:show",
+  "xlink:actuate",
+]);
+
+const SAFE_SVG_FRAGMENT_REGEX = /^#[A-Za-z_][A-Za-z0-9_.:-]*$/;
+const SVG_URL_FUNC_REGEX = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)/gi;
+const UNSAFE_STYLE_TOKEN_REGEX =
+  /(?:@import\b|@font-face\b|image-set\s*\(|expression\s*\(|-moz-binding\s*:|behavior\s*:|javascript\s*:|vbscript\s*:)/i;
+const VIEWBOX_REGEX =
+  /^\s*[-+]?\d*\.?\d+(?:e[-+]?\d+)?[\s,]+[-+]?\d*\.?\d+(?:e[-+]?\d+)?[\s,]+(\d*\.?\d+(?:e[-+]?\d+)?)[\s,]+(\d*\.?\d+(?:e[-+]?\d+)?)\s*$/i;
+
+function decodeBasicXmlEntities(input: string): string {
+  return input
+    .replace(/&#x([0-9a-f]+);?/gi, (_, hex: string) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : "";
+    })
+    .replace(/&#(\d+);?/g, (_, dec: string) => {
+      const code = Number.parseInt(dec, 10);
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : "";
+    })
+    .replace(/&quot;/gi, '"')
+    .replace(/&apos;/gi, "'")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&amp;/gi, "&");
+}
+
+function escapeXmlAttr(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function normalizeCssForInspection(css: string): string {
+  const withoutXml = decodeBasicXmlEntities(css);
+  const withoutComments = withoutXml.replace(/\/\*[\s\S]*?(?:\*\/|$)/g, "");
+  return withoutComments.replace(
+    /\\([0-9a-f]{1,6})[\t\r\n\f ]?|\\(\r\n|[\s\S])/gi,
+    (_, hex: string | undefined, escaped: string | undefined) => {
+      if (hex !== undefined) {
+        const code = Number.parseInt(hex, 16);
+        return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+          ? String.fromCodePoint(code)
+          : "";
+      }
+      if (
+        escaped === undefined ||
+        escaped === "\n" ||
+        escaped === "\r" ||
+        escaped === "\f" ||
+        escaped === "\r\n"
+      ) {
+        return "";
+      }
+      return escaped;
+    },
+  );
+}
+
+function hasUnsafeSvgCss(css: string): boolean {
+  const decoded = normalizeCssForInspection(css);
+  if (UNSAFE_STYLE_TOKEN_REGEX.test(decoded)) return true;
+  SVG_URL_FUNC_REGEX.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = SVG_URL_FUNC_REGEX.exec(decoded)) !== null) {
+    const target = (match[1] ?? match[2] ?? match[3] ?? "").trim();
+    if (!SAFE_SVG_FRAGMENT_REGEX.test(target)) return true;
+  }
+  return false;
+}
+
+function parseTagAttributes(rawAttrs: string): Array<{ name: string; value: string }> {
+  const attrs: Array<{ name: string; value: string }> = [];
+  let i = 0;
+  while (i < rawAttrs.length) {
+    while (i < rawAttrs.length && /[\s/]/.test(rawAttrs[i]!)) i += 1;
+    if (i >= rawAttrs.length) break;
+    const nameStart = i;
+    while (i < rawAttrs.length && !/[\s=/>]/.test(rawAttrs[i]!)) i += 1;
+    const name = rawAttrs.slice(nameStart, i);
+    if (name === "") {
+      i += 1;
+      continue;
+    }
+    while (i < rawAttrs.length && /\s/.test(rawAttrs[i]!)) i += 1;
+    let value = "";
+    if (rawAttrs[i] === "=") {
+      i += 1;
+      while (i < rawAttrs.length && /\s/.test(rawAttrs[i]!)) i += 1;
+      const quote = rawAttrs[i];
+      if (quote === '"' || quote === "'") {
+        i += 1;
+        const valStart = i;
+        while (i < rawAttrs.length && rawAttrs[i] !== quote) i += 1;
+        value = rawAttrs.slice(valStart, i);
+        if (i < rawAttrs.length) i += 1;
+      } else {
+        const valStart = i;
+        while (i < rawAttrs.length && !/[\s>]/.test(rawAttrs[i]!)) i += 1;
+        value = rawAttrs.slice(valStart, i);
+      }
+    }
+    attrs.push({ name, value });
+  }
+  return attrs;
+}
+
+function findTagEnd(input: string, start: number): number {
+  let quote: '"' | "'" | null = null;
+  for (let i = start + 1; i < input.length; i += 1) {
+    const ch = input[i]!;
+    if (quote !== null) {
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === ">") {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Sanitizes a static SVG snippet for isolated `data:image/svg+xml` `<Image>` preview.
+ * Strips active elements (`<script>`, `<foreignObject>`, frames, embeds, `<image>`),
+ * inline `on*` event handlers, and non-fragment `href` / `xlink:href` / `url(...)` references.
+ */
+export function sanitizeStaticSvg(raw: string): SanitizedSvgResult {
+  const strippedSet = new Set<string>();
+  const trimmed = raw.trim();
+  if (trimmed === "") {
+    return {
+      svg: null,
+      dataUrl: null,
+      safe: false,
+      reason: "SVG source is empty.",
+      stripped: [],
+    };
+  }
+  if (/<!\s*(?:doctype|entity)\b/i.test(trimmed)) {
+    return {
+      svg: null,
+      dataUrl: null,
+      safe: false,
+      reason: "SVG contains DOCTYPE or ENTITY declarations; showing source.",
+      stripped: ["doctype/entity"],
+    };
+  }
+
+  const withoutCommentsAndPi = trimmed
+    .replace(/<\?[\s\S]*?\?>/g, "")
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .trim();
+
+  if (!/^<svg(?=[\s/>])/i.test(withoutCommentsAndPi)) {
+    return {
+      svg: null,
+      dataUrl: null,
+      safe: false,
+      reason: "Block does not start with a valid <svg> root element; showing source.",
+      stripped: [],
+    };
+  }
+
+  let out = "";
+  let i = 0;
+  let rootOpened = false;
+  let rootClosed = false;
+  let svgDepth = 0;
+  let hasInnerContent = false;
+  let skipTag: string | null = null;
+  let skipDepth = 0;
+  let pendingStyleAttrs: string | null = null;
+  let pendingStyleBuf = "";
+
+  while (i < withoutCommentsAndPi.length) {
+    const ch = withoutCommentsAndPi[i]!;
+    if (ch !== "<") {
+      const nextLt = withoutCommentsAndPi.indexOf("<", i);
+      const end = nextLt === -1 ? withoutCommentsAndPi.length : nextLt;
+      const text = withoutCommentsAndPi.slice(i, end);
+      if (pendingStyleAttrs !== null) {
+        pendingStyleBuf += text;
+      } else if (skipTag === null) {
+        if (rootClosed) {
+          if (text.trim() !== "") {
+            return {
+              svg: null,
+              dataUrl: null,
+              safe: false,
+              reason: "Unexpected content outside the <svg> root; showing source.",
+              stripped: Array.from(strippedSet),
+            };
+          }
+        } else {
+          if (text.trim() !== "" && svgDepth > 0) hasInnerContent = true;
+          out += text;
+        }
+      }
+      i = end;
+      continue;
+    }
+
+    if (withoutCommentsAndPi.startsWith("<![CDATA[", i)) {
+      const cdataEnd = withoutCommentsAndPi.indexOf("]]>", i + 9);
+      if (cdataEnd === -1) {
+        return {
+          svg: null,
+          dataUrl: null,
+          safe: false,
+          reason: "Unterminated CDATA section in SVG; showing source.",
+          stripped: Array.from(strippedSet),
+        };
+      }
+      const cdataBody = withoutCommentsAndPi.slice(i + 9, cdataEnd);
+      if (pendingStyleAttrs !== null) {
+        pendingStyleBuf += cdataBody;
+      } else if (skipTag === null) {
+        out += withoutCommentsAndPi.slice(i, cdataEnd + 3);
+      }
+      i = cdataEnd + 3;
+      continue;
+    }
+
+    const tagEnd = findTagEnd(withoutCommentsAndPi, i);
+    if (tagEnd === -1) {
+      return {
+        svg: null,
+        dataUrl: null,
+        safe: false,
+        reason: "Malformed or incomplete SVG markup; showing source.",
+        stripped: Array.from(strippedSet),
+      };
+    }
+
+    const inner = withoutCommentsAndPi.slice(i + 1, tagEnd);
+    i = tagEnd + 1;
+
+    const isClosing = inner.startsWith("/");
+    if (isClosing) {
+      const nameMatch = /^\/\s*([A-Za-z][A-Za-z0-9_.:-]*)/.exec(inner);
+      if (nameMatch === null) continue;
+      const lowerName = nameMatch[1]!.toLowerCase();
+
+      if (pendingStyleAttrs !== null) {
+        if (lowerName === "style") {
+          if (hasUnsafeSvgCss(pendingStyleBuf)) {
+            strippedSet.add("unsafe style");
+          } else {
+            const styleBody = /[<&]/.test(pendingStyleBuf)
+              ? `<![CDATA[${pendingStyleBuf.replace(/]]>/g, "]]]]><![CDATA[>")}]]>`
+              : pendingStyleBuf;
+            out += `<style${pendingStyleAttrs}>${styleBody}</style>`;
+            hasInnerContent = true;
+          }
+          pendingStyleAttrs = null;
+          pendingStyleBuf = "";
+        } else {
+          pendingStyleBuf += `</${nameMatch[1]!}>`;
+        }
+        continue;
+      }
+
+      if (skipTag !== null) {
+        if (lowerName === skipTag) {
+          skipDepth -= 1;
+          if (skipDepth === 0) skipTag = null;
+        }
+        continue;
+      }
+
+      if (rootClosed) continue;
+      if (lowerName === "svg") {
+        svgDepth -= 1;
+        out += `</${nameMatch[1]!}>`;
+        if (svgDepth === 0) rootClosed = true;
+      } else {
+        out += `</${nameMatch[1]!}>`;
+      }
+      continue;
+    }
+
+    // Opening or self-closing tag.
+    if (inner.startsWith("!")) {
+      strippedSet.add("declaration");
+      continue;
+    }
+
+    const openMatch = /^([A-Za-z][A-Za-z0-9_.:-]*)([\s\S]*)$/.exec(inner);
+    if (openMatch === null) continue;
+    const rawTagName = openMatch[1]!;
+    const lowerTag = rawTagName.toLowerCase();
+    let rest = openMatch[2] ?? "";
+    const selfClosing = /\/\s*$/.test(rest);
+    if (selfClosing) {
+      rest = rest.replace(/\/\s*$/, "");
+    }
+
+    if (pendingStyleAttrs !== null) {
+      pendingStyleBuf += `<${inner}>`;
+      continue;
+    }
+
+    if (skipTag !== null) {
+      if (lowerTag === skipTag && !selfClosing) skipDepth += 1;
+      continue;
+    }
+
+    if (rootClosed) {
+      return {
+        svg: null,
+        dataUrl: null,
+        safe: false,
+        reason: "Unexpected elements outside the <svg> root; showing source.",
+        stripped: Array.from(strippedSet),
+      };
+    }
+
+    if (FORBIDDEN_SVG_TAGS.has(lowerTag)) {
+      strippedSet.add(lowerTag);
+      if (!selfClosing) {
+        skipTag = lowerTag;
+        skipDepth = 1;
+      }
+      continue;
+    }
+
+    const parsedAttrs = parseTagAttributes(rest);
+    const cleanedAttrs: string[] = [];
+    let hasXmlns = false;
+    let hasWidth = false;
+    let hasHeight = false;
+    let viewBoxValue: string | null = null;
+
+    for (const attr of parsedAttrs) {
+      const lowerAttr = attr.name.toLowerCase();
+      if (lowerAttr.startsWith("on")) {
+        strippedSet.add("event handler");
+        continue;
+      }
+      if (FORBIDDEN_SVG_ATTRS.has(lowerAttr)) {
+        strippedSet.add(lowerAttr);
+        continue;
+      }
+      const decodedVal = decodeBasicXmlEntities(attr.value);
+      if (lowerAttr === "href" || lowerAttr === "xlink:href") {
+        const refCandidate = normalizeSchemeCandidate(decodedVal);
+        if (lowerTag === "a" || !SAFE_SVG_FRAGMENT_REGEX.test(refCandidate)) {
+          strippedSet.add("external/unsafe URL");
+          continue;
+        }
+        cleanedAttrs.push(`${attr.name}="${escapeXmlAttr(decodedVal.trim())}"`);
+        continue;
+      }
+      if (lowerAttr === "style") {
+        if (hasUnsafeSvgCss(decodedVal)) {
+          strippedSet.add("unsafe style");
+          continue;
+        }
+        cleanedAttrs.push(`${attr.name}="${escapeXmlAttr(decodedVal)}"`);
+        continue;
+      }
+      if (hasUnsafeSvgCss(decodedVal)) {
+        strippedSet.add("external/unsafe url()");
+        continue;
+      }
+      if (lowerAttr === "xmlns") hasXmlns = true;
+      if (lowerAttr === "width") hasWidth = true;
+      if (lowerAttr === "height") hasHeight = true;
+      if (lowerAttr === "viewbox") viewBoxValue = decodedVal;
+      cleanedAttrs.push(`${attr.name}="${escapeXmlAttr(decodedVal)}"`);
+    }
+
+    const isRootSvg = !rootOpened && lowerTag === "svg";
+    if (isRootSvg) {
+      rootOpened = true;
+      if (!hasXmlns) {
+        cleanedAttrs.unshift('xmlns="http://www.w3.org/2000/svg"');
+      }
+      if (!hasWidth && !hasHeight && viewBoxValue !== null) {
+        const vb = VIEWBOX_REGEX.exec(viewBoxValue);
+        if (vb !== null) {
+          const w = Number.parseFloat(vb[1]!);
+          const h = Number.parseFloat(vb[2]!);
+          if (Number.isFinite(w) && w > 0 && Number.isFinite(h) && h > 0) {
+            cleanedAttrs.push(`width="${vb[1]!}"`, `height="${vb[2]!}"`);
+          }
+        }
+      }
+    }
+
+    const attrStr = cleanedAttrs.length > 0 ? ` ${cleanedAttrs.join(" ")}` : "";
+
+    if (lowerTag === "style") {
+      if (selfClosing) continue;
+      pendingStyleAttrs = attrStr;
+      pendingStyleBuf = "";
+      continue;
+    }
+
+    if (lowerTag === "svg") {
+      if (selfClosing) {
+        out += `<${rawTagName}${attrStr} />`;
+        if (svgDepth === 0) rootClosed = true;
+      } else {
+        svgDepth += 1;
+        out += `<${rawTagName}${attrStr}>`;
+      }
+    } else {
+      hasInnerContent = true;
+      out += selfClosing
+        ? `<${rawTagName}${attrStr} />`
+        : `<${rawTagName}${attrStr}>`;
+    }
+  }
+
+  if (pendingStyleAttrs !== null) {
+    return {
+      svg: null,
+      dataUrl: null,
+      safe: false,
+      reason: "Unclosed <style> element in SVG; showing source.",
+      stripped: Array.from(strippedSet),
+    };
+  }
+  if (!rootOpened || !rootClosed || svgDepth !== 0) {
+    return {
+      svg: null,
+      dataUrl: null,
+      safe: false,
+      reason: "Incomplete or unbalanced <svg> markup; showing source.",
+      stripped: Array.from(strippedSet),
+    };
+  }
+  const stripped = Array.from(strippedSet);
+  if (!hasInnerContent) {
+    return {
+      svg: null,
+      dataUrl: null,
+      safe: false,
+      reason:
+        stripped.length > 0
+          ? `No safe static SVG content remained after stripping ${stripped.join(", ")}.`
+          : "SVG contains no visible elements to preview.",
+      stripped,
+    };
+  }
+
+  const sanitizedSvg = out.trim();
+  return {
+    svg: sanitizedSvg,
+    dataUrl: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(sanitizedSvg)}`,
+    safe: true,
+    reason: null,
+    stripped,
   };
 }
 
