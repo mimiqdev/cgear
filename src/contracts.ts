@@ -3062,6 +3062,36 @@ export interface UsageSummaryQuery {
   providerInstanceId?: ProviderInstanceId;
 }
 
+export interface TopicUnknownUsageCounts {
+  total: number;
+  lead: number;
+  workers: number;
+  human: number;
+  auto: number;
+  leadAuto: number;
+}
+
+export interface TopicUsageSummaryResponse {
+  topicId: TopicId;
+  days?: number;
+  includesArchivedWorkers: boolean;
+  workerCount: number;
+  archivedWorkerCount: number;
+  remoteDelegationCount: number;
+  totals: UsageTotals;
+  lead: UsageTotals;
+  workers: UsageTotals;
+  human: UsageTotals;
+  auto: UsageTotals;
+  leadAuto: UsageTotals;
+  unknownRuns: TopicUnknownUsageCounts;
+  byModel: UsageModelBucket[];
+}
+
+export interface TopicUsageSummaryQuery {
+  days?: number;
+}
+
 // --- external CLI agent session scan & import ---
 
 export type ExternalAgentProvider = "codex" | "claude" | "antigravity";

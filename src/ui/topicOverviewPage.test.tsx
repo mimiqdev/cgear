@@ -60,6 +60,78 @@ describe("TopicOverviewPage layout and interactions", () => {
       expect(scopeTexts.some((t) => t.includes("Topic Revision:"))).toBe(false);
       expect(scopeTexts.some((t) => t.includes("Lead Session Epoch:"))).toBe(false);
 
+      // Topic usage summary renders inside Scope & Sessions with honest boundaries and reactive range switching.
+      await app.waitFor("id:topic-usage-total-tokens");
+      expect(app.texts("id:topic-usage-total-tokens").join(" ")).toContain("12.0k");
+      expect(app.texts("id:topic-usage-worker-count").join(" ")).toContain("2");
+      expect(app.texts("id:topic-usage-lead-worker-split").join(" ")).toContain("Lead 4.0k");
+      expect(app.texts("id:topic-usage-lead-worker-split").join(" ")).toContain("Workers 8.0k");
+      expect(app.texts("id:topic-usage-human-auto-split").join(" ")).toContain("Human 2.5k");
+      expect(app.texts("id:topic-usage-human-auto-split").join(" ")).toContain("Auto 9.5k");
+      expect(app.texts("id:topic-usage-human-auto-split").join(" ")).toContain("Lead auto-wakes: 1.5k");
+      expect(app.shows("id:topic-usage-unknown-metric")).toBe(true);
+      expect(app.texts("id:topic-usage-models-list").join(" ")).toContain("gpt-5.4");
+      expect(app.texts("id:topic-usage-models-list").join(" ")).toContain("claude-sonnet-4-6");
+      const boundaryText = app.texts("id:topic-usage-boundaries").join(" ");
+      expect(boundaryText).toContain("2 runs with unknown usage (not counted as 0)");
+      expect(boundaryText).toContain("Excludes 1 archived Worker.");
+      expect(boundaryText).toContain("Excludes 1 remote delegation");
+
+      await app.press("id:topic-usage-range-7d");
+      await app.waitUntil(() =>
+        app.texts("id:topic-usage-total-tokens").join(" ").includes("1.5k"),
+      );
+      expect(app.shows("id:topic-usage-unknown-metric")).toBe(false);
+      await app.press("id:topic-usage-range-30d");
+      await app.waitUntil(() =>
+        app.texts("id:topic-usage-total-tokens").join(" ").includes("12.0k"),
+      );
+
+      // Same-query manual refresh error preserves previously loaded totals.
+      await app.press("id:fixture-fail-next-usage");
+      await app.press("id:topic-usage-refresh-btn");
+      await app.waitFor("id:topic-usage-error");
+      expect(app.texts("id:topic-usage-error").join(" ")).toContain("Manual refresh failed");
+      expect(app.texts("id:topic-usage-total-tokens").join(" ")).toContain("12.0k");
+
+      // Switching range to a failing query clears stale totals from the previous range.
+      await app.press("id:topic-usage-range-90d");
+      await app.waitUntil(() =>
+        app.texts("id:topic-usage-error").join(" ").includes("90d usage failed"),
+      );
+      expect(app.shows("id:topic-usage-total-tokens")).toBe(false);
+
+      // Recover back to 30d, then verify switching Topics to a failing Topic also clears stale totals.
+      await app.press("id:topic-usage-range-30d");
+      await app.waitUntil(() =>
+        app.texts("id:topic-usage-total-tokens").join(" ").includes("12.0k"),
+      );
+      await app.press("id:fixture-switch-topic");
+      await app.waitUntil(() =>
+        app.texts("id:topic-usage-error").join(" ").includes("Topic usage unavailable"),
+      );
+      expect(app.shows("id:topic-usage-total-tokens")).toBe(false);
+      await app.press("id:fixture-switch-topic");
+      await app.waitUntil(() =>
+        app.texts("id:topic-usage-total-tokens").join(" ").includes("12.0k"),
+      );
+
+      // Unknown-only auto bucket displays "—" and omits 0% instead of showing 0.
+      await app.press("id:topic-usage-range-all");
+      await app.waitUntil(() =>
+        app.texts("id:topic-usage-total-tokens").join(" ").includes("100"),
+      );
+      const allHumanAutoText = app.texts("id:topic-usage-human-auto-split").join(" ");
+      expect(allHumanAutoText).toContain("Auto —");
+      expect(allHumanAutoText).toContain("(0r · 1?)");
+      expect(allHumanAutoText).not.toContain("Auto 0");
+      expect(allHumanAutoText).not.toContain("(0% · 0r · 1?)");
+      expect(allHumanAutoText).toContain("Lead auto-wakes: — (1 unknown run)");
+      await app.press("id:topic-usage-range-30d");
+      await app.waitUntil(() =>
+        app.texts("id:topic-usage-total-tokens").join(" ").includes("12.0k"),
+      );
+
       // Paused Topic with an automation_paused attention item displays Paused (not Waiting).
       await app.press("id:fixture-toggle-paused-attention");
       await app.waitUntil(() => app.texts("id:topic-overview-status").join(" ").includes("Paused"));
@@ -73,11 +145,13 @@ describe("TopicOverviewPage layout and interactions", () => {
       const headerBox = app.layout("id:topic-overview-header");
       const briefBox = app.layout("id:topic-brief-section");
       const memoryBox = app.layout("id:topic-memory-section");
-      expect(pageBox && headerBox && briefBox && memoryBox).toBeTruthy();
-      if (pageBox && headerBox && briefBox && memoryBox) {
+      const usageBox = app.layout("id:topic-usage-section");
+      expect(pageBox && headerBox && briefBox && memoryBox && usageBox).toBeTruthy();
+      if (pageBox && headerBox && briefBox && memoryBox && usageBox) {
         expect(headerBox.x + headerBox.width).toBeLessThanOrEqual(pageBox.x + pageBox.width + 1);
         expect(briefBox.x + briefBox.width).toBeLessThanOrEqual(pageBox.x + pageBox.width + 1);
         expect(memoryBox.x + memoryBox.width).toBeLessThanOrEqual(pageBox.x + pageBox.width + 1);
+        expect(usageBox.x + usageBox.width).toBeLessThanOrEqual(pageBox.x + pageBox.width + 1);
       }
     } finally {
       app.dispose();

@@ -127,6 +127,8 @@ import type {
   PendingAttentionItem,
   TopicShell,
   TopicStarterSuggestionsResponse,
+  TopicUsageSummaryQuery,
+  TopicUsageSummaryResponse,
   TurnItem,
   TurnItemId,
   UsageSummaryQuery,
@@ -224,6 +226,7 @@ import {
   fetchServerSettings as fetchServerSettingsHttp,
   fetchHostResources as fetchHostResourcesHttp,
   fetchUsageSummary as fetchUsageSummaryHttp,
+  fetchTopicUsageSummary as fetchTopicUsageSummaryHttp,
   getStorageSummary as getStorageSummaryHttp,
   runStorageCleanup as runStorageCleanupHttp,
   fetchTaskFolderInspection,
@@ -4875,6 +4878,20 @@ export class ClientRegistry {
       return connection.store.getTopicDetail(topicId) ?? detail;
     }
     return detail;
+  }
+
+  async fetchTopicUsageSummary(
+    environmentId: EnvironmentId,
+    topicId: TopicId,
+    query?: TopicUsageSummaryQuery,
+  ): Promise<TopicUsageSummaryResponse> {
+    const connection = this.requireConnection(environmentId);
+    return fetchTopicUsageSummaryHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      topicId,
+      query,
+    );
   }
 
   async fetchTopicStarterSuggestions(
