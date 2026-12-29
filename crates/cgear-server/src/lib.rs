@@ -28,6 +28,7 @@ mod settle_scripts;
 mod worktree_setup;
 pub mod settings_api;
 pub mod storage_cleanup;
+pub mod topic_ask_api;
 pub mod topic_onboarding;
 pub mod usage_limit_recovery;
 pub mod workspace_api;

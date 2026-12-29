@@ -365,6 +365,7 @@ Worker 的可见提示仍是 Lead 写的 `task`（即 Lead 的执行计划）。
 | `cgear_topic_memory_supersede` | **仅 Lead** | 将非 `locked` 条目标记为 `superseded`（强制 `expectedRevision`） |
 | `cgear_task_context_get` | Topic Worker（含 blind） | 读取本线程任务的委派上下文：无参数返回索引与过期变化，`itemId` / `slug` / `brief` 按字节分页返回全文（见 §4.3） |
 | `cgear_topic_thread_read` | **仅 Lead** | `(threadId, itemId?, before?, after?, query?, cursor?, maxBytes?)`，有界分页、精准与相邻补读（见下） |
+| `cgear_topic_ask` | **仅 Lead** | 同环境跨 Topic 只读提问（Issue #182）：首次需用户允许（`once`/`always`，可从 UI/API 撤销）；目标 Lead 处于只读模式回答（不可委派、不可改 Memory、不可再发起跨 Topic 提问、不自动恢复暂停状态）；拒绝已归档目标；计入提问方 `max_auto_turns_per_human_turn` 预算；仅回传带来源与时间的有界摘要，绝不暴露原始 Memory、`topic_scratch` 或完整对话；双方时间线均可见。 |
 | `cgear_git_status` | Lead（及普通线程） | 只读 Git 状态摘要（分支、HEAD、ahead/behind、有界 dirty/untracked 列表）；支持 `projectId` 或授权 Worker `threadId`，拒绝 `topic_scratch`、未绑定项目与 `blind` Worker |
 | `cgear_git_diff` | Lead（及普通线程） | 只读、字节有界 Git diff（支持 `statOnly`、`staged`、`baseRef`/`headRef`、`path`、`maxBytes`）；禁用外部 diff/textconv/pager，严格校验 ref/path 并拒绝 `topic_scratch`、未绑定项目与 `blind` Worker |
 | `cgear_git_log` | Lead（及普通线程） | 只读、条数与字节有界 Git 提交历史（`limit` 默认 20、最大 50，支持 `ref`、`path`、`maxBytes`）；拒绝 `topic_scratch`、未绑定项目与 `blind` Worker |

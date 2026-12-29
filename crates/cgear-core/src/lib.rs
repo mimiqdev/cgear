@@ -21,6 +21,7 @@ pub mod streams;
 pub mod thread_fork;
 mod thread_search;
 mod thread_title;
+pub mod topic_asks;
 pub mod topic_commands;
 pub mod topic_export;
 pub mod topic_prompt;
@@ -78,6 +79,7 @@ pub use projection::{
     TOOL_CALL_COMPACT_THRESHOLD_BYTES, ThreadHistoryPagePolicy, compact_tool_call_for_page,
 };
 pub use result_reports::is_result_recovery_run;
+pub use topic_asks::is_topic_ask_run;
 pub use run_output::{
     MAX_OUTPUT_SCHEMA_BYTES, output_instructions, validate_output_against_schema,
     validate_output_schema,

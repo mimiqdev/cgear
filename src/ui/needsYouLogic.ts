@@ -387,6 +387,8 @@ export function formatAttentionKindLabel(kind: AttentionRequestKind): string {
       return "Paused";
     case "summary_interrupted":
       return "Summary interrupted";
+    case "topic_ask_approval":
+      return "Cross-Topic ask";
   }
 }
 
@@ -396,7 +398,8 @@ export function isHighAttentionKind(kind: AttentionRequestKind): boolean {
     kind === "command" ||
     kind === "file_change" ||
     kind === "permission" ||
-    kind === "summary_interrupted"
+    kind === "summary_interrupted" ||
+    kind === "topic_ask_approval"
   );
 }
 

@@ -30,6 +30,7 @@ use crate::event_sink::{
 use crate::peer_store::PeerStore;
 use crate::persistence::{Database, ReadPool};
 use crate::result_reports;
+use crate::topic_asks;
 use crate::projection::{
     EnvironmentMeta, NotificationMailboxEntry, ProjectionStore, ShellSnapshotData,
 };
@@ -63,6 +64,19 @@ pub enum DelegatedResultDeliveryOutcome {
     Deferred,
     Delivered,
     Skipped,
+}
+
+#[derive(Debug, Clone)]
+pub enum TopicAskSubmitOutcome {
+    ApprovalRequired(cgear_contracts::TopicAskRecord),
+    Dispatched {
+        ask: cgear_contracts::TopicAskRecord,
+        target_paused: bool,
+    },
+    Rejected {
+        code: &'static str,
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -436,6 +450,472 @@ impl Orchestrator {
         entry_id: &TopicMemoryEntryId,
     ) -> Result<Vec<TopicMemoryHistoryRecord>> {
         self.with_read_connection(|conn| ProjectionStore::list_topic_memory_history(conn, entry_id))
+    }
+
+    pub fn publish_attention_snapshot(&self) {
+        let payload = {
+            let db = self.db.lock().expect("database mutex poisoned");
+            let conn = db.connection();
+            let seq = ProjectionStore::latest_seq(conn).unwrap_or(0);
+            let items = ProjectionStore::list_pending_attention(conn).unwrap_or_default();
+            (seq, items)
+        };
+        self.hub
+            .publish_shell(cgear_contracts::ShellStreamMessage::AttentionUpdated {
+                seq: payload.0,
+                items: payload.1,
+            });
+    }
+
+    pub fn list_topic_ask_grants(
+        &self,
+        source_topic_id: &TopicId,
+    ) -> Result<Vec<cgear_contracts::TopicAskGrant>> {
+        self.with_read_connection(|conn| topic_asks::list_grants_for_topic(conn, source_topic_id))
+    }
+
+    pub fn list_topic_asks(
+        &self,
+        topic_id: &TopicId,
+        limit: usize,
+    ) -> Result<Vec<cgear_contracts::TopicAskRecord>> {
+        self.with_read_connection(|conn| topic_asks::list_asks_for_topic(conn, topic_id, limit))
+    }
+
+    pub fn get_topic_ask(
+        &self,
+        ask_id: &cgear_contracts::TopicAskId,
+    ) -> Result<Option<cgear_contracts::TopicAskRecord>> {
+        self.with_read_connection(|conn| topic_asks::get_ask(conn, ask_id))
+    }
+
+    pub fn create_topic_ask_grant(
+        &self,
+        source_topic_id: &TopicId,
+        target_topic_id: &TopicId,
+        scope: cgear_contracts::TopicAskGrantScope,
+    ) -> Result<cgear_contracts::TopicAskGrant> {
+        let now = IsoDateTime::now();
+        let grant = {
+            let mut db = self.db.lock().expect("database mutex poisoned");
+            db.transaction(|tx| {
+                let source = ProjectionStore::get_topic_shell(tx, source_topic_id)?
+                    .with_context(|| format!("Source Topic `{source_topic_id}` not found"))?;
+                let target = ProjectionStore::get_topic_shell(tx, target_topic_id)?
+                    .with_context(|| format!("Target Topic `{target_topic_id}` not found"))?;
+                if source.id == target.id {
+                    anyhow::bail!("A Topic cannot grant cross-Topic ask access to itself.");
+                }
+                if target.status == cgear_contracts::TopicStatus::Archived {
+                    anyhow::bail!("Cannot grant ask access to archived Topic `{target_topic_id}`.");
+                }
+                topic_asks::create_grant(tx, &source.id, &target.id, scope, &now)
+            })?
+        };
+        Ok(grant)
+    }
+
+    pub fn revoke_topic_ask_grant(
+        &self,
+        source_topic_id: &TopicId,
+        grant_id: &cgear_contracts::TopicAskGrantId,
+    ) -> Result<Option<cgear_contracts::TopicAskGrant>> {
+        let now = IsoDateTime::now();
+        let mut db = self.db.lock().expect("database mutex poisoned");
+        db.transaction(|tx| topic_asks::revoke_grant(tx, source_topic_id, grant_id, &now))
+    }
+
+    pub async fn submit_topic_ask(
+        &self,
+        source_topic_id: &TopicId,
+        source_thread_id: &ThreadId,
+        source_run_id: &RunId,
+        target_topic_id: &TopicId,
+        question: &str,
+    ) -> Result<TopicAskSubmitOutcome> {
+        let _guard = self.command_lock.lock().await;
+        let trimmed = question.trim();
+        if trimmed.is_empty() {
+            return Ok(TopicAskSubmitOutcome::Rejected {
+                code: "invalid_arguments",
+                message: "`question` must be non-empty.".to_owned(),
+            });
+        }
+        if trimmed.len() > topic_asks::MAX_TOPIC_ASK_QUESTION_BYTES {
+            return Ok(TopicAskSubmitOutcome::Rejected {
+                code: "invalid_arguments",
+                message: format!(
+                    "`question` exceeds maximum allowed size ({} bytes).",
+                    topic_asks::MAX_TOPIC_ASK_QUESTION_BYTES
+                ),
+            });
+        }
+        if source_topic_id == target_topic_id {
+            return Ok(TopicAskSubmitOutcome::Rejected {
+                code: "invalid_arguments",
+                message: "A Topic Lead cannot ask its own Topic.".to_owned(),
+            });
+        }
+
+        let now = IsoDateTime::now();
+        let mut outcome: Option<TopicAskSubmitOutcome> = None;
+        self.sink.write_internal_with(|tx| {
+            if topic_asks::is_topic_ask_run(tx, source_thread_id, source_run_id)? {
+                outcome = Some(TopicAskSubmitOutcome::Rejected {
+                    code: "loop_prevented",
+                    message: "Cannot issue another cross-Topic ask while answering an incoming cross-Topic ask.".to_owned(),
+                });
+                return Ok(InternalWrite::default());
+            }
+            let Some(source_topic) = ProjectionStore::get_topic_shell(tx, source_topic_id)? else {
+                outcome = Some(TopicAskSubmitOutcome::Rejected {
+                    code: "not_found",
+                    message: format!("Source Topic `{source_topic_id}` not found."),
+                });
+                return Ok(InternalWrite::default());
+            };
+            let Some(target_topic) = ProjectionStore::get_topic_shell(tx, target_topic_id)? else {
+                outcome = Some(TopicAskSubmitOutcome::Rejected {
+                    code: "not_found",
+                    message: format!("Target Topic `{target_topic_id}` not found."),
+                });
+                return Ok(InternalWrite::default());
+            };
+            if target_topic.status == cgear_contracts::TopicStatus::Archived {
+                outcome = Some(TopicAskSubmitOutcome::Rejected {
+                    code: "target_archived",
+                    message: format!(
+                        "Target Topic `{}` ({}) is archived and cannot receive cross-Topic asks.",
+                        target_topic.title, target_topic.id
+                    ),
+                });
+                return Ok(InternalWrite::default());
+            }
+
+            let mut events = Vec::new();
+            let mut effects = Vec::new();
+            // Count against the asking Topic's `max_auto_turns_per_human_turn` budget.
+            if !try_consume_topic_auto_turn_budget(tx, &source_topic, &now, &mut events)? {
+                outcome = Some(TopicAskSubmitOutcome::Rejected {
+                    code: "auto_turn_budget_exhausted",
+                    message: format!(
+                        "Asking Topic `{}` exhausted its max_auto_turns_per_human_turn budget ({}) and was paused.",
+                        source_topic.title, source_topic.max_auto_turns_per_human_turn
+                    ),
+                });
+                return Ok(InternalWrite {
+                    events,
+                    effects,
+                    ..Default::default()
+                });
+            }
+
+            let ask_id = cgear_contracts::TopicAskId::generate();
+            let mut ask = cgear_contracts::TopicAskRecord {
+                id: ask_id.clone(),
+                source_topic_id: source_topic.id.clone(),
+                source_topic_title: source_topic.title.clone(),
+                source_thread_id: source_thread_id.clone(),
+                source_run_id: source_run_id.clone(),
+                target_topic_id: target_topic.id.clone(),
+                target_topic_title: target_topic.title.clone(),
+                target_thread_id: target_topic.lead_thread_id.clone(),
+                target_run_id: None,
+                question: trimmed.to_owned(),
+                status: cgear_contracts::TopicAskStatus::PendingApproval,
+                answer_summary: None,
+                answer_truncated: false,
+                answer_total_bytes: None,
+                answer_item_id: None,
+                error: None,
+                grant_id: None,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                answered_at: None,
+            };
+
+            let active_grant =
+                topic_asks::find_active_grant(tx, &source_topic.id, &target_topic.id)?;
+            let Some(grant) = active_grant else {
+                topic_asks::insert_ask(tx, &ask)?;
+                if let Some(mut source_lead) =
+                    ProjectionStore::get_thread_shell(tx, source_thread_id)?
+                {
+                    let note = TurnItem::SystemNote {
+                        id: TurnItemId::generate(),
+                        thread_id: source_lead.id.clone(),
+                        run_id: Some(source_run_id.clone()),
+                        message: format!(
+                            "Cross-Topic ask `{}` to {} (`{}`) requires user approval before sending: {}",
+                            ask.id, target_topic.title, target_topic.id, trimmed
+                        ),
+                        level: SystemNoteLevel::Info,
+                        created_at: now.clone(),
+                    };
+                    ProjectionStore::upsert_turn_item(tx, &note)?;
+                    events.push(thread_event(
+                        &source_lead.id,
+                        OrchestrationEvent::TurnItemUpserted { item: note },
+                    ));
+                    source_lead.item_count =
+                        ProjectionStore::count_turn_items(tx, &source_lead.id)?;
+                    source_lead.updated_at = now.clone();
+                    events.push(thread_event(
+                        &source_lead.id.clone(),
+                        OrchestrationEvent::ThreadUpdated {
+                            thread: source_lead,
+                        },
+                    ));
+                }
+                outcome = Some(TopicAskSubmitOutcome::ApprovalRequired(ask));
+                return Ok(InternalWrite {
+                    events,
+                    effects,
+                    ..Default::default()
+                });
+            };
+
+            topic_asks::consume_grant_if_once(tx, &grant, &now)?;
+            ask.grant_id = Some(grant.id);
+            ask.status = cgear_contracts::TopicAskStatus::Queued;
+            topic_asks::insert_ask(tx, &ask)?;
+            topic_asks::dispatch_ask_to_target_tx(
+                tx,
+                &mut ask,
+                &target_topic,
+                &now,
+                &mut events,
+                &mut effects,
+            )?;
+
+            if let Some(mut source_lead) = ProjectionStore::get_thread_shell(tx, source_thread_id)?
+            {
+                let note_msg = if target_topic.automation_paused {
+                    format!(
+                        "Cross-Topic ask `{}` to {} (`{}`) queued (target Topic is paused): {}",
+                        ask.id, target_topic.title, target_topic.id, trimmed
+                    )
+                } else {
+                    format!(
+                        "Cross-Topic ask `{}` sent to {} (`{}`): {}",
+                        ask.id, target_topic.title, target_topic.id, trimmed
+                    )
+                };
+                let note = TurnItem::SystemNote {
+                    id: TurnItemId::generate(),
+                    thread_id: source_lead.id.clone(),
+                    run_id: Some(source_run_id.clone()),
+                    message: note_msg,
+                    level: SystemNoteLevel::Info,
+                    created_at: now.clone(),
+                };
+                ProjectionStore::upsert_turn_item(tx, &note)?;
+                events.push(thread_event(
+                    &source_lead.id,
+                    OrchestrationEvent::TurnItemUpserted { item: note },
+                ));
+                source_lead.item_count = ProjectionStore::count_turn_items(tx, &source_lead.id)?;
+                source_lead.updated_at = now.clone();
+                events.push(thread_event(
+                    &source_lead.id.clone(),
+                    OrchestrationEvent::ThreadUpdated {
+                        thread: source_lead,
+                    },
+                ));
+            }
+
+            outcome = Some(TopicAskSubmitOutcome::Dispatched {
+                ask,
+                target_paused: target_topic.automation_paused,
+            });
+            Ok(InternalWrite {
+                events,
+                effects,
+                ..Default::default()
+            })
+        })?;
+
+        let result = outcome.unwrap_or_else(|| TopicAskSubmitOutcome::Rejected {
+            code: "internal",
+            message: "Cross-Topic ask submission produced no outcome.".to_owned(),
+        });
+        if matches!(result, TopicAskSubmitOutcome::ApprovalRequired(_)) {
+            self.publish_attention_snapshot();
+        }
+        Ok(result)
+    }
+
+    pub async fn respond_topic_ask_approval(
+        &self,
+        source_topic_id: &TopicId,
+        ask_id: &cgear_contracts::TopicAskId,
+        decision: cgear_contracts::TopicAskApprovalDecision,
+    ) -> Result<Result<cgear_contracts::TopicAskRecord, (u16, String)>> {
+        let _guard = self.command_lock.lock().await;
+        let now = IsoDateTime::now();
+        let mut response: Option<Result<cgear_contracts::TopicAskRecord, (u16, String)>> = None;
+        self.sink.write_internal_with(|tx| {
+            let Some(mut ask) = topic_asks::get_ask(tx, ask_id)? else {
+                response = Some(Err((404, format!("Topic ask `{ask_id}` not found."))));
+                return Ok(InternalWrite::default());
+            };
+            if &ask.source_topic_id != source_topic_id {
+                response = Some(Err((
+                    404,
+                    format!("Topic ask `{ask_id}` does not belong to Topic `{source_topic_id}`."),
+                )));
+                return Ok(InternalWrite::default());
+            }
+            if ask.status != cgear_contracts::TopicAskStatus::PendingApproval {
+                response = Some(Err((
+                    409,
+                    format!(
+                        "Topic ask `{ask_id}` is no longer pending approval (status: {}).",
+                        ask.status.as_str()
+                    ),
+                )));
+                return Ok(InternalWrite::default());
+            }
+            let mut events = Vec::new();
+            let mut effects = Vec::new();
+            match decision {
+                cgear_contracts::TopicAskApprovalDecision::Deny => {
+                    tx.execute(
+                        "UPDATE topic_asks SET status = 'denied', updated_at = ?1 WHERE id = ?2",
+                        params![now.as_str(), ask.id.as_str()],
+                    )?;
+                    ask.status = cgear_contracts::TopicAskStatus::Denied;
+                    ask.updated_at = now.clone();
+                    if let Some(mut source_lead) =
+                        ProjectionStore::get_thread_shell(tx, &ask.source_thread_id)?
+                    {
+                        let note = TurnItem::SystemNote {
+                            id: TurnItemId::generate(),
+                            thread_id: source_lead.id.clone(),
+                            run_id: None,
+                            message: format!(
+                                "Cross-Topic ask `{}` to {} (`{}`) was denied by user.",
+                                ask.id, ask.target_topic_title, ask.target_topic_id
+                            ),
+                            level: SystemNoteLevel::Warning,
+                            created_at: now.clone(),
+                        };
+                        ProjectionStore::upsert_turn_item(tx, &note)?;
+                        events.push(thread_event(
+                            &source_lead.id,
+                            OrchestrationEvent::TurnItemUpserted { item: note },
+                        ));
+                        source_lead.item_count =
+                            ProjectionStore::count_turn_items(tx, &source_lead.id)?;
+                        source_lead.updated_at = now.clone();
+                        events.push(thread_event(
+                            &source_lead.id.clone(),
+                            OrchestrationEvent::ThreadUpdated {
+                                thread: source_lead,
+                            },
+                        ));
+                    }
+                    response = Some(Ok(ask));
+                }
+                cgear_contracts::TopicAskApprovalDecision::AllowOnce
+                | cgear_contracts::TopicAskApprovalDecision::AllowAlways => {
+                    let Some(target_topic) =
+                        ProjectionStore::get_topic_shell(tx, &ask.target_topic_id)?
+                    else {
+                        tx.execute(
+                            "UPDATE topic_asks SET status = 'failed', error = ?1, updated_at = ?2 WHERE id = ?3",
+                            params!["Target Topic not found.", now.as_str(), ask.id.as_str()],
+                        )?;
+                        response = Some(Err((404, "Target Topic not found.".to_owned())));
+                        return Ok(InternalWrite::default());
+                    };
+                    if target_topic.status == cgear_contracts::TopicStatus::Archived {
+                        tx.execute(
+                            "UPDATE topic_asks SET status = 'failed', error = ?1, updated_at = ?2 WHERE id = ?3",
+                            params!["Target Topic is archived.", now.as_str(), ask.id.as_str()],
+                        )?;
+                        response = Some(Err((409, "Target Topic is archived.".to_owned())));
+                        return Ok(InternalWrite::default());
+                    }
+                    let scope = match decision {
+                        cgear_contracts::TopicAskApprovalDecision::AllowOnce => {
+                            cgear_contracts::TopicAskGrantScope::Once
+                        }
+                        cgear_contracts::TopicAskApprovalDecision::AllowAlways => {
+                            cgear_contracts::TopicAskGrantScope::Always
+                        }
+                        cgear_contracts::TopicAskApprovalDecision::Deny => unreachable!(),
+                    };
+                    let grant = topic_asks::create_grant(
+                        tx,
+                        &ask.source_topic_id,
+                        &ask.target_topic_id,
+                        scope,
+                        &now,
+                    )?;
+                    topic_asks::consume_grant_if_once(tx, &grant, &now)?;
+                    ask.grant_id = Some(grant.id);
+                    topic_asks::dispatch_ask_to_target_tx(
+                        tx,
+                        &mut ask,
+                        &target_topic,
+                        &now,
+                        &mut events,
+                        &mut effects,
+                    )?;
+                    if let Some(mut source_lead) =
+                        ProjectionStore::get_thread_shell(tx, &ask.source_thread_id)?
+                    {
+                        let note_msg = if target_topic.automation_paused {
+                            format!(
+                                "Cross-Topic ask `{}` approved ({}) and queued (target Topic {} is paused).",
+                                ask.id,
+                                scope.as_str(),
+                                target_topic.title
+                            )
+                        } else {
+                            format!(
+                                "Cross-Topic ask `{}` approved ({}) and sent to {} (`{}`).",
+                                ask.id,
+                                scope.as_str(),
+                                target_topic.title,
+                                target_topic.id
+                            )
+                        };
+                        let note = TurnItem::SystemNote {
+                            id: TurnItemId::generate(),
+                            thread_id: source_lead.id.clone(),
+                            run_id: None,
+                            message: note_msg,
+                            level: SystemNoteLevel::Info,
+                            created_at: now.clone(),
+                        };
+                        ProjectionStore::upsert_turn_item(tx, &note)?;
+                        events.push(thread_event(
+                            &source_lead.id,
+                            OrchestrationEvent::TurnItemUpserted { item: note },
+                        ));
+                        source_lead.item_count =
+                            ProjectionStore::count_turn_items(tx, &source_lead.id)?;
+                        source_lead.updated_at = now.clone();
+                        events.push(thread_event(
+                            &source_lead.id.clone(),
+                            OrchestrationEvent::ThreadUpdated {
+                                thread: source_lead,
+                            },
+                        ));
+                    }
+                    response = Some(Ok(ask));
+                }
+            }
+            Ok(InternalWrite {
+                events,
+                effects,
+                ..Default::default()
+            })
+        })?;
+        self.publish_attention_snapshot();
+        Ok(response.unwrap_or_else(|| Err((500, "No approval response produced.".to_owned()))))
     }
 
     pub fn get_topic_by_scratch_project_id(
@@ -3362,7 +3842,9 @@ impl Orchestrator {
             thread.active_run_id = None;
             thread.status = ThreadStatus::Idle;
             thread.updated_at = now.clone();
-            if let Some(topic) = topic_for_thread(tx, &thread)?
+            topic_asks::mark_target_run_queued_tx(tx, run_id, &now)?;
+            if !topic_asks::is_budget_exempt_topic_ask_run(tx, thread_id, run_id)?
+                && let Some(topic) = topic_for_thread(tx, &thread)?
                 && thread.id == topic.lead_thread_id
             {
                 let used = read_topic_auto_turns_used(tx, &topic.id)?;
@@ -3587,12 +4069,19 @@ impl Orchestrator {
                     .unwrap_or(false),
                 None => false,
             };
+            let active_is_topic_ask = match parent_thread.active_run_id {
+                Some(ref active_run_id) => {
+                    topic_asks::is_topic_ask_run(tx, parent_thread_id, active_run_id)?
+                }
+                None => false,
+            };
             let can_steer = !parent_thread.queue_held
                 && parent_thread.status == ThreadStatus::Running
                 && steerable_session.as_ref().is_some()
                 && parent_thread.active_run_id.as_ref().is_some()
                 && active_run_allows_steer
-                && !waits_for_human;
+                && !waits_for_human
+                && !active_is_topic_ask;
             let observer_run_id = if let Some((run_id, item)) =
                 merge_waiting_completion(tx, &parent_thread, &batch_tasks)?
             {
@@ -3964,6 +4453,7 @@ impl Orchestrator {
                     let mut events = Vec::new();
                     run.status = RunStatus::Running;
                     run.started_at.get_or_insert_with(|| started_at.clone());
+                    topic_asks::mark_target_run_started_tx(tx, &run_id, &started_at)?;
                     events.push(thread_event(
                         &thread_id,
                         OrchestrationEvent::RunUpdated { run: run.clone() },
@@ -4543,8 +5033,11 @@ impl Orchestrator {
                     thread.last_error = None;
                     thread.updated_at = completed_at.clone();
 
-                    let is_archived = thread.archived_at.is_some();
                     let topic_for_settled = topic_for_thread(tx, &thread)?;
+                    let is_archived = thread.archived_at.is_some()
+                        || topic_for_settled
+                            .as_ref()
+                            .is_some_and(|t| t.status == cgear_contracts::TopicStatus::Archived);
                     let mut topic_automation_paused = topic_for_settled
                         .as_ref()
                         .is_some_and(|t| t.automation_paused);
@@ -4562,8 +5055,12 @@ impl Orchestrator {
                     let mut continuation: Option<(RunRecord, String)> = None;
                     let is_antigravity =
                         thread.model_selection.instance_id.as_str() == "antigravity";
+                    let is_topic_ask_settled =
+                        topic_asks::is_topic_ask_run(tx, &thread_id, &run_id)?;
                     // A re-summarize only quotes Worker output, so its goal markers
-                    // carry no authority and it never advances the goal.
+                    // carry no authority and it never advances the goal. A cross-Topic ask
+                    // turn ignores goal markers and does not count as a goal iteration, but
+                    // still lets B's active goal resume once the ask settles.
                     if !is_archived
                         && !result_reports::is_result_recovery_run(tx, &thread_id, &run_id)?
                         && let Some(goal) = thread.goal.as_mut()
@@ -4573,10 +5070,12 @@ impl Orchestrator {
                             .as_deref()
                             .or(summary.as_deref())
                             .unwrap_or("");
-                        if check_text.contains("<!-- GOAL_COMPLETE -->") {
+                        if !is_topic_ask_settled && check_text.contains("<!-- GOAL_COMPLETE -->") {
                             goal.status = ThreadGoalStatus::Completed;
                             goal.updated_at = completed_at.clone();
-                        } else if check_text.contains("<!-- GOAL_CANCELLED -->") {
+                        } else if !is_topic_ask_settled
+                            && check_text.contains("<!-- GOAL_CANCELLED -->")
+                        {
                             goal.status = ThreadGoalStatus::Cancelled;
                             goal.updated_at = completed_at.clone();
                         } else if !topic_automation_paused
@@ -4584,8 +5083,10 @@ impl Orchestrator {
                         {
                             // Waiting for a child neither consumes the goal budget nor
                             // schedules a competing turn. User queue promotion stays independent.
-                            goal.iterations = goal.iterations.saturating_add(1);
-                            goal.updated_at = completed_at.clone();
+                            if !is_topic_ask_settled {
+                                goal.iterations = goal.iterations.saturating_add(1);
+                                goal.updated_at = completed_at.clone();
+                            }
                             if !is_antigravity
                                 && goal.iterations < 20
                                 && !thread.queue_held
@@ -4741,6 +5242,7 @@ impl Orchestrator {
                         && next_run.created_by == Actor::Agent
                         && let Some(ref topic) = topic_for_settled
                         && thread.id == topic.lead_thread_id
+                        && !topic_asks::is_budget_exempt_topic_ask_run(tx, &thread_id, &next_run.id)?
                         && !try_consume_topic_auto_turn_budget(
                             tx,
                             topic,
@@ -4771,6 +5273,7 @@ impl Orchestrator {
                         next_run.queue_order = None;
                         next_run.runtime_mode = effective_mode;
                         ProjectionStore::upsert_run(tx, &next_run)?;
+                        topic_asks::mark_target_run_started_tx(tx, &next_run.id, &completed_at)?;
                         events.push(thread_event(
                             &thread_id,
                             OrchestrationEvent::RunUpdated {
@@ -4962,6 +5465,16 @@ impl Orchestrator {
                         }
                     }
 
+                    topic_asks::settle_target_run_completed_tx(
+                        tx,
+                        &thread_id,
+                        &run_id,
+                        latest_assistant_text.as_deref().or(summary.as_deref()),
+                        &completed_at,
+                        &mut events,
+                        &mut effects,
+                    )?;
+
                     Ok(InternalWrite {
                         events,
                         effects,
@@ -5132,6 +5645,14 @@ impl Orchestrator {
                             )?);
                         }
                     }
+
+                    topic_asks::settle_target_run_failed_tx(
+                        tx,
+                        &run_id,
+                        topic_asks::TopicAskFailureKind::Failed,
+                        &failed_at,
+                        &mut events,
+                    )?;
 
                     Ok(InternalWrite {
                         events,
@@ -6029,6 +6550,13 @@ fn archive_single_thread(
             run.queue_order = None;
             run.completed_at = Some(now.clone());
             ProjectionStore::upsert_run(tx, &run)?;
+            topic_asks::settle_target_run_failed_tx(
+                tx,
+                &run.id,
+                topic_asks::TopicAskFailureKind::Cancelled,
+                now,
+                events,
+            )?;
             events.push(thread_event(
                 &thread_id,
                 OrchestrationEvent::RunUpdated { run },
@@ -6090,6 +6618,13 @@ fn unarchive_single_thread(
         run.completed_at = Some(now.clone());
         run.error = Some("Thread was archived.".to_owned());
         ProjectionStore::upsert_run(tx, &run)?;
+        topic_asks::settle_target_run_failed_tx(
+            tx,
+            &run.id,
+            topic_asks::TopicAskFailureKind::Archived,
+            now,
+            events,
+        )?;
         events.push(thread_event(
             &thread_id,
             OrchestrationEvent::RunUpdated { run },
@@ -8739,6 +9274,13 @@ fn build_command(
                     active_run.completed_at = Some(now.clone());
                     active_run.error = Some("Superseded by new message".to_owned());
                     ProjectionStore::upsert_run(tx, &active_run)?;
+                    topic_asks::settle_target_run_failed_tx(
+                        tx,
+                        &active_run.id,
+                        topic_asks::TopicAskFailureKind::Interrupted,
+                        &now,
+                        &mut pre_events,
+                    )?;
                     pre_events.push(thread_event(
                         &thread_id,
                         OrchestrationEvent::RunUpdated { run: active_run },
@@ -8932,6 +9474,7 @@ fn build_command(
                 && created_by == Actor::Agent
                 && let Some(ref topic) = topic_for_send
                 && thread.id == topic.lead_thread_id
+                && !topic_asks::is_budget_exempt_topic_ask_run(tx, &thread_id, &run_id)?
                 && !try_consume_topic_auto_turn_budget(tx, topic, &now, &mut events)?
             {
                 should_start_now = false;
@@ -9295,6 +9838,13 @@ fn build_command(
                 run.completed_at = Some(now.clone());
                 run.error = reason.clone();
                 ProjectionStore::upsert_run(tx, &run)?;
+                topic_asks::settle_target_run_failed_tx(
+                    tx,
+                    &run.id,
+                    topic_asks::TopicAskFailureKind::Interrupted,
+                    &now,
+                    &mut events,
+                )?;
                 events.push(thread_event(
                     &thread_id,
                     OrchestrationEvent::RunUpdated { run },
@@ -9467,6 +10017,13 @@ fn build_command(
                 run.completed_at = Some(now.clone());
                 run.error = Some("Force stopped by user".to_owned());
                 ProjectionStore::upsert_run(tx, &run)?;
+                topic_asks::settle_target_run_failed_tx(
+                    tx,
+                    &run.id,
+                    topic_asks::TopicAskFailureKind::Interrupted,
+                    &now,
+                    &mut events,
+                )?;
                 events.push(thread_event(
                     &thread_id,
                     OrchestrationEvent::RunUpdated { run },
@@ -9689,6 +10246,7 @@ fn build_command(
                 next_run.model_selection = effective_selection.clone();
                 next_run.queue_order = None;
                 next_run.runtime_mode = effective_mode;
+                topic_asks::mark_target_run_started_tx(tx, &next_run.id, &now)?;
                 events.push(thread_event(
                     &thread_id,
                     OrchestrationEvent::RunUpdated {
@@ -9916,6 +10474,13 @@ fn build_command(
                 &thread_id,
                 OrchestrationEvent::RunUpdated { run },
             )];
+            topic_asks::settle_target_run_failed_tx(
+                tx,
+                &run_id,
+                topic_asks::TopicAskFailureKind::Cancelled,
+                &now,
+                &mut events,
+            )?;
             if let Some(mut thread) = ProjectionStore::get_thread_shell(tx, &thread_id)?
                 && thread.active_run_id.as_ref() == Some(&run_id)
             {
@@ -11210,6 +11775,14 @@ fn build_command(
                         .to_owned(),
                 });
             }
+            if topic_asks::is_topic_ask_run(tx, &parent_thread_id, &parent_run_id)? {
+                return Ok(CommandDecision::Reject {
+                    aggregate_kind: AggregateKind::Thread,
+                    aggregate_id: parent_thread_id.to_string(),
+                    command_type,
+                    error: "a read-only cross-Topic ask run cannot delegate Workers".to_owned(),
+                });
+            }
             if ProjectionStore::get_run(tx, &child_run_id)?.is_some() {
                 return Ok(CommandDecision::Reject {
                     aggregate_kind: AggregateKind::Thread,
@@ -12469,7 +13042,13 @@ fn build_command(
                             continue;
                         };
                         if cand_tid == lead_thread_id {
-                            if next_run.created_by == Actor::Agent {
+                            if next_run.created_by == Actor::Agent
+                                && !topic_asks::is_budget_exempt_topic_ask_run(
+                                    tx,
+                                    &cand_tid,
+                                    &next_run.id,
+                                )?
+                            {
                                 let _ = try_consume_topic_auto_turn_budget(
                                     tx,
                                     topic,
@@ -12480,6 +13059,7 @@ fn build_command(
                                 set_topic_auto_turns_used(tx, &topic.id, 0, &now)?;
                             }
                         }
+                        topic_asks::mark_target_run_started_tx(tx, &next_run.id, &now)?;
                         let effective_selection =
                             queued_run_model_selection(&cand_thread, &next_run);
                         let effective_mode = effective_queued_runtime_mode(

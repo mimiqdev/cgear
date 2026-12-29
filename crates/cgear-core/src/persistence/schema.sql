@@ -805,3 +805,52 @@ CREATE TABLE IF NOT EXISTS saved_secrets (
 
 CREATE INDEX IF NOT EXISTS idx_saved_secrets_name
     ON saved_secrets(name ASC);
+
+-- Per-target (or single-use) authorization allowing one Topic Lead to ask another Topic Lead
+-- within the same environment. Revoked grants immediately block subsequent asks.
+CREATE TABLE IF NOT EXISTS topic_ask_grants (
+    id TEXT PRIMARY KEY NOT NULL,
+    source_topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    target_topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    scope TEXT NOT NULL CHECK (scope IN ('once', 'always')),
+    created_at TEXT NOT NULL,
+    consumed_at TEXT,
+    revoked_at TEXT,
+    CHECK (source_topic_id != target_topic_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_topic_ask_grants_pair
+    ON topic_ask_grants(source_topic_id, target_topic_id, revoked_at, consumed_at);
+
+-- Same-environment cross-Topic ask requests and bounded summary answers.
+-- Never stores raw target Memory entries, scratch paths, or full transcripts.
+CREATE TABLE IF NOT EXISTS topic_asks (
+    id TEXT PRIMARY KEY NOT NULL,
+    source_topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    source_thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    source_run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    target_topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    target_thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    target_run_id TEXT REFERENCES runs(id) ON DELETE SET NULL,
+    question TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending_approval', 'queued', 'running', 'answered', 'denied', 'failed')),
+    answer_summary TEXT,
+    answer_truncated INTEGER NOT NULL DEFAULT 0 CHECK (answer_truncated IN (0, 1)),
+    answer_total_bytes INTEGER,
+    answer_item_id TEXT,
+    error TEXT,
+    grant_id TEXT REFERENCES topic_ask_grants(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    answered_at TEXT,
+    CHECK (source_topic_id != target_topic_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_topic_asks_source
+    ON topic_asks(source_topic_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_topic_asks_target
+    ON topic_asks(target_topic_id, status, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_topic_asks_target_run
+    ON topic_asks(target_run_id) WHERE target_run_id IS NOT NULL;

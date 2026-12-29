@@ -63,6 +63,8 @@ entity_id!(SessionId, "sess");
 entity_id!(TopicId, "topic");
 entity_id!(TopicMemoryEntryId, "tmem");
 entity_id!(TopicMemoryHistoryId, "tmemh");
+entity_id!(TopicAskId, "tqa");
+entity_id!(TopicAskGrantId, "tqag");
 
 /// RFC 3339 UTC timestamp string (millisecond precision).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

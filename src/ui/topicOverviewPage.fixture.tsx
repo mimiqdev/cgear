@@ -9,6 +9,7 @@ import type {
   ProviderInstanceId,
   ThreadId,
   ThreadShell,
+  TopicAskGrant,
   TopicDetail,
   TopicMemoryEntry,
   TopicShell,
@@ -208,6 +209,36 @@ export default function TopicOverviewPageFixture() {
     topic: store.topics()[0] ?? INITIAL_TOPIC,
     memoryEntries: MEMORIES,
   });
+
+  let fixtureGrants: TopicAskGrant[] = [
+    {
+      id: "tqag_fixture_1",
+      sourceTopicId: INITIAL_TOPIC.id,
+      targetTopicId: "topic-other",
+      scope: "always",
+      createdAt: "2026-12-29T00:00:00Z",
+    },
+  ];
+  registry.listTopicAskGrants = async () => [...fixtureGrants];
+  registry.createTopicAskGrant = async (_env, sourceTopicId, targetTopicId, scope) => {
+    record(`grant:create:${targetTopicId}:${scope}`);
+    const g = {
+      id: `tqag_${Date.now()}`,
+      sourceTopicId,
+      targetTopicId,
+      scope,
+      createdAt: "2026-12-29T00:00:00Z",
+    };
+    fixtureGrants = [...fixtureGrants, g];
+    return g;
+  };
+  registry.revokeTopicAskGrant = async (_env, _sourceTopicId, grantId) => {
+    record(`grant:revoke:${grantId}`);
+    fixtureGrants = fixtureGrants.map((g) =>
+      g.id === grantId ? { ...g, revokedAt: "2026-12-29T00:01:00Z" } : g,
+    );
+    return fixtureGrants.find((g) => g.id === grantId)!;
+  };
 
   registry.fetchTopicUsageSummary = async (
     _envId,

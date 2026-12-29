@@ -2401,6 +2401,23 @@ fn build_inner_router(state: AppState) -> Router {
             get(get_topic_memory_history),
         )
         .route(
+            "/api/topics/{topic_id}/asks",
+            get(crate::topic_ask_api::get_topic_asks),
+        )
+        .route(
+            "/api/topics/{topic_id}/asks/{ask_id}/respond",
+            post(crate::topic_ask_api::post_respond_topic_ask),
+        )
+        .route(
+            "/api/topics/{topic_id}/ask-grants",
+            get(crate::topic_ask_api::get_topic_ask_grants)
+                .post(crate::topic_ask_api::post_create_topic_ask_grant),
+        )
+        .route(
+            "/api/topics/{topic_id}/ask-grants/{grant_id}/revoke",
+            post(crate::topic_ask_api::post_revoke_topic_ask_grant),
+        )
+        .route(
             "/api/projects/scratch",
             post(workspace_api::post_scratch_project),
         )

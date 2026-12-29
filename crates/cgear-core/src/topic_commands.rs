@@ -97,6 +97,7 @@ fn cascade_archive_topic_threads(
         "UPDATE threads SET lead_status_cascade_json = ?1 WHERE id = ?2",
         rusqlite::params![snapshot_json, topic.lead_thread_id.as_str()],
     )?;
+    crate::topic_asks::cancel_queued_asks_for_target_tx(tx, &topic.id, now, &mut events)?;
     Ok(events)
 }
 
@@ -617,6 +618,14 @@ pub(crate) fn build_topic_command(
                         ));
                     }
                 }
+                // Dispatch any cross-Topic asks queued while this Topic was paused.
+                crate::topic_asks::enqueue_queued_asks_for_target_tx(
+                    tx,
+                    &topic,
+                    &now,
+                    &mut events,
+                    &mut effects,
+                )?;
             }
             Ok(CommandDecision::Commit(CommandCommit {
                 command_id,

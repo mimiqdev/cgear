@@ -36,6 +36,7 @@ import type {
   RuntimeRequest,
   ThreadDetail,
   ThreadId,
+  TopicAskApprovalDecision,
   TurnItem,
   UserInputQuestion,
 } from "../contracts";
@@ -647,6 +648,29 @@ export function ApprovalBar(props: ApprovalBarProps) {
     resummarizeError.set(message === null ? null : { key: focused.key, message });
     resummarizingFromBar.set(false);
   }
+  const answeringAskFromBar = signal(false);
+  async function handleTopicAskFromBar(decision: TopicAskApprovalDecision): Promise<void> {
+    const focused = topicAttentionFocus().focused;
+    const ask = focused?.item.topicAsk;
+    if (!focused || !ask || answeringAskFromBar()) return;
+    answeringAskFromBar.set(true);
+    resummarizeError.set(null);
+    try {
+      await props.registry.respondTopicAskApproval(
+        focused.environmentId,
+        ask.sourceTopicId,
+        ask.askId,
+        decision,
+      );
+    } catch (err) {
+      resummarizeError.set({
+        key: focused.key,
+        message: describeError(err),
+      });
+    } finally {
+      answeringAskFromBar.set(false);
+    }
+  }
   // Subscribe to delegated child threads that report pending requests.
   effect(() => {
     const environmentId = activeEnvId();
@@ -797,7 +821,8 @@ export function ApprovalBar(props: ApprovalBarProps) {
     if (
       focused.item.requestKind === "automation_paused" ||
       focused.item.requestKind === "summary_interrupted" ||
-      focused.item.requestKind === "secret_request"
+      focused.item.requestKind === "secret_request" ||
+      focused.item.requestKind === "topic_ask_approval"
     ) {
       return null;
     }
@@ -966,9 +991,12 @@ export function ApprovalBar(props: ApprovalBarProps) {
                   testID="approval-topic-switcher-title"
                   class="min-w-0 flex-1 truncate text-xs text-muted-foreground"
                 >
-                  {topicAttentionFocus().focused?.threadTitle ??
-                    topicAttentionFocus().focused?.item.title ??
-                    "Topic attention"}
+                  {topicAttentionFocus().focused?.item.requestKind === "topic_ask_approval" &&
+                  topicAttentionFocus().focused?.item.topicAsk !== undefined
+                    ? `${topicAttentionFocus().focused!.item.topicAsk!.sourceTopicTitle} → ${topicAttentionFocus().focused!.item.topicAsk!.targetTopicTitle}`
+                    : topicAttentionFocus().focused?.threadTitle ??
+                      topicAttentionFocus().focused?.item.title ??
+                      "Topic attention"}
                 </Text>
                 <If when={topicAttentionFocus().focused?.stale === true}>
                   <View class="shrink-0 rounded border border-border/70 bg-muted/50 px-1.5 py-0.5">
@@ -1007,6 +1035,41 @@ export function ApprovalBar(props: ApprovalBarProps) {
                     testID="approval-bar-resummarize"
                     class={`h-6 px-2.5 text-[11px] font-medium ${MONOCHROME_PRIMARY_BUTTON_CLASS}`}
                     onPress={() => void handleResummarizeFromBar()}
+                  />
+                </If>
+                <If
+                  when={
+                    topicAttentionFocus().focused?.item.requestKind === "topic_ask_approval" &&
+                    topicAttentionFocus().focused?.item.topicAsk !== undefined &&
+                    topicAttentionFocus().focused?.stale !== true
+                  }
+                >
+                  <Button
+                    variant="default"
+                    size="xs"
+                    label="Allow once"
+                    disabled={answeringAskFromBar()}
+                    testID="approval-bar-ask-allow-once"
+                    class={`h-6 px-2.5 text-[11px] font-medium ${MONOCHROME_PRIMARY_BUTTON_CLASS}`}
+                    onPress={() => void handleTopicAskFromBar("allow_once")}
+                  />
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    label="Always"
+                    disabled={answeringAskFromBar()}
+                    testID="approval-bar-ask-allow-always"
+                    class={`h-6 px-2 text-[11px] font-medium ${SUBTLE_OUTLINE_BUTTON_CLASS}`}
+                    onPress={() => void handleTopicAskFromBar("allow_always")}
+                  />
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    label="Deny"
+                    disabled={answeringAskFromBar()}
+                    testID="approval-bar-ask-deny"
+                    class="h-6 px-2 text-[11px] text-muted-foreground hover:text-destructive"
+                    onPress={() => void handleTopicAskFromBar("deny")}
                   />
                 </If>
                 <If when={topicAttentionItems().length > 1}>
@@ -1058,6 +1121,26 @@ export function ApprovalBar(props: ApprovalBarProps) {
                   />
                 </If>
               </View>
+              <If
+                when={
+                  topicAttentionFocus().focused?.item.requestKind === "topic_ask_approval" &&
+                  topicAttentionFocus().focused?.item.topicAsk !== undefined
+                }
+              >
+                <View
+                  testID="approval-bar-ask-preview"
+                  class="w-full min-w-0 flex-col gap-0.5 border-t border-border/50 pt-1.5"
+                >
+                  <Text class="text-xs leading-relaxed text-foreground">
+                    {topicAttentionFocus().focused?.item.topicAsk?.questionPreview ?? ""}
+                  </Text>
+                  <If when={topicAttentionFocus().focused?.item.topicAsk?.targetPaused === true}>
+                    <Text class="text-[11px] text-muted-foreground">
+                      Target Topic is paused — this question will queue until it resumes.
+                    </Text>
+                  </If>
+                </View>
+              </If>
             </View>
           </If>
           <If when={notice() !== null}>
