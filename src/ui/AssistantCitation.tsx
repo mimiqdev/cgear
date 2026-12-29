@@ -1,5 +1,5 @@
 import type { Bounds, JSX, ViewRef } from "nsh";
-import { cleanup, computed, effect, Overlay, platform, signal, Text, View } from "nsh";
+import { cleanup, computed, effect, Overlay, platform, signal, Text, View, windowSize } from "nsh";
 import { Dialog, Input, Popover, type Align, type Placement } from "nsh/base";
 import {
   Alert,
@@ -14,6 +14,7 @@ import {
   toast,
 } from "nsh-shadcn";
 
+import type { ThemeStyle } from "../runtime";
 import {
   ASSISTANT_CITATION_MAX_COMMENT_LENGTH,
   ASSISTANT_CITATION_MAX_TEXT_LENGTH,
@@ -26,6 +27,13 @@ import {
   type AssistantCitation,
   type AssistantCitationSourceStatus,
 } from "./assistantCitations";
+import {
+  CGEAR_DIALOG_DROP_SHADOW,
+  CGEAR_MONOCHROME_PRIMARY_BUTTON_CLASS,
+  CGEAR_POPOVER_DROP_SHADOW,
+  cgearChamferFrameStyles,
+  cgearChamferStyle,
+} from "./cgearTheme";
 import { UiIcon, UiIconButton } from "./icons";
 import { formatKeybindingLabel } from "./keybindings";
 import { UiBadge, UiButton } from "./primitives";
@@ -66,12 +74,20 @@ export interface AssistantCitationCommentEditorProps {
   trigger?: JSX.Element;
   placement?: Placement;
   align?: Align;
+  themeStyle?: ThemeStyle;
 }
 
 export function AssistantCitationCommentEditor(props: AssistantCitationCommentEditorProps) {
   const draft = signal(props.citation.comment ?? "");
   const confirmingDiscard = signal(false);
   let lastSessionKey: string | null = null;
+
+  const themeStyle = computed<ThemeStyle>(() => props.themeStyle ?? "clean");
+  const isCGear = computed(() => themeStyle() === "cgear");
+  const chamferFrame = computed(() => cgearChamferFrameStyles(themeStyle(), 7));
+  const primaryActionStyle = computed(() => cgearChamferStyle(themeStyle(), 3));
+  const popoverWidth = computed(() => Math.max(260, Math.min(340, windowSize().width - 16)));
+  const dialogMaxWidth = computed(() => Math.max(260, Math.min(512, windowSize().width - 16)));
 
   const sessionKey = computed(() =>
     props.open ? `${serializeAssistantCitation(props.citation)}` : "",
@@ -174,178 +190,242 @@ export function AssistantCitationCommentEditor(props: AssistantCitationCommentEd
   ).replace("Enter", "↵");
 
   const renderEditorBody = (compact: boolean) => (
-    <View class="gap-0" testID="citation-comment-editor">
-      <If when={!compact}>
-        <View class="flex-row items-center justify-between gap-2 border-b border-border/50 px-3 py-2">
-          <View class="min-w-0 flex-1 flex-row items-center gap-2">
-            <UiIcon name="quote" class="size-3.5 shrink-0 tint-muted-foreground" />
-            <Text class="truncate text-sm font-medium text-foreground">
-              {props.citation.comment ? "Edit citation comment" : "Add comment to citation"}
-            </Text>
-          </View>
-          <Tooltip
-            side="bottom"
-            delayDuration={400}
-            trigger={
-              <UiIconButton
-                icon="x"
-                size="xs"
-                accessibilityLabel="Close citation comment editor"
-                onPress={requestCancel}
-                testID="citation-comment-close"
-              />
+    <View
+      testID="citation-comment-frame"
+      class={isCGear() ? "w-full bg-input" : "w-full"}
+      style={chamferFrame().outer}
+    >
+      <View
+        class={isCGear() ? "w-full gap-0 bg-popover text-popover-foreground" : "w-full gap-0"}
+        style={chamferFrame().inner}
+        testID="citation-comment-editor"
+      >
+        <If when={!compact}>
+          <View
+            class={
+              isCGear()
+                ? "flex-row items-center justify-between gap-2 border-b border-border/75 px-3 py-2"
+                : "flex-row items-center justify-between gap-2 border-b border-border/50 px-3 py-2"
             }
           >
-            <TooltipContent text="Close" />
-          </Tooltip>
-        </View>
-      </If>
-
-      <View class="border-b border-border/50 bg-muted/35 px-3 py-2">
-        <View class="border-l-2 border-foreground/25 pl-2">
-          <Text
-            class="line-clamp-2 text-[11px] leading-snug text-muted-foreground"
-            testID="citation-comment-excerpt"
-          >
-            {excerpt()}
-          </Text>
-        </View>
-      </View>
-
-      <Input
-        value={draft()}
-        onChange={({ value }) => {
-          confirmingDiscard.set(false);
-          draft.set(value);
-        }}
-        onSubmit={saveComment}
-        onKeyDown={(event) => {
-          if (event.isComposing) return;
-          // NSH Web blurs Input inside Popover on the first Escape before Popover.onCancel fires.
-          if (event.key === "Escape") {
-            requestCancel();
-            return;
-          }
-          if (
-            event.key === "Enter" &&
-            (event.modifiers.platform || event.modifiers.control) &&
-            props.onSaveAndSend !== undefined
-          ) {
-            saveAndSendComment();
-          }
-        }}
-        placeholder="Add an optional comment…"
-        multiline
-        submitBehavior="submit"
-        autoFocus
-        accessibilityLabel="Comment on selected text"
-        testID="citation-comment-input"
-        class={
-          compact
-            ? "min-h-[60px] max-h-36 w-full rounded-none border-0 bg-transparent px-3 py-2.5 text-[13px] leading-relaxed text-foreground outline-none placeholder:text-muted-foreground/80 focus:border-0 focus:ring-0 focus-visible:ring-0"
-            : "min-h-20 max-h-48 w-full rounded-none border-0 bg-transparent px-3 py-2.5 text-[13px] leading-relaxed text-foreground outline-none placeholder:text-muted-foreground/80 focus:border-0 focus:ring-0 focus-visible:ring-0"
-        }
-      />
-
-      <View
-        class="flex-row items-center justify-between gap-2 border-t border-border/50 bg-muted/20 px-2.5 py-1.5"
-        classList={{ "flex-wrap": validation().error !== null }}
-      >
-        <View class="min-w-0 flex-1 flex-row items-center">
-          <If when={confirmingDiscard()}>
-            <Badge
-              variant="outline"
-              testID="citation-comment-discard-prompt"
-              label="Discard your comment?"
-              class="max-w-full border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-normal leading-tight text-amber-800 dark:text-amber-300"
-            />
-          </If>
-          <If when={!confirmingDiscard() && validation().error !== null}>
-            <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
-              <Alert
-                variant="destructive"
-                testID="citation-comment-error"
-                class="min-w-0 flex-1 border-0 bg-transparent p-0 shadow-none"
-              >
-                <AlertDescription
-                  description={validation().error ?? ""}
-                  class="text-[10px] leading-tight text-red-700 dark:text-red-300"
-                />
-              </Alert>
-              <If when={showCounter()}>
-                <Text
-                  testID="citation-comment-count"
-                  class="shrink-0 font-mono text-[10px] tabular-nums text-red-700 dark:text-red-300"
-                >
-                  {`${validation().length} / ${ASSISTANT_CITATION_MAX_COMMENT_LENGTH}`}
-                </Text>
-              </If>
+            <View class="min-w-0 flex-1 flex-row items-center gap-2">
+              <UiIcon name="quote" class="size-3.5 shrink-0 tint-muted-foreground" />
+              <Text class="truncate text-sm font-medium text-foreground">
+                {props.citation.comment ? "Edit citation comment" : "Add comment to citation"}
+              </Text>
             </View>
-          </If>
-          <If when={!confirmingDiscard() && validation().error === null && showCounter()}>
-            <Text
-              testID="citation-comment-count"
-              class="truncate font-mono text-[10px] tabular-nums text-muted-foreground"
+            <Tooltip
+              side="bottom"
+              delayDuration={400}
+              trigger={
+                <UiIconButton
+                  icon="x"
+                  size="xs"
+                  accessibilityLabel="Close citation comment editor"
+                  onPress={requestCancel}
+                  style={isCGear() ? { borderRadius: 2 } : undefined}
+                  testID="citation-comment-close"
+                />
+              }
             >
-              {`${validation().length} / ${ASSISTANT_CITATION_MAX_COMMENT_LENGTH}`}
+              <TooltipContent text="Close" />
+            </Tooltip>
+          </View>
+        </If>
+
+        <View
+          class={
+            isCGear()
+              ? "border-b border-border/75 bg-muted/40 px-3 py-2"
+              : "border-b border-border/50 bg-muted/35 px-3 py-2"
+          }
+        >
+          <View
+            class={
+              isCGear()
+                ? "border-l-2 border-foreground/55 pl-2.5"
+                : "border-l-2 border-foreground/25 pl-2"
+            }
+          >
+            <Text
+              class="line-clamp-2 text-[11px] leading-snug text-muted-foreground"
+              testID="citation-comment-excerpt"
+            >
+              {excerpt()}
             </Text>
-          </If>
-          <If when={!confirmingDiscard() && validation().error === null && !showCounter()}>
-            <Text class="truncate text-[10px] text-muted-foreground/75">
-              {props.onSaveAndSend !== undefined
-                ? `↵ Save · ${sendShortcutLabel} Send`
-                : "↵ Save · Esc Cancel"}
-            </Text>
-          </If>
+          </View>
         </View>
 
-        <View class="shrink-0 flex-row items-center gap-1">
-          <If when={confirmingDiscard()}>
-            <UiButton
-              variant="danger"
-              size="xs"
-              label="Discard"
-              onPress={discardChanges}
-              testID="citation-comment-discard"
-            />
-            <UiButton
-              variant="secondary"
-              size="xs"
-              label="Keep editing"
-              onPress={keepEditing}
-              testID="citation-comment-keep"
-            />
-          </If>
-          <If when={!confirmingDiscard()}>
-            <UiButton
-              variant="ghost"
-              size="xs"
-              label="Cancel"
-              onPress={requestCancel}
-              testID="citation-comment-cancel"
-            />
-            <UiButton
-              variant={
-                props.onSaveAndSend !== undefined && validation().valid
-                  ? "secondary"
-                  : "primary"
-              }
-              size="xs"
-              label={validation().valid ? "Save" : "Shorten comment"}
-              disabled={!validation().valid}
-              onPress={saveComment}
-              testID="citation-comment-save"
-            />
-            <If when={props.onSaveAndSend !== undefined && validation().valid}>
-              <UiButton
-                variant="primary"
-                size="xs"
-                label="Send"
-                onPress={saveAndSendComment}
-                testID="citation-comment-send"
+        <Input
+          value={draft()}
+          onChange={({ value }) => {
+            confirmingDiscard.set(false);
+            draft.set(value);
+          }}
+          onSubmit={saveComment}
+          onKeyDown={(event) => {
+            if (event.isComposing) return;
+            // NSH Web blurs Input inside Popover on the first Escape before Popover.onCancel fires.
+            if (event.key === "Escape") {
+              requestCancel();
+              return;
+            }
+            if (
+              event.key === "Enter" &&
+              (event.modifiers.platform || event.modifiers.control) &&
+              props.onSaveAndSend !== undefined
+            ) {
+              saveAndSendComment();
+            }
+          }}
+          placeholder="Add an optional comment…"
+          multiline
+          submitBehavior="submit"
+          autoFocus
+          accessibilityLabel="Comment on selected text"
+          testID="citation-comment-input"
+          class={
+            compact
+              ? "min-h-[60px] max-h-36 w-full rounded-none border-0 bg-transparent px-3 py-2.5 text-[13px] leading-relaxed text-foreground outline-none placeholder:text-muted-foreground/80 focus:border-0 focus:ring-0 focus-visible:ring-0"
+              : "min-h-20 max-h-48 w-full rounded-none border-0 bg-transparent px-3 py-2.5 text-[13px] leading-relaxed text-foreground outline-none placeholder:text-muted-foreground/80 focus:border-0 focus:ring-0 focus-visible:ring-0"
+          }
+        />
+
+        <View
+          class={
+            isCGear()
+              ? "flex-row items-center justify-between gap-2 border-t border-border/75 bg-muted/25 px-2.5 py-1.5"
+              : "flex-row items-center justify-between gap-2 border-t border-border/50 bg-muted/20 px-2.5 py-1.5"
+          }
+          classList={{ "flex-wrap": validation().error !== null }}
+        >
+          <View class="min-w-0 flex-1 flex-row items-center">
+            <If when={confirmingDiscard()}>
+              <Badge
+                variant="outline"
+                testID="citation-comment-discard-prompt"
+                label="Discard your comment?"
+                class={
+                  isCGear()
+                    ? "max-w-full rounded-[2px] border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-normal leading-tight text-amber-800 dark:text-amber-300"
+                    : "max-w-full border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-normal leading-tight text-amber-800 dark:text-amber-300"
+                }
               />
             </If>
-          </If>
+            <If when={!confirmingDiscard() && validation().error !== null}>
+              <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
+                <Alert
+                  variant="destructive"
+                  testID="citation-comment-error"
+                  class="min-w-0 flex-1 border-0 bg-transparent p-0 shadow-none"
+                >
+                  <AlertDescription
+                    description={validation().error ?? ""}
+                    class="text-[10px] leading-tight text-red-700 dark:text-red-300"
+                  />
+                </Alert>
+                <If when={showCounter()}>
+                  <Text
+                    testID="citation-comment-count"
+                    class="shrink-0 font-mono text-[10px] tabular-nums text-red-700 dark:text-red-300"
+                  >
+                    {`${validation().length} / ${ASSISTANT_CITATION_MAX_COMMENT_LENGTH}`}
+                  </Text>
+                </If>
+              </View>
+            </If>
+            <If when={!confirmingDiscard() && validation().error === null && showCounter()}>
+              <Text
+                testID="citation-comment-count"
+                class="truncate font-mono text-[10px] tabular-nums text-muted-foreground"
+              >
+                {`${validation().length} / ${ASSISTANT_CITATION_MAX_COMMENT_LENGTH}`}
+              </Text>
+            </If>
+            <If when={!confirmingDiscard() && validation().error === null && !showCounter()}>
+              <Text
+                class={
+                  isCGear()
+                    ? "truncate font-mono text-[10px] text-muted-foreground/80"
+                    : "truncate text-[10px] text-muted-foreground/75"
+                }
+              >
+                {props.onSaveAndSend !== undefined
+                  ? `↵ Save · ${sendShortcutLabel} Send`
+                  : "↵ Save · Esc Cancel"}
+              </Text>
+            </If>
+          </View>
+
+          <View class="shrink-0 flex-row items-center gap-1">
+            <If when={confirmingDiscard()}>
+              <UiButton
+                variant="danger"
+                size="xs"
+                label="Discard"
+                onPress={discardChanges}
+                class={isCGear() ? "rounded-[2px] shadow-none" : undefined}
+                testID="citation-comment-discard"
+              />
+              <UiButton
+                variant="secondary"
+                size="xs"
+                label="Keep editing"
+                onPress={keepEditing}
+                class={isCGear() ? "rounded-[2px] border-border/85 bg-transparent shadow-none" : undefined}
+                testID="citation-comment-keep"
+              />
+            </If>
+            <If when={!confirmingDiscard()}>
+              <UiButton
+                variant="ghost"
+                size="xs"
+                label="Cancel"
+                onPress={requestCancel}
+                class={isCGear() ? "rounded-[2px]" : undefined}
+                testID="citation-comment-cancel"
+              />
+              <UiButton
+                variant={
+                  props.onSaveAndSend !== undefined && validation().valid
+                    ? "secondary"
+                    : "primary"
+                }
+                size="xs"
+                label={validation().valid ? "Save" : "Shorten comment"}
+                disabled={!validation().valid}
+                onPress={saveComment}
+                class={
+                  isCGear()
+                    ? props.onSaveAndSend !== undefined && validation().valid
+                      ? "rounded-[2px] border-border/85 bg-transparent shadow-none hover:bg-accent/70 dark:bg-transparent dark:hover:bg-accent/60"
+                      : `rounded-none ${CGEAR_MONOCHROME_PRIMARY_BUTTON_CLASS}`
+                    : undefined
+                }
+                style={
+                  isCGear() && !(props.onSaveAndSend !== undefined && validation().valid)
+                    ? primaryActionStyle()
+                    : undefined
+                }
+                testID="citation-comment-save"
+              />
+              <If when={props.onSaveAndSend !== undefined && validation().valid}>
+                <UiButton
+                  variant="primary"
+                  size="xs"
+                  label="Send"
+                  onPress={saveAndSendComment}
+                  class={
+                    isCGear()
+                      ? `rounded-none px-2.5 ${CGEAR_MONOCHROME_PRIMARY_BUTTON_CLASS}`
+                      : undefined
+                  }
+                  style={isCGear() ? primaryActionStyle() : undefined}
+                  testID="citation-comment-send"
+                />
+              </If>
+            </If>
+          </View>
         </View>
       </View>
     </View>
@@ -377,7 +457,15 @@ export function AssistantCitationCommentEditor(props: AssistantCitationCommentEd
             handleOutsidePress();
           }}
           testID="citation-comment-popover"
-          popupClass="w-[340px] max-w-sm overflow-hidden rounded-xl border border-border/80 bg-popover p-0 text-popover-foreground shadow-xl"
+          popupClass={
+            isCGear()
+              ? "border-0 bg-transparent p-0 text-popover-foreground shadow-none"
+              : "overflow-hidden rounded-xl border border-border/80 bg-popover p-0 text-popover-foreground shadow-xl"
+          }
+          popupStyle={{
+            width: popoverWidth(),
+            ...(isCGear() ? { filter: CGEAR_POPOVER_DROP_SHADOW } : {}),
+          }}
         >
           {renderEditorBody(true)}
         </Popover>
@@ -393,7 +481,15 @@ export function AssistantCitationCommentEditor(props: AssistantCitationCommentEd
           >
             <View
               testID="citation-comment-overlay"
-              class="w-[340px] max-w-sm overflow-hidden rounded-xl border border-border/80 bg-popover p-0 text-popover-foreground shadow-xl"
+              class={
+                isCGear()
+                  ? "bg-transparent p-0 text-popover-foreground"
+                  : "overflow-hidden rounded-xl border border-border/80 bg-popover p-0 text-popover-foreground shadow-xl"
+              }
+              style={{
+                width: popoverWidth(),
+                ...(isCGear() ? { filter: CGEAR_POPOVER_DROP_SHADOW } : {}),
+              }}
             >
               {renderEditorBody(true)}
             </View>
@@ -411,7 +507,15 @@ export function AssistantCitationCommentEditor(props: AssistantCitationCommentEd
           onCancel={requestCancel}
           backdropClass="bg-black/55"
           testID="citation-comment-dialog"
-          class="m-auto w-full max-w-lg overflow-hidden rounded-xl border border-border/80 bg-popover p-0 text-popover-foreground shadow-2xl"
+          class={
+            isCGear()
+              ? "m-auto w-full border-0 bg-transparent p-0 text-popover-foreground shadow-none"
+              : "m-auto w-full overflow-hidden rounded-xl border border-border/80 bg-popover p-0 text-popover-foreground shadow-2xl"
+          }
+          style={{
+            maxWidth: dialogMaxWidth(),
+            ...(isCGear() ? { filter: CGEAR_DIALOG_DROP_SHADOW } : {}),
+          }}
         >
           {renderEditorBody(false)}
         </Dialog>
@@ -433,10 +537,12 @@ export interface AssistantCitationChipProps {
   onCopyCitation?: (text: string) => Promise<unknown> | null | void;
   onRemove: () => void;
   onRestoreFocus?: () => void;
+  themeStyle?: ThemeStyle;
   testID?: string;
 }
 
 export function AssistantCitationChip(props: AssistantCitationChipProps) {
+  const isCGear = computed(() => props.themeStyle === "cgear");
   const copied = signal(false);
   const chipRef = signal<ViewRef | null>(null);
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
@@ -486,7 +592,11 @@ export function AssistantCitationChip(props: AssistantCitationChipProps) {
   return (
     <View
       ref={(node) => chipRef.set(node ?? null)}
-      class="flex-row items-center gap-0.5 rounded-lg border border-border/70 bg-muted/45 px-1.5 py-0.5"
+      class={
+        isCGear()
+          ? "flex-row items-center gap-0.5 rounded-[2px] border border-border/85 bg-muted/45 px-1.5 py-0.5"
+          : "flex-row items-center gap-0.5 rounded-lg border border-border/70 bg-muted/45 px-1.5 py-0.5"
+      }
       style={{ maxWidth: 320 }}
       testID={props.testID ?? "assistant-citation-chip"}
     >
@@ -497,7 +607,11 @@ export function AssistantCitationChip(props: AssistantCitationChipProps) {
         accessibilityLabel={`View cited assistant text: ${label()}`}
         testID="citation-chip-jump"
         leading={<UiIcon name="quote" class="size-3 shrink-0 tint-muted-foreground" />}
-        class="h-6 min-w-0 flex-1 justify-start gap-1 rounded-sm px-1 py-0.5 hover:bg-accent/70 active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
+        class={
+          isCGear()
+            ? "h-6 min-w-0 flex-1 justify-start gap-1 rounded-[2px] px-1 py-0.5 hover:bg-accent/70 active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
+            : "h-6 min-w-0 flex-1 justify-start gap-1 rounded-sm px-1 py-0.5 hover:bg-accent/70 active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
+        }
       >
         <Text
           class="min-w-0 flex-1 truncate text-xs font-medium text-foreground"
@@ -528,6 +642,7 @@ export function AssistantCitationChip(props: AssistantCitationChipProps) {
         align="end"
         citation={props.citation}
         open={props.editorOpen}
+        themeStyle={props.themeStyle}
         onOpenChange={props.onEditorOpenChange}
         onSave={props.onSaveComment}
         onSaveAndSend={props.onSaveAndSendComment}
@@ -604,9 +719,11 @@ export interface PendingAssistantCitationsBarProps {
   onCopyCitation?: (text: string) => Promise<unknown> | null | void;
   onRemove: (index: number) => void;
   onRestoreFocus?: () => void;
+  themeStyle?: ThemeStyle;
 }
 
 export function PendingAssistantCitationsBar(props: PendingAssistantCitationsBarProps) {
+  const isCGear = computed(() => props.themeStyle === "cgear");
   const internalOpenIndex = signal<number | null>(null);
   const openIndex = computed(() =>
     props.activeEditorIndex !== undefined ? props.activeEditorIndex : internalOpenIndex(),
@@ -623,7 +740,11 @@ export function PendingAssistantCitationsBar(props: PendingAssistantCitationsBar
     <If when={props.citations.length > 0}>
       <View class="shrink-0 px-5 pb-1" testID="citation-bar-container">
         <Card
-          class="w-full self-center flex-row flex-wrap items-center gap-1.5 rounded-xl border-border/60 bg-muted/25 px-2 py-1.5 shadow-none"
+          class={
+            isCGear()
+              ? "w-full self-center flex-row flex-wrap items-center gap-1.5 rounded-[2px] border-border/80 bg-muted/25 px-2 py-1.5 shadow-none"
+              : "w-full self-center flex-row flex-wrap items-center gap-1.5 rounded-xl border-border/60 bg-muted/25 px-2 py-1.5 shadow-none"
+          }
           style={{ maxWidth: 736 }}
           testID="assistant-citations-bar"
         >
@@ -634,6 +755,7 @@ export function PendingAssistantCitationsBar(props: PendingAssistantCitationsBar
             {(citation, idx) => (
               <AssistantCitationChip
                 citation={citation()}
+                themeStyle={props.themeStyle}
                 sourceStatus={props.sourceStatuses?.[serializeAssistantCitation(citation())]}
                 editorOpen={openIndex() === idx()}
                 editorAnchorBounds={
@@ -681,6 +803,7 @@ export interface PendingAssistantCitationBarProps {
   onCopyCitation?: (text: string) => Promise<unknown> | null | void;
   onRemove: () => void;
   onRestoreFocus?: () => void;
+  themeStyle?: ThemeStyle;
 }
 
 /**
@@ -692,6 +815,7 @@ export function PendingAssistantCitationBar(props: PendingAssistantCitationBarPr
       <View class="w-full self-center flex-row items-center" style={{ maxWidth: 736 }}>
         <AssistantCitationChip
           citation={props.citation}
+          themeStyle={props.themeStyle}
           sourceStatus={props.sourceStatus}
           editorOpen={props.editorOpen}
           onEditorOpenChange={props.onEditorOpenChange}
@@ -792,9 +916,13 @@ export interface AssistantSelectionToolbarProps {
   onAskInSideChat?: (citation: AssistantCitation) => void;
   onDismiss: () => void;
   onPointerInsideChange?: (inside: boolean) => void;
+  themeStyle?: ThemeStyle;
 }
 
 export function AssistantSelectionToolbar(props: AssistantSelectionToolbarProps) {
+  const themeStyle = computed<ThemeStyle>(() => props.themeStyle ?? "clean");
+  const isCGear = computed(() => themeStyle() === "cgear");
+  const toolbarChamfer = computed(() => cgearChamferFrameStyles(themeStyle(), 5));
   const tooLong = computed(
     () => props.citation.text.length > ASSISTANT_CITATION_MAX_TEXT_LENGTH,
   );
@@ -815,40 +943,55 @@ export function AssistantSelectionToolbar(props: AssistantSelectionToolbarProps)
         testID="assistant-selection-toolbar"
         onMouseEnter={() => props.onPointerInsideChange?.(true)}
         onMouseLeave={() => props.onPointerInsideChange?.(false)}
+        style={isCGear() ? { filter: CGEAR_POPOVER_DROP_SHADOW } : undefined}
       >
-        <Card class="flex-row items-center gap-0.5 rounded-lg border-border bg-popover p-1 text-popover-foreground shadow-lg">
-          <UiButton
-            size="xs"
-            variant="ghost"
-            disabled={tooLong()}
-            accessibilityLabel={tooLong() ? "Selection is too long to cite" : "Cite selection in composer"}
-            onPress={() => {
-              if (!tooLong()) props.onCite(props.citation);
-            }}
-            testID="assistant-selection-cite"
+        <View
+          class={isCGear() ? "bg-input" : ""}
+          style={toolbarChamfer().outer}
+        >
+          <View
+            class={
+              isCGear()
+                ? "flex-row items-center gap-0.5 bg-popover p-1 text-popover-foreground"
+                : "flex-row items-center gap-0.5 rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg"
+            }
+            style={toolbarChamfer().inner}
           >
-            <UiIcon name="quote" class="size-3 shrink-0 tint-foreground" />
-            <Text class="text-xs font-medium text-foreground">
-              {tooLong() ? "Shorten selection" : "Cite"}
-            </Text>
-          </UiButton>
-          <If when={props.onAskInSideChat !== undefined}>
-            <Separator orientation="vertical" class="mx-0.5 h-4" />
             <UiButton
               size="xs"
               variant="ghost"
               disabled={tooLong()}
-              accessibilityLabel="Ask in side chat"
+              accessibilityLabel={tooLong() ? "Selection is too long to cite" : "Cite selection in composer"}
               onPress={() => {
-                if (!tooLong()) props.onAskInSideChat?.(props.citation);
+                if (!tooLong()) props.onCite(props.citation);
               }}
-              testID="assistant-selection-ask-side-chat"
+              class={isCGear() ? "rounded-[2px]" : undefined}
+              testID="assistant-selection-cite"
             >
-              <UiIcon name="messageSquare" class="size-3 shrink-0 tint-foreground" />
-              <Text class="text-xs font-medium text-foreground">Ask in side chat</Text>
+              <UiIcon name="quote" class="size-3 shrink-0 tint-foreground" />
+              <Text class="text-xs font-medium text-foreground">
+                {tooLong() ? "Shorten selection" : "Cite"}
+              </Text>
             </UiButton>
-          </If>
-        </Card>
+            <If when={props.onAskInSideChat !== undefined}>
+              <Separator orientation="vertical" class="mx-0.5 h-4" />
+              <UiButton
+                size="xs"
+                variant="ghost"
+                disabled={tooLong()}
+                accessibilityLabel="Ask in side chat"
+                onPress={() => {
+                  if (!tooLong()) props.onAskInSideChat?.(props.citation);
+                }}
+                class={isCGear() ? "rounded-[2px]" : undefined}
+                testID="assistant-selection-ask-side-chat"
+              >
+                <UiIcon name="messageSquare" class="size-3 shrink-0 tint-foreground" />
+                <Text class="text-xs font-medium text-foreground">Ask in side chat</Text>
+              </UiButton>
+            </If>
+          </View>
+        </View>
       </View>
     </Overlay>
   );

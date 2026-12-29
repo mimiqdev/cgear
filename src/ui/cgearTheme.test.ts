@@ -4,6 +4,9 @@ import { describe, expect, test } from "nsh/test";
 import {
   CGEAR_CHROME,
   CGEAR_THEME,
+  cgearChamferFrameStyles,
+  cgearChamferStyle,
+  chamferClipPath,
   contextMeterColor,
   countThreadStatuses,
   formatContextMeterTooltip,
@@ -29,6 +32,30 @@ describe("C-Gear theme", () => {
     const light = Object.keys(CGEAR_THEME.cssVars.light ?? {}).sort();
     const dark = Object.keys(CGEAR_THEME.cssVars.dark ?? {}).sort();
     expect(dark).toEqual(light);
+  });
+
+  test("chamfer helpers emit 45-degree cut corners only under C-Gear", () => {
+    expect(chamferClipPath(8)).toBe(
+      "polygon(0 8px, 8px 0, calc(100% - 8px) 0, 100% 8px, 100% calc(100% - 8px), calc(100% - 8px) 100%, 8px 100%, 0 calc(100% - 8px))",
+    );
+
+    const cgearFrame = cgearChamferFrameStyles("cgear", 8);
+    expect(cgearFrame.outer).toEqual({
+      padding: 1,
+      borderRadius: 0,
+      clipPath: chamferClipPath(8),
+    });
+    expect(cgearFrame.inner).toEqual({
+      borderRadius: 0,
+      clipPath: chamferClipPath(7.4),
+    });
+
+    expect(cgearChamferFrameStyles("clean", 8)).toEqual({ outer: {}, inner: {} });
+    expect(cgearChamferStyle("cgear", 4)).toEqual({
+      borderRadius: 0,
+      clipPath: chamferClipPath(4),
+    });
+    expect(cgearChamferStyle("clean", 4)).toEqual({});
   });
 });
 

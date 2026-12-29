@@ -1,5 +1,13 @@
 # 移植差距与验收矩阵
 
+> **2026-12-29 Kubai Icons Web/HiDPI 缩放修复与 NSH Web `CanvasOp::SetTransform` 限制（#227，关联 PR #221）**：
+>
+> **根因**：`nsh-core` 0.11.1（`src/canvas.rs`）规定 `CanvasOp::SetTransform` 为视图相对坐标（Linux 乘以 `self.base`，iOS 独立维护 `self.state.ctm`），但 **NSH Web 0.11.1**（`nsh-platform-web-0.11.1/src/canvas.rs:213` + `~/.nsh/runtime/web/nsh.js:8549-8552,8653-8655`）在设置 `cx.setTransform(ratio, 0, 0, ratio, 0, 0)` 后，`replayCanvas` 直接调用 HTML5 `cx.setTransform(...args)` 覆盖了 DPR 与缩放基础矩阵（离屏 `renderCanvas` 同样受影响）。`vendor/kubai-icons-nsh/src/draw.rs` 的 `Building::place` 使用 `CanvasOp::SetTransform`，导致 2x Retina 屏上所有 Kubai 图标缩小为 0.5x 并贴在左上角（3x 为 0.33x）。
+>
+> **DELAY**：NSH 0.11.1 Web 端 `replayCanvas` 对 `setTransform` 未左乘 `ratio` 基础矩阵。**影响范围**：任何直接发出 `CanvasOp::SetTransform` 的 NSH Web canvas 绘图。**建议框架修复**：`nsh.js` 的 `replayCanvas` 在执行 `setTransform` 时改为基于 `(ratio, 0, 0, ratio, 0, 0)` 左乘目标矩阵（或在 `nsh-platform-web` 中保留/注入基础 DPR 变换）。框架修复发布并升级后可复测 `vendor/kubai-icons-nsh` 移除补丁。
+>
+> **临时修复**：在 `vendor/kubai-icons-nsh/src/draw.rs` 中将 `CanvasOp::SetTransform` 改为跨 `save()`/`restore()` 栈追踪的相对 `CanvasOp::Transform(delta)`（`current.inverse().then(target)`，按 `f32` 量化追踪实际 CTM 并安全包裹奇异矩阵），兼容 Web `dpr = 1/2/3`、缩放与原生平台。
+
 > **2026-12-29 安全静态 SVG 预览与 Topic Lead 视觉输出（#199，C-Gear 增强）**：
 >
 > **已实现**：（1）`src/ui/markdownExtensionsLogic.ts` 新增 `sanitizeStaticSvg`：剔除 `DOCTYPE`/`ENTITY`、主动/嵌入标签（`<script>`、`<foreignObject>`、`<iframe/frame/frameset/object/embed/applet/portal/image/audio/video/source/track/form/input/button/select/textarea/link/meta/base/handler>` 及 SMIL 动画标签）、`on*` 事件与危险属性、非片段 `href`/`xlink:href`、CSS 注释/转义绕过与 `@import`/`@font-face`/`image-set`/`url(...)` 外链；对含 `<`/`&` 的安全 `<style>` 自动包裹 CDATA，从 `viewBox` 推断缺失宽高并编码为 `data:image/svg+xml;charset=utf-8,...`。（2）`src/ui/MarkdownExtensions.tsx` 的 `MarkdownCodeBlock` 支持静态 SVG 默认预览 + Preview/Source 切换、`onError` 自动回退源码及剥离告警。（3）`crates/cgear-server/src/workspace_api.rs` 允许 `topic_scratch`（Topic Lead）线程经 `/api/threads/{id}/files/raw` 只读访问安全本地绝对路径栅格图片（`png/jpg/jpeg/jfif/webp/gif/avif/bmp/ico`，例如 Provider artifact 目录）；相对路径仍报 `topic_scratch_private`，非图片、敏感目录（`secrets`/`.ssh`/`.gnupg`/`.aws`/`.env`/`auth.json`）、`ServerInternalPaths` 与符号链接绕过一律 403。（4）`crates/cgear-server/src/mcp.rs` 将 `cgear_attachment_prepare_upload`、`cgear_attachment_discard`、`cgear_thread_send_attachments`、`html_preview`、`html_render` 加入 `TOPIC_LEAD_ALLOWED_TOOLS`（`filePath` 读取仍受 `resolve_workspace_root_for_mcp` 保护，禁止读 `topic_scratch`）。

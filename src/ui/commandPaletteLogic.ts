@@ -1,10 +1,11 @@
-// Upstream reference: /tmp/t3code@739704f1
+// Upstream reference: /tmp/t3code@ac5b1a90 (earlier baseline @739704f1)
 // - apps/web/src/components/CommandPalette.logic.ts
 // - apps/web/src/components/CommandPaletteResults.tsx
 // - apps/web/src/components/CommandPaletteThreadActions.tsx
 // - apps/web/src/components/CommandPaletteThreadItems.tsx
 // - apps/web/src/components/CommandPaletteSettingsItems.tsx
 // - apps/web/src/components/CommandPaletteThemeItems.tsx
+// - packages/client-runtime/src/state/threadSearch.ts (filterSearchableThreads)
 // - packages/shared/src/paletteSearch.ts
 
 import type { CommandItem } from "nsh/base";
@@ -33,6 +34,7 @@ import {
   type SettingsSection,
   type SettingsTargetId,
 } from "./settingsSearch";
+import { isSubagentChildThread } from "./sidebarThreadSections";
 
 export interface CommandPaletteSettingsTarget {
   readonly section: SettingsSection;
@@ -1057,6 +1059,37 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
     return false;
   }
   await nav.clipboard.writeText(text);
+  return true;
+}
+
+// --- Default empty-query thread filtering ---
+
+export const COMMAND_PALETTE_THREADS_TOGGLE_ID = "toggle:threads";
+
+/**
+ * Determines whether a thread appears in the default empty-query Command
+ * Palette list/count. Archived, settled, and inactive/completed subagent child
+ * threads stay hidden until the user types a search query so the palette stays
+ * scannable while every thread remains searchable.
+ */
+export function isDefaultVisiblePaletteThread(
+  thread: ThreadShell,
+  options?: { readonly isCurrent?: boolean },
+): boolean {
+  if (options?.isCurrent) return true;
+  if (thread.archivedAt !== null) return false;
+  if (thread.settledOverride === "settled") return false;
+  if (
+    isSubagentChildThread(thread) &&
+    thread.pinnedAt === undefined &&
+    thread.settledOverride !== "active"
+  ) {
+    const isLive =
+      thread.status === "running" ||
+      thread.status === "waiting_approval" ||
+      thread.status === "error";
+    if (!isLive) return false;
+  }
   return true;
 }
 

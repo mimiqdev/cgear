@@ -95,7 +95,8 @@ fn calls(drawing: &Drawing) -> String {
             CanvasOp::Save => "[\"save\"]".into(),
             CanvasOp::Restore => "[\"restore\"]".into(),
             CanvasOp::BeginPath => "[\"beginPath\"]".into(),
-            CanvasOp::SetTransform(m) => format!("[\"transform\",{:?}]", m.each_ref().map(n)),
+            CanvasOp::Transform(m) => format!("[\"transform\",{:?}]", m.each_ref().map(n)),
+            CanvasOp::SetTransform(_) => panic!("drawings must use relative Transform, not SetTransform"),
             CanvasOp::Path(op) => format!("[\"path\",{}]", path(std::slice::from_ref(op))),
             CanvasOp::Fill(Some(p), r) => format!("[\"fill\",{},\"{}\"]", path(p), rule(*r)),
             CanvasOp::Stroke(Some(p)) => format!("[\"stroke\",{}]", path(p)),
@@ -246,6 +247,190 @@ fn pictures() {
         for time in TIMES {
             let (svg, _) = player.frame(icon, time, &paint);
             write(&mut moving, &format!("{name} {time}"), LAYERED, &svg, &svg);
+        }
+    }
+}
+
+#[test]
+fn relative_transforms_preserve_base_dpr_matrix() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+        <path d="M2 2h20v20H2z" fill="#000"/>
+        <g transform="translate(12 12) rotate(45) scale(0.5)">
+            <path d="M-4 -4h8v8h-8z" fill="#fff"/>
+        </g>
+        <g transform="scale(0 0)">
+            <path d="M0 0h4v4H0z" fill="#f00"/>
+        </g>
+        <g transform="translate(3 4)">
+            <path d="M0 0h6v6H0z" fill="#0f0"/>
+        </g>
+    </svg>"##;
+    let scale = 14.0 / 24.0;
+    let origin = [-6.0, -6.0];
+    let layers = draw::layers(svg, scale, origin).unwrap();
+    assert!(!layers.is_empty());
+
+    // Simulate an HTML5 canvas starting at devicePixelRatio = 2.0 (and 1.0 / 3.0).
+    for dpr in [1.0_f64, 2.0, 3.0] {
+        let base = [dpr, 0.0, 0.0, dpr, 0.0, 0.0];
+        let mut ctm = base;
+        let mut stack = Vec::new();
+        let mut seen_fills = Vec::new();
+        let mul = |a: [f64; 6], b: [f64; 6]| {
+            [
+                a[0] * b[0] + a[2] * b[1],
+                a[1] * b[0] + a[3] * b[1],
+                a[0] * b[2] + a[2] * b[3],
+                a[1] * b[2] + a[3] * b[3],
+                a[0] * b[4] + a[2] * b[5] + a[4],
+                a[1] * b[4] + a[3] * b[5] + a[5],
+            ]
+        };
+        for layer in &layers {
+            for drawing in &layer.drawings {
+                for op in &drawing.ops {
+                    match op {
+                        CanvasOp::Save => stack.push(ctm),
+                        CanvasOp::Restore => ctm = stack.pop().expect("balanced save/restore"),
+                        CanvasOp::Transform(m) => {
+                            let step = m.each_ref().map(|v| f64::from(n(v)));
+                            ctm = mul(ctm, step);
+                        }
+                        CanvasOp::SetTransform(_) => {
+                            panic!("SetTransform would overwrite Web DPR base transform");
+                        }
+                        CanvasOp::Fill(..) => seen_fills.push(ctm),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(stack.is_empty(), "save/restore stack must remain balanced");
+        assert_eq!(seen_fills.len(), 4);
+
+        let expect_close = |actual: [f64; 6], expected: [f64; 6], label: &str| {
+            for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
+                assert!(
+                    (a - e).abs() < 1e-4,
+                    "dpr={dpr} {label}[{i}]: got {a}, expected {e}"
+                );
+            }
+        };
+        // First path: scale(14/24) translated by -origin*scale = 3.5.
+        expect_close(
+            seen_fills[0],
+            [dpr * scale, 0.0, 0.0, dpr * scale, dpr * 3.5, dpr * 3.5],
+            "base path",
+        );
+        // Second path: rotated 45 deg, scaled 0.5 around (12, 12) in icon units.
+        let (s, c) = 45.0_f64.to_radians().sin_cos();
+        let k = dpr * scale * 0.5;
+        let tx = dpr * (12.0 * scale + 3.5);
+        expect_close(
+            seen_fills[1],
+            [k * c, k * s, -k * s, k * c, tx, tx],
+            "rotated path",
+        );
+        // Third path: singular scale(0, 0) sibling must not poison the fourth path.
+        expect_close(
+            seen_fills[2],
+            [0.0, 0.0, 0.0, 0.0, dpr * 3.5, dpr * 3.5],
+            "singular path",
+        );
+        // Fourth path: translate(3, 4) after singular sibling.
+        expect_close(
+            seen_fills[3],
+            [
+                dpr * scale,
+                0.0,
+                0.0,
+                dpr * scale,
+                dpr * (3.0 * scale + 3.5),
+                dpr * (4.0 * scale + 3.5),
+            ],
+            "post-singular path",
+        );
+    }
+}
+
+#[test]
+fn real_kubai_icons_emit_no_set_transform() {
+    let paint = current();
+    for (name, make) in [
+        ("plus", line::plus as fn() -> &'static line::Icon),
+        ("settings", line::settings),
+        ("search", line::search),
+        ("trash", line::trash),
+        ("git_branch", line::git_branch),
+    ] {
+        let icon = make();
+        let look = icon.look(line::Variant::Outline, 1.8);
+        let mut player = line::Player::default();
+        player.hover(look, false, 0.0);
+        let (svg, _) = player.frame(look, 0.0, &paint);
+        let layers = draw::layers(&svg, 14.0 / 24.0, [-6.0, -6.0]).unwrap();
+        for layer in &layers {
+            for drawing in &layer.drawings {
+                assert!(
+                    !drawing
+                        .ops
+                        .iter()
+                        .any(|op| matches!(op, CanvasOp::SetTransform(_))),
+                    "icon {name} emitted CanvasOp::SetTransform"
+                );
+            }
+        }
+        // Verify animated hover frames as well (covers clips/masks/rotations).
+        player.hover(look, true, 100.0);
+        for t in [120.0, 200.0, 350.0] {
+            let (svg, _) = player.frame(look, t, &paint);
+            let layers = draw::layers(&svg, 14.0 / 24.0, [-6.0, -6.0]).unwrap();
+            for layer in &layers {
+                for drawing in &layer.drawings {
+                    assert!(
+                        !drawing
+                            .ops
+                            .iter()
+                            .any(|op| matches!(op, CanvasOp::SetTransform(_))),
+                        "icon {name} hover frame t={t} emitted CanvasOp::SetTransform"
+                    );
+                }
+            }
+        }
+    }
+    // Check duotone and layered icons with masks/shadows/clips.
+    let duo_paint = duotone::paint([0x5A, 0x76, 0xF2]);
+    let duo = duotone::camera();
+    let mut duo_player = duotone::Player::default();
+    duo_player.jump(false);
+    let (svg, _) = duo_player.frame(duo, 0.0, &duo_paint);
+    let layers = draw::layers(&svg, 1.0, DUOTONE.0).unwrap();
+    for layer in &layers {
+        for drawing in &layer.drawings {
+            assert!(
+                !drawing
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, CanvasOp::SetTransform(_))),
+                "duotone camera emitted CanvasOp::SetTransform"
+            );
+        }
+    }
+    let lay_paint = layered::paint([0x53, 0x93, 0xFF]);
+    let lay = layered::folder_plus();
+    let mut lay_player = layered::Player::default();
+    lay_player.jump(false);
+    let (svg, _) = lay_player.frame(lay, 0.0, &lay_paint);
+    let layers = draw::layers(&svg, 1.0, LAYERED.0).unwrap();
+    for layer in &layers {
+        for drawing in &layer.drawings {
+            assert!(
+                !drawing
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, CanvasOp::SetTransform(_))),
+                "layered folder_plus emitted CanvasOp::SetTransform"
+            );
         }
     }
 }
