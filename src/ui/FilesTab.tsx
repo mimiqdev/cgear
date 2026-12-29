@@ -856,13 +856,22 @@ export function FilesTab(props: FilesTabProps) {
     void saveFilesContextState(sessionEnv, sessionTid, sessionState);
   };
 
+  // Reads signals, not computeds: this runs from cleanup, and when the panel closes
+  // during a thread switch a computed such as expandedDirList can still hold the
+  // previous thread's value after the switch reset its signal, saving it under
+  // the new thread.
   const rememberCurrentView = () => {
     if (sessionEnv === "" || sessionTid === "" || sessionTopicLead) return;
     const outcome = searchOutcome();
-    const highlight = outcome === null ? null : resolvedSearchHighlight();
+    const count =
+      outcome === null ? 0 : outcome.kind === "ignored" ? outcome.files.length : outcome.matches.length;
+    const highlight =
+      outcome === null ? null : resolveSearchHighlightIndex(searchHighlight(), count);
     const pending = outcome === null ? restoringHighlight : null;
+    const expanded = expandedDirs();
+    const collapsed = collapsedSearchGroups();
     rememberFilesViewState(sessionEnv, sessionTid, {
-      expandedDirs: expandedDirList(),
+      expandedDirs: Object.keys(expanded).filter((dir) => expanded[dir] === true),
       selectedTreeId: selectedTreeId(),
       searchQuery: searchQuery(),
       searchMode: searchMode(),
@@ -870,17 +879,16 @@ export function FilesTab(props: FilesTabProps) {
       caseSensitive: searchCaseSensitive(),
       wholeWord: searchWholeWord(),
       regex: searchRegex(),
-      searchShown: searchActive(),
+      searchShown: searching() || searchError() !== null || outcome !== null,
       highlightKey:
         pending?.key ??
         (outcome === null || highlight === null ? null : searchOutcomeRowKey(outcome, highlight)),
       highlightIndex: pending?.index ?? highlight,
-      collapsedSearchGroups: Object.keys(collapsedSearchGroups()).filter(
-        (path) => collapsedSearchGroups()[path] === true,
-      ),
+      collapsedSearchGroups: Object.keys(collapsed).filter((path) => collapsed[path] === true),
       visibleMatchCount: visibleMatchCount(),
     });
   };
+
 
   const captureCurrentFileState = () => {
     const file = openedFile();
