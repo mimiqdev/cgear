@@ -19,8 +19,6 @@ export const THREAD_DETAILS_CARD_CLEARANCE = 32;
 export const THREAD_DETAILS_CHAT_PADDING = 48;
 /** Matches T3 `min-w-[40rem]` (`640px`). */
 export const THREAD_DETAILS_MIN_CHAT_WIDTH = 640;
-/** Matches C-Gear `Timeline`/`ChatComposer` `maxWidth: 736` (`46rem`, T3 `--chat-content-max-width`). */
-export const THREAD_DETAILS_MAX_CHAT_WIDTH = 736;
 /** Matches T3 minimum inline card height (`160px`). */
 export const THREAD_DETAILS_MIN_CARD_HEIGHT = 160;
 /** Fallback max card height when canvas height is unknown (e.g. headless tests). */
@@ -58,9 +56,9 @@ export interface ThreadDetailsLayoutState {
   readonly cardGap: number;
   readonly cardMaxHeight: number;
   /**
-   * Extra right padding to apply around the centered chat column while the
-   * inline card is visible so the chat column shifts smoothly left before the
-   * card can overlap it, and stays centered when the canvas is wide enough.
+   * Right padding applied around the chat lane (including the timeline `<List>`
+   * and its vertical scrollbar) while the inline card is visible so the scroll
+   * container always stays `THREAD_DETAILS_CARD_CLEARANCE` clear of the card.
    */
   readonly chatLanePaddingRight: number;
 }
@@ -109,15 +107,10 @@ export function resolveThreadDetailsLayout(
   const mode: ThreadDetailsPresentation = fitsWidth && fitsHeight ? "inline" : "popover";
   const inlineVisible = mode === "inline" && input.inlineOpen;
 
-  let chatLanePaddingRight = 0;
-  if (inlineVisible && width !== null) {
-    const reserve =
-      THREAD_DETAILS_CARD_WIDTH + THREAD_DETAILS_CARD_GAP + THREAD_DETAILS_CARD_CLEARANCE;
-    chatLanePaddingRight = Math.max(
-      0,
-      Math.min(reserve, Math.ceil(THREAD_DETAILS_MAX_CHAT_WIDTH + 2 * reserve - width)),
-    );
-  }
+  const chatLanePaddingRight =
+    inlineVisible && width !== null
+      ? THREAD_DETAILS_CARD_WIDTH + THREAD_DETAILS_CARD_GAP + THREAD_DETAILS_CARD_CLEARANCE
+      : 0;
 
   return {
     mode,
