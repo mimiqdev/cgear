@@ -1,28 +1,35 @@
 import { describe, expect, open, test } from "nsh/test";
 
-describe("TopicOverviewPage layout and interactions", () => {
-  test("renders cohesive header, flat sections, brief optimistic locking, memory list, and bound projects", async () => {
+describe("TopicOverviewPage 4-tab layout and interactions", () => {
+  test("renders compact header, 4 tabs, Overview Brief Markdown + Quick Controls, live strip gating, Master-Detail Memory, Workers & Usage, and Settings", async () => {
     const app = await open("./topicOverviewPage.fixture.tsx", {
       platform: "linux",
-      width: 960,
+      width: 1100,
       height: 1100,
     });
     try {
       await app.waitFor("id:topic-overview-header");
-      await app.waitFor("id:topic-memory-row-flat-hairline-layout");
+      await app.waitFor("id:topic-pinned-rule-flat-hairline-layout");
+      await app.waitFor("id:topic-usage-snapshot-total");
 
-      // Header includes Back to Lead Chat, title, live status, compact metadata, and page actions.
+      // Header includes title, Active status pill, primary project chip, concise meta, Pause, and Return to Lead.
       const headerText = app.texts("id:topic-overview-header").join(" ");
       expect(headerText).toContain("Unify C-Gear Workspace Surfaces");
-      expect(headerText).toContain("Back to Lead Chat");
+      expect(headerText).toContain("Active");
+      expect(headerText).toContain("cgear-web");
+      expect(headerText).toContain("0 active workers");
+      expect(headerText).toContain("3 memories");
+      expect(headerText).toContain("1.5k 7d");
       expect(headerText).toContain("Epoch 2");
       expect(headerText).toContain("rev 7");
-      expect(headerText).toContain("2 projects");
-      expect(app.shows("id:topic-overview-status")).toBe(true);
-      expect(app.shows("id:topic-rollover-session")).toBe(true);
-      expect(app.shows("id:topic-overview-export-md")).toBe(true);
+      expect(headerText).toContain("Return to Lead");
+      expect(app.shows("id:topic-overview-pause-toggle")).toBe(true);
+      expect(app.shows("id:topic-tab-overview")).toBe(true);
+      expect(app.shows("id:topic-tab-memory")).toBe(true);
+      expect(app.shows("id:topic-tab-workers")).toBe(true);
+      expect(app.shows("id:topic-tab-settings")).toBe(true);
 
-      // Back to Lead Chat routes cleanly from the page header.
+      // Return to Lead routes cleanly from the header.
       await app.press("id:topic-overview-back");
       await app.waitUntil(() => app.texts("id:overview-page-events")[0]?.includes("back"));
 
@@ -30,15 +37,29 @@ describe("TopicOverviewPage layout and interactions", () => {
       expect(app.shows("id:topic-overview-restore")).toBe(false);
       await app.press("id:fixture-toggle-archive");
       await app.waitFor("id:topic-overview-restore");
+      expect(app.texts("id:topic-overview-status").join(" ")).toContain("Archived");
       await app.press("id:fixture-toggle-archive");
       await app.waitUntil(() => !app.shows("id:topic-overview-restore"));
 
-      // Memory list renders active flat entries with lock icon and hides superseded by default.
-      expect(app.shows("id:topic-memory-row-flat-hairline-layout")).toBe(true);
-      expect(app.shows("id:topic-memory-locked-flat-hairline-layout")).toBe(true);
-      expect(app.shows("id:topic-memory-row-legacy-card-grid")).toBe(false);
+      // Paused Topic displays Paused status pill.
+      await app.press("id:fixture-toggle-paused-attention");
+      await app.waitUntil(() => app.texts("id:topic-overview-status").join(" ").includes("Paused"));
+      await app.press("id:fixture-toggle-paused-attention");
+      await app.waitUntil(() => app.texts("id:topic-overview-status").join(" ").includes("Active"));
 
-      // Topic Brief conflict handling preserves reload and rebase controls.
+      // Live / Needs Attention Strip is hidden when idle and shown when a Worker is running.
+      expect(app.shows("id:topic-overview-live-strip")).toBe(false);
+      await app.press("id:fixture-toggle-active-worker");
+      await app.waitFor("id:topic-overview-live-strip");
+      expect(app.texts("id:topic-overview-live-strip").join(" ")).toContain("1 running");
+      await app.press("id:fixture-toggle-active-worker");
+      await app.waitUntil(() => !app.shows("id:topic-overview-live-strip"));
+
+      // Overview Brief renders Markdown by default and toggles into editor with conflict handling.
+      expect(app.shows("id:topic-brief-rendered")).toBe(true);
+      expect(app.shows("id:topic-brief-textarea")).toBe(false);
+      await app.press("id:topic-brief-edit");
+      await app.waitFor("id:topic-brief-textarea");
       await app.type("id:topic-brief-textarea", " Local draft edit.");
       await app.waitFor("id:topic-brief-unsaved");
       await app.press("id:fixture-bump-remote-brief");
@@ -46,28 +67,60 @@ describe("TopicOverviewPage layout and interactions", () => {
       expect(app.shows("id:topic-brief-rebase")).toBe(true);
       await app.press("id:topic-brief-reload");
       await app.waitUntil(() => !app.shows("id:topic-brief-reload"));
+      await app.waitFor("id:topic-brief-rendered");
 
-      // Bound projects and coordination settings render without old disconnected footer text.
-      expect(app.shows("id:topic-bound-projects-list")).toBe(true);
-      expect(app.shows("id:topic-overview-set-primary-proj-b")).toBe(true);
-      expect(app.shows("id:topic-overview-project-note-proj-a")).toBe(true);
-      expect(app.shows("id:topic-coordination-settings")).toBe(true);
-      expect(app.texts("id:topic-coordination-settings").join(" ")).toContain(
-        "Worker Execution Ceiling",
+      // Quick Controls & Usage Snapshot (7d) live on the Overview first screen.
+      expect(app.shows("id:topic-quick-controls")).toBe(true);
+      expect(app.shows("id:topic-quick-lead-mode-read_only")).toBe(true);
+      expect(app.shows("id:topic-quick-lead-mode-full")).toBe(true);
+      expect(app.shows("id:topic-quick-worker-ceiling")).toBe(true);
+      expect(app.shows("id:topic-quick-auto-budget")).toBe(true);
+      expect(app.shows("id:topic-quick-automation-paused")).toBe(true);
+      expect(app.shows("id:topic-overview-projects-card")).toBe(true);
+      expect(app.texts("id:topic-usage-snapshot-total").join(" ")).toContain("1.5k");
+
+      // Clicking Lead Mode Full dispatches topicUpdate.
+      await app.press("id:topic-quick-lead-mode-full");
+      await app.waitUntil(() => app.texts("id:overview-page-events")[0]?.includes("cmd:topicUpdate"));
+
+      // Clicking a Pinned Rule jumps directly to the Memory tab with that entry selected.
+      await app.press("id:topic-pinned-rule-flat-hairline-layout");
+      await app.waitFor("id:topic-memory-detail");
+      expect(app.shows("id:topic-memory-master-pane")).toBe(true);
+      expect(app.shows("id:topic-memory-detail-pane")).toBe(true);
+      expect(app.shows("id:topic-memory-detail-markdown")).toBe(true);
+      expect(app.texts("id:topic-memory-detail-slug").join(" ")).toContain("flat-hairline-layout");
+      expect(app.shows("id:topic-memory-locked-flat-hairline-layout")).toBe(true);
+      expect(app.shows("id:topic-memory-row-legacy-card-grid")).toBe(false);
+
+      // Source anchor in detail footer routes to Lead message.
+      await app.press("id:topic-memory-anchor-item-anchor-1");
+      await app.waitUntil(() =>
+        app.texts("id:overview-page-events")[0]?.includes("lead-msg:item-anchor-1"),
       );
-      expect(app.texts()).toContain("Worker Execution Ceiling");
-      const scopeTexts = app.texts("id:topic-scope-section");
-      expect(scopeTexts.some((t) => t.includes("Topic Revision:"))).toBe(false);
-      expect(scopeTexts.some((t) => t.includes("Lead Session Epoch:"))).toBe(false);
 
-      // Cross-Topic ask grants render and revoke cleanly.
-      await app.waitFor("id:topic-ask-grants-section");
-      await app.waitFor("id:topic-ask-grant-row-topic-other");
-      await app.press("id:topic-ask-grant-revoke-tqag_fixture_1");
-      await app.waitUntil(() => app.texts("id:overview-page-events")[0]?.includes("grant:revoke:tqag_fixture_1"));
-      await app.waitUntil(() => !app.shows("id:topic-ask-grant-row-topic-other"));
+      // Kind filter pills narrow the Master list.
+      await app.press("id:topic-memory-filter-fact");
+      await app.waitUntil(() => app.shows("id:topic-memory-row-api-theme-parity"));
+      expect(app.shows("id:topic-memory-row-flat-hairline-layout")).toBe(false);
+      await app.press("id:topic-memory-filter-all");
+      await app.waitFor("id:topic-memory-row-flat-hairline-layout");
 
-      // Topic usage summary renders inside Scope & Sessions with honest boundaries and reactive range switching.
+      // Search filters by slug/content.
+      await app.type("id:topic-memory-search", "860px");
+      await app.waitUntil(() => !app.shows("id:topic-memory-row-flat-hairline-layout"));
+      expect(app.shows("id:topic-memory-row-memory-split-breakpoint")).toBe(true);
+      await app.press("id:topic-memory-toggle-superseded");
+      await app.waitUntil(() => app.texts("id:topic-memory-toggle-superseded").join(" ").includes("Active / Superseded"));
+
+      // Inline Edit toggles cleanly inside detail pane.
+      await app.press("id:topic-memory-detail-edit");
+      await app.waitFor("id:topic-memory-editor");
+      await app.press("id:topic-memory-cancel-edit");
+      await app.waitFor("id:topic-memory-detail");
+
+      // Switch to Tab 3 — Workers & Usage.
+      await app.press("id:topic-tab-workers");
       await app.waitFor("id:topic-usage-total-tokens");
       expect(app.texts("id:topic-usage-total-tokens").join(" ")).toContain("12.0k");
       expect(app.texts("id:topic-usage-worker-count").join(" ")).toContain("2");
@@ -101,14 +154,13 @@ describe("TopicOverviewPage layout and interactions", () => {
       expect(app.texts("id:topic-usage-error").join(" ")).toContain("Manual refresh failed");
       expect(app.texts("id:topic-usage-total-tokens").join(" ")).toContain("12.0k");
 
-      // Switching range to a failing query clears stale totals from the previous range.
+      // Switching range to a failing query clears stale totals.
       await app.press("id:topic-usage-range-90d");
       await app.waitUntil(() =>
         app.texts("id:topic-usage-error").join(" ").includes("90d usage failed"),
       );
       expect(app.shows("id:topic-usage-total-tokens")).toBe(false);
 
-      // Recover back to 30d, then verify switching Topics to a failing Topic also clears stale totals.
       await app.press("id:topic-usage-range-30d");
       await app.waitUntil(() =>
         app.texts("id:topic-usage-total-tokens").join(" ").includes("12.0k"),
@@ -123,7 +175,7 @@ describe("TopicOverviewPage layout and interactions", () => {
         app.texts("id:topic-usage-total-tokens").join(" ").includes("12.0k"),
       );
 
-      // Unknown-only auto bucket displays "—" and omits 0% instead of showing 0.
+      // Unknown-only auto bucket displays "—" and omits 0%.
       await app.press("id:topic-usage-range-all");
       await app.waitUntil(() =>
         app.texts("id:topic-usage-total-tokens").join(" ").includes("100"),
@@ -134,31 +186,37 @@ describe("TopicOverviewPage layout and interactions", () => {
       expect(allHumanAutoText).not.toContain("Auto 0");
       expect(allHumanAutoText).not.toContain("(0% · 0r · 1?)");
       expect(allHumanAutoText).toContain("Lead auto-wakes: — (1 unknown run)");
-      await app.press("id:topic-usage-range-30d");
+
+      // Switch to Tab 4 — Settings.
+      await app.press("id:topic-tab-settings");
+      await app.waitFor("id:topic-scope-section");
+      expect(app.shows("id:topic-bound-projects-list")).toBe(true);
+      expect(app.shows("id:topic-overview-set-primary-proj-b")).toBe(true);
+      expect(app.shows("id:topic-overview-project-note-proj-a")).toBe(true);
+      expect(app.shows("id:topic-coordination-settings")).toBe(true);
+      expect(app.shows("id:topic-settings-strict-enforcement")).toBe(true);
+      expect(app.shows("id:topic-rollover-session")).toBe(true);
+      expect(app.shows("id:topic-overview-export-md")).toBe(true);
+      expect(app.shows("id:topic-overview-archive")).toBe(true);
+
+      // Cross-Topic ask grants render and revoke cleanly.
+      await app.waitFor("id:topic-ask-grants-section");
+      await app.waitFor("id:topic-ask-grant-row-topic-other");
+      await app.press("id:topic-ask-grant-revoke-tqag_fixture_1");
       await app.waitUntil(() =>
-        app.texts("id:topic-usage-total-tokens").join(" ").includes("12.0k"),
+        app.texts("id:overview-page-events")[0]?.includes("grant:revoke:tqag_fixture_1"),
       );
+      await app.waitUntil(() => !app.shows("id:topic-ask-grant-row-topic-other"));
 
-      // Paused Topic with an automation_paused attention item displays Paused (not Waiting).
-      await app.press("id:fixture-toggle-paused-attention");
-      await app.waitUntil(() => app.texts("id:topic-overview-status").join(" ").includes("Paused"));
-      expect(app.texts("id:topic-overview-status").join(" ")).not.toContain("Waiting");
-      await app.press("id:fixture-toggle-paused-attention");
-      await app.waitUntil(() => app.texts("id:topic-overview-status").join(" ").includes("Idle"));
-
-      // Switching to C-Gear theme keeps header and sections aligned without overflow.
+      // Switching to C-Gear theme keeps header and tabs aligned without overflow.
       await app.press("id:fixture-toggle-cgear");
       const pageBox = app.layout("id:topic-overview-page");
       const headerBox = app.layout("id:topic-overview-header");
-      const briefBox = app.layout("id:topic-brief-section");
-      const memoryBox = app.layout("id:topic-memory-section");
-      const usageBox = app.layout("id:topic-usage-section");
-      expect(pageBox && headerBox && briefBox && memoryBox && usageBox).toBeTruthy();
-      if (pageBox && headerBox && briefBox && memoryBox && usageBox) {
+      const scopeBox = app.layout("id:topic-scope-section");
+      expect(pageBox && headerBox && scopeBox).toBeTruthy();
+      if (pageBox && headerBox && scopeBox) {
         expect(headerBox.x + headerBox.width).toBeLessThanOrEqual(pageBox.x + pageBox.width + 1);
-        expect(briefBox.x + briefBox.width).toBeLessThanOrEqual(pageBox.x + pageBox.width + 1);
-        expect(memoryBox.x + memoryBox.width).toBeLessThanOrEqual(pageBox.x + pageBox.width + 1);
-        expect(usageBox.x + usageBox.width).toBeLessThanOrEqual(pageBox.x + pageBox.width + 1);
+        expect(scopeBox.x + scopeBox.width).toBeLessThanOrEqual(pageBox.x + pageBox.width + 1);
       }
     } finally {
       app.dispose();
@@ -166,7 +224,7 @@ describe("TopicOverviewPage layout and interactions", () => {
   });
 
   for (const width of [390, 320]) {
-    test(`wraps archived header actions cleanly without overflowing a ${width}px viewport`, async () => {
+    test(`wraps header actions and stacks tabs cleanly without overflowing a ${width}px viewport`, async () => {
       const app = await open("./topicOverviewPage.fixture.tsx", {
         platform: "linux",
         width,
@@ -180,15 +238,11 @@ describe("TopicOverviewPage layout and interactions", () => {
         const pageBox = app.layout("id:topic-overview-page");
         const backBox = app.layout("id:topic-overview-back");
         const restoreBox = app.layout("id:topic-overview-restore");
-        const rolloverBox = app.layout("id:topic-rollover-session");
-        const exportBox = app.layout("id:topic-overview-export-md");
-        expect(pageBox && backBox && restoreBox && rolloverBox && exportBox).toBeTruthy();
-        if (pageBox && backBox && restoreBox && rolloverBox && exportBox) {
+        expect(pageBox && backBox && restoreBox).toBeTruthy();
+        if (pageBox && backBox && restoreBox) {
           const rightBound = Math.min(width, pageBox.x + pageBox.width) + 1;
           expect(backBox.x + backBox.width).toBeLessThanOrEqual(rightBound);
           expect(restoreBox.x + restoreBox.width).toBeLessThanOrEqual(rightBound);
-          expect(rolloverBox.x + rolloverBox.width).toBeLessThanOrEqual(rightBound);
-          expect(exportBox.x + exportBox.width).toBeLessThanOrEqual(rightBound);
         }
       } finally {
         app.dispose();

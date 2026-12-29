@@ -1,5 +1,5 @@
 import type { Accessor } from "nsh";
-import { computed, Text, View } from "nsh";
+import { computed, signal, Text, View } from "nsh";
 import { Badge, Button } from "nsh-shadcn";
 
 import type {
@@ -24,6 +24,7 @@ import {
   type TopicDagNode,
   type TopicWorkerWaveGroup,
 } from "./topicDagLogic";
+import { isWorkerActiveOrNeedsAttention } from "./topicOverviewHelpers";
 
 export interface TopicOverviewWorkersSectionProps {
   themeStyle: Accessor<ThemeStyle>;
@@ -45,6 +46,96 @@ export interface TopicOverviewWorkersSectionProps {
 }
 
 export function TopicOverviewWorkersSection(props: TopicOverviewWorkersSectionProps) {
+  const completedExpanded = signal(false);
+
+  const workerAttnCount = (task: DelegatedTaskRecord): number => {
+    const explicit = props.topicAttentionByThread().get(task.childThreadId) ?? 0;
+    if (explicit > 0) return explicit;
+    return task.hasPendingApproval || task.hasPendingQuestion ? 1 : 0;
+  };
+
+  const activeWorkers = computed(() =>
+    props.workers().filter((task) => isWorkerActiveOrNeedsAttention(task, workerAttnCount(task))),
+  );
+
+  const completedWorkers = computed(() =>
+    props.workers().filter((task) => !isWorkerActiveOrNeedsAttention(task, workerAttnCount(task))),
+  );
+
+  const showCompletedRows = computed(
+    () => activeWorkers().length === 0 || completedExpanded(),
+  );
+
+  const renderWorkerRow = (task: Accessor<DelegatedTaskRecord>, idx: Accessor<number>) => {
+    const status = computed(() => mapWorkerStatus(task().status));
+    const attnCount = computed(() => workerAttnCount(task()));
+    const needsYou = computed(() => attnCount() > 0);
+    const roleLabel = computed(() => displayWorkerRole(task().role));
+    const projectTitle = computed(() =>
+      props.multiRepoProjectTitleByThread().get(task().childThreadId),
+    );
+    const showStatus = computed(() => shouldShowStatusPill(status(), needsYou()));
+    return (
+      <View class="min-w-0 flex-col">
+        <If when={idx() > 0}>
+          <View class="mx-2 h-px bg-border/40" />
+        </If>
+        <View
+          testID={`topic-worker-row-${task().childThreadId}`}
+          role="button"
+          focusable
+          onPress={() => props.onOpenWorkerThread?.(task().childThreadId)}
+          class="group min-w-0 w-full flex-row items-center gap-2 overflow-hidden rounded-md px-2.5 py-2 hover:bg-accent/50"
+          classList={{
+            "bg-destructive/10 hover:bg-destructive/15": needsYou(),
+            "bg-accent/40": !needsYou() && status() === "running",
+          }}
+        >
+          <View
+            class="size-2 shrink-0 rounded-full"
+            style={statusMarkStyle(props.themeStyle())}
+            classList={{
+              "bg-destructive": needsYou() || status() === "failed",
+              "bg-primary": !needsYou() && status() === "running",
+              "bg-emerald-500/70": !needsYou() && status() === "completed",
+            }}
+          />
+          <Text class="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
+            {task().title || task().role || task().childThreadId}
+          </Text>
+          <View class="shrink-0 flex-row items-center gap-2">
+            <If when={props.showSecondaryMeta() && roleLabel() !== null}>
+              <Text class="max-w-[96px] truncate text-[11px] text-muted-foreground">
+                {roleLabel() ?? ""}
+              </Text>
+            </If>
+            <If when={props.showSecondaryMeta() && projectTitle() !== undefined}>
+              <Text class="max-w-[96px] truncate text-[11px] text-muted-foreground/80">
+                {projectTitle() ?? ""}
+              </Text>
+            </If>
+            <If when={showStatus()}>
+              <Badge
+                variant={needsYou() || status() === "failed" ? "destructive" : "default"}
+                label={needsYou() ? `Needs You (${attnCount()})` : status()}
+              />
+            </If>
+            <UiIcon
+              name="chevronRight"
+              class="size-3 shrink-0 tint-muted-foreground/60"
+            />
+          </View>
+        </View>
+        <DelegatedResultCard
+          task={task}
+          busy={() => props.acceptanceBusyTaskId() !== null}
+          onDecide={(state) => props.onRecordUserAcceptance(task(), state)}
+          onOpenSource={props.onOpenLeadMessage}
+        />
+      </View>
+    );
+  };
+
   const renderDagNode = (node: TopicDagNode) => {
     const roleLabel = displayWorkerRole(node.role);
     const showStatus = shouldShowStatusPill(node.status, node.needsYou);
@@ -154,87 +245,49 @@ export function TopicOverviewWorkersSection(props: TopicOverviewWorkersSectionPr
       </View>
 
       <If when={props.workersViewMode() === "list"}>
-        <View class="min-w-0 flex flex-col" testID="topic-workers-list">
+        <View class="min-w-0 flex flex-col gap-3" testID="topic-workers-list">
           <If when={props.workers().length === 0}>
             <Text class="py-1.5 text-xs text-muted-foreground">
               No delegated Workers yet. Ask the Lead Coordinator in Chat to delegate implementation or research tasks.
             </Text>
           </If>
-          <Each of={props.workers()} key={(task) => task.taskId}>
-            {(task, idx) => {
-              const status = computed(() => mapWorkerStatus(task().status));
-              const attnCount = computed(() => {
-                const explicit = props.topicAttentionByThread().get(task().childThreadId) ?? 0;
-                if (explicit > 0) return explicit;
-                return task().hasPendingApproval || task().hasPendingQuestion ? 1 : 0;
-              });
-              const needsYou = computed(() => attnCount() > 0);
-              const roleLabel = computed(() => displayWorkerRole(task().role));
-              const projectTitle = computed(() =>
-                props.multiRepoProjectTitleByThread().get(task().childThreadId),
-              );
-              const showStatus = computed(() => shouldShowStatusPill(status(), needsYou()));
-              return (
-                <View class="min-w-0 flex-col">
-                  <If when={idx() > 0}>
-                    <View class="mx-2 h-px bg-border/40" />
-                  </If>
-                  <View
-                    testID={`topic-worker-row-${task().childThreadId}`}
-                    role="button"
-                    focusable
-                    onPress={() => props.onOpenWorkerThread?.(task().childThreadId)}
-                    class="group min-w-0 w-full flex-row items-center gap-2 overflow-hidden rounded-md px-2.5 py-2 hover:bg-accent/50"
-                    classList={{
-                      "bg-destructive/10 hover:bg-destructive/15": needsYou(),
-                      "bg-accent/40": !needsYou() && status() === "running",
-                    }}
-                  >
-                    <View
-                      class="size-2 shrink-0 rounded-full"
-                      style={statusMarkStyle(props.themeStyle())}
-                      classList={{
-                        "bg-destructive": needsYou() || status() === "failed",
-                        "bg-primary": !needsYou() && status() === "running",
-                        "bg-emerald-500/70": !needsYou() && status() === "completed",
-                      }}
-                    />
-                    <Text class="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
-                      {task().title || task().role || task().childThreadId}
-                    </Text>
-                    <View class="shrink-0 flex-row items-center gap-2">
-                      <If when={props.showSecondaryMeta() && roleLabel() !== null}>
-                        <Text class="max-w-[96px] truncate text-[11px] text-muted-foreground">
-                          {roleLabel() ?? ""}
-                        </Text>
-                      </If>
-                      <If when={props.showSecondaryMeta() && projectTitle() !== undefined}>
-                        <Text class="max-w-[96px] truncate text-[11px] text-muted-foreground/80">
-                          {projectTitle() ?? ""}
-                        </Text>
-                      </If>
-                      <If when={showStatus()}>
-                        <Badge
-                          variant={needsYou() || status() === "failed" ? "destructive" : "default"}
-                          label={needsYou() ? `Needs You (${attnCount()})` : status()}
-                        />
-                      </If>
-                      <UiIcon
-                        name="chevronRight"
-                        class="size-3 shrink-0 tint-muted-foreground/60"
-                      />
-                    </View>
-                  </View>
-                  <DelegatedResultCard
-                    task={task}
-                    busy={() => props.acceptanceBusyTaskId() !== null}
-                    onDecide={(state) => props.onRecordUserAcceptance(task(), state)}
-                    onOpenSource={props.onOpenLeadMessage}
+
+          <If when={activeWorkers().length > 0}>
+            <View class="min-w-0 flex flex-col" testID="topic-workers-active-list">
+              <Each of={activeWorkers()} key={(task) => task.taskId}>
+                {(task, idx) => renderWorkerRow(task, idx)}
+              </Each>
+            </View>
+          </If>
+
+          <If when={completedWorkers().length > 0}>
+            <View class="min-w-0 flex flex-col gap-1" testID="topic-workers-completed-section">
+              <If when={activeWorkers().length > 0}>
+                <View
+                  role="button"
+                  focusable
+                  testID="topic-workers-completed-toggle"
+                  onPress={() => completedExpanded.set(!completedExpanded())}
+                  class="flex-row items-center gap-1.5 self-start rounded px-1.5 py-1 hover:bg-accent/40"
+                >
+                  <UiIcon
+                    name={showCompletedRows() ? "chevronDown" : "chevronRight"}
+                    class="size-3 shrink-0 tint-muted-foreground"
                   />
+                  <Text class="text-[11px] font-medium text-muted-foreground">
+                    {`Historical (${completedWorkers().length})`}
+                  </Text>
                 </View>
-              );
-            }}
-          </Each>
+              </If>
+              <If when={showCompletedRows()}>
+                <View class="min-w-0 flex flex-col" testID="topic-workers-completed-list">
+                  <Each of={completedWorkers()} key={(task) => task.taskId}>
+                    {(task, idx) => renderWorkerRow(task, idx)}
+                  </Each>
+                </View>
+              </If>
+            </View>
+          </If>
         </View>
       </If>
 

@@ -3,6 +3,7 @@ import { Toaster } from "nsh-shadcn";
 
 import type {
   CommandReceipt,
+  DelegatedTaskRecord,
   EnvironmentId,
   ProjectId,
   ProjectShell,
@@ -29,7 +30,8 @@ const INITIAL_TOPIC: TopicShell = {
   id: "topic-design-system",
   slug: "design-system-overhaul",
   title: "Unify C-Gear Workspace Surfaces",
-  briefMd: "Keep all workspace pages flat and hairline-separated.",
+  briefMd:
+    "# Workspace Goals\n\nKeep all workspace pages **flat** and hairline-separated.\n\n- Zero nested cards\n- Consistent `hairline` borders",
   briefRevision: 3,
   leadThreadId: LEAD_ID,
   scratchProjectId: SCRATCH_PROJECT_ID,
@@ -99,14 +101,48 @@ const MEMORIES: TopicMemoryEntry[] = [
     topicId: INITIAL_TOPIC.id,
     slug: "flat-hairline-layout",
     kind: "decision",
-    content: "Use hairline borders instead of nested cards across overview sections.",
+    content:
+      "Use **hairline borders** instead of nested cards across overview sections.\n\n- Keep spacing tight\n- Reuse `TimelineMarkdown`",
     status: "active",
     locked: true,
     author: "user",
     revision: 2,
+    projectId: PROJECT_A_ID,
+    sourceAnchors: [
+      {
+        threadId: LEAD_ID,
+        messageId: "item-anchor-1",
+        sentAt: "2026-12-26T10:04:00Z",
+      },
+    ],
     createdAt: "2026-12-26T10:00:00Z",
     updatedAt: "2026-12-26T10:05:00Z",
-    projectId: PROJECT_A_ID,
+  },
+  {
+    id: "mem-3",
+    topicId: INITIAL_TOPIC.id,
+    slug: "api-theme-parity",
+    kind: "fact",
+    content: "Both `Clean` and `C-Gear` themes share the same token set in `cgearTheme.ts`.",
+    status: "active",
+    locked: false,
+    author: "lead",
+    revision: 1,
+    createdAt: "2026-12-26T10:02:00Z",
+    updatedAt: "2026-12-26T10:03:00Z",
+  },
+  {
+    id: "mem-4",
+    topicId: INITIAL_TOPIC.id,
+    slug: "memory-split-breakpoint",
+    kind: "open_question",
+    content: "Confirm whether `860px` breakpoint feels comfortable on half-screen laptops.",
+    status: "active",
+    locked: false,
+    author: "user",
+    revision: 1,
+    createdAt: "2026-12-26T10:01:00Z",
+    updatedAt: "2026-12-26T10:02:00Z",
   },
   {
     id: "mem-2",
@@ -158,6 +194,26 @@ const LEAD_THREAD: ThreadShell = {
   archivedAt: null,
 };
 
+const ACTIVE_WORKER_TASK: DelegatedTaskRecord = {
+  taskId: "task-live-1",
+  parentThreadId: LEAD_ID,
+  parentRunId: "run-lead-1",
+  childThreadId: "th-worker-live" as ThreadId,
+  childRunId: "run-worker-1",
+  title: "Verify theme parity on Overview",
+  role: "review",
+  modelSelection: { instanceId: "codex", model: "gpt-5.4", options: [] },
+  runtimeMode: "full-access",
+  interactionMode: "default",
+  status: "running",
+  workState: "working",
+  hasPendingApproval: false,
+  hasPendingQuestion: false,
+  createdAt: "2026-12-26T10:10:00Z",
+  updatedAt: "2026-12-26T10:11:00Z",
+  completedAt: null,
+};
+
 const OTHER_TOPIC: TopicShell = {
   ...INITIAL_TOPIC,
   id: "topic-other",
@@ -170,6 +226,7 @@ export default function TopicOverviewPageFixture() {
   const record = (ev: string) => events.update((prev) => [...prev, ev]);
   const activeTopic = signal<TopicShell>(INITIAL_TOPIC);
   let failNextUsage = false;
+  let hasActiveWorker = false;
 
   const store = new EnvironmentStore(ENV_ID);
   store.projects.set(PROJECTS);
@@ -178,6 +235,45 @@ export default function TopicOverviewPageFixture() {
   store.peerLinks.set([]);
   store.pendingAttention.set([]);
   store.threads.set([LEAD_THREAD]);
+
+  const setActiveWorker = (enabled: boolean) => {
+    hasActiveWorker = enabled;
+    store.threadDetails.set(LEAD_ID, {
+      thread: LEAD_THREAD,
+      items: [],
+      itemsHasOlder: false,
+      runs: [],
+      pendingApprovals: [],
+      pendingQuestions: [],
+      pendingSecretRequests: [],
+      delegatedTasks: enabled ? [ACTIVE_WORKER_TASK] : [],
+      checkpoints: [],
+      queuedMessages: [],
+      workspaceNotes: [],
+      latestReviewSummary: null,
+    } as never);
+    // Force reactive bump on threads list so computed dependencies re-read threadDetails.
+    store.threads.set([
+      LEAD_THREAD,
+      ...(enabled
+        ? [
+            {
+              ...LEAD_THREAD,
+              id: ACTIVE_WORKER_TASK.childThreadId,
+              projectId: PROJECT_A_ID,
+              title: ACTIVE_WORKER_TASK.title,
+              status: "running" as const,
+              lineage: {
+                parentThreadId: LEAD_ID,
+                relationshipToParent: "subagent" as const,
+                rootThreadId: LEAD_ID,
+              },
+            },
+          ]
+        : []),
+    ]);
+  };
+  setActiveWorker(false);
 
   const registry = new ClientRegistry();
   const savedEnv = {
@@ -375,13 +471,48 @@ export default function TopicOverviewPageFixture() {
 
   registry.dispatchCommand = async (_envId, cmd): Promise<CommandReceipt> => {
     record(`cmd:${cmd.type}`);
+    const current = store.topics()[0] ?? INITIAL_TOPIC;
     if (cmd.type === "topicBriefUpdate") {
-      const current = store.topics()[0] ?? INITIAL_TOPIC;
       store.topics.set([
         {
           ...current,
           briefMd: cmd.briefMd,
           briefRevision: current.briefRevision + 1,
+          revision: current.revision + 1,
+        },
+      ]);
+    } else if (cmd.type === "topicUpdate") {
+      store.topics.set([
+        {
+          ...current,
+          ...(cmd.leadMode !== undefined ? { leadMode: cmd.leadMode } : {}),
+          ...(cmd.strictEnforcement !== undefined
+            ? { strictEnforcement: cmd.strictEnforcement }
+            : {}),
+          ...(cmd.workerRuntimeCeiling !== undefined
+            ? { workerRuntimeCeiling: cmd.workerRuntimeCeiling }
+            : {}),
+          ...(cmd.automationPaused !== undefined
+            ? { automationPaused: cmd.automationPaused }
+            : {}),
+          ...(cmd.maxAutoTurnsPerHumanTurn !== undefined
+            ? { maxAutoTurnsPerHumanTurn: cmd.maxAutoTurnsPerHumanTurn }
+            : {}),
+          ...(cmd.status !== undefined
+            ? {
+                status: cmd.status,
+                archivedAt: cmd.status === "archived" ? "2026-12-27T00:00:00Z" : undefined,
+              }
+            : {}),
+          revision: current.revision + 1,
+        },
+      ]);
+    } else if (cmd.type === "topicArchive") {
+      store.topics.set([
+        {
+          ...current,
+          status: "archived",
+          archivedAt: "2026-12-27T00:00:00Z",
           revision: current.revision + 1,
         },
       ]);
@@ -399,7 +530,7 @@ export default function TopicOverviewPageFixture() {
 
   return (
     <View class="h-full w-full flex-col bg-background">
-      <View class="shrink-0 flex-row items-center gap-2 border-b border-border/40 px-2 py-1">
+      <View class="shrink-0 flex-row flex-wrap items-center gap-2 border-b border-border/40 px-2 py-1">
         <Text testID="overview-page-events" class="text-[10px]">
           {() => events().join(",") || "NONE"}
         </Text>
@@ -475,6 +606,16 @@ export default function TopicOverviewPageFixture() {
         <View
           role="button"
           focusable
+          testID="fixture-toggle-active-worker"
+          onPress={() => {
+            setActiveWorker(!hasActiveWorker);
+          }}
+        >
+          <Text class="text-[10px]">Toggle Active Worker</Text>
+        </View>
+        <View
+          role="button"
+          focusable
           testID="fixture-toggle-paused-attention"
           onPress={() => {
             const cur = store.topics()[0]!;
@@ -514,6 +655,7 @@ export default function TopicOverviewPageFixture() {
           topic={activeTopic()}
           onBackToChat={() => record("back")}
           onOpenWorkerThread={(tid) => record(`worker:${tid}`)}
+          onOpenLeadMessage={(itemId) => record(`lead-msg:${itemId}`)}
         />
       </View>
       <Toaster />
