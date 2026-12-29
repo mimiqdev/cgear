@@ -56,6 +56,7 @@ import {
   type NotificationSettings,
   type NotificationCapabilities,
   type NotificationTarget,
+  type ThreadNotificationCoordinator,
 } from "./threadNotifications";
 import type { AttentionKey, ScopedAttentionItem } from "./needsYouLogic";
 import {
@@ -216,6 +217,8 @@ export interface SidebarProps {
   vimCursorKey?: Accessor<string | null>;
   onVimCursorKeyChange?: (key: string | null) => void;
   onVimController?: (controller: SidebarVimController | null) => void;
+  /** Hands this sidebar's notification coordinator to the C-Gear bottom row, which shows the bell in its place. */
+  onNotificationCoordinator?: (coordinator: ThreadNotificationCoordinator, mounted: boolean) => void;
 }
 
 const THEME_CYCLE: readonly ThemePreference[] = ["system", "dark", "light"];
@@ -226,12 +229,12 @@ const TOPIC_COMPLETED_ROW_PADDING_LEFT_PX =
   TOPIC_COMPLETED_BUTTON_PADDING_X_PX -
   TOPIC_COMPLETED_ICON_AND_GAP_PX;
 
-function nextTheme(current: ThemePreference): ThemePreference {
+export function nextTheme(current: ThemePreference): ThemePreference {
   const index = THEME_CYCLE.indexOf(current);
   return THEME_CYCLE[(index + 1) % THEME_CYCLE.length] ?? "system";
 }
 
-function themeIconName(theme: ThemePreference): "monitor" | "moon" | "sun" {
+export function themeIconName(theme: ThemePreference): "monitor" | "moon" | "sun" {
   switch (theme) {
     case "dark":
       return "moon";
@@ -683,6 +686,8 @@ export function Sidebar(props: SidebarProps) {
     onOpen: openNotificationTarget,
   });
   cleanup(() => notificationCoordinator.dispose());
+  props.onNotificationCoordinator?.(notificationCoordinator, true);
+  cleanup(() => props.onNotificationCoordinator?.(notificationCoordinator, false));
 
   const updateOrgPrefs = (
     updater: (current: SidebarOrganizationPreferences) => SidebarOrganizationPreferences,
@@ -3767,6 +3772,8 @@ export function Sidebar(props: SidebarProps) {
         onDismiss={(toastId) => notificationCoordinator.dismissToast(toastId)}
       />
 
+      {/* C-Gear moves these tools into its bottom row. */}
+      <If when={props.registry.themeStyle() !== "cgear"}>
       <View
         testID="sidebar-footer"
         class="h-9 shrink-0 border-t border-sidebar-border px-2 flex-row items-center gap-1"
@@ -3881,6 +3888,7 @@ export function Sidebar(props: SidebarProps) {
         </View>
         <HostPressureIndicator registry={props.registry} />
       </View>
+      </If>
 
       <NewTopicDialog
         registry={props.registry}

@@ -227,3 +227,12 @@ export function formatLcdClock(date: Date): { time: string; meridiem: "AM" | "PM
     meridiem: hours < 12 ? "AM" : "PM",
   };
 }
+
+/** `#rrggbb` with an alpha in 0..1, as `rgb()` so NSH reads it in every appearance. */
+export function withAlpha(hex: string, alpha: number): string {
+  if (!hex.startsWith("#") || hex.length !== 7) return hex;
+  const r = Number.parseInt(hex.slice(1, 3), 16);
+  const g = Number.parseInt(hex.slice(3, 5), 16);
+  const b = Number.parseInt(hex.slice(5, 7), 16);
+  return `rgb(${r} ${g} ${b} / ${Math.round(alpha * 100)}%)`;
+}
