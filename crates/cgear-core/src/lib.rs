@@ -11,6 +11,7 @@ pub mod orchestrator;
 pub mod peer_store;
 pub mod persistence;
 pub mod projection;
+mod request_criteria;
 mod result_reports;
 pub mod rollover_handoff;
 pub mod run_output;

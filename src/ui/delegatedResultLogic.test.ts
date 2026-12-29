@@ -115,4 +115,33 @@ describe("resultCardView", () => {
     expect(view?.headline).toBe("Waiting for the Lead to decide");
     expect(view?.userDecision).toBe(null);
   });
+
+  test("requirements show which user message each quote came from", () => {
+    const view = resultCardView(
+      makeTask({
+        policy: {
+          acceptor: "lead",
+          criteria: ["Benchmarks run on the CI box"],
+          fromRequest: [
+            {
+              quote: " imports finish under 10s ",
+              source: { itemId: "ti_request", role: "request", sentAt: "2026-12-28T00:00:00Z" },
+            },
+            {
+              quote: "keep the CLI flags unchanged",
+              source: { itemId: "ti_later", role: "correction", sentAt: "2026-12-28T00:00:30Z" },
+            },
+          ],
+          waive: { reason: "Docs come later", lines: ["changelog entry"] },
+        },
+        state: "pending",
+      }),
+    );
+    expect(view?.requirements).toEqual([
+      { text: "imports finish under 10s", origin: "From your request", sourceItemId: "ti_request" },
+      { text: "keep the CLI flags unchanged", origin: "From your later message", sourceItemId: "ti_later" },
+      { text: "Benchmarks run on the CI box", origin: "Added by the Lead", sourceItemId: null },
+    ]);
+    expect(view?.waiver).toEqual({ reason: "Docs come later", lines: ["changelog entry"] });
+  });
 });

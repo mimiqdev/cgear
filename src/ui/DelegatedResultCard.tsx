@@ -1,7 +1,7 @@
 import { computed, Text, View } from "nsh";
 import { Button } from "nsh-shadcn";
 
-import type { DelegatedAcceptanceState, DelegatedTaskRecord } from "../contracts";
+import type { DelegatedAcceptanceState, DelegatedTaskRecord, TurnItemId } from "../contracts";
 import { type EvidenceRow, resultCardView } from "./delegatedResultLogic";
 import { UiIcon } from "./icons";
 
@@ -27,6 +27,8 @@ export function DelegatedResultCard(props: {
   task: () => DelegatedTaskRecord;
   busy: () => boolean;
   onDecide: (state: Exclude<DelegatedAcceptanceState, "pending">) => void;
+  /** Opens the Lead thread at the user message a requirement was quoted from. */
+  onOpenSource?: (itemId: TurnItemId) => void;
 }) {
   const view = computed(() => resultCardView(props.task()));
   const testID = computed(() => `topic-worker-result-${props.task().childThreadId}`);
@@ -68,6 +70,55 @@ export function DelegatedResultCard(props: {
               <Text class="line-clamp-2 text-[11px] leading-snug text-muted-foreground">
                 {v().outcome ?? ""}
               </Text>
+            </If>
+
+            <If when={v().requirements.length > 0}>
+              <View class="flex min-w-0 flex-col gap-1" testID={`${testID()}-requirements`}>
+                <Each of={v().requirements} key={(row) => `${row.sourceItemId ?? "lead"}:${row.text}`}>
+                  {(row) => (
+                    <View class="min-w-0 flex-col">
+                      <Text class="line-clamp-2 text-[11px] leading-snug text-foreground">
+                        {`“${row().text}”`}
+                      </Text>
+                      <If when={row().sourceItemId === null || props.onOpenSource === undefined}>
+                        <Text class="text-[11px] text-muted-foreground">{row().origin}</Text>
+                      </If>
+                      <If when={row().sourceItemId !== null && props.onOpenSource !== undefined}>
+                        <View
+                          role="button"
+                          focusable
+                          accessibilityLabel={`${row().origin}: open the message`}
+                          testID={`${testID()}-source-${row().sourceItemId ?? ""}`}
+                          class="self-start flex-row items-center gap-0.5 rounded-sm"
+                          onPress={() => {
+                            const itemId = row().sourceItemId;
+                            if (itemId !== null) props.onOpenSource?.(itemId);
+                          }}
+                        >
+                          <Text class="text-[11px] text-muted-foreground underline hover:text-foreground">
+                            {row().origin}
+                          </Text>
+                          <UiIcon name="chevronRight" class="size-3 tint-muted-foreground/70" />
+                        </View>
+                      </If>
+                    </View>
+                  )}
+                </Each>
+              </View>
+            </If>
+            <If when={v().waiver !== null}>
+              <View class="flex min-w-0 flex-col gap-0.5" testID={`${testID()}-waiver`}>
+                <Text class="text-[11px] text-amber-700 dark:text-amber-400">
+                  {`Waived by the Lead: ${v().waiver?.reason ?? ""}`}
+                </Text>
+                <Each of={v().waiver?.lines ?? []} key={(line) => line}>
+                  {(line) => (
+                    <Text class="line-clamp-1 text-[11px] text-muted-foreground line-through">
+                      {line()}
+                    </Text>
+                  )}
+                </Each>
+              </View>
             </If>
 
             <If when={v().evidence.length > 0}>

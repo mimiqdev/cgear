@@ -61,6 +61,25 @@ pub fn validate_policy(policy: &DelegatedAcceptancePolicy) -> Result<(), String>
             "acceptance.criteria entries must be non-empty and at most {MAX_CRITERION_CHARS} characters."
         ));
     }
+    if policy.from_request.len() > MAX_ITEMS {
+        return Err(format!("acceptance.fromRequest allows at most {MAX_ITEMS} quotes."));
+    }
+    if policy
+        .from_request
+        .iter()
+        .any(|c| c.quote.trim().is_empty() || c.quote.chars().count() > MAX_CRITERION_CHARS)
+    {
+        return Err(format!(
+            "acceptance.fromRequest quotes must be non-empty and at most {MAX_CRITERION_CHARS} characters."
+        ));
+    }
+    if let Some(waive) = &policy.waive
+        && (waive.reason.trim().is_empty() || waive.reason.chars().count() > MAX_NOTE_CHARS)
+    {
+        return Err(format!(
+            "acceptance.waive.reason must be non-empty and at most {MAX_NOTE_CHARS} characters."
+        ));
+    }
     crate::run_output::validate_output_schema(&evidence_output_schema(policy))
         .map_err(|e| format!("acceptance: {e}"))
 }
@@ -92,6 +111,13 @@ pub fn evidence_output_schema(policy: &DelegatedAcceptancePolicy) -> Value {
     if !policy.criteria.is_empty() {
         description.push_str(" Acceptance criteria: ");
         description.push_str(&policy.criteria.join("; "));
+        description.push('.');
+    }
+    if !policy.from_request.is_empty() {
+        description.push_str(" The user's own requirements: ");
+        let quotes: Vec<String> =
+            policy.from_request.iter().map(|c| format!("\"{}\"", c.quote.trim())).collect();
+        description.push_str(&quotes.join("; "));
         description.push('.');
     }
     let string_list = |desc: &str| {

@@ -11068,6 +11068,7 @@ fn build_command(
             let setup = match prepare_delegated_acceptance(
                 tx,
                 &parent_thread_id,
+                &parent_run_id,
                 &task_id,
                 acceptance,
                 reviews_task_id,
@@ -13058,6 +13059,7 @@ struct DelegatedAcceptanceSetup {
 fn prepare_delegated_acceptance(
     tx: &Transaction<'_>,
     parent_thread_id: &ThreadId,
+    parent_run_id: &RunId,
     task_id: &DelegatedTaskId,
     acceptance: Option<Box<cgear_contracts::DelegatedAcceptancePolicy>>,
     reviews_task_id: Option<DelegatedTaskId>,
@@ -13070,9 +13072,23 @@ fn prepare_delegated_acceptance(
         return Ok(Err(error));
     }
     let Some(reviewed_id) = reviews_task_id else {
+        // The same human messages the delegation context stores for this task.
+        let sources = if ProjectionStore::get_topic_by_lead_thread_id(tx, parent_thread_id)?.is_some()
+        {
+            match crate::delegation_context::origin_human_run(tx, parent_thread_id, parent_run_id)? {
+                Some(origin) => crate::delegation_context::human_sources(tx, parent_thread_id, &origin)?,
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        let acceptance = match crate::request_criteria::bind(acceptance.map(|p| *p), &sources) {
+            Ok(policy) => policy,
+            Err(error) => return Ok(Err(error)),
+        };
         return Ok(Ok(DelegatedAcceptanceSetup {
-            output_schema: acceptance.as_deref().map(crate::acceptance::evidence_output_schema),
-            acceptance: acceptance.map(|policy| Box::new(crate::acceptance::pending(*policy))),
+            output_schema: acceptance.as_ref().map(crate::acceptance::evidence_output_schema),
+            acceptance: acceptance.map(|policy| Box::new(crate::acceptance::pending(policy))),
             review_target: None,
             reviewed_task: None,
         }));

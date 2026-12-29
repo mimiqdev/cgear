@@ -165,7 +165,7 @@ fn governs(entry: &TopicMemoryEntry, project_id: &ProjectId, policy: ThreadConte
 
 /// Walks `parent_run_id` links on the Lead thread back to the first human-started run, so
 /// an automatic wake keeps the request that started its chain.
-fn origin_human_run(
+pub(crate) fn origin_human_run(
     conn: &Connection,
     lead_thread_id: &ThreadId,
     start: &RunId,
@@ -225,7 +225,7 @@ fn source_from(item: TurnItem, role: DelegationSourceRole) -> Option<DelegationS
 }
 
 /// The request message of `origin_run_id` plus the latest later human messages, oldest first.
-fn human_sources(
+pub(crate) fn human_sources(
     conn: &Connection,
     lead_thread_id: &ThreadId,
     origin_run_id: &RunId,

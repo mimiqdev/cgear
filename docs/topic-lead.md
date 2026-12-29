@@ -282,7 +282,7 @@ enforcement        : 'enforced' | 'advisory' | 'unsupported'
   * 会话中途 Brief/Memory 发生更新时，首版在下一正式回合附带紧凑的当前权威快照（或明确 revision 提示引导按需读取），**不做脆弱的异步 Delta 确认状态机**，待后续按各 Provider 真实确认点演进。
 
 ### 4.3 Worker 委派上下文（#123，2026-12-28）
-Worker 的可见提示仍是 Lead 写的 `task`（即 Lead 的执行计划）。服务端另外为每个 Topic 委派任务组装一份 `DelegationContextRecord`，存于 `delegated_task_contexts`（与 #125 的 `acceptance` 字段分离，本表不含验收条件）：
+Worker 的可见提示仍是 Lead 写的 `task`（即 Lead 的执行计划）。服务端另外为每个 Topic 委派任务组装一份 `DelegationContextRecord`，存于 `delegated_task_contexts`（与 #125 的 `acceptance` 字段分离，本表不含验收条件；验收条件如何引用这些原话见 §4.4）：
 * **用户原话**：沿委派运行的 `parent_run_id` 回溯到首个由人类发起的 Lead 运行，取其用户消息作为 `request`，并附上此后 Lead 线程中的人类消息作为 `correction`（按原文保存，排除唤醒通知与 `leadResummarize` 等服务端消息）。自动唤醒派发的任务因此保留原始请求。
 * **约束选择**：必选为 Topic 内全部活跃 `locked` 条目；普通 Worker 另附活跃的未锁定 `constraint` / `decision`，不含 `fact` / `open_question`。`topic_memory_entries.project_id` 为空表示整个 Topic，否则只发给该项目的 Worker；Lead 经 `cgear_topic_memory_upsert(projectId)` 设定，`projectId` 必须是已绑定项目。
 * **预算与溢出**：`locked` 条目永不截断，目标项目内合计超过 32 KB 时拒绝派发并列出各条目大小；请求原文 8 KB、每条更正 4 KB、合计 16 KB，未锁定条目 6 KB，Brief 4 KB，超出部分以截断标记或省略 ID 标明，可用 `cgear_task_context_get` 读取全文。
@@ -290,6 +290,15 @@ Worker 的可见提示仍是 Lead 写的 `task`（即 Lead 的执行计划）。
 * **更正与过期**：上下文记录所用消息 ID 与条目修订号。Lead 收到新的人类消息、适用条目变化或 Brief 修订时，进行中任务的上下文标记 `stale` 并列出变化；运行中的 Worker 不被打断，由 Lead 决定 Steer 或取消。排队运行、重试、重启与 `targetThreadId` 续派均按当前记录重建，并在 `changes` 中列出相对上一版（续派时相对同线程上一任务）的变化，已撤回的约束不会复活。
 * **盲审**：`blind` Worker 只收到用户原话与适用的 `locked` 条目，无 Brief、未锁定记忆或其他 Worker 内容；`cgear_task_context_get` 对其开放，但只读取本线程任务的上下文。
 * **可见性**：`task_status` 返回 `delegationContext` 索引（来源、条目与修订号、过期变化）；Worker 时间线在委派提示上方显示只读的「Delegation context」折叠卡片与「Requirements changed」标记；Topic Memory 编辑器可选择适用项目并在列表中显示项目标签。
+
+
+### 4.4 用户原话作为验收条件（2026-12-29）
+用户在请求中写明的交付物与验收标准，由 Lead 逐字引用进 `delegate_task.acceptance.fromRequest`，不再手工改写进 `criteria`：
+* **逐字核对**：服务端在 §4.3 同一批人类消息中查找每条引文（忽略空白差异与 `` ` ``、`*`），找不到即拒绝派发；找到则记录出处消息的 `itemId`、`request | correction` 与发送时间。Lead 因此无法替用户编造要求。
+* **按任务选择**：一个请求拆成多个任务时，Lead 只引用该任务覆盖的那部分，不会把全部条件复制给每个 Worker。
+* **标注段兜底**：请求带有明确标注的要求段（`Done:`、`Acceptance criteria:`、`Deliverables:`、`Checks:`、`验收标准：` 等，或任意 `- [ ]` 清单项）时，任务必须至少引用其中一行，或以 `acceptance.waive.reason` 说明原因（如先行调查），否则拒绝并列出这些行。没有标注段的请求与以往完全相同。
+* **派发时生效，不设确认步骤**：引文是用户自己的话，派发即生效；之后的更正经 §4.3 的 `stale` 提示，不改写已记录的条件。
+* **可见性**：Workers 结果卡逐条列出要求及其出处，点击出处跳到 Lead 线程中的原消息；Lead 自拟条件标为「Added by the Lead」，豁免显示理由和被豁免的行。
 
 ---
 

@@ -225,6 +225,7 @@ fn report_policy(acceptor: DelegatedAcceptor) -> DelegatedAcceptancePolicy {
         required_artifacts: vec!["docs/report.md".to_owned()],
         criteria: vec!["The report covers every endpoint".to_owned()],
         acceptor,
+        ..Default::default()
     }
 }
 
@@ -447,6 +448,7 @@ async fn misleading_success_without_evidence_cannot_be_accepted() {
         required_artifacts: Vec::new(),
         criteria: Vec::new(),
         acceptor: DelegatedAcceptor::Lead,
+        ..Default::default()
     };
     let (_, task_id, child, run) = fx.delegate(Some(policy), None, None, None).await;
 

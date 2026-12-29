@@ -630,6 +630,21 @@ export function Workspace(props: WorkspaceProps) {
     }
   };
 
+  const openTopicLeadChat = (itemId?: TurnItemId) => {
+    const info = activeTopicInfo();
+    registry.navigate(
+      info !== null
+        ? {
+            topicView: "chat",
+            environmentId: info.environmentId,
+            projectId: info.topic.scratchProjectId,
+            threadId: info.topic.leadThreadId,
+          }
+        : { topicView: "chat" },
+    );
+    if (info !== null && itemId !== undefined) timelineJump.request({ kind: "item", itemId });
+  };
+
   const jumpToCitationSource = (citation: AssistantCitation) => {
     const envId = citation.environmentId;
     const targetShell = findThreadShell(envId, citation.threadId);
@@ -1997,19 +2012,8 @@ export function Workspace(props: WorkspaceProps) {
                   }
                   openSubagentInInspector(tid);
                 }}
-                onBackToChat={() => {
-                  const info = activeTopicInfo();
-                  registry.navigate(
-                    info !== null
-                      ? {
-                          topicView: "chat",
-                          environmentId: info.environmentId,
-                          projectId: info.topic.scratchProjectId,
-                          threadId: info.topic.leadThreadId,
-                        }
-                      : { topicView: "chat" },
-                  );
-                }}
+                onBackToChat={() => openTopicLeadChat()}
+                onOpenLeadMessage={(itemId) => openTopicLeadChat(itemId)}
               />
             </If>
 

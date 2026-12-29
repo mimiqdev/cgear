@@ -1188,7 +1188,25 @@ export interface DelegatedAcceptancePolicy {
   resultSchema?: unknown;
   requiredArtifacts?: string[];
   criteria?: string[];
+  fromRequest?: DelegatedRequestCriterion[];
+  waive?: DelegatedRequestWaiver;
   acceptor: DelegatedAcceptor;
+}
+
+export interface DelegatedRequestCriterion {
+  quote: string;
+  source?: DelegatedCriterionSource;
+}
+
+export interface DelegatedCriterionSource {
+  itemId: TurnItemId;
+  role: DelegationSourceRole;
+  sentAt: IsoDateTime;
+}
+
+export interface DelegatedRequestWaiver {
+  reason: string;
+  lines?: string[];
 }
 
 export type DelegatedAcceptanceState =

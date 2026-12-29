@@ -37,6 +37,7 @@ import type {
   TopicMemoryHistoryRecord,
   TopicMemoryKind,
   TopicShell,
+  TurnItemId,
 } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { DelegatedResultCard } from "./DelegatedResultCard";
@@ -70,6 +71,8 @@ export interface TopicOverviewPageProps {
   topic: TopicShell;
   onOpenWorkerThread?: (threadId: ThreadId) => void;
   onBackToChat?: () => void;
+  /** Opens the Lead thread at one of its messages. */
+  onOpenLeadMessage?: (itemId: TurnItemId) => void;
 }
 
 const MEMORY_KINDS: readonly TopicMemoryKind[] = [
@@ -1055,6 +1058,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
                         task={task}
                         busy={() => acceptanceBusyTaskId() !== null}
                         onDecide={(state) => void recordUserAcceptance(task(), state)}
+                        onOpenSource={props.onOpenLeadMessage}
                       />
                     </View>
                   );

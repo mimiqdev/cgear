@@ -370,8 +370,42 @@ pub struct DelegatedAcceptancePolicy {
     /// Requirements the acceptor checks; not machine-verified.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub criteria: Vec<String>,
+    /// Requirements quoted word for word from the user's request or a later correction.
+    /// The acceptor checks them like `criteria`; the server checks only the quotes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub from_request: Vec<DelegatedRequestCriterion>,
+    /// Why this task does not cover the request's labeled requirements.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waive: Option<DelegatedRequestWaiver>,
     #[serde(default)]
     pub acceptor: DelegatedAcceptor,
+}
+
+/// One requirement the Lead quoted from the human messages behind a delegation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegatedRequestCriterion {
+    pub quote: String,
+    /// The message the quote was found in. Set by the server; ignored on input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<DelegatedCriterionSource>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegatedCriterionSource {
+    pub item_id: TurnItemId,
+    pub role: DelegationSourceRole,
+    pub sent_at: IsoDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegatedRequestWaiver {
+    pub reason: String,
+    /// Labeled requirement lines the waiver covers. Set by the server; ignored on input.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<String>,
 }
 
 /// Acceptance disposition, independent of execution and delivery state.
