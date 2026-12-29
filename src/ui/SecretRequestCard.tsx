@@ -23,12 +23,15 @@ import {
   buildMultiFieldSubmission,
   extractUrlHost,
   formatSecretTtl,
+  ownFieldFlag,
+  ownFieldValue,
   sanitizeSecretRequestUrl,
   secretRequestFailureMessage,
   secretRequestKindLabel,
   secretRequestPrivacyLabel,
   secretRequestPrivacyNote,
   secretRequestStatusMeta,
+  setOwnFieldEntry,
   type SecretRequestItem,
 } from "./secretRequest";
 
@@ -167,18 +170,20 @@ function PendingSecretRequestCard(props: SecretRequestCardProps) {
   const canSubmitManual = computed(() => {
     if (submitting()) return false;
     if (!isMultiField()) return value().trim() !== "";
-    return fields().every((f) => f.optional === true || (fieldValues()[f.name] ?? "").trim() !== "");
+    return fields().every(
+      (f) => f.optional === true || ownFieldValue(fieldValues(), f.name).trim() !== "",
+    );
   });
   const canSubmitSaved = computed(() => !submitting() && selectedSecretId() !== "");
 
   const updateFieldValue = (name: string, next: string) => {
-    fieldValues.set({ ...fieldValues(), [name]: next });
+    fieldValues.set(setOwnFieldEntry(fieldValues(), name, next));
     if (error() !== null) error.set(null);
   };
 
   const toggleFieldReveal = (name: string) => {
     const current = fieldRevealed();
-    fieldRevealed.set({ ...current, [name]: !current[name] });
+    fieldRevealed.set(setOwnFieldEntry(current, name, !ownFieldFlag(current, name)));
   };
 
   const sendResponse = async (
@@ -413,7 +418,7 @@ function PendingSecretRequestCard(props: SecretRequestCardProps) {
             <Each of={fields()} key={(f) => f.name}>
               {(field) => {
                 const isSecretField = computed(() => field().secret !== false);
-                const isRevealed = computed(() => fieldRevealed()[field().name] === true);
+                const isRevealed = computed(() => ownFieldFlag(fieldRevealed(), field().name));
                 const displayLabel = computed(
                   () => (field().label ?? field().name).trim() || field().name,
                 );
@@ -427,7 +432,7 @@ function PendingSecretRequestCard(props: SecretRequestCardProps) {
                       <BaseInput
                         testID={`secret-request-field-${requestId()}-${field().name}${suffix}`}
                         masked={isSecretField() && !isRevealed()}
-                        value={fieldValues()[field().name] ?? ""}
+                        value={ownFieldValue(fieldValues(), field().name)}
                         disabled={submitting()}
                         placeholder={field().placeholder ?? `Enter ${displayLabel()}…`}
                         accessibilityLabel={displayLabel()}

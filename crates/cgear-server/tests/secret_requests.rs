@@ -1432,3 +1432,37 @@ async fn cancelled_secret_command_terminates_child_process() {
         }
     }
 }
+
+#[tokio::test]
+async fn concurrent_stdin_and_large_stdout_do_not_deadlock() {
+    let h = setup_harness().await;
+    let large_secret = "S".repeat(256 * 1024);
+    let (sref, _) = h
+        .state
+        .secret_requests
+        .store_secret_ref(zeroize::Zeroizing::new(large_secret.clone()), 30);
+
+    // Emit >256 KiB to stdout while consuming >256 KiB from stdin concurrently.
+    let mut cmd = tokio::process::Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        "head -c 262144 /dev/zero | tr '\\0' 'x'; bytes=$(wc -c | tr -d ' '); printf ':%s' \"$bytes\"",
+    ]);
+    let out = tokio::time::timeout(
+        Duration::from_secs(5),
+        cgear_server::run_command_with_secret(
+            &h.state.secret_requests,
+            cgear_server::SecretSource::SecretRef(sref),
+            cgear_server::SecretInjectionMode::Stdin {
+                append_newline: false,
+            },
+            cmd,
+        ),
+    )
+    .await
+    .expect("concurrent stdin + stdout must not deadlock")
+    .expect("command succeeds");
+    assert_eq!(out.exit_code, Some(0));
+    assert!(out.stdout.ends_with(":262144"), "unexpected stdout tail");
+    assert_eq!(out.stdout.len(), 262144 + 7);
+}

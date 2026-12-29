@@ -160,4 +160,24 @@ describe("secret and masked user inputs", () => {
       app.dispose();
     }
   });
+
+  test("ApprovalBar renders masked input for optionless secret question even when allowCustomAnswer is false", async () => {
+    const app = await open("./secretInputs.fixture.tsx", {
+      platform: "linux",
+      width: 960,
+      height: 800,
+    });
+    try {
+      await app.waitFor("id:mode-locked-secret");
+      await app.press("id:mode-locked-secret");
+      await app.waitFor("id:answer-custom-req-locked-secret-q-pin");
+      expect(app.shows("id:answer-secret-toggle-req-locked-secret-q-pin")).toBe(true);
+      await app.type("id:answer-custom-req-locked-secret-q-pin", "4321");
+      await app.press("id:submit-answer-req-locked-secret-q");
+      await app.waitUntil(() => app.texts("id:last-answers")[0] !== "none");
+      expect(app.texts("id:last-answers")[0]).toBe(JSON.stringify({ pin: "4321" }));
+    } finally {
+      app.dispose();
+    }
+  });
 });

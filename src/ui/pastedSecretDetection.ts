@@ -264,6 +264,14 @@ export function redactSecretOccurrences(
   return out;
 }
 
+/** Returns true if any targeted secret value still appears anywhere in `text`. */
+export function hasAnySecretRemaining(
+  text: string,
+  targets: readonly DetectedPastedSecret[],
+): boolean {
+  return targets.some((target) => target.value.length > 0 && text.includes(target.value));
+}
+
 export function ephemeralSecretFilePlaceholder(filePath: string): string {
   return `[secret file: ${filePath}]`;
 }

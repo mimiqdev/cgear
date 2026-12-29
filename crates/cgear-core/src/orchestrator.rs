@@ -193,25 +193,38 @@ impl Orchestrator {
         serde_json::from_str::<serde_json::Value>(&entry.value).ok()
     }
 
-    /// Stores one-time in-memory secret answers with an explicit TTL (sweeps expired entries first).
+    /// Stores one-time in-memory secret answers with an explicit TTL (sweeps expired entries first
+    /// and schedules an independent timer sweep when running inside a Tokio runtime).
     pub fn store_secret_answers_with_ttl(
         &self,
         request_id: RequestId,
         raw_json: zeroize::Zeroizing<String>,
         ttl: std::time::Duration,
     ) {
-        let mut map = self
-            .secret_answers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        sweep_expired_secret_answers(&mut map);
-        map.insert(
-            request_id,
-            PendingSecretAnswer {
-                value: raw_json,
-                expires_at: std::time::Instant::now() + ttl,
-            },
-        );
+        {
+            let mut map = self
+                .secret_answers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            sweep_expired_secret_answers(&mut map);
+            map.insert(
+                request_id,
+                PendingSecretAnswer {
+                    value: raw_json,
+                    expires_at: std::time::Instant::now() + ttl,
+                },
+            );
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let weak = Arc::downgrade(&self.secret_answers);
+            handle.spawn(async move {
+                tokio::time::sleep(ttl).await;
+                if let Some(arc) = weak.upgrade() {
+                    let mut map = arc.lock().unwrap_or_else(|e| e.into_inner());
+                    sweep_expired_secret_answers(&mut map);
+                }
+            });
+        }
     }
 
     /// Number of undelivered in-memory secret answer entries (after sweeping expired ones).
@@ -222,6 +235,14 @@ impl Orchestrator {
             .unwrap_or_else(|e| e.into_inner());
         sweep_expired_secret_answers(&mut map);
         map.len()
+    }
+
+    /// Raw number of entries currently in the in-memory secret answer map without sweeping.
+    pub fn raw_secret_answer_count(&self) -> usize {
+        self.secret_answers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     pub fn set_session_active_check(&self, check: impl Fn(&str) -> bool + Send + Sync + 'static) {

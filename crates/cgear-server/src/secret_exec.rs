@@ -253,23 +253,55 @@ pub async fn run_command_with_secret(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let output = {
+    let (status, stdout_bytes, stderr_bytes) = {
         let mut child = command.spawn()?;
-        if let SecretInjectionMode::Stdin { append_newline } = &mode
-            && let Some(mut stdin) = child.stdin.take()
-        {
-            stdin.write_all(secret.as_bytes()).await?;
-            if *append_newline && !secret.ends_with('\n') {
-                stdin.write_all(b"\n").await?;
+        let stdin_opt = child.stdin.take();
+        let mut stdout_opt = child.stdout.take();
+        let mut stderr_opt = child.stderr.take();
+
+        let write_stdin = async {
+            if let SecretInjectionMode::Stdin { append_newline } = &mode
+                && let Some(mut stdin) = stdin_opt
+            {
+                stdin.write_all(secret.as_bytes()).await?;
+                if *append_newline && !secret.ends_with('\n') {
+                    stdin.write_all(b"\n").await?;
+                }
+                stdin.shutdown().await?;
+                drop(stdin);
             }
-            stdin.shutdown().await?;
+            Ok::<(), std::io::Error>(())
+        };
+        let read_stdout = async {
+            let mut buf = Vec::new();
+            if let Some(mut out) = stdout_opt.take() {
+                tokio::io::AsyncReadExt::read_to_end(&mut out, &mut buf).await?;
+            }
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        };
+        let read_stderr = async {
+            let mut buf = Vec::new();
+            if let Some(mut err) = stderr_opt.take() {
+                tokio::io::AsyncReadExt::read_to_end(&mut err, &mut buf).await?;
+            }
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        };
+        let (stdin_res, stdout_res, stderr_res) =
+            tokio::join!(write_stdin, read_stdout, read_stderr);
+        let stdout_bytes = stdout_res?;
+        let stderr_bytes = stderr_res?;
+        if let Err(err) = stdin_res
+            && err.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(err.into());
         }
-        child.wait_with_output().await?
+        let status = child.wait().await?;
+        (status, stdout_bytes, stderr_bytes)
     };
 
     Ok(SecretCommandOutput {
-        exit_code: output.status.code(),
-        stdout: redact_output(&output.stdout, secret.as_str()),
-        stderr: redact_output(&output.stderr, secret.as_str()),
+        exit_code: status.code(),
+        stdout: redact_output(&stdout_bytes, secret.as_str()),
+        stderr: redact_output(&stderr_bytes, secret.as_str()),
     })
 }

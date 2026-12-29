@@ -1561,9 +1561,12 @@ function RequestCard(props: RequestCardProps) {
     }));
   };
 
+  const allowsCustomInput = (question: UserInputQuestion): boolean =>
+    question.allowCustomAnswer !== false || question.options.length === 0;
+
   const hasAnswerFor = (question: UserInputQuestion): boolean => {
     const current = draftFor(question.id);
-    if (question.allowCustomAnswer !== false) {
+    if (allowsCustomInput(question)) {
       const hasCustom =
         question.isSecret === true
           ? current.custom.length > 0
@@ -1923,7 +1926,7 @@ function RequestCard(props: RequestCardProps) {
         // Preserve leading/trailing whitespace verbatim for secret answers.
         const custom = isSecret ? current.custom : current.custom.trim();
         let answer: string | string[] | null = null;
-        if (question.allowCustomAnswer !== false && custom !== "") {
+        if (allowsCustomInput(question) && custom !== "") {
           answer = custom;
         } else if (question.multiSelect) {
           answer = current.selected.length > 0 ? current.selected : null;
@@ -2350,7 +2353,7 @@ function RequestCard(props: RequestCardProps) {
                         </View>
                       </If>
 
-                      <If when={question().allowCustomAnswer !== false}>
+                      <If when={allowsCustomInput(question())}>
                         <View class="flex-row items-center gap-1">
                           <BaseInput
                             ref={(el) => {

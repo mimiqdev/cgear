@@ -15,7 +15,11 @@ import type {
 import { EnvironmentStore } from "../runtime/environmentStore";
 import { ClientRegistry } from "../runtime/registry";
 import { ApprovalBar } from "./ApprovalBar";
-import { detectPastedSecrets, redactSecretOccurrences } from "./pastedSecretDetection";
+import {
+  detectPastedSecrets,
+  hasAnySecretRemaining,
+  redactSecretOccurrences,
+} from "./pastedSecretDetection";
 import { PastedSecretChips } from "./PastedSecretChips";
 import { SecretRequestCard } from "./SecretRequestCard";
 import type { SecretRequestItem } from "./secretRequest";
@@ -89,6 +93,28 @@ const PLAIN_QUESTION_REQUEST: RuntimeRequest = {
       allowCustomAnswer: true,
       multiSelect: false,
       isSecret: false,
+    },
+  ],
+  createdAt: AT,
+  resolvedAt: null,
+};
+
+const LOCKED_SECRET_QUESTION_REQUEST: RuntimeRequest = {
+  id: "req-locked-secret-q",
+  threadId: THREAD_ID,
+  runId: "run-1",
+  kind: "user-input",
+  status: "pending",
+  prompt: "Enter PIN",
+  questions: [
+    {
+      id: "pin",
+      header: "PIN",
+      question: "Provide PIN",
+      options: [],
+      allowCustomAnswer: false,
+      multiSelect: false,
+      isSecret: true,
     },
   ],
   createdAt: AT,
@@ -280,6 +306,17 @@ export default function SecretInputsFixture() {
         >
           <Text>mutate-draft</Text>
         </View>
+        <View
+          role="button"
+          focusable
+          testID="mode-locked-secret"
+          onPress={() => {
+            setRequests([LOCKED_SECRET_QUESTION_REQUEST]);
+            dispatchMode.set("ok");
+          }}
+        >
+          <Text>locked-secret</Text>
+        </View>
       </View>
       <ApprovalBar registry={registry} threadId={THREAD_ID} />
       <SecretRequestCard
@@ -296,7 +333,7 @@ export default function SecretInputsFixture() {
           const next = redactSecretOccurrences(current, targets, replacementFor);
           if (next === current) return false;
           draft.set(next);
-          return true;
+          return !hasAnySecretRemaining(next, targets);
         }}
       />
       <Text testID="last-answers">{lastAnswers()}</Text>

@@ -1820,16 +1820,26 @@ async fn secret_user_input_answers_redacted_in_sqlite_events_and_projection() {
 async fn missing_session_discards_secret_answers_and_expired_entries_are_swept() {
     let orch = make_orchestrator();
 
-    // 1. Expired undelivered secret answers are swept automatically.
+    // 1. Expired undelivered secret answers are swept proactively by the background timer
+    //    without requiring any subsequent insert/read.
     let expired_id = cgear_contracts::RequestId::generate();
     orch.store_secret_answers_with_ttl(
         expired_id.clone(),
         zeroize::Zeroizing::new(r#"{"token":"old-secret"}"#.to_owned()),
         Duration::from_millis(40),
     );
-    assert_eq!(orch.pending_secret_answer_count(), 1);
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    assert_eq!(orch.pending_secret_answer_count(), 0);
+    assert_eq!(orch.raw_secret_answer_count(), 1);
+    let sweep_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if orch.raw_secret_answer_count() == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < sweep_deadline,
+            "expired secret answer should be removed by independent TTL timer without a read/insert"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
     assert!(orch.take_secret_answers(&expired_id).is_none());
 
     // 2. When EffectWorker processes RespondRuntimeRequest with no active provider session,

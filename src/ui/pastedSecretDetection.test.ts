@@ -5,6 +5,7 @@ import {
   detectPastedSecrets,
   ephemeralSecretFilePlaceholder,
   filledSecretRequestPlaceholder,
+  hasAnySecretRemaining,
   isValidEnvVarName,
   redactSecretOccurrences,
   redactedPlaceholderForKind,
@@ -142,5 +143,21 @@ test("deduplicates overlapping matches and derives valid env var names", () => {
     redactSecretOccurrences(duplicated, detected, () => "<REDACTED>"),
     duplicated,
     "refuses to guess ambiguous duplicate at shifted offsets",
+  );
+  // Duplicate appended after the original span leaves a plaintext copy remaining.
+  const appendedDuplicate = `${original} repeat=${ghp}`;
+  const afterPartial = redactSecretOccurrences(appendedDuplicate, detected, () => "<REDACTED>");
+  assertEq(
+    hasAnySecretRemaining(afterPartial, detected),
+    true,
+    "detects remaining duplicate plaintext copy after redaction",
+  );
+  assertEq(
+    hasAnySecretRemaining(
+      redactSecretOccurrences(original, detected, () => "<REDACTED>"),
+      detected,
+    ),
+    false,
+    "reports clean redaction when no secret copy remains",
   );
 });

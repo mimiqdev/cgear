@@ -223,6 +223,7 @@ import { PastedSecretChips } from "./PastedSecretChips";
 import { findPasteRedirectSecretRequest } from "./secretRequest";
 import {
   detectPastedSecrets,
+  hasAnySecretRemaining,
   redactSecretOccurrences,
   type DetectedPastedSecret,
 } from "./pastedSecretDetection";
@@ -589,7 +590,7 @@ export function ChatComposer(props: ChatComposerProps) {
         error.set(describeError(persistError));
       });
     }
-    return true;
+    return !hasAnySecretRemaining(next, targets);
   };
   const targetThreadId = computed<ThreadId | null>(() =>
     props.threadId !== undefined ? props.threadId : props.registry.activeThreadId(),
