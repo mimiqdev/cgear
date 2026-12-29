@@ -479,6 +479,7 @@ pub fn extract_user_input_question(request_params: &Value) -> Option<UserInputQu
         options: parsed_options,
         allow_custom_answer: Some(false),
         multi_select: false,
+        is_secret: None,
     })
 }
 

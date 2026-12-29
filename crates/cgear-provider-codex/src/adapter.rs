@@ -2495,7 +2495,7 @@ fn parse_user_input_questions(params: &Value) -> Vec<UserInputQuestion> {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            let options = obj
+            let options: Vec<UserInputOption> = obj
                 .get("options")
                 .and_then(Value::as_array)
                 .map(|arr| {
@@ -2518,16 +2518,24 @@ fn parse_user_input_questions(params: &Value) -> Vec<UserInputQuestion> {
                         .collect()
                 })
                 .unwrap_or_default();
+            let is_secret = obj.get("isSecret").and_then(Value::as_bool);
+            let raw_allow_custom = obj.get("isOther").and_then(Value::as_bool);
+            let allow_custom_answer = if options.is_empty() && is_secret == Some(true) {
+                Some(true)
+            } else {
+                raw_allow_custom
+            };
             Some(UserInputQuestion {
                 id,
                 header,
                 question,
                 options,
-                allow_custom_answer: obj.get("isOther").and_then(Value::as_bool),
+                allow_custom_answer,
                 multi_select: obj
                     .get("multiSelect")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                is_secret,
             })
         })
         .collect()
@@ -2595,5 +2603,51 @@ mod lead_mcp_isolation_tests {
                 .any(|pair| pair[0] == "-c" && pair[1] == "features.plugins=false"),
             "expected features.plugins=false in {args:?}"
         );
+    }
+
+    #[test]
+    fn parse_user_input_questions_preserves_is_secret() {
+        let params = json!({
+            "questions": [
+                {
+                    "id": "token",
+                    "header": "API Token",
+                    "question": "Enter your API token",
+                    "isOther": true,
+                    "isSecret": true,
+                    "multiSelect": false,
+                    "options": []
+                },
+                {
+                    "id": "region",
+                    "header": "Region",
+                    "question": "Choose region",
+                    "isSecret": false,
+                    "options": [{ "label": "us-east-1", "description": "Virginia" }]
+                },
+                {
+                    "id": "plain",
+                    "header": "Note",
+                    "question": "Any note?",
+                    "options": []
+                },
+                {
+                    "id": "locked_secret",
+                    "header": "PIN",
+                    "question": "Enter PIN",
+                    "isOther": false,
+                    "isSecret": true,
+                    "options": []
+                }
+            ]
+        });
+        let questions = parse_user_input_questions(&params);
+        assert_eq!(questions.len(), 4);
+        assert_eq!(questions[0].is_secret, Some(true));
+        assert_eq!(questions[0].allow_custom_answer, Some(true));
+        assert_eq!(questions[1].is_secret, Some(false));
+        assert_eq!(questions[2].is_secret, None);
+        assert_eq!(questions[3].is_secret, Some(true));
+        assert_eq!(questions[3].allow_custom_answer, Some(true));
     }
 }

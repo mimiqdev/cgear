@@ -1944,6 +1944,7 @@ async fn handle_extension_ui_request(handle: &PiSessionHandle, event: &Value) {
             options,
             allow_custom_answer: Some(method != "select"),
             multi_select: false,
+            is_secret: None,
         }]
     };
 

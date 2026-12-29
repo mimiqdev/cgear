@@ -280,6 +280,70 @@ export default function TopicOverviewWorkersFixture() {
     memoryEntries: [],
   };
   registry.fetchTopicDetail = async () => topicDetail;
+  registry.fetchTopicUsageSummary = async (_envId, topicId, query) => ({
+    topicId,
+    ...(query?.days !== undefined ? { days: query.days } : {}),
+    includesArchivedWorkers: false,
+    workerCount: 0,
+    archivedWorkerCount: 0,
+    remoteDelegationCount: 0,
+    totals: {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      totalTokens: 0,
+      runCount: 0,
+      threadCount: 0,
+    },
+    lead: {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      totalTokens: 0,
+      runCount: 0,
+      threadCount: 0,
+    },
+    workers: {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      totalTokens: 0,
+      runCount: 0,
+      threadCount: 0,
+    },
+    human: {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      totalTokens: 0,
+      runCount: 0,
+      threadCount: 0,
+    },
+    auto: {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      totalTokens: 0,
+      runCount: 0,
+      threadCount: 0,
+    },
+    leadAuto: {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      totalTokens: 0,
+      runCount: 0,
+      threadCount: 0,
+    },
+    unknownRuns: { total: 0, lead: 0, workers: 0, human: 0, auto: 0, leadAuto: 0 },
+    byModel: [],
+  });
 
   return (
     <View class="h-full w-full flex-col bg-background">

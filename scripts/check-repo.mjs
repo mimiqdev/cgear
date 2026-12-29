@@ -322,10 +322,10 @@ function rel(file) {
 // when the guard landed, rounded up to the next 250 lines; lower one when a split shrinks its file.
 {
   const ceilings = {
-    "src/ui/ChangesTab.tsx": 7000,
+    "src/ui/ChangesTab.tsx": 4250,
     "src/ui/ChatComposer.tsx": 6500,
     "src/ui/Sidebar.tsx": 6250,
-    "src/ui/FilesTab.tsx": 4750,
+    "src/ui/FilesTab.tsx": 750,
     "src/ui/SettingsDialog.tsx": 3750,
     "src/ui/Workspace.tsx": 3000,
   };

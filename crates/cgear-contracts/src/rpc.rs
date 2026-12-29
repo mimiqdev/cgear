@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ids::{EnvironmentId, IsoDateTime, ProjectId, ProviderInstanceId, SessionId, ThreadId, TurnItemId};
+use crate::ids::{
+    EnvironmentId, IsoDateTime, ProjectId, ProviderInstanceId, SessionId, ThreadId, TopicId,
+    TurnItemId,
+};
 use crate::orchestration::{
     CommandReceipt, OrchestrationCommand, ShellStreamMessage, ThreadStatus, ThreadStreamMessage,
 };
@@ -419,6 +422,43 @@ pub struct UsageSummaryResponse {
     pub daily: Vec<UsageDailyBucket>,
     pub by_model: Vec<UsageModelBucket>,
     pub by_project: Vec<UsageProjectBucket>,
+}
+
+/// Counts of terminal runs whose provider did not report valid token usage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicUnknownUsageCounts {
+    pub total: u64,
+    pub lead: u64,
+    pub workers: u64,
+    pub human: u64,
+    pub auto: u64,
+    pub lead_auto: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicUsageSummaryResponse {
+    pub topic_id: TopicId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub days: Option<u32>,
+    /// Always matches All Topics Worker scope: local unarchived direct subagents only (forks excluded).
+    pub includes_archived_workers: bool,
+    /// Total local unarchived direct subagent Worker threads for this Topic (matches All Topics count).
+    pub worker_count: u64,
+    /// Local archived direct subagent Worker threads excluded from this summary.
+    pub archived_worker_count: u64,
+    /// Remote delegations for this Topic in the selected range whose usage is not synced locally.
+    pub remote_delegation_count: u64,
+    pub totals: UsageTotals,
+    pub lead: UsageTotals,
+    pub workers: UsageTotals,
+    pub human: UsageTotals,
+    pub auto: UsageTotals,
+    /// Auto-initiated turns on the Lead thread only (auto-wakes/auto-advance, separate from delegated Worker runs).
+    pub lead_auto: UsageTotals,
+    pub unknown_runs: TopicUnknownUsageCounts,
+    pub by_model: Vec<UsageModelBucket>,
 }
 
 /// Supported external CLI coding agents for read-only session discovery & import.

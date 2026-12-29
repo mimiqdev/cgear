@@ -448,6 +448,28 @@ async fn topic_mcp_bidirectional_boundaries_worker_restrictions_and_inline_secre
         "Topic Worker inline secret delivery must be forbidden: {worker_inline_secret}"
     );
 
+    // Topic Worker MAY still use delivery="secret_ref" (opaque handle, no plaintext in context/DB).
+    let (_, worker_ref_secret) = mcp_call(
+        &app,
+        &worker_token,
+        "request_secret",
+        json!({
+            "label": "API Key",
+            "reason": "test ref",
+            "delivery": "secret_ref",
+            "ttlSeconds": 1
+        }),
+    )
+    .await;
+    assert!(
+        !is_mcp_tool_error(&worker_ref_secret),
+        "Topic Worker secret_ref delivery must be permitted: {worker_ref_secret}"
+    );
+    assert_eq!(
+        worker_ref_secret["result"]["structuredContent"]["status"],
+        "expired"
+    );
+
     // 5. Lead CANNOT approve high-risk Command runtime request on Worker via cgear_pending_request_respond.
     let req_id = RequestId::generate();
     orch.ingest_provider_event(ProviderEvent::RuntimeRequestOpened {

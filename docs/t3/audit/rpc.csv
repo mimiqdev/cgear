@@ -193,29 +193,29 @@ pullRequests.preview,T/packages/contracts/src/rpc.ts:751,T/apps/server/src/ws.ts
 pullRequests.checks,T/packages/contracts/src/rpc.ts:752,T/apps/server/src/ws.ts:4502,A68 线程 PR 与 CI,C/src/ui/ChatHeader.tsx:389
 pullRequests.activity,T/packages/contracts/src/rpc.ts:753,T/apps/server/src/ws.ts:4504,A68 线程 PR 与 CI,C/src/ui/ChatHeader.tsx:389
 pullRequests.artifacts,T/packages/contracts/src/rpc.ts:754,T/apps/server/src/ws.ts:4506,A68 线程 PR 与 CI,C/src/ui/ChatHeader.tsx:389
-pullRequests.reviewGuide,T/packages/contracts/src/rpc.ts:755,T/apps/server/src/ws.ts:4532,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:435
-pullRequests.generateReviewGuide,T/packages/contracts/src/rpc.ts:756,T/apps/server/src/ws.ts:4534,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:435
-pullRequests.threadComments,T/packages/contracts/src/rpc.ts:757,T/apps/server/src/ws.ts:4536,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:435
-pullRequests.diffFileContents,T/packages/contracts/src/rpc.ts:758,T/apps/server/src/ws.ts:4538,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:435
-pullRequests.filesViewed,T/packages/contracts/src/rpc.ts:759,T/apps/server/src/ws.ts:4540,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:435
-pullRequests.changeBreakdown,T/packages/contracts/src/rpc.ts:760,T/apps/server/src/ws.ts:4542,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:435
-pullRequests.setFilesViewed,T/packages/contracts/src/rpc.ts:761,T/apps/server/src/ws.ts:4544,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:435
-pullRequests.runAction,T/packages/contracts/src/rpc.ts:762,T/apps/server/src/ws.ts:4546,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:435
-pullRequests.update,T/packages/contracts/src/rpc.ts:763,T/apps/server/src/ws.ts:4556,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:435
-pullRequests.comment,T/packages/contracts/src/rpc.ts:764,T/apps/server/src/ws.ts:4558,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:435
-pullRequests.updateComment,T/packages/contracts/src/rpc.ts:765,T/apps/server/src/ws.ts:4560,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:435
-pullRequests.submitReview,T/packages/contracts/src/rpc.ts:766,T/apps/server/src/ws.ts:4562,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:435
-pullRequests.replyToThread,T/packages/contracts/src/rpc.ts:767,T/apps/server/src/ws.ts:4564,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:435
-pullRequests.setThreadResolution,T/packages/contracts/src/rpc.ts:768,T/apps/server/src/ws.ts:4566,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:435
-pullRequests.setReaction,T/packages/contracts/src/rpc.ts:769,T/apps/server/src/ws.ts:4568,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:435
-pullRequests.invalidate,T/packages/contracts/src/rpc.ts:770,T/apps/server/src/ws.ts:4571,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:435
-pullRequests.reportState,T/packages/contracts/src/rpc.ts:771,T/apps/server/src/ws.ts:4570,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:435
+pullRequests.reviewGuide,T/packages/contracts/src/rpc.ts:755,T/apps/server/src/ws.ts:4532,B47 远程 PR 审阅与协作,C/src/ui/changesReviewController.ts:949
+pullRequests.generateReviewGuide,T/packages/contracts/src/rpc.ts:756,T/apps/server/src/ws.ts:4534,B47 远程 PR 审阅与协作,C/src/ui/changesReviewController.ts:949
+pullRequests.threadComments,T/packages/contracts/src/rpc.ts:757,T/apps/server/src/ws.ts:4536,B47 远程 PR 审阅与协作,C/src/ui/changesReviewController.ts:949
+pullRequests.diffFileContents,T/packages/contracts/src/rpc.ts:758,T/apps/server/src/ws.ts:4538,B47 远程 PR 审阅与协作,C/src/ui/changesReviewController.ts:949
+pullRequests.filesViewed,T/packages/contracts/src/rpc.ts:759,T/apps/server/src/ws.ts:4540,B47 远程 PR 审阅与协作,C/src/ui/changesReviewController.ts:949
+pullRequests.changeBreakdown,T/packages/contracts/src/rpc.ts:760,T/apps/server/src/ws.ts:4542,B47 远程 PR 审阅与协作,C/src/ui/changesReviewController.ts:949
+pullRequests.setFilesViewed,T/packages/contracts/src/rpc.ts:761,T/apps/server/src/ws.ts:4544,B47 远程 PR 审阅与协作,C/src/ui/changesReviewController.ts:949
+pullRequests.runAction,T/packages/contracts/src/rpc.ts:762,T/apps/server/src/ws.ts:4546,B47 远程 PR 审阅与协作,C/src/ui/changesReviewController.ts:949
+pullRequests.update,T/packages/contracts/src/rpc.ts:763,T/apps/server/src/ws.ts:4556,B47 远程 PR 审阅与协作,C/src/ui/changesReviewController.ts:949
+pullRequests.comment,T/packages/contracts/src/rpc.ts:764,T/apps/server/src/ws.ts:4558,B47 远程 PR 审阅与协作,C/src/ui/changesReviewController.ts:949
+pullRequests.updateComment,T/packages/contracts/src/rpc.ts:765,T/apps/server/src/ws.ts:4560,B47 远程 PR 审阅与协作,C/src/ui/changesReviewController.ts:949
+pullRequests.submitReview,T/packages/contracts/src/rpc.ts:766,T/apps/server/src/ws.ts:4562,B47 远程 PR 审阅与协作,C/src/ui/changesReviewController.ts:949
+pullRequests.replyToThread,T/packages/contracts/src/rpc.ts:767,T/apps/server/src/ws.ts:4564,B47 远程 PR 审阅与协作,C/src/ui/changesReviewController.ts:949
+pullRequests.setThreadResolution,T/packages/contracts/src/rpc.ts:768,T/apps/server/src/ws.ts:4566,B47 远程 PR 审阅与协作,C/src/ui/changesReviewController.ts:949
+pullRequests.setReaction,T/packages/contracts/src/rpc.ts:769,T/apps/server/src/ws.ts:4568,B47 远程 PR 审阅与协作,C/src/ui/changesReviewController.ts:949
+pullRequests.invalidate,T/packages/contracts/src/rpc.ts:770,T/apps/server/src/ws.ts:4571,B47 远程 PR 审阅与协作,C/src/ui/changesReviewController.ts:949
+pullRequests.reportState,T/packages/contracts/src/rpc.ts:771,T/apps/server/src/ws.ts:4570,B47 远程 PR 审阅与协作,C/src/ui/changesReviewController.ts:949
 pullRequests.subscribeRefreshes,T/packages/contracts/src/rpc.ts:772,T/apps/server/src/ws.ts:4585,A68 线程 PR 与 CI,C/src/ui/ChatHeader.tsx:389
 pullRequests.subscribeLinkedThreadRefreshes,T/packages/contracts/src/rpc.ts:773,T/apps/server/src/ws.ts:4589,A68 线程 PR 与 CI,C/src/ui/ChatHeader.tsx:389
-pullRequests.reviewerCandidates,T/packages/contracts/src/rpc.ts:774,T/apps/server/src/ws.ts:4591,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:435
-pullRequests.requestReviewers,T/packages/contracts/src/rpc.ts:775,T/apps/server/src/ws.ts:4593,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:435
-pullRequests.labelCandidates,T/packages/contracts/src/rpc.ts:776,T/apps/server/src/ws.ts:4595,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:435
-pullRequests.setLabels,T/packages/contracts/src/rpc.ts:777,T/apps/server/src/ws.ts:4597,B47 远程 PR 审阅与协作,C/src/ui/ChangesTab.tsx:435
+pullRequests.reviewerCandidates,T/packages/contracts/src/rpc.ts:774,T/apps/server/src/ws.ts:4591,B47 远程 PR 审阅与协作,C/src/ui/changesReviewController.ts:949
+pullRequests.requestReviewers,T/packages/contracts/src/rpc.ts:775,T/apps/server/src/ws.ts:4593,B47 远程 PR 审阅与协作,C/src/ui/changesReviewController.ts:949
+pullRequests.labelCandidates,T/packages/contracts/src/rpc.ts:776,T/apps/server/src/ws.ts:4595,B47 远程 PR 审阅与协作,C/src/ui/changesReviewController.ts:949
+pullRequests.setLabels,T/packages/contracts/src/rpc.ts:777,T/apps/server/src/ws.ts:4597,B47 远程 PR 审阅与协作,C/src/ui/changesReviewController.ts:949
 issues.list,T/packages/contracts/src/rpc.ts:780,T/apps/server/src/ws.ts:3695,B06 Issue 集成,C/src/runtime/registry.ts:890
 issues.detail,T/packages/contracts/src/rpc.ts:781,T/apps/server/src/ws.ts:3697,B06 Issue 集成,C/src/runtime/registry.ts:890
 issues.summaries,T/packages/contracts/src/rpc.ts:782,T/apps/server/src/ws.ts:3696,B06 Issue 集成,C/src/runtime/registry.ts:890

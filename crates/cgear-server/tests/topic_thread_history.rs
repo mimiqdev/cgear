@@ -515,6 +515,7 @@ async fn rewound_items_tool_output_and_secret_values_are_never_returned() {
             delivery: SecretDeliveryMode::File,
             placeholder: None,
             url: None,
+            fields: Vec::new(),
             ttl_seconds: 60,
             status: SecretRequestStatus::Saved,
             created_at: IsoDateTime::now(),

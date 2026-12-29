@@ -4,6 +4,7 @@ import { Input } from "nsh/base";
 import { Button, Switch } from "nsh-shadcn";
 
 import type {
+  EnvironmentId,
   ProjectId,
   ProjectShell,
   RuntimeMode,
@@ -15,8 +16,10 @@ import type {
   TopicProjectBinding,
   TopicShell,
 } from "../contracts";
+import type { ClientRegistry } from "../runtime";
 import { UiIcon } from "./icons";
 import { CompactSelect, UiErrorBanner } from "./primitives";
+import { TopicOverviewUsageSection } from "./TopicOverviewUsageSection";
 import {
   formatLeadModeLabel,
   formatRuntimeCeilingLabel,
@@ -24,6 +27,8 @@ import {
 } from "./topicUiLogic";
 
 export interface TopicOverviewScopeSectionProps {
+  registry: ClientRegistry;
+  environmentId: EnvironmentId;
   topic: Accessor<TopicShell>;
   boundProjects: Accessor<readonly TopicProjectBinding[]>;
   allUserProjects: Accessor<readonly ProjectShell[]>;
@@ -218,6 +223,13 @@ export function TopicOverviewScopeSection(props: TopicOverviewScopeSectionProps)
           </View>
         </If>
       </View>
+
+      {/* Topic Usage Summary — display only, honest boundaries */}
+      <TopicOverviewUsageSection
+        registry={props.registry}
+        environmentId={props.environmentId}
+        topicId={() => props.topic().id}
+      />
 
       {/* Coordination Settings — flat aligned rows matching SettingsDialog rhythm */}
       <View class="min-w-0 flex flex-col border-t border-border/50 pt-5" testID="topic-coordination-settings">

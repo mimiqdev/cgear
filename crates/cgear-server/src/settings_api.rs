@@ -10,7 +10,8 @@ use cgear_contracts::{
     AuthScope, AuthorizedSessionInfo, CreateInviteResponse, IsoDateTime, McpServerConfig,
     McpServerProbeResult, McpTransport, ModelSelection, ProjectId, ProviderInstanceDescriptor,
     ProviderInstanceId, RuntimeMode, ScheduledTaskRecord, ScheduledThreadStrategy, ServerSettings,
-    SessionId, ThreadId, UsageSummaryResponse, WorkerPreset, WorkspaceMode, narrow_runtime_mode,
+    SessionId, ThreadId, TopicId, TopicUsageSummaryResponse, UsageSummaryResponse, WorkerPreset,
+    WorkspaceMode, narrow_runtime_mode,
 };
 use cgear_core::effect_worker::ProviderRefreshError;
 use cgear_core::{ProjectionStore, SettingsStore};
@@ -1471,5 +1472,31 @@ pub(crate) async fn get_usage_summary(
         provider_instance_id.as_ref(),
     )
     .map_err(storage_err)?;
+    Ok(Json(summary))
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TopicUsageSummaryQuery {
+    pub days: Option<u32>,
+}
+
+pub(crate) async fn get_topic_usage_summary(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(topic_id): Path<String>,
+    Query(query): Query<TopicUsageSummaryQuery>,
+) -> ApiResult<TopicUsageSummaryResponse> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    if query.days == Some(0) {
+        return Err(ApiError::bad_request(
+            "`days` must be a positive integer.",
+        ));
+    }
+    let tid = TopicId::new(topic_id);
+    let db = state.db();
+    let summary = ProjectionStore::query_topic_usage_summary(db.connection(), &tid, query.days)
+        .map_err(storage_err)?
+        .ok_or_else(|| ApiError::not_found(format!("Topic {tid} not found.")))?;
     Ok(Json(summary))
 }

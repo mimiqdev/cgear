@@ -106,6 +106,8 @@ import type {
   RunId,
   RuntimeMode,
   DeleteSavedSecretResponse,
+  EphemeralSecretFileRequest,
+  EphemeralSecretFileResponse,
   SaveSecretRequest,
   SavedSecretSummary,
   SavedSecretsListResponse,
@@ -155,6 +157,8 @@ import type {
   TopicMemoryHistoryRecord,
   TopicShell,
   TopicStarterSuggestionsResponse,
+  TopicUsageSummaryQuery,
+  TopicUsageSummaryResponse,
   TurnItem,
   TurnItemId,
   UsageSummaryQuery,
@@ -874,6 +878,22 @@ export async function getTopicDetailHttp(
       headers: authGetHeaders(token),
     },
   );
+}
+
+export async function fetchTopicUsageSummary(
+  baseUrl: string,
+  token: string,
+  topicId: TopicId,
+  query?: TopicUsageSummaryQuery,
+): Promise<TopicUsageSummaryResponse> {
+  const params = new URLSearchParams();
+  if (query?.days !== undefined && query.days > 0) {
+    params.set("days", String(query.days));
+  }
+  const qs = params.toString();
+  const path = `/api/topics/${encodeURIComponent(topicId)}/usage${qs ? `?${qs}` : ""}`;
+  const payload = await requestJson<unknown>(joinUrl(baseUrl, path), getInit(token));
+  return expectRecord<TopicUsageSummaryResponse>(payload, "topic usage summary");
 }
 
 export async function fetchTopicStarterSuggestionsHttp(
@@ -2045,6 +2065,18 @@ export async function respondSecretRequest(
     postJsonInit(token, request),
   );
   return expectRecord<SecretRequestRespondResponse>(payload, "secret request respond");
+}
+
+export async function storeEphemeralSecretFile(
+  baseUrl: string,
+  token: string,
+  request: EphemeralSecretFileRequest,
+): Promise<EphemeralSecretFileResponse> {
+  const payload = await requestJson<unknown>(
+    joinUrl(baseUrl, "/api/secrets/ephemeral-file"),
+    postJsonInit(token, request),
+  );
+  return expectRecord<EphemeralSecretFileResponse>(payload, "ephemeral secret file");
 }
 
 export async function listSavedSecrets(

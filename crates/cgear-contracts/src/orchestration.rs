@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -162,12 +164,32 @@ pub enum RequestStatus {
     Cancelled,
 }
 
+fn default_secret_field_flag() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SecretDeliveryMode {
     #[default]
     File,
     Inline,
+    SecretRef,
+}
+
+/// Metadata describing one named input in a multi-field `request_secret` card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretRequestField {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    #[serde(default = "default_secret_field_flag")]
+    pub secret: bool,
+    #[serde(default)]
+    pub optional: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -205,6 +227,8 @@ pub enum SecretRequestRespondRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         value: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        values: Option<BTreeMap<String, String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         saved_secret_id: Option<String>,
     },
     Cancel,
@@ -215,15 +239,51 @@ impl std::fmt::Debug for SecretRequestRespondRequest {
         match self {
             Self::Submit {
                 value,
+                values,
                 saved_secret_id,
             } => f
                 .debug_struct("Submit")
                 .field("value", &value.as_ref().map(|_| "[REDACTED]"))
+                .field(
+                    "values",
+                    &values.as_ref().map(|m| {
+                        m.keys()
+                            .map(|k| (k.as_str(), "[REDACTED]"))
+                            .collect::<BTreeMap<_, _>>()
+                    }),
+                )
                 .field("saved_secret_id", saved_secret_id)
                 .finish(),
             Self::Cancel => f.write_str("Cancel"),
         }
     }
+}
+
+/// Request body for `POST /api/secrets/ephemeral-file` (owner-only expiring temp file).
+/// Intentionally implements `Debug` without exposing secret values.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EphemeralSecretFileRequest {
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<u64>,
+}
+
+impl std::fmt::Debug for EphemeralSecretFileRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EphemeralSecretFileRequest")
+            .field("value", &"[REDACTED]")
+            .field("ttl_seconds", &self.ttl_seconds)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EphemeralSecretFileResponse {
+    pub file_path: String,
+    pub ttl_seconds: u64,
+    pub expires_at: IsoDateTime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,6 +378,8 @@ pub struct UserInputQuestion {
     pub allow_custom_answer: Option<bool>,
     #[serde(default)]
     pub multi_select: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_secret: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1385,6 +1447,8 @@ pub enum TurnItem {
         placeholder: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         url: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        fields: Vec<SecretRequestField>,
         ttl_seconds: u64,
         status: SecretRequestStatus,
         created_at: IsoDateTime,
@@ -1868,6 +1932,8 @@ pub enum OrchestrationCommand {
         placeholder: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         url: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        fields: Vec<SecretRequestField>,
         ttl_seconds: u64,
         status: SecretRequestStatus,
         #[serde(default, skip_serializing_if = "Option::is_none")]

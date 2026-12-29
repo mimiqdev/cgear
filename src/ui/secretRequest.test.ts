@@ -2,8 +2,10 @@ import { expect, test } from "nsh/test";
 
 import type { TurnItem } from "../contracts";
 import {
+  buildMultiFieldSubmission,
   extractPendingSecretRequests,
   extractUrlHost,
+  findPasteRedirectSecretRequest,
   formatSecretTtl,
   isSecretRequestPending,
   sanitizeSecretRequestUrl,
@@ -33,12 +35,50 @@ function makeSecretItem(overrides: Partial<SecretRequestItem> = {}): SecretReque
   };
 }
 
-test("privacy labels and notes distinguish file vs inline delivery", () => {
+test("privacy labels and notes distinguish file, secret_ref, and inline delivery", () => {
   expect(secretRequestPrivacyLabel("file")).toBe("0600 temp file · auto-expires");
+  expect(secretRequestPrivacyLabel("secret_ref")).toBe("One-use ref · not exposed");
   expect(secretRequestPrivacyLabel("inline")).toBe("Inline · not persisted");
   expect(secretRequestPrivacyNote("file", 300)).toContain("0600");
   expect(secretRequestPrivacyNote("file", 300)).toContain("5m");
+  expect(secretRequestPrivacyNote("secret_ref", 180)).toContain("single-use opaque handle");
   expect(secretRequestPrivacyNote("inline", 120)).toContain("in memory");
+});
+
+test("buildMultiFieldSubmission validates required fields and omits empty optionals", () => {
+  const fields = [
+    { name: "username", label: "Username", secret: false },
+    { name: "password", label: "Password", secret: true },
+    { name: "otp", label: "OTP", secret: true, optional: true },
+  ];
+  expect(buildMultiFieldSubmission(fields, { username: "alice", password: "   " })).toEqual({
+    ok: false,
+    error: "Password must not be empty.",
+  });
+  expect(
+    buildMultiFieldSubmission(fields, { username: "alice", password: "pw", otp: "" }),
+  ).toEqual({
+    ok: true,
+    values: { username: "alice", password: "pw" },
+  });
+  expect(
+    buildMultiFieldSubmission(fields, { username: "alice", password: "pw", otp: "123456" }),
+  ).toEqual({
+    ok: true,
+    values: { username: "alice", password: "pw", otp: "123456" },
+  });
+});
+
+test("findPasteRedirectSecretRequest picks latest pending single-field request", () => {
+  const single = makeSecretItem({ id: "s1", requestId: "sec_single", status: "pending" });
+  const multi = makeSecretItem({
+    id: "s2",
+    requestId: "sec_multi",
+    status: "pending",
+    fields: [{ name: "username", secret: false }],
+  });
+  expect(findPasteRedirectSecretRequest([single, multi])?.requestId).toBe("sec_single");
+  expect(findPasteRedirectSecretRequest([multi])).toBe(null);
 });
 
 test("TTL formatting covers seconds, minutes, and hours", () => {

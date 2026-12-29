@@ -1,5 +1,5 @@
 import type { Accessor } from "nsh";
-import { computed, effect, signal, Text, View } from "nsh";
+import { cleanup, computed, effect, signal, Text, View } from "nsh";
 import { Input as BaseInput } from "nsh/base";
 import {
   Alert,
@@ -20,6 +20,7 @@ import type {
 import type { ClientRegistry } from "../runtime";
 import { UiIcon } from "./icons";
 import {
+  buildMultiFieldSubmission,
   extractUrlHost,
   formatSecretTtl,
   sanitizeSecretRequestUrl,
@@ -109,6 +110,8 @@ function ResolvedSecretRequestRow(props: {
 
 function PendingSecretRequestCard(props: SecretRequestCardProps) {
   const value = signal("");
+  const fieldValues = signal<Record<string, string>>({});
+  const fieldRevealed = signal<Record<string, boolean>>({});
   const revealed = signal(false);
   const submitting = signal(false);
   const error = signal<string | null>(null);
@@ -116,11 +119,19 @@ function PendingSecretRequestCard(props: SecretRequestCardProps) {
   const selectedSecretId = signal("");
   let inFlight = false;
 
+  const fields = computed(() => props.item().fields ?? []);
+  const isMultiField = computed(() => fields().length > 0);
+
+  cleanup(() => {
+    value.set("");
+    fieldValues.set({});
+    fieldRevealed.set({});
+    revealed.set(false);
+  });
+
   effect(() => {
     const envId = props.environmentId();
-    if (envId === null) {
-      savedSecrets.set([]);
-      selectedSecretId.set("");
+    if (envId === null || isMultiField()) {
       return;
     }
     let cancelled = false;
@@ -153,8 +164,22 @@ function PendingSecretRequestCard(props: SecretRequestCardProps) {
   );
   const ttlLabel = computed(() => formatSecretTtl(props.item().ttlSeconds));
   const safeUrl = computed(() => sanitizeSecretRequestUrl(props.item().url));
-  const canSubmitManual = computed(() => !submitting() && value().trim() !== "");
+  const canSubmitManual = computed(() => {
+    if (submitting()) return false;
+    if (!isMultiField()) return value().trim() !== "";
+    return fields().every((f) => f.optional === true || (fieldValues()[f.name] ?? "").trim() !== "");
+  });
   const canSubmitSaved = computed(() => !submitting() && selectedSecretId() !== "");
+
+  const updateFieldValue = (name: string, next: string) => {
+    fieldValues.set({ ...fieldValues(), [name]: next });
+    if (error() !== null) error.set(null);
+  };
+
+  const toggleFieldReveal = (name: string) => {
+    const current = fieldRevealed();
+    fieldRevealed.set({ ...current, [name]: !current[name] });
+  };
 
   const sendResponse = async (
     action: "submit" | "cancel" | "saved",
@@ -168,10 +193,22 @@ function PendingSecretRequestCard(props: SecretRequestCardProps) {
 
     const currentItem = props.item();
     const typed = value();
+    const multiSnapshot = { ...fieldValues() };
     const chosenId = selectedSecretId();
-    if (action === "submit" && typed.trim() === "") {
-      error.set("Secret value must not be empty.");
-      return null;
+    let multiPayload: Record<string, string> | null = null;
+
+    if (action === "submit") {
+      if (isMultiField()) {
+        const validated = buildMultiFieldSubmission(fields(), multiSnapshot);
+        if (!validated.ok) {
+          error.set(validated.error);
+          return null;
+        }
+        multiPayload = validated.values;
+      } else if (typed.trim() === "") {
+        error.set("Secret value must not be empty.");
+        return null;
+      }
     }
     if (action === "saved" && chosenId === "") {
       error.set("Select a saved secret first.");
@@ -184,6 +221,8 @@ function PendingSecretRequestCard(props: SecretRequestCardProps) {
     // Clear input state immediately on submit so plaintext does not linger in memory/DOM.
     if (action === "submit") {
       value.set("");
+      fieldValues.set({});
+      fieldRevealed.set({});
       revealed.set(false);
     }
 
@@ -192,7 +231,9 @@ function PendingSecretRequestCard(props: SecretRequestCardProps) {
         action === "saved"
           ? { action: "submit" as const, savedSecretId: chosenId }
           : action === "submit"
-            ? { action: "submit" as const, value: typed }
+            ? multiPayload !== null
+              ? { action: "submit" as const, values: multiPayload }
+              : { action: "submit" as const, value: typed }
             : { action: "cancel" as const };
       return await props.registry.respondSecretRequest(
         envId,
@@ -201,9 +242,6 @@ function PendingSecretRequestCard(props: SecretRequestCardProps) {
         payload,
       );
     } catch (err) {
-      if (action === "submit") {
-        value.set(typed);
-      }
       error.set(secretRequestFailureMessage(err));
       return null;
     } finally {
@@ -268,7 +306,7 @@ function PendingSecretRequestCard(props: SecretRequestCardProps) {
           </Text>
         </View>
 
-        <If when={savedSecrets().length > 0}>
+        <If when={!isMultiField() && savedSecrets().length > 0}>
           <View class="flex-row min-w-0 flex-wrap items-center gap-1.5 rounded-md border border-border/70 bg-muted/30 px-2 py-1.5">
             <UiIcon name="lock" class="size-3.5 shrink-0 text-muted-foreground" />
             <View class="flex-1 min-w-40">
@@ -297,68 +335,152 @@ function PendingSecretRequestCard(props: SecretRequestCardProps) {
           </View>
         </If>
 
-        <View
-          class="flex-row min-w-0 flex-wrap items-center gap-1.5"
-          onKeyDown={(event) => {
-            if (event.key === "Escape" && !submitting()) {
-              void sendResponse("cancel");
-            }
-          }}
-        >
-          <View class="flex-1 min-w-44 flex-row items-center gap-1">
-            <BaseInput
-              testID={`secret-request-input-${requestId()}${suffix}`}
-              masked={!revealed()}
-              value={value()}
-              disabled={submitting()}
-              placeholder={props.item().placeholder ?? "Enter secret value…"}
-              accessibilityLabel={props.item().label}
-              autoCapitalize="none"
-              autoCorrect={false}
-              autoComplete="off"
-              submitBehavior="submit"
-              onChange={({ value: next }) => {
-                value.set(next);
-                if (error() !== null) error.set(null);
+        <If
+          when={isMultiField()}
+          else={
+            <View
+              class="flex-row min-w-0 flex-wrap items-center gap-1.5"
+              onKeyDown={(event) => {
+                if (event.key === "Escape" && !submitting()) {
+                  void sendResponse("cancel");
+                }
               }}
-              onSubmit={() => {
-                if (canSubmitManual()) void sendResponse("submit");
-              }}
-              class="shrink h-8 flex-1 min-w-0 rounded-md border border-input bg-transparent px-2.5 py-1 text-sm text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[2px] focus-visible:ring-ring/40 disabled:opacity-50 dark:bg-input/30"
-            />
-            <Button
-              variant="ghost"
-              size="icon-xs"
-              icon={revealed() ? "eye-off" : "eye"}
-              disabled={submitting()}
-              testID={`secret-request-toggle-${requestId()}${suffix}`}
-              accessibilityLabel={revealed() ? "Hide secret value" : "Show secret value"}
-              onPress={() => revealed.set(!revealed())}
-            />
-          </View>
+            >
+              <View class="flex-1 min-w-44 flex-row items-center gap-1">
+                <BaseInput
+                  testID={`secret-request-input-${requestId()}${suffix}`}
+                  masked={!revealed()}
+                  value={value()}
+                  disabled={submitting()}
+                  placeholder={props.item().placeholder ?? "Enter secret value…"}
+                  accessibilityLabel={props.item().label}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  autoComplete="off"
+                  submitBehavior="submit"
+                  onChange={({ value: next }) => {
+                    value.set(next);
+                    if (error() !== null) error.set(null);
+                  }}
+                  onSubmit={() => {
+                    if (canSubmitManual()) void sendResponse("submit");
+                  }}
+                  class="shrink h-8 flex-1 min-w-0 rounded-md border border-input bg-transparent px-2.5 py-1 text-sm text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[2px] focus-visible:ring-ring/40 disabled:opacity-50 dark:bg-input/30"
+                />
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  icon={revealed() ? "eye-off" : "eye"}
+                  disabled={submitting()}
+                  testID={`secret-request-toggle-${requestId()}${suffix}`}
+                  accessibilityLabel={revealed() ? "Hide secret value" : "Show secret value"}
+                  onPress={() => revealed.set(!revealed())}
+                />
+              </View>
 
-          <View class="flex-row items-center gap-1.5">
-            <Button
-              variant="default"
-              size="sm"
-              label={submitting() ? "Saving…" : "Save securely"}
-              leading={submitting() ? <Spinner class="size-3.5" /> : undefined}
-              disabled={!canSubmitManual()}
-              testID={`secret-request-submit-${requestId()}${suffix}`}
-              onPress={() => void sendResponse("submit")}
-              class="h-8 px-3 text-xs"
-            />
-            <Button
-              variant="ghost"
-              size="sm"
-              label="Cancel"
-              disabled={submitting()}
-              testID={`secret-request-cancel-${requestId()}${suffix}`}
-              onPress={() => void sendResponse("cancel")}
-              class="h-8 px-2.5 text-xs text-muted-foreground"
-            />
+              <View class="flex-row items-center gap-1.5">
+                <Button
+                  variant="default"
+                  size="sm"
+                  label={submitting() ? "Saving…" : "Save securely"}
+                  leading={submitting() ? <Spinner class="size-3.5" /> : undefined}
+                  disabled={!canSubmitManual()}
+                  testID={`secret-request-submit-${requestId()}${suffix}`}
+                  onPress={() => void sendResponse("submit")}
+                  class="h-8 px-3 text-xs"
+                />
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  label="Cancel"
+                  disabled={submitting()}
+                  testID={`secret-request-cancel-${requestId()}${suffix}`}
+                  onPress={() => void sendResponse("cancel")}
+                  class="h-8 px-2.5 text-xs text-muted-foreground"
+                />
+              </View>
+            </View>
+          }
+        >
+          <View
+            class="gap-2"
+            onKeyDown={(event) => {
+              if (event.key === "Escape" && !submitting()) {
+                void sendResponse("cancel");
+              }
+            }}
+          >
+            <Each of={fields()} key={(f) => f.name}>
+              {(field) => {
+                const isSecretField = computed(() => field().secret !== false);
+                const isRevealed = computed(() => fieldRevealed()[field().name] === true);
+                const displayLabel = computed(
+                  () => (field().label ?? field().name).trim() || field().name,
+                );
+                return (
+                  <View class="gap-1">
+                    <Text class="text-xs font-medium text-foreground">
+                      {displayLabel()}
+                      {field().optional === true ? " (optional)" : ""}
+                    </Text>
+                    <View class="flex-row items-center gap-1">
+                      <BaseInput
+                        testID={`secret-request-field-${requestId()}-${field().name}${suffix}`}
+                        masked={isSecretField() && !isRevealed()}
+                        value={fieldValues()[field().name] ?? ""}
+                        disabled={submitting()}
+                        placeholder={field().placeholder ?? `Enter ${displayLabel()}…`}
+                        accessibilityLabel={displayLabel()}
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                        autoComplete="off"
+                        onChange={({ value: next }) => updateFieldValue(field().name, next)}
+                        onSubmit={() => {
+                          if (canSubmitManual()) void sendResponse("submit");
+                        }}
+                        class="shrink h-8 flex-1 min-w-0 rounded-md border border-input bg-transparent px-2.5 py-1 text-sm text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[2px] focus-visible:ring-ring/40 disabled:opacity-50 dark:bg-input/30"
+                      />
+                      <If when={isSecretField()}>
+                        <Button
+                          variant="ghost"
+                          size="icon-xs"
+                          icon={isRevealed() ? "eye-off" : "eye"}
+                          disabled={submitting()}
+                          testID={`secret-request-field-toggle-${requestId()}-${field().name}${suffix}`}
+                          accessibilityLabel={
+                            isRevealed() ? `Hide ${displayLabel()}` : `Show ${displayLabel()}`
+                          }
+                          onPress={() => toggleFieldReveal(field().name)}
+                        />
+                      </If>
+                    </View>
+                  </View>
+                );
+              }}
+            </Each>
+            <View class="flex-row items-center justify-end gap-1.5">
+              <Button
+                variant="default"
+                size="sm"
+                label={submitting() ? "Saving…" : "Save securely"}
+                leading={submitting() ? <Spinner class="size-3.5" /> : undefined}
+                disabled={!canSubmitManual()}
+                testID={`secret-request-submit-${requestId()}${suffix}`}
+                onPress={() => void sendResponse("submit")}
+                class="h-8 px-3 text-xs"
+              />
+              <Button
+                variant="ghost"
+                size="sm"
+                label="Cancel"
+                disabled={submitting()}
+                testID={`secret-request-cancel-${requestId()}${suffix}`}
+                onPress={() => void sendResponse("cancel")}
+                class="h-8 px-2.5 text-xs text-muted-foreground"
+              />
+            </View>
           </View>
-        </View>
+        </If>
 
         <If when={error() !== null}>
           <Alert variant="destructive" icon="circle-alert" class="rounded-lg px-2.5 py-2">

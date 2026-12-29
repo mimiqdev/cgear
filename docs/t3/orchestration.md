@@ -109,6 +109,8 @@
 | 定时 3 | schedule_task、list_scheduled_tasks、delete_scheduled_task | 触发器持久化、时区、并发与重启对账 |
 | 人工输入 1 | request_secret | 用户同意、受限引用、日志脱敏 |
 
+2026-12-29 #215 扩展密钥与遮罩输入：`request_secret` 新增多字段 `fields`（仅 `file`）、按 `(threadId, runId, sessionEpoch, clientRequestId)` 的幂等与单次不透明 `secret_ref` 句柄（供服务端内部消费者使用，暂不作为其他 MCP 工具参数；Topic 会话继续禁用 `inline`，允许 `file` 与 `secret_ref`）；`POST /api/secrets/ephemeral-file` 支持粘贴内容直存 `0600` 过期文件；`UserInputQuestion.isSecret` 答案仅在内存中一次性交付服务商（带 TTL 清理，会话缺失/替换时立即丢弃），SQLite / 事件 / 出箱 / 投影统一落库为 `"[REDACTED]"`，前端保留首尾空格且失败时不缓存重试载荷；`secret_exec.rs` 提供 RAII 覆零删除的一次性 `SUDO_ASKPASS` / stdin / env 注入辅助函数；系统提示词补充 `sudo -S -p '' <cmd> < "$file"` 与 `secret_ref` 定位说明。
+
 其他 17 组还覆盖项目、工作树、线程组织、PR、Issue、附件、预览、设备、工作流、消息、工具发现等。必须按功能决定哪些动作能交给 Agent。上游工具名用于对照，无需复刻官方前缀或协议。
 
 ## 委派一次的状态变化

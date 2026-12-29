@@ -3,6 +3,9 @@ import { test } from "nsh/test";
 import {
   deriveEnvVarFromName,
   detectPastedSecrets,
+  ephemeralSecretFilePlaceholder,
+  filledSecretRequestPlaceholder,
+  hasAnySecretRemaining,
   isValidEnvVarName,
   redactSecretOccurrences,
   redactedPlaceholderForKind,
@@ -109,4 +112,52 @@ test("deduplicates overlapping matches and derives valid env var names", () => {
   assertEq(isValidEnvVarName("OPENAI_API_KEY"), true, "valid env var");
   assertEq(isValidEnvVarName("bad-name"), false, "hyphen rejected");
   assertEq(isValidEnvVarName("9BAD"), false, "leading digit rejected");
+  assertEq(
+    ephemeralSecretFilePlaceholder("/tmp/cgear-secrets/secret-1.bin"),
+    "[secret file: /tmp/cgear-secrets/secret-1.bin]",
+    "ephemeral file placeholder",
+  );
+  assertEq(
+    filledSecretRequestPlaceholder("API Token"),
+    "[filled secret request: API Token]",
+    "filled secret request placeholder",
+  );
+
+  const ghp = "ghp_" + "1234567890ABCDEFGHIJKLMNOPQRSTuvwx";
+  const original = `token=${ghp}`;
+  const detected = detectPastedSecrets(original);
+  const shifted = `prefix ${original}`;
+  assertEq(
+    redactSecretOccurrences(shifted, detected, () => "<REDACTED>"),
+    "prefix token=<REDACTED>",
+    "reconciles shifted single secret match",
+  );
+  const mutated = `token=${ghp.slice(0, -4)}zzzz`;
+  assertEq(
+    redactSecretOccurrences(mutated, detected, () => "<REDACTED>"),
+    mutated,
+    "leaves mutated draft untouched",
+  );
+  const duplicated = `${ghp} and ${ghp}`;
+  assertEq(
+    redactSecretOccurrences(duplicated, detected, () => "<REDACTED>"),
+    duplicated,
+    "refuses to guess ambiguous duplicate at shifted offsets",
+  );
+  // Duplicate appended after the original span leaves a plaintext copy remaining.
+  const appendedDuplicate = `${original} repeat=${ghp}`;
+  const afterPartial = redactSecretOccurrences(appendedDuplicate, detected, () => "<REDACTED>");
+  assertEq(
+    hasAnySecretRemaining(afterPartial, detected),
+    true,
+    "detects remaining duplicate plaintext copy after redaction",
+  );
+  assertEq(
+    hasAnySecretRemaining(
+      redactSecretOccurrences(original, detected, () => "<REDACTED>"),
+      detected,
+    ),
+    false,
+    "reports clean redaction when no secret copy remains",
+  );
 });

@@ -2960,3 +2960,30 @@ pub fn status_fetch_command(root: &Path) -> Option<((PathBuf, String), Command)>
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     Some(((common, remote.to_owned()), cmd))
 }
+
+#[cfg(test)]
+mod askpass_env_tests {
+    use super::*;
+
+    #[test]
+    fn git_base_command_disables_interactive_askpass() {
+        let cmd = git_base_command(Path::new("/tmp"));
+        let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("GIT_ASKPASS")).copied().flatten(),
+            Some(std::ffi::OsStr::new(""))
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("SSH_ASKPASS")).copied().flatten(),
+            Some(std::ffi::OsStr::new(""))
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("SSH_ASKPASS_REQUIRE")).copied().flatten(),
+            Some(std::ffi::OsStr::new("never"))
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("GIT_TERMINAL_PROMPT")).copied().flatten(),
+            Some(std::ffi::OsStr::new("0"))
+        );
+    }
+}

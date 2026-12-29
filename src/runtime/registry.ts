@@ -89,6 +89,8 @@ import type {
   RunId,
   RuntimeMode,
   DeleteSavedSecretResponse,
+  EphemeralSecretFileRequest,
+  EphemeralSecretFileResponse,
   SaveSecretRequest,
   SavedSecretSummary,
   SavedSecretsListResponse,
@@ -133,6 +135,8 @@ import type {
   PendingAttentionItem,
   TopicShell,
   TopicStarterSuggestionsResponse,
+  TopicUsageSummaryQuery,
+  TopicUsageSummaryResponse,
   TurnItem,
   TurnItemId,
   UsageSummaryQuery,
@@ -230,6 +234,7 @@ import {
   fetchServerSettings as fetchServerSettingsHttp,
   fetchHostResources as fetchHostResourcesHttp,
   fetchUsageSummary as fetchUsageSummaryHttp,
+  fetchTopicUsageSummary as fetchTopicUsageSummaryHttp,
   getStorageSummary as getStorageSummaryHttp,
   runStorageCleanup as runStorageCleanupHttp,
   fetchTaskFolderInspection,
@@ -266,6 +271,7 @@ import {
   saveSecret as saveSecretHttp,
   deleteSavedSecret as deleteSavedSecretHttp,
   respondSecretRequest as respondSecretRequestHttp,
+  storeEphemeralSecretFile as storeEphemeralSecretFileHttp,
   reviewThreadPullRequest as reviewThreadPullRequestHttp,
   mergeThreadPullRequest as mergeThreadPullRequestHttp,
   fetchProjectBranches,
@@ -2555,6 +2561,18 @@ export class ClientRegistry {
       buildHttpBaseUrl(targetOf(connection.saved)),
       connection.saved.token,
       id,
+    );
+  }
+
+  async storeEphemeralSecretFile(
+    environmentId: EnvironmentId,
+    request: EphemeralSecretFileRequest,
+  ): Promise<EphemeralSecretFileResponse> {
+    const connection = this.requireConnection(environmentId);
+    return storeEphemeralSecretFileHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      request,
     );
   }
 
@@ -4886,6 +4904,20 @@ export class ClientRegistry {
       return connection.store.getTopicDetail(topicId) ?? detail;
     }
     return detail;
+  }
+
+  async fetchTopicUsageSummary(
+    environmentId: EnvironmentId,
+    topicId: TopicId,
+    query?: TopicUsageSummaryQuery,
+  ): Promise<TopicUsageSummaryResponse> {
+    const connection = this.requireConnection(environmentId);
+    return fetchTopicUsageSummaryHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      topicId,
+      query,
+    );
   }
 
   async fetchTopicStarterSuggestions(
