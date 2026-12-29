@@ -7,9 +7,9 @@ projects.searchEntries,T/packages/contracts/src/rpc.ts:550,T/apps/server/src/ws.
 projects.writeFile,T/packages/contracts/src/rpc.ts:551,T/apps/server/src/ws.ts:4736,A71 文件编辑与引用,C/crates/cgear-server/src/workspace_api.rs:858
 projects.mutate,T/packages/contracts/src/rpc.ts:552,T/apps/server/src/ws.ts:4748,A04 项目入口,C/crates/cgear-server/src/http_ws.rs:306
 projects.ensureScratch,T/packages/contracts/src/rpc.ts:553,T/apps/server/src/ws.ts:4639,A04 项目入口,C/crates/cgear-server/src/workspace_api.rs:932
-projects.createNew,T/packages/contracts/src/rpc.ts:554,T/apps/server/src/ws.ts:4645,A04 项目入口,C/src/ui/Sidebar.tsx:1479
-projects.createFromThread,T/packages/contracts/src/rpc.ts:555,T/apps/server/src/ws.ts:4663,A04 项目入口,C/src/ui/Sidebar.tsx:1479
-threads.moveWorkspace,T/packages/contracts/src/rpc.ts:556,T/apps/server/src/ws.ts:4654,A04 项目入口,C/src/ui/Sidebar.tsx:1479
+projects.createNew,T/packages/contracts/src/rpc.ts:554,T/apps/server/src/ws.ts:4645,A04 项目入口,C/src/ui/Sidebar.tsx:1322
+projects.createFromThread,T/packages/contracts/src/rpc.ts:555,T/apps/server/src/ws.ts:4663,A04 项目入口,C/src/ui/Sidebar.tsx:1322
+threads.moveWorkspace,T/packages/contracts/src/rpc.ts:556,T/apps/server/src/ws.ts:4654,A04 项目入口,C/src/ui/Sidebar.tsx:1322
 shell.openInEditor,T/packages/contracts/src/rpc.ts:558,T/apps/server/src/ws.ts:4762,B23 外部编辑器,C/src/ui/FilesTab.tsx:1
 filesystem.browse,T/packages/contracts/src/rpc.ts:560,T/apps/server/src/ws.ts:4764,A04 项目入口,C/crates/cgear-server/src/workspace_api.rs:894
 workspace.listFolders,T/packages/contracts/src/rpc.ts:561,T/apps/server/src/ws.ts:4775,B44 多仓库任务目录,C/crates/cgear-workspace/src/worktree.rs:118
