@@ -202,6 +202,14 @@ export interface TimelineProps {
   embedded?: boolean;
   onOpenFile?: (path: string, line?: number) => void;
   onOpenPullRequest?: (target: { reference: string; url?: string }) => void;
+  onOpenIssue?: (target: {
+    number: number;
+    host: string;
+    repository: string;
+    url: string;
+    title?: string;
+  }) => void;
+  onOpenTopicOverview?: () => void;
   focusedEditor?: () => { focus: () => void } | null;
   onQuoteText?: (quote: QuotedSnippet) => void;
   onQuoteCitation?: (citation: AssistantCitation, options?: { openComment?: boolean; sourceBounds?: Bounds }) => void;
@@ -859,6 +867,7 @@ export function Timeline(props: TimelineProps) {
       fallbackProjectId: null,
     }),
   );
+  const needsBoundProject = computed(() => isTopicLead() && effectiveProjectId() === null);
   const workspaceRoot = computed<string | null>(() => {
     const activeThread = thread();
     if (activeThread === null) return null;
@@ -894,7 +903,7 @@ export function Timeline(props: TimelineProps) {
   ) => {
     const trimmed = path.trim();
     if (trimmed === "") return;
-    if (options?.openInPanel === true) {
+    if (options?.openInPanel === true && !isTopicLead()) {
       props.onOpenFile?.(trimmed, line);
       return;
     }
@@ -954,6 +963,18 @@ export function Timeline(props: TimelineProps) {
         props.onOpenPullRequest({
           reference: target.reference,
           ...(target.url !== undefined ? { url: target.url } : {}),
+        });
+        return;
+      case "issue":
+        if (externalMod || props.onOpenIssue === undefined) {
+          openExternalBrowserUrl(target.url);
+          return;
+        }
+        props.onOpenIssue({
+          number: target.number,
+          host: target.host,
+          repository: target.repository,
+          url: target.url,
         });
         return;
       case "thread":
@@ -3088,7 +3109,7 @@ export function Timeline(props: TimelineProps) {
                           onUnregisterTextView={unregisterAssistantTextView}
                           citationHighlight={citationHighlight}
                           onReadFile={readWorkspaceFile}
-                          onWriteFile={writeWorkspaceFile}
+                          onWriteFile={isTopicLead() ? undefined : writeWorkspaceFile}
                           onPlanSaveDialogOpenChange={onPlanSaveDialogOpenChange}
                           resolveImageSrc={resolveAttachmentImageSrc}
                           onPreviewAttachment={openAttachmentPreview}
@@ -3214,8 +3235,14 @@ export function Timeline(props: TimelineProps) {
           workspaceRoot={workspaceRoot()}
           projectTitle={projectTitle()}
           readFile={readWorkspaceFile}
+          needsBoundProject={needsBoundProject()}
+          onOpenTopicOverview={props.onOpenTopicOverview}
           onClose={() => quickPreviewFile.set(null)}
-          onOpenInPanel={(path, line) => props.onOpenFile?.(path, line)}
+          onOpenInPanel={
+            isTopicLead() || props.onOpenFile === undefined
+              ? undefined
+              : (path, line) => props.onOpenFile?.(path, line)
+          }
           onQuoteFile={
             props.onQuoteText !== undefined
               ? (quote) => {
@@ -3631,7 +3658,7 @@ function NonWorkTimelineItem(props: {
   onUnregisterTextView: (messageId: TurnItemId, segmentIndex: number, ref: TextViewRef) => void;
   citationHighlight: Accessor<CitationTextHighlight | null>;
   onReadFile: (path: string) => Promise<FileContent>;
-  onWriteFile: (request: FileWriteRequest) => Promise<FileWriteResult>;
+  onWriteFile?: (request: FileWriteRequest) => Promise<FileWriteResult>;
   onPlanSaveDialogOpenChange: (open: boolean) => void;
   resolveImageSrc: (attachment: ChatAttachment) => string | null;
   onPreviewAttachment: (attachment: ChatAttachment, src?: string | null) => void;
@@ -4138,7 +4165,7 @@ function AssistantMessageRow(props: {
   onUnregisterTextView: (messageId: TurnItemId, segmentIndex: number, ref: TextViewRef) => void;
   citationHighlight: Accessor<CitationTextHighlight | null>;
   onReadFile: (path: string) => Promise<FileContent>;
-  onWriteFile: (request: FileWriteRequest) => Promise<FileWriteResult>;
+  onWriteFile?: (request: FileWriteRequest) => Promise<FileWriteResult>;
   onPlanSaveDialogOpenChange: (open: boolean) => void;
   resolveMarkdownImage: (target: string) => ReturnType<typeof resolveMarkdownImageTarget>;
   onPreviewMarkdownImage: (image: { url: string; alt: string; path?: string }) => void;

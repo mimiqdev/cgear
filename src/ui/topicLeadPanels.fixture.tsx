@@ -7,14 +7,18 @@ import type {
   ProjectId,
   ProjectShell,
   PullRequestInfo,
+  ThreadDetail,
   ThreadId,
   ThreadShell,
   TopicShell,
+  TurnItemId,
 } from "../contracts";
 import { EnvironmentStore } from "../runtime/environmentStore";
 import { ClientRegistry } from "../runtime/registry";
+import { FileQuickPreviewDialog } from "./FileQuickPreviewDialog";
 import { IssueDetailPanel } from "./IssueDetailPanel";
 import { PullRequestPanel } from "./PullRequestPanel";
+import { Timeline } from "./Timeline";
 
 const ENV_ID = "env-topic-panels" as EnvironmentId;
 const SCRATCH_PROJECT_ID = "proj-scratch-panels" as ProjectId;
@@ -89,7 +93,7 @@ const LEAD_THREAD: ThreadShell = {
   providerInstanceId: "codex",
   modelSelection: { instanceId: "codex", model: "gpt-5.4", options: [] },
   runtimeMode: "approval-required",
-  interactionMode: "default",
+  interactionMode: "plan",
   workspace: {
     mode: "shared",
     backend: "git-worktree",
@@ -152,16 +156,48 @@ const SAMPLE_ISSUE: IssueDetail = {
   writable: true,
 };
 
+const LEAD_DETAIL: ThreadDetail = {
+  thread: LEAD_THREAD,
+  runs: [],
+  items: [
+    {
+      type: "assistant_message",
+      id: "msg-lead-plan" as TurnItemId,
+      threadId: LEAD_THREAD_ID,
+      runId: null,
+      text: [
+        "See [Issue #196](https://github.com/mimiqdev/cgear/issues/196) and README.md for context.",
+        "",
+        "<proposed_plan>",
+        "# Sample Plan",
+        "- Verify Lead guards",
+        "</proposed_plan>",
+      ].join("\n"),
+      streaming: false,
+      createdAt: "2026-12-26T10:01:00Z",
+      updatedAt: "2026-12-26T10:01:00Z",
+    },
+  ],
+  pendingRequests: [],
+  delegatedTasks: [],
+  checkpoints: [],
+  seq: 1,
+};
+
 function TopicLeadPanelsFixture() {
-  const activeTab = signal<"pr" | "issue">("pr");
+  const activeTab = signal<"pr" | "pr-direct" | "issue" | "timeline" | "preview">("pr");
+  const isBound = signal(true);
+  const previewOpen = signal(false);
   const recorded = signal<string[]>([]);
   const overviewClicks = signal(0);
+  const openedIssues = signal<string[]>([]);
   const record = (entry: string) => recorded.update((prev) => [...prev, entry]);
 
   const store = new EnvironmentStore(ENV_ID);
   store.projects.set(PROJECTS);
   store.topics.set([BOUND_TOPIC]);
   store.threads.set([LEAD_THREAD]);
+  store.threadDetails.set(LEAD_THREAD_ID, LEAD_DETAIL);
   store.activeThreadId.set(LEAD_THREAD_ID);
 
   const registry = new ClientRegistry();
@@ -195,7 +231,10 @@ function TopicLeadPanelsFixture() {
     record("BAD:fetchThreadPullRequest");
     throw new Error("topic_scratch_private");
   };
-  registry.fetchThreadPullRequests = async () => ({ pullRequests: [] });
+  registry.fetchThreadPullRequests = async () => {
+    record("BAD:fetchThreadPullRequests");
+    throw new Error("topic_scratch_private");
+  };
   registry.fetchPullRequestDiscussions = async () => {
     record("BAD:fetchPullRequestDiscussions");
     throw new Error("topic_scratch_private");
@@ -211,6 +250,33 @@ function TopicLeadPanelsFixture() {
   registry.readThreadIssue = async () => {
     record("BAD:readThreadIssue");
     throw new Error("topic_scratch_private");
+  };
+  registry.watchThreadPullRequest = async () => {
+    record("BAD:watchThreadPullRequest");
+    throw new Error("topic_scratch_private");
+  };
+  registry.unwatchThreadPullRequest = async () => {
+    record("BAD:unwatchThreadPullRequest");
+    throw new Error("topic_scratch_private");
+  };
+  registry.readFile = async () => {
+    record("BAD:readFile");
+    throw new Error("topic_scratch_private");
+  };
+  registry.readProjectFile = async (_env, projectId, path) => {
+    record(`readProjectFile:${projectId}:${path}`);
+    if (projectId === SCRATCH_PROJECT_ID) {
+      throw new Error("Topic scratch projects cannot be accessed directly via project endpoints.");
+    }
+    return {
+      path,
+      exists: true,
+      binary: false,
+      content: "# C-Gear\nHello from bound project.\n",
+      sha256: "abc123",
+      sizeBytes: 34,
+      truncated: false,
+    };
   };
 
   registry.resolveProjectPullRequest = async (_env, projectId, ref) => {
@@ -256,6 +322,7 @@ function TopicLeadPanelsFixture() {
 
   const setUnbound = () => {
     recorded.set([]);
+    isBound.set(false);
     store.topics.set([
       {
         ...BOUND_TOPIC,
@@ -265,20 +332,58 @@ function TopicLeadPanelsFixture() {
     ]);
   };
 
+  const setBound = () => {
+    recorded.set([]);
+    isBound.set(true);
+    store.topics.set([BOUND_TOPIC]);
+  };
+
   return (
     <View class="h-full w-full flex-col bg-background">
       <View class="flex-row flex-wrap gap-2 border-b border-border p-1">
         <View role="button" focusable testID="tab-pr" onPress={() => activeTab.set("pr")}>
           <Text class="text-xs">PR</Text>
         </View>
+        <View
+          role="button"
+          focusable
+          testID="tab-pr-direct"
+          onPress={() => {
+            recorded.set([]);
+            activeTab.set("pr-direct");
+          }}
+        >
+          <Text class="text-xs">PR Direct</Text>
+        </View>
         <View role="button" focusable testID="tab-issue" onPress={() => activeTab.set("issue")}>
           <Text class="text-xs">Issue</Text>
+        </View>
+        <View role="button" focusable testID="tab-timeline" onPress={() => activeTab.set("timeline")}>
+          <Text class="text-xs">Timeline</Text>
+        </View>
+        <View
+          role="button"
+          focusable
+          testID="tab-preview"
+          onPress={() => {
+            recorded.set([]);
+            activeTab.set("preview");
+            previewOpen.set(true);
+          }}
+        >
+          <Text class="text-xs">Preview</Text>
+        </View>
+        <View role="button" focusable testID="set-bound" onPress={setBound}>
+          <Text class="text-xs">Bind</Text>
         </View>
         <View role="button" focusable testID="set-unbound" onPress={setUnbound}>
           <Text class="text-xs">Unbind</Text>
         </View>
         <Text testID="overview-clicks" class="text-[10px]">
           {() => String(overviewClicks())}
+        </Text>
+        <Text testID="opened-issues" class="text-[10px]">
+          {() => openedIssues().join("|") || "NONE"}
         </Text>
         <Text testID="recorded-calls" class="text-[10px]">
           {() => recorded().join("|") || "NONE"}
@@ -293,11 +398,38 @@ function TopicLeadPanelsFixture() {
             onOpenTopicOverview={() => overviewClicks.update((n) => n + 1)}
           />
         </If>
+        <If when={activeTab() === "pr-direct"}>
+          <PullRequestPanel
+            registry={registry}
+            targetPullRequest={null}
+            onOpenTopicOverview={() => overviewClicks.update((n) => n + 1)}
+          />
+        </If>
         <If when={activeTab() === "issue"}>
           <IssueDetailPanel
             registry={registry}
             targetIssue={{ number: 196, nonce: 1 }}
             onOpenTopicOverview={() => overviewClicks.update((n) => n + 1)}
+          />
+        </If>
+        <If when={activeTab() === "timeline"}>
+          <Timeline
+            registry={registry}
+            onOpenIssue={(issue) =>
+              openedIssues.update((prev) => [...prev, `${issue.host}/${issue.repository}#${issue.number}`])
+            }
+            onOpenTopicOverview={() => overviewClicks.update((n) => n + 1)}
+          />
+        </If>
+        <If when={activeTab() === "preview" && previewOpen()}>
+          <FileQuickPreviewDialog
+            target={{ path: "README.md" }}
+            workspaceRoot={isBound() ? "/repo/cgear" : null}
+            projectTitle={isBound() ? "cgear" : null}
+            needsBoundProject={!isBound()}
+            onOpenTopicOverview={() => overviewClicks.update((n) => n + 1)}
+            readFile={(path) => registry.readProjectFile(ENV_ID, USER_PROJECT_ID, path)}
+            onClose={() => previewOpen.set(false)}
           />
         </If>
       </View>

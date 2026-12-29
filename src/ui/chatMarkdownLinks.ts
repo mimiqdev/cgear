@@ -37,6 +37,14 @@ export type ChatLinkTarget =
       readonly label: string;
     }
   | {
+      readonly kind: "issue";
+      readonly number: number;
+      readonly host: string;
+      readonly repository: string;
+      readonly url: string;
+      readonly label: string;
+    }
+  | {
       readonly kind: "thread";
       readonly threadId: string;
       readonly label: string;
@@ -68,6 +76,14 @@ export interface ParsedPullRequestUrl {
   repo?: string;
   url: string;
   host: string;
+  label: string;
+}
+
+export interface ParsedIssueUrl {
+  number: number;
+  host: string;
+  repository: string;
+  url: string;
   label: string;
 }
 
@@ -778,6 +794,49 @@ export function parsePullRequestUrl(rawUrl: string): ParsedPullRequestUrl | null
   return null;
 }
 
+/**
+ * Parses GitHub/Forgejo/Gitea issue URLs (`/owner/repo/issues/N`) into canonical metadata.
+ */
+export function parseIssueUrl(rawUrl: string): ParsedIssueUrl | null {
+  const trimmed = rawUrl.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return null;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+
+  const protocol = parsed.protocol.toLowerCase();
+  if (protocol !== "http:" && protocol !== "https:") return null;
+  const host = parsed.host.toLowerCase();
+  if (host.length === 0) return null;
+
+  const segments = parsed.pathname.split("/").filter((segment) => segment.length > 0);
+  if (segments.length !== 4 || segments[2] !== "issues") return null;
+
+  const owner = segments[0]!;
+  const name = segments[1]!;
+  const num = parsePositivePrNumber(segments[3]!);
+  if (
+    num === null ||
+    !VALID_REPO_SEGMENT_PATTERN.test(owner) ||
+    !VALID_REPO_SEGMENT_PATTERN.test(name)
+  ) {
+    return null;
+  }
+
+  const repository = `${owner}/${name}`;
+  return {
+    number: num,
+    host,
+    repository,
+    url: `${protocol}//${host}/${repository}/issues/${num}`,
+    label: `${repository}#${num}`,
+  };
+}
+
 function parseCustomSchemeQuery(rawUrl: string, scheme: string): Map<string, string> | null {
   if (!rawUrl.toLowerCase().startsWith(scheme)) return null;
   const queryIndex = rawUrl.indexOf("?");
@@ -961,6 +1020,18 @@ export function classifyMarkdownLinkUrl(rawUrl: string): ChatLinkTarget | null {
       ...(pr.repo !== undefined ? { repo: pr.repo } : {}),
       url: pr.url,
       label: pr.label,
+    };
+  }
+
+  const issue = parseIssueUrl(trimmed);
+  if (issue !== null) {
+    return {
+      kind: "issue",
+      number: issue.number,
+      host: issue.host,
+      repository: issue.repository,
+      url: issue.url,
+      label: issue.label,
     };
   }
 

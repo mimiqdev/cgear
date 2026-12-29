@@ -26,6 +26,7 @@ import {
   Badge,
   Button,
   Empty,
+  EmptyContent,
   EmptyDescription,
   EmptyHeader,
   EmptyMedia,
@@ -51,8 +52,10 @@ export interface FileQuickPreviewDialogProps {
   workspaceRoot?: string | null;
   projectTitle?: string | null;
   readFile: (path: string) => Promise<FileContent>;
+  needsBoundProject?: boolean;
+  onOpenTopicOverview?: () => void;
   onClose: () => void;
-  onOpenInPanel: (path: string, line?: number) => void;
+  onOpenInPanel?: (path: string, line?: number) => void;
   onQuoteFile?: (quote: {
     path: string;
     startLine: number;
@@ -228,10 +231,16 @@ export function FileQuickPreviewDialog(props: FileQuickPreviewDialogProps): JSX.
     editorRef = null;
   });
 
+  const needsBoundProject = computed(() => props.needsBoundProject === true);
+  const canOpenInPanel = computed(
+    () => props.onOpenInPanel !== undefined && !needsBoundProject(),
+  );
+
   effect(() => {
     const target = props.target;
     const tick = reloadTick();
-    if (target === null) {
+    const unbound = needsBoundProject();
+    if (target === null || unbound) {
       requestGen += 1;
       loadedKey = "";
       clearRevealTimer();
@@ -290,6 +299,7 @@ export function FileQuickPreviewDialog(props: FileQuickPreviewDialogProps): JSX.
 
   const canQuote = computed(
     () =>
+      !needsBoundProject() &&
       props.onQuoteFile !== undefined &&
       !loading() &&
       error() === null &&
@@ -298,9 +308,11 @@ export function FileQuickPreviewDialog(props: FileQuickPreviewDialogProps): JSX.
   );
 
   const openInPanel = () => {
+    const onOpen = props.onOpenInPanel;
     const target = props.target;
+    if (onOpen === undefined) return;
     props.onClose();
-    if (target) props.onOpenInPanel(target.path, target.line);
+    if (target) onOpen(target.path, target.line);
   };
 
   const handleCopyPath = async () => {
@@ -357,17 +369,19 @@ export function FileQuickPreviewDialog(props: FileQuickPreviewDialogProps): JSX.
       <View class="flex-col" style={{ height: 640 }}>
         {/* Top utility bar */}
         <View class="h-9 shrink-0 flex-row items-center justify-end gap-1 border-b border-border/50 bg-muted/20 px-3">
-          <Button
-            variant="ghost"
-            size="xs"
-            accessibilityLabel="Open file in panel"
-            testID="file-quick-preview-open-panel"
-            onPress={openInPanel}
-            class="h-6 flex-row items-center gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground"
-          >
-            <UiIcon name="panelRight" class="size-3.5 shrink-0 tint-muted-foreground" />
-            <Text class="text-xs font-medium text-muted-foreground">Open in panel</Text>
-          </Button>
+          <If when={canOpenInPanel()}>
+            <Button
+              variant="ghost"
+              size="xs"
+              accessibilityLabel="Open file in panel"
+              testID="file-quick-preview-open-panel"
+              onPress={openInPanel}
+              class="h-6 flex-row items-center gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground"
+            >
+              <UiIcon name="panelRight" class="size-3.5 shrink-0 tint-muted-foreground" />
+              <Text class="text-xs font-medium text-muted-foreground">Open in panel</Text>
+            </Button>
+          </If>
           <UiIconButton
             icon="x"
             size="xs"
@@ -462,7 +476,39 @@ export function FileQuickPreviewDialog(props: FileQuickPreviewDialogProps): JSX.
 
         {/* Preview body */}
         <View class="flex-1 min-h-0 flex-col bg-background">
-          <If when={loading()}>
+          <If when={needsBoundProject()}>
+            <View
+              testID="file-quick-preview-topic-unbound-empty"
+              class="flex-1 min-h-0 items-center justify-center p-6"
+            >
+              <Empty class="max-w-sm">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon">
+                    <UiIcon name="folder" class="size-5 tint-muted-foreground" />
+                  </EmptyMedia>
+                  <EmptyTitle title="Bind a project to this Topic" />
+                  <EmptyDescription description="Bind a project to this Topic to preview files." />
+                </EmptyHeader>
+                <If when={props.onOpenTopicOverview !== undefined}>
+                  <EmptyContent>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      label="Open Overview"
+                      testID="file-quick-preview-topic-unbound-open-overview"
+                      class="h-7 px-3 text-xs"
+                      onPress={() => {
+                        props.onClose();
+                        props.onOpenTopicOverview?.();
+                      }}
+                    />
+                  </EmptyContent>
+                </If>
+              </Empty>
+            </View>
+          </If>
+
+          <If when={!needsBoundProject() && loading()}>
             <View
               testID="file-quick-preview-loading"
               class="flex-1 min-h-0 flex-row items-center justify-center gap-2 p-6"
@@ -472,7 +518,7 @@ export function FileQuickPreviewDialog(props: FileQuickPreviewDialogProps): JSX.
             </View>
           </If>
 
-          <If when={!loading() && error() !== null}>
+          <If when={!needsBoundProject() && !loading() && error() !== null}>
             <View
               testID="file-quick-preview-error"
               class="flex-1 min-h-0 items-center justify-center p-6"
@@ -482,13 +528,15 @@ export function FileQuickPreviewDialog(props: FileQuickPreviewDialogProps): JSX.
                   <AlertDescription description={error() ?? "Could not load file."} class="text-xs" />
                 </Alert>
                 <View class="flex-row items-center justify-end gap-2">
-                  <Button
-                    variant="outline"
-                    size="xs"
-                    label="Open in panel"
-                    testID="file-quick-preview-error-open-panel"
-                    onPress={openInPanel}
-                  />
+                  <If when={canOpenInPanel()}>
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      label="Open in panel"
+                      testID="file-quick-preview-error-open-panel"
+                      onPress={openInPanel}
+                    />
+                  </If>
                   <Button
                     variant="default"
                     size="xs"
@@ -501,7 +549,7 @@ export function FileQuickPreviewDialog(props: FileQuickPreviewDialogProps): JSX.
             </View>
           </If>
 
-          <If when={!loading() && error() === null && content()?.binary === true}>
+          <If when={!needsBoundProject() && !loading() && error() === null && content()?.binary === true}>
             <View
               testID="file-quick-preview-binary"
               class="flex-1 min-h-0 items-center justify-center p-6"
@@ -514,18 +562,20 @@ export function FileQuickPreviewDialog(props: FileQuickPreviewDialogProps): JSX.
                   <EmptyTitle title="Binary file" />
                   <EmptyDescription description="This file cannot be previewed as text." />
                 </EmptyHeader>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  label="Open in panel"
-                  testID="file-quick-preview-binary-open-panel"
-                  onPress={openInPanel}
-                />
+                <If when={canOpenInPanel()}>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    label="Open in panel"
+                    testID="file-quick-preview-binary-open-panel"
+                    onPress={openInPanel}
+                  />
+                </If>
               </Empty>
             </View>
           </If>
 
-          <If when={!loading() && error() === null && content() !== null && content()?.binary !== true}>
+          <If when={!needsBoundProject() && !loading() && error() === null && content() !== null && content()?.binary !== true}>
             <Editor
               ref={(el) => {
                 editorRef = el;

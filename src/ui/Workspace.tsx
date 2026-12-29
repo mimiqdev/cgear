@@ -941,7 +941,9 @@ export function Workspace(props: WorkspaceProps) {
     openInspector();
   };
 
-  const openIssueInInspector = (link: ThreadIssueLink) => {
+  const openIssueInInspector = (
+    link: Pick<ThreadIssueLink, "number" | "host" | "repository" | "url"> & { title?: string },
+  ) => {
     panelJump.request({
       kind: "issue",
       issue: {
@@ -2088,6 +2090,8 @@ export function Workspace(props: WorkspaceProps) {
                     onOpenThread={openSubagentInInspector}
                     onOpenFile={openFileInInspector}
                     onOpenPullRequest={openPullRequestInInspector}
+                    onOpenIssue={openIssueInInspector}
+                    onOpenTopicOverview={() => registry.navigate({ topicView: "overview" })}
                     focusedEditor={() => focusedEditor}
                     onQuoteText={(quote) => {
                       plainQuote.set(quote);

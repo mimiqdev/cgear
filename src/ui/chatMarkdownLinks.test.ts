@@ -10,6 +10,7 @@ import {
   enhanceMarkdownDocument,
   isInlineCodeFilePath,
   parseFilePathWithPosition,
+  parseIssueUrl,
   parsePullRequestUrl,
 } from "./chatMarkdownLinks";
 
@@ -294,6 +295,38 @@ test("parsePullRequestUrl parses GitHub, GitLab, and Forgejo PR/MR URLs and reje
   expect(parsePullRequestUrl("javascript:alert(1)")).toBeNull();
 });
 
+test("parseIssueUrl parses GitHub and Forgejo issue URLs and rejects non-issue URLs", () => {
+  expect(parseIssueUrl("https://github.com/acme/studio/issues/12")).toEqual({
+    number: 12,
+    host: "github.com",
+    repository: "acme/studio",
+    url: "https://github.com/acme/studio/issues/12",
+    label: "acme/studio#12",
+  });
+  expect(
+    parseIssueUrl("https://github.com/acme/studio/issues/196#issuecomment-42"),
+  ).toEqual({
+    number: 196,
+    host: "github.com",
+    repository: "acme/studio",
+    url: "https://github.com/acme/studio/issues/196",
+    label: "acme/studio#196",
+  });
+  expect(parseIssueUrl("https://codeberg.org/team/app/issues/7?tab=activity")).toEqual({
+    number: 7,
+    host: "codeberg.org",
+    repository: "team/app",
+    url: "https://codeberg.org/team/app/issues/7",
+    label: "team/app#7",
+  });
+
+  expect(parseIssueUrl("https://github.com/acme/studio/pull/44")).toBeNull();
+  expect(parseIssueUrl("https://github.com/acme/studio/issues/0")).toBeNull();
+  expect(parseIssueUrl("https://github.com/acme/studio/issues/new")).toBeNull();
+  expect(parseIssueUrl("https://github.com/acme/studio/issues/12/extra")).toBeNull();
+  expect(parseIssueUrl("javascript:alert(1)")).toBeNull();
+});
+
 test("classifyMarkdownLinkUrl handles all ChatLinkTarget kinds and rejects unsafe schemes", () => {
   // Unsafe schemes
   expect(classifyMarkdownLinkUrl("javascript:alert(1)")).toBeNull();
@@ -345,6 +378,16 @@ test("classifyMarkdownLinkUrl handles all ChatLinkTarget kinds and rejects unsaf
     repo: "acme/studio",
     url: "https://github.com/acme/studio/pull/44",
     label: "acme/studio#44",
+  });
+
+  // Direct issue URL
+  expect(classifyMarkdownLinkUrl("https://github.com/acme/studio/issues/196#issuecomment-1")).toEqual({
+    kind: "issue",
+    number: 196,
+    host: "github.com",
+    repository: "acme/studio",
+    url: "https://github.com/acme/studio/issues/196",
+    label: "acme/studio#196",
   });
 
   // External HTTP(S) URL

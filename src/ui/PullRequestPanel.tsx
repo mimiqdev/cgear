@@ -505,7 +505,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
     const generation = ++linkedPrGeneration;
-    if (envId === null || threadId === null) {
+    if (envId === null || threadId === null || isTopicLead()) {
       linkedPullRequests.set([]);
       return;
     }
@@ -587,7 +587,6 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
       return;
     }
     if (isTopicLead()) {
-      void loadLinkedPullRequests();
       return;
     }
     const generation = ++prGeneration;
@@ -599,7 +598,7 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
       if (force) activityRevision.update((value) => value + 1);
       void loadLinkedPullRequests();
     } catch (err) {
-      if (generation !== prGeneration) return;
+      if (generation !== prGeneration || isTopicLead()) return;
       prActionError.set(describeError(err));
     } finally {
       if (generation === prGeneration) prRefreshing.set(false);
@@ -694,7 +693,15 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
   }) => {
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
-    if (envId === null || threadId === null || isArchived() || watchBusyKey() !== null) return;
+    if (
+      isTopicLead() ||
+      envId === null ||
+      threadId === null ||
+      isArchived() ||
+      watchBusyKey() !== null
+    ) {
+      return;
+    }
     const key = `${target.repository}#${target.number}`;
     const generation = ++prGeneration;
     watchBusyKey.set(key);
@@ -1128,18 +1135,20 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
                         </DropdownMenuTrigger>
                       }
                     >
-                      <DropdownMenuItem
-                        label={activeWatching() ? "Stop watching PR" : "Watch PR until merged"}
-                        disabled={isArchived() || watchBusyKey() !== null}
-                        onSelect={() =>
-                          void toggleWatch({
-                            number: pr().number,
-                            url: pr().url,
-                            repository: pr().repo,
-                            watching: activeWatching(),
-                          })
-                        }
-                      />
+                      <If when={!isTopicLead()}>
+                        <DropdownMenuItem
+                          label={activeWatching() ? "Stop watching PR" : "Watch PR until merged"}
+                          disabled={isArchived() || watchBusyKey() !== null}
+                          onSelect={() =>
+                            void toggleWatch({
+                              number: pr().number,
+                              url: pr().url,
+                              repository: pr().repo,
+                              watching: activeWatching(),
+                            })
+                          }
+                        />
+                      </If>
                       <DropdownMenuItem
                         label="Copy PR link"
                         onSelect={() => copyToClipboard(pr().url, "PR link copied")}
@@ -1747,6 +1756,8 @@ export function PullRequestPanel(props: PullRequestPanelProps) {
             ? effectiveProjectRoot()
             : (activeThread()?.workspace?.rootPath ?? null)
         }
+        needsBoundProject={needsBoundProject()}
+        onOpenTopicOverview={props.onOpenTopicOverview}
         readFile={readWorkspaceFile}
         onClose={() => quickPreviewFile.set(null)}
         onOpenInPanel={() => {
