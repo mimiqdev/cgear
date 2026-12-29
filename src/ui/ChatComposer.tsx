@@ -194,6 +194,12 @@ import {
   type AssistantCitation,
 } from "./assistantCitations";
 import {
+  CGEAR_MONOCHROME_PRIMARY_BUTTON_CLASS,
+  cgearChamferFrameStyles,
+  cgearChamferStyle,
+  statusMarkStyle,
+} from "./cgearTheme";
+import {
   createAssistantCitationNode,
   createComposerExtensions,
   createContextChipNode,
@@ -551,6 +557,20 @@ export function ChatComposer(props: ChatComposerProps) {
   let filePickerInput: WebFileInputLike | null = null;
 
   const store = computed(() => props.registry.activeStore());
+  const themeStyle = computed(() => props.registry.themeStyle());
+  const isCGear = computed(() => themeStyle() === "cgear");
+  const composerFrameChamfer = computed(() =>
+    cgearChamferFrameStyles(themeStyle(), props.embedded === true ? 6 : 8),
+  );
+  const composerKeycapChamfer = computed(() => cgearChamferStyle(themeStyle(), 4));
+  const composerAttachmentClass = computed(() =>
+    isCGear() ? "max-w-60 rounded-[2px] border-border/85 bg-muted/45 shadow-none" : "max-w-60",
+  );
+  const queuedAttachmentClass = computed(() =>
+    isCGear() ? "max-w-48 rounded-[2px] border-border/85 bg-muted/45 shadow-none" : "max-w-48",
+  );
+  const cgearAttachmentMediaClass = computed(() => (isCGear() ? "rounded-[1px]" : undefined));
+  const cgearAttachmentActionClass = computed(() => (isCGear() ? "rounded-[2px]" : undefined));
   const detectedSecrets = computed(() => detectPastedSecrets(draft()));
   const handleRedactSecrets = (
     targets: readonly DetectedPastedSecret[],
@@ -4060,7 +4080,11 @@ export function ChatComposer(props: ChatComposerProps) {
         <If when={mentionMenuOpen()}>
           <Card
             testID="composer-mention-list"
-            class="gap-0.5 rounded-xl border-border/80 bg-popover p-1 shadow-md"
+            class={
+              isCGear()
+                ? "gap-0.5 rounded-[2px] border-border/85 bg-popover p-1 shadow-md"
+                : "gap-0.5 rounded-xl border-border/80 bg-popover p-1 shadow-md"
+            }
           >
             <View class="flex-row items-center gap-2 px-2 py-1">
               <If when={activeTrigger()?.kind !== "slash-command" && mentionLoading()}>
@@ -4178,7 +4202,11 @@ export function ChatComposer(props: ChatComposerProps) {
         <If when={attachPanelOpen()}>
           <Card
             testID="composer-attach-panel"
-            class="gap-2 rounded-xl border-border/80 bg-popover p-2.5 shadow-sm"
+            class={
+              isCGear()
+                ? "gap-2 rounded-[2px] border-border/85 bg-popover p-2.5 shadow-none"
+                : "gap-2 rounded-xl border-border/80 bg-popover p-2.5 shadow-sm"
+            }
           >
             <View class="flex-row items-center gap-1">
               <Tabs
@@ -4339,7 +4367,11 @@ export function ChatComposer(props: ChatComposerProps) {
         >
           <Card
             testID="composer-queued-strip"
-            class="gap-1.5 rounded-xl border-border/70 bg-muted/30 px-2.5 py-2 shadow-none"
+            class={
+              isCGear()
+                ? "gap-1.5 rounded-[2px] border-border/85 bg-muted/30 px-2.5 py-2 shadow-none"
+                : "gap-1.5 rounded-xl border-border/70 bg-muted/30 px-2.5 py-2 shadow-none"
+            }
           >
             <If when={queueError()}>
               {(qErr) => (
@@ -4759,16 +4791,21 @@ export function ChatComposer(props: ChatComposerProps) {
                           {(att) => (
                             <>
                               <If when={isImageAttachment(att())}>
-                                <Attachment size="xs" state="done" class="max-w-48">
+                                <Attachment size="xs" state="done" class={queuedAttachmentClass()}>
                                   <If when={resolveAttachmentPreviewSrc(att()) !== null}>
                                     <AttachmentMedia
                                       variant="image"
                                       src={resolveAttachmentPreviewSrc(att()) ?? ""}
                                       alt={att().name}
+                                      class={cgearAttachmentMediaClass()}
                                     />
                                   </If>
                                   <If when={resolveAttachmentPreviewSrc(att()) === null}>
-                                    <AttachmentMedia variant="icon" icon="file" />
+                                    <AttachmentMedia
+                                      variant="icon"
+                                      icon="file"
+                                      class={cgearAttachmentMediaClass()}
+                                    />
                                   </If>
                                   <AttachmentContent>
                                     <AttachmentTitle text={att().name} />
@@ -4783,8 +4820,12 @@ export function ChatComposer(props: ChatComposerProps) {
                                 </Attachment>
                               </If>
                               <If when={!isImageAttachment(att())}>
-                                <Attachment size="xs" state="done" class="max-w-48">
-                                  <AttachmentMedia variant="icon" icon={null}>
+                                <Attachment size="xs" state="done" class={queuedAttachmentClass()}>
+                                  <AttachmentMedia
+                                    variant="icon"
+                                    icon={null}
+                                    class={cgearAttachmentMediaClass()}
+                                  >
                                     <UiIcon
                                       name={mediaKindIconName(
                                         classifyMediaKind(att().mimeType, att().name),
@@ -4900,7 +4941,11 @@ export function ChatComposer(props: ChatComposerProps) {
         <If when={stashPanelOpen()}>
           <Card
             testID="composer-stashed-drafts"
-            class="gap-1.5 rounded-xl border-border/70 bg-muted/30 px-2.5 py-2 shadow-none"
+            class={
+              isCGear()
+                ? "gap-1.5 rounded-[2px] border-border/85 bg-muted/30 px-2.5 py-2 shadow-none"
+                : "gap-1.5 rounded-xl border-border/70 bg-muted/30 px-2.5 py-2 shadow-none"
+            }
           >
             <View class="flex-row items-center justify-between gap-2">
               <View class="flex-row items-center gap-1.5">
@@ -5047,18 +5092,38 @@ export function ChatComposer(props: ChatComposerProps) {
           </Card>
         </If>
 
-        <Card
+        <View
+          testID="composer-frame"
           class={
-            props.embedded === true
-              ? "gap-0 rounded-xl border-border/80 bg-card py-0 shadow-sm"
-              : "gap-0 rounded-2xl border-border/80 bg-card py-0 shadow-sm"
+            isCGear()
+              ? "flex-col text-card-foreground transition-colors"
+              : props.embedded === true
+                ? "flex-col rounded-xl border border-border/80 bg-card text-card-foreground shadow-sm"
+                : "flex-col rounded-2xl border border-border/80 bg-card text-card-foreground shadow-sm"
           }
           classList={{
-            "ring-2 ring-primary/60 bg-primary/5": fileDragOver(),
+            "bg-input": isCGear() && !composerFocusWithin() && !fileDragOver(),
+            "bg-foreground/35": isCGear() && composerFocusWithin() && !fileDragOver(),
+            "bg-foreground/65": isCGear() && fileDragOver(),
+            "ring-2 ring-primary/60 bg-primary/5": !isCGear() && fileDragOver(),
           }}
+          style={composerFrameChamfer().outer}
         >
           <View
-            class={props.embedded === true ? "px-2.5 pb-2 pt-2.5" : "px-3.5 pb-2.5 pt-3"}
+            testID="composer-surface"
+            class={
+              isCGear()
+                ? props.embedded === true
+                  ? "bg-card px-2.5 pb-2 pt-2.5"
+                  : "bg-card px-3.5 pb-2.5 pt-3"
+                : props.embedded === true
+                  ? "px-2.5 pb-2 pt-2.5"
+                  : "px-3.5 pb-2.5 pt-3"
+            }
+            classList={{
+              "bg-accent/30": isCGear() && fileDragOver(),
+            }}
+            style={composerFrameChamfer().inner}
             onFocusIn={() => composerFocusWithin.set(true)}
             onFocusOut={() => composerFocusWithin.set(false)}
             onFileDragEnter={(event) => {
@@ -5110,6 +5175,7 @@ export function ChatComposer(props: ChatComposerProps) {
                       {(chip) => (
                         <TerminalContextInlineChip
                           chip={chip()}
+                          themeStyle={themeStyle()}
                           onRemove={(chipId) => props.onRemoveTerminalContext?.(chipId)}
                         />
                       )}
@@ -5120,7 +5186,11 @@ export function ChatComposer(props: ChatComposerProps) {
                   {(quote) => (
                     <Card
                       testID="composer-quote-preview"
-                      class="gap-0 rounded-lg border-border/60 bg-muted/40 py-0 shadow-none"
+                      class={
+                        isCGear()
+                          ? "gap-0 rounded-[2px] border-border/80 border-l-2 border-l-foreground/50 bg-muted/40 py-0 shadow-none"
+                          : "gap-0 rounded-lg border-border/60 bg-muted/40 py-0 shadow-none"
+                      }
                     >
                       <CardContent class="flex-row items-center gap-2 px-2.5 py-1.5">
                         <UiIcon name="quote" class="size-3 shrink-0 tint-muted-foreground" />
@@ -5164,12 +5234,13 @@ export function ChatComposer(props: ChatComposerProps) {
                               <Attachment
                                 size="sm"
                                 state={toAttachmentState(attachmentStatuses()[item().id])}
-                                class="max-w-60"
+                                class={composerAttachmentClass()}
                               >
                                 <AttachmentMedia
                                   variant="image"
                                   src={src()}
                                   alt={item().name}
+                                  class={cgearAttachmentMediaClass()}
                                 />
                                 <AttachmentContent>
                                   <AttachmentTitle text={item().name} />
@@ -5188,6 +5259,7 @@ export function ChatComposer(props: ChatComposerProps) {
                                       icon="refresh-cw"
                                       accessibilityLabel={`Retry upload for ${item().name}`}
                                       onPress={() => retryAttachmentUpload(item().id)}
+                                      class={cgearAttachmentActionClass()}
                                       testID={`composer-retry-attachment-${item().id}`}
                                     />
                                   </If>
@@ -5195,6 +5267,7 @@ export function ChatComposer(props: ChatComposerProps) {
                                     icon="x"
                                     accessibilityLabel={`Remove ${item().name}`}
                                     onPress={() => removeAttachment(item().id)}
+                                    class={cgearAttachmentActionClass()}
                                   />
                                 </AttachmentActions>
                                 <AttachmentTrigger
@@ -5214,7 +5287,7 @@ export function ChatComposer(props: ChatComposerProps) {
                             <Attachment
                               size="xs"
                               state={toAttachmentState(attachmentStatuses()[item().id])}
-                              class="max-w-60"
+                              class={composerAttachmentClass()}
                             >
                               <AttachmentMedia
                                 variant="icon"
@@ -5223,6 +5296,7 @@ export function ChatComposer(props: ChatComposerProps) {
                                     ? "circle-alert"
                                     : null
                                 }
+                                class={cgearAttachmentMediaClass()}
                               >
                                 <If when={attachmentStatuses()[item().id]?.status === "uploading"}>
                                   <Spinner class="size-3.5 text-muted-foreground" />
@@ -5263,6 +5337,7 @@ export function ChatComposer(props: ChatComposerProps) {
                                     icon="refresh-cw"
                                     accessibilityLabel={`Retry upload for ${item().name}`}
                                     onPress={() => retryAttachmentUpload(item().id)}
+                                    class={cgearAttachmentActionClass()}
                                     testID={`composer-retry-attachment-${item().id}`}
                                   />
                                 </If>
@@ -5270,6 +5345,7 @@ export function ChatComposer(props: ChatComposerProps) {
                                   icon="x"
                                   accessibilityLabel={`Remove ${item().name}`}
                                   onPress={() => removeAttachment(item().id)}
+                                  class={cgearAttachmentActionClass()}
                                 />
                               </AttachmentActions>
                               <AttachmentTrigger
@@ -5352,9 +5428,14 @@ export function ChatComposer(props: ChatComposerProps) {
                 return (
                   <View
                     testID="composer-inline-citation"
-                    class="mx-0.5 inline-flex flex-row items-center gap-1 rounded-md border border-border/70 bg-muted/70 px-1.5 py-0.5 align-middle"
+                    class={
+                      isCGear()
+                        ? "mx-0.5 inline-flex flex-row items-center gap-1 rounded-[2px] border border-border/85 bg-muted/60 px-1.5 py-0.5 align-middle"
+                        : "mx-0.5 inline-flex flex-row items-center gap-1 rounded-md border border-border/70 bg-muted/70 px-1.5 py-0.5 align-middle"
+                    }
                     classList={{
-                      "ring-2 ring-primary/60 border-primary/50": nodeProps.selected,
+                      "ring-2 ring-primary/60 border-primary/50": !isCGear() && nodeProps.selected,
+                      "ring-1 ring-foreground/55 border-foreground/60": isCGear() && nodeProps.selected,
                     }}
                   >
                     <View
@@ -5363,7 +5444,11 @@ export function ChatComposer(props: ChatComposerProps) {
                       accessibilityLabel={`Edit citation: ${label()}`}
                       testID="composer-inline-citation-edit"
                       onPress={openEditor}
-                      class="flex-row items-center gap-1 rounded-sm hover:opacity-85 active:opacity-75"
+                      class={
+                        isCGear()
+                          ? "flex-row items-center gap-1 rounded-[1px] hover:opacity-85 active:opacity-75"
+                          : "flex-row items-center gap-1 rounded-sm hover:opacity-85 active:opacity-75"
+                      }
                     >
                       <UiIcon name="quote" class="size-3 shrink-0 tint-muted-foreground" />
                       <Text
@@ -5374,7 +5459,12 @@ export function ChatComposer(props: ChatComposerProps) {
                       </Text>
                       <If when={hasComment()}>
                         <View
-                          class="size-1.5 shrink-0 rounded-full bg-primary"
+                          class={
+                            isCGear()
+                              ? "size-1.5 shrink-0 bg-foreground"
+                              : "size-1.5 shrink-0 rounded-full bg-primary"
+                          }
+                          style={statusMarkStyle(themeStyle(), 6)}
                           testID="composer-inline-citation-comment-dot"
                         />
                       </If>
@@ -5391,7 +5481,11 @@ export function ChatComposer(props: ChatComposerProps) {
                           rowEditor.focus();
                         });
                       }}
-                      class="ml-0.5 items-center justify-center rounded-sm p-0.5 text-muted-foreground hover:bg-accent/80 hover:text-foreground"
+                      class={
+                        isCGear()
+                          ? "ml-0.5 items-center justify-center rounded-[1px] p-0.5 text-muted-foreground hover:bg-accent/80 hover:text-foreground"
+                          : "ml-0.5 items-center justify-center rounded-sm p-0.5 text-muted-foreground hover:bg-accent/80 hover:text-foreground"
+                      }
                     >
                       <UiIcon name="x" class="size-2.5 shrink-0 tint-muted-foreground" />
                     </View>
@@ -5443,9 +5537,14 @@ export function ChatComposer(props: ChatComposerProps) {
                 return (
                   <View
                     testID="composer-context-chip"
-                    class="mx-0.5 inline-flex flex-row items-center gap-1 rounded-md border border-border/70 bg-muted/70 px-1.5 py-0.5 align-middle"
+                    class={
+                      isCGear()
+                        ? "mx-0.5 inline-flex flex-row items-center gap-1 rounded-[2px] border border-border/85 bg-muted/60 px-1.5 py-0.5 align-middle"
+                        : "mx-0.5 inline-flex flex-row items-center gap-1 rounded-md border border-border/70 bg-muted/70 px-1.5 py-0.5 align-middle"
+                    }
                     classList={{
-                      "ring-2 ring-primary/60 border-primary/50": nodeProps.selected,
+                      "ring-2 ring-primary/60 border-primary/50": !isCGear() && nodeProps.selected,
+                      "ring-1 ring-foreground/55 border-foreground/60": isCGear() && nodeProps.selected,
                     }}
                   >
                     <View
@@ -5907,7 +6006,7 @@ export function ChatComposer(props: ChatComposerProps) {
             }}
           </Each>
 
-          <View class="mt-2 flex-row items-center gap-1.5">
+          <View class="mt-2 min-w-0 flex-row flex-wrap items-center gap-1.5" testID="composer-toolbar">
             <Tooltip
               side="top"
               delayDuration={400}
@@ -5922,6 +6021,7 @@ export function ChatComposer(props: ChatComposerProps) {
                       : "Attach files"
                   }
                   onPress={() => attachPanelOpen.update((open) => !open)}
+                  style={isCGear() ? { borderRadius: 2 } : undefined}
                   testID="composer-attach"
                 />
               }
@@ -5952,7 +6052,7 @@ export function ChatComposer(props: ChatComposerProps) {
                     accessibilityState={{ selected: stashPanelOpen() }}
                     onPress={toggleStashPanel}
                     testID="composer-stash-draft"
-                    class="h-7 gap-1 rounded-md px-1.5"
+                    class={isCGear() ? "h-7 gap-1 rounded-[2px] px-1.5" : "h-7 gap-1 rounded-md px-1.5"}
                   >
                     <If when={stashedDrafts().length > 0}>
                       <Text
@@ -5991,7 +6091,7 @@ export function ChatComposer(props: ChatComposerProps) {
               </If>
             </If>
 
-            <View class="flex-1" />
+            <View class="min-w-0 flex-1" />
 
             <ModelPicker
               registry={props.registry}
@@ -6021,7 +6121,11 @@ export function ChatComposer(props: ChatComposerProps) {
                     leading={
                       <UiIcon
                         name={effectiveRunningMode() === "steer" ? "cornerUpRight" : "listPlus"}
-                        class="size-3 shrink-0 tint-muted-foreground"
+                        class={
+                          isCGear()
+                            ? "size-3 shrink-0 tint-foreground"
+                            : "size-3 shrink-0 tint-muted-foreground"
+                        }
                       />
                     }
                     label={effectiveRunningMode() === "steer" ? "Steer" : "Queue"}
@@ -6034,7 +6138,11 @@ export function ChatComposer(props: ChatComposerProps) {
                       runningSendMode.update((m) => (m === "steer" ? "queue" : "steer"))
                     }
                     testID="composer-run-mode-toggle"
-                    class="h-6 gap-1 rounded-full border-border/70 bg-muted/50 px-2 text-xs font-medium text-muted-foreground hover:bg-accent/70 hover:text-foreground"
+                    class={
+                      isCGear()
+                        ? "h-6 shrink-0 gap-1 rounded-[2px] border-border/85 bg-muted/45 px-2 text-xs font-medium text-foreground/85 shadow-none hover:bg-accent/75 hover:text-foreground"
+                        : "h-6 shrink-0 gap-1 rounded-full border-border/70 bg-muted/50 px-2 text-xs font-medium text-muted-foreground hover:bg-accent/70 hover:text-foreground"
+                    }
                   />
                 }
               >
@@ -6063,6 +6171,7 @@ export function ChatComposer(props: ChatComposerProps) {
                   busy={forceStopping()}
                   accessibilityLabel="Force stop generation"
                   onPress={() => void forceStopRun()}
+                  class={isCGear() ? "rounded-[2px] shadow-none" : undefined}
                   testID="composer-force-stop"
                 />
               </If>
@@ -6078,6 +6187,7 @@ export function ChatComposer(props: ChatComposerProps) {
                     accessibilityLabel="Stop generation"
                     disabled={busyAction() !== null}
                     onPress={() => void stopRun()}
+                    style={isCGear() ? { borderRadius: 2 } : undefined}
                     testID="composer-stop"
                   />
                 }
@@ -6110,11 +6220,27 @@ export function ChatComposer(props: ChatComposerProps) {
                     testID={
                       effectiveRunningMode() === "steer" ? "composer-steer" : "composer-queue"
                     }
-                    class="size-7 shrink-0 rounded-full shadow-sm"
+                    class={
+                      isCGear()
+                        ? `size-7 shrink-0 rounded-none ${CGEAR_MONOCHROME_PRIMARY_BUTTON_CLASS}`
+                        : "size-7 shrink-0 rounded-full shadow-sm"
+                    }
+                    style={composerKeycapChamfer()}
                   >
                     <UiIcon
                       name={effectiveRunningMode() === "steer" ? "cornerUpRight" : "listPlus"}
-                      class="size-3.5 shrink-0 tint-primary-foreground"
+                      class={
+                        isCGear()
+                          ? busyAction() !== null ||
+                            pendingImages() > 0 ||
+                            promptLengthValidation().level === "error" ||
+                            (effectiveRunningMode() === "steer"
+                              ? !hasComposerDocContent(deserializeDraftToComposerDoc(draft()))
+                              : !hasContent())
+                            ? "size-3.5 shrink-0 tint-muted-foreground"
+                            : "size-3.5 shrink-0 tint-background"
+                          : "size-3.5 shrink-0 tint-primary-foreground"
+                      }
                     />
                   </Button>
                 }
@@ -6138,6 +6264,7 @@ export function ChatComposer(props: ChatComposerProps) {
                   busy={forceStopping()}
                   accessibilityLabel="Force stop generation"
                   onPress={() => void forceStopRun()}
+                  class={isCGear() ? "rounded-[2px] shadow-none" : undefined}
                   testID="composer-force-stop"
                 />
               </If>
@@ -6152,7 +6279,12 @@ export function ChatComposer(props: ChatComposerProps) {
                     accessibilityLabel="Stop generation"
                     onPress={() => void stopRun()}
                     testID="composer-stop"
-                    class="size-7 shrink-0 rounded-full bg-red-600/90 shadow-sm hover:bg-red-600 dark:bg-red-500/90 dark:hover:bg-red-500"
+                    class={
+                      isCGear()
+                        ? "size-7 shrink-0 rounded-none bg-red-600/90 shadow-none hover:bg-red-600 dark:bg-red-500/90 dark:hover:bg-red-500"
+                        : "size-7 shrink-0 rounded-full bg-red-600/90 shadow-sm hover:bg-red-600 dark:bg-red-500/90 dark:hover:bg-red-500"
+                    }
+                    style={composerKeycapChamfer()}
                   >
                     <UiIcon name="square" motion="pulse" class="size-3 shrink-0 tint-white" />
                   </Button>
@@ -6178,13 +6310,33 @@ export function ChatComposer(props: ChatComposerProps) {
                     }}
                     onPress={() => void runAction("send")}
                     testID="composer-send"
-                    class="size-7 shrink-0 rounded-full shadow-sm"
+                    class={
+                      isCGear()
+                        ? `size-7 shrink-0 rounded-none ${CGEAR_MONOCHROME_PRIMARY_BUTTON_CLASS}`
+                        : "size-7 shrink-0 rounded-full shadow-sm"
+                    }
+                    style={composerKeycapChamfer()}
                   >
                     <If when={busyAction() === "send"}>
-                      <Spinner class="size-3.5 text-primary-foreground" />
+                      <Spinner
+                        class={
+                          isCGear()
+                            ? "size-3.5 text-background"
+                            : "size-3.5 text-primary-foreground"
+                        }
+                      />
                     </If>
                     <If when={busyAction() !== "send"}>
-                      <UiIcon name="arrowUp" class="size-3.5 shrink-0 tint-primary-foreground" />
+                      <UiIcon
+                        name="arrowUp"
+                        class={
+                          isCGear()
+                            ? canSend()
+                              ? "size-3.5 shrink-0 tint-background"
+                              : "size-3.5 shrink-0 tint-muted-foreground"
+                            : "size-3.5 shrink-0 tint-primary-foreground"
+                        }
+                      />
                     </If>
                   </Button>
                 }
@@ -6251,7 +6403,7 @@ export function ChatComposer(props: ChatComposerProps) {
             </View>
           </If>
           </View>
-        </Card>
+        </View>
 
         <If when={props.embedded !== true}>
           <BranchToolbar registry={props.registry} />
@@ -6265,6 +6417,7 @@ export function ChatComposer(props: ChatComposerProps) {
             open={true}
             mode={editorState().anchorBounds !== null ? "popover" : "dialog"}
             anchorBounds={editorState().anchorBounds}
+            themeStyle={themeStyle()}
             onOpenChange={(open) => {
               if (!open) inlineCitationEditor.set(null);
             }}

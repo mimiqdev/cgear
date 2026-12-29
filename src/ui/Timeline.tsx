@@ -3139,6 +3139,7 @@ export function Timeline(props: TimelineProps) {
           <AssistantSelectionToolbar
             citation={snap().citation}
             anchor={snap().pageBounds}
+            themeStyle={props.registry.themeStyle()}
             onCite={citeFromToolbar}
             onAskInSideChat={
               props.onAskInSideChat !== undefined ? askInSideChatFromToolbar : undefined
