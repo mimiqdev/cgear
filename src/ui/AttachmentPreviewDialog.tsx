@@ -556,6 +556,23 @@ export function canEmbedSandboxedHtmlPreview(src: string | null | undefined): bo
   }
 }
 
+/**
+ * Prepends a strict self-contained CSP `<meta>` policy (right after any doctype so
+ * standards mode is preserved) for sandboxed `<WebView html={...}>` previews.
+ * Combined with NSH's opaque `sandbox` iframe (no `allow-same-origin`), inline
+ * HTML/CSS/SVG/JS prototypes run interactively without accessing parent origin or network.
+ */
+export function wrapSandboxedHtmlPreview(html: string): string {
+  const cspMeta =
+    `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';">`;
+  const doctypeMatch = /^\s*<!doctype[^>]*>/i.exec(html);
+  if (doctypeMatch !== null) {
+    const end = doctypeMatch[0].length;
+    return `${html.slice(0, end)}${cspMeta}${html.slice(end)}`;
+  }
+  return `${cspMeta}${html}`;
+}
+
 export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
   const activeIndex = signal(0);
   const zoom = signal(IMAGE_PREVIEW_MIN_ZOOM);
@@ -677,6 +694,10 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
     () => effectiveMediaState().status === "loading",
   );
   const canPreviewHtml = computed<boolean>(() => {
+    const item = currentItem();
+    return item !== null && isHtmlPreviewItem(item);
+  });
+  const canOpenDirectHtmlTab = computed<boolean>(() => {
     const item = currentItem();
     return (
       item !== null &&
@@ -1117,31 +1138,33 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
                       class="h-7 px-2 text-xs"
                     />
                   </ButtonGroup>
-                  <Tooltip
-                    trigger={
-                      <Button
-                        variant="ghost"
-                        size="icon-sm"
-                        icon="external-link"
-                        accessibilityLabel="Open sandboxed HTML in new tab"
-                        onPress={() => {
-                          const url = effectiveMediaSrc();
-                          const win = (
-                            globalThis as {
-                              open?: (u: string, target?: string, features?: string) => unknown;
+                  <If when={canOpenDirectHtmlTab()}>
+                    <Tooltip
+                      trigger={
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          icon="external-link"
+                          accessibilityLabel="Open sandboxed HTML in new tab"
+                          onPress={() => {
+                            const url = effectiveMediaSrc();
+                            const win = (
+                              globalThis as {
+                                open?: (u: string, target?: string, features?: string) => unknown;
+                              }
+                            ).open;
+                            if (url && typeof win === "function") {
+                              win(url, "_blank", "noopener,noreferrer");
                             }
-                          ).open;
-                          if (url && typeof win === "function") {
-                            win(url, "_blank", "noopener,noreferrer");
-                          }
-                        }}
-                        testID="attachment-preview-html-open-tab"
-                        class="size-7"
-                      />
-                    }
-                  >
-                    <TooltipContent text="Open in new tab" />
-                  </Tooltip>
+                          }}
+                          testID="attachment-preview-html-open-tab"
+                          class="size-7"
+                        />
+                      }
+                    >
+                      <TooltipContent text="Open in new tab" />
+                    </Tooltip>
+                  </If>
                   <Separator orientation="vertical" class="mx-0.5 h-4" />
                 </If>
 
@@ -1483,7 +1506,11 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
                 when={
                   currentKind() === "code" &&
                   canPreviewHtml() &&
-                  htmlMode() === "preview"
+                  htmlMode() === "preview" &&
+                  activeTextState() !== null &&
+                  !activeTextState()!.loading &&
+                  activeTextState()!.error === null &&
+                  !activeTextState()!.truncated
                 }
               >
                 <View
@@ -1494,7 +1521,9 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
                     testID="attachment-preview-html"
                     style={{ width: viewportSize().width, height: viewportSize().height }}
                     incognito
-                    src={effectiveMediaSrc()!}
+                    scrollable
+                    javaScriptEnabled
+                    html={wrapSandboxedHtmlPreview(activeTextState()!.text)}
                   />
                 </View>
               </If>
@@ -1505,7 +1534,15 @@ export function AttachmentPreviewDialog(props: AttachmentPreviewDialogProps) {
                     currentKind() === "code" ||
                     currentKind() === "table" ||
                     currentKind() === "text") &&
-                  !(currentKind() === "code" && canPreviewHtml() && htmlMode() === "preview")
+                  !(
+                    currentKind() === "code" &&
+                    canPreviewHtml() &&
+                    htmlMode() === "preview" &&
+                    activeTextState() !== null &&
+                    !activeTextState()!.loading &&
+                    activeTextState()!.error === null &&
+                    !activeTextState()!.truncated
+                  )
                 }
               >
                 <If when={activeTextState()?.loading === true}>

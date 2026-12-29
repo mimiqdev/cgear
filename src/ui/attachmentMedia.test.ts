@@ -28,8 +28,10 @@ import {
   escapeHtml,
   isHtmlPreviewItem,
   parseDelimitedRows,
+  wrapSandboxedHtmlPreview,
 } from "./AttachmentPreviewDialog";
 import {
+  computeInlineMarkdownImageSize,
   extractMarkdownImages,
   resolveMarkdownImageTarget,
 } from "./markdownExtensionsLogic";
@@ -701,4 +703,32 @@ test("inferAttachmentMimeFromId and HTML preview guards handle server attachment
   expect(canEmbedSandboxedHtmlPreview("data:text/html;base64,PHNjcmlwdD4=")).toBe(false);
   expect(canEmbedSandboxedHtmlPreview("http://127.0.0.1:7319/api/attachments/../secret")).toBe(false);
   expect(canEmbedSandboxedHtmlPreview("http://127.0.0.1:7319/api/threads/t1/files/raw?path=a.html")).toBe(false);
+});
+
+test("wrapSandboxedHtmlPreview injects CSP after doctype and computeInlineMarkdownImageSize scales aspect ratios", () => {
+  const withDoctype = wrapSandboxedHtmlPreview("<!DOCTYPE html><html><body>hi</body></html>");
+  expect(withDoctype.startsWith('<!DOCTYPE html><meta http-equiv="Content-Security-Policy"')).toBe(true);
+  expect(withDoctype).toContain("default-src 'none'");
+  expect(withDoctype).toContain("script-src 'unsafe-inline'");
+  expect(withDoctype).toContain("connect-src 'none'");
+  expect(withDoctype.endsWith("<html><body>hi</body></html>")).toBe(true);
+
+  const withoutDoctype = wrapSandboxedHtmlPreview("<div>hello</div>");
+  expect(withoutDoctype.startsWith('<meta http-equiv="Content-Security-Policy"')).toBe(true);
+  expect(withoutDoctype.endsWith("<div>hello</div>")).toBe(true);
+
+  expect(computeInlineMarkdownImageSize({ width: 1024, height: 1024 })).toEqual({
+    width: 360,
+    height: 360,
+  });
+  expect(computeInlineMarkdownImageSize({ width: 1200, height: 600 })).toEqual({
+    width: 520,
+    height: 260,
+  });
+  expect(computeInlineMarkdownImageSize({ width: 200, height: 100 })).toEqual({
+    width: 200,
+    height: 100,
+  });
+  expect(computeInlineMarkdownImageSize({ width: 0, height: 0 })).toBeNull();
+  expect(computeInlineMarkdownImageSize(null)).toBeNull();
 });

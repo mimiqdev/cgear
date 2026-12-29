@@ -14,6 +14,8 @@ export const HTML_PREVIEW_ZOOM_STEP = 0.25;
 export const HTML_PREVIEW_DEFAULT_ZOOM = 1;
 export const HTML_PREVIEW_BASE_WIDTH = 680;
 export const HTML_PREVIEW_BASE_FONT_SIZE = 14;
+export const INLINE_MARKDOWN_IMAGE_MAX_WIDTH = 520;
+export const INLINE_MARKDOWN_IMAGE_MAX_HEIGHT = 360;
 
 export type CodeBlockKind = "mermaid" | "html" | "svg" | "code";
 
@@ -1175,6 +1177,27 @@ export function stepHtmlPreviewZoom(current: number, direction: -1 | 1): number 
 
 export function formatZoomPercent(zoom: number): string {
   return `${Math.round(clampHtmlPreviewZoom(zoom) * 100)}%`;
+}
+
+export function computeInlineMarkdownImageSize(
+  natural: { width: number; height: number } | null,
+  maxWidth = INLINE_MARKDOWN_IMAGE_MAX_WIDTH,
+  maxHeight = INLINE_MARKDOWN_IMAGE_MAX_HEIGHT,
+): { width: number; height: number } | null {
+  if (
+    natural === null ||
+    !Number.isFinite(natural.width) ||
+    !Number.isFinite(natural.height) ||
+    natural.width <= 0 ||
+    natural.height <= 0
+  ) {
+    return null;
+  }
+  const scale = Math.min(1, maxWidth / natural.width, maxHeight / natural.height);
+  return {
+    width: Math.max(1, Math.round(natural.width * scale)),
+    height: Math.max(1, Math.round(natural.height * scale)),
+  };
 }
 
 export function resolveHtmlPreviewLayout(zoom: number): {

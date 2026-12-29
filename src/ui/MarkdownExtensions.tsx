@@ -37,12 +37,15 @@ import { enhanceMarkdownDocument } from "./chatMarkdownLinks";
 import { UiIcon, UiIconButton } from "./icons";
 import { MermaidDiagram } from "./MermaidDiagram";
 import {
+  computeInlineMarkdownImageSize,
   formatBlockedImagePlaceholder,
   formatHtmlIsolationSummary,
   formatZoomPercent,
   HTML_PREVIEW_DEFAULT_ZOOM,
   HTML_PREVIEW_MAX_ZOOM,
   HTML_PREVIEW_MIN_ZOOM,
+  INLINE_MARKDOWN_IMAGE_MAX_HEIGHT,
+  INLINE_MARKDOWN_IMAGE_MAX_WIDTH,
   resolveCodeBlockDisplayMeta,
   resolveHtmlPreviewLayout,
   sanitizeHtmlDocument,
@@ -396,6 +399,7 @@ function InlineMarkdownImage(props: {
   }) => void;
 }) {
   const failedUrl = signal<string | null>(null);
+  const loadedSize = signal<{ url: string; width: number; height: number } | null>(null);
   const label = () => (props.image.alt ?? "").trim();
   const resolved = computed<ResolvedMarkdownImage>(() =>
     props.resolveImageUrl(props.image.src),
@@ -408,6 +412,12 @@ function InlineMarkdownImage(props: {
       res.kind === "workspace"
       ? res.url
       : null;
+  });
+  const fittedSize = computed(() => {
+    const src = currentUrl();
+    const info = loadedSize();
+    if (src === null || info === null || info.url !== src) return null;
+    return computeInlineMarkdownImageSize({ width: info.width, height: info.height });
   });
 
   return (
@@ -473,8 +483,21 @@ function InlineMarkdownImage(props: {
             <Image
               src={currentUrl() ?? ""}
               accessibilityLabel={label() || "Inline image"}
-              style={{ maxWidth: 520, maxHeight: 360 }}
+              style={
+                fittedSize() !== null
+                  ? { width: fittedSize()!.width, height: fittedSize()!.height }
+                  : {
+                      maxWidth: INLINE_MARKDOWN_IMAGE_MAX_WIDTH,
+                      maxHeight: INLINE_MARKDOWN_IMAGE_MAX_HEIGHT,
+                    }
+              }
               class="rounded-lg object-contain"
+              onLoad={({ size }) => {
+                const src = currentUrl();
+                if (src !== null && size.width > 0 && size.height > 0) {
+                  loadedSize.set({ url: src, width: size.width, height: size.height });
+                }
+              }}
               onError={() => failedUrl.set(currentUrl())}
             />
           </View>
