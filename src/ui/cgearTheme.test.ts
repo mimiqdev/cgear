@@ -2,12 +2,16 @@ import { setTheme } from "nsh";
 import { describe, expect, test } from "nsh/test";
 
 import {
+  CGEAR_CHROME,
   CGEAR_THEME,
   cgearChamferFrameStyles,
   cgearChamferStyle,
   chamferClipPath,
+  contextMeterColor,
   countThreadStatuses,
+  formatContextMeterTooltip,
   formatLcdClock,
+  formatThreadCountsTooltip,
   litSegments,
   themeForStyle,
 } from "./cgearTheme";
@@ -56,16 +60,38 @@ describe("C-Gear theme", () => {
 });
 
 describe("C-Gear readouts", () => {
-  test("thread counts skip archived threads and group stopped ones", () => {
+  test("thread counts skip archived and settled threads and break down active statuses", () => {
     const counts = countThreadStatuses([
       { status: "running", archivedAt: null },
       { status: "running", archivedAt: "2026-12-01T00:00:00Z" },
+      { status: "idle", archivedAt: null, settledOverride: "settled" },
+      { status: "running", archivedAt: null, settledOverride: "settled" },
+      { status: "idle", archivedAt: null, settledOverride: "active" },
       { status: "waiting_approval" },
       { status: "error" },
       { status: "interrupted" },
       { status: "idle" },
     ]);
-    expect(counts).toEqual({ running: 1, needs: 1, failed: 2, total: 5 });
+    expect(counts).toEqual({ running: 1, needs: 1, failed: 2, idle: 2, total: 6 });
+    expect(formatThreadCountsTooltip(counts)).toBe("1 running · 1 waiting · 2 failed · 2 idle");
+  });
+
+  test("context meter color shifts from lcd to amber at 75% and red at 90%", () => {
+    const dark = CGEAR_CHROME.dark;
+    expect(contextMeterColor(dark, null)).toBe(dark.lcd);
+    expect(contextMeterColor(dark, 0)).toBe(dark.lcd);
+    expect(contextMeterColor(dark, 74)).toBe(dark.lcd);
+    expect(contextMeterColor(dark, 75)).toBe(dark.amber);
+    expect(contextMeterColor(dark, 89)).toBe(dark.amber);
+    expect(contextMeterColor(dark, 90)).toBe(dark.red);
+    expect(contextMeterColor(dark, 100)).toBe(dark.red);
+  });
+
+  test("context meter tooltip formats exact usage or fallback states", () => {
+    expect(formatContextMeterTooltip(null, null, null)).toBe("No active context usage");
+    expect(formatContextMeterTooltip(null, 1_000_000, null)).toBe("No active context usage");
+    expect(formatContextMeterTooltip(450_000, 1_000_000, 45)).toBe("450k / 1M tokens (45%)");
+    expect(formatContextMeterTooltip(12_400, null, null)).toBe("12.4k tokens used (context window unknown)");
   });
 
   test("the meter lights one cell for any running thread and never overflows", () => {

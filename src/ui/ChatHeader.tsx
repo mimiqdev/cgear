@@ -32,7 +32,6 @@ import type {
   ProjectScript,
   ProjectScriptsSnapshot,
   WorktreeSetupSnapshot,
-  RunRecord,
   ThreadId,
   ThreadIssueLink,
   ThreadGoal,
@@ -54,6 +53,7 @@ import {
 import { type IconName, UiIcon, UiIconButton } from "./icons";
 import { describeError, dispatchChecked } from "./logic";
 import { CompactSelect, UiButton, UiErrorBanner, UiField, UiToggle, UiTooltip } from "./primitives";
+import { formatTokenCount, resolveLatestRunUsage } from "./tokenUsageFormat";
 import type { TopicViewMode } from "../runtime/navigationHistory";
 import { isTopicLeadScratchThread, resolveTopicEnforcementBadge } from "./topicUiLogic";
 import {
@@ -123,16 +123,6 @@ function goalStatusLabel(status: ThreadGoalStatus): string {
 
 function formatGoalMeta(goal: ThreadGoal): string {
   return `${goalStatusLabel(goal.status)} · iter ${goal.iterations}`;
-}
-
-function formatTokenCount(count: number): string {
-  if (count >= 1_000_000) {
-    return `${(count / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
-  }
-  if (count >= 1_000) {
-    return `${(count / 1_000).toFixed(1).replace(/\.0$/, "")}k`;
-  }
-  return `${Math.max(0, Math.round(count))}`;
 }
 
 function formatAdoptHandoffError(error: unknown): string {
@@ -322,15 +312,9 @@ export function ChatHeader(props: ChatHeaderProps) {
     return threads().find((thread) => thread.id === id) ?? null;
   });
   const goal = computed(() => activeThread()?.goal ?? null);
-  const latestUsage = computed<TokenUsage | null>(() => {
-    const runs = detail()?.runs ?? [];
-    let latest: RunRecord | null = null;
-    for (const run of runs) {
-      if (run.usage === undefined) continue;
-      if (latest === null || run.ordinal >= latest.ordinal) latest = run;
-    }
-    return latest?.usage ?? null;
-  });
+  const latestUsage = computed<TokenUsage | null>(() =>
+    resolveLatestRunUsage(detail()?.runs ?? []),
+  );
   const isPinned = computed(() => (activeThread()?.pinnedAt ?? null) !== null);
   const isArchived = computed(() => {
     const thread = activeThread();
