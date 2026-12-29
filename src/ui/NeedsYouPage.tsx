@@ -3,6 +3,7 @@ import { Alert, AlertDescription, Badge, Button } from "nsh-shadcn";
 
 import type { EnvironmentId, TopicId } from "../contracts";
 import type { ClientRegistry } from "../runtime/registry";
+import { CGearHexField } from "./CGearHexField";
 import { UiIcon } from "./icons";
 import {
   dispatchResummarize,
@@ -150,6 +151,9 @@ export function NeedsYouPage(props: NeedsYouPageProps) {
 
       <Scroll class="flex-1 min-h-0" contentStyle={{ padding: 16 }}>
         <View class="mx-auto w-full max-w-[780px] flex-col gap-2">
+          <If when={visibleItems().length === 0 && props.registry.themeStyle() === "cgear"}>
+            <CGearHexField registry={props.registry} quiet />
+          </If>
           <If when={visibleItems().length === 0}>
             <View
               testID="needs-you-empty"

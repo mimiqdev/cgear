@@ -49,6 +49,8 @@ import { ChatComposer, type CitationInsertRequest, type ComposerVimHandle } from
 import { ChatHeader, type ChatHeaderProjectScriptActions } from "./ChatHeader";
 import { ThreadDetailsInlineCard } from "./ThreadDetailsPanel";
 import { createThreadDetailsVisibility } from "./threadDetailsVisibility";
+import { CGearFrame } from "./CGearChrome";
+import { CGearHexField } from "./CGearHexField";
 import { CommandPalette } from "./CommandPalette";
 import { HandoffDialog } from "./HandoffDialog";
 import { connectionMeta, describeError, dispatchChecked, resolvePiModelSelection } from "./logic";
@@ -259,11 +261,15 @@ export function Workspace(props: WorkspaceProps) {
     if (!isAvailable || hostWindow === null) return ZERO_TITLE_BAR;
     return hostWindow.titleBar();
   });
+  // The C-Gear top row takes the title bar's place, so the panes below it need no insets.
+  const paneTitleBar = computed(() =>
+    registry.themeStyle() === "cgear" ? ZERO_TITLE_BAR : rawTitleBar(),
+  );
   const titleBarInsets = computed(() =>
-    computeTitleBarInsets(rawTitleBar(), !layout().inlineSidebarVisible),
+    computeTitleBarInsets(paneTitleBar(), !layout().inlineSidebarVisible),
   );
   const expandedSidebarLeftInset = computed(() =>
-    computeTitleBarInsets(rawTitleBar(), false).sidebarLeftInset,
+    computeTitleBarInsets(paneTitleBar(), false).sidebarLeftInset,
   );
   const inspectorOpen = computed(() => layout().inspectorVisible);
 
@@ -1655,6 +1661,14 @@ export function Workspace(props: WorkspaceProps) {
   );
 
   return (
+    <CGearFrame
+      registry={registry}
+      titleBar={rawTitleBar()}
+      onOpenNeedsYou={() => registry.navigate({ page: "needs-you", needsYouTopic: null })}
+      onOpenSettings={() => openGeneralSettings()}
+      onOpenCommandPalette={openCommandPaletteDialog}
+      onOpenServers={openPairingDialog}
+    >
     <View
       class="relative flex-1 flex-col bg-background text-foreground"
       testID="workspace-root"
@@ -2415,6 +2429,7 @@ export function Workspace(props: WorkspaceProps) {
       </If>
       <VimModeOverlay vimMode={activeVimMode} />
     </View>
+    </CGearFrame>
   );
 }
 
@@ -2439,6 +2454,12 @@ function WorkspaceEmpty(props: WorkspaceEmptyProps) {
 
   return (
     <View class="flex-1 min-h-0 items-center justify-center bg-background p-8">
+      <If when={props.registry.themeStyle() === "cgear"}>
+        <CGearHexField
+          registry={props.registry}
+          onOpenNeedsYou={() => props.registry.navigate({ page: "needs-you", needsYouTopic: null })}
+        />
+      </If>
       <Empty class="w-full max-w-sm border-0">
         <If when={environments().length === 0}>
           <EmptyHeader>

@@ -30,6 +30,7 @@ export type SettingsFieldScope =
 export type SettingsTargetId =
   | "notifications"
   | "theme"
+  | "theme-style"
   | "local-server"
   | "desktop-updates"
   | "default-runtime-mode"
@@ -117,6 +118,15 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     targetId: "theme",
     scope: "device",
     terms: ["appearance", "color scheme", "dark", "light", "system", "auto", "mode"],
+  },
+  {
+    id: "theme-style",
+    title: "Style",
+    description: "Clean or the C-Gear handheld look, stored on this device",
+    section: "general",
+    targetId: "theme-style",
+    scope: "device",
+    terms: ["appearance", "c-gear", "cgear", "pokemon", "hexagon", "clean", "decoration", "frame"],
   },
   {
     id: "desktop-updates",

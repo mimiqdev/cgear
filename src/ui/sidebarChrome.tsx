@@ -1,6 +1,8 @@
 import type { Accessor, JSX } from "nsh";
 import { cleanup, computed, createMotion, effect, reduceMotion, Text, View } from "nsh";
 
+import type { ThemeStyle } from "../runtime";
+import { statusMarkStyle } from "./cgearTheme";
 import { ICON_MOTION_SPECS, resolveChevronRotateDeg } from "./iconMotion";
 import { UiIcon } from "./icons";
 import { UiTooltip } from "./primitives";
@@ -66,6 +68,8 @@ export function SidebarSectionHeader(props: SidebarSectionHeaderProps) {
 
 export interface TopicStatusIndicatorProps {
   meta: Accessor<TopicLeadMeta>;
+  /** Draws the dot as a hexagon under the C-Gear theme. */
+  themeStyle?: ThemeStyle;
 }
 
 /**
@@ -105,7 +109,7 @@ export function TopicStatusIndicator(props: TopicStatusIndicatorProps) {
           <View
             importantForAccessibility="no"
             class={`size-1.5 shrink-0 rounded-full ${status().dotClass}`}
-            style={dotMotion.style}
+            style={[dotMotion.style, statusMarkStyle(props.themeStyle ?? "clean", 8)]}
           />
           <Text class={`shrink-0 text-[11px] font-medium ${status().textClass}`}>
             {status().label}

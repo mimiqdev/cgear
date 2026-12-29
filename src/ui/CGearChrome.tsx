@@ -1,0 +1,372 @@
+import type { JSX } from "nsh";
+import { cleanup, colorScheme, computed, effect, Image, signal, Text, View } from "nsh";
+import type { TitleBarArea } from "nsh/desktop";
+
+import type { ClientRegistry } from "../runtime";
+import {
+  CGEAR_CHROME,
+  countThreadStatuses,
+  formatLcdClock,
+  hexagonPoints,
+  litSegments,
+  type CGearChromePalette,
+} from "./cgearTheme";
+import { CGearMark, UiIcon, type IconName } from "./icons";
+
+const FRAME_INSET = 30;
+const ROW_MIN_HEIGHT = 36;
+const METER_SEGMENTS = 12;
+const LCD_FONT = "ui-monospace, \"SF Mono\", \"JetBrains Mono\", Menlo, monospace";
+
+export interface CGearFrameProps {
+  registry: ClientRegistry;
+  /** The window's title bar: the top row takes its place and keeps clear of the window controls. */
+  titleBar: TitleBarArea;
+  onOpenNeedsYou: () => void;
+  onOpenSettings: () => void;
+  onOpenCommandPalette: () => void;
+  onOpenServers: () => void;
+  children: JSX.Element;
+}
+
+/**
+ * The C-Gear theme's window chrome: a chamfered two-tone frame, an LCD top row and a
+ * bottom row of readouts and hexagon buttons. With the Clean theme it draws nothing
+ * around `children`; the tree stays the same so switching themes never remounts the workspace.
+ */
+export function CGearFrame(props: CGearFrameProps) {
+  const active = computed(() => props.registry.themeStyle() === "cgear");
+  const palette = computed(() => CGEAR_CHROME[colorScheme()]);
+
+  return (
+    <View
+      testID="cgear-frame"
+      class="relative flex-1 flex-col"
+      style={{
+        backgroundColor: active() ? palette().bezel : "transparent",
+        padding: active() ? 6 : 0,
+        paddingTop: 0,
+      }}
+    >
+      <View
+        class="flex-1 flex-col"
+        style={{
+          padding: active() ? 2 : 0,
+          paddingTop: 0,
+          backgroundImage: active()
+            ? `linear-gradient(160deg, ${palette().edgeLight}, ${palette().edgeBlue} 40%, ${palette().edgeLight} 75%, ${palette().edgeBlue})`
+            : undefined,
+          clipPath: active() ? bottomChamfer(FRAME_INSET) : "none",
+        }}
+      >
+        <View
+          class="flex-1 flex-col bg-background"
+          style={{ clipPath: active() ? bottomChamfer(FRAME_INSET - 1) : "none" }}
+        >
+          <If when={active()}>
+            <CGearTopRow
+              registry={props.registry}
+              palette={palette()}
+              titleBar={props.titleBar}
+              onOpenNeedsYou={props.onOpenNeedsYou}
+            />
+          </If>
+          <View class="flex-1 min-h-0 flex-col">{props.children}</View>
+          <If when={active()}>
+            <CGearBottomRow
+              registry={props.registry}
+              palette={palette()}
+              onOpenSettings={props.onOpenSettings}
+              onOpenCommandPalette={props.onOpenCommandPalette}
+              onOpenServers={props.onOpenServers}
+            />
+          </If>
+        </View>
+      </View>
+    </View>
+  );
+}
+
+/** The top edge stays square: it sits under the window controls, which a cut corner would crowd. */
+function bottomChamfer(inset: number): string {
+  const c = `${inset}px`;
+  const far = `calc(100% - ${inset}px)`;
+  return `polygon(0 0, 100% 0, 100% ${far}, ${far} 100%, ${c} 100%, 0 ${far})`;
+}
+
+function useThreadCounts(registry: ClientRegistry) {
+  return computed(() =>
+    countThreadStatuses(
+      registry.allEnvironmentEntries().flatMap((entry) => entry.store.threads()),
+    ),
+  );
+}
+
+function CGearTopRow(props: {
+  registry: ClientRegistry;
+  palette: CGearChromePalette;
+  titleBar: TitleBarArea;
+  onOpenNeedsYou: () => void;
+}) {
+  const now = signal(new Date());
+  effect(() => {
+    const timer = setInterval(() => now.set(new Date()), 15_000);
+    cleanup(() => clearInterval(timer));
+  });
+  const clock = computed(() => formatLcdClock(now()));
+  const needsYou = computed(() => props.registry.getAllPendingAttention().length);
+  const servers = computed(() => {
+    const entries = props.registry.allEnvironmentEntries();
+    const connected = entries.filter((entry) => entry.store.connectionState() === "connected").length;
+    return { connected, total: entries.length };
+  });
+  const activeConnection = computed(
+    () => props.registry.activeStore()?.connectionState() ?? "disconnected",
+  );
+  const activeName = computed(() => {
+    const id = props.registry.activeEnvironmentId();
+    const env = props.registry.environments().find((item) => item.environmentId === id);
+    return env?.displayName ?? "No server";
+  });
+  const signalBars = computed(() =>
+    activeConnection() === "connected" ? 4 : activeConnection() === "connecting" ? 2 : 0,
+  );
+  const p = () => props.palette;
+  const height = () => Math.max(ROW_MIN_HEIGHT, props.titleBar.height);
+
+  return (
+    <View
+      testID="cgear-top-row"
+      desktop={{ windowDrag: true }}
+      class="shrink-0 flex-row items-center gap-3"
+      style={{
+        height: height(),
+        paddingLeft: props.titleBar.left + 18,
+        paddingRight: props.titleBar.right + 18,
+        backgroundColor: p().chrome,
+        borderBottomWidth: 1,
+        borderBottomColor: p().chromeLine,
+      }}
+    >
+      <View class="flex-row items-end gap-0.5" accessible role="text" accessibilityLabel={`Time ${clock().time} ${clock().meridiem}`}>
+        <Text style={lcdText(p(), 15)}>{clock().time}</Text>
+        <Text style={{ ...lcdText(p(), 10), marginBottom: 1 }}>{clock().meridiem}</Text>
+      </View>
+      <If when={needsYou() > 0}>
+        <View
+          role="button"
+          focusable
+          testID="cgear-needs-you"
+          accessibilityLabel={`${needsYou()} need you. Open Needs You`}
+          onPress={props.onOpenNeedsYou}
+          class="flex-row items-center gap-1.5 rounded px-1.5 py-0.5"
+        >
+          <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: p().red, boxShadow: `0 0 6px ${p().red}` }} />
+          <Text style={capText(p().red)}>{`${needsYou()} NEED YOU`}</Text>
+        </View>
+      </If>
+      <View class="flex-1" />
+      <View class="flex-row items-center gap-2" accessible role="text" accessibilityLabel="C-Gear">
+        <CGearMark class="size-4 shrink-0" dark />
+        <Text style={{ color: p().chromeForeground, fontSize: 12, fontWeight: "800", letterSpacing: 3.6 }}>C-GEAR</Text>
+      </View>
+      <View class="flex-1" />
+      <View
+        class="flex-row items-center gap-2"
+        accessible
+        role="text"
+        accessibilityLabel={`${servers().connected} of ${servers().total} servers connected`}
+      >
+        <Text style={capText(p().chromeMuted)}>SERVERS</Text>
+        <View
+          class="flex-row gap-0.5 rounded-sm p-0.5"
+          style={{ borderWidth: 1.5, borderColor: p().lcd, boxShadow: `0 0 6px ${withAlpha(p().lcd, 0.4)}` }}
+        >
+          {[0, 1, 2, 3].map((index) => (
+            <View
+              style={{
+                width: 6,
+                height: 9,
+                borderRadius: 1,
+                backgroundColor: index < Math.min(4, servers().connected) ? p().lcd : "transparent",
+                borderWidth: index < Math.min(4, servers().connected) ? 0 : 1,
+                borderColor: withAlpha(p().lcd, 0.35),
+              }}
+            />
+          ))}
+        </View>
+      </View>
+      <View
+        class="flex-row items-center gap-2"
+        accessible
+        role="text"
+        accessibilityLabel={`${activeName()} ${activeConnection()}`}
+      >
+        <Text class="truncate" style={{ ...capText(p().chromeMuted), maxWidth: 140 }}>{activeName().toUpperCase()}</Text>
+        <View class="flex-row items-end gap-0.5" style={{ height: 14 }}>
+          {[4, 7, 10, 14].map((barHeight, index) => (
+            <View
+              style={{
+                width: 3,
+                height: barHeight,
+                borderRadius: 1,
+                backgroundColor: index < signalBars() ? p().chromeForeground : withAlpha(p().chromeForeground, 0.22),
+              }}
+            />
+          ))}
+        </View>
+      </View>
+    </View>
+  );
+}
+
+function CGearBottomRow(props: {
+  registry: ClientRegistry;
+  palette: CGearChromePalette;
+  onOpenSettings: () => void;
+  onOpenCommandPalette: () => void;
+  onOpenServers: () => void;
+}) {
+  const counts = useThreadCounts(props.registry);
+  const lit = computed(() => litSegments(counts().running, counts().total, METER_SEGMENTS));
+  const p = () => props.palette;
+  const pieGradient = computed(() => {
+    const { running, needs, failed, total } = counts();
+    if (total === 0) return `conic-gradient(${withAlpha(p().lcd, 0.25)} 0 100%)`;
+    const a = (running / total) * 100;
+    const b = a + (needs / total) * 100;
+    const c = b + (failed / total) * 100;
+    return `conic-gradient(${p().blue} 0 ${a}%, ${p().red} ${a}% ${b}%, ${p().amber} ${b}% ${c}%, ${p().lcd} ${c}% 100%)`;
+  });
+
+  return (
+    <View
+      testID="cgear-bottom-row"
+      class="shrink-0 flex-row items-center gap-3"
+      style={{
+        height: 42,
+        paddingLeft: FRAME_INSET + 14,
+        paddingRight: FRAME_INSET + 14,
+        backgroundColor: p().chrome,
+        borderTopWidth: 1,
+        borderTopColor: p().chromeLine,
+      }}
+    >
+      <View
+        accessible
+        role="text"
+        accessibilityLabel={`${counts().total} threads: ${counts().running} running, ${counts().needs} waiting for approval, ${counts().failed} stopped`}
+        class="flex-row items-center gap-2"
+      >
+        <View
+          style={{
+            width: 20,
+            height: 20,
+            borderRadius: 10,
+            backgroundImage: pieGradient(),
+            borderWidth: 1.5,
+            borderColor: p().chromeLine,
+          }}
+        />
+        <Text style={capText(p().chromeMuted)}>{`THREADS ${counts().total}`}</Text>
+      </View>
+      <Text style={{ ...capText(p().chromeMuted), marginLeft: 10 }}>{`RUNNING ${counts().running}/${counts().total}`}</Text>
+      <View
+        class="flex-row items-center gap-1 px-3"
+        style={{ height: 18, minWidth: 220 }}
+        accessible
+        role="progressbar"
+        accessibilityLabel={`${counts().running} of ${counts().total} threads running`}
+      >
+        <Image
+          src={meterFrameSvg(p().lcd)}
+          class="absolute inset-0"
+          style={{ filter: `drop-shadow(0 0 3px ${withAlpha(p().lcd, 0.6)})` }}
+        />
+        {Array.from({ length: METER_SEGMENTS }, (_, index) => (
+          <View
+            style={{
+              width: 13,
+              height: 8,
+              borderRadius: 1,
+              transform: [{ skewX: "-20deg" }],
+              backgroundColor: index < lit() ? p().lcd : withAlpha(p().lcd, 0.2),
+            }}
+          />
+        ))}
+      </View>
+      <View class="flex-1" />
+      <CGearHexButton palette={p()} icon="settings" label="Settings" testID="cgear-open-settings" onPress={props.onOpenSettings} />
+      <CGearHexButton palette={p()} icon="command" label="Command palette" testID="cgear-open-commands" onPress={props.onOpenCommandPalette} />
+      <CGearHexButton palette={p()} icon="server" label="Servers" testID="cgear-open-servers" onPress={props.onOpenServers} />
+    </View>
+  );
+}
+
+function CGearHexButton(props: {
+  palette: CGearChromePalette;
+  icon: IconName;
+  label: string;
+  testID: string;
+  onPress: () => void;
+}) {
+  return (
+    <View
+      role="button"
+      focusable
+      testID={props.testID}
+      accessibilityLabel={props.label}
+      onPress={props.onPress}
+      class="items-center justify-center opacity-90 hover:opacity-100 active:opacity-70"
+      style={{ width: 32, height: 30 }}
+    >
+      <Image
+        src={hexOutlineSvg(props.palette.lcd)}
+        class="absolute inset-0"
+        style={{ filter: `drop-shadow(0 0 3px ${withAlpha(props.palette.lcd, 0.6)})` }}
+      />
+      <UiIcon name={props.icon} class="size-3.5 shrink-0 tint-emerald-400" />
+    </View>
+  );
+}
+
+function lcdText(p: CGearChromePalette, size: number) {
+  return {
+    color: p.lcd,
+    fontFamily: LCD_FONT,
+    fontSize: size,
+    fontWeight: "700" as const,
+    letterSpacing: 0.6,
+    textShadow: `0 0 6px ${withAlpha(p.lcd, 0.6)}`,
+  };
+}
+
+function capText(color: string) {
+  return { color, fontFamily: LCD_FONT, fontSize: 10, fontWeight: "700" as const, letterSpacing: 0.8 };
+}
+
+function svgUri(svg: string): string {
+  return `data:image/svg+xml,${encodeURIComponent(svg)}`;
+}
+
+function hexOutlineSvg(color: string): string {
+  return svgUri(
+    `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 30'><polygon points='${hexagonPoints(16, 15, 13.5)}' fill='none' stroke='${color}' stroke-width='1.8'/></svg>`,
+  );
+}
+
+function meterFrameSvg(color: string): string {
+  return svgUri(
+    `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 220 18' preserveAspectRatio='none'><polygon points='8,1 212,1 219,9 212,17 8,17 1,9' fill='none' stroke='${color}' stroke-width='1.5' vector-effect='non-scaling-stroke'/></svg>`,
+  );
+}
+
+/** `#rrggbb` with an alpha in 0..1, as `rgb()` so NSH reads it in every appearance. */
+export function withAlpha(hex: string, alpha: number): string {
+  if (!hex.startsWith("#") || hex.length !== 7) return hex;
+  const r = Number.parseInt(hex.slice(1, 3), 16);
+  const g = Number.parseInt(hex.slice(3, 5), 16);
+  const b = Number.parseInt(hex.slice(5, 7), 16);
+  return `rgb(${r} ${g} ${b} / ${Math.round(alpha * 100)}%)`;
+}
+
