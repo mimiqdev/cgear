@@ -745,6 +745,7 @@ async fn notify_delegated_question_wakes_parent_with_request_details() {
             options: Vec::new(),
             allow_custom_answer: Some(true),
             multi_select: false,
+            is_secret: None,
         }],
         created_at: IsoDateTime::now(),
     });

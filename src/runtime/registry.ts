@@ -89,6 +89,8 @@ import type {
   RunId,
   RuntimeMode,
   DeleteSavedSecretResponse,
+  EphemeralSecretFileRequest,
+  EphemeralSecretFileResponse,
   SaveSecretRequest,
   SavedSecretSummary,
   SavedSecretsListResponse,
@@ -260,6 +262,7 @@ import {
   saveSecret as saveSecretHttp,
   deleteSavedSecret as deleteSavedSecretHttp,
   respondSecretRequest as respondSecretRequestHttp,
+  storeEphemeralSecretFile as storeEphemeralSecretFileHttp,
   reviewThreadPullRequest as reviewThreadPullRequestHttp,
   mergeThreadPullRequest as mergeThreadPullRequestHttp,
   fetchProjectBranches,
@@ -2544,6 +2547,18 @@ export class ClientRegistry {
       buildHttpBaseUrl(targetOf(connection.saved)),
       connection.saved.token,
       id,
+    );
+  }
+
+  async storeEphemeralSecretFile(
+    environmentId: EnvironmentId,
+    request: EphemeralSecretFileRequest,
+  ): Promise<EphemeralSecretFileResponse> {
+    const connection = this.requireConnection(environmentId);
+    return storeEphemeralSecretFileHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      request,
     );
   }
 

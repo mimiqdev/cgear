@@ -665,3 +665,418 @@ async fn rejects_unsafe_url_and_external_secret_record_rpc() {
     .await;
     assert_eq!(rpc_status, 403);
 }
+
+#[tokio::test]
+async fn multi_field_file_delivery_omits_optional_empty_and_cleans_up() {
+    let h = setup_harness().await;
+    let password_secret = "cgear-multi-password-998877";
+
+    let addr = h.addr;
+    let mcp_token = h.mcp_token.clone();
+    let mcp_task = tokio::spawn(async move {
+        mcp_tool_call(
+            addr,
+            &mcp_token,
+            "tool_call",
+            json!({
+                "name": "request_secret",
+                "arguments": {
+                    "label": "Service Login",
+                    "reason": "Authenticate to staging service",
+                    "delivery": "file",
+                    "ttlSeconds": 1,
+                    "fields": [
+                        { "name": "username", "label": "Username", "secret": false },
+                        { "name": "password", "label": "Password", "secret": true },
+                        { "name": "otp", "label": "OTP", "secret": true, "optional": true }
+                    ]
+                }
+            }),
+        )
+        .await
+    });
+
+    let (request_id, status) = wait_for_secret_item(&h.state, &h.thread_id).await;
+    assert_eq!(status, SecretRequestStatus::Pending);
+
+    // Reject unknown field names.
+    let (bad_field_status, _) = http_post_json(
+        h.addr,
+        &format!("/api/threads/{}/secret-requests/{request_id}/respond", h.thread_id),
+        &h.operate_token,
+        &json!({
+            "action": "submit",
+            "values": { "username": "alice", "password": password_secret, "extra": "nope" }
+        }),
+    )
+    .await;
+    assert_eq!(bad_field_status, 400);
+
+    // Reject missing required field.
+    let (missing_status, _) = http_post_json(
+        h.addr,
+        &format!("/api/threads/{}/secret-requests/{request_id}/respond", h.thread_id),
+        &h.operate_token,
+        &json!({
+            "action": "submit",
+            "values": { "username": "alice", "password": "   " }
+        }),
+    )
+    .await;
+    assert_eq!(missing_status, 400);
+
+    // Submit valid values with optional `otp` left blank (must be omitted from returned files map).
+    let (ok_status, ok_body) = http_post_json(
+        h.addr,
+        &format!("/api/threads/{}/secret-requests/{request_id}/respond", h.thread_id),
+        &h.operate_token,
+        &json!({
+            "action": "submit",
+            "values": { "username": "alice", "password": password_secret, "otp": "" }
+        }),
+    )
+    .await;
+    assert_eq!(ok_status, 200, "{ok_body}");
+    assert!(!ok_body.contains(password_secret));
+
+    let mcp_result = mcp_task.await.expect("mcp task join");
+    let mcp_text = serde_json::to_string(&mcp_result).expect("serialize");
+    assert_eq!(mcp_result["isError"], false, "{mcp_text}");
+    assert!(!mcp_text.contains(password_secret));
+
+    let files = mcp_result["structuredContent"]["files"]
+        .as_object()
+        .expect("files map");
+    assert!(files.contains_key("username"));
+    assert!(files.contains_key("password"));
+    assert!(!files.contains_key("otp"), "empty optional field must be omitted");
+
+    let user_path = PathBuf::from(files["username"].as_str().expect("username path"));
+    let pass_path = PathBuf::from(files["password"].as_str().expect("password path"));
+    assert_eq!(std::fs::read_to_string(&user_path).expect("read user"), "alice");
+    assert_eq!(
+        std::fs::read_to_string(&pass_path).expect("read pass"),
+        password_secret
+    );
+    assert_eq!(count_secret_occurrences_in_sqlite(&h.state, password_secret), 0);
+
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    assert!(!user_path.exists());
+    assert!(!pass_path.exists());
+}
+
+#[tokio::test]
+async fn fields_validation_rejects_non_file_delivery_and_too_many_fields() {
+    let h = setup_harness().await;
+    let inline_fields = mcp_tool_call(
+        h.addr,
+        &h.mcp_token,
+        "tool_call",
+        json!({
+            "name": "request_secret",
+            "arguments": {
+                "label": "Bad",
+                "reason": "Inline with fields",
+                "delivery": "inline",
+                "fields": [{ "name": "a" }]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(inline_fields["isError"], true);
+
+    let too_many: Vec<Value> = (0..9).map(|i| json!({ "name": format!("f{i}") })).collect();
+    let overflow = mcp_tool_call(
+        h.addr,
+        &h.mcp_token,
+        "tool_call",
+        json!({
+            "name": "request_secret",
+            "arguments": {
+                "label": "Too many",
+                "reason": "More than 8 fields",
+                "delivery": "file",
+                "fields": too_many
+            }
+        }),
+    )
+    .await;
+    assert_eq!(overflow["isError"], true);
+}
+
+#[tokio::test]
+async fn client_request_id_idempotency_reuses_card_and_result() {
+    let h = setup_harness().await;
+    let secret = "cgear-idempotent-secret-112233";
+
+    let addr = h.addr;
+    let token1 = h.mcp_token.clone();
+    let first = tokio::spawn(async move {
+        mcp_tool_call(
+            addr,
+            &token1,
+            "tool_call",
+            json!({
+                "name": "request_secret",
+                "arguments": {
+                    "label": "DEPLOY_TOKEN",
+                    "reason": "Deploy staging",
+                    "delivery": "file",
+                    "clientRequestId": "cid-deploy-1",
+                    "ttlSeconds": 30
+                }
+            }),
+        )
+        .await
+    });
+
+    let (request_id, status) = wait_for_secret_item(&h.state, &h.thread_id).await;
+    assert_eq!(status, SecretRequestStatus::Pending);
+
+    // Concurrent retry with the same clientRequestId must wait on the same request.
+    let token2 = h.mcp_token.clone();
+    let second = tokio::spawn(async move {
+        mcp_tool_call(
+            addr,
+            &token2,
+            "tool_call",
+            json!({
+                "name": "request_secret",
+                "arguments": {
+                    "label": "DEPLOY_TOKEN",
+                    "reason": "Deploy staging",
+                    "delivery": "file",
+                    "clientRequestId": "cid-deploy-1",
+                    "ttlSeconds": 30
+                }
+            }),
+        )
+        .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let (ok_status, _) = http_post_json(
+        h.addr,
+        &format!("/api/threads/{}/secret-requests/{request_id}/respond", h.thread_id),
+        &h.operate_token,
+        &json!({ "action": "submit", "value": secret }),
+    )
+    .await;
+    assert_eq!(ok_status, 200);
+
+    let r1 = first.await.expect("first join");
+    let r2 = second.await.expect("second join");
+    assert_eq!(r1["structuredContent"]["requestId"], request_id);
+    assert_eq!(r2["structuredContent"]["requestId"], request_id);
+    assert_eq!(r1["structuredContent"]["filePath"], r2["structuredContent"]["filePath"]);
+    assert_eq!(r2["structuredContent"]["reused"], true);
+
+    // Post-completion replay also reuses result without creating another card.
+    let r3 = mcp_tool_call(
+        h.addr,
+        &h.mcp_token,
+        "tool_call",
+        json!({
+            "name": "request_secret",
+            "arguments": {
+                "label": "DEPLOY_TOKEN",
+                "reason": "Deploy staging",
+                "delivery": "file",
+                "clientRequestId": "cid-deploy-1",
+                "ttlSeconds": 30
+            }
+        }),
+    )
+    .await;
+    assert_eq!(r3["structuredContent"]["requestId"], request_id);
+    assert_eq!(r3["structuredContent"]["reused"], true);
+
+    let secret_item_count = {
+        let db = h.state.orchestrator.db().lock().expect("db lock");
+        ProjectionStore::list_turn_items(db.connection(), &h.thread_id)
+            .expect("list items")
+            .into_iter()
+            .filter(|item| matches!(item, TurnItem::SecretRequest { .. }))
+            .count()
+    };
+    assert_eq!(secret_item_count, 1, "idempotent retries must not duplicate cards");
+}
+
+#[tokio::test]
+async fn secret_ref_delivery_is_opaque_single_use_and_expiring() {
+    let h = setup_harness().await;
+    let secret = "cgear-opaque-ref-secret-556677";
+
+    let addr = h.addr;
+    let mcp_token = h.mcp_token.clone();
+    let mcp_task = tokio::spawn(async move {
+        mcp_tool_call(
+            addr,
+            &mcp_token,
+            "tool_call",
+            json!({
+                "name": "request_secret",
+                "arguments": {
+                    "label": "SIGNING_KEY",
+                    "reason": "Sign one request",
+                    "delivery": "secret_ref",
+                    "ttlSeconds": 30
+                }
+            }),
+        )
+        .await
+    });
+
+    let (request_id, _) = wait_for_secret_item(&h.state, &h.thread_id).await;
+    let (ok_status, ok_body) = http_post_json(
+        h.addr,
+        &format!("/api/threads/{}/secret-requests/{request_id}/respond", h.thread_id),
+        &h.operate_token,
+        &json!({ "action": "submit", "value": secret }),
+    )
+    .await;
+    assert_eq!(ok_status, 200);
+    assert!(!ok_body.contains(secret));
+
+    let mcp_result = mcp_task.await.expect("mcp join");
+    let mcp_text = serde_json::to_string(&mcp_result).expect("serialize");
+    assert_eq!(mcp_result["isError"], false, "{mcp_text}");
+    assert!(!mcp_text.contains(secret));
+    assert!(mcp_result["structuredContent"].get("filePath").is_none());
+    let sref = mcp_result["structuredContent"]["secretRef"]
+        .as_str()
+        .expect("secretRef string")
+        .to_owned();
+    assert!(sref.starts_with("sref_"));
+    assert_eq!(count_secret_occurrences_in_sqlite(&h.state, secret), 0);
+
+    // First consumption succeeds; second fails atomically.
+    let consumed = h.state.secret_requests.consume_secret_ref(&sref).expect("first consume");
+    assert_eq!(consumed.as_str(), secret);
+    assert!(matches!(
+        h.state.secret_requests.consume_secret_ref(&sref),
+        Err(cgear_server::secret_requests::SecretRefError::NotFound)
+    ));
+
+    // Expired secretRef is rejected.
+    let (exp_ref, _) = h
+        .state
+        .secret_requests
+        .store_secret_ref(zeroize::Zeroizing::new("expiring".to_owned()), 1);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(h.state.secret_requests.consume_secret_ref(&exp_ref).is_err());
+}
+
+#[tokio::test]
+async fn ephemeral_file_endpoint_writes_owner_only_file_and_checks_scope() {
+    let h = setup_harness().await;
+    let secret = "cgear-pasted-ephemeral-secret-778899";
+
+    let (ro_status, _) = http_post_json(
+        h.addr,
+        "/api/secrets/ephemeral-file",
+        &h.readonly_token,
+        &json!({ "value": secret }),
+    )
+    .await;
+    assert_eq!(ro_status, 403);
+
+    let (bad_ttl_status, _) = http_post_json(
+        h.addr,
+        "/api/secrets/ephemeral-file",
+        &h.operate_token,
+        &json!({ "value": secret, "ttlSeconds": 0 }),
+    )
+    .await;
+    assert_eq!(bad_ttl_status, 400);
+
+    let (ok_status, ok_body) = http_post_json(
+        h.addr,
+        "/api/secrets/ephemeral-file",
+        &h.operate_token,
+        &json!({ "value": secret, "ttlSeconds": 1 }),
+    )
+    .await;
+    assert_eq!(ok_status, 200, "{ok_body}");
+    assert!(!ok_body.contains(secret));
+    let parsed: Value = serde_json::from_str(&ok_body).expect("parse response");
+    let path = PathBuf::from(parsed["filePath"].as_str().expect("filePath"));
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), secret);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    assert_eq!(count_secret_occurrences_in_sqlite(&h.state, secret), 0);
+
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn ephemeral_askpass_and_secret_command_runner_redact_and_cleanup() {
+    let h = setup_harness().await;
+    let secret = "cgear-askpass-secret-334455";
+
+    // 1. SudoAskpass via secretRef: helper reads secret, stdout echo is redacted, files deleted.
+    let (sref, _) = h
+        .state
+        .secret_requests
+        .store_secret_ref(zeroize::Zeroizing::new(secret.to_owned()), 30);
+    let mut cmd = tokio::process::Command::new("/bin/sh");
+    cmd.args(["-c", "pw=$(\"$SUDO_ASKPASS\"); printf 'got=%s' \"$pw\""]);
+    let out = cgear_server::run_command_with_secret(
+        &h.state.secret_requests,
+        cgear_server::SecretSource::SecretRef(sref.clone()),
+        cgear_server::SecretInjectionMode::SudoAskpass,
+        cmd,
+    )
+    .await
+    .expect("run askpass command");
+    assert_eq!(out.exit_code, Some(0));
+    assert_eq!(out.stdout, "got=[REDACTED]");
+    assert!(!out.stdout.contains(secret));
+    assert!(h.state.secret_requests.consume_secret_ref(&sref).is_err());
+    assert!(h.state.secret_requests.active_file_paths().is_empty());
+
+    // 2. Stdin injection consuming an ephemeral file removes the file immediately.
+    let (file_path, _) = h
+        .state
+        .secret_requests
+        .write_ephemeral_file(secret, 30)
+        .expect("write file");
+    let mut stdin_cmd = tokio::process::Command::new("/bin/sh");
+    stdin_cmd.args(["-c", "IFS= read -r line; [ \"$line\" = 'cgear-askpass-secret-334455' ] && echo ok"]);
+    let stdin_out = cgear_server::run_command_with_secret(
+        &h.state.secret_requests,
+        cgear_server::SecretSource::File {
+            path: file_path.clone(),
+            consume_file: true,
+        },
+        cgear_server::SecretInjectionMode::Stdin {
+            append_newline: true,
+        },
+        stdin_cmd,
+    )
+    .await
+    .expect("run stdin command");
+    assert_eq!(stdin_out.exit_code, Some(0));
+    assert_eq!(stdin_out.stdout.trim(), "ok");
+    assert!(!file_path.exists(), "consumed secret file must be deleted");
+
+    // 3. EnvVar rejects invalid variable names cleanly.
+    let (bad_sref, _) = h
+        .state
+        .secret_requests
+        .store_secret_ref(zeroize::Zeroizing::new(secret.to_owned()), 30);
+    let err = cgear_server::run_command_with_secret(
+        &h.state.secret_requests,
+        cgear_server::SecretSource::SecretRef(bad_sref),
+        cgear_server::SecretInjectionMode::EnvVar("BAD-NAME".to_owned()),
+        tokio::process::Command::new("/bin/true"),
+    )
+    .await
+    .expect_err("invalid env var should fail");
+    assert!(matches!(err, cgear_server::SecretExecError::InvalidEnvName(_)));
+}

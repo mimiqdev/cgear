@@ -825,6 +825,7 @@ async fn stale_queued_question_wake_cancelled_on_answer_dismiss_and_settle() {
                     options: Vec::new(),
                     allow_custom_answer: Some(true),
                     multi_select: false,
+                    is_secret: None,
                 }],
                 created_at: IsoDateTime::now(),
             })

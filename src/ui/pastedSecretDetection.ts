@@ -232,3 +232,12 @@ export function redactSecretOccurrences(
   }
   return out;
 }
+
+export function ephemeralSecretFilePlaceholder(filePath: string): string {
+  return `[secret file: ${filePath}]`;
+}
+
+export function filledSecretRequestPlaceholder(label: string): string {
+  const clean = label.trim() || "secret";
+  return `[filled secret request: ${clean}]`;
+}

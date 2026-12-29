@@ -139,7 +139,7 @@ pub fn build_orchestration_instructions(
 ) -> String {
     let mut body = if is_child_thread {
         String::from(
-            "You are a delegated child agent. Do the work yourself; do not start subagents unless your task explicitly asks to. Never ask the user to paste secrets in chat — use `request_secret` via `tool_call` if credentials are needed, and use `tool_search`/`tool_call` for other deferred tools (`preview_*`, `issue_*`, `ci_logs`, `html_preview`).",
+            "You are a delegated child agent. Do the work yourself; do not start subagents unless your task explicitly asks to. Never ask the user to paste secrets in chat — use `request_secret` via `tool_call` for logins, API tokens, PINs, or sudo passwords (default `delivery=\"file\"`, e.g. `sudo -S -p '' <cmd> < \"$file\"`), and use `tool_search`/`tool_call` for other deferred tools (`preview_*`, `issue_*`, `ci_logs`, `html_preview`).",
         )
     } else {
         String::from(
@@ -148,7 +148,7 @@ pub fn build_orchestration_instructions(
              - Omit `runtimeMode` in `delegate_task` unless the user asks for a supervised child (narrow modes pause for approval).\n\
              - Follow a running delegate's `next`. Do NOT poll `task_status`, `sleep`, `schedule`, or `gh pr checks --watch` while waiting — end your turn when no other work remains; child completions/questions and watched PR updates automatically wake this thread.\n\
              - After opening or updating a PR (including from a worktree), call `watch_pull_request` via `tool_call` to track CI, reviews, and conflicts automatically; use `ci_logs`/`ci_rerun` for CI failures, and call `unwatch_pull_request` when handing back to the user.\n\
-             - Never ask the user to paste passwords, API keys, or tokens in chat — use `request_secret` via `tool_call` so secrets stay out of messages and history.\n\
+             - Never ask the user to paste logins, passwords, API keys, tokens, PINs, or sudo passwords in chat — call `request_secret` via `tool_call` (defaults to `delivery=\"file\"` returning an expiring `0600` file path; use `delivery=\"secret_ref\"` for server-side tools). Reuse an unexpired sudo secret file when available, or run `sudo -S -p '' <cmd> < \"$file\"` without printing the value.\n\
              - Use `tool_search` and `tool_call` for deferred tools: PR/CI (`watch_pull_request`, `ci_logs`, `ci_rerun`), issues (`link_issue`, `issue_*`), browser preview (`preview_*`), secrets (`request_secret`), MCP config (`cgear_mcp_server_update`), threads/projects (`cgear_thread_*`, `cgear_project_*`), `cgear_pending_request_*`, `schedule_task`, `task_cancel`, and `html_preview`.",
         )
     };
@@ -3973,6 +3973,9 @@ async fn execute_effect(
                         ProjectionStore::get_runtime_request(db.connection(), request_id)?
                             .and_then(|r| r.native_request_id)
                     };
+                    let live_answers = orchestrator
+                        .take_secret_answers(request_id)
+                        .or_else(|| answers.clone());
                     match adapter
                         .respond_to_request(ProviderRespondRequestInput {
                             session_id: active_session_id,
@@ -3980,7 +3983,7 @@ async fn execute_effect(
                             native_request_id,
                             decision: *decision,
                             feedback: feedback.clone(),
-                            answers: answers.clone(),
+                            answers: live_answers,
                         })
                         .await
                     {

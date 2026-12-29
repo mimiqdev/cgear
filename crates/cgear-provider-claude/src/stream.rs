@@ -326,6 +326,7 @@ impl Stream {
                             .map_err(|_| "Invalid Claude options")?,
                         allow_custom_answer: Some(true),
                         multi_select: q["multiSelect"] == true,
+                        is_secret: None,
                     });
                 }
                 if questions.is_empty() {

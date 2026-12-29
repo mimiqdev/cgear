@@ -3,6 +3,8 @@ import { test } from "nsh/test";
 import {
   deriveEnvVarFromName,
   detectPastedSecrets,
+  ephemeralSecretFilePlaceholder,
+  filledSecretRequestPlaceholder,
   isValidEnvVarName,
   redactSecretOccurrences,
   redactedPlaceholderForKind,
@@ -109,4 +111,14 @@ test("deduplicates overlapping matches and derives valid env var names", () => {
   assertEq(isValidEnvVarName("OPENAI_API_KEY"), true, "valid env var");
   assertEq(isValidEnvVarName("bad-name"), false, "hyphen rejected");
   assertEq(isValidEnvVarName("9BAD"), false, "leading digit rejected");
+  assertEq(
+    ephemeralSecretFilePlaceholder("/tmp/cgear-secrets/secret-1.bin"),
+    "[secret file: /tmp/cgear-secrets/secret-1.bin]",
+    "ephemeral file placeholder",
+  );
+  assertEq(
+    filledSecretRequestPlaceholder("API Token"),
+    "[filled secret request: API Token]",
+    "filled secret request placeholder",
+  );
 });

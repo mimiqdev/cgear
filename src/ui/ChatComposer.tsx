@@ -220,6 +220,7 @@ import {
   type ContextChipSpec,
 } from "./composerRichEditor";
 import { PastedSecretChips } from "./PastedSecretChips";
+import { findPasteRedirectSecretRequest } from "./secretRequest";
 import {
   detectPastedSecrets,
   redactSecretOccurrences,
@@ -5368,6 +5369,7 @@ export function ChatComposer(props: ChatComposerProps) {
               registry={props.registry}
               environmentId={props.registry.activeEnvironmentId()}
               secrets={detectedSecrets()}
+              pendingSecretRequest={findPasteRedirectSecretRequest(detail()?.items ?? [])}
               onRedact={handleRedactSecrets}
             />
           </If>

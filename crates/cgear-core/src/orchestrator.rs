@@ -9,7 +9,7 @@ use cgear_contracts::{
     EnvironmentId, HandoffId, HandoffTransferPayload,
     HandoffWorkspaceSummary, InteractionMode, IsoDateTime, LinkOrigin, ModelSelection,
     OrchestrationCommand, OrchestrationEvent, OutboxEffect, PeerLinkId, ProjectId, ProjectKind,
-    ProjectShell, ProviderEvent, RequestStatus, RunId, RunRecord, RunStatus, RuntimeMode,
+    ProjectShell, ProviderEvent, RequestId, RequestStatus, RunId, RunRecord, RunStatus, RuntimeMode,
     RuntimeRequest, RuntimeRequestKind, SecretRequestStatus, SessionId, SettlementOverride,
     SystemNoteLevel, ThreadContextPolicy, ThreadDetail, ThreadGoal, ThreadGoalAction,
     ThreadGoalStatus, ThreadHandoffMode, ThreadHandoffRecord, ThreadHandoffStatus, ThreadId,
@@ -125,6 +125,7 @@ pub struct Orchestrator {
     session_closer: Arc<RwLock<Option<crate::effect_worker::ThreadSessionCloser>>>,
     topic_scratch_root: Arc<RwLock<Option<std::path::PathBuf>>>,
     session_active_check: Arc<RwLock<Option<Arc<SessionActiveCheck>>>>,
+    secret_answers: Arc<StdMutex<HashMap<RequestId, zeroize::Zeroizing<String>>>>,
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -161,8 +162,20 @@ impl Orchestrator {
             session_closer: Arc::new(RwLock::new(None)),
             topic_scratch_root: Arc::new(RwLock::new(None)),
             session_active_check: Arc::new(RwLock::new(None)),
+            secret_answers: Arc::new(StdMutex::new(HashMap::new())),
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Consumes and removes one-time in-memory secret `UserInput` answers for `request_id`.
+    /// Never stored in SQLite, events, projections, or logs.
+    pub fn take_secret_answers(&self, request_id: &RequestId) -> Option<serde_json::Value> {
+        let raw = self
+            .secret_answers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(request_id)?;
+        serde_json::from_str::<serde_json::Value>(&raw).ok()
     }
 
     pub fn set_session_active_check(&self, check: impl Fn(&str) -> bool + Send + Sync + 'static) {
@@ -1133,7 +1146,8 @@ impl Orchestrator {
         };
         let mut terminal_owners = Vec::new();
         let mut lifecycle_cleanup: Vec<ThreadLifecycleCleanup> = Vec::new();
-        let outcome = self.sink.commit_command_checked(
+        let mut inserted_secret_request_id: Option<RequestId> = None;
+        let outcome = match self.sink.commit_command_checked(
             &command_id,
             |tx, existing| verify_existing_command_receipt(tx, &expected_receipt, existing),
             |tx| {
@@ -1178,6 +1192,8 @@ impl Orchestrator {
                 }
                 let scratch_root = self.topic_scratch_root();
                 let session_active = self.session_active_check();
+                let mut pending_secret_answer: Option<(RequestId, zeroize::Zeroizing<String>)> =
+                    None;
                 let decision = plan_command(
                     tx,
                     command,
@@ -1190,7 +1206,17 @@ impl Orchestrator {
                     caller_session_id.as_deref(),
                     session_active.as_deref(),
                     explicit_grant,
+                    &mut pending_secret_answer,
                 )?;
+                if let Some((req_id, secret_json)) = pending_secret_answer
+                    && matches!(decision, CommandDecision::Commit(_))
+                {
+                    inserted_secret_request_id = Some(req_id.clone());
+                    self.secret_answers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(req_id, secret_json);
+                }
                 if prepared && let CommandDecision::Commit(commit) = &decision {
                     for event in &commit.events {
                         if let OrchestrationEvent::ThreadCreated { thread } = &event.event
@@ -1212,7 +1238,26 @@ impl Orchestrator {
                 }
                 Ok(decision)
             },
-        )?;
+        ) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                if let Some(req_id) = inserted_secret_request_id {
+                    self.secret_answers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&req_id);
+                }
+                return Err(err);
+            }
+        };
+        if let Some(req_id) = inserted_secret_request_id
+            && (outcome.already_applied || outcome.receipt.status != CommandReceiptStatus::Accepted)
+        {
+            self.secret_answers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&req_id);
+        }
         let cleanup = if !outcome.already_applied
             && outcome.receipt.status == CommandReceiptStatus::Accepted
         {
@@ -3015,6 +3060,7 @@ impl Orchestrator {
                     None,
                     session_active.as_deref(),
                     None,
+                    &mut None,
                 )
             })?;
 
@@ -6696,6 +6742,7 @@ fn plan_command(
     caller_session_id: Option<&str>,
     session_active_check: Option<&SessionActiveCheck>,
     explicit_grant: Option<cgear_contracts::DelegationGrant>,
+    secret_answers_out: &mut Option<(RequestId, zeroize::Zeroizing<String>)>,
 ) -> Result<CommandDecision> {
     let mut recovery = None;
     let command = match command {
@@ -6804,6 +6851,7 @@ fn plan_command(
         caller_session_id,
         session_active_check,
         explicit_grant,
+        secret_answers_out,
     )?;
     let Some((thread_id, run_id, results)) = recovery else {
         return Ok(decision);
@@ -6838,6 +6886,7 @@ fn build_command(
     caller_session_id: Option<&str>,
     session_active_check: Option<&SessionActiveCheck>,
     explicit_grant: Option<cgear_contracts::DelegationGrant>,
+    secret_answers_out: &mut Option<(RequestId, zeroize::Zeroizing<String>)>,
 ) -> Result<CommandDecision> {
     let now = IsoDateTime::now();
     let command_type = command.command_type().to_owned();
@@ -10557,10 +10606,25 @@ fn build_command(
                     error: "no active provider session for runtime request".to_owned(),
                 });
             };
+            let persisted_answers = match answers.as_ref() {
+                Some(raw) => {
+                    let (redacted, had_secret) = redact_secret_answers(&req.questions, raw);
+                    if had_secret {
+                        let serialized = serde_json::to_string(raw)
+                            .context("failed to serialize secret user input answers")?;
+                        *secret_answers_out = Some((
+                            request_id.clone(),
+                            zeroize::Zeroizing::new(serialized),
+                        ));
+                    }
+                    Some(redacted)
+                }
+                None => None,
+            };
             req.status = new_status;
             req.decision = decision;
             req.feedback = feedback.clone();
-            req.answers = answers.clone();
+            req.answers = persisted_answers.clone();
             req.answered_by = Some(answered_by);
             req.resolved_at = Some(now.clone());
 
@@ -10598,7 +10662,7 @@ fn build_command(
                     reason,
                     questions,
                     decision,
-                    answers: answers.clone(),
+                    answers: persisted_answers.clone(),
                     created_at,
                     resolved_at: Some(now.clone()),
                 };
@@ -10667,7 +10731,7 @@ fn build_command(
                     request_id,
                     decision,
                     feedback,
-                    answers,
+                    answers: persisted_answers,
                 },
             )];
 
@@ -10867,6 +10931,7 @@ fn build_command(
             delivery,
             placeholder,
             url,
+            fields,
             ttl_seconds,
             status,
             resolved_at,
@@ -10968,6 +11033,7 @@ fn build_command(
                 delivery,
                 placeholder,
                 url,
+                fields,
                 ttl_seconds,
                 status,
                 created_at,
@@ -13020,6 +13086,35 @@ fn redact_secret_tool_output(
         redact_json_secret_values(&mut out);
     }
     Some(out)
+}
+
+/// Redacts answers for any `UserInputQuestion` with `is_secret == Some(true)` before persisting
+/// to SQLite (`runtime_requests.answers_json`, `payload_json`, `turn_items`, `events`, `effect_outbox`).
+/// Returns `(redacted_value, had_secret)`.
+pub fn redact_secret_answers(
+    questions: &[cgear_contracts::UserInputQuestion],
+    answers: &serde_json::Value,
+) -> (serde_json::Value, bool) {
+    let secret_ids: std::collections::HashSet<&str> = questions
+        .iter()
+        .filter(|q| q.is_secret == Some(true))
+        .map(|q| q.id.as_str())
+        .collect();
+    if secret_ids.is_empty() {
+        return (answers.clone(), false);
+    }
+    let Some(map) = answers.as_object() else {
+        return (serde_json::Value::String("[REDACTED]".to_owned()), true);
+    };
+    let mut redacted = map.clone();
+    let mut had_secret = false;
+    for id in secret_ids {
+        if let Some(entry) = redacted.get_mut(id) {
+            *entry = serde_json::Value::String("[REDACTED]".to_owned());
+            had_secret = true;
+        }
+    }
+    (serde_json::Value::Object(redacted), had_secret)
 }
 
 fn validate_queued_steer_selection(

@@ -1102,7 +1102,15 @@ export type RequestStatus =
   | "answered"
   | "cancelled";
 
-export type SecretDeliveryMode = "file" | "inline";
+export type SecretDeliveryMode = "file" | "inline" | "secret_ref";
+
+export interface SecretRequestField {
+  name: string;
+  label?: string;
+  placeholder?: string;
+  secret?: boolean;
+  optional?: boolean;
+}
 
 export type SecretRequestStatus =
   | "pending"
@@ -1112,9 +1120,21 @@ export type SecretRequestStatus =
   | "cancelled";
 
 export type SecretRequestRespondRequest =
-  | { action: "submit"; value: string; savedSecretId?: never }
-  | { action: "submit"; savedSecretId: string; value?: never }
+  | { action: "submit"; value: string; values?: never; savedSecretId?: never }
+  | { action: "submit"; values: Record<string, string>; value?: never; savedSecretId?: never }
+  | { action: "submit"; savedSecretId: string; value?: never; values?: never }
   | { action: "cancel" };
+
+export interface EphemeralSecretFileRequest {
+  value: string;
+  ttlSeconds?: number;
+}
+
+export interface EphemeralSecretFileResponse {
+  filePath: string;
+  ttlSeconds: number;
+  expiresAt: IsoDateTime;
+}
 
 export interface SecretRequestRespondResponse {
   ok: boolean;
@@ -1168,6 +1188,7 @@ export interface UserInputQuestion {
   options: UserInputOption[];
   allowCustomAnswer?: boolean;
   multiSelect: boolean;
+  isSecret?: boolean;
 }
 
 export type SystemNoteLevel = "info" | "warning" | "error";
@@ -1734,6 +1755,7 @@ export type TurnItem =
       delivery: SecretDeliveryMode;
       placeholder?: string;
       url?: string;
+      fields?: SecretRequestField[];
       ttlSeconds: number;
       status: SecretRequestStatus;
       createdAt: IsoDateTime;
@@ -2176,6 +2198,7 @@ export type OrchestrationCommand =
       delivery: SecretDeliveryMode;
       placeholder?: string;
       url?: string;
+      fields?: SecretRequestField[];
       ttlSeconds: number;
       status: SecretRequestStatus;
       resolvedAt?: IsoDateTime | null;

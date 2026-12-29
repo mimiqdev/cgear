@@ -22,11 +22,14 @@ import { UiIcon } from "./icons";
 import { describeError } from "./logic";
 import {
   deriveEnvVarFromName,
+  ephemeralSecretFilePlaceholder,
+  filledSecretRequestPlaceholder,
   isValidEnvVarName,
   redactedPlaceholderForKind,
   savedSecretPlaceholderForName,
   type DetectedPastedSecret,
 } from "./pastedSecretDetection";
+import type { SecretRequestItem } from "./secretRequest";
 
 // Upstream reference: /tmp/t3code@739704f1
 // - apps/web/src/components/chat/PastedSecretChips.tsx
@@ -36,6 +39,8 @@ export interface PastedSecretChipsProps {
   registry: ClientRegistry;
   environmentId: EnvironmentId | null;
   secrets: readonly DetectedPastedSecret[];
+  /** Optional single-field pending secret request on the current thread for one-click fill. */
+  pendingSecretRequest?: SecretRequestItem | null;
   onRedact: (targets: readonly DetectedPastedSecret[], replacementFor: (secret: DetectedPastedSecret) => string) => void;
 }
 
@@ -45,6 +50,7 @@ export function PastedSecretChips(props: PastedSecretChipsProps) {
   const envVarInput = signal("");
   const envVarEdited = signal(false);
   const saving = signal(false);
+  const workingId = signal<string | null>(null);
   const saveError = signal<string | null>(null);
 
   const openSaveDialog = (secret: DetectedPastedSecret) => {
@@ -59,6 +65,44 @@ export function PastedSecretChips(props: PastedSecretChipsProps) {
     if (saving()) return;
     activeSecret.set(null);
     saveError.set(null);
+  };
+
+  const handleSaveToEphemeralFile = async (secret: DetectedPastedSecret) => {
+    const envId = props.environmentId;
+    if (envId === null || workingId() !== null) return;
+    workingId.set(secret.id);
+    try {
+      const stored = await props.registry.storeEphemeralSecretFile(envId, {
+        value: secret.value,
+      });
+      props.onRedact([secret], () => ephemeralSecretFilePlaceholder(stored.filePath));
+      toast.success("Saved to expiring 0600 file and redacted draft");
+    } catch (err) {
+      toast.error(describeError(err));
+    } finally {
+      workingId.set(null);
+    }
+  };
+
+  const handleFillPendingRequest = async (secret: DetectedPastedSecret) => {
+    const envId = props.environmentId;
+    const pending = props.pendingSecretRequest ?? null;
+    if (envId === null || pending === null || workingId() !== null) return;
+    workingId.set(secret.id);
+    try {
+      await props.registry.respondSecretRequest(
+        envId,
+        pending.threadId,
+        pending.requestId,
+        { action: "submit", value: secret.value },
+      );
+      props.onRedact([secret], () => filledSecretRequestPlaceholder(pending.label));
+      toast.success(`Submitted to "${pending.label}" and redacted draft`);
+    } catch (err) {
+      toast.error(describeError(err));
+    } finally {
+      workingId.set(null);
+    }
   };
 
   const handleSaveAndRedact = async () => {
@@ -149,6 +193,28 @@ export function PastedSecretChips(props: PastedSecretChipsProps) {
                 class="h-5 px-1.5 text-[11px]"
                 testID={`pasted-secret-redact-${item().kind}`}
               />
+              <If when={props.environmentId !== null && (props.pendingSecretRequest ?? null) !== null}>
+                <Button
+                  size="xs"
+                  variant="default"
+                  label={workingId() === item().id ? "Sending…" : `Fill ${props.pendingSecretRequest?.label ?? "request"}`}
+                  disabled={workingId() !== null}
+                  onPress={() => void handleFillPendingRequest(item())}
+                  class="h-5 px-1.5 text-[11px]"
+                  testID={`pasted-secret-fill-pending-${item().kind}`}
+                />
+              </If>
+              <If when={props.environmentId !== null}>
+                <Button
+                  size="xs"
+                  variant="outline"
+                  label={workingId() === item().id ? "Saving…" : "Save to Temp File"}
+                  disabled={workingId() !== null}
+                  onPress={() => void handleSaveToEphemeralFile(item())}
+                  class="h-5 px-1.5 text-[11px]"
+                  testID={`pasted-secret-ephemeral-${item().kind}`}
+                />
+              </If>
               <If when={props.environmentId !== null}>
                 <Button
                   size="xs"

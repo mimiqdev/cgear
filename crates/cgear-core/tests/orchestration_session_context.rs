@@ -343,6 +343,8 @@ async fn developer_instructions_parent_child_and_custom_settings() {
     assert!(parent_text.contains("watch_pull_request"));
     assert!(parent_text.contains("unwatch_pull_request"));
     assert!(parent_text.contains("request_secret"));
+    assert!(parent_text.contains("secret_ref"));
+    assert!(parent_text.contains("sudo -S -p ''"));
     assert!(parent_text.contains("preview_*"));
     assert!(parent_text.contains("cgear_mcp_server_update"));
     assert!(parent_text.contains("Always prefer Rust."));
@@ -352,6 +354,7 @@ async fn developer_instructions_parent_child_and_custom_settings() {
     assert!(!child_text.contains("delegate_task"));
     assert!(!child_text.contains("watch_pull_request"));
     assert!(child_text.contains("request_secret"));
+    assert!(child_text.contains("sudo -S -p ''"));
     assert!(child_text.contains("Child custom rule."));
 
     let orch = make_orchestrator();
@@ -1661,4 +1664,154 @@ async fn topic_worker_prompt_carries_context_rebuilt_when_its_run_starts() {
     assert_eq!(stored[0].revision, 2);
     assert_eq!(stored[0].stale, None);
     let _ = std::fs::remove_dir_all(scratch);
+}
+
+#[tokio::test]
+async fn secret_user_input_answers_redacted_in_sqlite_events_and_projection() {
+    let orch = make_orchestrator();
+    let project_id = create_project(&orch, "inst-a").await;
+    let thread_id = create_thread(&orch, &project_id, "inst-a", "Secret Question").await;
+    let run_id = send_message(&orch, &thread_id, "Need credentials", None).await;
+
+    let session_id = cgear_contracts::SessionId::generate();
+    {
+        let now = IsoDateTime::now();
+        let mut db = orch.db().lock().expect("db lock");
+        db.transaction(|tx| -> anyhow::Result<()> {
+            cgear_core::ProjectionStore::upsert_provider_session(
+                tx,
+                &cgear_core::ProviderSessionRecord {
+                    session_id: session_id.clone(),
+                    thread_id: thread_id.clone(),
+                    session_epoch: 1,
+                    provider_instance_id: ProviderInstanceId::new("inst-a"),
+                    driver: ProviderDriverKind::Pi,
+                    native_thread_id: Some("pt-secret".to_owned()),
+                    status: "running".to_owned(),
+                    runtime_mode: RuntimeMode::FullAccess,
+                    interaction_mode: InteractionMode::Default,
+                    model_selection: Some(ModelSelection {
+                        instance_id: ProviderInstanceId::new("inst-a"),
+                        model: "mock-model".to_owned(),
+                        options: Vec::new(),
+                    }),
+                    cwd: Some("/tmp/secret-question-test".to_owned()),
+                    lead_gating: None,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                    closed_at: None,
+                },
+            )?;
+            Ok(())
+        })
+        .expect("upsert provider session");
+    }
+
+    let req_id = cgear_contracts::RequestId::generate();
+    orch.ingest_provider_event(cgear_contracts::ProviderEvent::RuntimeRequestOpened {
+        thread_id: thread_id.clone(),
+        run_id: run_id.clone(),
+        request_id: req_id.clone(),
+        native_request_id: Some("native-secret-q".to_owned()),
+        kind: cgear_contracts::RuntimeRequestKind::UserInput,
+        prompt: Some("Provide credentials".to_owned()),
+        reason: None,
+        tool_name: None,
+        input: None,
+        questions: vec![
+            cgear_contracts::UserInputQuestion {
+                id: "user".to_owned(),
+                header: "User".to_owned(),
+                question: "Username?".to_owned(),
+                options: Vec::new(),
+                allow_custom_answer: Some(true),
+                multi_select: false,
+                is_secret: Some(false),
+            },
+            cgear_contracts::UserInputQuestion {
+                id: "token".to_owned(),
+                header: "Token".to_owned(),
+                question: "API Token?".to_owned(),
+                options: Vec::new(),
+                allow_custom_answer: Some(true),
+                multi_select: false,
+                is_secret: Some(true),
+            },
+        ],
+        created_at: IsoDateTime::now(),
+    })
+    .await
+    .expect("open secret user input request");
+
+    let secret_value = "ultra-secret-answer-value-42";
+    let receipt = orch
+        .dispatch(OrchestrationCommand::RuntimeRequestRespond {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            request_id: req_id.clone(),
+            decision: None,
+            feedback: None,
+            answers: Some(serde_json::json!({
+                "user": "alice",
+                "token": secret_value
+            })),
+            answered_by: Actor::User,
+        })
+        .await
+        .expect("respond to secret user input");
+    assert_eq!(receipt.status, cgear_contracts::CommandReceiptStatus::Accepted);
+
+    // Real value is available strictly in memory, exactly once.
+    let live = orch
+        .take_secret_answers(&req_id)
+        .expect("live secret answer available once");
+    assert_eq!(live["user"], "alice");
+    assert_eq!(live["token"], secret_value);
+    assert!(
+        orch.take_secret_answers(&req_id).is_none(),
+        "secret answers must be removed after first read"
+    );
+
+    // Projection exposes [REDACTED] for secret question and preserves plain answer.
+    let detail = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+    let req_item = detail
+        .items
+        .iter()
+        .find_map(|item| match item {
+            TurnItem::RuntimeRequest {
+                request_id, answers, ..
+            } if request_id == &req_id => Some(answers.clone()),
+            _ => None,
+        })
+        .expect("runtime request turn item")
+        .expect("answers");
+    assert_eq!(req_item["user"], "alice");
+    assert_eq!(req_item["token"], "[REDACTED]");
+
+    // Verify plaintext does not appear anywhere in SQLite tables.
+    let db = orch.db().lock().expect("db lock");
+    let conn = db.connection();
+    for (table, column) in [
+        ("runtime_requests", "answers_json"),
+        ("runtime_requests", "payload_json"),
+        ("turn_items", "payload_json"),
+        ("events", "payload_json"),
+        ("effect_outbox", "payload_json"),
+    ] {
+        let sql = format!("SELECT COUNT(*) FROM {table} WHERE {column} LIKE ?1");
+        let count: i64 = conn
+            .query_row(&sql, [format!("%{secret_value}%")], |r| r.get(0))
+            .expect("count secret occurrences");
+        assert_eq!(count, 0, "plaintext secret leaked into {table}.{column}");
+    }
+    let answers_json: String = conn
+        .query_row(
+            "SELECT answers_json FROM runtime_requests WHERE id = ?1",
+            [req_id.as_str()],
+            |r| r.get(0),
+        )
+        .expect("answers_json");
+    let parsed: serde_json::Value = serde_json::from_str(&answers_json).expect("parse json");
+    assert_eq!(parsed["user"], "alice");
+    assert_eq!(parsed["token"], "[REDACTED]");
 }

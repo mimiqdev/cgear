@@ -1,5 +1,6 @@
 import type {
   SecretDeliveryMode,
+  SecretRequestField,
   SecretRequestStatus,
   TurnItem,
 } from "../contracts";
@@ -28,9 +29,14 @@ export function formatSecretTtl(ttlSeconds: number): string {
 }
 
 export function secretRequestPrivacyLabel(delivery: SecretDeliveryMode): string {
-  return delivery === "file"
-    ? "0600 temp file · auto-expires"
-    : "Inline · not persisted";
+  switch (delivery) {
+    case "file":
+      return "0600 temp file · auto-expires";
+    case "secret_ref":
+      return "One-use ref · not exposed";
+    case "inline":
+      return "Inline · not persisted";
+  }
 }
 
 export function secretRequestPrivacyNote(
@@ -38,9 +44,14 @@ export function secretRequestPrivacyNote(
   ttlSeconds: number,
 ): string {
   const ttl = formatSecretTtl(ttlSeconds);
-  return delivery === "file"
-    ? `Saved to an owner-only (0600) temporary file and deleted automatically after ${ttl}. Never stored in the database or chat history.`
-    : `Delivered only in memory to the waiting tool call. Never stored in the database, logs, or chat history.`;
+  switch (delivery) {
+    case "file":
+      return `Saved to an owner-only (0600) temporary file and deleted automatically after ${ttl}. Never stored in the database or chat history.`;
+    case "secret_ref":
+      return `Held in server memory behind a single-use opaque handle for ${ttl}. Neither plaintext nor file paths are exposed to the model.`;
+    case "inline":
+      return `Delivered only in memory to the waiting tool call. Never stored in the database, logs, or chat history.`;
+  }
 }
 
 export function secretRequestKindLabel(kind: string | undefined): string | null {
@@ -109,6 +120,48 @@ export function extractPendingSecretRequests(
     }
   }
   return pending;
+}
+
+/** Validates multi-field submission values, omitting empty optional fields. */
+export function buildMultiFieldSubmission(
+  fields: readonly SecretRequestField[],
+  rawValues: Readonly<Record<string, string>>,
+): { ok: true; values: Record<string, string> } | { ok: false; error: string } {
+  const values: Record<string, string> = {};
+  for (const field of fields) {
+    const raw = rawValues[field.name] ?? "";
+    if (raw.trim() === "") {
+      if (field.optional !== true) {
+        const display = (field.label ?? field.name).trim() || field.name;
+        return { ok: false, error: `${display} must not be empty.` };
+      }
+      continue;
+    }
+    values[field.name] = raw;
+  }
+  return { ok: true, values };
+}
+
+export function isMultiFieldSecretRequest(item: SecretRequestItem): boolean {
+  return Array.isArray(item.fields) && item.fields.length > 0;
+}
+
+/** Picks the single-field pending request eligible for one-click paste redirect, if any. */
+export function findPasteRedirectSecretRequest(
+  items: readonly TurnItem[],
+): SecretRequestItem | null {
+  for (let idx = items.length - 1; idx >= 0; idx -= 1) {
+    const item = items[idx];
+    if (
+      item !== undefined &&
+      item.type === "secret_request" &&
+      item.status === "pending" &&
+      !isMultiFieldSecretRequest(item)
+    ) {
+      return item;
+    }
+  }
+  return null;
 }
 
 /** Validates an optional URL, allowing only `http://` or `https://` with a non-empty host. */

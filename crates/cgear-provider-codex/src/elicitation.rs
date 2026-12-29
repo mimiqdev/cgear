@@ -1609,6 +1609,7 @@ pub fn prepare_mcp_elicitation(
                     options: ui_options,
                     allow_custom_answer: Some(false),
                     multi_select: false,
+                    is_secret: None,
                 });
                 question_ids.push(key.clone());
                 q_specs.push(QuestionFieldSpec {
@@ -1662,6 +1663,7 @@ pub fn prepare_mcp_elicitation(
                     options: ui_options,
                     allow_custom_answer: Some(false),
                     multi_select: true,
+                    is_secret: None,
                 });
                 question_ids.push(key.clone());
                 q_specs.push(QuestionFieldSpec {
@@ -1718,6 +1720,7 @@ pub fn prepare_mcp_elicitation(
                     options: ui_options,
                     allow_custom_answer: Some(false),
                     multi_select: false,
+                    is_secret: None,
                 });
                 question_ids.push(key.clone());
                 q_specs.push(QuestionFieldSpec {
@@ -1757,6 +1760,7 @@ pub fn prepare_mcp_elicitation(
                     options: Vec::new(),
                     allow_custom_answer: Some(true),
                     multi_select: false,
+                    is_secret: None,
                 });
                 question_ids.push(key.clone());
                 q_specs.push(QuestionFieldSpec {

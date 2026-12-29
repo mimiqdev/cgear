@@ -2528,6 +2528,7 @@ fn parse_user_input_questions(params: &Value) -> Vec<UserInputQuestion> {
                     .get("multiSelect")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                is_secret: obj.get("isSecret").and_then(Value::as_bool),
             })
         })
         .collect()
@@ -2595,5 +2596,41 @@ mod lead_mcp_isolation_tests {
                 .any(|pair| pair[0] == "-c" && pair[1] == "features.plugins=false"),
             "expected features.plugins=false in {args:?}"
         );
+    }
+
+    #[test]
+    fn parse_user_input_questions_preserves_is_secret() {
+        let params = json!({
+            "questions": [
+                {
+                    "id": "token",
+                    "header": "API Token",
+                    "question": "Enter your API token",
+                    "isOther": true,
+                    "isSecret": true,
+                    "multiSelect": false,
+                    "options": []
+                },
+                {
+                    "id": "region",
+                    "header": "Region",
+                    "question": "Choose region",
+                    "isSecret": false,
+                    "options": [{ "label": "us-east-1", "description": "Virginia" }]
+                },
+                {
+                    "id": "plain",
+                    "header": "Note",
+                    "question": "Any note?",
+                    "options": []
+                }
+            ]
+        });
+        let questions = parse_user_input_questions(&params);
+        assert_eq!(questions.len(), 3);
+        assert_eq!(questions[0].is_secret, Some(true));
+        assert_eq!(questions[0].allow_custom_answer, Some(true));
+        assert_eq!(questions[1].is_secret, Some(false));
+        assert_eq!(questions[2].is_secret, None);
     }
 }

@@ -363,6 +363,7 @@ async fn saved_secrets_encrypt_at_rest_with_0600_key_and_never_leak_plaintext() 
         delivery: SecretDeliveryMode::Inline,
         placeholder: None,
         url: None,
+        fields: Vec::new(),
         ttl_seconds: 60,
     };
     h.state
@@ -413,7 +414,7 @@ async fn saved_secrets_encrypt_at_rest_with_0600_key_and_never_leak_plaintext() 
         .expect("oneshot");
     match resolved {
         cgear_server::secret_requests::SecretResolution::SavedInline { value } => {
-            assert_eq!(value, plaintext, "decrypted vaulted secret must match original");
+            assert_eq!(value.as_str(), plaintext, "decrypted vaulted secret must match original");
         }
         other => panic!("expected SavedInline resolution, got {other:?}"),
     }
