@@ -186,6 +186,17 @@ fn redact_output(raw: &[u8], secret: &str) -> String {
     out
 }
 
+struct ConsumedFileGuard {
+    manager: SecretRequestManager,
+    path: PathBuf,
+}
+
+impl Drop for ConsumedFileGuard {
+    fn drop(&mut self) {
+        self.manager.remove_ephemeral_file(&self.path);
+    }
+}
+
 /// Resolves a [`SecretSource`], runs `command` once with the selected injection mode,
 /// redacts accidental secret occurrences from stdout/stderr, and cleans up ephemeral files.
 pub async fn run_command_with_secret(
@@ -194,19 +205,27 @@ pub async fn run_command_with_secret(
     mode: SecretInjectionMode,
     mut command: Command,
 ) -> Result<SecretCommandOutput, SecretExecError> {
-    let (secret, consume_path) = match source {
-        SecretSource::SecretRef(ref_id) => (manager.consume_secret_ref(&ref_id)?, None),
-        SecretSource::File { path, consume_file } => {
+    let _consumed_file_guard = match &source {
+        SecretSource::File {
+            path,
+            consume_file: true,
+        } => Some(ConsumedFileGuard {
+            manager: manager.clone(),
+            path: path.clone(),
+        }),
+        _ => None,
+    };
+
+    let secret = match source {
+        SecretSource::SecretRef(ref_id) => manager.consume_secret_ref(&ref_id)?,
+        SecretSource::File { path, .. } => {
             let bytes = Zeroizing::new(tokio::fs::read(&path).await?);
             let text = String::from_utf8(bytes.to_vec()).map_err(|_| SecretExecError::Utf8)?;
-            (
-                Zeroizing::new(text),
-                consume_file.then_some(path),
-            )
+            Zeroizing::new(text)
         }
     };
 
-    let askpass_guard = match &mode {
+    let _askpass_guard = match &mode {
         SecretInjectionMode::SudoAskpass => {
             let guard = EphemeralAskpass::new(
                 manager.clone(),
@@ -218,9 +237,6 @@ pub async fn run_command_with_secret(
         }
         SecretInjectionMode::EnvVar(env_name) => {
             if !is_valid_env_var_name(env_name) {
-                if let Some(ref path) = consume_path {
-                    manager.remove_ephemeral_file(path);
-                }
                 return Err(SecretExecError::InvalidEnvName(env_name.clone()));
             }
             command.env(env_name, secret.as_str());
@@ -234,7 +250,7 @@ pub async fn run_command_with_secret(
 
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-    let run_result = async {
+    let output = {
         let mut child = command.spawn()?;
         if let SecretInjectionMode::Stdin { append_newline } = &mode
             && let Some(mut stdin) = child.stdin.take()
@@ -245,16 +261,9 @@ pub async fn run_command_with_secret(
             }
             stdin.shutdown().await?;
         }
-        child.wait_with_output().await
-    }
-    .await;
+        child.wait_with_output().await?
+    };
 
-    drop(askpass_guard);
-    if let Some(ref path) = consume_path {
-        manager.remove_ephemeral_file(path);
-    }
-
-    let output = run_result?;
     Ok(SecretCommandOutput {
         exit_code: output.status.code(),
         stdout: redact_output(&output.stdout, secret.as_str()),

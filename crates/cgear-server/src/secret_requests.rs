@@ -181,9 +181,18 @@ pub enum IdempotencyClaim {
     Replay(Value),
 }
 
+/// Scopes `clientRequestId` idempotency to the exact thread, run, and session epoch.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SecretIdempotencyKey {
+    thread_id: ThreadId,
+    run_id: RunId,
+    session_epoch: u64,
+    client_request_id: String,
+}
+
 pub struct IdempotencyGuard {
     inner: Arc<SecretRequestInner>,
-    key: (ThreadId, String),
+    key: SecretIdempotencyKey,
     completed: bool,
 }
 
@@ -236,7 +245,7 @@ struct SecretRequestInner {
     files_dir: Mutex<PathBuf>,
     active_files: Mutex<HashSet<PathBuf>>,
     secret_refs: Mutex<HashMap<String, StoredSecretRef>>,
-    idempotency: Mutex<HashMap<(ThreadId, String), IdempotencyEntry>>,
+    idempotency: Mutex<HashMap<SecretIdempotencyKey, IdempotencyEntry>>,
     owns_temp_dir: Mutex<bool>,
 }
 
@@ -330,10 +339,21 @@ impl SecretRequestManager {
             .clone()
     }
 
-    /// Claims or joins an idempotent `clientRequestId` scoped to `thread_id`.
-    pub fn claim_idempotency(&self, thread_id: &ThreadId, client_request_id: &str) -> IdempotencyClaim {
+    /// Claims or joins an idempotent `clientRequestId` scoped to `(thread_id, run_id, session_epoch)`.
+    pub fn claim_idempotency(
+        &self,
+        thread_id: &ThreadId,
+        run_id: &RunId,
+        session_epoch: u64,
+        client_request_id: &str,
+    ) -> IdempotencyClaim {
         let now = tokio::time::Instant::now();
-        let key = (thread_id.clone(), client_request_id.to_owned());
+        let key = SecretIdempotencyKey {
+            thread_id: thread_id.clone(),
+            run_id: run_id.clone(),
+            session_epoch,
+            client_request_id: client_request_id.to_owned(),
+        };
         let mut map = self
             .inner
             .idempotency

@@ -97,6 +97,7 @@ function makeFixtureRegistry(
   onAnswers: (answers: unknown) => void,
   onSecretRespond: (req: SecretRequestRespondRequest) => void,
   onEphemeral: (value: string) => void,
+  shouldFailDispatch: () => boolean,
 ): ClientRegistry {
   const store = new EnvironmentStore(ENV_ID);
   const internals = store as unknown as {
@@ -145,6 +146,9 @@ function makeFixtureRegistry(
       _envId: EnvironmentId,
       cmd: { answers?: unknown },
     ): Promise<CommandReceipt> => {
+      if (shouldFailDispatch()) {
+        throw new Error("Network timeout");
+      }
       onAnswers(cmd.answers);
       return {
         commandId: "cmd-1",
@@ -185,15 +189,25 @@ export default function SecretInputsFixture() {
   const lastAnswers = signal("none");
   const lastSecretPayload = signal("none");
   const lastEphemeral = signal("none");
+  const failDispatch = signal(false);
   const draft = signal(`token=${SAMPLE_TOKEN}`);
   const registry = makeFixtureRegistry(
     (answers) => lastAnswers.set(JSON.stringify(answers)),
     (payload) => lastSecretPayload.set(JSON.stringify(payload)),
     (value) => lastEphemeral.set(value),
+    () => failDispatch(),
   );
 
   return (
     <View class="gap-3 p-4 bg-background">
+      <View
+        role="button"
+        focusable
+        testID="toggle-fail-dispatch"
+        onPress={() => failDispatch.set(!failDispatch())}
+      >
+        <Text>{failDispatch() ? "fail:on" : "fail:off"}</Text>
+      </View>
       <ApprovalBar registry={registry} threadId={THREAD_ID} />
       <SecretRequestCard
         registry={registry}

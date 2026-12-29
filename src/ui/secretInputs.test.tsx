@@ -30,6 +30,48 @@ describe("secret and masked user inputs", () => {
     }
   });
 
+  test("ApprovalBar preserves leading and trailing whitespace in isSecret answers", async () => {
+    const app = await open("./secretInputs.fixture.tsx", {
+      platform: "linux",
+      width: 960,
+      height: 800,
+    });
+    try {
+      await app.waitFor("id:answer-custom-req-secret-q-api_key");
+      await app.type("id:answer-custom-req-secret-q-api_key", "  spaced-secret  ");
+      await app.press("id:submit-answer-req-secret-q");
+      await app.waitUntil(() => app.texts("id:last-answers")[0] !== "none");
+      expect(app.texts("id:last-answers")[0]).toBe(
+        JSON.stringify({ api_key: "  spaced-secret  " }),
+      );
+    } finally {
+      app.dispose();
+    }
+  });
+
+  test("ApprovalBar clears secret answer and disables retry after dispatch failure", async () => {
+    const app = await open("./secretInputs.fixture.tsx", {
+      platform: "linux",
+      width: 960,
+      height: 800,
+    });
+    try {
+      await app.waitFor("id:toggle-fail-dispatch");
+      await app.press("id:toggle-fail-dispatch");
+      await app.type("id:answer-custom-req-secret-q-api_key", "never-retain-me");
+      await app.press("id:submit-answer-req-secret-q");
+      await app.waitFor("id:approval-error-req-secret-q");
+      const errText = app.texts("id:approval-error-req-secret-q").join(" ");
+      expect(errText).toContain("Re-enter your secret answer");
+      expect(errText).not.toContain("never-retain-me");
+      expect(app.shows("id:approval-retry-req-secret-q")).toBe(false);
+      expect(app.texts("id:answer-custom-req-secret-q-api_key")[0] ?? "").toBe("");
+      expect(app.texts("id:last-answers")[0]).toBe("none");
+    } finally {
+      app.dispose();
+    }
+  });
+
   test("SecretRequestCard validates multi-field inputs and omits empty optional field", async () => {
     const app = await open("./secretInputs.fixture.tsx", {
       platform: "linux",

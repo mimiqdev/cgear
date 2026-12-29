@@ -1815,3 +1815,124 @@ async fn secret_user_input_answers_redacted_in_sqlite_events_and_projection() {
     assert_eq!(parsed["user"], "alice");
     assert_eq!(parsed["token"], "[REDACTED]");
 }
+
+#[tokio::test]
+async fn missing_session_discards_secret_answers_and_expired_entries_are_swept() {
+    let orch = make_orchestrator();
+
+    // 1. Expired undelivered secret answers are swept automatically.
+    let expired_id = cgear_contracts::RequestId::generate();
+    orch.store_secret_answers_with_ttl(
+        expired_id.clone(),
+        zeroize::Zeroizing::new(r#"{"token":"old-secret"}"#.to_owned()),
+        Duration::from_millis(40),
+    );
+    assert_eq!(orch.pending_secret_answer_count(), 1);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(orch.pending_secret_answer_count(), 0);
+    assert!(orch.take_secret_answers(&expired_id).is_none());
+
+    // 2. When EffectWorker processes RespondRuntimeRequest with no active provider session,
+    //    secret answers are consumed and discarded upfront instead of lingering in memory.
+    let registry = ProviderRegistry::new();
+    let worker = EffectWorker::start(orch.clone(), registry);
+
+    let project_id = create_project(&orch, "inst-a").await;
+    let thread_id = create_thread(&orch, &project_id, "inst-a", "Missing Session Secret").await;
+    let run_id = send_message(&orch, &thread_id, "Ask secret", None).await;
+
+    let session_id = cgear_contracts::SessionId::generate();
+    {
+        let now = IsoDateTime::now();
+        let mut db = orch.db().lock().expect("db lock");
+        db.transaction(|tx| -> anyhow::Result<()> {
+            cgear_core::ProjectionStore::upsert_provider_session(
+                tx,
+                &cgear_core::ProviderSessionRecord {
+                    session_id: session_id.clone(),
+                    thread_id: thread_id.clone(),
+                    session_epoch: 1,
+                    provider_instance_id: ProviderInstanceId::new("inst-a"),
+                    driver: ProviderDriverKind::Pi,
+                    native_thread_id: Some("pt-missing".to_owned()),
+                    status: "running".to_owned(),
+                    runtime_mode: RuntimeMode::FullAccess,
+                    interaction_mode: InteractionMode::Default,
+                    model_selection: Some(ModelSelection {
+                        instance_id: ProviderInstanceId::new("inst-a"),
+                        model: "mock-model".to_owned(),
+                        options: Vec::new(),
+                    }),
+                    cwd: Some("/tmp/missing-session-secret".to_owned()),
+                    lead_gating: None,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                    closed_at: None,
+                },
+            )?;
+            Ok(())
+        })
+        .expect("upsert provider session");
+    }
+
+    let req_id = cgear_contracts::RequestId::generate();
+    orch.ingest_provider_event(cgear_contracts::ProviderEvent::RuntimeRequestOpened {
+        thread_id: thread_id.clone(),
+        run_id,
+        request_id: req_id.clone(),
+        native_request_id: Some("native-missing".to_owned()),
+        kind: cgear_contracts::RuntimeRequestKind::UserInput,
+        prompt: Some("Secret".to_owned()),
+        reason: None,
+        tool_name: None,
+        input: None,
+        questions: vec![cgear_contracts::UserInputQuestion {
+            id: "token".to_owned(),
+            header: "Token".to_owned(),
+            question: "Token?".to_owned(),
+            options: Vec::new(),
+            allow_custom_answer: Some(true),
+            multi_select: false,
+            is_secret: Some(true),
+        }],
+        created_at: IsoDateTime::now(),
+    })
+    .await
+    .expect("open request");
+
+    let receipt = orch
+        .dispatch(OrchestrationCommand::RuntimeRequestRespond {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            request_id: req_id.clone(),
+            decision: None,
+            feedback: None,
+            answers: Some(serde_json::json!({ "token": "must-not-linger" })),
+            answered_by: Actor::User,
+        })
+        .await
+        .expect("respond");
+    assert_eq!(receipt.status, cgear_contracts::CommandReceiptStatus::Accepted);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let detail = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+        let has_failure = detail.items.iter().any(|item| matches!(item, TurnItem::Error { .. }));
+        if has_failure {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for RespondRuntimeRequest delivery failure"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert_eq!(
+        orch.pending_secret_answer_count(),
+        0,
+        "missing session path must discard secret answers immediately"
+    );
+    assert!(orch.take_secret_answers(&req_id).is_none());
+    worker.shutdown().await;
+}

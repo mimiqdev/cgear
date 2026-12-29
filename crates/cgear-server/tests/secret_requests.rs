@@ -1080,3 +1080,289 @@ async fn ephemeral_askpass_and_secret_command_runner_redact_and_cleanup() {
     .expect_err("invalid env var should fail");
     assert!(matches!(err, cgear_server::SecretExecError::InvalidEnvName(_)));
 }
+
+#[tokio::test]
+async fn consumed_source_file_cleaned_up_on_early_error_and_drop() {
+    let h = setup_harness().await;
+
+    // 1. Invalid UTF-8 file fails early and is still deleted immediately.
+    let bad_utf8_path = h.state.secret_requests.files_dir().join("bad-utf8.bin");
+    std::fs::create_dir_all(bad_utf8_path.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&bad_utf8_path, [0xffu8, 0xfe, 0xfd]).expect("write bad utf8");
+    let utf8_err = cgear_server::run_command_with_secret(
+        &h.state.secret_requests,
+        cgear_server::SecretSource::File {
+            path: bad_utf8_path.clone(),
+            consume_file: true,
+        },
+        cgear_server::SecretInjectionMode::Stdin {
+            append_newline: false,
+        },
+        tokio::process::Command::new("/bin/true"),
+    )
+    .await
+    .expect_err("invalid utf8 must fail");
+    assert!(matches!(utf8_err, cgear_server::SecretExecError::Utf8));
+    assert!(!bad_utf8_path.exists(), "invalid utf8 consumed file must be deleted");
+
+    // 2. Invalid env var name fails early and still deletes consumed file.
+    let (env_file, _) = h
+        .state
+        .secret_requests
+        .write_ephemeral_file("drop-me-env", 30)
+        .expect("write env file");
+    let env_err = cgear_server::run_command_with_secret(
+        &h.state.secret_requests,
+        cgear_server::SecretSource::File {
+            path: env_file.clone(),
+            consume_file: true,
+        },
+        cgear_server::SecretInjectionMode::EnvVar("INVALID-NAME".to_owned()),
+        tokio::process::Command::new("/bin/true"),
+    )
+    .await
+    .expect_err("invalid env var must fail");
+    assert!(matches!(env_err, cgear_server::SecretExecError::InvalidEnvName(_)));
+    assert!(!env_file.exists(), "consumed file must be deleted on early env var error");
+
+    // 3. Cancellation (future dropped mid-await) still deletes consumed file.
+    let (cancel_file, _) = h
+        .state
+        .secret_requests
+        .write_ephemeral_file("drop-me-cancel", 30)
+        .expect("write cancel file");
+    let mut sleep_cmd = tokio::process::Command::new("/bin/sleep");
+    sleep_cmd.arg("10");
+    let timed_out = tokio::time::timeout(
+        Duration::from_millis(80),
+        cgear_server::run_command_with_secret(
+            &h.state.secret_requests,
+            cgear_server::SecretSource::File {
+                path: cancel_file.clone(),
+                consume_file: true,
+            },
+            cgear_server::SecretInjectionMode::SudoAskpass,
+            sleep_cmd,
+        ),
+    )
+    .await;
+    assert!(timed_out.is_err(), "expected timeout cancellation");
+    assert!(
+        !cancel_file.exists(),
+        "consumed file must be zero-overwritten and deleted when future is dropped"
+    );
+    assert!(
+        h.state.secret_requests.active_file_paths().is_empty(),
+        "askpass files must be cleaned up on cancellation"
+    );
+}
+
+#[tokio::test]
+async fn client_request_id_scoped_to_run_and_session_epoch() {
+    let h = setup_harness().await;
+    let secret1 = "run-one-secret-111";
+    let secret2 = "run-two-secret-222";
+
+    // First run completes request_secret with clientRequestId="shared-cid".
+    let addr = h.addr;
+    let token1 = h.mcp_token.clone();
+    let first = tokio::spawn(async move {
+        mcp_tool_call(
+            addr,
+            &token1,
+            "tool_call",
+            json!({
+                "name": "request_secret",
+                "arguments": {
+                    "label": "TOKEN",
+                    "reason": "Run 1",
+                    "delivery": "file",
+                    "clientRequestId": "shared-cid",
+                    "ttlSeconds": 30
+                }
+            }),
+        )
+        .await
+    });
+    let (req1, _) = wait_for_secret_item(&h.state, &h.thread_id).await;
+    let (st1, _) = http_post_json(
+        h.addr,
+        &format!("/api/threads/{}/secret-requests/{req1}/respond", h.thread_id),
+        &h.operate_token,
+        &json!({ "action": "submit", "value": secret1 }),
+    )
+    .await;
+    assert_eq!(st1, 200);
+    let r1 = first.await.expect("join r1");
+    assert_eq!(r1["structuredContent"]["requestId"], req1);
+
+    // Settle run 1, then start a second run on the same thread with a fresh MCP token and reuse "shared-cid".
+    h.state
+        .orchestrator
+        .ingest_provider_event(cgear_contracts::ProviderEvent::TurnSettled {
+            thread_id: h.thread_id.clone(),
+            run_id: h.run_id.clone(),
+            native_turn_id: None,
+            summary: Some("Run 1 done".to_owned()),
+            usage: None,
+            completed_at: cgear_contracts::IsoDateTime::now(),
+        })
+        .await
+        .expect("settle run 1");
+
+    let run2_id = RunId::generate();
+    h.state
+        .orchestrator
+        .dispatch(OrchestrationCommand::RunSendMessage {
+            command_id: CommandId::generate(),
+            thread_id: h.thread_id.clone(),
+            run_id: run2_id.clone(),
+            text: "Second run".to_owned(),
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            sender_thread_id: None,
+            model_selection: None,
+            queue_if_running: false,
+            fresh_context: false,
+            restart_active: false,
+            attachments: Vec::new(),
+            output_schema: None,
+        })
+        .await
+        .expect("start second run");
+    let mcp_env2 = h
+        .state
+        .mcp_registry
+        .prepare_run(&h.thread_id, &run2_id)
+        .await
+        .expect("prepare run2 mcp token");
+    let token2 = mcp_env2
+        .env
+        .iter()
+        .find(|(k, _)| k.as_str() == CGEAR_MCP_BEARER_TOKEN_ENV)
+        .map(|(_, v)| v.clone())
+        .expect("run2 token");
+
+    let second = tokio::spawn(async move {
+        mcp_tool_call(
+            addr,
+            &token2,
+            "tool_call",
+            json!({
+                "name": "request_secret",
+                "arguments": {
+                    "label": "TOKEN",
+                    "reason": "Run 2",
+                    "delivery": "file",
+                    "clientRequestId": "shared-cid",
+                    "ttlSeconds": 30
+                }
+            }),
+        )
+        .await
+    });
+
+    // Wait for a distinct second pending request item.
+    let req2 = {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let found = {
+                let db = h.state.orchestrator.db().lock().expect("db lock");
+                ProjectionStore::list_turn_items(db.connection(), &h.thread_id)
+                    .expect("list")
+                    .into_iter()
+                    .find_map(|item| match item {
+                        TurnItem::SecretRequest {
+                            request_id, status, ..
+                        } if request_id != req1 && status == SecretRequestStatus::Pending => {
+                            Some(request_id)
+                        }
+                        _ => None,
+                    })
+            };
+            if let Some(id) = found {
+                break id;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "new run with same clientRequestId must create a new secret request"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let (st2, _) = http_post_json(
+        h.addr,
+        &format!("/api/threads/{}/secret-requests/{req2}/respond", h.thread_id),
+        &h.operate_token,
+        &json!({ "action": "submit", "value": secret2 }),
+    )
+    .await;
+    assert_eq!(st2, 200);
+    let r2 = second.await.expect("join r2");
+    assert_eq!(r2["structuredContent"]["requestId"], req2);
+    assert_ne!(req1, req2);
+    assert!(r2["structuredContent"].get("reused").is_none());
+    assert_ne!(
+        r1["structuredContent"]["filePath"],
+        r2["structuredContent"]["filePath"]
+    );
+}
+
+#[tokio::test]
+async fn secret_ref_end_to_end_flows_into_run_command_with_secret() {
+    let h = setup_harness().await;
+    let secret = "cgear-e2e-ref-secret-889900";
+
+    let addr = h.addr;
+    let token = h.mcp_token.clone();
+    let mcp_task = tokio::spawn(async move {
+        mcp_tool_call(
+            addr,
+            &token,
+            "tool_call",
+            json!({
+                "name": "request_secret",
+                "arguments": {
+                    "label": "SUDO_PASS",
+                    "reason": "Run internal consumer",
+                    "delivery": "secret_ref",
+                    "ttlSeconds": 30
+                }
+            }),
+        )
+        .await
+    });
+
+    let (request_id, _) = wait_for_secret_item(&h.state, &h.thread_id).await;
+    let (status, body) = http_post_json(
+        h.addr,
+        &format!("/api/threads/{}/secret-requests/{request_id}/respond", h.thread_id),
+        &h.operate_token,
+        &json!({ "action": "submit", "value": secret }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(!body.contains(secret));
+
+    let mcp_result = mcp_task.await.expect("mcp join");
+    let sref = mcp_result["structuredContent"]["secretRef"]
+        .as_str()
+        .expect("secretRef")
+        .to_owned();
+
+    let mut cmd = tokio::process::Command::new("/bin/sh");
+    cmd.args(["-c", "pw=$(\"$SUDO_ASKPASS\"); printf 'echo=%s' \"$pw\""]);
+    let out = cgear_server::run_command_with_secret(
+        &h.state.secret_requests,
+        cgear_server::SecretSource::SecretRef(sref.clone()),
+        cgear_server::SecretInjectionMode::SudoAskpass,
+        cmd,
+    )
+    .await
+    .expect("run command with secret_ref");
+    assert_eq!(out.exit_code, Some(0));
+    assert_eq!(out.stdout, "echo=[REDACTED]");
+    assert!(h.state.secret_requests.consume_secret_ref(&sref).is_err());
+    assert!(h.state.secret_requests.active_file_paths().is_empty());
+    assert_eq!(count_secret_occurrences_in_sqlite(&h.state, secret), 0);
+}

@@ -21,7 +21,7 @@ use super::*;
 pub(super) fn definitions() -> Vec<Value> {
     vec![json!({
         "name": "request_secret",
-        "description": "Ask the user for a secret via a masked card. Defaults to delivery=\"file\" (0600 expiring file, returns filePath or files map). Supports delivery=\"secret_ref\" (one-use opaque handle for C-Gear tools) and optional clientRequestId idempotency.",
+        "description": "Ask the user for a secret via a masked card. Defaults to delivery=\"file\" (0600 expiring file, returns filePath or files map for shell commands). delivery=\"secret_ref\" returns a single-use opaque handle reserved for server-internal secret consumers (not accepted as an argument by other MCP tools). Supports optional clientRequestId idempotency scoped to the calling run and session epoch.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -222,7 +222,7 @@ impl OrchestratorMcpService {
         let run_id = self.scope.parent_run_id.clone();
 
         // Require live caller on a non-archived, non-handoff-locked thread.
-        {
+        let session_epoch = {
             let db = self
                 .orchestrator
                 .db()
@@ -273,10 +273,14 @@ impl OrchestratorMcpService {
                     "Cannot request a secret from a completed run.",
                 ));
             }
-        }
+            ProjectionStore::get_active_provider_session(conn, &thread_id)
+                .map_err(|e| McpToolError::internal(e.to_string()))?
+                .map(|s| s.session_epoch)
+                .unwrap_or(0)
+        };
 
         let idempotency_guard = if let Some(ref cid) = client_request_id {
-            match manager.claim_idempotency(&thread_id, cid) {
+            match manager.claim_idempotency(&thread_id, &run_id, session_epoch, cid) {
                 IdempotencyClaim::Replay(cached) => return Ok(cached),
                 IdempotencyClaim::Wait(mut rx) => {
                     let _ = tokio::time::timeout(

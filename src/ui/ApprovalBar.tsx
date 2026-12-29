@@ -151,7 +151,8 @@ type PendingAttempt =
   | {
       readonly kind: "answers";
       readonly answers: Record<string, unknown>;
-      readonly payloadKey: string;
+      readonly payloadKey: string | null;
+      readonly containsSecret?: boolean;
     };
 
 interface RequestAttemptState {
@@ -1562,7 +1563,13 @@ function RequestCard(props: RequestCardProps) {
 
   const hasAnswerFor = (question: UserInputQuestion): boolean => {
     const current = draftFor(question.id);
-    if (question.allowCustomAnswer !== false && current.custom.trim() !== "") return true;
+    if (question.allowCustomAnswer !== false) {
+      const hasCustom =
+        question.isSecret === true
+          ? current.custom.length > 0
+          : current.custom.trim() !== "";
+      if (hasCustom) return true;
+    }
     return current.selected.length > 0;
   };
 
@@ -1778,9 +1785,12 @@ function RequestCard(props: RequestCardProps) {
       return;
     }
 
+    const containsSecret = attempt.kind === "answers" && attempt.containsSecret === true;
     const commandId =
+      !containsSecret &&
       existing !== undefined &&
       existing.pendingCommandId !== null &&
+      attempt.payloadKey !== null &&
       existing.pendingPayloadKey === attempt.payloadKey
         ? existing.pendingCommandId
         : crypto.randomUUID();
@@ -1794,9 +1804,10 @@ function RequestCard(props: RequestCardProps) {
       state.inFlight = true;
       state.error = null;
       state.retryable = false;
-      state.lastAttempt = attempt;
-      state.pendingCommandId = commandId;
-      state.pendingPayloadKey = attempt.payloadKey;
+      // Never retain secret-bearing payloads in retry state or serialized payload keys.
+      state.lastAttempt = containsSecret ? null : attempt;
+      state.pendingCommandId = containsSecret ? null : commandId;
+      state.pendingPayloadKey = containsSecret ? null : attempt.payloadKey;
     });
 
     try {
@@ -1825,10 +1836,13 @@ function RequestCard(props: RequestCardProps) {
         const classified = classifyRejectedReceipt(receipt.error);
         updateAttemptState(props.tracker, targetKey, (state) => {
           state.inFlight = false;
-          state.error = classified.message;
-          state.retryable = classified.retryable;
+          state.error = containsSecret
+            ? `${classified.message} Re-enter your secret answer to try again.`
+            : classified.message;
+          state.retryable = containsSecret ? false : classified.retryable;
           state.stale = classified.stale;
-          if (!classified.keepCommandId) {
+          if (containsSecret || !classified.keepCommandId) {
+            state.lastAttempt = null;
             state.pendingCommandId = null;
             state.pendingPayloadKey = null;
           }
@@ -1854,10 +1868,13 @@ function RequestCard(props: RequestCardProps) {
       const classified = classifyDispatchFailure(respondError);
       updateAttemptState(props.tracker, targetKey, (state) => {
         state.inFlight = false;
-        state.error = classified.message;
-        state.retryable = classified.retryable;
+        state.error = containsSecret
+          ? `${classified.message} Re-enter your secret answer to try again.`
+          : classified.message;
+        state.retryable = containsSecret ? false : classified.retryable;
         state.stale = classified.stale;
-        if (!classified.keepCommandId) {
+        if (containsSecret || !classified.keepCommandId) {
+          state.lastAttempt = null;
           state.pendingCommandId = null;
           state.pendingPayloadKey = null;
         }
@@ -1884,6 +1901,7 @@ function RequestCard(props: RequestCardProps) {
     const request = props.request();
     const questionList = request.questions ?? [];
     let answers: Record<string, unknown>;
+    let containsSecret = false;
     if (questionList.length === 0) {
       const text = draftFor("__fallback").custom.trim();
       if (text === "") {
@@ -1897,7 +1915,9 @@ function RequestCard(props: RequestCardProps) {
         const question = questionList[idx];
         if (question === undefined) continue;
         const current = draftFor(question.id);
-        const custom = current.custom.trim();
+        const isSecret = question.isSecret === true;
+        // Preserve leading/trailing whitespace verbatim for secret answers.
+        const custom = isSecret ? current.custom : current.custom.trim();
         let answer: string | string[] | null = null;
         if (question.allowCustomAnswer !== false && custom !== "") {
           answer = custom;
@@ -1925,6 +1945,7 @@ function RequestCard(props: RequestCardProps) {
         .filter((q) => q.isSecret === true)
         .map((q) => q.id);
       if (secretIds.length > 0) {
+        containsSecret = true;
         updateQuestionDraftState(props.tracker, targetKey, (state) => {
           const nextAnswers = { ...state.answers };
           for (const id of secretIds) {
@@ -1938,7 +1959,8 @@ function RequestCard(props: RequestCardProps) {
     await dispatchAttempt({
       kind: "answers",
       answers,
-      payloadKey: answersPayloadKey(answers),
+      payloadKey: containsSecret ? null : answersPayloadKey(answers),
+      containsSecret,
     });
   };
 

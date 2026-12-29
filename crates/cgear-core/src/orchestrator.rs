@@ -101,6 +101,18 @@ type TerminalSettlement = dyn Fn(&ThreadId, &CommandId) + Send + Sync;
 type TerminalCleanup = dyn Fn(&[ThreadId]) + Send + Sync;
 type SessionActiveCheck = dyn Fn(&str) -> bool + Send + Sync;
 
+struct PendingSecretAnswer {
+    value: zeroize::Zeroizing<String>,
+    expires_at: std::time::Instant,
+}
+
+const SECRET_ANSWER_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+fn sweep_expired_secret_answers(map: &mut HashMap<RequestId, PendingSecretAnswer>) {
+    let now = std::time::Instant::now();
+    map.retain(|_, entry| entry.expires_at > now);
+}
+
 /// Core orchestration engine that serializes commands, enforces unified permission
 /// narrowing, manages delegations and the notification mailbox, and commits every state
 /// transition atomically through `EventSink`.
@@ -125,7 +137,7 @@ pub struct Orchestrator {
     session_closer: Arc<RwLock<Option<crate::effect_worker::ThreadSessionCloser>>>,
     topic_scratch_root: Arc<RwLock<Option<std::path::PathBuf>>>,
     session_active_check: Arc<RwLock<Option<Arc<SessionActiveCheck>>>>,
-    secret_answers: Arc<StdMutex<HashMap<RequestId, zeroize::Zeroizing<String>>>>,
+    secret_answers: Arc<StdMutex<HashMap<RequestId, PendingSecretAnswer>>>,
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -168,14 +180,48 @@ impl Orchestrator {
     }
 
     /// Consumes and removes one-time in-memory secret `UserInput` answers for `request_id`.
-    /// Never stored in SQLite, events, projections, or logs.
+    /// Sweeps any expired entries on every call. Never stored in SQLite, events, projections, or logs.
     pub fn take_secret_answers(&self, request_id: &RequestId) -> Option<serde_json::Value> {
-        let raw = self
+        let entry = {
+            let mut map = self
+                .secret_answers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            sweep_expired_secret_answers(&mut map);
+            map.remove(request_id)
+        }?;
+        serde_json::from_str::<serde_json::Value>(&entry.value).ok()
+    }
+
+    /// Stores one-time in-memory secret answers with an explicit TTL (sweeps expired entries first).
+    pub fn store_secret_answers_with_ttl(
+        &self,
+        request_id: RequestId,
+        raw_json: zeroize::Zeroizing<String>,
+        ttl: std::time::Duration,
+    ) {
+        let mut map = self
             .secret_answers
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(request_id)?;
-        serde_json::from_str::<serde_json::Value>(&raw).ok()
+            .unwrap_or_else(|e| e.into_inner());
+        sweep_expired_secret_answers(&mut map);
+        map.insert(
+            request_id,
+            PendingSecretAnswer {
+                value: raw_json,
+                expires_at: std::time::Instant::now() + ttl,
+            },
+        );
+    }
+
+    /// Number of undelivered in-memory secret answer entries (after sweeping expired ones).
+    pub fn pending_secret_answer_count(&self) -> usize {
+        let mut map = self
+            .secret_answers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        sweep_expired_secret_answers(&mut map);
+        map.len()
     }
 
     pub fn set_session_active_check(&self, check: impl Fn(&str) -> bool + Send + Sync + 'static) {
@@ -1212,10 +1258,7 @@ impl Orchestrator {
                     && matches!(decision, CommandDecision::Commit(_))
                 {
                     inserted_secret_request_id = Some(req_id.clone());
-                    self.secret_answers
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(req_id, secret_json);
+                    self.store_secret_answers_with_ttl(req_id, secret_json, SECRET_ANSWER_TTL);
                 }
                 if prepared && let CommandDecision::Commit(commit) = &decision {
                     for event in &commit.events {
