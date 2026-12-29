@@ -108,6 +108,24 @@ impl Matrix {
         Matrix([1.0, 0.0, 0.0, 1.0, x, y])
     }
 
+    fn inverse(self) -> Option<Matrix> {
+        let [a, b, c, d, e, f] = self.0;
+        let det = a * d - b * c;
+        if !det.is_finite() || det.abs() <= 1e-12 {
+            return None;
+        }
+        let inv = 1.0 / det;
+        let out = Matrix([
+            d * inv,
+            -b * inv,
+            -c * inv,
+            a * inv,
+            (c * f - d * e) * inv,
+            (b * e - a * f) * inv,
+        ]);
+        out.0.iter().all(|v| v.is_finite()).then_some(out)
+    }
+
     /// Reads a `transform` attribute.
     fn parse(text: &str) -> Matrix {
         let mut matrix = Matrix::IDENTITY;
@@ -498,6 +516,13 @@ fn drawn(points: &[[f64; 2]], style: &Style) -> Vec<[[f64; 2]; 2]> {
     shown
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct SavedState {
+    matrix: Option<Matrix>,
+    alpha: Option<f64>,
+    dashed: Option<bool>,
+}
+
 /// A canvas being recorded.
 #[derive(Debug, Default)]
 struct Building {
@@ -507,6 +532,8 @@ struct Building {
     sheet: Option<Sheet>,
     /// Clips that are still open.
     open: usize,
+    /// Saved states corresponding to unmatched `CanvasOp::Save` calls.
+    saved: Vec<SavedState>,
     /// The state the canvas is known to be in.
     matrix: Option<Matrix>,
     alpha: Option<f64>,
@@ -516,19 +543,47 @@ struct Building {
 impl Building {
     fn save(&mut self) {
         self.ops.push(CanvasOp::Save);
+        self.saved.push(SavedState {
+            matrix: self.matrix,
+            alpha: self.alpha,
+            dashed: self.dashed,
+        });
     }
 
     fn restore(&mut self) {
         self.ops.push(CanvasOp::Restore);
-        (self.matrix, self.alpha, self.dashed) = (None, None, None);
+        if let Some(state) = self.saved.pop() {
+            self.matrix = state.matrix;
+            self.alpha = state.alpha;
+            self.dashed = state.dashed;
+        } else {
+            (self.matrix, self.alpha, self.dashed) = (None, None, None);
+        }
     }
 
+    /// Emits a relative `CanvasOp::Transform` instead of `CanvasOp::SetTransform`
+    /// so backends whose `setTransform` overwrites the device-pixel-ratio base
+    /// matrix (NSH Web 0.11.x) keep HiDPI and zoom scaling intact.
     fn place(&mut self, matrix: Matrix) {
-        if self.matrix != Some(matrix) {
-            self.ops
-                .push(CanvasOp::SetTransform(matrix.0.map(constant)));
+        let current = self.matrix.unwrap_or(Matrix::IDENTITY);
+        if current == matrix {
             self.matrix = Some(matrix);
+            return;
         }
+        let Some(inverse) = current.inverse() else {
+            return;
+        };
+        let delta = inverse.then(matrix);
+        if !delta.0.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let ops = delta.0.map(constant);
+        let applied = Matrix(delta.0.map(|v| f64::from(v as f32)));
+        if applied.0 == Matrix::IDENTITY.0 {
+            return;
+        }
+        self.ops.push(CanvasOp::Transform(ops));
+        self.matrix = Some(current.then(applied));
     }
 
     fn alpha(&mut self, alpha: f64) {
@@ -554,6 +609,9 @@ impl Building {
             Clip::Union(shapes) => {
                 self.ops.push(CanvasOp::BeginPath);
                 for (matrix, shape) in shapes {
+                    if matrix.inverse().is_none() {
+                        continue;
+                    }
                     self.place(*matrix);
                     self.ops
                         .extend(shape.path.iter().cloned().map(CanvasOp::Path));
@@ -1094,6 +1152,10 @@ impl<'a, 'i: 'a> Canvas<'a, 'i> {
         });
         let layer = self.layer();
         layer.sheet = Some(sheet);
+        let singular = place.matrix.inverse().is_none();
+        if singular {
+            layer.save();
+        }
         layer.place(place.matrix);
         layer.alpha(alpha);
         if strokes {
@@ -1109,6 +1171,9 @@ impl<'a, 'i: 'a> Canvas<'a, 'i> {
         layer.ops.push(op);
         if shadow.is_some() {
             layer.ops.push(CanvasOp::ShadowColor(Color::TRANSPARENT));
+        }
+        if singular {
+            layer.restore();
         }
     }
 
