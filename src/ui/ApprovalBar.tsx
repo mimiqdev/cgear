@@ -940,7 +940,10 @@ export function ApprovalBar(props: ApprovalBarProps) {
               testID="approval-topic-switcher"
               class="min-w-0 flex-row flex-wrap items-center justify-between gap-x-2 gap-y-1.5 rounded-xl border border-border/75 bg-card px-3 py-2 shadow-xs"
             >
-              <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
+              <View
+                testID="approval-topic-switcher-left"
+                class="flex-1 min-w-[176px] flex-row items-center gap-1.5"
+              >
                 <View
                   class="size-2 shrink-0 rounded-full"
                   classList={{
@@ -949,13 +952,19 @@ export function ApprovalBar(props: ApprovalBarProps) {
                   }}
                   style={statusMarkStyle(themeStyle(), 8)}
                 />
-                <Text class="shrink-0 text-xs font-semibold text-foreground">
+                <Text
+                  testID="approval-topic-switcher-kind"
+                  class="shrink-0 text-xs font-semibold text-foreground"
+                >
                   {topicAttentionFocus().focused !== null
                     ? formatAttentionKindLabel(topicAttentionFocus().focused!.item.requestKind)
                     : "Needs You"}
                 </Text>
                 <Text class="shrink-0 text-xs text-muted-foreground/60">·</Text>
-                <Text class="min-w-0 flex-1 truncate text-xs text-muted-foreground">
+                <Text
+                  testID="approval-topic-switcher-title"
+                  class="min-w-0 flex-1 truncate text-xs text-muted-foreground"
+                >
                   {topicAttentionFocus().focused?.threadTitle ??
                     topicAttentionFocus().focused?.item.title ??
                     "Topic attention"}
@@ -968,7 +977,10 @@ export function ApprovalBar(props: ApprovalBarProps) {
                   </View>
                 </If>
               </View>
-              <View class="shrink-0 flex-row items-center gap-1">
+              <View
+                testID="approval-topic-switcher-actions"
+                class="shrink-0 flex-row items-center gap-1"
+              >
                 <If
                   when={
                     topicAttentionFocus().focused?.item.requestKind === "automation_paused" &&
@@ -1912,7 +1924,10 @@ function RequestCard(props: RequestCardProps) {
       class="min-w-0 gap-0 overflow-hidden rounded-xl border border-border/75 bg-card py-0 shadow-xs"
     >
       <View class="min-w-0 flex-row flex-wrap items-center justify-between gap-x-2 gap-y-1 px-3 py-2">
-        <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
+        <View
+          testID={`approval-header-left-${targetRequestId}`}
+          class="flex-1 min-w-[176px] flex-row items-center gap-1.5"
+        >
           <View
             class="size-2 shrink-0 rounded-full"
             classList={{
@@ -1925,7 +1940,10 @@ function RequestCard(props: RequestCardProps) {
             }}
             style={statusMarkStyle(themeStyle(), 8)}
           />
-          <Text class="shrink-0 text-xs font-semibold text-foreground">
+          <Text
+            testID={`approval-kind-${targetRequestId}`}
+            class="shrink-0 text-xs font-semibold text-foreground"
+          >
             {requestKindLabel(props.request().kind)}
           </Text>
           <If when={sourceThreadLabel() !== null}>
@@ -1954,7 +1972,10 @@ function RequestCard(props: RequestCardProps) {
           </If>
         </View>
 
-        <View class="shrink-0 flex-row items-center gap-1">
+        <View
+          testID={`approval-header-actions-${targetRequestId}`}
+          class="shrink-0 flex-row items-center gap-1"
+        >
           <If when={questionMode() && totalQuestions() > 1}>
             <View
               testID={`question-stepper-${targetRequestId}`}

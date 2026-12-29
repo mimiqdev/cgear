@@ -2,6 +2,25 @@ import { describe, expect, open, test } from "nsh/test";
 
 import { MULTILINE_COMMAND } from "./approvalCard.fixture";
 
+type LayoutBox = { x: number; y: number; width: number; height: number };
+
+function assertNonOverlappingHeader(
+  left: LayoutBox | null,
+  right: LayoutBox | null,
+  context: string,
+) {
+  expect(left).not.toBeNull();
+  expect(right).not.toBeNull();
+  if (!left || !right) return;
+  const sameRowClear = left.x + left.width <= right.x + 0.5;
+  const wrappedCleanly = right.y >= left.y + left.height - 0.5;
+  if (!sameRowClear && !wrappedCleanly) {
+    throw new Error(
+      `${context} overlapped: left=${JSON.stringify(left)} right=${JSON.stringify(right)}`,
+    );
+  }
+}
+
 async function openFixture(width = 960, height = 760) {
   return open("./approvalCard.fixture.tsx", { platform: "linux", width, height });
 }
@@ -107,6 +126,9 @@ describe("ApprovalBar unified card redesign", () => {
           await app.waitFor("id:approval-card-req-cmd-1");
           for (const id of [
             "approval-card-req-cmd-1",
+            "approval-header-left-req-cmd-1",
+            "approval-kind-req-cmd-1",
+            "approval-header-actions-req-cmd-1",
             "approve-req-cmd-1",
             "deny-req-cmd-1",
             "feedback-toggle-req-cmd-1",
@@ -121,10 +143,32 @@ describe("ApprovalBar unified card redesign", () => {
               expect(box.x + box.width).toBeLessThanOrEqual(width + 1);
             }
           }
+          assertNonOverlappingHeader(
+            app.layout("id:approval-header-left-req-cmd-1"),
+            app.layout("id:approval-header-actions-req-cmd-1"),
+            `approval card header groups (${width}px ${themeBtn})`,
+          );
+          assertNonOverlappingHeader(
+            app.layout("id:approval-kind-req-cmd-1"),
+            app.layout("id:approval-header-actions-req-cmd-1"),
+            `approval card kind label vs actions (${width}px ${themeBtn})`,
+          );
+          assertNonOverlappingHeader(
+            app.layout("id:approval-thread-name-req-cmd-1"),
+            app.layout("id:approval-header-actions-req-cmd-1"),
+            `approval card thread name vs actions (${width}px ${themeBtn})`,
+          );
 
           await app.press("id:scenario-summary-interrupted");
           await app.waitFor("id:approval-topic-switcher");
-          for (const id of ["approval-topic-switcher", "approval-bar-resummarize"]) {
+          for (const id of [
+            "approval-topic-switcher",
+            "approval-topic-switcher-left",
+            "approval-topic-switcher-kind",
+            "approval-topic-switcher-title",
+            "approval-topic-switcher-actions",
+            "approval-bar-resummarize",
+          ]) {
             const box = app.layout(`id:${id}`);
             expect(box).not.toBeNull();
             if (box) {
@@ -132,6 +176,26 @@ describe("ApprovalBar unified card redesign", () => {
               expect(box.x + box.width).toBeLessThanOrEqual(width + 1);
             }
           }
+          assertNonOverlappingHeader(
+            app.layout("id:approval-topic-switcher-left"),
+            app.layout("id:approval-topic-switcher-actions"),
+            `standalone switcher header groups (${width}px ${themeBtn})`,
+          );
+          assertNonOverlappingHeader(
+            app.layout("id:approval-topic-switcher-kind"),
+            app.layout("id:approval-topic-switcher-actions"),
+            `standalone switcher kind label vs actions (${width}px ${themeBtn})`,
+          );
+          assertNonOverlappingHeader(
+            app.layout("id:approval-topic-switcher-title"),
+            app.layout("id:approval-topic-switcher-actions"),
+            `standalone switcher title vs actions (${width}px ${themeBtn})`,
+          );
+          assertNonOverlappingHeader(
+            app.layout("id:approval-topic-switcher-kind"),
+            app.layout("id:approval-bar-resummarize"),
+            `standalone switcher kind label vs Re-summarize (${width}px ${themeBtn})`,
+          );
         }
       } finally {
         app.dispose();
