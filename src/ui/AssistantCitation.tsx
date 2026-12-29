@@ -18,6 +18,7 @@ import {
   ASSISTANT_CITATION_MAX_COMMENT_LENGTH,
   ASSISTANT_CITATION_MAX_TEXT_LENGTH,
   assistantCitationCommentChanged,
+  assistantCitationContextSnippet,
   assistantCitationExcerptPreview,
   assistantCitationLabel,
   serializeAssistantCitation,
@@ -718,6 +719,12 @@ export function AssistantCitationEmbed(props: AssistantCitationEmbedProps) {
   const wholeResponse = computed(
     () => props.citation.prefix === "" && props.citation.suffix === "",
   );
+  const prefixPreview = computed(() =>
+    assistantCitationContextSnippet(props.citation.prefix, "prefix", 20),
+  );
+  const suffixPreview = computed(() =>
+    assistantCitationContextSnippet(props.citation.suffix, "suffix", 20),
+  );
   const label = computed(() => {
     const { comment: _comment, ...quoted } = props.citation;
     return `Go to quoted response: ${assistantCitationLabel(quoted)}`;
@@ -726,38 +733,50 @@ export function AssistantCitationEmbed(props: AssistantCitationEmbedProps) {
   return (
     <View
       testID={props.testID ?? "assistant-citation-embed"}
-      class="min-w-0"
+      class="w-full min-w-0 max-w-full"
       classList={{
         "mt-2": !props.leading,
         "mb-2": !props.trailing,
       }}
     >
-      <Button
-        variant="ghost"
+      <View
+        role="button"
+        focusable
         onPress={() => props.onJumpToCitation?.(props.citation)}
         accessibilityLabel={label()}
         testID="assistant-citation-embed-link"
-        class="h-auto w-full min-w-0 justify-start rounded-lg bg-black/10 px-2.5 py-1.5 text-left hover:bg-black/15 active:opacity-85 focus-visible:ring-2 focus-visible:ring-ring dark:bg-black/35 dark:hover:bg-black/50"
+        class="w-full min-w-0 max-w-full cursor-pointer overflow-hidden rounded-lg border border-foreground/10 bg-black/5 px-2.5 py-1.5 text-left transition-colors hover:bg-black/10 active:opacity-85 focus-visible:ring-2 focus-visible:ring-ring dark:bg-black/35 dark:hover:bg-black/50"
       >
-        <If when={wholeResponse()}>
-          <Text class="line-clamp-2 text-xs leading-relaxed text-muted-foreground">
-            {flattenText(props.citation.text)}
-          </Text>
-        </If>
-        <If when={!wholeResponse()}>
-          <Text class="line-clamp-2 text-xs leading-relaxed text-muted-foreground">
-            {props.citation.prefix !== "" ? `…${flattenText(props.citation.prefix)}` : ""}
-            <Text class="rounded-sm bg-foreground/12 px-0.5 text-foreground">
+        <View class="min-w-0 max-w-full border-l-2 border-foreground/25 pl-2">
+          <If when={wholeResponse()}>
+            <Text
+              testID="assistant-citation-embed-text"
+              class="min-w-0 max-w-full whitespace-normal line-clamp-3 text-xs leading-relaxed text-muted-foreground"
+            >
               {flattenText(props.citation.text)}
             </Text>
-            {props.citation.suffix !== "" ? `${flattenText(props.citation.suffix)}…` : ""}
-          </Text>
-        </If>
-      </Button>
+          </If>
+          <If when={!wholeResponse()}>
+            <Text
+              testID="assistant-citation-embed-text"
+              class="min-w-0 max-w-full whitespace-normal line-clamp-3 text-xs leading-relaxed text-muted-foreground"
+            >
+              {prefixPreview() !== "" ? `…${prefixPreview()}` : ""}
+              <Text
+                testID="assistant-citation-embed-highlight"
+                class="rounded-sm bg-foreground/15 px-0.5 font-medium text-foreground"
+              >
+                {flattenText(props.citation.text)}
+              </Text>
+              {suffixPreview() !== "" ? `${suffixPreview()}…` : ""}
+            </Text>
+          </If>
+        </View>
+      </View>
       <If when={Boolean(props.citation.comment?.trim())}>
         <Text
           testID="assistant-citation-embed-comment"
-          class="mt-1.5 text-sm leading-relaxed text-message-foreground select-text"
+          class="mt-1.5 min-w-0 max-w-full whitespace-normal text-sm leading-relaxed text-message-foreground select-text"
         >
           {props.citation.comment ?? ""}
         </Text>
