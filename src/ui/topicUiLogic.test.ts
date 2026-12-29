@@ -20,6 +20,8 @@ import {
   narrowRuntimeModeToCeiling,
   reconcileLeadModelSelection,
   resolveDefaultLeadEnvironmentId,
+  resolveEffectiveProjectId,
+  resolveTopicBoundProjectId,
   resolveTopicEnforcementBadge,
   resolveTopicProjectsIndicator,
   saveLastUsedLeadModel,
@@ -321,6 +323,106 @@ describe("topicUiLogic", () => {
         topicByLeadThread: null,
       }),
     ).toBe(false);
+  });
+
+  test("resolveTopicBoundProjectId and resolveEffectiveProjectId resolve primary, fallback, and unbound projects", () => {
+    const projects: ProjectShell[] = [
+      {
+        id: "proj_scratch_1",
+        title: "Scratch",
+        workspaceRoot: "/tmp/scratch",
+        projectKind: "topic_scratch",
+        defaultModelSelection: null,
+        archivedAt: null,
+        createdAt: "2026-12-26T10:00:00Z",
+        updatedAt: "2026-12-26T10:00:00Z",
+      },
+      {
+        id: "proj_a",
+        title: "Repo A",
+        workspaceRoot: "/repo/a",
+        projectKind: "user",
+        defaultModelSelection: null,
+        archivedAt: null,
+        createdAt: "2026-12-26T10:00:00Z",
+        updatedAt: "2026-12-26T10:00:00Z",
+      },
+      {
+        id: "proj_b",
+        title: "Repo B",
+        workspaceRoot: "/repo/b",
+        projectKind: "user",
+        defaultModelSelection: null,
+        archivedAt: null,
+        createdAt: "2026-12-26T10:00:00Z",
+        updatedAt: "2026-12-26T10:00:00Z",
+      },
+    ];
+
+    const primaryTopic = makeTopic({
+      projects: [
+        { topicId: "topic_1", projectId: "proj_a", isPrimary: false, note: "", addedAt: "2026-12-26T10:00:00Z" },
+        { topicId: "topic_1", projectId: "proj_b", isPrimary: true, note: "", addedAt: "2026-12-26T10:00:00Z" },
+      ],
+    });
+    const noPrimaryTopic = makeTopic({
+      projects: [
+        { topicId: "topic_1", projectId: "proj_a", isPrimary: false, note: "", addedAt: "2026-12-26T10:00:00Z" },
+        { topicId: "topic_1", projectId: "proj_b", isPrimary: false, note: "", addedAt: "2026-12-26T10:00:00Z" },
+      ],
+    });
+    const unboundTopic = makeTopic({ projects: [] });
+
+    expect(resolveTopicBoundProjectId(primaryTopic, projects)).toBe("proj_b");
+    expect(resolveTopicBoundProjectId(noPrimaryTopic, projects)).toBe("proj_a");
+    expect(resolveTopicBoundProjectId(unboundTopic, projects)).toBe(null);
+
+    expect(
+      resolveEffectiveProjectId({
+        thread: { id: "th_lead_1", projectId: "proj_scratch_1" },
+        topics: [primaryTopic],
+        projects,
+        fallbackProjectId: "proj_scratch_1",
+      }),
+    ).toBe("proj_b");
+    expect(
+      resolveEffectiveProjectId({
+        thread: { id: "th_lead_1", projectId: "proj_scratch_1" },
+        topics: [noPrimaryTopic],
+        projects,
+      }),
+    ).toBe("proj_a");
+    expect(
+      resolveEffectiveProjectId({
+        thread: { id: "th_lead_1", projectId: "proj_scratch_1" },
+        topics: [unboundTopic],
+        projects,
+        fallbackProjectId: "proj_scratch_1",
+      }),
+    ).toBe(null);
+    expect(
+      resolveEffectiveProjectId({
+        thread: { id: "th_worker_1", projectId: "proj_a" },
+        topics: [primaryTopic],
+        projects,
+      }),
+    ).toBe("proj_a");
+    expect(
+      resolveEffectiveProjectId({
+        thread: null,
+        topics: [primaryTopic],
+        projects,
+        fallbackProjectId: "proj_scratch_1",
+      }),
+    ).toBe(null);
+    expect(
+      resolveEffectiveProjectId({
+        thread: null,
+        topics: [primaryTopic],
+        projects,
+        fallbackProjectId: "proj_a",
+      }),
+    ).toBe("proj_a");
   });
 
   test("formatLeadModeLabel and selectLeadProviderAndModel support full mode", () => {

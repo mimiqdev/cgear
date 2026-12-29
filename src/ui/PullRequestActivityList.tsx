@@ -18,7 +18,12 @@ import {
   Skeleton,
   Spinner,
 } from "nsh-shadcn";
-import type { PullRequestActivityEntry, PullRequestActivityKind, PullRequestInfo } from "../contracts";
+import type {
+  ProjectId,
+  PullRequestActivityEntry,
+  PullRequestActivityKind,
+  PullRequestInfo,
+} from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { describeError } from "./logic";
 import { TimelineMarkdown } from "./MarkdownExtensions";
@@ -72,6 +77,7 @@ export function PullRequestActivityList(props: {
   pr: PullRequestInfo;
   kind: PullRequestActivityKind;
   revision: number;
+  projectId?: ProjectId | null;
   waitForHead?: boolean;
   linked?: boolean;
 }) {
@@ -81,7 +87,7 @@ export function PullRequestActivityList(props: {
   const error = signal<string | null>(null);
   const nextPage = signal<number | undefined>(undefined);
   const scope = computed(() => JSON.stringify([
-    props.registry.activeEnvironmentId(), props.registry.activeThreadId(),
+    props.registry.activeEnvironmentId(), props.projectId ?? null, props.registry.activeThreadId(),
     props.pr.url, props.pr.number, props.pr.headBranch, props.kind, props.revision,
     props.kind === "artifacts" ? props.pr.headSha : undefined,
   ]));
@@ -92,11 +98,12 @@ export function PullRequestActivityList(props: {
 
   async function load(page: number) {
     const env = props.registry.activeEnvironmentId();
+    const projectId = props.projectId ?? null;
     const thread = props.registry.activeThreadId();
     const { kind, pr } = props;
     const key = scope();
     controller?.abort();
-    if (!env || !thread || !kind) return;
+    if (!env || (!projectId && !thread) || !kind) return;
     const request = new AbortController();
     controller = request;
     const valid = () => !request.signal.aborted && scope() === key;
@@ -104,7 +111,9 @@ export function PullRequestActivityList(props: {
     error.set(null);
     retryPage = page;
     try {
-      const result = await props.registry.fetchPullRequestActivity(env, thread, pr, kind, page, request.signal, props.linked);
+      const result = projectId
+        ? await props.registry.fetchProjectPullRequestActivity(env, projectId, pr, kind, page, request.signal, props.linked)
+        : await props.registry.fetchPullRequestActivity(env, thread!, pr, kind, page, request.signal, props.linked);
       if (!valid()) return;
       if (result.number !== pr.number || result.kind !== kind || result.headBranch !== pr.headBranch) {
         throw new Error("Pull request changed. Refresh the pull request.");

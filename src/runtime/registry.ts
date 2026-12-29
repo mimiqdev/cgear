@@ -239,6 +239,11 @@ import {
   linkThreadIssue as linkThreadIssueHttp,
   unlinkThreadIssue as unlinkThreadIssueHttp,
   readThreadIssue as readThreadIssueHttp,
+  readProjectIssue as readProjectIssueHttp,
+  readProjectFile as readProjectFileHttp,
+  fetchProjectPullRequestDiscussions as fetchProjectPullRequestDiscussionsHttp,
+  fetchProjectPullRequestActivity as fetchProjectPullRequestActivityHttp,
+  fetchProjectPullRequestDiff as fetchProjectPullRequestDiffHttp,
   commentThreadIssue as commentThreadIssueHttp,
   listProjectIssues as listProjectIssuesHttp,
   listGlobalPullRequests as listGlobalPullRequestsHttp,
@@ -2198,6 +2203,44 @@ export class ClientRegistry {
     );
   }
 
+  async fetchProjectPullRequestDiscussions(
+    environmentId: EnvironmentId, projectId: ProjectId, pr: PullRequestInfo,
+    signal: AbortSignal, after?: string, reviewThreadId?: string, linked?: boolean,
+  ): Promise<PullRequestDiscussionPage> {
+    const connection = this.requireConnection(environmentId);
+    return fetchProjectPullRequestDiscussionsHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)), connection.saved.token,
+      projectId, pr, signal, after, reviewThreadId, linked,
+    );
+  }
+
+  async fetchProjectPullRequestActivity(
+    environmentId: EnvironmentId, projectId: ProjectId, pr: PullRequestInfo,
+    kind: PullRequestActivityKind, page: number, signal: AbortSignal, linked?: boolean,
+  ): Promise<PullRequestActivityPage> {
+    const connection = this.requireConnection(environmentId);
+    return fetchProjectPullRequestActivityHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)), connection.saved.token,
+      projectId, pr, kind, page, signal, linked,
+    );
+  }
+
+  async fetchProjectPullRequestDiff(
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+    pr: PullRequestInfo,
+    signal: AbortSignal,
+  ): Promise<PullRequestDiffResponse> {
+    const connection = this.requireConnection(environmentId);
+    return fetchProjectPullRequestDiffHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      projectId,
+      pr,
+      signal,
+    );
+  }
+
   async fetchPullRequestCiLogs(
     environmentId: EnvironmentId,
     threadId: ThreadId,
@@ -2299,6 +2342,22 @@ export class ClientRegistry {
       buildHttpBaseUrl(targetOf(connection.saved)),
       connection.saved.token,
       threadId,
+      number,
+      options,
+    );
+  }
+
+  async readProjectIssue(
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+    number: number,
+    options?: { host?: string; repository?: string; signal?: AbortSignal },
+  ): Promise<IssueDetail> {
+    const connection = this.requireConnection(environmentId);
+    return readProjectIssueHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      projectId,
       number,
       options,
     );
@@ -2894,6 +2953,24 @@ export class ClientRegistry {
       buildHttpBaseUrl(targetOf(connection.saved)),
       connection.saved.token,
       threadId,
+      path,
+      signal,
+      options,
+    );
+  }
+
+  async readProjectFile(
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+    path: string,
+    signal?: AbortSignal,
+    options?: { allowMissing?: boolean },
+  ): Promise<FileContent> {
+    const connection = this.requireConnection(environmentId);
+    return readProjectFileHttp(
+      buildHttpBaseUrl(targetOf(connection.saved)),
+      connection.saved.token,
+      projectId,
       path,
       signal,
       options,

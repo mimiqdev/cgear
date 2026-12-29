@@ -1662,12 +1662,14 @@ export function RightPanel(props: RightPanelProps) {
               onCreatePullRequest={props.onCreatePullRequest}
               targetPullRequest={requestedPrTarget()}
               onClearTargetPullRequest={() => requestedPrTarget.set(null)}
+              onOpenTopicOverview={props.onOpenTopicOverview}
             />
           </If>
           <If when={activeSurface().kind === "issue"}>
             <IssueDetailPanel
               registry={props.registry}
               targetIssue={requestedIssueTarget()}
+              onOpenTopicOverview={props.onOpenTopicOverview}
               onSelectIssue={(link) =>
                 requestedIssueTarget.set({
                   number: link.number,

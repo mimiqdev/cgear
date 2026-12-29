@@ -14,7 +14,7 @@ import {
   Spinner,
 } from "nsh-shadcn";
 
-import type { PullRequestActivityEntry, PullRequestInfo } from "../contracts";
+import type { ProjectId, PullRequestActivityEntry, PullRequestInfo } from "../contracts";
 import type { ClientRegistry } from "../runtime";
 import { UiIcon } from "./icons";
 import { describeError, type Tone } from "./logic";
@@ -36,6 +36,7 @@ export interface PullRequestTimelineTabProps {
   registry: ClientRegistry;
   pr: PullRequestInfo;
   revision: number;
+  projectId?: ProjectId | null;
   linked?: boolean;
   order: () => PullRequestSortOrder;
   onLinkPress: (url: string) => void;
@@ -76,6 +77,7 @@ export function PullRequestTimelineTab(props: PullRequestTimelineTabProps) {
   const scope = computed(() =>
     JSON.stringify([
       props.registry.activeEnvironmentId(),
+      props.projectId ?? null,
       props.registry.activeThreadId(),
       props.pr.url,
       props.pr.number,
@@ -95,11 +97,12 @@ export function PullRequestTimelineTab(props: PullRequestTimelineTabProps) {
 
   const load = async () => {
     const envId = props.registry.activeEnvironmentId();
+    const projectId = props.projectId ?? null;
     const threadId = props.registry.activeThreadId();
     const key = scope();
     controller?.abort();
     controller = undefined;
-    if (!envId || !threadId) return;
+    if (!envId || (!projectId && !threadId)) return;
     const request = new AbortController();
     controller = request;
     const valid = () => !request.signal.aborted && scope() === key;
@@ -111,35 +114,31 @@ export function PullRequestTimelineTab(props: PullRequestTimelineTabProps) {
       loading: true,
       error: false,
     });
+    const fetchKind = (kind: "commits" | "reviews" | "comments") =>
+      projectId
+        ? props.registry.fetchProjectPullRequestActivity(
+            envId,
+            projectId,
+            props.pr,
+            kind,
+            1,
+            request.signal,
+            props.linked,
+          )
+        : props.registry.fetchPullRequestActivity(
+            envId,
+            threadId!,
+            props.pr,
+            kind,
+            1,
+            request.signal,
+            props.linked,
+          );
     try {
       const [commitsPage, reviewsPage, commentsPage] = await Promise.all([
-        props.registry.fetchPullRequestActivity(
-          envId,
-          threadId,
-          props.pr,
-          "commits",
-          1,
-          request.signal,
-          props.linked,
-        ),
-        props.registry.fetchPullRequestActivity(
-          envId,
-          threadId,
-          props.pr,
-          "reviews",
-          1,
-          request.signal,
-          props.linked,
-        ),
-        props.registry.fetchPullRequestActivity(
-          envId,
-          threadId,
-          props.pr,
-          "comments",
-          1,
-          request.signal,
-          props.linked,
-        ),
+        fetchKind("commits"),
+        fetchKind("reviews"),
+        fetchKind("comments"),
       ]);
       if (!valid()) return;
       commits.set(commitsPage.entries);

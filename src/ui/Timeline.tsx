@@ -82,6 +82,7 @@ import {
 } from "./AttachmentPreviewDialog";
 import { classifyMarkdownLinkUrl } from "./chatMarkdownLinks";
 import { parseCgearThreadLink, resolveCgearThreadLink } from "./needsYouLogic";
+import { isTopicLeadScratchThread, resolveEffectiveProjectId } from "./topicUiLogic";
 import {
   FileQuickPreviewDialog,
   type FileQuickPreviewTarget,
@@ -830,9 +831,42 @@ export function Timeline(props: TimelineProps) {
     if (envId === null || tid === null) return;
     await props.registry.cancelUsageLimitRecovery(envId, tid);
   };
+  const activeTopic = computed(() => {
+    const tid = targetThreadId();
+    const currentStore = store();
+    if (tid === null || currentStore === null) return null;
+    return currentStore.getTopicByLeadThreadId(tid);
+  });
+  const isTopicLead = computed(() => {
+    const tid = targetThreadId();
+    const activeThread = thread();
+    const currentStore = store();
+    const project =
+      activeThread !== null && currentStore !== null
+        ? (currentStore.projects().find((entry) => entry.id === activeThread.projectId) ?? null)
+        : null;
+    return isTopicLeadScratchThread({
+      threadId: tid,
+      project,
+      topicByLeadThread: activeTopic(),
+    });
+  });
+  const effectiveProjectId = computed(() =>
+    resolveEffectiveProjectId({
+      thread: thread(),
+      topicByLeadThread: activeTopic(),
+      projects: store()?.projects(),
+      fallbackProjectId: null,
+    }),
+  );
   const workspaceRoot = computed<string | null>(() => {
     const activeThread = thread();
     if (activeThread === null) return null;
+    if (isTopicLead()) {
+      const pid = effectiveProjectId();
+      if (pid === null) return null;
+      return store()?.projects().find((project) => project.id === pid)?.workspaceRoot ?? null;
+    }
     if (activeThread.workspace?.rootPath) return activeThread.workspace.rootPath;
     return (
       store()?.projects().find((project) => project.id === activeThread.projectId)?.workspaceRoot ??
@@ -842,11 +876,12 @@ export function Timeline(props: TimelineProps) {
   const projectTitle = computed<string | null>(() => {
     const activeThread = thread();
     if (activeThread === null) return null;
-    return (
-      store()?.projects().find((project) => project.id === activeThread.projectId)?.title ?? null
-    );
+    const pid = effectiveProjectId();
+    if (pid === null) return null;
+    return store()?.projects().find((project) => project.id === pid)?.title ?? null;
   });
   const defaultRepo = computed<string | null>(() => {
+    if (isTopicLead()) return null;
     const envId = actionEnvironmentId();
     const tid = targetThreadId();
     if (envId === null || tid === null) return null;
@@ -942,6 +977,15 @@ export function Timeline(props: TimelineProps) {
     if (envId === null || tid === null) {
       return Promise.reject(new Error("Workspace thread is unavailable."));
     }
+    if (isTopicLead()) {
+      const projectId = effectiveProjectId();
+      if (projectId === null) {
+        return Promise.reject(new Error("Bind a project to this Topic to preview files."));
+      }
+      return props.registry.readProjectFile(envId, projectId, path, undefined, {
+        allowMissing: true,
+      });
+    }
     return props.registry.readFile(envId, tid, path, undefined, {allowMissing: true});
   };
   const writeWorkspaceFile = (request: FileWriteRequest): Promise<FileWriteResult> => {
@@ -949,6 +993,11 @@ export function Timeline(props: TimelineProps) {
     const tid = targetThreadId();
     if (envId === null || tid === null) {
       return Promise.reject(new Error("Workspace thread is unavailable."));
+    }
+    if (isTopicLead()) {
+      return Promise.reject(
+        new Error("Topic Lead cannot edit files directly. Open a Worker thread to edit files."),
+      );
     }
     return props.registry.writeFile(envId, tid, request);
   };

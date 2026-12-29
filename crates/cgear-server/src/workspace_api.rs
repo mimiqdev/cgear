@@ -1241,9 +1241,28 @@ pub(crate) async fn get_file_read(
 ) -> ApiResult<FileContent> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
     let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    read_file_for_root(&state, root, query).await
+}
+
+pub(crate) async fn get_project_file_read(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+    Query(query): Query<FileReadQuery>,
+) -> ApiResult<FileContent> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let project = require_user_project(&state, &ProjectId::new(project_id))?;
+    read_file_for_root(&state, project.workspace_root, query).await
+}
+
+async fn read_file_for_root(
+    state: &AppState,
+    root: String,
+    query: FileReadQuery,
+) -> ApiResult<FileContent> {
     let raw_path = query.path;
     let allow_missing = query.allow_missing;
-    let internal_ctx = ServerInternalPaths::from_state(&state);
+    let internal_ctx = ServerInternalPaths::from_state(state);
     let content = tokio::task::spawn_blocking(move || -> Result<FileContent, ApiError> {
         let trimmed = raw_path.trim();
         let (candidate, is_file_url) = strip_local_file_url(trimmed)?;
@@ -3232,6 +3251,24 @@ pub(crate) async fn get_thread_pr_activity(
 ) -> ApiResult<cgear_contracts::PullRequestActivityPage> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
     let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    pull_request_activity_for_root(root, query).await
+}
+
+pub(crate) async fn get_project_pr_activity(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+    Query(query): Query<ActivityQuery>,
+) -> ApiResult<cgear_contracts::PullRequestActivityPage> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let project = require_user_project(&state, &ProjectId::new(project_id))?;
+    pull_request_activity_for_root(project.workspace_root, query).await
+}
+
+async fn pull_request_activity_for_root(
+    root: String,
+    query: ActivityQuery,
+) -> ApiResult<cgear_contracts::PullRequestActivityPage> {
     if query.page == 0 || query.number == 0 {
         return Err(ApiError::bad_request("Invalid PR number or page".to_owned()));
     }
@@ -3277,6 +3314,24 @@ pub(crate) async fn get_thread_pr_diff(
 ) -> ApiResult<cgear_contracts::PullRequestDiffResponse> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
     let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    pull_request_diff_for_root(root, query).await
+}
+
+pub(crate) async fn get_project_pr_diff(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+    Query(query): Query<PullRequestDiffQuery>,
+) -> ApiResult<cgear_contracts::PullRequestDiffResponse> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let project = require_user_project(&state, &ProjectId::new(project_id))?;
+    pull_request_diff_for_root(project.workspace_root, query).await
+}
+
+async fn pull_request_diff_for_root(
+    root: String,
+    query: PullRequestDiffQuery,
+) -> ApiResult<cgear_contracts::PullRequestDiffResponse> {
     if query.number == 0 || query.repo.trim().is_empty() {
         return Err(ApiError::bad_request("Invalid PR number or repository".to_owned()));
     }
@@ -3315,6 +3370,24 @@ pub(crate) async fn get_thread_pr_discussions(
 ) -> ApiResult<cgear_contracts::PullRequestDiscussionPage> {
     authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
     let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    pull_request_discussions_for_root(root, query).await
+}
+
+pub(crate) async fn get_project_pr_discussions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+    Query(query): Query<DiscussionQuery>,
+) -> ApiResult<cgear_contracts::PullRequestDiscussionPage> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    let project = require_user_project(&state, &ProjectId::new(project_id))?;
+    pull_request_discussions_for_root(project.workspace_root, query).await
+}
+
+async fn pull_request_discussions_for_root(
+    root: String,
+    query: DiscussionQuery,
+) -> ApiResult<cgear_contracts::PullRequestDiscussionPage> {
     if !(1..=i32::MAX as u64).contains(&query.number)
         || [query.review_thread_id.as_ref(), query.after.as_ref()]
             .into_iter().flatten()
@@ -3611,7 +3684,39 @@ pub(crate) async fn get_thread_issue_detail(
     let tid = ThreadId::new(thread_id);
     ensure_thread_exists(&state, &tid)?;
     let root = resolve_thread_workspace_root(&state, &tid)?;
+    let linked = if query.host.is_none() && query.repository.is_none() {
+        state.orchestrator.db().lock().ok().and_then(|db| {
+            ProjectionStore::list_thread_issues(db.connection(), &tid)
+                .ok()?
+                .into_iter()
+                .find(|link| link.number == number)
+        })
+    } else {
+        None
+    };
+    issue_detail_for_root(root, number, query, linked).await
+}
 
+pub(crate) async fn get_project_issue_detail(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((project_id, number)): Path<(String, u64)>,
+    Query(query): Query<IssueTargetQuery>,
+) -> ApiResult<cgear_contracts::IssueDetail> {
+    authenticate_with_scope(&state, &headers, AuthScope::OrchestrationRead)?;
+    if number == 0 {
+        return Err(ApiError::bad_request("Issue number must be positive."));
+    }
+    let project = require_user_project(&state, &ProjectId::new(project_id))?;
+    issue_detail_for_root(project.workspace_root, number, query, None).await
+}
+
+async fn issue_detail_for_root(
+    root: String,
+    number: u64,
+    query: IssueTargetQuery,
+    linked: Option<cgear_contracts::ThreadIssueLink>,
+) -> ApiResult<cgear_contracts::IssueDetail> {
     let target = if query.host.is_some() || query.repository.is_some() {
         cgear_workspace::forge_issues::resolve_issue_target(
             Some(std::path::Path::new(&root)),
@@ -3622,34 +3727,26 @@ pub(crate) async fn get_thread_issue_detail(
             query.host.as_deref(),
         )
         .map_err(|err| ApiError::bad_request(err.to_string()))?
+    } else if let Some(link) = linked {
+        cgear_workspace::forge_issues::resolve_issue_target(
+            Some(std::path::Path::new(&root)),
+            Some(&link.url),
+            None,
+            Some(&link.repository),
+            Some(link.number),
+            Some(&link.host),
+        )
+        .map_err(|err| ApiError::bad_request(err.to_string()))?
     } else {
-        let linked = state.orchestrator.db().lock().ok().and_then(|db| {
-            ProjectionStore::list_thread_issues(db.connection(), &tid)
-                .ok()?
-                .into_iter()
-                .find(|link| link.number == number)
-        });
-        if let Some(link) = linked {
-            cgear_workspace::forge_issues::resolve_issue_target(
-                Some(std::path::Path::new(&root)),
-                Some(&link.url),
-                None,
-                Some(&link.repository),
-                Some(link.number),
-                Some(&link.host),
-            )
-            .map_err(|err| ApiError::bad_request(err.to_string()))?
-        } else {
-            cgear_workspace::forge_issues::resolve_issue_target(
-                Some(std::path::Path::new(&root)),
-                None,
-                None,
-                None,
-                Some(number),
-                None,
-            )
-            .map_err(|err| ApiError::bad_request(err.to_string()))?
-        }
+        cgear_workspace::forge_issues::resolve_issue_target(
+            Some(std::path::Path::new(&root)),
+            None,
+            None,
+            None,
+            Some(number),
+            None,
+        )
+        .map_err(|err| ApiError::bad_request(err.to_string()))?
     };
 
     let remote = target.to_remote();
