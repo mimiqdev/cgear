@@ -701,21 +701,20 @@ test("buildTopicSectionItems partitions active vs completed children, collapses 
     threads,
     attentionCount: 1,
   };
-  const activeKey = threadIdentityKey(envId, "w-selected");
   const attentionIds = new Set<ThreadId>(["w-attention" as ThreadId]);
 
-  expect(isTopicChildActiveOrRelevant(envId, doneMergedPr, activeKey, attentionIds)).toBe(false);
-  expect(isTopicChildActiveOrRelevant(envId, openPr, activeKey, attentionIds)).toBe(true);
-  expect(isTopicChildActiveOrRelevant(envId, attention, activeKey, attentionIds)).toBe(true);
-  expect(isTopicChildActiveOrRelevant(envId, selected, activeKey, attentionIds)).toBe(true);
+  expect(isTopicChildActiveOrRelevant(doneMergedPr, attentionIds)).toBe(false);
+  expect(isTopicChildActiveOrRelevant(openPr, attentionIds)).toBe(true);
+  expect(isTopicChildActiveOrRelevant(attention, attentionIds)).toBe(true);
+  // Selection alone must not promote a completed child out of Completed (N).
+  expect(isTopicChildActiveOrRelevant(selected, attentionIds)).toBe(false);
 
-  // Default state: completed children fold into collapsed Completed (3) header.
+  // Default state: completed children (including the selected idle child) fold into collapsed Completed (4) header.
   const collapsed = buildTopicSectionItems({
     entry: baseEntry,
     showArchived: false,
     searchQuery: "",
     threadFilter: "all",
-    activeThreadKey: activeKey,
     attentionThreadIds: attentionIds,
   });
   const isThreadItem = (
@@ -730,33 +729,42 @@ test("buildTopicSectionItems partitions active vs completed children, collapses 
     "w-running",
     "w-waiting",
     "w-attention",
-    "w-selected",
     "w-open-pr",
     "w-parent",
     "w-grand-active",
   ]);
   expect(collapsedHeader).toBeDefined();
   expect(collapsedHeader?.expanded).toBe(false);
-  expect(collapsedHeader?.count).toBe(3);
+  expect(collapsedHeader?.count).toBe(4);
   expect(new Set(collapsedHeader?.threadIds)).toEqual(
-    new Set(["w-merged", "w-settled", "w-settled-grand"]),
+    new Set(["w-selected", "w-merged", "w-settled", "w-settled-grand"]),
   );
 
-  // Expanded per Topic shows completed rows below the header.
+  // Expanded per Topic shows completed rows (including the selected child) below the header with count unchanged.
   const expanded = buildTopicSectionItems({
     entry: baseEntry,
     showArchived: false,
     searchQuery: "",
     threadFilter: "all",
-    activeThreadKey: activeKey,
     attentionThreadIds: attentionIds,
     expandedCompletedTopicKeys: new Set([topicCompletedShelfKey(envId, topic.id)]),
   });
+  const headerIndex = expanded.findIndex(isTopicCompletedHeaderItem);
   const expandedHeader = expanded.find(isTopicCompletedHeaderItem)?.completedHeader;
   expect(expandedHeader?.expanded).toBe(true);
-  const expandedIds = expanded.filter(isThreadItem).map((r) => r.row.thread.id);
-  expect(expandedIds).toContain("w-merged");
-  expect(expandedIds).toContain("w-settled");
+  expect(expandedHeader?.count).toBe(4);
+  const aboveHeaderIds = expanded
+    .slice(0, headerIndex)
+    .filter(isThreadItem)
+    .map((r) => r.row.thread.id);
+  const belowHeaderIds = expanded
+    .slice(headerIndex + 1)
+    .filter(isThreadItem)
+    .map((r) => r.row.thread.id);
+  expect(aboveHeaderIds).not.toContain("w-selected");
+  expect(belowHeaderIds).toContain("w-selected");
+  expect(belowHeaderIds).toContain("w-merged");
+  expect(belowHeaderIds).toContain("w-settled");
 
   // Non-empty search auto-expands matching completed children even when default-collapsed.
   const searched = buildTopicSectionItems({
@@ -764,7 +772,6 @@ test("buildTopicSectionItems partitions active vs completed children, collapses 
     showArchived: false,
     searchQuery: "Merged Feature",
     threadFilter: "all",
-    activeThreadKey: activeKey,
     attentionThreadIds: attentionIds,
   });
   const searchHeader = searched.find(isTopicCompletedHeaderItem)?.completedHeader;

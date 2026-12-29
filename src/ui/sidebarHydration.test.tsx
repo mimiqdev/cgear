@@ -113,6 +113,55 @@ describe("Sidebar shell snapshot hydration", () => {
       await app.waitFor("id:thread-thread-completed-1");
       const completedChildRow = frameOf(app, "thread-thread-completed-1");
       expect(completedChildRow.x).toBe(activeChildRow.x);
+      expect(completedChildRow.y > completedHeader.frame.y).toBe(true);
+
+      // Selecting the completed child keeps it below Completed (1) with the count unchanged.
+      await app.press("id:thread-thread-completed-1");
+      expect(app.texts("id:active-thread")).toContain("thread-completed-1");
+      const completedHeaderAfterSelect = frameOf(app, completedHeader.testID!);
+      const completedChildAfterSelect = frameOf(app, "thread-thread-completed-1");
+      expect(completedChildAfterSelect.y > completedHeaderAfterSelect.y).toBe(true);
+      expect(app.texts(`id:${completedHeader.testID}`)).toContain("Completed (1)");
+    } finally {
+      app.dispose();
+    }
+  });
+
+  test("auto-expands collapsed Completed shelf when navigating to a completed child, while manual collapse still works", async () => {
+    const app = await open("./sidebarHydration.fixture.tsx", {
+      platform: "linux",
+      width: 400,
+      height: 800,
+    });
+    try {
+      await app.waitFor("id:sidebar-topic-topic-1");
+      await app.waitFor("id:thread-thread-worker-1");
+      const findCompletedHeader = () => {
+        const pending = [...app.layoutTree()];
+        for (let node = pending.pop(); node !== undefined; node = pending.pop()) {
+          if ((node.testID ?? "").startsWith("sidebar-topic-completed-header-")) return node;
+          pending.push(...node.children);
+        }
+        return null;
+      };
+      const completedHeader = findCompletedHeader();
+      if (completedHeader === null) {
+        throw new Error("sidebar-topic-completed-header is not on screen");
+      }
+      expect(app.count("id:thread-thread-completed-1")).toBe(0);
+
+      // Navigating while collapsed auto-expands Completed (1) so the thread is visible below it.
+      await app.press("id:open-completed-thread");
+      await app.waitFor("id:thread-thread-completed-1");
+      expect(app.texts("id:active-thread")).toContain("thread-completed-1");
+      const headerAfterNav = frameOf(app, completedHeader.testID!);
+      const childAfterNav = frameOf(app, "thread-thread-completed-1");
+      expect(childAfterNav.y > headerAfterNav.y).toBe(true);
+
+      // Manually collapsing Completed (1) still works while the completed thread remains active.
+      await app.press(`id:${completedHeader.testID}`);
+      expect(app.count("id:thread-thread-completed-1")).toBe(0);
+      expect(app.texts("id:active-thread")).toContain("thread-completed-1");
     } finally {
       app.dispose();
     }

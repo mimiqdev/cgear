@@ -613,12 +613,6 @@ export function Sidebar(props: SidebarProps) {
     const searching = query.trim() !== "";
     const collapsedKeys = collapsedThreadKeys();
     const expandedCompletedKeys = expandedCompletedTopicKeys();
-    const activeEnvId = props.registry.activeEnvironmentId();
-    const activeTid = props.registry.activeThreadId();
-    const activeKey =
-      activeEnvId !== null && activeTid !== null
-        ? threadIdentityKey(activeEnvId, activeTid)
-        : null;
     const rows: ReturnType<typeof buildTopicSectionItems> = [];
     let visibleTopicCount = 0;
     for (const entry of currentEntries) {
@@ -650,7 +644,6 @@ export function Sidebar(props: SidebarProps) {
           searchQuery: query,
           threadFilter: filter,
           collapsedThreadKeys: collapsedKeys,
-          activeThreadKey: activeKey,
           attentionThreadIds,
           expandedCompletedTopicKeys: expandedCompletedKeys,
         });
@@ -672,6 +665,47 @@ export function Sidebar(props: SidebarProps) {
       showHeader,
       showEmptyState: !searching && isAllOrArchived,
     };
+  });
+  let lastAutoExpandedCompletedKey: string | null = null;
+  effect(() => {
+    const activeEnvId = props.registry.activeEnvironmentId();
+    const activeTid = props.registry.activeThreadId();
+    const activeKey =
+      activeEnvId !== null && activeTid !== null
+        ? threadIdentityKey(activeEnvId, activeTid)
+        : null;
+    if (activeKey === null) {
+      lastAutoExpandedCompletedKey = null;
+      return;
+    }
+    const section = topicsSection();
+    if (section.showArchived) return;
+    let matchedShelfKey: string | null = null;
+    let matchedExpanded = false;
+    for (const item of section.rows) {
+      if (!isTopicCompletedHeaderItem(item)) continue;
+      const meta = item.completedHeader;
+      if (
+        meta.environmentId === activeEnvId &&
+        meta.threadIds.includes(activeTid!)
+      ) {
+        matchedShelfKey = topicCompletedShelfKey(meta.environmentId, meta.topicId);
+        matchedExpanded = meta.expanded;
+        break;
+      }
+    }
+    if (matchedShelfKey === null) {
+      lastAutoExpandedCompletedKey = null;
+      return;
+    }
+    if (lastAutoExpandedCompletedKey === activeKey) return;
+    lastAutoExpandedCompletedKey = activeKey;
+    if (!matchedExpanded) {
+      const current = expandedCompletedTopics();
+      if (current[matchedShelfKey] !== true) {
+        expandedCompletedTopics.set({ ...current, [matchedShelfKey]: true });
+      }
+    }
   });
   const topicLeadThreadKeys = computed<ReadonlySet<string>>(() => {
     const keys = new Set<string>();
