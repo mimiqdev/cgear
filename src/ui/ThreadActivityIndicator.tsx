@@ -1,6 +1,6 @@
 import { cleanup, computed, createMotion, effect, Image, reduceMotion, signal, View } from "nsh";
 import type { ThreadActivityKind, ThreadId } from "../contracts";
-import { ICONS } from "./icons";
+import { UiIcon } from "./icons";
 import {
   ACTIVITY_MIN_DISPLAY_MS,
   ACTIVITY_TRANSITION_MS,
@@ -164,9 +164,8 @@ export function ThreadActivityIndicator(props: ThreadActivityIndicatorProps) {
             class="absolute inset-0 items-center justify-center"
             style={exitMotion.style}
           >
-            <Image
-              src={ICONS[icon()]}
-              importantForAccessibility="no"
+            <UiIcon
+              name={icon()}
               class="size-2.5 shrink-0 tint-foreground/85"
             />
           </View>
@@ -180,9 +179,8 @@ export function ThreadActivityIndicator(props: ThreadActivityIndicatorProps) {
             class="absolute inset-0 items-center justify-center"
             style={enterMotion.style}
           >
-            <Image
-              src={ICONS[icon()]}
-              importantForAccessibility="no"
+            <UiIcon
+              name={icon()}
               class="size-2.5 shrink-0 tint-foreground/85"
             />
           </View>

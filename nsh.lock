@@ -2,6 +2,17 @@
   "version": 2,
   "packages": [
     {
+      "name": "kubai-icons-nsh",
+      "version": "0.38.0",
+      "path": "./vendor/kubai-icons-nsh",
+      "module": "kubai-icons-nsh/native",
+      "exports": {
+        "kubai-icons-nsh/duotone": "tsx/duotone.ts",
+        "kubai-icons-nsh/layered": "tsx/layered.ts",
+        "kubai-icons-nsh/line": "tsx/line.ts"
+      }
+    },
+    {
       "name": "nsh-shadcn",
       "version": "0.1.5",
       "source": "crates.io",

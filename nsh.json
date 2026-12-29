@@ -103,6 +103,9 @@
     }
   },
   "dependencies": {
-    "nsh-shadcn": "^0.1.5"
+    "nsh-shadcn": "^0.1.5",
+    "kubai-icons-nsh": {
+      "path": "./vendor/kubai-icons-nsh"
+    }
   }
 }

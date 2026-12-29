@@ -1,4 +1,4 @@
-import { cleanup, computed, effect, Image, signal, Text, untracked, View } from "nsh";
+import { cleanup, computed, effect, signal, Text, untracked, View } from "nsh";
 import {
   Alert,
   AlertDescription,
@@ -33,7 +33,7 @@ import {
   type DiagnosticHopResult,
   type DiagnosticSessionSummary,
 } from "./connectionDiagnosticsLogic";
-import { ICONS } from "./icons";
+import { UiIcon } from "./icons";
 import { describeError, type Tone } from "./logic";
 
 export interface ConnectionDiagnosticsProps {
@@ -527,8 +527,8 @@ export function ConnectionDiagnostics(props: ConnectionDiagnosticsProps) {
                   onPress={toggleDetails}
                   accessibilityLabel="Toggle connection check details"
                 >
-                  <Image
-                    src={detailsExpanded() ? ICONS.chevronDown : ICONS.chevronRight}
+                  <UiIcon
+                    name={detailsExpanded() ? "chevronDown" : "chevronRight"}
                     class="size-3.5 tint-muted-foreground"
                   />
                 </Button>
