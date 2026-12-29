@@ -15,7 +15,6 @@ import { Button as BaseButton, Input as BaseInput } from "nsh/base";
 import {
   Alert,
   AlertDescription,
-  Badge,
   Button,
   Card,
   CardContent,
@@ -41,6 +40,8 @@ import type {
   UserInputQuestion,
 } from "../contracts";
 import { CommandRejectedError, RpcHttpError, type ClientRegistry } from "../runtime";
+import { resolveApprovalPresentation } from "./approvalPresentation";
+import { statusMarkStyle } from "./cgearTheme";
 import { UiIcon, UiIconButton } from "./icons";
 import {
   attentionNotice,
@@ -61,7 +62,6 @@ import { SecretRequestCard } from "./SecretRequestCard";
 import { extractPendingSecretRequests } from "./secretRequest";
 import {
   describeError,
-  formatPayload,
   isQuestionRequest,
   requestKindLabel,
   requestStatusMeta,
@@ -72,6 +72,23 @@ import { UiBadge } from "./primitives";
 
 const SHADCN_INPUT_CLASS =
   "w-full min-w-0 rounded-md border border-input bg-background px-2.5 py-1.5 text-xs text-foreground shadow-xs outline-none transition placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30";
+
+/** High-contrast monochrome primary action consistent across Clean & C-Gear themes in Dark & Light modes. */
+const MONOCHROME_PRIMARY_BUTTON_CLASS =
+  "border border-transparent bg-foreground text-background shadow-xs hover:bg-foreground/90 active:opacity-85 disabled:bg-muted disabled:text-muted-foreground disabled:shadow-none disabled:opacity-100";
+
+const SUBTLE_OUTLINE_BUTTON_CLASS =
+  "border-border/80 bg-transparent text-foreground shadow-none hover:bg-accent/70 dark:bg-transparent dark:hover:bg-accent/60";
+
+interface MergedTopicAttention {
+  readonly index: number;
+  readonly total: number;
+  readonly stale: boolean;
+  readonly isCrossThread: boolean;
+  readonly threadTitle: string | null;
+  readonly onStep: (delta: -1 | 1) => void;
+  readonly onOpenContext: () => void;
+}
 
 interface CardEntry {
   readonly key: string;
@@ -629,16 +646,6 @@ export function ApprovalBar(props: ApprovalBarProps) {
     resummarizeError.set(message === null ? null : { key: focused.key, message });
     resummarizingFromBar.set(false);
   }
-  const hasAny = computed(
-    () =>
-      showTopicSwitcher() ||
-      notice() !== null ||
-      (!holdsBackRequests() && currentEntries().length > 0) ||
-      childEntries().length > 0 ||
-      unloadedChildTasks().length > 0 ||
-      (!holdsBackRequests() && pendingSecretRequests().length > 0),
-  );
-
   // Subscribe to delegated child threads that report pending requests.
   effect(() => {
     const environmentId = activeEnvId();
@@ -729,6 +736,18 @@ export function ApprovalBar(props: ApprovalBarProps) {
     });
   });
 
+  const themeStyle = computed(() => props.registry.themeStyle());
+  const stepFocusedAttention = (delta: -1 | 1): void => {
+    const next = stepAttentionFocus(
+      topicAttentionItems(),
+      topicAttentionFocus().focusedKey,
+      delta,
+    );
+    if (next.focused !== null) {
+      props.onSelectAttentionItem?.(next.focused);
+    }
+  };
+
   // When the Topic attention switcher is anchored on a specific item in the currently
   // displayed thread, scope visible cards and shortcut ownership to that exact item.
   const anchoredSameThreadItem = computed(() => {
@@ -749,6 +768,19 @@ export function ApprovalBar(props: ApprovalBarProps) {
     // thread requestUpdated and shell attentionUpdated; wait for attention reconciliation.
     return all.filter((entry) => entry.request.id === anchored.requestId);
   });
+  const visibleChildEntries = computed<CardEntry[]>(() => {
+    if (holdsBackRequests()) return [];
+    const all = childEntries();
+    if (!showTopicSwitcher()) return all;
+    const focused = topicAttentionFocus().focused;
+    if (focused === null) return [];
+    if (focused.item.threadId === detail()?.thread.id) return [];
+    return all.filter(
+      (entry) =>
+        entry.threadId === focused.item.threadId &&
+        entry.request.id === focused.item.requestId,
+    );
+  });
   const visiblePendingSecretRequests = computed(() => {
     const anchored = anchoredSameThreadItem();
     const all = pendingSecretRequests();
@@ -757,6 +789,79 @@ export function ApprovalBar(props: ApprovalBarProps) {
     if (anchored.requestKind !== "secret_request") return [];
     return all.filter((item) => item.requestId === anchored.requestId);
   });
+  const mergedTopicAttentionKey = computed<string | null>(() => {
+    if (!showTopicSwitcher()) return null;
+    const focused = topicAttentionFocus().focused;
+    if (focused === null) return null;
+    if (
+      focused.item.requestKind === "automation_paused" ||
+      focused.item.requestKind === "summary_interrupted" ||
+      focused.item.requestKind === "secret_request"
+    ) {
+      return null;
+    }
+    const matchCurrent = visibleCurrentEntries().find(
+      (entry) =>
+        entry.threadId === focused.item.threadId &&
+        entry.request.id === focused.item.requestId,
+    );
+    if (matchCurrent !== undefined) {
+      return requestTargetKey(
+        matchCurrent.environmentId,
+        matchCurrent.threadId,
+        matchCurrent.request.id,
+      );
+    }
+    const matchChild = visibleChildEntries().find(
+      (entry) =>
+        entry.threadId === focused.item.threadId &&
+        entry.request.id === focused.item.requestId,
+    );
+    if (matchChild !== undefined) {
+      return requestTargetKey(
+        matchChild.environmentId,
+        matchChild.threadId,
+        matchChild.request.id,
+      );
+    }
+    return null;
+  });
+  const showStandaloneTopicSwitcher = computed(
+    () => showTopicSwitcher() && mergedTopicAttentionKey() === null,
+  );
+  const visibleUnloadedChildTasks = computed<DelegatedTaskRecord[]>(() => {
+    if (holdsBackRequests()) return [];
+    const all = unloadedChildTasks();
+    if (!showTopicSwitcher()) return all;
+    if (mergedTopicAttentionKey() !== null) return [];
+    const focusedThreadId = topicAttentionFocus().focused?.item.threadId;
+    return all.filter((task) => task.childThreadId !== focusedThreadId);
+  });
+  const hasAny = computed(
+    () =>
+      showTopicSwitcher() ||
+      notice() !== null ||
+      visibleCurrentEntries().length > 0 ||
+      visibleChildEntries().length > 0 ||
+      visibleUnloadedChildTasks().length > 0 ||
+      visiblePendingSecretRequests().length > 0,
+  );
+  const mergedTopicAttentionFor = (entry: CardEntry): MergedTopicAttention | null => {
+    const key = requestTargetKey(entry.environmentId, entry.threadId, entry.request.id);
+    if (mergedTopicAttentionKey() !== key) return null;
+    const focus = topicAttentionFocus();
+    const focused = focus.focused;
+    if (focused === null) return null;
+    return {
+      index: focus.focusedIndex,
+      total: topicAttentionItems().length,
+      stale: focused.stale === true,
+      isCrossThread: focused.item.threadId !== detail()?.thread.id,
+      threadTitle: focused.threadTitle ?? null,
+      onStep: stepFocusedAttention,
+      onOpenContext: () => props.onSelectAttentionItem?.(focused),
+    };
+  };
 
   const activeShortcutCardKey = computed<string | null>(() => {
     const anchored = anchoredSameThreadItem();
@@ -783,7 +888,7 @@ export function ApprovalBar(props: ApprovalBarProps) {
         candidates.push(entry.key);
       }
     }
-    for (const entry of childEntries()) {
+    for (const entry of visibleChildEntries()) {
       if (
         isQuestionRequest(entry.request) &&
         entry.request.status === "pending" &&
@@ -828,32 +933,54 @@ export function ApprovalBar(props: ApprovalBarProps) {
 
   return (
     <If when={hasAny()}>
-      <View class="shrink-0 bg-background px-4 pt-2 pb-1">
-        <View class="w-full self-center gap-1.5" style={{ maxWidth: 736 }}>
-          <If when={showTopicSwitcher()}>
+      <View class="min-w-0 shrink-0 bg-background px-4 pt-2 pb-1">
+        <View class="w-full min-w-0 self-center gap-1.5" style={{ maxWidth: 736 }}>
+          <If when={showStandaloneTopicSwitcher()}>
             <View
               testID="approval-topic-switcher"
-              class="flex-row items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/40 px-2.5 py-1.5"
+              class="min-w-0 flex-row flex-wrap items-center justify-between gap-x-2 gap-y-1.5 rounded-xl border border-border/75 bg-card px-3 py-2 shadow-xs"
             >
-              <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
-                <Badge
-                  variant="destructive"
-                  label={
-                    topicAttentionFocus().focused !== null
-                      ? formatAttentionKindLabel(topicAttentionFocus().focused!.item.requestKind)
-                      : "Needs You"
-                  }
+              <View
+                testID="approval-topic-switcher-left"
+                class="flex-1 min-w-[176px] flex-row items-center gap-1.5"
+              >
+                <View
+                  class="size-2 shrink-0 rounded-full"
+                  classList={{
+                    "bg-amber-500": topicAttentionFocus().focused?.stale !== true,
+                    "bg-muted-foreground/50": topicAttentionFocus().focused?.stale === true,
+                  }}
+                  style={statusMarkStyle(themeStyle(), 8)}
                 />
-                <Text class="truncate text-xs font-medium text-foreground">
+                <Text
+                  testID="approval-topic-switcher-kind"
+                  class="shrink-0 text-xs font-semibold text-foreground"
+                >
+                  {topicAttentionFocus().focused !== null
+                    ? formatAttentionKindLabel(topicAttentionFocus().focused!.item.requestKind)
+                    : "Needs You"}
+                </Text>
+                <Text class="shrink-0 text-xs text-muted-foreground/60">·</Text>
+                <Text
+                  testID="approval-topic-switcher-title"
+                  class="min-w-0 flex-1 truncate text-xs text-muted-foreground"
+                >
                   {topicAttentionFocus().focused?.threadTitle ??
                     topicAttentionFocus().focused?.item.title ??
                     "Topic attention"}
                 </Text>
                 <If when={topicAttentionFocus().focused?.stale === true}>
-                  <Badge variant="outline" label="Stale" />
+                  <View class="shrink-0 rounded border border-border/70 bg-muted/50 px-1.5 py-0.5">
+                    <Text class="text-[10px] font-medium leading-none text-muted-foreground">
+                      Stale
+                    </Text>
+                  </View>
                 </If>
               </View>
-              <View class="shrink-0 flex-row items-center gap-1">
+              <View
+                testID="approval-topic-switcher-actions"
+                class="shrink-0 flex-row items-center gap-1"
+              >
                 <If
                   when={
                     topicAttentionFocus().focused?.item.requestKind === "automation_paused" &&
@@ -866,7 +993,7 @@ export function ApprovalBar(props: ApprovalBarProps) {
                     label="Resume"
                     disabled={resumingTopicFromBar()}
                     testID="approval-bar-resume-topic"
-                    class="h-6 px-2 text-[11px]"
+                    class={`h-6 px-2.5 text-[11px] font-medium ${MONOCHROME_PRIMARY_BUTTON_CLASS}`}
                     onPress={() => void handleResumeTopicFromBar()}
                   />
                 </If>
@@ -877,27 +1004,19 @@ export function ApprovalBar(props: ApprovalBarProps) {
                     label={focusedResummarize()?.label ?? ""}
                     disabled={focusedResummarize()?.disabled === true || resummarizingFromBar()}
                     testID="approval-bar-resummarize"
-                    class="h-6 px-2 text-[11px]"
+                    class={`h-6 px-2.5 text-[11px] font-medium ${MONOCHROME_PRIMARY_BUTTON_CLASS}`}
                     onPress={() => void handleResummarizeFromBar()}
                   />
                 </If>
                 <If when={topicAttentionItems().length > 1}>
                   <Button
                     variant="ghost"
-                    size="xs"
-                    label="‹"
+                    size="icon-xs"
+                    icon="chevron-left"
+                    accessibilityLabel="Previous attention request"
                     testID="approval-switcher-prev"
-                    class="h-6 w-6 px-0 text-xs"
-                    onPress={() => {
-                      const next = stepAttentionFocus(
-                        topicAttentionItems(),
-                        topicAttentionFocus().focusedKey,
-                        -1,
-                      );
-                      if (next.focused !== null) {
-                        props.onSelectAttentionItem?.(next.focused);
-                      }
-                    }}
+                    class="size-6 text-muted-foreground hover:text-foreground"
+                    onPress={() => stepFocusedAttention(-1)}
                   />
                 </If>
                 <Text
@@ -909,20 +1028,12 @@ export function ApprovalBar(props: ApprovalBarProps) {
                 <If when={topicAttentionItems().length > 1}>
                   <Button
                     variant="ghost"
-                    size="xs"
-                    label="›"
+                    size="icon-xs"
+                    icon="chevron-right"
+                    accessibilityLabel="Next attention request"
                     testID="approval-switcher-next"
-                    class="h-6 w-6 px-0 text-xs"
-                    onPress={() => {
-                      const next = stepAttentionFocus(
-                        topicAttentionItems(),
-                        topicAttentionFocus().focusedKey,
-                        1,
-                      );
-                      if (next.focused !== null) {
-                        props.onSelectAttentionItem?.(next.focused);
-                      }
-                    }}
+                    class="size-6 text-muted-foreground hover:text-foreground"
+                    onPress={() => stepFocusedAttention(1)}
                   />
                 </If>
                 <If
@@ -932,11 +1043,11 @@ export function ApprovalBar(props: ApprovalBarProps) {
                   }
                 >
                   <Button
-                    variant="outline"
+                    variant="ghost"
                     size="xs"
                     label="View context"
                     testID="approval-switcher-open-context"
-                    class="h-6 px-2 text-[11px]"
+                    class="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
                     onPress={() => {
                       const focused = topicAttentionFocus().focused;
                       if (focused !== null) {
@@ -951,11 +1062,17 @@ export function ApprovalBar(props: ApprovalBarProps) {
           <If when={notice() !== null}>
             <View
               testID="approval-attention-notice"
-              class="flex-row items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/40 px-2.5 py-1.5"
+              class="min-w-0 flex-row flex-wrap items-center justify-between gap-2 rounded-xl border border-border/75 bg-card px-3 py-2 shadow-xs"
             >
-              <Text class="flex-1 min-w-0 truncate text-xs text-muted-foreground">
-                {notice() === "all_handled" ? "All requests handled" : "Request handled"}
-              </Text>
+              <View class="flex-1 min-w-0 flex-row items-center gap-1.5">
+                <View
+                  class="size-2 shrink-0 rounded-full bg-emerald-500"
+                  style={statusMarkStyle(themeStyle(), 8)}
+                />
+                <Text class="min-w-0 flex-1 truncate text-xs text-muted-foreground">
+                  {notice() === "all_handled" ? "All requests handled" : "Request handled"}
+                </Text>
+              </View>
               <View class="shrink-0 flex-row items-center gap-1">
                 <If when={notice() === "next_request"}>
                   <Button
@@ -963,7 +1080,7 @@ export function ApprovalBar(props: ApprovalBarProps) {
                     size="xs"
                     label="Next request"
                     testID="approval-notice-next"
-                    class="h-6 px-2 text-[11px]"
+                    class={`h-6 px-2 text-[11px] ${SUBTLE_OUTLINE_BUTTON_CLASS}`}
                     onPress={openNextRequest}
                   />
                 </If>
@@ -973,7 +1090,7 @@ export function ApprovalBar(props: ApprovalBarProps) {
                     size="xs"
                     label="Return to Lead"
                     testID="approval-notice-return-to-lead"
-                    class="h-6 px-2 text-[11px]"
+                    class={`h-6 px-2 text-[11px] ${SUBTLE_OUTLINE_BUTTON_CLASS}`}
                     onPress={() => props.onReturnToLead?.()}
                   />
                   <UiIconButton
@@ -992,7 +1109,7 @@ export function ApprovalBar(props: ApprovalBarProps) {
               {resummarizeError()?.message ?? ""}
             </Text>
           </If>
-          <Scroll style={{ maxHeight: 280 }} contentClass="gap-1.5">
+          <Scroll style={{ maxHeight: 340 }} contentClass="gap-1.5">
             <Each of={visiblePendingSecretRequests()} key={(item) => `${activeEnvId() ?? ""}\0secret\0${item.requestId}`}>
               {(item) => (
                 <SecretRequestCard
@@ -1013,6 +1130,7 @@ export function ApprovalBar(props: ApprovalBarProps) {
                   requestId={entry().request.id}
                   request={() => entry().request}
                   threadName={() => entry().threadName}
+                  topicAttention={() => mergedTopicAttentionFor(entry())}
                   isTargetValid={() =>
                     isMainTargetValid(entry().environmentId, entry().threadId)
                   }
@@ -1028,7 +1146,7 @@ export function ApprovalBar(props: ApprovalBarProps) {
               )}
             </Each>
 
-            <Each of={childEntries()} key={(entry) => entry.key}>
+            <Each of={visibleChildEntries()} key={(entry) => entry.key}>
               {(entry) => (
                 <RequestCard
                   registry={props.registry}
@@ -1038,6 +1156,7 @@ export function ApprovalBar(props: ApprovalBarProps) {
                   requestId={entry().request.id}
                   request={() => entry().request}
                   threadName={() => entry().threadName}
+                  topicAttention={() => mergedTopicAttentionFor(entry())}
                   isChild
                   isTargetValid={() =>
                     isChildTargetValid(
@@ -1063,36 +1182,37 @@ export function ApprovalBar(props: ApprovalBarProps) {
               )}
             </Each>
 
-            <Each of={unloadedChildTasks()} key={(task) => `${activeEnvId() ?? ""}\0${task.taskId}`}>
+            <Each of={visibleUnloadedChildTasks()} key={(task) => `${activeEnvId() ?? ""}\0${task.taskId}`}>
               {(task) => {
                 const envId = activeEnvId();
                 return (
-                  <Alert
-                    variant="default"
-                    icon="triangle-alert"
-                    class="flex-row items-center gap-2 rounded-xl border-amber-500/30 bg-amber-500/10 px-3 py-2"
-                  >
-                    <View class="flex-1 min-w-0 gap-0.5">
-                      <Text class="text-xs font-medium text-foreground truncate">
-                        {task().title}
-                      </Text>
-                      <AlertDescription
-                        description="Child delegation has a pending request. Loading details…"
-                        class="text-xs text-muted-foreground"
+                  <View class="min-w-0 flex-row flex-wrap items-center justify-between gap-2 rounded-xl border border-border/75 bg-card px-3 py-2 shadow-xs">
+                    <View class="flex-1 min-w-0 flex-row items-center gap-2">
+                      <View
+                        class="size-2 shrink-0 rounded-full bg-amber-500"
+                        style={statusMarkStyle(themeStyle(), 8)}
                       />
+                      <View class="flex-1 min-w-0 gap-0.5">
+                        <Text class="truncate text-xs font-medium text-foreground">
+                          {task().title}
+                        </Text>
+                        <Text class="truncate text-[11px] text-muted-foreground">
+                          Child delegation has a pending request. Loading details…
+                        </Text>
+                      </View>
                     </View>
                     <Button
                       size="xs"
-                      variant="outline"
-                      label="Open child"
+                      variant="ghost"
+                      label="View context"
                       onPress={() => {
                         if (envId !== null && props.registry.activeEnvironmentId() === envId) {
                           props.registry.selectThread(task().childThreadId);
                         }
                       }}
-                      class="h-6 shrink-0 px-2 text-xs"
+                      class="h-6 shrink-0 px-2 text-[11px] text-muted-foreground hover:text-foreground"
                     />
-                  </Alert>
+                  </View>
                 );
               }}
             </Each>
@@ -1111,6 +1231,7 @@ interface RequestCardProps {
   requestId: string;
   request: Accessor<RuntimeRequest>;
   threadName: Accessor<string>;
+  topicAttention?: Accessor<MergedTopicAttention | null>;
   isTargetValid: () => boolean;
   isShortcutOwner: Accessor<boolean>;
   isChild?: boolean;
@@ -1153,6 +1274,7 @@ function RequestCard(props: RequestCardProps) {
   const feedbackOpen = signal(false);
   const moreMenuOpen = signal(false);
   const feedbackText = signal("");
+  const detailsOpenOverride = signal<boolean | null>(null);
   const localError = signal<string | null>(null);
   const optionsFocusWithin = signal(false);
   const customInputFocused = signal(false);
@@ -1160,6 +1282,27 @@ function RequestCard(props: RequestCardProps) {
     questionId: string;
     optionValue: string;
   } | null>(null);
+
+  const themeStyle = computed(() => props.registry.themeStyle());
+  const topicAttention = computed(() => props.topicAttention?.() ?? null);
+  const presentation = computed(() => resolveApprovalPresentation(props.request()));
+  const detailsOpen = computed(() => {
+    const override = detailsOpenOverride();
+    return override !== null ? override : presentation().defaultDetailsOpen;
+  });
+  const isStaleAttention = computed(() => topicAttention()?.stale === true);
+  const sourceThreadLabel = computed<string | null>(() => {
+    const merged = topicAttention();
+    if (merged !== null && merged.isCrossThread) {
+      const title = (merged.threadTitle ?? props.threadName()).trim();
+      return title !== "" ? title : null;
+    }
+    if (props.isChild === true) {
+      const title = props.threadName().trim();
+      return title !== "" ? title : null;
+    }
+    return null;
+  });
 
   const attemptState = computed<RequestAttemptState | null>(() => {
     props.tracker.revision();
@@ -1778,82 +1921,163 @@ function RequestCard(props: RequestCardProps) {
       onFocusIn={() => {
         props.tracker.focusedCardKey.set(targetKey);
       }}
-      class="gap-0 overflow-hidden rounded-xl border border-amber-500/35 bg-amber-500/10 py-0 shadow-xs"
+      class="min-w-0 gap-0 overflow-hidden rounded-xl border border-border/75 bg-card py-0 shadow-xs"
     >
-      <View class="flex-row items-center gap-1.5 px-3 py-2">
-        <UiIcon
-          name="alertCircle"
-          class="size-3.5 shrink-0 tint-amber-600 dark:tint-amber-400"
-        />
-        <Text class="text-xs font-semibold text-foreground">
-          {requestKindLabel(props.request().kind)}
-        </Text>
-        <If when={props.isChild === true}>
-          <UiBadge label={props.threadName()} tone="warning" />
-        </If>
-        <If when={props.request().toolName}>
-          {(toolName) => (
-            <Badge
-              variant="secondary"
-              label={toolName()}
-              class="max-w-48 truncate px-1.5 py-0.5 font-mono text-[10px] leading-none"
+      <View class="min-w-0 flex-row flex-wrap items-center justify-between gap-x-2 gap-y-1 px-3 py-2">
+        <View
+          testID={`approval-header-left-${targetRequestId}`}
+          class="flex-1 min-w-[176px] flex-row items-center gap-1.5"
+        >
+          <View
+            class="size-2 shrink-0 rounded-full"
+            classList={{
+              "bg-amber-500": isPending() && !isStaleAttention(),
+              "bg-emerald-500":
+                props.request().status === "approved" || props.request().status === "answered",
+              "bg-red-500": props.request().status === "denied",
+              "bg-muted-foreground/50":
+                props.request().status === "cancelled" || (isPending() && isStaleAttention()),
+            }}
+            style={statusMarkStyle(themeStyle(), 8)}
+          />
+          <Text
+            testID={`approval-kind-${targetRequestId}`}
+            class="shrink-0 text-xs font-semibold text-foreground"
+          >
+            {requestKindLabel(props.request().kind)}
+          </Text>
+          <If when={sourceThreadLabel() !== null}>
+            <Text class="shrink-0 text-xs text-muted-foreground/60">·</Text>
+            <Text
+              testID={`approval-thread-name-${targetRequestId}`}
+              class="min-w-0 flex-1 truncate text-xs text-muted-foreground"
+            >
+              {sourceThreadLabel() ?? ""}
+            </Text>
+          </If>
+          <If when={!questionMode() && presentation().toolBadge !== null}>
+            <View
+              testID={`approval-tool-badge-${targetRequestId}`}
+              class="max-w-36 shrink rounded border border-border/70 bg-muted/60 px-1.5 py-0.5"
+            >
+              <Text class="truncate font-mono text-[10px] leading-none text-muted-foreground">
+                {presentation().toolBadge ?? ""}
+              </Text>
+            </View>
+          </If>
+          <If when={isStaleAttention()}>
+            <View class="shrink-0 rounded border border-border/70 bg-muted/50 px-1.5 py-0.5">
+              <Text class="text-[10px] font-medium leading-none text-muted-foreground">Stale</Text>
+            </View>
+          </If>
+        </View>
+
+        <View
+          testID={`approval-header-actions-${targetRequestId}`}
+          class="shrink-0 flex-row items-center gap-1"
+        >
+          <If when={questionMode() && totalQuestions() > 1}>
+            <View
+              testID={`question-stepper-${targetRequestId}`}
+              class="shrink-0 rounded border border-border/70 bg-muted/50 px-1.5 py-0.5"
+            >
+              <Text class="font-mono text-[10px] leading-none tabular-nums text-muted-foreground">
+                {`${safeStep() + 1} / ${totalQuestions()}`}
+              </Text>
+            </View>
+          </If>
+          <If when={questionMode() && totalQuestions() > 0}>
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              icon={isCollapsed() ? "chevron-down" : "chevron-up"}
+              accessibilityLabel={
+                isCollapsed()
+                  ? "Show the question and its options"
+                  : "Hide the question and its options"
+              }
+              accessibilityState={{ expanded: !isCollapsed() }}
+              onPress={toggleCollapsed}
+              testID={`question-toggle-${targetRequestId}`}
+              class="size-6 text-muted-foreground hover:text-foreground"
             />
-          )}
-        </If>
-        <View class="flex-1" />
-        <If when={questionMode() && totalQuestions() > 1}>
-          <Badge
-            variant="outline"
-            label={`${safeStep() + 1} / ${totalQuestions()}`}
-            testID={`question-stepper-${targetRequestId}`}
-            class="shrink-0 bg-background/70 px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums"
-          />
-        </If>
-        <If when={questionMode() && totalQuestions() > 0}>
-          <Button
-            variant="ghost"
-            size="icon-xs"
-            icon={isCollapsed() ? "chevron-down" : "chevron-up"}
-            accessibilityLabel={
-              isCollapsed()
-                ? "Show the question and its options"
-                : "Hide the question and its options"
+          </If>
+          <If when={awaitingSync() && isPending()}>
+            <UiBadge
+              label="Submitted"
+              tone="info"
+              testID={`approval-status-${targetRequestId}`}
+            />
+          </If>
+          <If when={!isPending()}>
+            <UiBadge
+              label={status().label}
+              tone={status().tone}
+              testID={`approval-status-${targetRequestId}`}
+            />
+          </If>
+          <If when={topicAttention() !== null}>
+            <If when={(topicAttention()?.total ?? 0) > 1}>
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                icon="chevron-left"
+                accessibilityLabel="Previous attention request"
+                testID="approval-switcher-prev"
+                class="size-6 text-muted-foreground hover:text-foreground"
+                onPress={() => topicAttention()?.onStep(-1)}
+              />
+            </If>
+            <Text
+              testID="approval-switcher-counter"
+              class="px-1 font-mono text-[11px] tabular-nums text-muted-foreground"
+            >
+              {`${(topicAttention()?.index ?? 0) + 1} / ${topicAttention()?.total ?? 1}`}
+            </Text>
+            <If when={(topicAttention()?.total ?? 0) > 1}>
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                icon="chevron-right"
+                accessibilityLabel="Next attention request"
+                testID="approval-switcher-next"
+                class="size-6 text-muted-foreground hover:text-foreground"
+                onPress={() => topicAttention()?.onStep(1)}
+              />
+            </If>
+          </If>
+          <If when={topicAttention()?.isCrossThread === true}>
+            <Button
+              size="xs"
+              variant="ghost"
+              label="View context"
+              onPress={() => topicAttention()?.onOpenContext()}
+              testID="approval-switcher-open-context"
+              class="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+            />
+          </If>
+          <If
+            when={
+              topicAttention()?.isCrossThread !== true &&
+              props.isChild === true &&
+              props.onJump !== undefined
             }
-            accessibilityState={{ expanded: !isCollapsed() }}
-            onPress={toggleCollapsed}
-            testID={`question-toggle-${targetRequestId}`}
-            class="size-6"
-          />
-        </If>
-        <If when={awaitingSync() && isPending()}>
-          <UiBadge
-            label="Submitted"
-            tone="info"
-            testID={`approval-status-${targetRequestId}`}
-          />
-        </If>
-        <If when={!isPending()}>
-          <UiBadge
-            label={status().label}
-            tone={status().tone}
-            testID={`approval-status-${targetRequestId}`}
-          />
-        </If>
-        <If when={props.isChild === true && props.onJump !== undefined}>
-          <Button
-            size="xs"
-            variant="ghost"
-            label="Open child"
-            onPress={() => props.onJump?.()}
-            testID="approval-open-child"
-            class="h-6 px-2 text-xs"
-          />
-        </If>
+          >
+            <Button
+              size="xs"
+              variant="ghost"
+              label="View context"
+              onPress={() => props.onJump?.()}
+              testID="approval-open-child"
+              class="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+            />
+          </If>
+        </View>
       </View>
 
-      <Separator class="bg-amber-500/20" />
+      <Separator class="bg-border/60" />
 
-      <CardContent class="gap-2 px-3 py-2.5">
+      <CardContent class="min-w-0 gap-2.5 px-3 py-2.5">
         <If when={modeCeilingExceeded()}>
           <Alert
             variant="default"
@@ -2006,7 +2230,7 @@ function RequestCard(props: RequestCardProps) {
                                 }}
                                 class="flex-row items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs shadow-xs transition active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
                                 classList={{
-                                  "border-primary bg-primary/12 text-foreground": isOptionSelected(
+                                  "border-foreground/50 bg-accent/80 text-foreground": isOptionSelected(
                                     question(),
                                     optionValue(question(), index()),
                                   ),
@@ -2022,7 +2246,7 @@ function RequestCard(props: RequestCardProps) {
                                   classList={{
                                     "rounded-full": !question().multiSelect,
                                     "rounded-[4px]": question().multiSelect,
-                                    "border-primary bg-primary": isOptionSelected(
+                                    "border-foreground bg-foreground": isOptionSelected(
                                       question(),
                                       optionValue(question(), index()),
                                     ),
@@ -2033,10 +2257,10 @@ function RequestCard(props: RequestCardProps) {
                                   }}
                                 >
                                   <If when={isOptionSelected(question(), optionValue(question(), index())) && !question().multiSelect}>
-                                    <View class="size-1.5 rounded-full bg-primary-foreground" />
+                                    <View class="size-1.5 rounded-full bg-background" />
                                   </If>
                                   <If when={isOptionSelected(question(), optionValue(question(), index())) && question().multiSelect}>
-                                    <UiIcon name="check" class="size-2.5 shrink-0 tint-primary-foreground" />
+                                    <UiIcon name="check" class="size-2.5 shrink-0 tint-background" />
                                   </If>
                                 </View>
                                 <View class="min-w-0 gap-0.5">
@@ -2191,7 +2415,7 @@ function RequestCard(props: RequestCardProps) {
                 disabled={actionsDisabled()}
                 onPress={() => void submitAnswers()}
                 testID={`submit-answer-${targetRequestId}`}
-                class="h-7 gap-1.5 px-2.5 text-xs"
+                class={`h-7 gap-1.5 px-3 text-xs font-medium ${MONOCHROME_PRIMARY_BUTTON_CLASS}`}
                 leading={busy() ? <Spinner class="size-3" /> : undefined}
               />
             </If>
@@ -2200,36 +2424,88 @@ function RequestCard(props: RequestCardProps) {
       </If>
 
       <If when={!questionMode()}>
-        <View class="gap-2">
-          <View class="gap-1">
-            <If when={props.request().prompt}>
-              {(prompt) => (
-                <View selectable>
-                  <Text class="text-xs font-medium text-foreground">{prompt()}</Text>
-                </View>
-              )}
+        <View class="min-w-0 gap-2.5">
+          <View class="min-w-0 gap-1.5">
+            <If when={presentation().summary !== null}>
+              <Text
+                testID={`approval-summary-${targetRequestId}`}
+                class={
+                  presentation().commandText !== null
+                    ? "truncate text-xs text-muted-foreground select-text"
+                    : "text-xs font-medium text-foreground select-text"
+                }
+              >
+                {presentation().summary ?? ""}
+              </Text>
             </If>
-            <If when={props.request().reason}>
-              {(reason) => (
-                <Text class="text-xs text-muted-foreground select-text">{reason()}</Text>
-              )}
-            </If>
-            <If when={form() === null && props.request().input !== undefined}>
+            <If when={presentation().commandText !== null}>
               <View
-                class="rounded-md border border-border/60 bg-background/70 px-2.5 py-1.5"
+                testID={`approval-command-${targetRequestId}`}
+                class="min-w-0 rounded-lg border border-border/60 bg-muted/45 px-2.5 py-2"
                 selectable
               >
-                <Scroll style={{ maxHeight: 110 }}>
-                  <Text class="text-xs font-mono text-foreground">
-                    {formatPayload(props.request().input)}
+                <Scroll style={{ maxHeight: 140 }}>
+                  <Text class="font-mono text-xs leading-relaxed text-foreground">
+                    {presentation().commandText ?? ""}
                   </Text>
                 </Scroll>
+              </View>
+            </If>
+            <If when={presentation().contextNote !== null}>
+              <Text
+                testID={`approval-context-${targetRequestId}`}
+                class="font-mono text-[11px] text-muted-foreground select-text"
+              >
+                {presentation().contextNote ?? ""}
+              </Text>
+            </If>
+            <If when={presentation().reason !== null}>
+              <Text
+                testID={`approval-reason-${targetRequestId}`}
+                class="text-xs text-muted-foreground select-text"
+              >
+                {presentation().reason ?? ""}
+              </Text>
+            </If>
+            <If when={form() === null && presentation().detailsPayload !== null}>
+              <View class="min-w-0 gap-1.5">
+                <View
+                  role="button"
+                  focusable
+                  accessibilityState={{ expanded: detailsOpen() }}
+                  testID={`approval-parameters-toggle-${targetRequestId}`}
+                  onPress={() => detailsOpenOverride.set(!detailsOpen())}
+                  class="self-start flex-row items-center gap-1 rounded px-1 py-0.5 text-muted-foreground transition hover:bg-accent/60 hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  <UiIcon
+                    name={detailsOpen() ? "chevronDown" : "chevronRight"}
+                    class="size-3 shrink-0 tint-muted-foreground"
+                  />
+                  <Text class="text-[11px] font-medium text-muted-foreground">
+                    {presentation().detailsKeyCount > 0
+                      ? `Parameters (${presentation().detailsKeyCount})`
+                      : "Parameters"}
+                  </Text>
+                </View>
+                <If when={detailsOpen()}>
+                  <View
+                    testID={`approval-parameters-${targetRequestId}`}
+                    class="min-w-0 rounded-lg border border-border/60 bg-muted/35 px-2.5 py-2"
+                    selectable
+                  >
+                    <Scroll style={{ maxHeight: 140 }}>
+                      <Text class="font-mono text-[11px] leading-relaxed text-muted-foreground">
+                        {presentation().detailsPayload ?? ""}
+                      </Text>
+                    </Scroll>
+                  </View>
+                </If>
               </View>
             </If>
           </View>
 
           <If when={feedbackOpen()}>
-            <View class="flex-row items-center gap-1.5">
+            <View class="min-w-0 flex-row items-center gap-1.5">
               <BaseInput
                 value={feedbackText()}
                 onChange={({ value }) => feedbackText.set(value)}
@@ -2249,7 +2525,7 @@ function RequestCard(props: RequestCardProps) {
                   feedbackOpen.set(false);
                   feedbackText.set("");
                 }}
-                class="size-6"
+                class="size-6 text-muted-foreground hover:text-foreground"
               />
             </View>
           </If>
@@ -2266,7 +2542,7 @@ function RequestCard(props: RequestCardProps) {
             />
           </If>
 
-          <View class="flex-row items-center gap-1.5">
+          <View class="min-w-0 flex-row flex-wrap items-center gap-1.5">
             <Button
               variant="default"
               size="sm"
@@ -2274,7 +2550,7 @@ function RequestCard(props: RequestCardProps) {
               disabled={actionsDisabled()}
               onPress={() => void respondApproval("accept")}
               testID={`approve-${targetRequestId}`}
-              class="h-7 gap-1.5 px-2.5 text-xs"
+              class={`h-7 gap-1.5 px-3 text-xs font-medium ${MONOCHROME_PRIMARY_BUTTON_CLASS}`}
               leading={busy() ? <Spinner class="size-3" /> : undefined}
             />
             <Button
@@ -2284,7 +2560,7 @@ function RequestCard(props: RequestCardProps) {
               disabled={actionsDisabled()}
               onPress={() => void respondApproval("decline")}
               testID={`deny-${targetRequestId}`}
-              class="h-7 px-2.5 text-xs"
+              class={`h-7 px-2.5 text-xs font-medium ${SUBTLE_OUTLINE_BUTTON_CLASS}`}
             />
             <Button
               variant="ghost"
@@ -2293,7 +2569,7 @@ function RequestCard(props: RequestCardProps) {
               disabled={actionsDisabled()}
               onPress={() => feedbackOpen.update((v) => !v)}
               testID={`feedback-toggle-${targetRequestId}`}
-              class="h-6 px-2 text-xs"
+              class="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
             />
             <View class="flex-1" />
             <DropdownMenu
@@ -2308,12 +2584,12 @@ function RequestCard(props: RequestCardProps) {
               contentClass="min-w-48"
               trigger={
                 <DropdownMenuTrigger
-                  variant="outline"
+                  variant="ghost"
                   size="icon-sm"
                   icon="ellipsis"
                   accessibilityLabel="More approval options"
                   testID={`approval-more-${targetRequestId}`}
-                  class="size-7"
+                  class="size-7 text-muted-foreground hover:bg-accent/70 hover:text-foreground"
                   classList={{ "pointer-events-none opacity-50": actionsDisabled() }}
                 />
               }
