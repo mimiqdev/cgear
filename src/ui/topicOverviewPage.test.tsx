@@ -56,6 +56,13 @@ describe("TopicOverviewPage layout and interactions", () => {
       expect(scopeTexts.some((t) => t.includes("Topic Revision:"))).toBe(false);
       expect(scopeTexts.some((t) => t.includes("Lead Session Epoch:"))).toBe(false);
 
+      // Paused Topic with an automation_paused attention item displays Paused (not Waiting).
+      await app.press("id:fixture-toggle-paused-attention");
+      await app.waitUntil(() => app.texts("id:topic-overview-status").join(" ").includes("Paused"));
+      expect(app.texts("id:topic-overview-status").join(" ")).not.toContain("Waiting");
+      await app.press("id:fixture-toggle-paused-attention");
+      await app.waitUntil(() => app.texts("id:topic-overview-status").join(" ").includes("Idle"));
+
       // Switching to C-Gear theme keeps header and sections aligned without overflow.
       await app.press("id:fixture-toggle-cgear");
       const pageBox = app.layout("id:topic-overview-page");
@@ -72,4 +79,35 @@ describe("TopicOverviewPage layout and interactions", () => {
       app.dispose();
     }
   });
+
+  for (const width of [390, 320]) {
+    test(`wraps archived header actions cleanly without overflowing a ${width}px viewport`, async () => {
+      const app = await open("./topicOverviewPage.fixture.tsx", {
+        platform: "linux",
+        width,
+        height: 920,
+      });
+      try {
+        await app.waitFor("id:topic-overview-header");
+        await app.press("id:fixture-toggle-archive");
+        await app.waitFor("id:topic-overview-restore");
+
+        const pageBox = app.layout("id:topic-overview-page");
+        const backBox = app.layout("id:topic-overview-back");
+        const restoreBox = app.layout("id:topic-overview-restore");
+        const rolloverBox = app.layout("id:topic-rollover-session");
+        const exportBox = app.layout("id:topic-overview-export-md");
+        expect(pageBox && backBox && restoreBox && rolloverBox && exportBox).toBeTruthy();
+        if (pageBox && backBox && restoreBox && rolloverBox && exportBox) {
+          const rightBound = Math.min(width, pageBox.x + pageBox.width) + 1;
+          expect(backBox.x + backBox.width).toBeLessThanOrEqual(rightBound);
+          expect(restoreBox.x + restoreBox.width).toBeLessThanOrEqual(rightBound);
+          expect(rolloverBox.x + rolloverBox.width).toBeLessThanOrEqual(rightBound);
+          expect(exportBox.x + exportBox.width).toBeLessThanOrEqual(rightBound);
+        }
+      } finally {
+        app.dispose();
+      }
+    });
+  }
 });

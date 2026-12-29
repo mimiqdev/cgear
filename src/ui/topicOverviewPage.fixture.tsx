@@ -168,28 +168,27 @@ export default function TopicOverviewPageFixture() {
   store.threads.set([LEAD_THREAD]);
 
   const registry = new ClientRegistry();
+  const savedEnv = {
+    environmentId: ENV_ID,
+    displayName: "Test Host",
+    host: "127.0.0.1",
+    port: 7319,
+    scheme: "http" as const,
+    sessionId: "sess-1",
+    maxRuntimeMode: "full-access" as const,
+    scopes: ["orchestration:read", "orchestration:operate"],
+    expiresAt: "2027-01-01T00:00:00Z",
+    lastConnectedAt: null,
+  };
   const regAny = registry as unknown as {
-    connections: Map<EnvironmentId, { store: EnvironmentStore }>;
+    connections: Map<EnvironmentId, { store: EnvironmentStore; saved: typeof savedEnv }>;
     environments: { set: (v: unknown[]) => void };
     activeEnvironmentId: { set: (v: EnvironmentId | null) => void };
     activeProjectId: { set: (v: ProjectId | null) => void };
     activeThreadId: { set: (v: ThreadId | null) => void };
   };
-  regAny.environments.set([
-    {
-      environmentId: ENV_ID,
-      displayName: "Test Host",
-      host: "127.0.0.1",
-      port: 7319,
-      scheme: "http",
-      sessionId: "sess-1",
-      maxRuntimeMode: "full-access",
-      scopes: ["orchestration:read", "orchestration:operate"],
-      expiresAt: "2027-01-01T00:00:00Z",
-      lastConnectedAt: null,
-    },
-  ]);
-  regAny.connections.set(ENV_ID, { store });
+  regAny.environments.set([savedEnv]);
+  regAny.connections.set(ENV_ID, { store, saved: savedEnv });
   regAny.activeEnvironmentId.set(ENV_ID);
   regAny.activeProjectId.set(SCRATCH_PROJECT_ID);
   regAny.activeThreadId.set(LEAD_ID);
@@ -275,6 +274,40 @@ export default function TopicOverviewPageFixture() {
           }}
         >
           <Text class="text-[10px]">Toggle Theme</Text>
+        </View>
+        <View
+          role="button"
+          focusable
+          testID="fixture-toggle-paused-attention"
+          onPress={() => {
+            const cur = store.topics()[0]!;
+            const nextPaused = !cur.automationPaused;
+            store.topics.set([
+              {
+                ...cur,
+                automationPaused: nextPaused,
+                revision: cur.revision + 1,
+              },
+            ]);
+            store.pendingAttention.set(
+              nextPaused
+                ? [
+                    {
+                      requestId: `topic-paused:${cur.id}`,
+                      threadId: LEAD_ID,
+                      topicId: cur.id,
+                      requestKind: "automation_paused",
+                      title: "Automation paused",
+                      summary: "Automatic wakeups are paused.",
+                      pauseReason: "manual",
+                      createdAt: "2026-12-27T00:00:00Z",
+                    },
+                  ]
+                : [],
+            );
+          }}
+        >
+          <Text class="text-[10px]">Toggle Paused Attention</Text>
         </View>
       </View>
       <View class="flex-1 min-h-0">

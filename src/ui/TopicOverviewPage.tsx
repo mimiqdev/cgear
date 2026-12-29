@@ -209,10 +209,18 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
         isWaitingApproval = true;
       }
     }
+    const pending = topicPendingAttention();
+    let actionableAttentionCount = 0;
+    for (const entry of pending) {
+      if (entry.item.requestKind !== "automation_paused") {
+        actionableAttentionCount += 1;
+      }
+    }
     return {
       environmentId: props.environmentId,
       topic,
-      attentionCount: topicPendingAttention().length,
+      attentionCount: pending.length,
+      actionableAttentionCount,
       isRunning,
       isWaitingApproval,
       activeActivity: null,
@@ -859,7 +867,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
         class="shrink-0 border-b border-border/60 bg-background"
       >
         <View class="mx-auto w-full max-w-4xl flex-col gap-2 px-6 py-3.5">
-          <View class="flex-row flex-wrap items-center justify-between gap-2">
+          <View class="min-w-0 w-full flex-row flex-wrap items-center justify-between gap-2">
             <View class="flex-row items-center gap-2 min-w-0">
               <If when={props.onBackToChat !== undefined}>
                 <Button
@@ -878,7 +886,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
                 </Text>
               </If>
             </View>
-            <View class="flex-row flex-wrap items-center gap-1.5 shrink-0">
+            <View class="min-w-0 max-w-full flex-row flex-wrap items-center gap-1.5">
               <If when={isArchived()}>
                 <Button
                   variant="outline"
