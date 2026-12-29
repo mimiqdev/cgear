@@ -2492,6 +2492,22 @@ fn build_inner_router(state: AppState) -> Router {
             get(workspace_api::get_project_pull_request),
         )
         .route(
+            "/api/projects/{project_id}/pull-request/discussions",
+            get(workspace_api::get_project_pr_discussions),
+        )
+        .route(
+            "/api/projects/{project_id}/pull-request/activity",
+            get(workspace_api::get_project_pr_activity),
+        )
+        .route(
+            "/api/projects/{project_id}/pull-request/diff",
+            get(workspace_api::get_project_pr_diff),
+        )
+        .route(
+            "/api/projects/{project_id}/files/read",
+            get(workspace_api::get_project_file_read),
+        )
+        .route(
             "/api/pull-requests",
             get(crate::inbox_api::get_global_pull_requests),
         )
@@ -2502,6 +2518,10 @@ fn build_inner_router(state: AppState) -> Router {
         .route(
             "/api/projects/{project_id}/issues",
             get(workspace_api::get_project_issues),
+        )
+        .route(
+            "/api/projects/{project_id}/issues/{number}",
+            get(workspace_api::get_project_issue_detail),
         )
         .route(
             "/api/threads/{thread_id}/issues",

@@ -21,6 +21,7 @@ import {
 } from "nsh-shadcn";
 
 import type {
+  ProjectId,
   PullRequestActivityEntry,
   PullRequestInfo,
   PullRequestReviewThread,
@@ -41,6 +42,7 @@ export interface PullRequestSummaryTabProps {
   registry: ClientRegistry;
   pr: PullRequestInfo;
   revision: number;
+  projectId?: ProjectId | null;
   linked?: boolean;
   isArchived: boolean;
   checksRevealNonce: () => number;
@@ -121,6 +123,7 @@ export function PullRequestSummaryTab(props: PullRequestSummaryTabProps) {
   const scope = computed(() =>
     JSON.stringify([
       props.registry.activeEnvironmentId(),
+      props.projectId ?? null,
       props.registry.activeThreadId(),
       props.pr.url,
       props.pr.number,
@@ -140,11 +143,12 @@ export function PullRequestSummaryTab(props: PullRequestSummaryTabProps) {
 
   const loadConversation = async () => {
     const envId = props.registry.activeEnvironmentId();
+    const projectId = props.projectId ?? null;
     const threadId = props.registry.activeThreadId();
     const key = scope();
     controller?.abort();
     controller = undefined;
-    if (!envId || !threadId) return;
+    if (!envId || (!projectId && !threadId)) return;
     const request = new AbortController();
     controller = request;
     const valid = () => !request.signal.aborted && scope() === key;
@@ -154,39 +158,68 @@ export function PullRequestSummaryTab(props: PullRequestSummaryTabProps) {
     try {
       const threadsPromise =
         props.pr.forge === "github"
-          ? props.registry
-              .fetchPullRequestDiscussions(
-                envId,
-                threadId,
-                props.pr,
-                request.signal,
-                undefined,
-                undefined,
-                props.linked,
-              )
-              .catch(() => null)
+          ? (projectId
+              ? props.registry.fetchProjectPullRequestDiscussions(
+                  envId,
+                  projectId,
+                  props.pr,
+                  request.signal,
+                  undefined,
+                  undefined,
+                  props.linked,
+                )
+              : props.registry.fetchPullRequestDiscussions(
+                  envId,
+                  threadId!,
+                  props.pr,
+                  request.signal,
+                  undefined,
+                  undefined,
+                  props.linked,
+                )
+            ).catch(() => null)
           : Promise.resolve(null);
 
       const [discussionsPage, commentsPage, reviewsPage] = await Promise.all([
         threadsPromise,
-        props.registry.fetchPullRequestActivity(
-          envId,
-          threadId,
-          props.pr,
-          "comments",
-          1,
-          request.signal,
-          props.linked,
-        ),
-        props.registry.fetchPullRequestActivity(
-          envId,
-          threadId,
-          props.pr,
-          "reviews",
-          1,
-          request.signal,
-          props.linked,
-        ),
+        projectId
+          ? props.registry.fetchProjectPullRequestActivity(
+              envId,
+              projectId,
+              props.pr,
+              "comments",
+              1,
+              request.signal,
+              props.linked,
+            )
+          : props.registry.fetchPullRequestActivity(
+              envId,
+              threadId!,
+              props.pr,
+              "comments",
+              1,
+              request.signal,
+              props.linked,
+            ),
+        projectId
+          ? props.registry.fetchProjectPullRequestActivity(
+              envId,
+              projectId,
+              props.pr,
+              "reviews",
+              1,
+              request.signal,
+              props.linked,
+            )
+          : props.registry.fetchPullRequestActivity(
+              envId,
+              threadId!,
+              props.pr,
+              "reviews",
+              1,
+              request.signal,
+              props.linked,
+            ),
       ]);
       if (!valid()) return;
 
@@ -231,21 +264,32 @@ export function PullRequestSummaryTab(props: PullRequestSummaryTabProps) {
   const loadMoreThreads = async () => {
     const cursor = threadsNextCursor();
     const envId = props.registry.activeEnvironmentId();
+    const projectId = props.projectId ?? null;
     const threadId = props.registry.activeThreadId();
     const key = scope();
-    if (!cursor || !envId || !threadId || loadingMore()) return;
+    if (!cursor || !envId || (!projectId && !threadId) || loadingMore()) return;
     const req = new AbortController();
     loadingMore.set(true);
     try {
-      const page = await props.registry.fetchPullRequestDiscussions(
-        envId,
-        threadId,
-        props.pr,
-        req.signal,
-        cursor,
-        undefined,
-        props.linked,
-      );
+      const page = projectId
+        ? await props.registry.fetchProjectPullRequestDiscussions(
+            envId,
+            projectId,
+            props.pr,
+            req.signal,
+            cursor,
+            undefined,
+            props.linked,
+          )
+        : await props.registry.fetchPullRequestDiscussions(
+            envId,
+            threadId!,
+            props.pr,
+            req.signal,
+            cursor,
+            undefined,
+            props.linked,
+          );
       if (scope() !== key) return;
       if (page.kind === "threads") {
         threads.set(appendUnique(threads(), page.threads));
@@ -261,21 +305,32 @@ export function PullRequestSummaryTab(props: PullRequestSummaryTabProps) {
   const loadMoreReplies = async (row: PullRequestReviewThread) => {
     const cursor = row.nextCommentsCursor;
     const envId = props.registry.activeEnvironmentId();
+    const projectId = props.projectId ?? null;
     const threadId = props.registry.activeThreadId();
     const key = scope();
-    if (!cursor || !envId || !threadId || loadingMore()) return;
+    if (!cursor || !envId || (!projectId && !threadId) || loadingMore()) return;
     const req = new AbortController();
     loadingMore.set(true);
     try {
-      const page = await props.registry.fetchPullRequestDiscussions(
-        envId,
-        threadId,
-        props.pr,
-        req.signal,
-        cursor,
-        row.id,
-        props.linked,
-      );
+      const page = projectId
+        ? await props.registry.fetchProjectPullRequestDiscussions(
+            envId,
+            projectId,
+            props.pr,
+            req.signal,
+            cursor,
+            row.id,
+            props.linked,
+          )
+        : await props.registry.fetchPullRequestDiscussions(
+            envId,
+            threadId!,
+            props.pr,
+            req.signal,
+            cursor,
+            row.id,
+            props.linked,
+          );
       if (scope() !== key) return;
       if (page.kind === "replies" && page.reviewThreadId === row.id) {
         threads.set(
@@ -300,21 +355,32 @@ export function PullRequestSummaryTab(props: PullRequestSummaryTabProps) {
   const loadMoreComments = async () => {
     const pageNum = commentsNextPage();
     const envId = props.registry.activeEnvironmentId();
+    const projectId = props.projectId ?? null;
     const threadId = props.registry.activeThreadId();
     const key = scope();
-    if (!pageNum || !envId || !threadId || loadingMore()) return;
+    if (!pageNum || !envId || (!projectId && !threadId) || loadingMore()) return;
     const req = new AbortController();
     loadingMore.set(true);
     try {
-      const page = await props.registry.fetchPullRequestActivity(
-        envId,
-        threadId,
-        props.pr,
-        "comments",
-        pageNum,
-        req.signal,
-        props.linked,
-      );
+      const page = projectId
+        ? await props.registry.fetchProjectPullRequestActivity(
+            envId,
+            projectId,
+            props.pr,
+            "comments",
+            pageNum,
+            req.signal,
+            props.linked,
+          )
+        : await props.registry.fetchPullRequestActivity(
+            envId,
+            threadId!,
+            props.pr,
+            "comments",
+            pageNum,
+            req.signal,
+            props.linked,
+          );
       if (scope() !== key) return;
       comments.set(appendUnique(comments(), page.entries));
       commentsNextPage.set(page.nextPage && page.nextPage > pageNum ? page.nextPage : undefined);
@@ -325,7 +391,9 @@ export function PullRequestSummaryTab(props: PullRequestSummaryTabProps) {
     }
   };
 
-  const canMutateThreads = computed(() => !props.isArchived && props.linked !== true);
+  const canMutateThreads = computed(
+    () => !props.isArchived && props.linked !== true && !props.projectId,
+  );
 
   const toggleResolved = async (row: PullRequestReviewThread) => {
     const envId = props.registry.activeEnvironmentId();

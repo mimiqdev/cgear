@@ -184,19 +184,65 @@ async fn topic_http_endpoints_and_scratch_direct_access_guards() {
     assert_eq!(projects.len(), 1);
     assert_eq!(projects[0].id, user_proj);
 
-    // 2. GET /api/projects/{scratch_id}/folders is forbidden.
-    let resp = app
+    // 2. GET /api/projects/{scratch_id}/... read endpoints are all forbidden.
+    for uri in [
+        format!("/api/projects/{scratch_project_id}/folders/scan"),
+        format!("/api/projects/{scratch_project_id}/files/read?path=README.md"),
+        format!("/api/projects/{scratch_project_id}/pull-request?reference=%231"),
+        format!(
+            "/api/projects/{scratch_project_id}/pull-request/diff?forge=github&repo=a/b&number=1"
+        ),
+        format!(
+            "/api/projects/{scratch_project_id}/pull-request/activity?number=1&url=https://github.com/a/b/pull/1&headBranch=main&kind=comments&page=1"
+        ),
+        format!(
+            "/api/projects/{scratch_project_id}/pull-request/discussions?number=1&url=https://github.com/a/b/pull/1&headBranch=main"
+        ),
+        format!("/api/projects/{scratch_project_id}/issues/1"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&uri)
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "uri={uri}");
+        let err: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(err["code"], json!("topic_scratch_private"), "uri={uri}: {err}");
+    }
+
+    // 2b. GET /api/projects/{user_proj}/files/read succeeds for a bound user project.
+    std::fs::write(user_repo_dir.join("README.md"), "# User Repo\n").unwrap();
+    let user_read_resp = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri(format!("/api/projects/{scratch_project_id}/folders/scan"))
+                .uri(format!("/api/projects/{user_proj}/files/read?path=README.md"))
                 .header("authorization", format!("Bearer {token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(user_read_resp.status(), StatusCode::OK);
+    let user_file: cgear_contracts::FileContent = serde_json::from_slice(
+        &axum::body::to_bytes(user_read_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(user_file.exists);
+    assert_eq!(user_file.content, "# User Repo\n");
 
     // 3. GET /api/topics returns the created topic.
     let resp = app

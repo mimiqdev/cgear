@@ -36,6 +36,7 @@ import {
 } from "nsh-shadcn";
 
 import type {
+  ProjectId,
   PullRequestDiffFile,
   PullRequestDiffFileStatus,
   PullRequestDiffResponse,
@@ -68,6 +69,7 @@ export interface PullRequestCodeTabProps {
   registry: ClientRegistry;
   pr: PullRequestInfo;
   revision: number;
+  projectId?: ProjectId | null;
   linked?: boolean;
   onLinkPress?: (url: string) => void;
   onScrollTopChange?: (scrollTop: number) => void;
@@ -157,6 +159,7 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
   const scope = computed(() =>
     JSON.stringify([
       props.registry.activeEnvironmentId(),
+      props.projectId ?? null,
       props.registry.activeThreadId(),
       prIdentity(),
       props.revision,
@@ -176,11 +179,12 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
 
   const load = async () => {
     const envId = props.registry.activeEnvironmentId();
+    const projectId = props.projectId ?? null;
     const threadId = props.registry.activeThreadId();
     const key = scope();
     controller?.abort();
     controller = undefined;
-    if (envId === null || threadId === null) {
+    if (envId === null || (projectId === null && threadId === null)) {
       loading.set(false);
       return;
     }
@@ -192,21 +196,32 @@ export function PullRequestCodeTab(props: PullRequestCodeTabProps) {
     try {
       const threadsPromise =
         props.pr.forge === "github"
-          ? props.registry
-              .fetchPullRequestDiscussions(
-                envId,
-                threadId,
-                props.pr,
-                request.signal,
-                undefined,
-                undefined,
-                props.linked,
-              )
-              .catch(() => null)
+          ? (projectId !== null
+              ? props.registry.fetchProjectPullRequestDiscussions(
+                  envId,
+                  projectId,
+                  props.pr,
+                  request.signal,
+                  undefined,
+                  undefined,
+                  props.linked,
+                )
+              : props.registry.fetchPullRequestDiscussions(
+                  envId,
+                  threadId!,
+                  props.pr,
+                  request.signal,
+                  undefined,
+                  undefined,
+                  props.linked,
+                )
+            ).catch(() => null)
           : Promise.resolve(null);
 
       const [response, discussionsPage] = await Promise.all([
-        props.registry.fetchPullRequestDiff(envId, threadId, props.pr, request.signal),
+        projectId !== null
+          ? props.registry.fetchProjectPullRequestDiff(envId, projectId, props.pr, request.signal)
+          : props.registry.fetchPullRequestDiff(envId, threadId!, props.pr, request.signal),
         threadsPromise,
       ]);
       if (!valid()) return;

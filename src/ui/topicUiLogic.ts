@@ -3,12 +3,14 @@ import type {
   EnvironmentId,
   LeadEnforcementLevel,
   ModelSelection,
+  ProjectId,
   ProjectKind,
   ProjectShell,
   ProviderInstanceDescriptor,
   ProviderInstanceId,
   ProviderModelInfo,
   RuntimeMode,
+  ThreadShell,
   TopicLeadMode,
   TopicMemoryEntry,
   TopicMemoryKind,
@@ -449,6 +451,67 @@ export function isTopicLeadScratchThread(input: {
     return true;
   }
   return input.project?.projectKind === "topic_scratch";
+}
+
+/**
+ * Resolve the primary bound project ID for a Topic (falling back to the first
+ * bound project when none is marked primary, or `null` when zero are bound).
+ */
+export function resolveTopicBoundProjectId(
+  topic: Pick<TopicShell, "projects"> | null | undefined,
+  projects?: readonly Pick<ProjectShell, "id" | "projectKind">[],
+): ProjectId | null {
+  const bindings = topic?.projects ?? [];
+  if (bindings.length === 0) return null;
+  const isUserProject = (projectId: ProjectId): boolean => {
+    if (!projects) return true;
+    const match = projects.find((entry) => entry.id === projectId);
+    return match?.projectKind !== "topic_scratch";
+  };
+  const primary = bindings.find(
+    (binding) => binding.isPrimary && isUserProject(binding.projectId),
+  );
+  if (primary) return primary.projectId;
+  const firstBound = bindings.find((binding) => isUserProject(binding.projectId));
+  return firstBound?.projectId ?? null;
+}
+
+/**
+ * Resolve the effective user-accessible project ID for a thread.
+ *
+ * Topic Lead threads run in a private `topic_scratch` project; this maps them
+ * to the Topic's primary bound project (or first bound project if unset), or
+ * `null` when the Topic has zero bound projects. Normal and Worker threads
+ * return their own `thread.projectId`.
+ */
+export function resolveEffectiveProjectId(input: {
+  thread: Pick<ThreadShell, "id" | "projectId"> | null | undefined;
+  topics?: readonly TopicShell[];
+  topicByLeadThread?: TopicShell | null;
+  projects?: readonly Pick<ProjectShell, "id" | "projectKind">[];
+  fallbackProjectId?: ProjectId | null;
+}): ProjectId | null {
+  const { thread, projects, fallbackProjectId = null } = input;
+  if (!thread) {
+    if (!fallbackProjectId) return null;
+    const fallbackProject = projects?.find((entry) => entry.id === fallbackProjectId);
+    return fallbackProject?.projectKind === "topic_scratch" ? null : fallbackProjectId;
+  }
+  const topic =
+    input.topicByLeadThread !== undefined
+      ? input.topicByLeadThread
+      : (input.topics?.find((entry) => entry.leadThreadId === thread.id) ?? null);
+  const threadProject = projects?.find((entry) => entry.id === thread.projectId) ?? null;
+  if (
+    isTopicLeadScratchThread({
+      threadId: thread.id,
+      project: threadProject,
+      topicByLeadThread: topic,
+    })
+  ) {
+    return resolveTopicBoundProjectId(topic, projects);
+  }
+  return thread.projectId;
 }
 
 export interface TopicEnforcementBadge {

@@ -9,6 +9,7 @@ import {
   CardContent,
   CardHeader,
   Empty,
+  EmptyContent,
   EmptyDescription,
   EmptyHeader,
   EmptyMedia,
@@ -31,6 +32,7 @@ import {
   issueStateIconClass,
   issueStateLabel,
 } from "./threadIssues";
+import { isTopicLeadScratchThread, resolveEffectiveProjectId } from "./topicUiLogic";
 
 export interface RequestedIssueTarget {
   readonly number: number;
@@ -46,6 +48,7 @@ export interface IssueDetailPanelProps {
   targetIssue: RequestedIssueTarget | null;
   onSelectIssue?: (link: ThreadIssueLink) => void;
   onUnlinked?: (link: { host: string; repository: string; number: number }) => void;
+  onOpenTopicOverview?: () => void;
 }
 
 export function IssueDetailPanel(props: IssueDetailPanelProps) {
@@ -59,12 +62,43 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
 
   const envId = computed(() => props.registry.activeEnvironmentId());
   const threadId = computed(() => props.registry.activeThreadId());
+  const activeStore = computed(() => props.registry.activeStore());
   const activeThread = computed(() => {
-    const store = props.registry.activeStore();
+    const store = activeStore();
     const tid = props.registry.activeThreadId();
     if (!store || !tid) return null;
     return store.threads().find((thread) => thread.id === tid) ?? null;
   });
+  const activeTopic = computed(() => {
+    const store = activeStore();
+    const tid = props.registry.activeThreadId();
+    if (!store || !tid) return null;
+    return store.getTopicByLeadThreadId(tid);
+  });
+  const isTopicLead = computed(() => {
+    const store = activeStore();
+    const tid = props.registry.activeThreadId();
+    const thread = activeThread();
+    const project =
+      thread !== null && store !== null
+        ? (store.projects().find((entry) => entry.id === thread.projectId) ?? null)
+        : null;
+    return isTopicLeadScratchThread({
+      threadId: tid,
+      project,
+      topicByLeadThread: activeTopic(),
+    });
+  });
+  const effectiveProjectId = computed(() =>
+    resolveEffectiveProjectId({
+      thread: activeThread(),
+      topicByLeadThread: activeTopic(),
+      projects: activeStore()?.projects(),
+      fallbackProjectId: props.registry.activeProjectId(),
+    }),
+  );
+  const needsBoundProject = computed(() => isTopicLead() && effectiveProjectId() === null);
+  const canMutateIssue = computed(() => !isTopicLead());
   const linkedIssues = computed<ThreadIssueLink[]>(() => activeThread()?.issues ?? []);
 
   const currentTarget = computed(() => {
@@ -104,7 +138,9 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
   const loadIssue = async (target: RequestedIssueTarget | null) => {
     const env = envId();
     const tid = threadId();
-    if (!env || !tid || !target) {
+    const topicLead = isTopicLead();
+    const projectId = effectiveProjectId();
+    if (!env || !tid || !target || (topicLead && projectId === null)) {
       detail.set(null);
       error.set(null);
       loading.set(false);
@@ -114,10 +150,13 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
     loading.set(true);
     error.set(null);
     try {
-      const loaded = await props.registry.readThreadIssue(env, tid, target.number, {
+      const options = {
         ...(target.host ? { host: target.host } : {}),
         ...(target.repository ? { repository: target.repository } : {}),
-      });
+      };
+      const loaded = topicLead
+        ? await props.registry.readProjectIssue(env, projectId!, target.number, options)
+        : await props.registry.readThreadIssue(env, tid, target.number, options);
       if (seq !== fetchSeq) return;
       detail.set(loaded);
     } catch (err) {
@@ -132,10 +171,12 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
   effect(() => {
     const env = envId();
     const tid = threadId();
+    const projectId = isTopicLead() ? effectiveProjectId() : null;
     const target = currentTarget();
-    const key = target
-      ? `${env ?? ""}|${tid ?? ""}|${target.host ?? ""}|${target.repository ?? ""}|${target.number}|${target.nonce}`
-      : "";
+    const key =
+      target && (!isTopicLead() || projectId !== null)
+        ? `${env ?? ""}|${tid ?? ""}|${projectId ?? ""}|${target.host ?? ""}|${target.repository ?? ""}|${target.number}|${target.nonce}`
+        : "";
     untracked(() => {
       if (key === "") {
         detail.set(null);
@@ -240,7 +281,37 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
         </View>
       </If>
 
-      <If when={currentTarget() === null}>
+      <If when={needsBoundProject()}>
+        <Empty class="flex-1 justify-center p-6" testID="issue-topic-unbound-empty">
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <UiIcon name="circleDot" class="size-5 tint-muted-foreground" />
+            </EmptyMedia>
+            <EmptyTitle
+              title="Bind a project to this Topic"
+              class="text-sm font-medium text-foreground"
+            />
+            <EmptyDescription
+              description="Bind a project to this Topic to view issues."
+              class="text-xs text-muted-foreground"
+            />
+          </EmptyHeader>
+          <If when={props.onOpenTopicOverview !== undefined}>
+            <EmptyContent>
+              <Button
+                size="sm"
+                variant="secondary"
+                label="Open Overview"
+                testID="issue-topic-unbound-open-overview"
+                class="h-7 px-3 text-xs"
+                onPress={() => props.onOpenTopicOverview?.()}
+              />
+            </EmptyContent>
+          </If>
+        </Empty>
+      </If>
+
+      <If when={!needsBoundProject() && currentTarget() === null}>
         <Empty class="flex-1 justify-center p-6">
           <EmptyHeader>
             <EmptyMedia variant="icon">
@@ -248,14 +319,18 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
             </EmptyMedia>
             <EmptyTitle title="No issue selected" class="text-sm font-medium text-foreground" />
             <EmptyDescription
-              description="Link an issue from Thread details or ask the agent to link one."
+              description={
+                isTopicLead()
+                  ? "Click an issue link in chat or open a Worker thread to inspect its issue."
+                  : "Link an issue from Thread details or ask the agent to link one."
+              }
               class="text-xs text-muted-foreground"
             />
           </EmptyHeader>
         </Empty>
       </If>
 
-      <If when={currentTarget() !== null && loading() && detail() === null}>
+      <If when={!needsBoundProject() && currentTarget() !== null && loading() && detail() === null}>
         <View class="flex-1 items-center justify-center gap-2 p-6">
           <Spinner class="size-4" accessibilityLabel="Loading issue" />
           <Text class="text-xs text-muted-foreground">Loading issue…</Text>
@@ -368,7 +443,7 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
                         </Button>
                       }
                     />
-                    <If when={matchingLink() !== null}>
+                    <If when={canMutateIssue() && matchingLink() !== null}>
                       <UiTooltip
                         text="Unlink issue from thread"
                         side="bottom"
@@ -505,7 +580,7 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
                   )}
                 </Each>
 
-                <If when={d().writable}>
+                <If when={canMutateIssue() && d().writable}>
                   <View class="gap-1.5 pt-1">
                     <Input
                       value={commentDraft()}
@@ -539,9 +614,11 @@ export function IssueDetailPanel(props: IssueDetailPanelProps) {
                     </View>
                   </View>
                 </If>
-                <If when={!d().writable}>
+                <If when={!canMutateIssue() || !d().writable}>
                   <Text class="text-[11px] text-muted-foreground">
-                    Read-only: this issue belongs to a repository outside this project.
+                    {!canMutateIssue()
+                      ? "Read-only in Topic Lead. Open a Worker thread to comment or unlink."
+                      : "Read-only: this issue belongs to a repository outside this project."}
                   </Text>
                 </If>
               </View>

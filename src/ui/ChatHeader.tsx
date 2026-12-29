@@ -55,7 +55,7 @@ import { type IconName, UiIcon, UiIconButton } from "./icons";
 import { describeError, dispatchChecked } from "./logic";
 import { CompactSelect, UiButton, UiErrorBanner, UiField, UiToggle, UiTooltip } from "./primitives";
 import type { TopicViewMode } from "../runtime/navigationHistory";
-import { resolveTopicEnforcementBadge } from "./topicUiLogic";
+import { isTopicLeadScratchThread, resolveTopicEnforcementBadge } from "./topicUiLogic";
 import {
   EMPTY_PROJECT_SCRIPT_DRAFT,
   PROJECT_SCRIPT_CONFLICT_MESSAGE,
@@ -370,6 +370,21 @@ export function ChatHeader(props: ChatHeaderProps) {
     const envId = props.registry.activeEnvironmentId();
     const threadId = props.registry.activeThreadId();
     if (envId === null || threadId === null) return;
+    const currentStore = store();
+    const thread = activeThread();
+    const project =
+      thread !== null && currentStore !== null
+        ? (currentStore.projects().find((entry) => entry.id === thread.projectId) ?? null)
+        : null;
+    if (
+      isTopicLeadScratchThread({
+        threadId,
+        project,
+        topicByLeadThread: currentStore?.getTopicByLeadThreadId(threadId) ?? null,
+      })
+    ) {
+      return;
+    }
     try {
       await props.registry.fetchThreadPullRequest(envId, threadId, force);
     } catch {

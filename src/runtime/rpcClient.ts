@@ -1318,6 +1318,10 @@ function threadApiUrl(baseUrl: string, threadId: ThreadId, suffix: string): stri
   return joinUrl(baseUrl, `/api/threads/${encodeURIComponent(threadId)}${suffix}`);
 }
 
+function projectApiUrl(baseUrl: string, projectId: ProjectId, suffix: string): string {
+  return joinUrl(baseUrl, `/api/projects/${encodeURIComponent(projectId)}${suffix}`);
+}
+
 function encodeQuery(params: ReadonlyArray<readonly [string, string | undefined]>): string {
   const parts: string[] = [];
   for (const [key, value] of params) {
@@ -1412,17 +1416,66 @@ export async function fetchVcsStatus(
   return expectRecord<GitStatusSnapshot>(payload, "VCS status");
 }
 
+function pullRequestDiscussionsQuery(
+  pr: PullRequestInfo,
+  after?: string,
+  reviewThreadId?: string,
+  linked?: boolean,
+): string {
+  return encodeQuery([
+    ["number", String(pr.number)],
+    ["url", pr.url],
+    ["headBranch", pr.headBranch],
+    ["after", after],
+    ["reviewThreadId", reviewThreadId],
+    ["linked", linked === true ? "true" : undefined],
+  ]);
+}
+
+function pullRequestActivityQuery(
+  pr: PullRequestInfo,
+  kind: PullRequestActivityKind,
+  page: number,
+  linked?: boolean,
+): string {
+  return encodeQuery([
+    ["number", String(pr.number)],
+    ["url", pr.url],
+    ["headBranch", pr.headBranch],
+    ["kind", kind],
+    ["page", String(page)],
+    ["headSha", kind === "artifacts" ? pr.headSha : undefined],
+    ["linked", linked === true ? "true" : undefined],
+  ]);
+}
+
+function pullRequestDiffQuery(pr: PullRequestInfo): string {
+  return encodeQuery([
+    ["forge", pr.forge],
+    ["repo", pr.repo],
+    ["number", String(pr.number)],
+    ["headSha", pr.headSha],
+  ]);
+}
+
 export async function fetchPullRequestDiscussions(
   baseUrl: string, token: string, threadId: ThreadId, pr: PullRequestInfo,
   signal: AbortSignal, after?: string, reviewThreadId?: string, linked?: boolean,
 ): Promise<PullRequestDiscussionPage> {
-  const query = encodeQuery([
-    ["number", String(pr.number)], ["url", pr.url], ["headBranch", pr.headBranch],
-    ["after", after], ["reviewThreadId", reviewThreadId],
-    ["linked", linked === true ? "true" : undefined],
-  ]);
+  const query = pullRequestDiscussionsQuery(pr, after, reviewThreadId, linked);
   const payload = await requestJson<unknown>(
     threadApiUrl(baseUrl, threadId, "/pull-request/discussions" + query), getInit(token, signal),
+  );
+  return expectRecord<PullRequestDiscussionPage>(payload, "pull request discussions");
+}
+
+export async function fetchProjectPullRequestDiscussions(
+  baseUrl: string, token: string, projectId: ProjectId, pr: PullRequestInfo,
+  signal: AbortSignal, after?: string, reviewThreadId?: string, linked?: boolean,
+): Promise<PullRequestDiscussionPage> {
+  const query = pullRequestDiscussionsQuery(pr, after, reviewThreadId, linked);
+  const payload = await requestJson<unknown>(
+    projectApiUrl(baseUrl, projectId, "/pull-request/discussions" + query), getInit(token, signal),
   );
   return expectRecord<PullRequestDiscussionPage>(payload, "pull request discussions");
 }
@@ -1431,13 +1484,20 @@ export async function fetchPullRequestActivity(
   baseUrl: string, token: string, threadId: ThreadId, pr: PullRequestInfo,
   kind: PullRequestActivityKind, page: number, signal: AbortSignal, linked?: boolean,
 ): Promise<PullRequestActivityPage> {
-  const query = encodeQuery([
-    ["number", String(pr.number)], ["url", pr.url], ["headBranch", pr.headBranch],
-    ["kind", kind], ["page", String(page)], ["headSha", kind === "artifacts" ? pr.headSha : undefined],
-    ["linked", linked === true ? "true" : undefined],
-  ]);
+  const query = pullRequestActivityQuery(pr, kind, page, linked);
   const payload = await requestJson<unknown>(
     threadApiUrl(baseUrl, threadId, "/pull-request/activity" + query), getInit(token, signal),
+  );
+  return expectRecord<PullRequestActivityPage>(payload, "pull request activity");
+}
+
+export async function fetchProjectPullRequestActivity(
+  baseUrl: string, token: string, projectId: ProjectId, pr: PullRequestInfo,
+  kind: PullRequestActivityKind, page: number, signal: AbortSignal, linked?: boolean,
+): Promise<PullRequestActivityPage> {
+  const query = pullRequestActivityQuery(pr, kind, page, linked);
+  const payload = await requestJson<unknown>(
+    projectApiUrl(baseUrl, projectId, "/pull-request/activity" + query), getInit(token, signal),
   );
   return expectRecord<PullRequestActivityPage>(payload, "pull request activity");
 }
@@ -1449,14 +1509,24 @@ export async function fetchPullRequestDiff(
   pr: PullRequestInfo,
   signal: AbortSignal,
 ): Promise<PullRequestDiffResponse> {
-  const query = encodeQuery([
-    ["forge", pr.forge],
-    ["repo", pr.repo],
-    ["number", String(pr.number)],
-    ["headSha", pr.headSha],
-  ]);
+  const query = pullRequestDiffQuery(pr);
   const payload = await requestJson<unknown>(
     threadApiUrl(baseUrl, threadId, "/pull-request/diff" + query),
+    getInit(token, signal),
+  );
+  return expectRecord<PullRequestDiffResponse>(payload, "pull request diff");
+}
+
+export async function fetchProjectPullRequestDiff(
+  baseUrl: string,
+  token: string,
+  projectId: ProjectId,
+  pr: PullRequestInfo,
+  signal: AbortSignal,
+): Promise<PullRequestDiffResponse> {
+  const query = pullRequestDiffQuery(pr);
+  const payload = await requestJson<unknown>(
+    projectApiUrl(baseUrl, projectId, "/pull-request/diff" + query),
     getInit(token, signal),
   );
   return expectRecord<PullRequestDiffResponse>(payload, "pull request diff");
@@ -1706,6 +1776,24 @@ export async function readThreadIssue(
   ]);
   const payload = await requestJson<unknown>(
     threadApiUrl(baseUrl, threadId, `/issues/${number}${query}`),
+    getInit(token, options?.signal),
+  );
+  return expectRecord<IssueDetail>(payload, "issue detail");
+}
+
+export async function readProjectIssue(
+  baseUrl: string,
+  token: string,
+  projectId: ProjectId,
+  number: number,
+  options?: { host?: string; repository?: string; signal?: AbortSignal },
+): Promise<IssueDetail> {
+  const query = encodeQuery([
+    ["host", options?.host],
+    ["repository", options?.repository],
+  ]);
+  const payload = await requestJson<unknown>(
+    projectApiUrl(baseUrl, projectId, `/issues/${number}${query}`),
     getInit(token, options?.signal),
   );
   return expectRecord<IssueDetail>(payload, "issue detail");
@@ -2379,6 +2467,22 @@ export async function readRemoteFile(
   const query = encodeQuery([["path", path], ["allowMissing", options?.allowMissing ? "true" : undefined]]);
   const payload = await requestJson<unknown>(
     threadApiUrl(baseUrl, threadId, "/files/read") + query,
+    getInit(token, signal),
+  );
+  return expectRecord<FileContent>(payload, "file read");
+}
+
+export async function readProjectFile(
+  baseUrl: string,
+  token: string,
+  projectId: ProjectId,
+  path: string,
+  signal?: AbortSignal,
+  options?: { allowMissing?: boolean },
+): Promise<FileContent> {
+  const query = encodeQuery([["path", path], ["allowMissing", options?.allowMissing ? "true" : undefined]]);
+  const payload = await requestJson<unknown>(
+    projectApiUrl(baseUrl, projectId, "/files/read") + query,
     getInit(token, signal),
   );
   return expectRecord<FileContent>(payload, "file read");
