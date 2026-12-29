@@ -8,13 +8,13 @@ describe("Topic Lead UI polish", () => {
       height: 800,
     });
     try {
-      // Topic Lead Changes empty state + no branch toolbar + no approval pill.
+      // Topic Lead Changes empty state + no branch toolbar + no worker ceiling or approval pill.
       await app.waitFor("id:vcs-topic-lead-empty");
       expect(app.texts()).toContain("No workspace changes in Topic Lead");
       expect(app.texts().some((t) => t.includes("topic_scratch_private"))).toBe(false);
       expect(app.texts().some((t) => t.includes("Retry branches"))).toBe(false);
       expect(app.shows("id:branch-toolbar")).toBe(false);
-      expect(app.shows("id:composer-topic-worker-ceiling")).toBe(true);
+      expect(app.shows("id:composer-topic-worker-ceiling")).toBe(false);
       expect(app.shows("id:composer-permission-pill")).toBe(false);
       expect(app.texts("id:topic-lead-mode-badge")).toContain("Read-only");
       expect(app.texts("id:header-topic-controls").some((t) => t.includes("Enforced"))).toBe(true);
