@@ -11,6 +11,7 @@ import {
   createAttachmentImageCache,
   createAttachmentMediaCache,
   createWorkspaceRawFileCache,
+  inferAttachmentMimeFromId,
   inferMimeTypeFromPath,
   mediaKindIconName,
   resolveAttachmentUrl,
@@ -22,11 +23,15 @@ import {
   buildDelimitedDataTable,
   buildMediaPreviewItemFromAttachment,
   buildVideoPlayerHtml,
+  canEmbedSandboxedHtmlPreview,
   decodeBase64ToUtf8,
   escapeHtml,
+  isHtmlPreviewItem,
   parseDelimitedRows,
+  wrapSandboxedHtmlPreview,
 } from "./AttachmentPreviewDialog";
 import {
+  computeInlineMarkdownImageSize,
   extractMarkdownImages,
   resolveMarkdownImageTarget,
 } from "./markdownExtensionsLogic";
@@ -611,4 +616,119 @@ test("buildDelimitedDataTable maps headers, handles ragged/duplicate columns, an
 
   const sortedTextDesc = buildDelimitedDataTable(parsed, { key: "c1", direction: "descending" });
   expect(sortedTextDesc.data.map((r) => r.c1)).toEqual(["gamma", "beta", "alpha"]);
+});
+
+test("resolveMarkdownImageTarget resolves safe /api/attachments/<id> paths and rejects traversal/query smuggling", () => {
+  let workspaceLookups = 0;
+  const resolvedStates: string[] = [];
+  const opts = {
+    workspaceRoot: "/repo",
+    resolveAttachmentState: (attachmentId: string) => {
+      resolvedStates.push(attachmentId);
+      if (attachmentId === "att-loading-png") return { status: "loading" as const, url: null };
+      if (attachmentId === "att-missing-png") return { status: "error" as const, url: null };
+      return {
+        status: "ready" as const,
+        url: `http://127.0.0.1:7319/api/attachments/${attachmentId}?token=tok`,
+      };
+    },
+    resolveWorkspaceFileState: () => {
+      workspaceLookups += 1;
+      return { status: "ready" as const, url: "data:image/png;base64,iVBORw0KGgo=" };
+    },
+  };
+
+  expect(resolveMarkdownImageTarget("/api/attachments/att-550e8400-e29b-41d4-a716-446655440000-png", opts)).toEqual({
+    kind: "attachment",
+    attachmentId: "att-550e8400-e29b-41d4-a716-446655440000-png",
+    url: "http://127.0.0.1:7319/api/attachments/att-550e8400-e29b-41d4-a716-446655440000-png?token=tok",
+  });
+  expect(resolveMarkdownImageTarget("/api/attachments/att-loading-png", opts)).toEqual({
+    kind: "loading",
+    path: "/api/attachments/att-loading-png",
+  });
+  expect(resolveMarkdownImageTarget("/api/attachments/att-missing-png", opts).kind).toBe("blocked");
+
+  // Traversal, dots, query smuggling, fragments, and nested segments must stay blocked without workspace fallback.
+  for (const bad of [
+    "/api/attachments/../secret",
+    "/api/attachments/.bad-id",
+    "/api/attachments/att-123-png?token=evil",
+    "/api/attachments/att-123-png#frag",
+    "/api/attachments/att-123-png/extra",
+    "/api/attachments/",
+    "/api/attachments",
+  ]) {
+    expect(resolveMarkdownImageTarget(bad, opts).kind).toBe("blocked");
+  }
+
+  expect(
+    resolveMarkdownImageTarget("/api/attachments/att-123-png", {
+      workspaceRoot: "/repo",
+      resolveAttachmentUrl: (id) => `data:image/png;base64,id-${id}`,
+    }),
+  ).toEqual({
+    kind: "attachment",
+    attachmentId: "att-123-png",
+    url: "data:image/png;base64,id-att-123-png",
+  });
+
+  // Never falls through to workspace file lookup for any /api/attachments path.
+  expect(workspaceLookups).toBe(0);
+  expect(resolvedStates).toEqual([
+    "att-550e8400-e29b-41d4-a716-446655440000-png",
+    "att-loading-png",
+    "att-missing-png",
+  ]);
+});
+
+test("inferAttachmentMimeFromId and HTML preview guards handle server attachment IDs safely", () => {
+  expect(inferAttachmentMimeFromId("att-550e8400-e29b-41d4-a716-446655440000-png")).toBe("image/png");
+  expect(inferAttachmentMimeFromId("att-550e8400-e29b-41d4-a716-446655440000-html")).toBe("text/html");
+  expect(inferAttachmentMimeFromId("att-550e8400-e29b-41d4-a716-446655440000-svg")).toBe("image/svg+xml");
+  expect(inferAttachmentMimeFromId("att-550e8400-e29b-41d4-a716-446655440000-pdf")).toBe("application/pdf");
+  expect(inferAttachmentMimeFromId("att-123-part")).toBeUndefined();
+  expect(inferAttachmentMimeFromId("att-noext")).toBeUndefined();
+
+  expect(isHtmlPreviewItem({ mimeType: "text/html", name: "att-123-html" })).toBe(true);
+  expect(isHtmlPreviewItem({ mimeType: undefined, name: "overview.html" })).toBe(true);
+  expect(isHtmlPreviewItem({ mimeType: "image/png", name: "shot.png" })).toBe(false);
+
+  expect(
+    canEmbedSandboxedHtmlPreview("http://127.0.0.1:7319/api/attachments/att-123-html?token=tok"),
+  ).toBe(true);
+  expect(
+    canEmbedSandboxedHtmlPreview("https://cgear.local/api/attachments/att-123-html"),
+  ).toBe(true);
+  expect(canEmbedSandboxedHtmlPreview("data:text/html;base64,PHNjcmlwdD4=")).toBe(false);
+  expect(canEmbedSandboxedHtmlPreview("http://127.0.0.1:7319/api/attachments/../secret")).toBe(false);
+  expect(canEmbedSandboxedHtmlPreview("http://127.0.0.1:7319/api/threads/t1/files/raw?path=a.html")).toBe(false);
+});
+
+test("wrapSandboxedHtmlPreview injects CSP after doctype and computeInlineMarkdownImageSize scales aspect ratios", () => {
+  const withDoctype = wrapSandboxedHtmlPreview("<!DOCTYPE html><html><body>hi</body></html>");
+  expect(withDoctype.startsWith('<!DOCTYPE html><meta http-equiv="Content-Security-Policy"')).toBe(true);
+  expect(withDoctype).toContain("default-src 'none'");
+  expect(withDoctype).toContain("script-src 'unsafe-inline'");
+  expect(withDoctype).toContain("connect-src 'none'");
+  expect(withDoctype.endsWith("<html><body>hi</body></html>")).toBe(true);
+
+  const withoutDoctype = wrapSandboxedHtmlPreview("<div>hello</div>");
+  expect(withoutDoctype.startsWith('<meta http-equiv="Content-Security-Policy"')).toBe(true);
+  expect(withoutDoctype.endsWith("<div>hello</div>")).toBe(true);
+
+  expect(computeInlineMarkdownImageSize({ width: 1024, height: 1024 })).toEqual({
+    width: 360,
+    height: 360,
+  });
+  expect(computeInlineMarkdownImageSize({ width: 1200, height: 600 })).toEqual({
+    width: 520,
+    height: 260,
+  });
+  expect(computeInlineMarkdownImageSize({ width: 200, height: 100 })).toEqual({
+    width: 200,
+    height: 100,
+  });
+  expect(computeInlineMarkdownImageSize({ width: 0, height: 0 })).toBeNull();
+  expect(computeInlineMarkdownImageSize(null)).toBeNull();
 });

@@ -220,6 +220,8 @@ const MIME_TYPE_BY_EXTENSION = new Map<string, string>([
   ["ogv", "video/ogg"],
   ["avi", "video/x-msvideo"],
   ["pdf", "application/pdf"],
+  ["html", "text/html"],
+  ["htm", "text/html"],
   ["md", "text/markdown"],
   ["mdx", "text/markdown"],
   ["markdown", "text/markdown"],
@@ -246,6 +248,16 @@ export function inferMimeTypeFromPath(filePath: string): string | undefined {
   const baseName = normalized.slice(normalized.lastIndexOf("/") + 1);
   const ext = extensionOf(baseName);
   return ext === "" ? undefined : MIME_TYPE_BY_EXTENSION.get(ext);
+}
+
+/** Infers a MIME type from an attachment ID suffix (mirrors server `extension_from_id`). */
+export function inferAttachmentMimeFromId(attachmentId: string): string | undefined {
+  const trimmed = attachmentId.trim();
+  const dashIdx = trimmed.lastIndexOf("-");
+  if (dashIdx <= 0 || dashIdx === trimmed.length - 1) return undefined;
+  const suffix = trimmed.slice(dashIdx + 1).toLowerCase();
+  if (!/^[a-z0-9]{1,10}$/.test(suffix) || suffix === "part") return undefined;
+  return MIME_TYPE_BY_EXTENSION.get(suffix);
 }
 
 export interface AttachmentMediaTarget {
@@ -607,6 +619,15 @@ export function resolveAttachmentImageUrl(
   fallbackMimeType: string,
 ): string | null {
   return defaultAttachmentImageCache.resolve(registry, envId, attachmentId, fallbackMimeType);
+}
+
+export function resolveAttachmentImageUrlState(
+  registry: AttachmentMediaRegistry,
+  envId: EnvironmentId,
+  attachmentId: string,
+  fallbackMimeType: string,
+): MediaUrlState {
+  return defaultAttachmentImageCache.resolveState(registry, envId, attachmentId, fallbackMimeType);
 }
 
 /**

@@ -12,7 +12,12 @@ import type {
   TextViewTable,
 } from "nsh/base";
 
-import { extractUrlScheme, isSafeMarkdownLinkUrl } from "./markdownExtensionsLogic";
+import {
+  extractUrlScheme,
+  isAttachmentApiPath,
+  isSafeMarkdownLinkUrl,
+  parseAttachmentApiPath,
+} from "./markdownExtensionsLogic";
 
 export const FILE_LINK_SCHEME = "cgear-file:";
 export const PR_LINK_SCHEME = "cgear-pr:";
@@ -53,6 +58,11 @@ export type ChatLinkTarget =
       readonly kind: "task";
       readonly taskId: string;
       readonly label: string;
+    }
+  | {
+      readonly kind: "attachment";
+      readonly attachmentId: string;
+      readonly url: string;
     }
   | {
       readonly kind: "external";
@@ -1045,6 +1055,16 @@ export function classifyMarkdownLinkUrl(rawUrl: string): ChatLinkTarget | null {
     } catch {
       return null;
     }
+  }
+
+  if (isAttachmentApiPath(trimmed)) {
+    const attachmentId = parseAttachmentApiPath(trimmed);
+    if (attachmentId === null) return null;
+    return {
+      kind: "attachment",
+      attachmentId,
+      url: `/api/attachments/${attachmentId}`,
+    };
   }
 
   const file = parseFilePathWithPosition(trimmed);

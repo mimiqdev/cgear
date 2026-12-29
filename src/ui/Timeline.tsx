@@ -71,8 +71,11 @@ import { onThreadRemoved } from "../runtime/environmentStore";
 import { onEnvironmentForgotten } from "../runtime/storage";
 import {
   classifyMediaKind,
+  inferAttachmentMimeFromId,
+  isEnvironmentPinned,
   mediaKindIconName,
   resolveAttachmentImageUrl,
+  resolveAttachmentImageUrlState,
   resolveWorkspaceRawFileUrlState,
 } from "./attachmentMedia";
 import {
@@ -785,6 +788,16 @@ export function Timeline(props: TimelineProps) {
   const resolveMarkdownImage = (target: string) =>
     resolveMarkdownImageTarget(target, {
       workspaceRoot: workspaceRoot(),
+      resolveAttachmentState: (attachmentId) => {
+        const envId = actionEnvironmentId();
+        if (envId === null) return { status: "unavailable", url: null };
+        return resolveAttachmentImageUrlState(
+          props.registry,
+          envId,
+          attachmentId,
+          inferAttachmentMimeFromId(attachmentId) ?? "image/png",
+        );
+      },
       resolveWorkspaceFileState: (relativePath) => {
         const envId = actionEnvironmentId();
         const tid = targetThreadId();
@@ -793,16 +806,24 @@ export function Timeline(props: TimelineProps) {
       },
     });
 
-  const openMarkdownImagePreview = (image: { url: string; alt: string; path?: string }) => {
+  const openMarkdownImagePreview = (image: {
+    url: string;
+    alt: string;
+    path?: string;
+    attachmentId?: string;
+  }) => {
     previewMedia.set({
-      id: `md-img:${image.path ?? image.url}`,
-      name: image.alt || image.path || "Image",
+      id: `md-img:${image.attachmentId ?? image.path ?? image.url}`,
+      name: image.alt || image.path || image.attachmentId || "Image",
       mimeType: image.url.startsWith("data:")
         ? (image.url.slice(5).split(";", 1)[0] ?? "image/png")
-        : undefined,
+        : image.attachmentId !== undefined
+          ? (inferAttachmentMimeFromId(image.attachmentId) ?? "image/png")
+          : undefined,
       src: image.url,
       downloadUrl: image.url,
       ...(image.path !== undefined ? { filePath: image.path } : {}),
+      ...(image.attachmentId !== undefined ? { attachmentId: image.attachmentId } : {}),
       environmentId: actionEnvironmentId(),
       threadId: targetThreadId(),
     });
@@ -983,6 +1004,26 @@ export function Timeline(props: TimelineProps) {
       case "task": {
         const matched = (detail()?.delegatedTasks ?? []).find((t) => t.taskId === target.taskId);
         openDelegationThread(matched?.childThreadId ?? null);
+        return;
+      }
+      case "attachment": {
+        const envId = actionEnvironmentId();
+        const inferredMime = inferAttachmentMimeFromId(target.attachmentId);
+        if (externalMod && envId !== null && !isEnvironmentPinned(props.registry, envId)) {
+          const directUrl = props.registry.attachmentUrl(envId, target.attachmentId);
+          if (directUrl !== null) {
+            openExternalBrowserUrl(directUrl);
+            return;
+          }
+        }
+        previewMedia.set({
+          id: `md-att:${target.attachmentId}`,
+          name: target.attachmentId,
+          ...(inferredMime !== undefined ? { mimeType: inferredMime } : {}),
+          attachmentId: target.attachmentId,
+          environmentId: envId,
+          threadId: targetThreadId(),
+        });
         return;
       }
       case "external":

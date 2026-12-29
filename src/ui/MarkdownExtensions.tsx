@@ -37,12 +37,15 @@ import { enhanceMarkdownDocument } from "./chatMarkdownLinks";
 import { UiIcon, UiIconButton } from "./icons";
 import { MermaidDiagram } from "./MermaidDiagram";
 import {
+  computeInlineMarkdownImageSize,
   formatBlockedImagePlaceholder,
   formatHtmlIsolationSummary,
   formatZoomPercent,
   HTML_PREVIEW_DEFAULT_ZOOM,
   HTML_PREVIEW_MAX_ZOOM,
   HTML_PREVIEW_MIN_ZOOM,
+  INLINE_MARKDOWN_IMAGE_MAX_HEIGHT,
+  INLINE_MARKDOWN_IMAGE_MAX_WIDTH,
   resolveCodeBlockDisplayMeta,
   resolveHtmlPreviewLayout,
   sanitizeHtmlDocument,
@@ -369,7 +372,12 @@ export interface TimelineMarkdownProps {
   onOpenHtmlPreview?: (request: HtmlPreviewRequest) => void;
   onCopyText?: CopyTextFn;
   resolveImageUrl?: (target: string) => ResolvedMarkdownImage;
-  onPreviewImage?: (image: { url: string; alt: string; path?: string }) => void;
+  onPreviewImage?: (image: {
+    url: string;
+    alt: string;
+    path?: string;
+    attachmentId?: string;
+  }) => void;
   textViewRef?: (ref: TextViewRef) => void;
   onSelectionChange?: (event: TextViewSelectionEvent) => void;
   searchMatches?: TextViewRange[];
@@ -383,18 +391,33 @@ export interface TimelineMarkdownProps {
 function InlineMarkdownImage(props: {
   image: TextViewImage;
   resolveImageUrl: (target: string) => ResolvedMarkdownImage;
-  onPreviewImage?: (image: { url: string; alt: string; path?: string }) => void;
+  onPreviewImage?: (image: {
+    url: string;
+    alt: string;
+    path?: string;
+    attachmentId?: string;
+  }) => void;
 }) {
   const failedUrl = signal<string | null>(null);
+  const loadedSize = signal<{ url: string; width: number; height: number } | null>(null);
   const label = () => (props.image.alt ?? "").trim();
   const resolved = computed<ResolvedMarkdownImage>(() =>
     props.resolveImageUrl(props.image.src),
   );
   const currentUrl = computed<string | null>(() => {
     const res = resolved();
-    return res.kind === "external" || res.kind === "data" || res.kind === "workspace"
+    return res.kind === "external" ||
+      res.kind === "data" ||
+      res.kind === "attachment" ||
+      res.kind === "workspace"
       ? res.url
       : null;
+  });
+  const fittedSize = computed(() => {
+    const src = currentUrl();
+    const info = loadedSize();
+    if (src === null || info === null || info.url !== src) return null;
+    return computeInlineMarkdownImageSize({ width: info.width, height: info.height });
   });
 
   return (
@@ -443,8 +466,15 @@ function InlineMarkdownImage(props: {
               if (res.kind === "blocked" || res.kind === "loading") return;
               props.onPreviewImage?.({
                 url: res.url,
-                alt: label() || (res.kind === "workspace" ? res.path : "Image"),
+                alt:
+                  label() ||
+                  (res.kind === "workspace"
+                    ? res.path
+                    : res.kind === "attachment"
+                      ? res.attachmentId
+                      : "Image"),
                 ...(res.kind === "workspace" ? { path: res.path } : {}),
+                ...(res.kind === "attachment" ? { attachmentId: res.attachmentId } : {}),
               });
             }}
             class="overflow-hidden rounded-lg border border-border/70 bg-muted/30"
@@ -453,8 +483,21 @@ function InlineMarkdownImage(props: {
             <Image
               src={currentUrl() ?? ""}
               accessibilityLabel={label() || "Inline image"}
-              style={{ maxWidth: 520, maxHeight: 360 }}
+              style={
+                fittedSize() !== null
+                  ? { width: fittedSize()!.width, height: fittedSize()!.height }
+                  : {
+                      maxWidth: INLINE_MARKDOWN_IMAGE_MAX_WIDTH,
+                      maxHeight: INLINE_MARKDOWN_IMAGE_MAX_HEIGHT,
+                    }
+              }
               class="rounded-lg object-contain"
+              onLoad={({ size }) => {
+                const src = currentUrl();
+                if (src !== null && size.width > 0 && size.height > 0) {
+                  loadedSize.set({ url: src, width: size.width, height: size.height });
+                }
+              }}
               onError={() => failedUrl.set(currentUrl())}
             />
           </View>

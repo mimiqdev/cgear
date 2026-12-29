@@ -14,6 +14,8 @@ export const HTML_PREVIEW_ZOOM_STEP = 0.25;
 export const HTML_PREVIEW_DEFAULT_ZOOM = 1;
 export const HTML_PREVIEW_BASE_WIDTH = 680;
 export const HTML_PREVIEW_BASE_FONT_SIZE = 14;
+export const INLINE_MARKDOWN_IMAGE_MAX_WIDTH = 520;
+export const INLINE_MARKDOWN_IMAGE_MAX_HEIGHT = 360;
 
 export type CodeBlockKind = "mermaid" | "html" | "svg" | "code";
 
@@ -1177,6 +1179,27 @@ export function formatZoomPercent(zoom: number): string {
   return `${Math.round(clampHtmlPreviewZoom(zoom) * 100)}%`;
 }
 
+export function computeInlineMarkdownImageSize(
+  natural: { width: number; height: number } | null,
+  maxWidth = INLINE_MARKDOWN_IMAGE_MAX_WIDTH,
+  maxHeight = INLINE_MARKDOWN_IMAGE_MAX_HEIGHT,
+): { width: number; height: number } | null {
+  if (
+    natural === null ||
+    !Number.isFinite(natural.width) ||
+    !Number.isFinite(natural.height) ||
+    natural.width <= 0 ||
+    natural.height <= 0
+  ) {
+    return null;
+  }
+  const scale = Math.min(1, maxWidth / natural.width, maxHeight / natural.height);
+  return {
+    width: Math.max(1, Math.round(natural.width * scale)),
+    height: Math.max(1, Math.round(natural.height * scale)),
+  };
+}
+
 export function resolveHtmlPreviewLayout(zoom: number): {
   readonly width: number;
   readonly fontSize: number;
@@ -1200,12 +1223,33 @@ export interface MarkdownImageEmbed {
 export type ResolvedMarkdownImage =
   | { readonly kind: "external"; readonly url: string }
   | { readonly kind: "data"; readonly url: string }
+  | { readonly kind: "attachment"; readonly attachmentId: string; readonly url: string }
   | { readonly kind: "workspace"; readonly path: string; readonly url: string }
   | { readonly kind: "loading"; readonly path: string }
   | { readonly kind: "blocked"; readonly reason: string; readonly target: string };
 
 const SAFE_DATA_IMAGE_REGEX =
   /^data:image\/(?:png|jpeg|jpg|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z0-9+/=\s]+$/i;
+const ATTACHMENT_API_PREFIX_REGEX = /^\/api\/attachments(?:\/|$|\?|#)/i;
+const SAFE_ATTACHMENT_API_PATH_REGEX =
+  /^\/api\/attachments\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})$/;
+
+/**
+ * Returns `true` when `raw` targets the `/api/attachments` route (valid or malformed),
+ * preventing callers from falling through to workspace filesystem lookups.
+ */
+export function isAttachmentApiPath(raw: string): boolean {
+  return ATTACHMENT_API_PREFIX_REGEX.test(raw.trim());
+}
+
+/**
+ * Matches a strict same-origin `/api/attachments/<id>` path aligned with the server's
+ * `is_valid_attachment_id` rules (no `..`, dots, query string, fragment, or extra segments).
+ */
+export function parseAttachmentApiPath(raw: string): string | null {
+  const match = SAFE_ATTACHMENT_API_PATH_REGEX.exec(raw.trim());
+  return match?.[1] ?? null;
+}
 
 /**
  * Extracts inline Markdown image embeds `![alt](target "optional title")`,
@@ -1374,6 +1418,11 @@ function stripFileUrlPrefix(raw: string): { readonly kind: "local"; readonly pat
 
 export interface ResolveMarkdownImageOptions {
   readonly workspaceRoot?: string | null;
+  readonly resolveAttachmentUrl?: (attachmentId: string) => string | null;
+  readonly resolveAttachmentState?: (attachmentId: string) => {
+    readonly status: "ready" | "loading" | "error" | "unavailable";
+    readonly url: string | null;
+  };
   readonly resolveWorkspaceFileUrl?: (filePath: string) => string | null;
   readonly resolveWorkspaceFileState?: (filePath: string) => {
     readonly status: "ready" | "loading" | "error" | "unavailable";
@@ -1385,6 +1434,8 @@ export interface ResolveMarkdownImageOptions {
  * Resolves a Markdown image `target` into a safe displayable URL or a blocked reason.
  * - `https://` / `http://`: allowed directly.
  * - safe raster `data:image/...;base64,...`: allowed directly.
+ * - strict same-origin `/api/attachments/<id>`: resolved through the attachment loader
+ *   (malformed/traversal/query-smuggled `/api/attachments/...` paths are always blocked).
  * - `file:///...`, absolute local path, or workspace-relative path:
  *   - Relative paths reject `..` traversal escaping the workspace root.
  *   - Absolute local paths outside `workspaceRoot` are allowed (without `..` traversal
@@ -1409,6 +1460,32 @@ export function resolveMarkdownImageTarget(
       return { kind: "data", url: trimmed };
     }
     return { kind: "blocked", reason: "Unsupported data URI image", target: trimmed };
+  }
+
+  if (isAttachmentApiPath(trimmed)) {
+    const attachmentId = parseAttachmentApiPath(trimmed);
+    if (attachmentId === null) {
+      return { kind: "blocked", reason: "Invalid attachment image path", target: trimmed };
+    }
+    const resolveAttState = options.resolveAttachmentState;
+    const resolveAttUrl = options.resolveAttachmentUrl;
+    if (resolveAttState !== undefined) {
+      const state = resolveAttState(attachmentId);
+      if (state.status === "loading") {
+        return { kind: "loading", path: trimmed };
+      }
+      if (state.status === "ready" && state.url !== null && state.url.trim() !== "") {
+        return { kind: "attachment", attachmentId, url: state.url };
+      }
+      return { kind: "blocked", reason: "Attachment media unavailable", target: trimmed };
+    }
+    if (resolveAttUrl !== undefined) {
+      const url = resolveAttUrl(attachmentId);
+      if (url !== null && url.trim() !== "") {
+        return { kind: "attachment", attachmentId, url };
+      }
+    }
+    return { kind: "blocked", reason: "Attachment media unavailable", target: trimmed };
   }
 
   let candidate = trimmed;

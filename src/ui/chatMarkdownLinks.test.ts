@@ -653,3 +653,30 @@ test("enhanceMarkdownDocument and classifyMarkdownLinkUrl recognize subagent thr
     label: "cf15f1a4-0c13-440f-9168-129180721f0e",
   });
 });
+
+test("classifyMarkdownLinkUrl routes valid /api/attachments/<id> links as attachments and rejects malformed paths", () => {
+  expect(
+    classifyMarkdownLinkUrl("/api/attachments/att-550e8400-e29b-41d4-a716-446655440000-html"),
+  ).toEqual({
+    kind: "attachment",
+    attachmentId: "att-550e8400-e29b-41d4-a716-446655440000-html",
+    url: "/api/attachments/att-550e8400-e29b-41d4-a716-446655440000-html",
+  });
+  expect(classifyMarkdownLinkUrl("/api/attachments/att-123-png")).toEqual({
+    kind: "attachment",
+    attachmentId: "att-123-png",
+    url: "/api/attachments/att-123-png",
+  });
+
+  for (const bad of [
+    "/api/attachments/../secret",
+    "/api/attachments/.bad-id",
+    "/api/attachments/att-123-html?token=evil",
+    "/api/attachments/att-123-html#section",
+    "/api/attachments/att-123-html/extra",
+    "/api/attachments/",
+    "/api/attachments",
+  ]) {
+    expect(classifyMarkdownLinkUrl(bad)).toBeNull();
+  }
+});
