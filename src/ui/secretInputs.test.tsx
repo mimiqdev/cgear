@@ -118,4 +118,46 @@ describe("secret and masked user inputs", () => {
       app.dispose();
     }
   });
+
+  test("ApprovalBar keeps retryable non-secret attempt after rejected receipt", async () => {
+    const app = await open("./secretInputs.fixture.tsx", {
+      platform: "linux",
+      width: 960,
+      height: 800,
+    });
+    try {
+      await app.waitFor("id:mode-reject-once");
+      await app.press("id:mode-reject-once");
+      await app.waitFor("id:answer-custom-req-plain-q-env_name");
+      await app.type("id:answer-custom-req-plain-q-env_name", "staging");
+      await app.press("id:submit-answer-req-plain-q");
+      await app.waitFor("id:approval-retry-req-plain-q");
+      await app.press("id:approval-retry-req-plain-q");
+      await app.waitUntil(() => app.texts("id:last-answers")[0] !== "none");
+      expect(app.texts("id:last-answers")[0]).toBe(JSON.stringify({ env_name: "staging" }));
+    } finally {
+      app.dispose();
+    }
+  });
+
+  test("PastedSecretChips warns when draft changes during async save and skips redaction", async () => {
+    const app = await open("./secretInputs.fixture.tsx", {
+      platform: "linux",
+      width: 960,
+      height: 1100,
+    });
+    try {
+      await app.waitFor("id:toggle-mutate-draft");
+      await app.press("id:toggle-mutate-draft");
+      await app.waitFor("id:pasted-secret-ephemeral-github_token");
+      await app.press("id:pasted-secret-ephemeral-github_token");
+      await app.waitFor("id:pasted-secret-redaction-warning");
+      expect(app.texts("id:pasted-secret-redaction-warning").join(" ")).toContain(
+        "draft changed while saving",
+      );
+      expect(app.texts("id:draft-text")[0]).toBe("completely replaced draft");
+    } finally {
+      app.dispose();
+    }
+  });
 });

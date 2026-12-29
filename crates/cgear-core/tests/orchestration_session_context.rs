@@ -1936,3 +1936,114 @@ async fn missing_session_discards_secret_answers_and_expired_entries_are_swept()
     assert!(orch.take_secret_answers(&req_id).is_none());
     worker.shutdown().await;
 }
+
+#[tokio::test]
+async fn missing_in_memory_secret_fails_without_sending_redacted_sentinel() {
+    let orch = make_orchestrator();
+    let registry = ProviderRegistry::new();
+    let adapter = Arc::new(RecordingAdapter::new("inst-a", ProviderDriverKind::Pi));
+    registry.register(adapter.clone(), "Mock A", true);
+    let worker = EffectWorker::start(orch.clone(), registry);
+
+    let project_id = create_project(&orch, "inst-a").await;
+    let thread_id = create_thread(&orch, &project_id, "inst-a", "Expired Secret").await;
+    let run_id = send_message(&orch, &thread_id, "Ask secret", None).await;
+
+    // Wait for EffectWorker to open the live provider session.
+    let session_id = {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let sid = {
+                let db = orch.db().lock().expect("db lock");
+                cgear_core::ProjectionStore::get_active_provider_session(db.connection(), &thread_id)
+                    .expect("get session")
+                    .map(|s| s.session_id)
+            };
+            if let Some(id) = sid {
+                break id;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for session");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let _ = session_id;
+
+    let req_id = cgear_contracts::RequestId::generate();
+    orch.ingest_provider_event(cgear_contracts::ProviderEvent::RuntimeRequestOpened {
+        thread_id: thread_id.clone(),
+        run_id,
+        request_id: req_id.clone(),
+        native_request_id: Some("native-expired".to_owned()),
+        kind: cgear_contracts::RuntimeRequestKind::UserInput,
+        prompt: Some("Secret".to_owned()),
+        reason: None,
+        tool_name: None,
+        input: None,
+        questions: vec![
+            cgear_contracts::UserInputQuestion {
+                id: "user".to_owned(),
+                header: "User".to_owned(),
+                question: "Username?".to_owned(),
+                options: Vec::new(),
+                allow_custom_answer: Some(true),
+                multi_select: false,
+                is_secret: Some(false),
+            },
+            cgear_contracts::UserInputQuestion {
+                id: "token".to_owned(),
+                header: "Token".to_owned(),
+                question: "Token?".to_owned(),
+                options: Vec::new(),
+                allow_custom_answer: Some(true),
+                multi_select: false,
+                is_secret: Some(true),
+            },
+        ],
+        created_at: IsoDateTime::now(),
+    })
+    .await
+    .expect("open request");
+
+    // Respond, then simulate an expired/evicted in-memory secret before EffectWorker consumes it.
+    let receipt = orch
+        .dispatch(OrchestrationCommand::RuntimeRequestRespond {
+            command_id: CommandId::generate(),
+            thread_id: thread_id.clone(),
+            request_id: req_id.clone(),
+            decision: None,
+            feedback: None,
+            answers: Some(serde_json::json!({ "user": "alice", "token": "real-secret" })),
+            answered_by: Actor::User,
+        })
+        .await
+        .expect("respond");
+    assert_eq!(receipt.status, cgear_contracts::CommandReceiptStatus::Accepted);
+    let _ = orch.take_secret_answers(&req_id);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let err_msg = loop {
+        let detail = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+        if let Some(msg) = detail.items.iter().find_map(|item| match item {
+            TurnItem::Error { message, .. } => Some(message.clone()),
+            _ => None,
+        }) {
+            break msg;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for missing-secret delivery failure"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    assert!(
+        err_msg.contains("expired or is unavailable") && err_msg.contains("re-enter"),
+        "expected re-entry error message, got: {err_msg}"
+    );
+    let (_, _, responded) = adapter.snapshot();
+    assert!(
+        responded.is_empty(),
+        "provider must never receive [REDACTED] sentinel when secret is unavailable: {responded:?}"
+    );
+    worker.shutdown().await;
+}

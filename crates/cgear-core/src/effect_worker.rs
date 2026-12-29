@@ -3971,50 +3971,76 @@ async fn execute_effect(
                     false,
                 )),
                 Some((active_session_id, adapter)) => {
-                    let native_request_id = {
+                    let (native_request_id, missing_secret) = {
                         let db = orchestrator.db().lock().expect("database mutex poisoned");
-                        ProjectionStore::get_runtime_request(db.connection(), request_id)?
-                            .and_then(|r| r.native_request_id)
-                    };
-                    let live_answers = live_secret_answers.or_else(|| answers.clone());
-                    match adapter
-                        .respond_to_request(ProviderRespondRequestInput {
-                            session_id: active_session_id,
-                            request_id: request_id.clone(),
-                            native_request_id,
-                            decision: *decision,
-                            feedback: feedback.clone(),
-                            answers: live_answers,
-                        })
-                        .await
-                    {
-                        Ok(()) => None,
-                        Err(err) => {
-                            let can_retry = match &err {
-                                cgear_contracts::ProviderAdapterError::SessionClosed(_) => false,
-                                cgear_contracts::ProviderAdapterError::RequestResponseFailed(
-                                    detail,
-                                ) => {
-                                    let lower = detail.to_ascii_lowercase();
-                                    !lower.contains("no pending")
-                                        && !lower.contains("unsupported")
-                                        && !lower.contains("not found")
-                                        && !lower.contains("already resolved")
-                                        && !lower.contains("session closed")
+                        let req = ProjectionStore::get_runtime_request(db.connection(), request_id)?;
+                        let missing = live_secret_answers.is_none()
+                            && req.as_ref().is_some_and(|r| {
+                                let secret_ids: Vec<&str> = r
+                                    .questions
+                                    .iter()
+                                    .filter(|q| q.is_secret == Some(true))
+                                    .map(|q| q.id.as_str())
+                                    .collect();
+                                if secret_ids.is_empty() {
+                                    return false;
                                 }
-                                _ => true,
-                            };
-                            let has_active_session = session_manager
-                                .get_active(thread_id)
-                                .await
-                                .is_some_and(|(sid, _)| sid == *session_id);
-                            Some((
-                                format!(
-                                    "provider rejected response for runtime request {request_id}: {err}"
-                                ),
-                                can_retry,
-                                has_active_session,
-                            ))
+                                answers.as_ref().is_some_and(|persisted| match persisted.as_object() {
+                                    Some(map) => secret_ids.iter().any(|id| map.contains_key(*id)),
+                                    None => true,
+                                })
+                            });
+                        (req.and_then(|r| r.native_request_id), missing)
+                    };
+                    if missing_secret {
+                        Some((
+                            format!(
+                                "in-memory secret answer for runtime request {request_id} expired or is unavailable; re-enter your secret answer to respond"
+                            ),
+                            true,
+                            true,
+                        ))
+                    } else {
+                        let live_answers = live_secret_answers.or_else(|| answers.clone());
+                        match adapter
+                            .respond_to_request(ProviderRespondRequestInput {
+                                session_id: active_session_id,
+                                request_id: request_id.clone(),
+                                native_request_id,
+                                decision: *decision,
+                                feedback: feedback.clone(),
+                                answers: live_answers,
+                            })
+                            .await
+                        {
+                            Ok(()) => None,
+                            Err(err) => {
+                                let can_retry = match &err {
+                                    cgear_contracts::ProviderAdapterError::SessionClosed(_) => false,
+                                    cgear_contracts::ProviderAdapterError::RequestResponseFailed(
+                                        detail,
+                                    ) => {
+                                        let lower = detail.to_ascii_lowercase();
+                                        !lower.contains("no pending")
+                                            && !lower.contains("unsupported")
+                                            && !lower.contains("not found")
+                                            && !lower.contains("already resolved")
+                                            && !lower.contains("session closed")
+                                    }
+                                    _ => true,
+                                };
+                                let has_active_session = session_manager
+                                    .get_active(thread_id)
+                                    .await
+                                    .is_some_and(|(sid, _)| sid == *session_id);
+                                Some((
+                                    format!(
+                                        "provider rejected response for runtime request {request_id}: {err}"
+                                    ),
+                                    can_retry,
+                                    has_active_session,
+                                ))
+                            }
                         }
                     }
                 }

@@ -1366,3 +1366,69 @@ async fn secret_ref_end_to_end_flows_into_run_command_with_secret() {
     assert!(h.state.secret_requests.active_file_paths().is_empty());
     assert_eq!(count_secret_occurrences_in_sqlite(&h.state, secret), 0);
 }
+
+#[tokio::test]
+async fn cancelled_secret_command_terminates_child_process() {
+    let h = setup_harness().await;
+    let pid_file = h._dir.path().join("child.pid");
+    let (cancel_file, _) = h
+        .state
+        .secret_requests
+        .write_ephemeral_file("kill-on-drop-secret", 30)
+        .expect("write secret file");
+
+    let mut cmd = tokio::process::Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        "printf '%s' \"$$\" > \"$1\"; exec /bin/sleep 30",
+        "sh",
+        &pid_file.to_string_lossy(),
+    ]);
+    let mut fut = Box::pin(cgear_server::run_command_with_secret(
+        &h.state.secret_requests,
+        cgear_server::SecretSource::File {
+            path: cancel_file.clone(),
+            consume_file: true,
+        },
+        cgear_server::SecretInjectionMode::SudoAskpass,
+        cmd,
+    ));
+
+    let pid: i32 = tokio::select! {
+        res = &mut fut => panic!("sleep command exited unexpectedly: {res:?}"),
+        found = async {
+            loop {
+                if let Ok(text) = std::fs::read_to_string(&pid_file)
+                    && let Ok(parsed) = text.trim().parse::<i32>()
+                {
+                    break parsed;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        } => found,
+    };
+
+    // Drop future while child is running -> must kill child AND delete temp files.
+    drop(fut);
+    assert!(!cancel_file.exists(), "consumed file must be deleted on drop");
+    assert!(
+        h.state.secret_requests.active_file_paths().is_empty(),
+        "askpass files must be deleted on drop"
+    );
+
+    #[cfg(unix)]
+    {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            if !alive {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "spawned child process {pid} survived future cancellation"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}

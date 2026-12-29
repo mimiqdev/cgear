@@ -1841,8 +1841,10 @@ function RequestCard(props: RequestCardProps) {
             : classified.message;
           state.retryable = containsSecret ? false : classified.retryable;
           state.stale = classified.stale;
-          if (containsSecret || !classified.keepCommandId) {
+          if (containsSecret || !classified.retryable) {
             state.lastAttempt = null;
+          }
+          if (containsSecret || !classified.keepCommandId) {
             state.pendingCommandId = null;
             state.pendingPayloadKey = null;
           }
@@ -1873,8 +1875,10 @@ function RequestCard(props: RequestCardProps) {
           : classified.message;
         state.retryable = containsSecret ? false : classified.retryable;
         state.stale = classified.stale;
-        if (containsSecret || !classified.keepCommandId) {
+        if (containsSecret || !classified.retryable) {
           state.lastAttempt = null;
+        }
+        if (containsSecret || !classified.keepCommandId) {
           state.pendingCommandId = null;
           state.pendingPayloadKey = null;
         }

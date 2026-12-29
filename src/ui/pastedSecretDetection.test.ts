@@ -121,4 +121,26 @@ test("deduplicates overlapping matches and derives valid env var names", () => {
     "[filled secret request: API Token]",
     "filled secret request placeholder",
   );
+
+  const ghp = "ghp_" + "1234567890ABCDEFGHIJKLMNOPQRSTuvwx";
+  const original = `token=${ghp}`;
+  const detected = detectPastedSecrets(original);
+  const shifted = `prefix ${original}`;
+  assertEq(
+    redactSecretOccurrences(shifted, detected, () => "<REDACTED>"),
+    "prefix token=<REDACTED>",
+    "reconciles shifted single secret match",
+  );
+  const mutated = `token=${ghp.slice(0, -4)}zzzz`;
+  assertEq(
+    redactSecretOccurrences(mutated, detected, () => "<REDACTED>"),
+    mutated,
+    "leaves mutated draft untouched",
+  );
+  const duplicated = `${ghp} and ${ghp}`;
+  assertEq(
+    redactSecretOccurrences(duplicated, detected, () => "<REDACTED>"),
+    duplicated,
+    "refuses to guess ambiguous duplicate at shifted offsets",
+  );
 });

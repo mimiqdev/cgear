@@ -248,7 +248,10 @@ pub async fn run_command_with_secret(
         }
     };
 
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+        .kill_on_drop(true)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     let output = {
         let mut child = command.spawn()?;

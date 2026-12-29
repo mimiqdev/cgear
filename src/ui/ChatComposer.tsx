@@ -576,10 +576,10 @@ export function ChatComposer(props: ChatComposerProps) {
   const handleRedactSecrets = (
     targets: readonly DetectedPastedSecret[],
     replacementFor: (secret: DetectedPastedSecret) => string,
-  ) => {
+  ): boolean => {
     const current = draft();
     const next = redactSecretOccurrences(current, targets, replacementFor);
-    if (next === current) return;
+    if (next === current) return false;
     draft.set(next);
     activeRowSetDraft?.(next);
     const envId = props.registry.activeEnvironmentId();
@@ -589,6 +589,7 @@ export function ChatComposer(props: ChatComposerProps) {
         error.set(describeError(persistError));
       });
     }
+    return true;
   };
   const targetThreadId = computed<ThreadId | null>(() =>
     props.threadId !== undefined ? props.threadId : props.registry.activeThreadId(),

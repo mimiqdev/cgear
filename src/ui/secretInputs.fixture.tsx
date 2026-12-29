@@ -73,6 +73,28 @@ const SECRET_QUESTION_REQUEST: RuntimeRequest = {
   resolvedAt: null,
 };
 
+const PLAIN_QUESTION_REQUEST: RuntimeRequest = {
+  id: "req-plain-q",
+  threadId: THREAD_ID,
+  runId: "run-1",
+  kind: "user-input",
+  status: "pending",
+  prompt: "Pick a name",
+  questions: [
+    {
+      id: "env_name",
+      header: "Environment",
+      question: "Environment name?",
+      options: [],
+      allowCustomAnswer: true,
+      multiSelect: false,
+      isSecret: false,
+    },
+  ],
+  createdAt: AT,
+  resolvedAt: null,
+};
+
 const MULTI_FIELD_SECRET: SecretRequestItem = {
   type: "secret_request",
   id: "turn-item:secret:sec_multi",
@@ -94,31 +116,36 @@ const MULTI_FIELD_SECRET: SecretRequestItem = {
 };
 
 function makeFixtureRegistry(
-  onAnswers: (answers: unknown) => void,
+  onAnswers: (answers: unknown, commandId: string) => void,
   onSecretRespond: (req: SecretRequestRespondRequest) => void,
-  onEphemeral: (value: string) => void,
-  shouldFailDispatch: () => boolean,
-): ClientRegistry {
+  onEphemeral: (value: string) => Promise<void>,
+  dispatchMode: () => "ok" | "throw" | "reject-once",
+): { registry: ClientRegistry; setRequests: (requests: RuntimeRequest[]) => void } {
   const store = new EnvironmentStore(ENV_ID);
   const internals = store as unknown as {
     threadDetails: Map<ThreadId, ThreadDetail>;
     detailsRevision: { update(next: (revision: number) => number): void };
   };
-  const detail: ThreadDetail = {
-    thread: THREAD,
-    runs: [],
-    items: [],
-    pendingRequests: [SECRET_QUESTION_REQUEST],
-    delegatedTasks: [],
-    checkpoints: [],
-    seq: 1,
+  const setRequests = (requests: RuntimeRequest[]) => {
+    const detail: ThreadDetail = {
+      thread: THREAD,
+      runs: [],
+      items: [],
+      pendingRequests: requests,
+      delegatedTasks: [],
+      checkpoints: [],
+      seq: 1,
+    };
+    internals.threadDetails.set(THREAD_ID, detail);
+    internals.detailsRevision.update((r) => r + 1);
   };
   store.connectionState.set("connected");
   store.shellHydrated.set(true);
   store.threads.set([THREAD]);
-  internals.threadDetails.set(THREAD_ID, detail);
-  internals.detailsRevision.update((r) => r + 1);
+  setRequests([SECRET_QUESTION_REQUEST]);
   store.setActiveThread(THREAD_ID);
+
+  let rejectedOnce = false;
 
   const stub = {
     activeEnvironmentId: () => ENV_ID,
@@ -144,14 +171,28 @@ function makeFixtureRegistry(
     forgetLocalResolution: () => {},
     dispatchCommand: async (
       _envId: EnvironmentId,
-      cmd: { answers?: unknown },
+      cmd: { commandId: string; answers?: unknown },
     ): Promise<CommandReceipt> => {
-      if (shouldFailDispatch()) {
+      const mode = dispatchMode();
+      if (mode === "throw") {
         throw new Error("Network timeout");
       }
-      onAnswers(cmd.answers);
+      if (mode === "reject-once" && !rejectedOnce) {
+        rejectedOnce = true;
+        return {
+          commandId: cmd.commandId,
+          aggregateKind: "thread",
+          aggregateId: THREAD_ID,
+          commandType: "runtimeRequestRespond",
+          acceptedAt: AT,
+          resultSequence: 1,
+          status: "rejected",
+          error: "Temporary conflict",
+        };
+      }
+      onAnswers(cmd.answers, cmd.commandId);
       return {
-        commandId: "cmd-1",
+        commandId: cmd.commandId,
         aggregateKind: "thread",
         aggregateId: THREAD_ID,
         commandType: "runtimeRequestRespond",
@@ -174,7 +215,7 @@ function makeFixtureRegistry(
       _envId: EnvironmentId,
       req: { value: string },
     ): Promise<EphemeralSecretFileResponse> => {
-      onEphemeral(req.value);
+      await onEphemeral(req.value);
       return {
         filePath: "/tmp/cgear-secrets/secret-test.bin",
         ttlSeconds: 300,
@@ -182,31 +223,63 @@ function makeFixtureRegistry(
       };
     },
   };
-  return stub as unknown as ClientRegistry;
+  return { registry: stub as unknown as ClientRegistry, setRequests };
 }
 
 export default function SecretInputsFixture() {
   const lastAnswers = signal("none");
+  const lastCommandId = signal("none");
   const lastSecretPayload = signal("none");
   const lastEphemeral = signal("none");
-  const failDispatch = signal(false);
+  const dispatchMode = signal<"ok" | "throw" | "reject-once">("ok");
+  const mutateDraftDuringSave = signal(false);
   const draft = signal(`token=${SAMPLE_TOKEN}`);
-  const registry = makeFixtureRegistry(
-    (answers) => lastAnswers.set(JSON.stringify(answers)),
+  const { registry, setRequests } = makeFixtureRegistry(
+    (answers, commandId) => {
+      lastAnswers.set(JSON.stringify(answers));
+      lastCommandId.set(commandId);
+    },
     (payload) => lastSecretPayload.set(JSON.stringify(payload)),
-    (value) => lastEphemeral.set(value),
-    () => failDispatch(),
+    async (value) => {
+      lastEphemeral.set(value);
+      if (mutateDraftDuringSave()) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        draft.set("completely replaced draft");
+      }
+    },
+    () => dispatchMode(),
   );
 
   return (
     <View class="gap-3 p-4 bg-background">
-      <View
-        role="button"
-        focusable
-        testID="toggle-fail-dispatch"
-        onPress={() => failDispatch.set(!failDispatch())}
-      >
-        <Text>{failDispatch() ? "fail:on" : "fail:off"}</Text>
+      <View class="flex-row gap-2">
+        <View
+          role="button"
+          focusable
+          testID="toggle-fail-dispatch"
+          onPress={() => dispatchMode.set(dispatchMode() === "throw" ? "ok" : "throw")}
+        >
+          <Text>{`mode:${dispatchMode()}`}</Text>
+        </View>
+        <View
+          role="button"
+          focusable
+          testID="mode-reject-once"
+          onPress={() => {
+            setRequests([PLAIN_QUESTION_REQUEST]);
+            dispatchMode.set("reject-once");
+          }}
+        >
+          <Text>plain-reject-once</Text>
+        </View>
+        <View
+          role="button"
+          focusable
+          testID="toggle-mutate-draft"
+          onPress={() => mutateDraftDuringSave.set(true)}
+        >
+          <Text>mutate-draft</Text>
+        </View>
       </View>
       <ApprovalBar registry={registry} threadId={THREAD_ID} />
       <SecretRequestCard
@@ -218,11 +291,16 @@ export default function SecretInputsFixture() {
         registry={registry}
         environmentId={ENV_ID}
         secrets={detectPastedSecrets(draft())}
-        onRedact={(targets, replacementFor) =>
-          draft.set(redactSecretOccurrences(draft(), targets, replacementFor))
-        }
+        onRedact={(targets, replacementFor) => {
+          const current = draft();
+          const next = redactSecretOccurrences(current, targets, replacementFor);
+          if (next === current) return false;
+          draft.set(next);
+          return true;
+        }}
       />
       <Text testID="last-answers">{lastAnswers()}</Text>
+      <Text testID="last-command-id">{lastCommandId()}</Text>
       <Text testID="last-secret-payload">{lastSecretPayload()}</Text>
       <Text testID="last-ephemeral">{lastEphemeral()}</Text>
       <Text testID="draft-text">{draft()}</Text>

@@ -216,19 +216,50 @@ export function detectPastedSecrets(text: string): DetectedPastedSecret[] {
   return nonOverlapping;
 }
 
-/** Replaces every target span in `text` (from right to left) using `replacementFor`. */
+function findRedactionSpan(
+  text: string,
+  target: DetectedPastedSecret,
+): { start: number; end: number } | null {
+  if (
+    target.start >= 0 &&
+    target.end <= text.length &&
+    target.start < target.end &&
+    text.slice(target.start, target.end) === target.value
+  ) {
+    return { start: target.start, end: target.end };
+  }
+  const firstIdx = text.indexOf(target.value);
+  if (firstIdx === -1) return null;
+  if (text.lastIndexOf(target.value) !== firstIdx) {
+    // Ambiguous duplicate at shifted offsets — refuse to guess the wrong span.
+    return null;
+  }
+  return { start: firstIdx, end: firstIdx + target.value.length };
+}
+
+/**
+ * Replaces every target span in `text` (from right to left) using `replacementFor`.
+ * Reconciles shifted single occurrences if the draft changed while an async save was in flight.
+ */
 export function redactSecretOccurrences(
   text: string,
   targets: readonly DetectedPastedSecret[],
   replacementFor: (secret: DetectedPastedSecret) => string,
 ): string {
   if (targets.length === 0) return text;
-  const ordered = [...targets].sort((a, b) => b.start - a.start);
+  const resolved: Array<{ start: number; end: number; target: DetectedPastedSecret }> = [];
+  for (const target of targets) {
+    const span = findRedactionSpan(text, target);
+    if (span !== null) resolved.push({ ...span, target });
+  }
+  resolved.sort((a, b) => b.start - a.start);
   let out = text;
-  for (const target of ordered) {
-    if (target.start < 0 || target.end > out.length || target.start >= target.end) continue;
-    if (out.slice(target.start, target.end) !== target.value) continue;
-    out = out.slice(0, target.start) + replacementFor(target) + out.slice(target.end);
+  let lastStart = Infinity;
+  for (const entry of resolved) {
+    if (entry.end > lastStart) continue;
+    if (out.slice(entry.start, entry.end) !== entry.target.value) continue;
+    out = out.slice(0, entry.start) + replacementFor(entry.target) + out.slice(entry.end);
+    lastStart = entry.start;
   }
   return out;
 }
