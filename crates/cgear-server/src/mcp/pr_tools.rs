@@ -142,6 +142,7 @@ pub(super) fn definitions() -> Vec<Value> {
                     "expectedHeadSha": { "type": "string" },
                     "method": { "type": "string", "enum": ["merge", "squash", "rebase"] },
                     "auto": { "type": "boolean" },
+                    "projectId": { "type": "string", "description": "Bound project ID (mutually exclusive with threadId)." },
                     "threadId": { "type": "string" }
                 },
                 "additionalProperties": false
@@ -212,9 +213,7 @@ pub(super) fn definitions() -> Vec<Value> {
 }
 
 impl OrchestratorMcpService {
-    /// Rejects PR mutations from fenced peer links, handoff-released (read-only) threads,
-    /// cross-project threads, or sessions whose ceiling is below the target thread.
-    fn ensure_pr_write_allowed(&self, thread_id: &ThreadId) -> Result<ThreadShell, McpToolError> {
+    fn ensure_pr_write_caller_allowed(&self) -> Result<ThreadShell, McpToolError> {
         let caller = self.parent_thread()?;
         if caller.link_origin.as_ref().is_some_and(|link| link.fenced) {
             return Err(McpToolError::forbidden(
@@ -224,6 +223,13 @@ impl OrchestratorMcpService {
         if let Some(reason) = cgear_core::orchestrator::check_handoff_mutation_lock(&caller) {
             return Err(McpToolError::forbidden(reason));
         }
+        Ok(caller)
+    }
+
+    /// Rejects PR mutations from fenced peer links, handoff-released (read-only) threads,
+    /// cross-project threads, or sessions whose ceiling is below the target thread.
+    fn ensure_pr_write_allowed(&self, thread_id: &ThreadId) -> Result<ThreadShell, McpToolError> {
+        self.ensure_pr_write_caller_allowed()?;
         let target = self.ensure_thread_in_project(thread_id)?;
         if target.link_origin.as_ref().is_some_and(|link| link.fenced) {
             return Err(McpToolError::forbidden(
@@ -236,7 +242,7 @@ impl OrchestratorMcpService {
         if thread_id != &self.scope.parent_thread_id
             && target
                 .runtime_mode
-                .is_above(self.scope.effective_runtime_mode)
+                .is_above(self.effective_target_runtime_ceiling(&target)?)
         {
             return Err(McpToolError::forbidden(
                 "Target thread runtime mode is above this session's ceiling.",
@@ -248,7 +254,7 @@ impl OrchestratorMcpService {
     async fn resolve_pr_number_target(
         &self,
         args: &Value,
-        thread_id: &ThreadId,
+        thread_id: Option<&ThreadId>,
         root: &str,
     ) -> Result<cgear_workspace::forge::ParsedPullRequestTarget, McpToolError> {
         let url = optional_str(args, &["url"])?;
@@ -259,9 +265,10 @@ impl OrchestratorMcpService {
             if url.is_none()
                 && repository.is_none()
                 && let Some(num) = number
+                && let Some(tid) = thread_id
             {
                 let linked_match = self.orchestrator.db().lock().ok().and_then(|db| {
-                    ProjectionStore::list_thread_pull_requests(db.connection(), thread_id, None)
+                    ProjectionStore::list_thread_pull_requests(db.connection(), tid, None)
                         .ok()?
                         .into_iter()
                         .find(|l| l.number == num)
@@ -388,7 +395,9 @@ impl OrchestratorMcpService {
         }
 
         let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
-        let target = self.resolve_pr_number_target(args, &thread_id, &root).await?;
+        let target = self
+            .resolve_pr_number_target(args, Some(&thread_id), &root)
+            .await?;
         self.ensure_lead_remote_matches_project(&root, &target.host, &target.repository)?;
         let root_for_call = root.clone();
         let number = target.number;
@@ -456,7 +465,9 @@ impl OrchestratorMcpService {
         }
 
         let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
-        let target = self.resolve_pr_number_target(args, &thread_id, &root).await?;
+        let target = self
+            .resolve_pr_number_target(args, Some(&thread_id), &root)
+            .await?;
         self.ensure_lead_remote_matches_project(&root, &target.host, &target.repository)?;
         let number = target.number;
         let outcome = tokio::task::spawn_blocking(move || {
@@ -500,7 +511,9 @@ impl OrchestratorMcpService {
         };
 
         let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
-        let target = self.resolve_pr_number_target(args, &thread_id, &root).await?;
+        let target = self
+            .resolve_pr_number_target(args, Some(&thread_id), &root)
+            .await?;
         self.ensure_lead_remote_matches_project(&root, &target.host, &target.repository)?;
         let root_for_call = root.clone();
         let number = target.number;
@@ -521,10 +534,15 @@ impl OrchestratorMcpService {
     }
 
     pub(super) async fn pull_request_merge(&self, args: &Value) -> Result<Value, McpToolError> {
-        let thread_id = optional_str(args, &["threadId", "thread_id"])?
-            .map(ThreadId::new)
+        self.ensure_pr_write_caller_allowed()?;
+        let repo_target = self.resolve_readonly_repo_target(args)?;
+        if let Some(ref tid) = repo_target.thread_id {
+            self.ensure_pr_write_allowed(tid)?;
+        }
+        let watch_thread_id = repo_target
+            .thread_id
+            .clone()
             .unwrap_or_else(|| self.scope.parent_thread_id.clone());
-        self.ensure_pr_write_allowed(&thread_id)?;
 
         let expected_head_sha = optional_str(args, &["expectedHeadSha", "expected_head_sha"])?;
         let method = match optional_str(args, &["method"])?.as_deref() {
@@ -539,8 +557,10 @@ impl OrchestratorMcpService {
             auto,
         };
 
-        let root = self.resolve_workspace_root_for_mcp(&thread_id)?;
-        let target = self.resolve_pr_number_target(args, &thread_id, &root).await?;
+        let root = repo_target.root;
+        let target = self
+            .resolve_pr_number_target(args, repo_target.thread_id.as_ref(), &root)
+            .await?;
         self.ensure_lead_remote_matches_project(&root, &target.host, &target.repository)?;
         let root_for_call = root.clone();
         let number = target.number;
@@ -557,7 +577,7 @@ impl OrchestratorMcpService {
         if ended_now {
             let _ = self.pr_watcher.suppress_watch_on_self_end(
                 &self.orchestrator,
-                &thread_id,
+                &watch_thread_id,
                 &target.host,
                 &target.repository,
                 target.number,
@@ -568,7 +588,7 @@ impl OrchestratorMcpService {
         {
             let _ = ProjectionStore::update_thread_pull_request_snapshot(
                 db.connection(),
-                &thread_id,
+                &watch_thread_id,
                 &target.host,
                 &target.repository,
                 target.number,

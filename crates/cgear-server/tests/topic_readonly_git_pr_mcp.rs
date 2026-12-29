@@ -100,20 +100,30 @@ fn init_repo(dir: &Path, remote_slug: &str) {
 
 fn install_fake_gh(dir: &Path) -> EnvGuard {
     let script = dir.join("fake-gh");
+    let log_file = dir.join("gh.log");
     std::fs::write(
         &script,
-        r#"#!/usr/bin/env bash
+        format!(
+            r#"#!/usr/bin/env bash
 set -euo pipefail
+echo "$*" >> "{log}"
 if [[ "$1" == "pr" && "$2" == "list" ]]; then
-  echo '[{"number":77,"title":"Add readonly git tools","state":"OPEN","isDraft":false,"url":"https://github.com/acme/bound/pull/77","headRefName":"feat/git","baseRefName":"main","updatedAt":"2026-12-28T00:00:00Z","author":{"login":"alice"},"reviewDecision":"APPROVED","statusCheckRollup":[]}]'
+  echo '[{{"number":77,"title":"Add readonly git tools","state":"OPEN","isDraft":false,"url":"https://github.com/acme/bound/pull/77","headRefName":"feat/git","baseRefName":"main","updatedAt":"2026-12-28T00:00:00Z","author":{{"login":"alice"}},"reviewDecision":"APPROVED","statusCheckRollup":[]}}]'
   exit 0
 fi
 if [[ "$1" == "pr" && "$2" == "view" && "$3" == "77" ]]; then
-  echo '{"number":77,"title":"Add readonly git tools","url":"https://github.com/acme/bound/pull/77","state":"OPEN","isDraft":false,"headRefName":"feat/git","headRefOid":"0123456789abcdef0123456789abcdef01234567","isCrossRepository":false,"headRepository":{"name":"bound"},"headRepositoryOwner":{"login":"acme"},"baseRefName":"main","reviewDecision":"APPROVED","statusCheckRollup":[],"updatedAt":"2026-12-28T00:00:00Z","body":"PR body text","author":{"login":"alice"},"additions":10,"deletions":2,"changedFiles":1,"mergeable":"MERGEABLE","mergeCommit":null,"mergedBy":null}'
+  echo '{{"number":77,"title":"Add readonly git tools","url":"https://github.com/acme/bound/pull/77","state":"OPEN","isDraft":false,"headRefName":"feat/git","headRefOid":"0123456789abcdef0123456789abcdef01234567","isCrossRepository":false,"headRepository":{{"name":"bound"}},"headRepositoryOwner":{{"login":"acme"}},"baseRefName":"main","reviewDecision":"APPROVED","statusCheckRollup":[],"updatedAt":"2026-12-28T00:00:00Z","body":"PR body text","author":{{"login":"alice"}},"additions":10,"deletions":2,"changedFiles":1,"mergeable":"MERGEABLE","mergeCommit":null,"mergedBy":null}}'
+  exit 0
+fi
+if [[ "$1" == "pr" && "$2" == "merge" && "$3" == "77" ]]; then
+  if [[ "$4" != "--repo" || "$5" != "github.com/acme/bound" ]]; then
+    echo "missing or wrong --repo on gh pr merge: $*" >&2
+    exit 1
+  fi
   exit 0
 fi
 if [[ "$1" == "api" && "$2" == "repos/acme/bound/issues/145" ]]; then
-  echo '{"number":145,"title":"Expose readonly git and PR MCP tools","state":"open","html_url":"https://github.com/acme/bound/issues/145","user":{"login":"tony"},"labels":[{"name":"enhancement"}],"assignees":[],"body":"Issue body","created_at":"2026-12-27T00:00:00Z","updated_at":"2026-12-28T00:00:00Z","closed_at":null,"comments":0}'
+  echo '{{"number":145,"title":"Expose readonly git and PR MCP tools","state":"open","html_url":"https://github.com/acme/bound/issues/145","user":{{"login":"tony"}},"labels":[{{"name":"enhancement"}}],"assignees":[],"body":"Issue body","created_at":"2026-12-27T00:00:00Z","updated_at":"2026-12-28T00:00:00Z","closed_at":null,"comments":0}}'
   exit 0
 fi
 if [[ "$1" == "api" && "$2" == repos/acme/bound/issues/145/comments* ]]; then
@@ -121,12 +131,14 @@ if [[ "$1" == "api" && "$2" == repos/acme/bound/issues/145/comments* ]]; then
   exit 0
 fi
 if [[ "$1" == "issue" && "$2" == "list" ]]; then
-  echo '[{"number":145,"title":"Expose readonly git and PR MCP tools","state":"OPEN","url":"https://github.com/acme/bound/issues/145","author":{"login":"tony"},"assignees":[],"labels":[{"name":"enhancement"}],"updatedAt":"2026-12-28T00:00:00Z","comments":[]}]'
+  echo '[{{"number":145,"title":"Expose readonly git and PR MCP tools","state":"OPEN","url":"https://github.com/acme/bound/issues/145","author":{{"login":"tony"}},"assignees":[],"labels":[{{"name":"enhancement"}}],"updatedAt":"2026-12-28T00:00:00Z","comments":[]}}]'
   exit 0
 fi
 echo "unexpected gh args: $*" >&2
 exit 1
 "#,
+            log = log_file.display()
+        ),
     )
     .expect("write fake gh");
     let mut perms = std::fs::metadata(&script).expect("meta").permissions();
@@ -1002,6 +1014,481 @@ async fn topic_lead_readonly_git_pr_issue_mcp_enforces_boundaries_and_truncation
         ("cgear_git_diff", json!({})),
         ("pull_request_list", json!({})),
         ("issue_list", json!({})),
+    ] {
+        let (is_err, res) = mcp_call(&app, &lead_token, tool, args.clone()).await;
+        assert!(is_err, "Lead must be denied `{tool}` ({args}) after unlink: {res}");
+    }
+}
+
+#[tokio::test]
+async fn topic_lead_merge_and_thread_list_target_bound_projects() {
+    let tmp = TestTempDir::new();
+    let _gh_guard = install_fake_gh(tmp.path());
+
+    let bound_root = tmp.path().join("bound-repo");
+    init_repo(&bound_root, "acme/bound");
+    std::fs::write(bound_root.join("README.md"), "hello\n").unwrap();
+    git(&bound_root, &["add", "."]);
+    git(&bound_root, &["commit", "-m", "initial commit"]);
+
+    let second_root = tmp.path().join("second-repo");
+    init_repo(&second_root, "acme/second");
+    std::fs::write(second_root.join("README.md"), "second\n").unwrap();
+    git(&second_root, &["add", "."]);
+    git(&second_root, &["commit", "-m", "second commit"]);
+
+    let unbound_root = tmp.path().join("unbound-repo");
+    init_repo(&unbound_root, "acme/unbound");
+    std::fs::write(unbound_root.join("secret.txt"), "secret\n").unwrap();
+    git(&unbound_root, &["add", "."]);
+    git(&unbound_root, &["commit", "-m", "unbound commit"]);
+
+    let db = Database::open_in_memory().expect("db");
+    let orch = Orchestrator::new(db, OrchestratorConfig::default());
+    orch.set_topic_scratch_root(tmp.path().join("topic-scratch"));
+
+    let registry = ProviderRegistry::new();
+    let pi = cgear_provider_pi::PiAdapterConfig::new(ProviderInstanceId::new("pi"))
+        .with_binary_path("/bin/false".to_owned());
+    registry.register(
+        std::sync::Arc::new(cgear_provider_pi::PiProviderAdapter::new(pi)),
+        "Pi",
+        true,
+    );
+    let state = AppState::new(orch.clone(), registry, "127.0.0.1:0".parse().unwrap());
+    let app = build_router(state.clone());
+
+    let bound_proj = ProjectId::new("proj_bound_merge");
+    let second_proj = ProjectId::new("proj_second_merge");
+    let unbound_proj = ProjectId::new("proj_unbound_merge");
+    for (pid, title, root) in [
+        (&bound_proj, "Bound Repo", &bound_root),
+        (&second_proj, "Second Repo", &second_root),
+        (&unbound_proj, "Unbound Repo", &unbound_root),
+    ] {
+        assert_eq!(
+            orch.dispatch(OrchestrationCommand::ProjectCreate {
+                command_id: CommandId::generate(),
+                project_id: pid.clone(),
+                title: title.to_owned(),
+                workspace_root: root.to_string_lossy().to_string(),
+                default_model_selection: None,
+            })
+            .await
+            .unwrap()
+            .status,
+            CommandReceiptStatus::Accepted
+        );
+    }
+
+    // Standalone user thread in the bound project (must stay hidden from Topic Lead).
+    let standalone_tid = ThreadId::new("thread_standalone_in_bound");
+    assert_eq!(
+        orch.dispatch(OrchestrationCommand::ThreadCreate {
+            command_id: CommandId::generate(),
+            thread_id: standalone_tid.clone(),
+            project_id: bound_proj.clone(),
+            title: "Standalone User Thread".to_owned(),
+            model_selection: test_model(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            created_by: Actor::User,
+            creation_source: CreationSource::Client,
+            initial_text: None,
+            worktree_base_ref: None,
+            worktree_branch: None,
+            worktree_pull_request: None,
+            worktree_repositories: Vec::new(),
+            workspace_mode: Some(WorkspaceMode::Shared),
+            link_origin: None,
+            output_schema: None,
+        })
+        .await
+        .unwrap()
+        .status,
+        CommandReceiptStatus::Accepted
+    );
+
+    // Primary Read-only Topic Lead with full-access worker ceiling and two bound projects.
+    let topic_id = TopicId::new("topic_merge_scope");
+    let lead_tid = ThreadId::new("thread_lead_merge_scope");
+    let scratch_pid = ProjectId::new("proj_scratch_merge_scope");
+    assert_eq!(
+        orch.dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            slug: "merge-scope".to_owned(),
+            title: "Merge Scope".to_owned(),
+            brief_md: "Coordinate bound PRs".to_owned(),
+            lead_thread_id: lead_tid.clone(),
+            scratch_project_id: scratch_pid.clone(),
+            provider_instance_id: ProviderInstanceId::new("pi"),
+            model_selection: test_model(),
+            lead_mode: TopicLeadMode::ReadOnly,
+            strict_enforcement: false,
+            worker_runtime_ceiling: Some(RuntimeMode::FullAccess),
+            max_auto_turns_per_human_turn: Some(15),
+            projects: vec![
+                TopicProjectLinkInput {
+                    project_id: bound_proj.clone(),
+                    is_primary: true,
+                    note: String::new(),
+                },
+                TopicProjectLinkInput {
+                    project_id: second_proj.clone(),
+                    is_primary: false,
+                    note: String::new(),
+                },
+            ],
+        })
+        .await
+        .unwrap()
+        .status,
+        CommandReceiptStatus::Accepted
+    );
+
+    let lead_run = RunId::generate();
+    assert_eq!(
+        orch.dispatch_with_session(
+            OrchestrationCommand::RunSendMessage {
+                command_id: CommandId::generate(),
+                thread_id: lead_tid.clone(),
+                run_id: lead_run.clone(),
+                text: "Merge approved PR".to_owned(),
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+                sender_thread_id: None,
+                model_selection: None,
+                queue_if_running: true,
+                fresh_context: false,
+                restart_active: false,
+                attachments: Vec::new(),
+                output_schema: None,
+            },
+            RuntimeMode::FullAccess,
+            None,
+        )
+        .await
+        .unwrap()
+        .status,
+        CommandReceiptStatus::Accepted
+    );
+
+    let worker_tid = ThreadId::new("thread_worker_merge_full_access");
+    let worker_run = RunId::generate();
+    assert_eq!(
+        orch.dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: DelegatedTaskId::generate(),
+            parent_thread_id: lead_tid.clone(),
+            parent_run_id: lead_run.clone(),
+            child_thread_id: worker_tid.clone(),
+            child_run_id: worker_run.clone(),
+            title: "Full-Access Worker".to_owned(),
+            task: "Open PR".to_owned(),
+            role: Some("implementation".to_owned()),
+            model_selection: test_model(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            isolation: Some(WorkspaceMode::Shared),
+            wake_policy: DelegatedWakePolicy::OnComplete,
+            target_project_id: Some(bound_proj.clone()),
+            target_thread_id: None,
+            context_policy: None,
+            preset: None,
+            acceptance: None,
+            reviews_task_id: None,
+        })
+        .await
+        .unwrap()
+        .status,
+        CommandReceiptStatus::Accepted
+    );
+
+    // Second Topic sharing bound_proj with its own Worker (must stay hidden from first Lead).
+    let other_topic_id = TopicId::new("topic_other_merge_scope");
+    let other_lead_tid = ThreadId::new("thread_other_lead_merge_scope");
+    let other_scratch_pid = ProjectId::new("proj_other_scratch_merge_scope");
+    assert_eq!(
+        orch.dispatch(OrchestrationCommand::TopicCreate {
+            command_id: CommandId::generate(),
+            topic_id: other_topic_id,
+            slug: "other-merge-scope".to_owned(),
+            title: "Other Topic".to_owned(),
+            brief_md: "Other brief".to_owned(),
+            lead_thread_id: other_lead_tid.clone(),
+            scratch_project_id: other_scratch_pid.clone(),
+            provider_instance_id: ProviderInstanceId::new("pi"),
+            model_selection: test_model(),
+            lead_mode: TopicLeadMode::ReadOnly,
+            strict_enforcement: false,
+            worker_runtime_ceiling: Some(RuntimeMode::FullAccess),
+            max_auto_turns_per_human_turn: Some(15),
+            projects: vec![TopicProjectLinkInput {
+                project_id: bound_proj.clone(),
+                is_primary: true,
+                note: String::new(),
+            }],
+        })
+        .await
+        .unwrap()
+        .status,
+        CommandReceiptStatus::Accepted
+    );
+    let other_lead_run = RunId::generate();
+    assert_eq!(
+        orch.dispatch_with_session(
+            OrchestrationCommand::RunSendMessage {
+                command_id: CommandId::generate(),
+                thread_id: other_lead_tid.clone(),
+                run_id: other_lead_run.clone(),
+                text: "Start other topic".to_owned(),
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+                sender_thread_id: None,
+                model_selection: None,
+                queue_if_running: true,
+                fresh_context: false,
+                restart_active: false,
+                attachments: Vec::new(),
+                output_schema: None,
+            },
+            RuntimeMode::FullAccess,
+            None,
+        )
+        .await
+        .unwrap()
+        .status,
+        CommandReceiptStatus::Accepted
+    );
+    let other_worker_tid = ThreadId::new("thread_other_topic_worker");
+    assert_eq!(
+        orch.dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: DelegatedTaskId::generate(),
+            parent_thread_id: other_lead_tid.clone(),
+            parent_run_id: other_lead_run,
+            child_thread_id: other_worker_tid.clone(),
+            child_run_id: RunId::generate(),
+            title: "Other Topic Worker".to_owned(),
+            task: "Other work".to_owned(),
+            role: Some("implementation".to_owned()),
+            model_selection: test_model(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            isolation: Some(WorkspaceMode::Shared),
+            wake_policy: DelegatedWakePolicy::OnComplete,
+            target_project_id: Some(bound_proj.clone()),
+            target_thread_id: None,
+            context_policy: None,
+            preset: None,
+            acceptance: None,
+            reviews_task_id: None,
+        })
+        .await
+        .unwrap()
+        .status,
+        CommandReceiptStatus::Accepted
+    );
+
+    let lead_token = state
+        .mcp_registry
+        .prepare_run(&lead_tid, &lead_run)
+        .await
+        .unwrap()
+        .env
+        .get(cgear_provider_pi::mcp_extension::CGEAR_MCP_BEARER_TOKEN_ENV)
+        .cloned()
+        .unwrap();
+
+    // Verify the Read-only Lead's own effective mode is approval-required while child is full-access.
+    let lead_shell = orch.get_thread_shell(&lead_tid).unwrap().unwrap();
+    let worker_shell = orch.get_thread_shell(&worker_tid).unwrap().unwrap();
+    assert_eq!(lead_shell.runtime_mode, RuntimeMode::ApprovalRequired);
+    assert_eq!(worker_shell.runtime_mode, RuntimeMode::FullAccess);
+
+    // 1. cgear_thread_list allows bound projects while preserving is_thread_visible_to_caller filtering.
+    let (is_err, list_bound) = mcp_call(
+        &app,
+        &lead_token,
+        "cgear_thread_list",
+        json!({ "projectId": bound_proj }),
+    )
+    .await;
+    assert!(!is_err, "Lead cgear_thread_list on bound project failed: {list_bound}");
+    assert_eq!(list_bound["projectId"], bound_proj.as_str());
+    let listed_ids: Vec<&str> = list_bound["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t.get("id").and_then(Value::as_str))
+        .collect();
+    assert!(listed_ids.contains(&worker_tid.as_str()), "missing own worker: {listed_ids:?}");
+    assert!(!listed_ids.contains(&standalone_tid.as_str()), "must hide standalone thread: {listed_ids:?}");
+    assert!(!listed_ids.contains(&other_worker_tid.as_str()), "must hide other topic worker: {listed_ids:?}");
+
+    let (is_err, list_second) = mcp_call(
+        &app,
+        &lead_token,
+        "cgear_thread_list",
+        json!({ "projectId": second_proj }),
+    )
+    .await;
+    assert!(!is_err, "Lead cgear_thread_list on second bound project failed: {list_second}");
+    assert_eq!(list_second["projectId"], second_proj.as_str());
+    assert_eq!(list_second["threads"].as_array().unwrap().len(), 0);
+
+    let (is_err, list_default) = mcp_call(&app, &lead_token, "cgear_thread_list", json!({})).await;
+    assert!(!is_err, "Lead default cgear_thread_list failed: {list_default}");
+    assert_eq!(list_default["projectId"], scratch_pid.as_str());
+
+    for bad_pid in [&unbound_proj, &other_scratch_pid] {
+        let (is_err, res) = mcp_call(
+            &app,
+            &lead_token,
+            "cgear_thread_list",
+            json!({ "projectId": bad_pid }),
+        )
+        .await;
+        assert!(is_err, "Lead cgear_thread_list must reject `{bad_pid}`: {res}");
+    }
+
+    // 2. pull_request_merge succeeds for Read-only Lead targeting:
+    //    (a) its own full-access child Worker (with expectedHeadSha to exercise pre-merge gh pr view),
+    //    (b) an explicit bound projectId,
+    //    (c) omitted threadId/projectId auto-resolving the primary bound project.
+    let _gh_repo_guard = EnvGuard::set("GH_REPO", "acme/unbound");
+    let gh_log_path = tmp.path().join("gh.log");
+    for (label, args) in [
+        (
+            "child worker",
+            json!({ "threadId": worker_tid, "number": 77, "method": "squash", "expectedHeadSha": "0123456789abcdef0123456789abcdef01234567" }),
+        ),
+        (
+            "bound projectId",
+            json!({ "projectId": bound_proj, "host": "github.com", "repository": "acme/bound", "number": 77, "method": "squash" }),
+        ),
+        (
+            "default primary bound project",
+            json!({ "host": "github.com", "repository": "acme/bound", "number": 77, "method": "squash" }),
+        ),
+    ] {
+        let (is_err, merged) = mcp_call(&app, &lead_token, "pull_request_merge", args).await;
+        assert!(!is_err, "Lead pull_request_merge ({label}) failed: {merged}");
+        assert_eq!(merged["repository"], "acme/bound");
+        assert_eq!(merged["number"], 77);
+    }
+    let gh_log = std::fs::read_to_string(&gh_log_path).expect("read fake-gh log");
+    let merge_lines: Vec<&str> = gh_log
+        .lines()
+        .filter(|line| line.starts_with("pr merge 77 "))
+        .collect();
+    let view_lines: Vec<&str> = gh_log
+        .lines()
+        .filter(|line| line.starts_with("pr view 77 "))
+        .collect();
+    assert_eq!(merge_lines.len(), 3, "expected 3 gh pr merge calls: {gh_log}");
+    assert_eq!(view_lines.len(), 4, "expected 1 pre-merge + 3 post-merge gh pr view calls: {gh_log}");
+    for line in merge_lines.iter().chain(view_lines.iter()) {
+        assert!(
+            line.contains(" --repo github.com/acme/bound "),
+            "expected explicit --repo github.com/acme/bound in `{line}`"
+        );
+    }
+
+    // 3. Reject mutually exclusive args, unbound/scratch projects, other Topic workers,
+    //    Lead scratch threadId, and mismatched remote repository.
+    for (label, args) in [
+        (
+            "both projectId and threadId",
+            json!({ "projectId": bound_proj, "threadId": worker_tid, "number": 77 }),
+        ),
+        (
+            "unbound projectId",
+            json!({ "projectId": unbound_proj, "number": 77 }),
+        ),
+        (
+            "scratch projectId",
+            json!({ "projectId": scratch_pid, "number": 77 }),
+        ),
+        (
+            "lead threadId",
+            json!({ "threadId": lead_tid, "number": 77 }),
+        ),
+        (
+            "other topic worker",
+            json!({ "threadId": other_worker_tid, "number": 77 }),
+        ),
+        (
+            "mismatched remote repository",
+            json!({ "projectId": bound_proj, "host": "github.com", "repository": "acme/unbound", "number": 77 }),
+        ),
+    ] {
+        let (is_err, res) = mcp_call(&app, &lead_token, "pull_request_merge", args).await;
+        assert!(is_err, "Lead pull_request_merge ({label}) must fail: {res}");
+    }
+
+    // 4. Lowering the Topic's worker_runtime_ceiling below the Worker's runtime_mode blocks merge.
+    assert_eq!(
+        orch.dispatch(OrchestrationCommand::TopicUpdate {
+            command_id: CommandId::generate(),
+            topic_id: topic_id.clone(),
+            expected_revision: None,
+            title: None,
+            lead_mode: None,
+            strict_enforcement: None,
+            worker_runtime_ceiling: Some(RuntimeMode::ApprovalRequired),
+            automation_paused: None,
+            max_auto_turns_per_human_turn: None,
+            default_model_selection: None,
+            clear_default_model: false,
+            status: None,
+        })
+        .await
+        .unwrap()
+        .status,
+        CommandReceiptStatus::Accepted
+    );
+    let (is_err, res) = mcp_call(
+        &app,
+        &lead_token,
+        "pull_request_merge",
+        json!({ "threadId": worker_tid, "number": 77 }),
+    )
+    .await;
+    assert!(
+        is_err && res.to_string().contains("ceiling"),
+        "Lead pull_request_merge must enforce narrowed live worker_runtime_ceiling: {res}"
+    );
+
+    // 5. After settling the worker and unlinking bound_proj, cgear_thread_list and pull_request_merge reject it.
+    orch.ingest_provider_event(cgear_contracts::ProviderEvent::TurnSettled {
+        thread_id: worker_tid.clone(),
+        run_id: worker_run,
+        native_turn_id: None,
+        summary: Some("done".to_owned()),
+        usage: None,
+        completed_at: cgear_contracts::IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        orch.dispatch(OrchestrationCommand::TopicUnlinkProject {
+            command_id: CommandId::generate(),
+            topic_id,
+            project_id: bound_proj.clone(),
+        })
+        .await
+        .unwrap()
+        .status,
+        CommandReceiptStatus::Accepted
+    );
+    for (tool, args) in [
+        ("cgear_thread_list", json!({ "projectId": bound_proj })),
+        ("pull_request_merge", json!({ "projectId": bound_proj, "number": 77 })),
+        ("pull_request_merge", json!({ "threadId": worker_tid, "number": 77 })),
     ] {
         let (is_err, res) = mcp_call(&app, &lead_token, tool, args.clone()).await;
         assert!(is_err, "Lead must be denied `{tool}` ({args}) after unlink: {res}");
