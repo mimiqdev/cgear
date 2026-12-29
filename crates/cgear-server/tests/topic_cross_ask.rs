@@ -1307,3 +1307,400 @@ async fn cross_topic_ask_interruption_settles_failed_and_result_recovery_blocks_
     assert!(is_mcp_error(&rec_ask), "ResultRecovery must block cgear_topic_ask: {rec_ask}");
     assert!(mcp_text(&rec_ask).contains("re-summarizing"));
 }
+
+#[tokio::test]
+async fn worker_completion_during_topic_ask_is_queued_not_steered() {
+    let h = TestHarness::new().await;
+    let proj_root = h._tmp.path().join("repo-b");
+    std::fs::create_dir_all(&proj_root).unwrap();
+    let proj_b = ProjectId::new("proj_b");
+    h.orch
+        .dispatch(OrchestrationCommand::ProjectCreate {
+            command_id: CommandId::generate(),
+            project_id: proj_b.clone(),
+            title: "Repo B".to_owned(),
+            workspace_root: proj_root.to_string_lossy().into_owned(),
+            default_model_selection: None,
+        })
+        .await
+        .unwrap();
+
+    let (topic_a, lead_a, _) = h.create_topic("topic_a", "alpha", "Alpha", "Brief A", 15).await;
+    let (topic_b, lead_b, _) = h.create_topic("topic_b", "beta", "Beta", "Brief B", 15).await;
+    h.orch
+        .dispatch(OrchestrationCommand::TopicLinkProject {
+            command_id: CommandId::generate(),
+            topic_id: topic_b.clone(),
+            project_id: proj_b.clone(),
+            is_primary: true,
+            note: String::new(),
+        })
+        .await
+        .unwrap();
+    h.orch
+        .create_topic_ask_grant(&topic_a, &topic_b, TopicAskGrantScope::Always)
+        .unwrap();
+
+    // Seed active session for human turn on B so B can delegate a Worker.
+    {
+        let db = h.orch.db().lock().unwrap();
+        db.connection()
+            .execute(
+                "INSERT INTO auth_sessions (session_id, token_hash, device_label, scopes_json, max_runtime_mode, issued_at, expires_at, revoked_at)
+                 VALUES ('sess_b', 'hash_b', 'test', '[\"orchestration:read\",\"orchestration:operate\"]', 'full-access', '2026-01-01T00:00:00Z', '2099-01-01T00:00:00Z', NULL)",
+                [],
+            )
+            .unwrap();
+    }
+    let run_b = RunId::generate();
+    h.orch
+        .dispatch_with_session(
+            OrchestrationCommand::RunSendMessage {
+                command_id: CommandId::generate(),
+                thread_id: lead_b.clone(),
+                run_id: run_b.clone(),
+                text: "Start worker".to_owned(),
+                created_by: Actor::User,
+                creation_source: CreationSource::Client,
+                sender_thread_id: None,
+                model_selection: None,
+                queue_if_running: true,
+                fresh_context: false,
+                restart_active: false,
+                attachments: Vec::new(),
+                output_schema: None,
+            },
+            RuntimeMode::FullAccess,
+            Some("sess_b".to_owned()),
+        )
+        .await
+        .unwrap();
+
+    let task_id = cgear_contracts::DelegatedTaskId::generate();
+    let worker_tid = ThreadId::generate();
+    let worker_run = RunId::generate();
+    h.orch
+        .dispatch(OrchestrationCommand::DelegatedTaskCreate {
+            command_id: CommandId::generate(),
+            task_id: task_id.clone(),
+            parent_thread_id: lead_b.clone(),
+            parent_run_id: run_b.clone(),
+            child_thread_id: worker_tid.clone(),
+            child_run_id: worker_run.clone(),
+            title: "Worker B".to_owned(),
+            task: "Finish work".to_owned(),
+            role: None,
+            model_selection: test_model(),
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            client_request_id: None,
+            isolation: None,
+            wake_policy: cgear_contracts::DelegatedWakePolicy::OnComplete,
+            target_project_id: None,
+            target_thread_id: None,
+            context_policy: None,
+            preset: None,
+            acceptance: None,
+            reviews_task_id: None,
+        })
+        .await
+        .unwrap();
+
+    // Finish B's human turn so A's incoming TopicAsk becomes B's active run.
+    h.orch
+        .ingest_provider_event(ProviderEvent::TurnSettled {
+            thread_id: lead_b.clone(),
+            run_id: run_b,
+            native_turn_id: None,
+            summary: Some("Dispatched".to_owned()),
+            usage: None,
+            completed_at: IsoDateTime::now(),
+        })
+        .await
+        .unwrap();
+
+    let (_run_a, token_a) = h.start_human_turn(&lead_a, "Ask Beta").await;
+    let (_, ask_resp) = h
+        .mcp_call(&token_a, "cgear_topic_ask", json!({ "targetTopicId": topic_b, "question": "Status?" }))
+        .await;
+    assert!(!is_mcp_error(&ask_resp));
+    let ask_id = cgear_contracts::TopicAskId::new(
+        serde_json::from_str::<Value>(&mcp_text(&ask_resp)).unwrap()["askId"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    );
+    let b_ask_run = h.orch.get_topic_ask(&ask_id).unwrap().unwrap().target_run_id.unwrap();
+
+    // Record an active steerable provider session on B to prove deliver_delegated_result
+    // explicitly refuses to steer into the active TopicAsk turn.
+    let sid = cgear_contracts::SessionId::generate();
+    {
+        let db = h.orch.db().lock().unwrap();
+        db.connection()
+            .execute(
+                "INSERT INTO provider_sessions (session_id, thread_id, session_epoch, provider_instance_id, driver, native_thread_id, status, runtime_mode, interaction_mode, lead_gating, created_at, updated_at)
+                 VALUES (?1, ?2, 1, 'pi', 'pi', 'native-b', 'running', 'full-access', 'default', 'coordinator-read-only', ?3, ?3)",
+                rusqlite::params![sid.as_str(), lead_b.as_str(), IsoDateTime::now().as_str()],
+            )
+            .unwrap();
+    }
+
+    // Complete Worker B while TopicAsk run is active on B.
+    h.orch
+        .ingest_provider_event(ProviderEvent::TurnSettled {
+            thread_id: worker_tid.clone(),
+            run_id: worker_run,
+            native_turn_id: None,
+            summary: Some("WORKER_SECRET_RESULT".to_owned()),
+            usage: None,
+            completed_at: IsoDateTime::now(),
+        })
+        .await
+        .unwrap();
+
+    let outcome = h
+        .orch
+        .deliver_delegated_result(&lead_b, &task_id, Some(&sid))
+        .await
+        .unwrap();
+    assert_eq!(outcome, cgear_core::orchestrator::DelegatedResultDeliveryOutcome::Delivered);
+
+    // Must NOT have steered into b_ask_run; must have queued a separate wake run.
+    let (steer_count, b_ask_items, queued_wakes) = {
+        let db = h.orch.db().lock().unwrap();
+        let steer_count: i64 = db
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM effect_outbox WHERE thread_id = ?1 AND payload_json LIKE '%steerTurn%'",
+                [lead_b.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let items = ProjectionStore::list_context_items(db.connection(), &lead_b).unwrap();
+        let ask_items: Vec<_> = items
+            .into_iter()
+            .filter(|i| matches!(i, TurnItem::UserMessage { run_id: Some(rid), text, .. } if rid == &b_ask_run && text.contains("WORKER_SECRET_RESULT")))
+            .collect();
+        let runs = ProjectionStore::list_runs(db.connection(), &lead_b).unwrap();
+        let queued: Vec<_> = runs
+            .into_iter()
+            .filter(|r| r.status == cgear_contracts::RunStatus::Queued && r.id != b_ask_run)
+            .collect();
+        (steer_count, ask_items.len(), queued)
+    };
+    assert_eq!(steer_count, 0, "must never steer Worker completion into TopicAsk turn");
+    assert_eq!(b_ask_items, 0, "Worker result must not enter TopicAsk turn");
+    assert_eq!(queued_wakes.len(), 1, "Worker completion must be queued for B after TopicAsk");
+    let wake_run_id = queued_wakes[0].id.clone();
+
+    // Settling the TopicAsk turn promotes B's queued Worker wakeup.
+    h.orch
+        .ingest_provider_event(ProviderEvent::TurnSettled {
+            thread_id: lead_b.clone(),
+            run_id: b_ask_run,
+            native_turn_id: None,
+            summary: Some("Ask answer".to_owned()),
+            usage: None,
+            completed_at: IsoDateTime::now(),
+        })
+        .await
+        .unwrap();
+    let active_after = h.orch.get_thread_shell(&lead_b).unwrap().unwrap().active_run_id;
+    assert_eq!(active_after.as_ref(), Some(&wake_run_id));
+}
+
+#[tokio::test]
+async fn archiving_target_topic_cancels_queued_asks_and_blocks_promotion() {
+    let h = TestHarness::new().await;
+    let (topic_a, lead_a, _) = h.create_topic("topic_a", "alpha", "Alpha", "Brief A", 15).await;
+    let (topic_b, lead_b, _) = h.create_topic("topic_b", "beta", "Beta", "Brief B", 15).await;
+    h.orch
+        .create_topic_ask_grant(&topic_a, &topic_b, TopicAskGrantScope::Always)
+        .unwrap();
+
+    // Make B busy with an active human run so A's ask queues behind it.
+    let (b_human_run, _) = h.start_human_turn(&lead_b, "Busy on B").await;
+    let (_run_a, token_a) = h.start_human_turn(&lead_a, "Ask busy B").await;
+    let (_, ask_resp) = h
+        .mcp_call(&token_a, "cgear_topic_ask", json!({ "targetTopicId": topic_b, "question": "Queued ask" }))
+        .await;
+    assert!(!is_mcp_error(&ask_resp));
+    let ask_id = cgear_contracts::TopicAskId::new(
+        serde_json::from_str::<Value>(&mcp_text(&ask_resp)).unwrap()["askId"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    );
+    let ask_before = h.orch.get_topic_ask(&ask_id).unwrap().unwrap();
+    assert_eq!(ask_before.status, TopicAskStatus::Queued);
+    let queued_run_id = ask_before.target_run_id.unwrap();
+
+    // Archive B -> queued ask must settle Failed (archived) and its queued run must be Cancelled.
+    assert_eq!(
+        h.orch
+            .dispatch(OrchestrationCommand::TopicArchive {
+                command_id: CommandId::generate(),
+                topic_id: topic_b.clone(),
+            })
+            .await
+            .unwrap()
+            .status,
+        CommandReceiptStatus::Accepted
+    );
+    let ask_after = h.orch.get_topic_ask(&ask_id).unwrap().unwrap();
+    assert_eq!(ask_after.status, TopicAskStatus::Failed);
+    assert_eq!(ask_after.error.as_deref(), Some("Target Topic is archived."));
+    let queued_run_status = {
+        let db = h.orch.db().lock().unwrap();
+        ProjectionStore::get_run(db.connection(), &queued_run_id).unwrap().unwrap().status
+    };
+    assert_eq!(queued_run_status, cgear_contracts::RunStatus::Cancelled);
+
+    // Settling B's active run must NOT promote anything on the archived Topic.
+    h.orch
+        .ingest_provider_event(ProviderEvent::TurnSettled {
+            thread_id: lead_b.clone(),
+            run_id: b_human_run,
+            native_turn_id: None,
+            summary: Some("Done".to_owned()),
+            usage: None,
+            completed_at: IsoDateTime::now(),
+        })
+        .await
+        .unwrap();
+    assert!(h.orch.get_thread_shell(&lead_b).unwrap().unwrap().active_run_id.is_none());
+}
+
+#[tokio::test]
+async fn goal_continuation_resumes_after_topic_ask_settles() {
+    let h = TestHarness::new().await;
+    let (topic_a, lead_a, _) = h.create_topic("topic_a", "alpha", "Alpha", "Brief A", 15).await;
+    let (topic_b, lead_b, _) = h.create_topic("topic_b", "beta", "Beta", "Brief B", 15).await;
+    h.orch
+        .create_topic_ask_grant(&topic_a, &topic_b, TopicAskGrantScope::Always)
+        .unwrap();
+
+    // Give B an active goal at iteration 2.
+    {
+        let mut db = h.orch.db().lock().unwrap();
+        db.transaction(|tx| -> anyhow::Result<()> {
+            let mut b_shell = ProjectionStore::get_thread_shell(tx, &lead_b)?.unwrap();
+            b_shell.goal = Some(cgear_contracts::ThreadGoal {
+                objective: "Ship feature B".to_owned(),
+                status: cgear_contracts::ThreadGoalStatus::Active,
+                iterations: 2,
+                updated_at: IsoDateTime::now(),
+            });
+            ProjectionStore::upsert_thread(tx, &b_shell)?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    let (_run_a, token_a) = h.start_human_turn(&lead_a, "Ask Beta").await;
+    let (_, ask_resp) = h
+        .mcp_call(&token_a, "cgear_topic_ask", json!({ "targetTopicId": topic_b, "question": "How goes it?" }))
+        .await;
+    assert!(!is_mcp_error(&ask_resp));
+    let ask_id = cgear_contracts::TopicAskId::new(
+        serde_json::from_str::<Value>(&mcp_text(&ask_resp)).unwrap()["askId"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    );
+    let b_ask_run = h.orch.get_topic_ask(&ask_id).unwrap().unwrap().target_run_id.unwrap();
+
+    // Even if the ask reply contains GOAL_COMPLETE, B's goal stays Active at iteration 2
+    // AND schedules its next continuation run immediately instead of stalling Idle.
+    h.orch
+        .ingest_provider_event(ProviderEvent::TurnSettled {
+            thread_id: lead_b.clone(),
+            run_id: b_ask_run.clone(),
+            native_turn_id: None,
+            summary: Some("All good <!-- GOAL_COMPLETE -->".to_owned()),
+            usage: None,
+            completed_at: IsoDateTime::now(),
+        })
+        .await
+        .unwrap();
+
+    let b_shell = h.orch.get_thread_shell(&lead_b).unwrap().unwrap();
+    let goal = b_shell.goal.expect("B goal must remain present");
+    assert_eq!(goal.status, cgear_contracts::ThreadGoalStatus::Active);
+    assert_eq!(goal.iterations, 2, "TopicAsk must not burn a goal iteration");
+    assert!(
+        b_shell.active_run_id.is_some() && b_shell.active_run_id.as_ref() != Some(&b_ask_run),
+        "B must schedule a goal continuation run after TopicAsk settles"
+    );
+}
+
+#[tokio::test]
+async fn pre_start_pause_requeues_topic_ask_without_decrementing_budget() {
+    let h = TestHarness::new().await;
+    let (topic_a, lead_a, _) = h.create_topic("topic_a", "alpha", "Alpha", "Brief A", 15).await;
+    let (topic_b, lead_b, _) = h.create_topic("topic_b", "beta", "Beta", "Brief B", 15).await;
+    h.orch
+        .create_topic_ask_grant(&topic_a, &topic_b, TopicAskGrantScope::Always)
+        .unwrap();
+
+    let (_run_a, token_a) = h.start_human_turn(&lead_a, "Ask Beta").await;
+    let (_, ask_resp) = h
+        .mcp_call(&token_a, "cgear_topic_ask", json!({ "targetTopicId": topic_b, "question": "Pause race?" }))
+        .await;
+    assert!(!is_mcp_error(&ask_resp));
+    let ask_id = cgear_contracts::TopicAskId::new(
+        serde_json::from_str::<Value>(&mcp_text(&ask_resp)).unwrap()["askId"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    );
+    let b_ask_run = h.orch.get_topic_ask(&ask_id).unwrap().unwrap().target_run_id.unwrap();
+
+    // Seed B's own auto_turns_used = 1, then pause B before provider starts the ask turn.
+    let used_key = format!("topic_auto_turns_used:{topic_b}");
+    {
+        let db = h.orch.db().lock().unwrap();
+        db.connection()
+            .execute(
+                "INSERT INTO environment_meta (key, value, updated_at) VALUES (?1, '1', ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at",
+                rusqlite::params![used_key, IsoDateTime::now().as_str()],
+            )
+            .unwrap();
+    }
+    h.orch
+        .dispatch(OrchestrationCommand::TopicUpdate {
+            command_id: CommandId::generate(),
+            topic_id: topic_b.clone(),
+            expected_revision: Some(1),
+            title: None,
+            lead_mode: None,
+            strict_enforcement: None,
+            worker_runtime_ceiling: None,
+            automation_paused: Some(true),
+            max_auto_turns_per_human_turn: None,
+            default_model_selection: None,
+            clear_default_model: false,
+            status: None,
+        })
+        .await
+        .unwrap();
+
+    let requeued = h
+        .orch
+        .requeue_paused_auto_run(&lead_b, &b_ask_run)
+        .await
+        .unwrap();
+    assert!(requeued);
+
+    // Ask record must sync back to Queued, and B's auto_turns_used must remain 1.
+    assert_eq!(h.orch.get_topic_ask(&ask_id).unwrap().unwrap().status, TopicAskStatus::Queued);
+    let used_after: String = {
+        let db = h.orch.db().lock().unwrap();
+        db.connection()
+            .query_row("SELECT value FROM environment_meta WHERE key = ?1", [&used_key], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(used_after, "1", "re-queueing budget-exempt TopicAsk must not decrement B's budget");
+}

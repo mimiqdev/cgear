@@ -773,6 +773,96 @@ pub(crate) fn mark_target_run_started_tx(
     Ok(())
 }
 
+/// Transitions a running cross-Topic ask back to `queued` when a pre-start Topic pause
+/// re-queues its target run. Idempotent and never overwrites terminal ask statuses.
+#[inline(never)]
+pub(crate) fn mark_target_run_queued_tx(
+    tx: &Transaction<'_>,
+    target_run_id: &RunId,
+    now: &IsoDateTime,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE topic_asks
+         SET status = 'queued', updated_at = ?1
+         WHERE target_run_id = ?2 AND status = 'running'",
+        params![now.as_str(), target_run_id.as_str()],
+    )?;
+    Ok(())
+}
+
+/// Cancels any queued incoming cross-Topic asks targeting `target_topic_id` when that Topic
+/// is archived, cancelling their queued target runs and notifying each asking Topic cleanly.
+#[inline(never)]
+pub(crate) fn cancel_queued_asks_for_target_tx(
+    tx: &Transaction<'_>,
+    target_topic_id: &TopicId,
+    now: &IsoDateTime,
+    events: &mut Vec<PendingEvent>,
+) -> Result<()> {
+    let sql = format!(
+        "{ASK_SELECT_SQL}
+         WHERE a.target_topic_id = ?1
+           AND a.status = 'queued'
+         ORDER BY a.created_at ASC"
+    );
+    let asks: Vec<TopicAskRecord> = {
+        let mut stmt = tx.prepare(&sql)?;
+        stmt.query_map([target_topic_id.as_str()], map_ask_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for ask in asks {
+        if let Some(ref run_id) = ask.target_run_id
+            && let Some(mut run) = ProjectionStore::get_run(tx, run_id)?
+            && run.status == RunStatus::Queued
+        {
+            run.status = RunStatus::Cancelled;
+            run.queue_order = None;
+            run.completed_at = Some(now.clone());
+            ProjectionStore::upsert_run(tx, &run)?;
+            events.push(thread_event(
+                &run.thread_id.clone(),
+                OrchestrationEvent::RunUpdated { run },
+            ));
+        }
+        let error_message = TopicAskFailureKind::Archived.generic_message();
+        tx.execute(
+            "UPDATE topic_asks
+             SET status = 'failed', error = ?1, updated_at = ?2
+             WHERE id = ?3 AND status = 'queued'",
+            params![error_message, now.as_str(), ask.id.as_str()],
+        )?;
+        if let Some(mut source_lead) = ProjectionStore::get_thread_shell(tx, &ask.source_thread_id)?
+        {
+            let note = TurnItem::SystemNote {
+                id: TurnItemId::generate(),
+                thread_id: source_lead.id.clone(),
+                run_id: None,
+                message: format!(
+                    "Cross-Topic ask `{}` to {} (`{}`) failed: {}",
+                    ask.id, ask.target_topic_title, ask.target_topic_id, error_message
+                ),
+                level: SystemNoteLevel::Warning,
+                created_at: now.clone(),
+            };
+            ProjectionStore::upsert_turn_item(tx, &note)?;
+            events.push(thread_event(
+                &source_lead.id.clone(),
+                OrchestrationEvent::TurnItemUpserted { item: note },
+            ));
+            source_lead.item_count = ProjectionStore::count_turn_items(tx, &source_lead.id)?;
+            source_lead.updated_at = now.clone();
+            ProjectionStore::upsert_thread(tx, &source_lead)?;
+            events.push(thread_event(
+                &source_lead.id.clone(),
+                OrchestrationEvent::ThreadUpdated {
+                    thread: source_lead,
+                },
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Called from `orchestrator` when a target Topic Lead's run completes.
 /// If the run was answering a cross-Topic ask, truncates the answer strictly within
 /// `MAX_TOPIC_ASK_ANSWER_BYTES`, updates `topic_asks`, and delivers the attributed

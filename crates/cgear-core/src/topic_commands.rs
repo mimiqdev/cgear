@@ -97,6 +97,7 @@ fn cascade_archive_topic_threads(
         "UPDATE threads SET lead_status_cascade_json = ?1 WHERE id = ?2",
         rusqlite::params![snapshot_json, topic.lead_thread_id.as_str()],
     )?;
+    crate::topic_asks::cancel_queued_asks_for_target_tx(tx, &topic.id, now, &mut events)?;
     Ok(events)
 }
 

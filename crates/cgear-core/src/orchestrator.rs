@@ -3753,7 +3753,9 @@ impl Orchestrator {
             thread.active_run_id = None;
             thread.status = ThreadStatus::Idle;
             thread.updated_at = now.clone();
-            if let Some(topic) = topic_for_thread(tx, &thread)?
+            topic_asks::mark_target_run_queued_tx(tx, run_id, &now)?;
+            if !topic_asks::is_budget_exempt_topic_ask_run(tx, thread_id, run_id)?
+                && let Some(topic) = topic_for_thread(tx, &thread)?
                 && thread.id == topic.lead_thread_id
             {
                 let used = read_topic_auto_turns_used(tx, &topic.id)?;
@@ -3978,12 +3980,19 @@ impl Orchestrator {
                     .unwrap_or(false),
                 None => false,
             };
+            let active_is_topic_ask = match parent_thread.active_run_id {
+                Some(ref active_run_id) => {
+                    topic_asks::is_topic_ask_run(tx, parent_thread_id, active_run_id)?
+                }
+                None => false,
+            };
             let can_steer = !parent_thread.queue_held
                 && parent_thread.status == ThreadStatus::Running
                 && steerable_session.as_ref().is_some()
                 && parent_thread.active_run_id.as_ref().is_some()
                 && active_run_allows_steer
-                && !waits_for_human;
+                && !waits_for_human
+                && !active_is_topic_ask;
             let observer_run_id = if let Some((run_id, item)) =
                 merge_waiting_completion(tx, &parent_thread, &batch_tasks)?
             {
@@ -4935,8 +4944,11 @@ impl Orchestrator {
                     thread.last_error = None;
                     thread.updated_at = completed_at.clone();
 
-                    let is_archived = thread.archived_at.is_some();
                     let topic_for_settled = topic_for_thread(tx, &thread)?;
+                    let is_archived = thread.archived_at.is_some()
+                        || topic_for_settled
+                            .as_ref()
+                            .is_some_and(|t| t.status == cgear_contracts::TopicStatus::Archived);
                     let mut topic_automation_paused = topic_for_settled
                         .as_ref()
                         .is_some_and(|t| t.automation_paused);
@@ -4954,11 +4966,14 @@ impl Orchestrator {
                     let mut continuation: Option<(RunRecord, String)> = None;
                     let is_antigravity =
                         thread.model_selection.instance_id.as_str() == "antigravity";
+                    let is_topic_ask_settled =
+                        topic_asks::is_topic_ask_run(tx, &thread_id, &run_id)?;
                     // A re-summarize only quotes Worker output, so its goal markers
-                    // carry no authority and it never advances the goal.
+                    // carry no authority and it never advances the goal. A cross-Topic ask
+                    // turn ignores goal markers and does not count as a goal iteration, but
+                    // still lets B's active goal resume once the ask settles.
                     if !is_archived
                         && !result_reports::is_result_recovery_run(tx, &thread_id, &run_id)?
-                        && !topic_asks::is_topic_ask_run(tx, &thread_id, &run_id)?
                         && let Some(goal) = thread.goal.as_mut()
                         && goal.status == ThreadGoalStatus::Active
                     {
@@ -4966,10 +4981,12 @@ impl Orchestrator {
                             .as_deref()
                             .or(summary.as_deref())
                             .unwrap_or("");
-                        if check_text.contains("<!-- GOAL_COMPLETE -->") {
+                        if !is_topic_ask_settled && check_text.contains("<!-- GOAL_COMPLETE -->") {
                             goal.status = ThreadGoalStatus::Completed;
                             goal.updated_at = completed_at.clone();
-                        } else if check_text.contains("<!-- GOAL_CANCELLED -->") {
+                        } else if !is_topic_ask_settled
+                            && check_text.contains("<!-- GOAL_CANCELLED -->")
+                        {
                             goal.status = ThreadGoalStatus::Cancelled;
                             goal.updated_at = completed_at.clone();
                         } else if !topic_automation_paused
@@ -4977,8 +4994,10 @@ impl Orchestrator {
                         {
                             // Waiting for a child neither consumes the goal budget nor
                             // schedules a competing turn. User queue promotion stays independent.
-                            goal.iterations = goal.iterations.saturating_add(1);
-                            goal.updated_at = completed_at.clone();
+                            if !is_topic_ask_settled {
+                                goal.iterations = goal.iterations.saturating_add(1);
+                                goal.updated_at = completed_at.clone();
+                            }
                             if !is_antigravity
                                 && goal.iterations < 20
                                 && !thread.queue_held
