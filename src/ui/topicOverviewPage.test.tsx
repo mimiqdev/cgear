@@ -52,6 +52,10 @@ describe("TopicOverviewPage layout and interactions", () => {
       expect(app.shows("id:topic-overview-set-primary-proj-b")).toBe(true);
       expect(app.shows("id:topic-overview-project-note-proj-a")).toBe(true);
       expect(app.shows("id:topic-coordination-settings")).toBe(true);
+      expect(app.texts("id:topic-coordination-settings").join(" ")).toContain(
+        "Worker Execution Ceiling",
+      );
+      expect(app.texts()).toContain("Worker Execution Ceiling");
       const scopeTexts = app.texts("id:topic-scope-section");
       expect(scopeTexts.some((t) => t.includes("Topic Revision:"))).toBe(false);
       expect(scopeTexts.some((t) => t.includes("Lead Session Epoch:"))).toBe(false);
