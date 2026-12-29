@@ -118,6 +118,24 @@ function upsertById<T>(list: readonly T[], value: T, idOf: (entry: T) => string)
   return next;
 }
 
+/** Moves an unstarted run's user message to the end of the timeline when promoted to active. */
+function moveRunUserMessageToEnd(items: TurnItem[], runId: RunId): TurnItem[] {
+  let index = -1;
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const entry = items[i]!;
+    if (entry.runId === runId) {
+      if (entry.type !== "user_message") return items;
+      index = i;
+      break;
+    }
+  }
+  if (index === -1 || index === items.length - 1) return items;
+  const next = items.slice();
+  const [moved] = next.splice(index, 1);
+  next.push(moved!);
+  return next;
+}
+
 function inferThreadId(msg: ThreadStreamMessage): ThreadId | null {
   switch (msg.type) {
     case "snapshot":
@@ -789,21 +807,48 @@ export class EnvironmentStore {
       case "snapshot":
         return { ...msg.detail, seq: msg.seq };
 
-      case "threadUpdated":
+      case "threadUpdated": {
+        const applied = shouldApplyReconciledThread(detail.thread, msg.thread);
+        const nextThread = applied ? msg.thread : detail.thread;
+        let nextItems = detail.items;
+        if (
+          applied &&
+          nextThread.activeRunId !== null &&
+          nextThread.activeRunId !== detail.thread.activeRunId
+        ) {
+          const activeRun = detail.runs.find((run) => run.id === nextThread.activeRunId);
+          if (
+            activeRun === undefined ||
+            (activeRun.status === "queued" && activeRun.startedAt === null)
+          ) {
+            nextItems = moveRunUserMessageToEnd(detail.items, nextThread.activeRunId);
+          }
+        }
         return {
           ...detail,
-          thread: shouldApplyReconciledThread(detail.thread, msg.thread)
-            ? msg.thread
-            : detail.thread,
+          thread: nextThread,
+          items: nextItems,
           seq: msg.seq,
         };
+      }
 
-      case "runUpdated":
+      case "runUpdated": {
+        const prevRun = detail.runs.find((run) => run.id === msg.run.id);
+        const runs = upsertById(detail.runs, msg.run, (run) => run.id);
+        const startedFromQueue =
+          prevRun?.status === "queued" &&
+          prevRun.startedAt === null &&
+          msg.run.status === "running";
+        const items = startedFromQueue
+          ? moveRunUserMessageToEnd(detail.items, msg.run.id)
+          : detail.items;
         return {
           ...detail,
-          runs: upsertById(detail.runs, msg.run, (run) => run.id),
+          runs,
+          items,
           seq: msg.seq,
         };
+      }
 
       case "itemUpserted": {
         const { item } = msg;

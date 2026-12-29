@@ -616,3 +616,313 @@ test("optimistic user messages appear immediately, reconcile on server echo/snap
     "server-item-3",
   ]);
 });
+
+test("queued user messages move after in-flight assistant replies when promoted live", () => {
+  const store = new EnvironmentStore("env-1");
+  const makeRun = (
+    id: string,
+    ordinal: number,
+    status: "queued" | "running" | "completed",
+    overrides: Partial<ThreadDetail["runs"][number]> = {},
+  ): ThreadDetail["runs"][number] => ({
+    id,
+    threadId: "t1",
+    ordinal,
+    status,
+    providerInstanceId: "pi",
+    modelSelection: { instanceId: "pi", model: "test" },
+    runtimeMode: "approval-required",
+    interactionMode: "default",
+    createdBy: "user",
+    creationSource: "client",
+    requestedAt: `2026-01-01T00:00:0${ordinal}Z`,
+    startedAt: status === "queued" ? null : `2026-01-01T00:00:0${ordinal}Z`,
+    completedAt: status === "completed" ? `2026-01-01T00:00:0${ordinal}Z` : null,
+    error: null,
+    attachments: [],
+    followsThreadSelection: true,
+    ...overrides,
+  });
+  const userItem = (id: string, runId: string, text: string): TurnItem => ({
+    type: "user_message",
+    id,
+    threadId: "t1",
+    runId,
+    createdBy: "user",
+    creationSource: "client",
+    text,
+    attachments: [],
+    createdAt: "2026-01-01T00:00:01Z",
+  });
+  const assistantItem = (id: string, runId: string, text: string): TurnItem => ({
+    type: "assistant_message",
+    id,
+    threadId: "t1",
+    runId,
+    text,
+    streaming: false,
+    createdAt: "2026-01-01T00:00:02Z",
+    updatedAt: "2026-01-01T00:00:02Z",
+  });
+  const toolItem = (id: string, runId: string, toolName: string): TurnItem => ({
+    type: "tool_call",
+    id,
+    threadId: "t1",
+    runId,
+    toolName,
+    input: {},
+    status: "completed",
+    startedAt: "2026-01-01T00:00:01Z",
+    completedAt: "2026-01-01T00:00:02Z",
+    updatedAt: "2026-01-01T00:00:02Z",
+  });
+
+  const t1 = makeThread("t1");
+  store.applyShellMessage({ type: "snapshot", seq: 1, projects: [project], threads: [t1] });
+  store.setActiveThread("t1");
+  store.applyThreadMessage("t1", { type: "snapshot", seq: 2, detail: makeDetail(t1) });
+
+  // Run A starts and calls tool_A1.
+  store.applyThreadMessage("t1", {
+    type: "runUpdated",
+    seq: 3,
+    run: makeRun("run-a", 1, "running"),
+  });
+  store.applyThreadMessage("t1", {
+    type: "threadUpdated",
+    seq: 4,
+    thread: { ...t1, status: "running", activeRunId: "run-a", updatedAt: "2026-01-01T00:00:01Z" },
+  });
+  store.applyThreadMessage("t1", {
+    type: "itemUpserted",
+    seq: 5,
+    item: userItem("user-a", "run-a", "User A"),
+  });
+  store.applyThreadMessage("t1", {
+    type: "itemUpserted",
+    seq: 6,
+    item: toolItem("tool-a1", "run-a", "read_file"),
+  });
+
+  // User queues B and C while Run A is still running.
+  store.applyThreadMessage("t1", {
+    type: "runUpdated",
+    seq: 7,
+    run: makeRun("run-b", 2, "queued", { queueOrder: 1 }),
+  });
+  store.applyThreadMessage("t1", {
+    type: "itemUpserted",
+    seq: 8,
+    item: userItem("user-b", "run-b", "User B"),
+  });
+  store.applyThreadMessage("t1", {
+    type: "runUpdated",
+    seq: 9,
+    run: makeRun("run-c", 3, "queued", { queueOrder: 2 }),
+  });
+  store.applyThreadMessage("t1", {
+    type: "itemUpserted",
+    seq: 10,
+    item: userItem("user-c", "run-c", "User C"),
+  });
+
+  // Run A continues with tool_A2 and its final assistant reply.
+  store.applyThreadMessage("t1", {
+    type: "itemUpserted",
+    seq: 11,
+    item: toolItem("tool-a2", "run-a", "edit_file"),
+  });
+  store.applyThreadMessage("t1", {
+    type: "itemUpserted",
+    seq: 12,
+    item: assistantItem("asst-a", "run-a", "Assistant A"),
+  });
+
+  // Run A finishes and promotes Run B via runUpdated + threadUpdated.
+  store.applyThreadMessage("t1", {
+    type: "runUpdated",
+    seq: 13,
+    run: makeRun("run-a", 1, "completed"),
+  });
+  store.applyThreadMessage("t1", {
+    type: "runUpdated",
+    seq: 14,
+    run: makeRun("run-b", 2, "queued"),
+  });
+  store.applyThreadMessage("t1", {
+    type: "threadUpdated",
+    seq: 15,
+    thread: { ...t1, status: "running", activeRunId: "run-b", updatedAt: "2026-01-01T00:00:03Z" },
+  });
+
+  // Immediately upon promotion, User B is positioned after Assistant A (before Assistant B arrives).
+  // Still-queued User C remains at its enqueue slot (hidden in Timeline until promoted).
+  expect(store.activeThreadDetail()?.items.map((i) => i.id)).toEqual([
+    "user-a",
+    "tool-a1",
+    "user-c",
+    "tool-a2",
+    "asst-a",
+    "user-b",
+  ]);
+
+  // Run B starts and finishes, promoting Run C.
+  store.applyThreadMessage("t1", {
+    type: "runUpdated",
+    seq: 16,
+    run: makeRun("run-b", 2, "running"),
+  });
+  store.applyThreadMessage("t1", {
+    type: "itemUpserted",
+    seq: 17,
+    item: assistantItem("asst-b", "run-b", "Assistant B"),
+  });
+  store.applyThreadMessage("t1", {
+    type: "runUpdated",
+    seq: 18,
+    run: makeRun("run-b", 2, "completed"),
+  });
+  store.applyThreadMessage("t1", {
+    type: "runUpdated",
+    seq: 19,
+    run: makeRun("run-c", 3, "queued"),
+  });
+  store.applyThreadMessage("t1", {
+    type: "threadUpdated",
+    seq: 20,
+    thread: { ...t1, status: "running", activeRunId: "run-c", updatedAt: "2026-01-01T00:00:04Z" },
+  });
+  store.applyThreadMessage("t1", {
+    type: "itemUpserted",
+    seq: 21,
+    item: assistantItem("asst-c", "run-c", "Assistant C"),
+  });
+
+  expect(store.activeThreadDetail()?.items.map((i) => i.id)).toEqual([
+    "user-a",
+    "tool-a1",
+    "tool-a2",
+    "asst-a",
+    "user-b",
+    "asst-b",
+    "user-c",
+    "asst-c",
+  ]);
+});
+
+test("out-of-order queued-to-running runUpdated moves user message after prior reply", () => {
+  const store = new EnvironmentStore("env-1");
+  const t1 = makeThread("t1");
+  const userA: TurnItem = {
+    type: "user_message",
+    id: "user-a",
+    threadId: "t1",
+    runId: "run-a",
+    createdBy: "user",
+    creationSource: "client",
+    text: "User A",
+    attachments: [],
+    createdAt: "2026-01-01T00:00:01Z",
+  };
+  const userB: TurnItem = { ...userA, id: "user-b", runId: "run-b", text: "User B" };
+  const asstA: TurnItem = {
+    type: "assistant_message",
+    id: "asst-a",
+    threadId: "t1",
+    runId: "run-a",
+    text: "Assistant A",
+    streaming: false,
+    createdAt: "2026-01-01T00:00:02Z",
+    updatedAt: "2026-01-01T00:00:02Z",
+  };
+
+  store.applyShellMessage({ type: "snapshot", seq: 1, projects: [project], threads: [t1] });
+  store.setActiveThread("t1");
+  store.applyThreadMessage("t1", {
+    type: "snapshot",
+    seq: 2,
+    detail: {
+      ...makeDetail(t1),
+      thread: { ...t1, status: "running", activeRunId: "run-a", updatedAt: "2026-01-01T00:00:02Z" },
+      runs: [
+        {
+          id: "run-a",
+          threadId: "t1",
+          ordinal: 1,
+          status: "completed",
+          providerInstanceId: "pi",
+          modelSelection: { instanceId: "pi", model: "test" },
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          createdBy: "user",
+          creationSource: "client",
+          requestedAt: "2026-01-01T00:00:01Z",
+          startedAt: "2026-01-01T00:00:01Z",
+          completedAt: "2026-01-01T00:00:02Z",
+          error: null,
+          attachments: [],
+          followsThreadSelection: true,
+        },
+        {
+          id: "run-b",
+          threadId: "t1",
+          ordinal: 2,
+          status: "queued",
+          providerInstanceId: "pi",
+          modelSelection: { instanceId: "pi", model: "test" },
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          createdBy: "user",
+          creationSource: "client",
+          requestedAt: "2026-01-01T00:00:01Z",
+          startedAt: null,
+          completedAt: null,
+          error: null,
+          attachments: [],
+          followsThreadSelection: true,
+        },
+      ],
+      items: [userA, userB, asstA],
+    },
+  });
+
+  // runUpdated transitions run-b to running before threadUpdated switches activeRunId.
+  store.applyThreadMessage("t1", {
+    type: "runUpdated",
+    seq: 3,
+    run: {
+      id: "run-b",
+      threadId: "t1",
+      ordinal: 2,
+      status: "running",
+      providerInstanceId: "pi",
+      modelSelection: { instanceId: "pi", model: "test" },
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      createdBy: "user",
+      creationSource: "client",
+      requestedAt: "2026-01-01T00:00:01Z",
+      startedAt: "2026-01-01T00:00:03Z",
+      completedAt: null,
+      error: null,
+      attachments: [],
+      followsThreadSelection: true,
+    },
+  });
+  expect(store.activeThreadDetail()?.items.map((i) => i.id)).toEqual(["user-a", "asst-a", "user-b"]);
+
+  // A late threadUpdated for a run that already has output must not reorder items.
+  const asstB: TurnItem = { ...asstA, id: "asst-b", runId: "run-b", text: "Assistant B" };
+  store.applyThreadMessage("t1", { type: "itemUpserted", seq: 4, item: asstB });
+  store.applyThreadMessage("t1", {
+    type: "threadUpdated",
+    seq: 5,
+    thread: { ...t1, status: "running", activeRunId: "run-b", updatedAt: "2026-01-01T00:00:04Z" },
+  });
+  expect(store.activeThreadDetail()?.items.map((i) => i.id)).toEqual([
+    "user-a",
+    "asst-a",
+    "user-b",
+    "asst-b",
+  ]);
+});

@@ -2112,6 +2112,51 @@ impl ProjectionStore {
         Ok(())
     }
 
+    /// Moves an unstarted run's user message to the end of its thread's timeline
+    /// (`MAX(ordinal) + 1`) when the queued run is promoted to active.
+    pub fn move_run_user_message_to_end(
+        tx: &Transaction<'_>,
+        thread_id: &ThreadId,
+        run_id: &RunId,
+    ) -> Result<bool> {
+        let row: Option<(String, i64)> = query_row_cached(
+            tx,
+            "SELECT id, ordinal FROM turn_items
+             WHERE thread_id = ?1 AND run_id = ?2 AND item_type = 'user_message'
+             ORDER BY ordinal DESC LIMIT 1",
+            params![thread_id.as_str(), run_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+        let Some((item_id, current_ordinal)) = row else {
+            return Ok(false);
+        };
+        let has_later_same_run_item: bool = query_row_cached(
+            tx,
+            "SELECT EXISTS(SELECT 1 FROM turn_items WHERE thread_id = ?1 AND run_id = ?2 AND ordinal > ?3)",
+            params![thread_id.as_str(), run_id.as_str(), current_ordinal],
+            |row| row.get(0),
+        )?;
+        if has_later_same_run_item {
+            return Ok(false);
+        }
+        let max_ordinal: i64 = query_row_cached(
+            tx,
+            "SELECT COALESCE(MAX(ordinal), 0) FROM turn_items WHERE thread_id = ?1",
+            [thread_id.as_str()],
+            |row| row.get(0),
+        )?;
+        if current_ordinal >= max_ordinal {
+            return Ok(false);
+        }
+        execute_cached(
+            tx,
+            "UPDATE turn_items SET ordinal = ?1 WHERE id = ?2",
+            params![max_ordinal + 1, item_id],
+        )?;
+        Ok(true)
+    }
+
     pub fn count_turn_items(conn: &Connection, thread_id: &ThreadId) -> Result<u32> {
         let count: i64 = query_row_cached(
             conn,
@@ -2856,8 +2901,34 @@ impl ProjectionStore {
             OrchestrationEvent::ProjectDeleted { project_id } => {
                 Self::delete_project(tx, project_id)
             }
-            OrchestrationEvent::ThreadCreated { thread }
-            | OrchestrationEvent::ThreadUpdated { thread } => Self::upsert_thread(tx, thread),
+            OrchestrationEvent::ThreadCreated { thread } => Self::upsert_thread(tx, thread),
+            OrchestrationEvent::ThreadUpdated { thread } => {
+                let prev_active_run_id: Option<String> = query_row_cached(
+                    tx,
+                    "SELECT active_run_id FROM threads WHERE id = ?1",
+                    [thread.id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+                Self::upsert_thread(tx, thread)?;
+                if let Some(ref active_run_id) = thread.active_run_id
+                    && prev_active_run_id.as_deref() != Some(active_run_id.as_str())
+                {
+                    let is_unstarted_queued = query_row_cached(
+                        tx,
+                        "SELECT status = 'queued' AND started_at IS NULL FROM runs WHERE id = ?1 AND thread_id = ?2",
+                        params![active_run_id.as_str(), thread.id.as_str()],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+                    if is_unstarted_queued {
+                        Self::move_run_user_message_to_end(tx, &thread.id, active_run_id)?;
+                    }
+                }
+                Ok(())
+            }
             OrchestrationEvent::ThreadDeleted { thread_id } => Self::delete_thread(tx, thread_id),
             OrchestrationEvent::RunUpdated { run } => Self::upsert_run(tx, run),
             OrchestrationEvent::TurnItemUpserted { item } => Self::upsert_turn_item(tx, item),
