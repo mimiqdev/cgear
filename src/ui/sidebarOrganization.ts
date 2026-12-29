@@ -7,7 +7,12 @@ import type {
 } from "../contracts";
 import type { ConnectionState } from "../runtime";
 import { normalizeWorkspacePath } from "./AddProjectDialog";
-import type { ThreadTreeRow } from "./logic";
+import {
+  activeThreadAnchorTimestampMs,
+  compareDescTimestamps,
+  parseSortableTimestamp,
+  type ThreadTreeRow,
+} from "./logic";
 
 // Upstream reference: /tmp/t3code@739704f1
 // - apps/web/src/sidebarProjectGrouping.ts (PROJECT_GROUPING_MODE_LABELS, withProjectGroupingOverride, buildSidebarProjectSnapshots)
@@ -450,6 +455,14 @@ export function buildCrossGroupSameTitleHints(
   return result;
 }
 
+function isThreadRunningOrWaiting(thread: ThreadShell): boolean {
+  return (
+    thread.status === "running" ||
+    thread.status === "waiting_approval" ||
+    thread.pendingRequestCount > 0
+  );
+}
+
 function projectActivityTimestamp(
   entry: SidebarProjectEntry,
   threadsByEnv: ReadonlyMap<EnvironmentId, readonly ThreadShell[]>,
@@ -468,7 +481,9 @@ function projectActivityTimestamp(
     const ts =
       sortOrder === "created_at"
         ? toTimestamp(thread.createdAt)
-        : toTimestamp(thread.updatedAt);
+        : isThreadRunningOrWaiting(thread)
+          ? activeThreadAnchorTimestampMs(thread)
+          : toTimestamp(thread.updatedAt);
     if (ts > maxThreadTs) maxThreadTs = ts;
   }
   if (Number.isFinite(maxThreadTs)) return maxThreadTs;
@@ -762,11 +777,24 @@ export function compareSidebarThreads(a: ThreadShell, b: ThreadShell): number {
   const aSettled = a.settledOverride === "settled";
   const bSettled = b.settledOverride === "settled";
   if (aSettled !== bSettled) return aSettled ? 1 : -1;
-  if (aSettled && a.settledAt && b.settledAt && a.settledAt !== b.settledAt) {
-    return a.settledAt < b.settledAt ? 1 : -1;
+  if (aSettled) {
+    const settledCmp = compareDescTimestamps(
+      parseSortableTimestamp(a.settledAt) ?? parseSortableTimestamp(a.createdAt),
+      parseSortableTimestamp(b.settledAt) ?? parseSortableTimestamp(b.createdAt),
+    );
+    if (settledCmp !== 0) return settledCmp;
+  } else {
+    const anchorCmp = compareDescTimestamps(
+      activeThreadAnchorTimestampMs(a),
+      activeThreadAnchorTimestampMs(b),
+    );
+    if (anchorCmp !== 0) return anchorCmp;
   }
-  if (a.updatedAt !== b.updatedAt) return a.updatedAt < b.updatedAt ? 1 : -1;
-  if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? 1 : -1;
+  const createdCmp = compareDescTimestamps(
+    parseSortableTimestamp(a.createdAt),
+    parseSortableTimestamp(b.createdAt),
+  );
+  if (createdCmp !== 0) return createdCmp;
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 

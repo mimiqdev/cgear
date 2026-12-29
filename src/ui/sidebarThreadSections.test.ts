@@ -4,10 +4,13 @@ import type { ProjectShell, ThreadShell } from "../contracts";
 import {
   DEFAULT_SIDEBAR_ORGANIZATION_PREFERENCES,
   SIDEBAR_ORGANIZATION_STORAGE_KEY,
+  buildSidebarProjectGroups,
   loadSidebarOrganizationPreferences,
+  makeSidebarProjectEntry,
   projectIdentityKey,
   sanitizeSidebarOrganizationPreferences,
   saveSidebarOrganizationPreferences,
+  sortSidebarProjectEntries,
   threadIdentityKey,
   type WebStorageLike,
 } from "./sidebarOrganization";
@@ -135,6 +138,7 @@ test("partitions threads into pinned, active, snoozed, settled and excludes arch
     projectId: "p1",
     title: "Pinned Older",
     pinnedAt: "2026-12-01T08:00:00.000Z",
+    createdAt: "2026-12-01T07:00:00.000Z",
     updatedAt: "2026-12-01T09:00:00.000Z",
   });
   const pinnedNewer = makeThread({
@@ -142,6 +146,7 @@ test("partitions threads into pinned, active, snoozed, settled and excludes arch
     projectId: "p1",
     title: "Pinned Newer",
     pinnedAt: "2026-12-01T08:00:00.000Z",
+    createdAt: "2026-12-01T08:00:00.000Z",
     updatedAt: "2026-12-01T12:00:00.000Z",
   });
   const activeRunning = makeThread({
@@ -149,12 +154,14 @@ test("partitions threads into pinned, active, snoozed, settled and excludes arch
     projectId: "p1",
     title: "Running Task",
     status: "running",
+    createdAt: "2026-12-01T09:00:00.000Z",
     updatedAt: "2026-12-01T11:00:00.000Z",
   });
   const activeNewer = makeThread({
     id: "act-2",
     projectId: "p1",
     title: "Latest Chat",
+    createdAt: "2026-12-01T10:00:00.000Z",
     updatedAt: "2026-12-01T13:00:00.000Z",
   });
   const snoozedLater = makeThread({
@@ -250,6 +257,7 @@ test("suppresses subagent children unless searching or active while keeping fork
     id: "parent",
     projectId: "p1",
     title: "Parent task",
+    createdAt: "2026-12-01T09:00:00.000Z",
     updatedAt: "2026-12-01T10:00:00.000Z",
   });
   const subagent = makeThread({
@@ -262,6 +270,7 @@ test("suppresses subagent children unless searching or active while keeping fork
       relationshipToParent: "subagent",
       rootThreadId: "parent",
     },
+    createdAt: "2026-12-01T12:00:00.000Z",
     updatedAt: "2026-12-01T12:00:00.000Z",
   });
   const fork = makeThread({
@@ -273,6 +282,7 @@ test("suppresses subagent children unless searching or active while keeping fork
       relationshipToParent: "fork",
       rootThreadId: "parent",
     },
+    createdAt: "2026-12-01T11:00:00.000Z",
     updatedAt: "2026-12-01T11:00:00.000Z",
   });
 
@@ -437,4 +447,158 @@ test("CustomSnoozeDialog DatePicker/TimeField helpers normalize values and valid
   if (!past.ok) {
     expect(past.field).toBe("time");
   }
+});
+
+test("streaming updatedAt mutations do not reorder unified active, pinned, settled, or archived threads", () => {
+  const proj = makeProject({ id: "p1", title: "Core" });
+  const activeOld = makeThread({
+    id: "a-old",
+    projectId: "p1",
+    title: "Older Running",
+    status: "running",
+    createdAt: "2026-12-01T09:00:00.000Z",
+    updatedAt: "2026-12-01T09:00:00.000Z",
+  });
+  const activeNew = makeThread({
+    id: "a-new",
+    projectId: "p1",
+    title: "Newer Running",
+    status: "running",
+    createdAt: "2026-12-01T10:00:00.000Z",
+    updatedAt: "2026-12-01T10:00:00.000Z",
+  });
+  const settledOld = makeThread({
+    id: "s-old",
+    projectId: "p1",
+    title: "Settled Old",
+    settledOverride: "settled",
+    settledAt: "2026-12-01T08:00:00.000Z",
+    createdAt: "2026-12-01T07:00:00.000Z",
+    updatedAt: "2026-12-01T23:00:00.000Z",
+  });
+  const settledFallback = makeThread({
+    id: "s-fallback",
+    projectId: "p1",
+    title: "Settled No Timestamp",
+    settledOverride: "settled",
+    createdAt: "2026-12-01T11:00:00.000Z",
+    updatedAt: "2026-12-01T11:00:00.000Z",
+  });
+
+  const before = partitionSidebarThreadSections({
+    environments: [makeEnv("env-1", "Local", [proj], [activeOld, activeNew, settledOld, settledFallback])],
+  });
+  expect(before.active.map((e) => e.thread.id)).toEqual(["a-new", "a-old"]);
+  expect(before.settled.map((e) => e.thread.id)).toEqual(["s-fallback", "s-old"]);
+
+  const afterStreamTick = partitionSidebarThreadSections({
+    environments: [
+      makeEnv("env-1", "Local", [proj], [
+        { ...activeOld, updatedAt: "2026-12-02T00:00:00.000Z" },
+        { ...activeNew, updatedAt: "2026-12-01T10:00:05.000Z" },
+        { ...settledOld, updatedAt: "2026-12-02T05:00:00.000Z" },
+        settledFallback,
+      ]),
+    ],
+  });
+  expect(afterStreamTick.active.map((e) => e.thread.id)).toEqual(["a-new", "a-old"]);
+  expect(afterStreamTick.settled.map((e) => e.thread.id)).toEqual(["s-fallback", "s-old"]);
+
+  // Explicit unsettledAt anchors an active thread above newer createdAt threads without relying on updatedAt.
+  const unsettledOld = { ...activeOld, unsettledAt: "2026-12-01T12:00:00.000Z" };
+  const afterUnsettle = partitionSidebarThreadSections({
+    environments: [makeEnv("env-1", "Local", [proj], [unsettledOld, activeNew])],
+  });
+  expect(afterUnsettle.active.map((e) => e.thread.id)).toEqual(["a-old", "a-new"]);
+});
+
+test("concurrent streaming updatedAt ticks across projects do not swap Recent project order", () => {
+  const projA = makeProject({
+    id: "p-a",
+    title: "Alpha",
+    createdAt: "2026-12-01T08:00:00.000Z",
+    updatedAt: "2026-12-01T08:00:00.000Z",
+  });
+  const projB = makeProject({
+    id: "p-b",
+    title: "Beta",
+    createdAt: "2026-12-01T09:00:00.000Z",
+    updatedAt: "2026-12-01T09:00:00.000Z",
+  });
+  const entries = [
+    makeSidebarProjectEntry("env-1", "Local", "connected", projA),
+    makeSidebarProjectEntry("env-1", "Local", "connected", projB),
+  ];
+
+  const threadA = makeThread({
+    id: "t-a",
+    projectId: "p-a",
+    title: "Alpha Running",
+    status: "running",
+    createdAt: "2026-12-01T09:00:00.000Z",
+    updatedAt: "2026-12-01T10:00:00.000Z",
+  });
+  const threadB = makeThread({
+    id: "t-b",
+    projectId: "p-b",
+    title: "Beta Running",
+    status: "running",
+    createdAt: "2026-12-01T10:00:00.000Z",
+    updatedAt: "2026-12-01T10:00:00.000Z",
+  });
+
+  const orderFor = (threads: ThreadShell[]) => {
+    const threadsByEnv = new Map([["env-1", threads]]);
+    const groupOrder = buildSidebarProjectGroups({
+      entries,
+      threadsByEnv,
+      preferences: {
+        ...DEFAULT_SIDEBAR_ORGANIZATION_PREFERENCES,
+        projectSortOrder: "updated_at",
+      },
+      activeEnvironmentId: "env-1",
+    }).map((g) => g.representative.project.id);
+    const entryOrder = sortSidebarProjectEntries(entries, threadsByEnv, "updated_at", []).map(
+      (e) => e.project.id,
+    );
+    return { groupOrder, entryOrder };
+  };
+
+  expect(orderFor([threadA, threadB])).toEqual({
+    groupOrder: ["p-b", "p-a"],
+    entryOrder: ["p-b", "p-a"],
+  });
+
+  // Alpha streams ahead of Beta while both are running -> Beta stays first.
+  expect(
+    orderFor([
+      { ...threadA, updatedAt: "2026-12-01T12:00:00.000Z" },
+      { ...threadB, updatedAt: "2026-12-01T10:05:00.000Z" },
+    ]),
+  ).toEqual({
+    groupOrder: ["p-b", "p-a"],
+    entryOrder: ["p-b", "p-a"],
+  });
+
+  // Beta then Alpha stream back and forth, including waiting_approval / pendingRequestCount -> still Beta, Alpha.
+  expect(
+    orderFor([
+      { ...threadA, status: "waiting_approval", updatedAt: "2026-12-01T14:00:00.000Z" },
+      { ...threadB, status: "idle", pendingRequestCount: 1, updatedAt: "2026-12-01T11:00:00.000Z" },
+    ]),
+  ).toEqual({
+    groupOrder: ["p-b", "p-a"],
+    entryOrder: ["p-b", "p-a"],
+  });
+
+  // Once Alpha finishes (idle with no pending requests), its newer updatedAt promotes it as expected.
+  expect(
+    orderFor([
+      { ...threadA, status: "idle", pendingRequestCount: 0, updatedAt: "2026-12-01T15:00:00.000Z" },
+      { ...threadB, status: "running", updatedAt: "2026-12-01T16:00:00.000Z" },
+    ]),
+  ).toEqual({
+    groupOrder: ["p-a", "p-b"],
+    entryOrder: ["p-a", "p-b"],
+  });
 });

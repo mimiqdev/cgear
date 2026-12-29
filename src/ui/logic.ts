@@ -611,9 +611,45 @@ interface ThreadTreeNode {
   readonly children: ThreadTreeNode[];
 }
 
+export function parseSortableTimestamp(iso: string | null | undefined): number | null {
+  if (typeof iso !== "string" || iso === "") return null;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+export function compareDescTimestamps(aMs: number | null, bMs: number | null): number {
+  const a = aMs ?? 0;
+  const b = bMs ?? 0;
+  if (a === b) return 0;
+  return b - a;
+}
+
+/**
+ * Mirrors upstream T3 `activeThreadAnchorTimestampMs` (`/tmp/t3code@ac5b1a90`,
+ * `packages/client-runtime/src/state/threadSort.ts`): anchors active threads on
+ * `max(createdAt, unsettledAt)` so streaming `updatedAt` ticks never reorder
+ * rows while work is in progress.
+ */
+export function activeThreadAnchorTimestampMs(
+  thread: Pick<ThreadShell, "createdAt" | "unsettledAt">,
+): number {
+  return Math.max(
+    parseSortableTimestamp(thread.createdAt) ?? 0,
+    parseSortableTimestamp(thread.unsettledAt) ?? 0,
+  );
+}
+
 function compareThreads(a: ThreadShell, b: ThreadShell): number {
-  if (a.updatedAt !== b.updatedAt) return a.updatedAt < b.updatedAt ? 1 : -1;
-  if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? 1 : -1;
+  const anchorCmp = compareDescTimestamps(
+    activeThreadAnchorTimestampMs(a),
+    activeThreadAnchorTimestampMs(b),
+  );
+  if (anchorCmp !== 0) return anchorCmp;
+  const createdCmp = compareDescTimestamps(
+    parseSortableTimestamp(a.createdAt),
+    parseSortableTimestamp(b.createdAt),
+  );
+  if (createdCmp !== 0) return createdCmp;
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 

@@ -54,11 +54,13 @@ import {
   sumThreadTokenUsage,
 } from "./tokenUsageFormat";
 import {
+  compareDescTimestamps,
   connectionMeta,
   findModelInfoForSelection,
   formatClock,
   formatHostPort,
   modelLabelForSelection,
+  parseSortableTimestamp,
   runtimeModeLabel,
   shortCommit,
 } from "./logic";
@@ -612,9 +614,16 @@ function ThreadDetailsCardBody(props: ThreadDetailsCardBodyProps) {
     const threads = s.threads();
     const current = s.getThreadDetail(id)?.thread ?? threads.find((t) => t.id === id);
     const parent = threads.find((t) => t.id === current?.lineage.parentThreadId);
-    const forks = threads.filter(
-      (t) => t.lineage.parentThreadId === id && t.lineage.relationshipToParent === "fork",
-    );
+    const forks = threads
+      .filter((t) => t.lineage.parentThreadId === id && t.lineage.relationshipToParent === "fork")
+      .sort((a, b) => {
+        const createdCmp = compareDescTimestamps(
+          parseSortableTimestamp(a.createdAt),
+          parseSortableTimestamp(b.createdAt),
+        );
+        if (createdCmp !== 0) return createdCmp;
+        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+      });
     return parent ? [parent, ...forks] : forks;
   });
 

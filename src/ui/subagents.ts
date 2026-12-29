@@ -15,8 +15,10 @@ import type {
 } from "../contracts";
 import type { EnvironmentStore } from "../runtime";
 import {
+  compareDescTimestamps,
   findModelInfoForSelection,
   isQuestionRequest,
+  parseSortableTimestamp,
   runtimeModeLabel,
   thinkingLabel,
   type Tone,
@@ -90,6 +92,7 @@ export interface SubagentListEntry {
   readonly stopTarget: SubagentStopTarget | null;
   readonly hasPendingApproval: boolean;
   readonly hasPendingQuestion: boolean;
+  readonly createdAt: string;
   readonly updatedAt: string;
 }
 
@@ -482,8 +485,19 @@ function compareEntries(a: SubagentListEntry, b: SubagentListEntry): number {
   const aActive = isSubagentStatusActive(a.status);
   const bActive = isSubagentStatusActive(b.status);
   if (aActive !== bActive) return aActive ? -1 : 1;
-  if (a.updatedAt !== b.updatedAt) return a.updatedAt < b.updatedAt ? 1 : -1;
-  return a.title.localeCompare(b.title);
+  if (!aActive && !bActive) {
+    const doneCmp = compareDescTimestamps(
+      parseSortableTimestamp(a.completedAt) ?? parseSortableTimestamp(a.createdAt),
+      parseSortableTimestamp(b.completedAt) ?? parseSortableTimestamp(b.createdAt),
+    );
+    if (doneCmp !== 0) return doneCmp;
+  }
+  const createdCmp = compareDescTimestamps(
+    parseSortableTimestamp(a.createdAt),
+    parseSortableTimestamp(b.createdAt),
+  );
+  if (createdCmp !== 0) return createdCmp;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
 /**
@@ -596,6 +610,7 @@ export function summarizeSubagents(
         childBranch !== undefined && childBranch !== rootParentBranch
           ? childBranch
           : undefined;
+      const createdAt = task?.createdAt ?? thread?.createdAt ?? timing.startedAt ?? "";
       const updatedAt =
         thread !== undefined && task !== undefined
           ? thread.updatedAt >= task.updatedAt
@@ -647,6 +662,7 @@ export function summarizeSubagents(
         stopTarget,
         hasPendingApproval,
         hasPendingQuestion,
+        createdAt,
         updatedAt,
       };
 
