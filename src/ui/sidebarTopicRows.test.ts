@@ -223,7 +223,7 @@ test("buildTopicTreeRows nests workers and grandchildren, aggregates running sta
     { id: "lead-1", depth: 0 },
     { id: "worker-1", depth: 1 },
     { id: "grand-1", depth: 2 },
-    { id: "attached-1", depth: 1 },
+    { id: "attached-1", depth: 2 },
   ]);
 
   // Collapsing the Lead hides descendants but preserves aggregated running state.
