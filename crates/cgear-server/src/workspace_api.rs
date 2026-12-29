@@ -249,14 +249,16 @@ impl CheckpointEngine for WorkspaceCheckpointEngine {
     }
 }
 
-/// Resolves the authoritative workspace root for `thread_id`.
-///
-/// Prefers `thread.workspace.root_path`, otherwise falls back to the owning
-/// `project.workspace_root`. Never falls back to a client or server cwd.
-pub(crate) fn resolve_thread_workspace_root(
+pub(crate) enum RawFileAccess {
+    Workspace { root: String },
+    TopicScratchRasterOnly,
+}
+
+fn resolve_thread_raw_file_access(
     state: &AppState,
     thread_id: &ThreadId,
-) -> Result<String, ApiError> {
+    allow_topic_scratch_raster: bool,
+) -> Result<RawFileAccess, ApiError> {
     let db = state
         .orchestrator
         .db()
@@ -275,6 +277,9 @@ pub(crate) fn resolve_thread_workspace_root(
             ))
         })?;
     if project.project_kind == cgear_contracts::ProjectKind::TopicScratch {
+        if allow_topic_scratch_raster {
+            return Ok(RawFileAccess::TopicScratchRasterOnly);
+        }
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "topic_scratch_private",
@@ -288,7 +293,9 @@ pub(crate) fn resolve_thread_workspace_root(
         .map(|ws| ws.root_path.trim())
         .filter(|root| !root.is_empty())
     {
-        return Ok(root.to_owned());
+        return Ok(RawFileAccess::Workspace {
+            root: root.to_owned(),
+        });
     }
     let root = project.workspace_root.trim();
     if root.is_empty() {
@@ -296,7 +303,23 @@ pub(crate) fn resolve_thread_workspace_root(
             "Thread {thread_id} has no configured workspace root."
         )));
     }
-    Ok(root.to_owned())
+    Ok(RawFileAccess::Workspace {
+        root: root.to_owned(),
+    })
+}
+
+/// Resolves the authoritative workspace root for `thread_id`.
+///
+/// Prefers `thread.workspace.root_path`, otherwise falls back to the owning
+/// `project.workspace_root`. Never falls back to a client or server cwd.
+pub(crate) fn resolve_thread_workspace_root(
+    state: &AppState,
+    thread_id: &ThreadId,
+) -> Result<String, ApiError> {
+    match resolve_thread_raw_file_access(state, thread_id, false)? {
+        RawFileAccess::Workspace { root } => Ok(root),
+        RawFileAccess::TopicScratchRasterOnly => unreachable!("disabled above"),
+    }
 }
 
 fn ensure_thread_exists(state: &AppState, thread_id: &ThreadId) -> Result<(), ApiError> {
@@ -1555,8 +1578,51 @@ fn map_canonicalize_error(err: std::io::Error, trimmed: &str) -> ApiError {
     }
 }
 
+fn is_safe_raster_image_extension(path: &std::path::Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "jfif" | "webp" | "gif" | "avif" | "bmp" | "ico"
+    )
+}
+
+fn is_sensitive_raw_image_path(path: &std::path::Path) -> bool {
+    for component in path.components() {
+        if let std::path::Component::Normal(part) = component {
+            let lower = part.to_string_lossy().to_ascii_lowercase();
+            if lower == "secrets"
+                || lower == ".ssh"
+                || lower == ".gnupg"
+                || lower == ".aws"
+                || lower == ".env"
+                || lower.starts_with(".env.")
+                || lower == "auth.json"
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn ensure_topic_scratch_raster_image(path: &std::path::Path) -> Result<(), ApiError> {
+    if is_sensitive_raw_image_path(path) || !is_safe_raster_image_extension(path) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "path_forbidden",
+            "Topic scratch threads may only read safe local raster image files.",
+            false,
+        ));
+    }
+    Ok(())
+}
+
 fn resolve_raw_file_path(
-    root: &str,
+    access: &RawFileAccess,
     raw_path: &str,
     internal_ctx: &ServerInternalPaths,
 ) -> Result<PathBuf, ApiError> {
@@ -1579,58 +1645,86 @@ fn resolve_raw_file_path(
     }
 
     let input = std::path::Path::new(candidate_str);
-    let canonical_target = if is_file_url || input.is_absolute() {
-        // Absolute local paths outside workspaceRoot are allowed read-only,
-        // excluding UNC/network paths, `..` traversal, and server-internal files.
-        let normalized = validate_absolute_local_path(candidate_str)?;
-        if internal_ctx.is_internal(&normalized) {
-            return Err(server_internal_error());
+    let is_absolute = is_file_url || input.is_absolute();
+    let canonical_target = match access {
+        RawFileAccess::TopicScratchRasterOnly => {
+            if !is_absolute {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "topic_scratch_private",
+                    "Topic scratch workspace is private and not exposed via thread file endpoints.",
+                    false,
+                ));
+            }
+            let normalized = validate_absolute_local_path(candidate_str)?;
+            if internal_ctx.is_internal(&normalized) {
+                return Err(server_internal_error());
+            }
+            ensure_topic_scratch_raster_image(&normalized)?;
+            let target = std::fs::canonicalize(&normalized)
+                .map_err(|err| map_canonicalize_error(err, trimmed))?;
+            if internal_ctx.is_internal(&target) {
+                return Err(server_internal_error());
+            }
+            ensure_topic_scratch_raster_image(&target)?;
+            target
         }
-        let target = std::fs::canonicalize(&normalized)
-            .map_err(|err| map_canonicalize_error(err, trimmed))?;
-        if internal_ctx.is_internal(&target) {
-            return Err(server_internal_error());
-        }
-        target
-    } else {
-        // Relative paths remain strictly jailed to workspaceRoot.
-        let root_path = std::path::Path::new(root);
-        let canonical_root = std::fs::canonicalize(root_path)
-            .map_err(|err| ApiError::internal(format!("Workspace root unavailable: {err}")))?;
-        let candidate = canonical_root.join(input);
+        RawFileAccess::Workspace { root } => {
+            if is_absolute {
+                // Absolute local paths outside workspaceRoot are allowed read-only,
+                // excluding UNC/network paths, `..` traversal, and server-internal files.
+                let normalized = validate_absolute_local_path(candidate_str)?;
+                if internal_ctx.is_internal(&normalized) {
+                    return Err(server_internal_error());
+                }
+                let target = std::fs::canonicalize(&normalized)
+                    .map_err(|err| map_canonicalize_error(err, trimmed))?;
+                if internal_ctx.is_internal(&target) {
+                    return Err(server_internal_error());
+                }
+                target
+            } else {
+                // Relative paths remain strictly jailed to workspaceRoot.
+                let root_path = std::path::Path::new(root);
+                let canonical_root = std::fs::canonicalize(root_path).map_err(|err| {
+                    ApiError::internal(format!("Workspace root unavailable: {err}"))
+                })?;
+                let candidate = canonical_root.join(input);
 
-        // Lexical containment check prevents leaking file existence outside the workspace via 404 vs 403.
-        let Some(normalized) = lexically_normalize_path(&candidate) else {
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                "path_outside_workspace",
-                "Path escapes workspace root.",
-                false,
-            ));
-        };
-        if !normalized.starts_with(&canonical_root) {
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                "path_outside_workspace",
-                "Path escapes workspace root.",
-                false,
-            ));
-        }
+                // Lexical containment check prevents leaking file existence outside the workspace via 404 vs 403.
+                let Some(normalized) = lexically_normalize_path(&candidate) else {
+                    return Err(ApiError::new(
+                        StatusCode::FORBIDDEN,
+                        "path_outside_workspace",
+                        "Path escapes workspace root.",
+                        false,
+                    ));
+                };
+                if !normalized.starts_with(&canonical_root) {
+                    return Err(ApiError::new(
+                        StatusCode::FORBIDDEN,
+                        "path_outside_workspace",
+                        "Path escapes workspace root.",
+                        false,
+                    ));
+                }
 
-        let target = std::fs::canonicalize(&candidate)
-            .map_err(|err| map_canonicalize_error(err, trimmed))?;
-        if !target.starts_with(&canonical_root) || target == canonical_root {
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                "path_outside_workspace",
-                "Path escapes workspace root.",
-                false,
-            ));
+                let target = std::fs::canonicalize(&candidate)
+                    .map_err(|err| map_canonicalize_error(err, trimmed))?;
+                if !target.starts_with(&canonical_root) || target == canonical_root {
+                    return Err(ApiError::new(
+                        StatusCode::FORBIDDEN,
+                        "path_outside_workspace",
+                        "Path escapes workspace root.",
+                        false,
+                    ));
+                }
+                if internal_ctx.is_internal(&target) {
+                    return Err(server_internal_error());
+                }
+                target
+            }
         }
-        if internal_ctx.is_internal(&target) {
-            return Err(server_internal_error());
-        }
-        target
     };
 
     let meta = std::fs::metadata(&canonical_target)
@@ -1654,14 +1748,14 @@ pub(crate) async fn get_file_raw(
         query.token.as_deref(),
         AuthScope::OrchestrationRead,
     )?;
-    let root = resolve_thread_workspace_root(&state, &ThreadId::new(thread_id))?;
+    let access = resolve_thread_raw_file_access(&state, &ThreadId::new(thread_id), true)?;
     let raw_path = query.path;
     let head = method == axum::http::Method::HEAD;
     let has_range = headers.contains_key(axum::http::header::RANGE);
     let internal_ctx = ServerInternalPaths::from_state(&state);
 
     let (canonical_target, total) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, u64), ApiError> {
-        let target = resolve_raw_file_path(&root, &raw_path, &internal_ctx)?;
+        let target = resolve_raw_file_path(&access, &raw_path, &internal_ctx)?;
         let len = std::fs::metadata(&target)
             .map_err(|err| ApiError::internal(format!("Could not inspect file: {err}")))?
             .len();

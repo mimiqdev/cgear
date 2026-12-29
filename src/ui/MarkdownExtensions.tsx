@@ -46,6 +46,7 @@ import {
   resolveCodeBlockDisplayMeta,
   resolveHtmlPreviewLayout,
   sanitizeHtmlDocument,
+  sanitizeStaticSvg,
   stepHtmlPreviewZoom,
   type HtmlPreviewRequest,
   type ResolvedMarkdownImage,
@@ -108,8 +109,29 @@ function useTransientCopied(onCopyText?: CopyTextFn, toastMessage = "Copied to c
 export function MarkdownCodeBlock(props: MarkdownCodeBlockProps) {
   const wrapped = signal(props.block.wrap === true);
   const controlsHovered = signal(false);
+  const svgMode = signal<"preview" | "source">("preview");
+  const svgLoadFailed = signal(false);
   const { copied, copy } = useTransientCopied(props.onCopyText, "Code copied");
   const meta = computed(() => resolveCodeBlockDisplayMeta(props.block, props.streaming));
+  const svgPreview = computed(() =>
+    meta().kind === "svg" && !props.streaming ? sanitizeStaticSvg(props.block.code) : null,
+  );
+  const canPreviewSvg = computed(() => {
+    const res = svgPreview();
+    return res !== null && res.safe && res.dataUrl !== null && !svgLoadFailed();
+  });
+  const activeSvgMode = computed<"preview" | "source">(() =>
+    canPreviewSvg() ? svgMode() : "source",
+  );
+  let lastSvgCode = props.block.code;
+  effect(() => {
+    const nextCode = props.block.code;
+    if (nextCode !== lastSvgCode) {
+      lastSvgCode = nextCode;
+      svgLoadFailed.set(false);
+      svgMode.set("preview");
+    }
+  });
   const codeDoc = computed(() => ({
     blocks: [
       {
@@ -195,11 +217,36 @@ export function MarkdownCodeBlock(props: MarkdownCodeBlockProps) {
           <If when={meta().kind === "mermaid"}>
             <UiBadge label="Source only" tone="neutral" testID="markdown-code-mermaid-badge" />
           </If>
-          <If when={meta().kind === "svg"}>
+          <If when={meta().kind === "svg" && !canPreviewSvg()}>
             <UiBadge label="Source only" tone="warning" testID="markdown-code-svg-badge" />
+          </If>
+          <If when={meta().kind === "svg" && canPreviewSvg()}>
+            <UiBadge label="Static SVG" tone="neutral" testID="markdown-code-svg-preview-badge" />
           </If>
         </View>
         <ButtonGroup accessibilityLabel="Code block actions" class="shrink-0 items-center gap-0.5">
+          <If when={meta().kind === "svg" && canPreviewSvg()}>
+            <Button
+              size="xs"
+              variant={activeSvgMode() === "preview" ? "secondary" : "ghost"}
+              icon="eye"
+              label="Preview"
+              accessibilityLabel="Show SVG preview"
+              onPress={() => svgMode.set("preview")}
+              testID="markdown-svg-toggle-preview"
+              class="h-6 px-2 text-xs"
+            />
+            <Button
+              size="xs"
+              variant={activeSvgMode() === "source" ? "secondary" : "ghost"}
+              icon="code"
+              label="Source"
+              accessibilityLabel="Show SVG source"
+              onPress={() => svgMode.set("source")}
+              testID="markdown-svg-toggle-source"
+              class="h-6 px-2 text-xs"
+            />
+          </If>
           <If when={meta().canPreviewHtml && props.onOpenHtmlPreview !== undefined}>
             <If when={controlsHovered()} else={renderPreviewButton()}>
               <Tooltip side="top" delayDuration={400} trigger={renderPreviewButton()}>
@@ -207,10 +254,12 @@ export function MarkdownCodeBlock(props: MarkdownCodeBlockProps) {
               </Tooltip>
             </If>
           </If>
-          <If when={controlsHovered()} else={renderWrapButton()}>
-            <Tooltip side="top" delayDuration={400} trigger={renderWrapButton()}>
-              <TooltipContent text={wrapped() ? "Disable line wrap" : "Wrap lines"} />
-            </Tooltip>
+          <If when={meta().kind !== "svg" || activeSvgMode() === "source"}>
+            <If when={controlsHovered()} else={renderWrapButton()}>
+              <Tooltip side="top" delayDuration={400} trigger={renderWrapButton()}>
+                <TooltipContent text={wrapped() ? "Disable line wrap" : "Wrap lines"} />
+              </Tooltip>
+            </If>
           </If>
           <If when={controlsHovered()} else={renderCopyButton()}>
             <Tooltip side="top" delayDuration={400} trigger={renderCopyButton()}>
@@ -239,32 +288,70 @@ export function MarkdownCodeBlock(props: MarkdownCodeBlockProps) {
         </Alert>
       </If>
 
-      <If when={meta().kind === "svg"}>
+      <If when={meta().kind === "svg" && !canPreviewSvg()}>
         <Alert
           testID="markdown-code-svg-notice"
           icon="triangle-alert"
           class="rounded-none border-x-0 border-t-0 border-b border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5"
         >
           <AlertDescription
-            description="SVG rendering is disabled to isolate untrusted content; showing source."
+            description={
+              props.streaming
+                ? "Streaming SVG source…"
+                : svgLoadFailed()
+                  ? "SVG preview could not be decoded; showing source."
+                  : (svgPreview()?.reason ??
+                    "SVG preview is unavailable for this content; showing source.")
+            }
             class="select-none text-xs text-amber-800 dark:text-amber-200"
           />
         </Alert>
       </If>
 
-      <View class="min-w-0">
-        <TextView
-          document={codeDoc()}
-          codeBlockLanguageLabel={false}
-          codeBlockScrollbar={!wrapped()}
-          selectable
-          class={props.compact === true ? "text-xs text-foreground" : "text-xs text-foreground"}
-          classes={{
-            codeBlock: "border-0 rounded-none bg-transparent",
-            codeBlockCode: "px-3 py-2 font-mono text-xs leading-relaxed",
-          }}
-        />
-      </View>
+      <If when={meta().kind === "svg" && canPreviewSvg() && (svgPreview()?.stripped.length ?? 0) > 0}>
+        <Alert
+          testID="markdown-code-svg-stripped-notice"
+          icon="triangle-alert"
+          class="rounded-none border-x-0 border-t-0 border-b border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5"
+        >
+          <AlertDescription
+            description={`Stripped active/external content (${svgPreview()!.stripped.join(", ")}); rendered as an isolated static image.`}
+            class="select-none text-xs text-amber-800 dark:text-amber-200"
+          />
+        </Alert>
+      </If>
+
+      <If
+        when={meta().kind === "svg" && activeSvgMode() === "preview" && svgPreview()?.dataUrl != null}
+        else={
+          <View class="min-w-0">
+            <TextView
+              document={codeDoc()}
+              codeBlockLanguageLabel={false}
+              codeBlockScrollbar={!wrapped()}
+              selectable
+              class={props.compact === true ? "text-xs text-foreground" : "text-xs text-foreground"}
+              classes={{
+                codeBlock: "border-0 rounded-none bg-transparent",
+                codeBlockCode: "px-3 py-2 font-mono text-xs leading-relaxed",
+              }}
+            />
+          </View>
+        }
+      >
+        <View
+          testID="markdown-code-svg-preview"
+          class="items-center justify-center bg-background p-3"
+        >
+          <Image
+            src={svgPreview()!.dataUrl!}
+            accessibilityLabel={meta().fenceTitle ?? "SVG preview"}
+            style={{ maxWidth: 640, maxHeight: 360 }}
+            class="rounded object-contain"
+            onError={() => svgLoadFailed.set(true)}
+          />
+        </View>
+      </If>
     </Card>
   );
 }
