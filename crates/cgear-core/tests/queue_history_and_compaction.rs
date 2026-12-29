@@ -13,7 +13,8 @@ use cgear_contracts::{
     ProviderSteerTurnInput, ProviderStreamingCapabilities, ProviderToolCapabilities,
     ProviderTurnCapabilities, RunId, RunStatus, RuntimeMode, RuntimePolicyEnforcement,
     RuntimeRequest, RuntimeRequestKind, RequestId, RequestStatus,
-    ServerSettings, SessionId, ThreadId, ThreadStatus, TokenUsage, TurnItem, TurnItemId,
+    ServerSettings, SessionId, ThreadId, ThreadStatus, ThreadStreamMessage, TokenUsage, TurnItem,
+    TurnItemId,
 };
 use cgear_core::{
     CreateDelegatedTaskInput, Database, EffectWorker, INITIAL_THREAD_HISTORY_POLICY,
@@ -2956,4 +2957,370 @@ async fn idle_compaction_skips_snoozed_settled_and_active_delegated_child_thread
         !has_compaction_note(&delegated_parent),
         "thread with active delegated child must not compact"
     );
+}
+
+#[tokio::test]
+async fn queued_user_messages_move_after_inflight_assistant_reply_on_promotion() {
+    let orch = make_orchestrator();
+    let (_, thread_id) = setup_project_and_thread(&orch, "mock", "m1").await;
+
+    let run_a = send_msg(&orch, &thread_id, "User A", true).await;
+    orch.ingest_provider_event(ProviderEvent::TurnStarted {
+        thread_id: thread_id.clone(),
+        run_id: run_a.clone(),
+        native_turn_id: Some("nt_a".to_owned()),
+        started_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+    let tool_a1 = TurnItemId::generate();
+    orch.ingest_provider_event(ProviderEvent::ToolCallStarted {
+        thread_id: thread_id.clone(),
+        run_id: run_a.clone(),
+        item_id: tool_a1.clone(),
+        native_item_id: None,
+        tool_name: "read_file".to_owned(),
+        input: serde_json::json!({ "path": "a.rs" }),
+        started_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+
+    // Queue B and C while Run A is still in-flight (before Run A's final tool call and reply).
+    let run_b = send_msg(&orch, &thread_id, "User B", true).await;
+    let run_c = send_msg(&orch, &thread_id, "User C", true).await;
+
+    let tool_a2 = TurnItemId::generate();
+    orch.ingest_provider_event(ProviderEvent::ToolCallStarted {
+        thread_id: thread_id.clone(),
+        run_id: run_a.clone(),
+        item_id: tool_a2.clone(),
+        native_item_id: None,
+        tool_name: "edit_file".to_owned(),
+        input: serde_json::json!({ "path": "a.rs" }),
+        started_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+    let asst_a = TurnItemId::generate();
+    orch.ingest_provider_event(ProviderEvent::TextDelta {
+        thread_id: thread_id.clone(),
+        run_id: run_a.clone(),
+        item_id: asst_a.clone(),
+        delta: "Assistant A".to_owned(),
+    })
+    .await
+    .unwrap();
+
+    // Settling Run A promotes Run B: User B must move after Assistant A in SQLite.
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: thread_id.clone(),
+        run_id: run_a.clone(),
+        native_turn_id: Some("nt_a".to_owned()),
+        summary: Some("Assistant A".to_owned()),
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+
+    let after_a = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+    assert_eq!(after_a.thread.active_run_id, Some(run_b.clone()));
+    let summary_after_a: Vec<(&str, Option<&RunId>)> = after_a
+        .items
+        .iter()
+        .map(|item| match item {
+            TurnItem::UserMessage { text, run_id, .. } => (text.as_str(), run_id.as_ref()),
+            TurnItem::AssistantMessage { text, run_id, .. } => (text.as_str(), run_id.as_ref()),
+            TurnItem::ToolCall { tool_name, run_id, .. } => (tool_name.as_str(), run_id.as_ref()),
+            other => panic!("unexpected item: {other:?}"),
+        })
+        .collect();
+    let pos_asst_a = summary_after_a
+        .iter()
+        .position(|(label, _)| *label == "Assistant A")
+        .expect("Assistant A present");
+    let pos_user_b = summary_after_a
+        .iter()
+        .position(|(label, _)| *label == "User B")
+        .expect("User B present");
+    assert!(
+        pos_user_b > pos_asst_a,
+        "promoted User B must appear after Assistant A, got: {summary_after_a:?}"
+    );
+
+    // Run B starts and finishes, promoting Run C.
+    orch.ingest_provider_event(ProviderEvent::TurnStarted {
+        thread_id: thread_id.clone(),
+        run_id: run_b.clone(),
+        native_turn_id: Some("nt_b".to_owned()),
+        started_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+    orch.ingest_provider_event(ProviderEvent::TextDelta {
+        thread_id: thread_id.clone(),
+        run_id: run_b.clone(),
+        item_id: TurnItemId::generate(),
+        delta: "Assistant B".to_owned(),
+    })
+    .await
+    .unwrap();
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: thread_id.clone(),
+        run_id: run_b.clone(),
+        native_turn_id: Some("nt_b".to_owned()),
+        summary: Some("Assistant B".to_owned()),
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+
+    // Run C starts and finishes.
+    orch.ingest_provider_event(ProviderEvent::TurnStarted {
+        thread_id: thread_id.clone(),
+        run_id: run_c.clone(),
+        native_turn_id: Some("nt_c".to_owned()),
+        started_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+    orch.ingest_provider_event(ProviderEvent::TextDelta {
+        thread_id: thread_id.clone(),
+        run_id: run_c.clone(),
+        item_id: TurnItemId::generate(),
+        delta: "Assistant C".to_owned(),
+    })
+    .await
+    .unwrap();
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: thread_id.clone(),
+        run_id: run_c.clone(),
+        native_turn_id: Some("nt_c".to_owned()),
+        summary: Some("Assistant C".to_owned()),
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+
+    let extract_labels = |items: &[TurnItem]| -> Vec<String> {
+        items
+            .iter()
+            .map(|item| match item {
+                TurnItem::UserMessage { text, .. } => text.clone(),
+                TurnItem::AssistantMessage { text, .. } => text.clone(),
+                TurnItem::ToolCall { tool_name, .. } => tool_name.clone(),
+                other => panic!("unexpected item: {other:?}"),
+            })
+            .collect()
+    };
+    let expected = vec![
+        "User A",
+        "read_file",
+        "edit_file",
+        "Assistant A",
+        "User B",
+        "Assistant B",
+        "User C",
+        "Assistant C",
+    ];
+
+    let (all_items, paged_items) = {
+        let db = orch.db().lock().unwrap();
+        let all = ProjectionStore::list_turn_items(db.connection(), &thread_id).unwrap();
+        let paged = ProjectionStore::list_turn_items_with_policy(
+            db.connection(),
+            &thread_id,
+            None,
+            INITIAL_THREAD_HISTORY_POLICY,
+        )
+        .unwrap()
+        .items;
+        (all, paged)
+    };
+    assert_eq!(extract_labels(&all_items), expected);
+    assert_eq!(extract_labels(&paged_items), expected);
+}
+
+#[tokio::test]
+async fn queued_user_message_moves_after_failure_on_manual_start() {
+    let orch = make_orchestrator();
+    let (_, thread_id) = setup_project_and_thread(&orch, "mock", "m1").await;
+
+    let run_a = send_msg(&orch, &thread_id, "User A", true).await;
+    orch.ingest_provider_event(ProviderEvent::TurnStarted {
+        thread_id: thread_id.clone(),
+        run_id: run_a.clone(),
+        native_turn_id: Some("nt_a".to_owned()),
+        started_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+    let run_b = send_msg(&orch, &thread_id, "User B", true).await;
+    orch.ingest_provider_event(ProviderEvent::TurnFailed {
+        thread_id: thread_id.clone(),
+        run_id: run_a.clone(),
+        native_turn_id: Some("nt_a".to_owned()),
+        message: "boom".to_owned(),
+        code: None,
+        retryable: false,
+        failed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+
+    // Wait for Run B to be promoted or start manually if held.
+    let detail_after_fail = orch.get_thread_detail(&thread_id).unwrap().unwrap();
+    if detail_after_fail.thread.active_run_id.is_none() {
+        let start_receipt = orch
+            .dispatch(OrchestrationCommand::RunStartQueued {
+                command_id: CommandId::generate(),
+                thread_id: thread_id.clone(),
+                run_id: run_b.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(start_receipt.status, CommandReceiptStatus::Accepted);
+    }
+
+    let items = {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::list_turn_items(db.connection(), &thread_id).unwrap()
+    };
+    let pos_err = items
+        .iter()
+        .position(|i| matches!(i, TurnItem::Error { message, .. } if message == "boom"))
+        .expect("error item present");
+    let pos_user_b = items
+        .iter()
+        .position(|i| matches!(i, TurnItem::UserMessage { text, .. } if text == "User B"))
+        .expect("User B present");
+    assert!(
+        pos_user_b > pos_err,
+        "promoted User B must appear after Run A error item, got: {items:?}"
+    );
+}
+
+#[tokio::test]
+async fn promoted_queued_user_message_emits_upsert_after_truncated_snapshot() {
+    let orch = make_orchestrator();
+    let (_, thread_id) = setup_project_and_thread(&orch, "mock", "m1").await;
+
+    let run_a = send_msg(&orch, &thread_id, "User A", true).await;
+    orch.ingest_provider_event(ProviderEvent::TurnStarted {
+        thread_id: thread_id.clone(),
+        run_id: run_a.clone(),
+        native_turn_id: Some("nt_a".to_owned()),
+        started_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+
+    // Queue Run B before Run A emits more items than the initial history window.
+    let run_b = send_msg(&orch, &thread_id, "User B", true).await;
+
+    for i in 0..125 {
+        orch.ingest_provider_event(ProviderEvent::ToolCallStarted {
+            thread_id: thread_id.clone(),
+            run_id: run_a.clone(),
+            item_id: TurnItemId::generate(),
+            native_item_id: None,
+            tool_name: format!("tool_{i}"),
+            input: serde_json::json!({ "i": i }),
+            started_at: IsoDateTime::now(),
+        })
+        .await
+        .unwrap();
+    }
+    orch.ingest_provider_event(ProviderEvent::TextDelta {
+        thread_id: thread_id.clone(),
+        run_id: run_a.clone(),
+        item_id: TurnItemId::generate(),
+        delta: "Assistant A".to_owned(),
+    })
+    .await
+    .unwrap();
+
+    // Cold-open paginated snapshot before promotion omits queued User B.
+    let before_page = {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::list_turn_items_with_policy(
+            db.connection(),
+            &thread_id,
+            None,
+            INITIAL_THREAD_HISTORY_POLICY,
+        )
+        .unwrap()
+    };
+    assert!(before_page.has_earlier_items);
+    assert!(
+        !before_page
+            .items
+            .iter()
+            .any(|i| matches!(i, TurnItem::UserMessage { text, .. } if text == "User B")),
+        "pre-promotion paginated snapshot should omit User B"
+    );
+
+    let mut rx = orch.hub().subscribe_thread_raw(&thread_id);
+    orch.ingest_provider_event(ProviderEvent::TurnSettled {
+        thread_id: thread_id.clone(),
+        run_id: run_a.clone(),
+        native_turn_id: Some("nt_a".to_owned()),
+        summary: Some("Assistant A".to_owned()),
+        usage: None,
+        completed_at: IsoDateTime::now(),
+    })
+    .await
+    .unwrap();
+
+    let mut saw_thread_promoted_seq = None;
+    let mut saw_user_b_upsert_seq = None;
+    while let Ok(msg) = rx.try_recv() {
+        match msg {
+            ThreadStreamMessage::ThreadUpdated { seq, thread }
+                if thread.active_run_id.as_ref() == Some(&run_b) =>
+            {
+                saw_thread_promoted_seq = Some(seq);
+            }
+            ThreadStreamMessage::ItemUpserted {
+                seq,
+                item: TurnItem::UserMessage { text, run_id, .. },
+            } if text == "User B" && run_id.as_ref() == Some(&run_b) => {
+                saw_user_b_upsert_seq = Some(seq);
+            }
+            _ => {}
+        }
+    }
+    let promoted_seq = saw_thread_promoted_seq.expect("ThreadUpdated promoting run_b");
+    let upsert_seq =
+        saw_user_b_upsert_seq.expect("ItemUpserted emitted for promoted User B");
+    assert!(
+        upsert_seq > promoted_seq,
+        "promoted User B ItemUpserted ({upsert_seq}) should follow ThreadUpdated ({promoted_seq})"
+    );
+
+    let after_page = {
+        let db = orch.db().lock().unwrap();
+        ProjectionStore::list_turn_items_with_policy(
+            db.connection(),
+            &thread_id,
+            None,
+            INITIAL_THREAD_HISTORY_POLICY,
+        )
+        .unwrap()
+    };
+    let last_two: Vec<&str> = after_page
+        .items
+        .iter()
+        .rev()
+        .take(2)
+        .map(|item| match item {
+            TurnItem::UserMessage { text, .. } => text.as_str(),
+            TurnItem::AssistantMessage { text, .. } => text.as_str(),
+            other => panic!("unexpected trailing item: {other:?}"),
+        })
+        .collect();
+    assert_eq!(last_two, vec!["User B", "Assistant A"]);
 }

@@ -118,6 +118,46 @@ function upsertById<T>(list: readonly T[], value: T, idOf: (entry: T) => string)
   return next;
 }
 
+/** Moves an unstarted run's user message to the end of the timeline when promoted to active. */
+function moveRunUserMessageToEnd(items: TurnItem[], runId: RunId): TurnItem[] {
+  let index = -1;
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const entry = items[i]!;
+    if (entry.runId === runId) {
+      if (entry.type !== "user_message") return items;
+      index = i;
+      break;
+    }
+  }
+  if (index === -1 || index === items.length - 1) return items;
+  const next = items.slice();
+  const [moved] = next.splice(index, 1);
+  next.push(moved!);
+  return next;
+}
+
+function isUnstartedQueuedRun(detail: ThreadDetail, runId: RunId): boolean {
+  const activeRun = detail.runs.find((run) => run.id === runId);
+  return (
+    activeRun === undefined ||
+    (activeRun.status === "queued" && activeRun.startedAt === null)
+  );
+}
+
+function reorderItemsOnThreadPromotion(
+  detail: ThreadDetail,
+  nextThread: ThreadShell,
+): TurnItem[] {
+  if (
+    nextThread.activeRunId !== null &&
+    nextThread.activeRunId !== detail.thread.activeRunId &&
+    isUnstartedQueuedRun(detail, nextThread.activeRunId)
+  ) {
+    return moveRunUserMessageToEnd(detail.items, nextThread.activeRunId);
+  }
+  return detail.items;
+}
+
 function inferThreadId(msg: ThreadStreamMessage): ThreadId | null {
   switch (msg.type) {
     case "snapshot":
@@ -627,7 +667,8 @@ export class EnvironmentStore {
     const detail = this.threadDetails.get(thread.id);
     if (detail === undefined || detail.thread === thread) return;
     if (!shouldApplyReconciledThread(detail.thread, thread)) return;
-    this.threadDetails.set(thread.id, { ...detail, thread });
+    const items = reorderItemsOnThreadPromotion(detail, thread);
+    this.threadDetails.set(thread.id, { ...detail, thread, items });
     this.detailsRevision.update((revision) => revision + 1);
   }
 
@@ -789,21 +830,44 @@ export class EnvironmentStore {
       case "snapshot":
         return { ...msg.detail, seq: msg.seq };
 
-      case "threadUpdated":
+      case "threadUpdated": {
+        const applied = shouldApplyReconciledThread(detail.thread, msg.thread);
+        const nextThread = applied ? msg.thread : detail.thread;
+        const nextItems = applied
+          ? reorderItemsOnThreadPromotion(detail, nextThread)
+          : detail.items;
         return {
           ...detail,
-          thread: shouldApplyReconciledThread(detail.thread, msg.thread)
-            ? msg.thread
-            : detail.thread,
+          thread: nextThread,
+          items: nextItems,
           seq: msg.seq,
         };
+      }
 
-      case "runUpdated":
+      case "runUpdated": {
+        const prevRun = detail.runs.find((run) => run.id === msg.run.id);
+        const runs = upsertById(detail.runs, msg.run, (run) => run.id);
+        const startedFromQueue =
+          prevRun?.status === "queued" &&
+          prevRun.startedAt === null &&
+          msg.run.status === "running";
+        const promotedInQueue =
+          prevRun?.status === "queued" &&
+          prevRun.startedAt === null &&
+          prevRun.queueOrder != null &&
+          msg.run.status === "queued" &&
+          msg.run.queueOrder == null;
+        const items =
+          startedFromQueue || promotedInQueue
+            ? moveRunUserMessageToEnd(detail.items, msg.run.id)
+            : detail.items;
         return {
           ...detail,
-          runs: upsertById(detail.runs, msg.run, (run) => run.id),
+          runs,
+          items,
           seq: msg.seq,
         };
+      }
 
       case "itemUpserted": {
         const { item } = msg;
@@ -812,7 +876,15 @@ export class EnvironmentStore {
           item.type === "user_message" && item.createdBy === "agent" &&
           item.creationSource === "mcp" && item.threadId === detail.thread.id &&
           item.id === `${detail.thread.id}:continue` && item.runId !== null;
-        const items = this.upsertTurnItemReconcilingOptimistic(detail.thread.id, detail.items, item);
+        let items = this.upsertTurnItemReconcilingOptimistic(detail.thread.id, detail.items, item);
+        if (
+          item.type === "user_message" &&
+          item.runId !== null &&
+          item.runId === detail.thread.activeRunId &&
+          isUnstartedQueuedRun(detail, item.runId)
+        ) {
+          items = moveRunUserMessageToEnd(items, item.runId);
+        }
         return {
           ...detail,
           ...(startsImport ? { importSource: { ...source, continuationRunId: item.runId } } : {}),

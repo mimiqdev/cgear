@@ -2112,6 +2112,54 @@ impl ProjectionStore {
         Ok(())
     }
 
+    /// Moves an unstarted run's user message to the end of its thread's timeline
+    /// (`MAX(ordinal) + 1`) when the queued run is promoted to active.
+    /// Returns the moved item so callers can broadcast `TurnItemUpserted` to live
+    /// clients whose paginated snapshot may not include it.
+    pub fn move_run_user_message_to_end(
+        tx: &Transaction<'_>,
+        thread_id: &ThreadId,
+        run_id: &RunId,
+    ) -> Result<Option<TurnItem>> {
+        let row: Option<(String, i64, String)> = query_row_cached(
+            tx,
+            "SELECT id, ordinal, payload_json FROM turn_items
+             WHERE thread_id = ?1 AND run_id = ?2 AND item_type = 'user_message'
+             ORDER BY ordinal DESC LIMIT 1",
+            params![thread_id.as_str(), run_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+        let Some((item_id, current_ordinal, payload_json)) = row else {
+            return Ok(None);
+        };
+        let has_later_same_run_item: bool = query_row_cached(
+            tx,
+            "SELECT EXISTS(SELECT 1 FROM turn_items WHERE thread_id = ?1 AND run_id = ?2 AND ordinal > ?3)",
+            params![thread_id.as_str(), run_id.as_str(), current_ordinal],
+            |row| row.get(0),
+        )?;
+        if has_later_same_run_item {
+            return Ok(None);
+        }
+        let max_ordinal: i64 = query_row_cached(
+            tx,
+            "SELECT COALESCE(MAX(ordinal), 0) FROM turn_items WHERE thread_id = ?1",
+            [thread_id.as_str()],
+            |row| row.get(0),
+        )?;
+        if current_ordinal >= max_ordinal {
+            return Ok(None);
+        }
+        execute_cached(
+            tx,
+            "UPDATE turn_items SET ordinal = ?1 WHERE id = ?2",
+            params![max_ordinal + 1, item_id],
+        )?;
+        let item: TurnItem = serde_json::from_str(&payload_json)?;
+        Ok(Some(item))
+    }
+
     pub fn count_turn_items(conn: &Connection, thread_id: &ThreadId) -> Result<u32> {
         let count: i64 = query_row_cached(
             conn,
@@ -2850,38 +2898,77 @@ impl ProjectionStore {
         })
     }
 
-    pub fn apply_event(tx: &Transaction<'_>, event: &OrchestrationEvent) -> Result<()> {
+    pub fn apply_event(
+        tx: &Transaction<'_>,
+        event: &OrchestrationEvent,
+    ) -> Result<Option<TurnItem>> {
         match event {
-            OrchestrationEvent::ProjectUpserted { project } => Self::upsert_project(tx, project),
-            OrchestrationEvent::ProjectDeleted { project_id } => {
-                Self::delete_project(tx, project_id)
+            OrchestrationEvent::ProjectUpserted { project } => {
+                Self::upsert_project(tx, project)?;
             }
-            OrchestrationEvent::ThreadCreated { thread }
-            | OrchestrationEvent::ThreadUpdated { thread } => Self::upsert_thread(tx, thread),
-            OrchestrationEvent::ThreadDeleted { thread_id } => Self::delete_thread(tx, thread_id),
-            OrchestrationEvent::RunUpdated { run } => Self::upsert_run(tx, run),
-            OrchestrationEvent::TurnItemUpserted { item } => Self::upsert_turn_item(tx, item),
+            OrchestrationEvent::ProjectDeleted { project_id } => {
+                Self::delete_project(tx, project_id)?;
+            }
+            OrchestrationEvent::ThreadCreated { thread } => {
+                Self::upsert_thread(tx, thread)?;
+            }
+            OrchestrationEvent::ThreadUpdated { thread } => {
+                let prev_active_run_id: Option<String> = query_row_cached(
+                    tx,
+                    "SELECT active_run_id FROM threads WHERE id = ?1",
+                    [thread.id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+                Self::upsert_thread(tx, thread)?;
+                if let Some(ref active_run_id) = thread.active_run_id
+                    && prev_active_run_id.as_deref() != Some(active_run_id.as_str())
+                {
+                    let is_unstarted_queued = query_row_cached(
+                        tx,
+                        "SELECT status = 'queued' AND started_at IS NULL FROM runs WHERE id = ?1 AND thread_id = ?2",
+                        params![active_run_id.as_str(), thread.id.as_str()],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+                    if is_unstarted_queued {
+                        return Self::move_run_user_message_to_end(tx, &thread.id, active_run_id);
+                    }
+                }
+            }
+            OrchestrationEvent::ThreadDeleted { thread_id } => {
+                Self::delete_thread(tx, thread_id)?;
+            }
+            OrchestrationEvent::RunUpdated { run } => {
+                Self::upsert_run(tx, run)?;
+            }
+            OrchestrationEvent::TurnItemUpserted { item } => {
+                Self::upsert_turn_item(tx, item)?;
+            }
             OrchestrationEvent::RuntimeRequestUpdated { request } => {
-                Self::upsert_runtime_request(tx, request)
+                Self::upsert_runtime_request(tx, request)?;
             }
             OrchestrationEvent::DelegatedTaskUpdated { task } => {
-                Self::upsert_delegated_task(tx, task)
+                Self::upsert_delegated_task(tx, task)?;
             }
             OrchestrationEvent::TopicCreated { topic } => {
                 Self::upsert_topic(tx, topic)?;
                 for binding in &topic.projects {
                     Self::upsert_topic_project(tx, binding)?;
                 }
-                Ok(())
             }
-            OrchestrationEvent::TopicUpdated { topic } => Self::upsert_topic(tx, topic),
+            OrchestrationEvent::TopicUpdated { topic } => {
+                Self::upsert_topic(tx, topic)?;
+            }
             OrchestrationEvent::TopicProjectLinked { topic, binding } => {
                 Self::upsert_topic(tx, topic)?;
-                Self::upsert_topic_project(tx, binding)
+                Self::upsert_topic_project(tx, binding)?;
             }
             OrchestrationEvent::TopicProjectUnlinked { topic, project_id } => {
                 Self::delete_topic_project(tx, &topic.id, project_id)?;
-                Self::upsert_topic(tx, topic)
+                Self::upsert_topic(tx, topic)?;
             }
             OrchestrationEvent::TopicMemoryChanged {
                 topic_id,
@@ -2891,15 +2978,16 @@ impl ProjectionStore {
             } => {
                 Self::bump_topic_revision(tx, topic_id, *topic_revision, &entry.updated_at)?;
                 Self::upsert_topic_memory_entry(tx, entry)?;
-                Self::insert_topic_memory_history(tx, history)
+                Self::insert_topic_memory_history(tx, history)?;
             }
             OrchestrationEvent::TopicThreadAttachmentChanged { thread, .. } => {
-                Self::upsert_thread(tx, thread)
+                Self::upsert_thread(tx, thread)?;
             }
             OrchestrationEvent::DelegationContextUpdated { context } => {
-                Self::upsert_delegation_context(tx, context)
+                Self::upsert_delegation_context(tx, context)?;
             }
         }
+        Ok(None)
     }
 
     pub fn upsert_delegation_context(
