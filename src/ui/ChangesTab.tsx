@@ -1,15 +1,10 @@
-import type { Accessor, InputRef, JSX, ListRef, PressEvent } from "nsh";
-import { batch, cleanup, Clipboard, computed, effect, keymap, lifecycle, List, Scroll, signal, Text, untracked, View } from "nsh";
+import type { Accessor, JSX, ListRef } from "nsh";
+import { batch, cleanup, Clipboard, computed, effect, lifecycle, List, Scroll, signal, Text, untracked, View } from "nsh";
 import {
   Button as BaseButton,
-  DiffView,
   type DiffAnnotation,
   type DiffLayout,
-  type DiffLine,
-  type DiffLineRange,
-  type DiffSide,
   type DiffViewRef,
-  Input as BaseInput,
   ResizablePanel,
   ResizablePanelGroup,
   Tree,
@@ -39,7 +34,6 @@ import {
   EmptyMedia,
   EmptyTitle,
   Input,
-  Separator,
   Spinner,
   Switch,
   Tabs,
@@ -50,23 +44,18 @@ import {
 
 import type {
   CheckpointRecord,
-  GitActionErrorKind,
   GitBranchesSnapshot,
-  GitChangeStatus,
   GitCommitSummary,
   GitDiffScope,
   GitFilePatch,
   ReviewDiffFileContentsInput,
   GitStackedAction,
-  GitStackedActionResult,
-  GitStackedActionRequest,
   GitStatusSnapshot,
-  ThreadShell,
   ThreadTurnDiff,
   VcsDiffSnapshot,
   VcsStatusSnapshot,
 } from "../contracts";
-import { RpcHttpError, type ClientRegistry } from "../runtime";
+import type { ClientRegistry } from "../runtime";
 import { expandReviewPatch } from "./reviewContents";
 import { completeReviewMetadata, readReviewWindow, ReviewPatchCache, type ReviewFileWindow } from "./reviewFileWindow";
 import { resolveChevronRotateDeg } from "./iconMotion";
@@ -83,13 +72,28 @@ import {
   type ChangesRefreshMode,
 } from "./changesRefresh";
 import {
-  orderedSelectedCommitPaths,
-  pruneCommitFileSelection,
-  retryStackedActionRequest,
-  selectableCommitFiles,
-  setAllCommitFileSelection,
-  toggleCommitFileSelection,
-} from "./commitFileSelection";
+  ChangesDiffListRow,
+  vcsStatusClassList,
+  vcsStatusLetter,
+} from "./changesDiffList";
+import {
+  checkpointRollbackBlockReason,
+  classifyGitErrorMessage,
+  createChangesGitActions,
+  sanitizeGitMessage,
+  STACKED_ACTION_ITEMS,
+  stackedActionLabel,
+  stackedStepLabel,
+} from "./changesGitActions";
+import {
+  createChangesReviewController,
+  DRAFT_ANNOTATION_ID,
+} from "./changesReviewController";
+import {
+  ChangesReviewPanel,
+  ReviewAnnotationCard,
+  ReviewComposer,
+} from "./changesReviewPanel";
 import {
   ALL_REPOSITORIES_KEY,
   checkpointRepositoryDiffView,
@@ -109,63 +113,17 @@ import {
   type VcsEntryRow,
 } from "./logic";
 import {
-  createReviewAnnotation,
   parseReviewPatchSections,
   reviewWorkspacePaths,
-  resolveReviewAnnotations,
-  reviewLocationLabel,
-  reviewSourceJumpForResolved,
-  reviewSourceJumpForTarget,
-  reviewSourceJumpReasonMessage,
-  reviewSourceSnapshotsFromResolved,
-  reviewSourceSnapshotsFromTarget,
-  selectReviewLineRange,
-  verifyReviewSourceContent,
-  type ResolvedReviewAnnotation,
-  type ReviewAnnotation,
   type ReviewAnnotationContext,
-  type ReviewDiffLine,
-  type ReviewSourceJump,
-  type ReviewSourceSnapshot,
 } from "./reviewDiff";
 import {
-  addLocalDiffComment,
-  clearLocalDiffComments,
-  clearStoredLocalDiffComments,
-  countLocalDiffCommentsByFile,
-  extractDiffLineSnippet,
-  firstPatchLineRange,
-  formatLocalDiffReviewPrompt,
-  loadLocalDiffComments,
-  localDiffCommentRangeLabel,
-  parseLineRangeInput,
-  removeLocalDiffComment,
-  saveLocalDiffComments,
-  sendReviewButtonLabel,
-  updateLocalDiffComment,
-  type LocalDiffComment,
-  type LocalDiffCommentSide,
-} from "./localDiffComments";
-import {
-  hydrateReviewSession,
-  listReviewSessionAnnotations,
-  loadReviewSessionDraft,
-  removeReviewSessionAnnotations,
-  removeReviewSessionDraft,
-  reviewDiffSourceKey,
-  reviewWriteStatus,
-  saveReviewSessionAnnotation,
-  saveReviewSessionDraft,
-  subscribeReviewSessionAnnotations,
-  type ReviewSessionDraft,
-} from "./reviewSession";
-import {
   buildChangesDiffModel,
-  fileDisplayPath,
   toNshTreeItems,
   type ChangesDiffFileEntry,
   type RawPatchSectionInput,
 } from "./changesDiffModel";
+import { reviewDiffSourceKey } from "./reviewSession";
 import {
   buildPrDiffTree,
   formatDiffFileStatus,
@@ -191,7 +149,6 @@ export interface ChangesTabProps {
   onOpenTopicOverview?: () => void;
 }
 
-const DRAFT_ANNOTATION_ID = "__cgear_review_draft__";
 const TRAILING_TRUNCATED_MARKER_RE = /(?:\r?\n){1,2}\[truncated\]\s*$/;
 
 const WORKING_TREE_COMPARE_VALUE = "__working__";
@@ -215,12 +172,6 @@ const DIFF_SCOPE_ITEMS: ReadonlyArray<{ value: GitDiffScope; title: string }> = 
   { value: "checkpoint", title: "Checkpoints" },
 ];
 
-const STACKED_ACTION_ITEMS: ReadonlyArray<{ value: GitStackedAction; title: string }> = [
-  { value: "commit", title: "Commit" },
-  { value: "commit_push", title: "Commit & Push" },
-  { value: "commit_push_pr", title: "Commit, Push & PR" },
-];
-
 function diffScopeLabel(scope: GitDiffScope): string {
   switch (scope) {
     case "working":
@@ -235,45 +186,6 @@ function diffScopeLabel(scope: GitDiffScope): string {
       return "Commits";
     case "checkpoint":
       return "Checkpoints";
-  }
-}
-
-function stackedActionLabel(action: GitStackedAction, busy: boolean): string {
-  if (busy) {
-    switch (action) {
-      case "commit":
-        return "Committing…";
-      case "commit_push":
-        return "Pushing…";
-      case "commit_push_pr":
-        return "Creating PR…";
-    }
-  }
-  switch (action) {
-    case "commit":
-      return "Commit";
-    case "commit_push":
-      return "Commit & Push";
-    case "commit_push_pr":
-      return "Commit, Push & PR";
-  }
-}
-
-function stackedStepLabel(step: string): string {
-  switch (step) {
-    case "branch":
-      return "Branch";
-    case "stage":
-      return "Stage";
-    case "commit":
-      return "Commit";
-    case "push":
-      return "Push";
-    case "pr":
-    case "pull_request":
-      return "PR";
-    default:
-      return step;
   }
 }
 
@@ -292,831 +204,8 @@ function isStatusNotRepo(snapshot: GitStatusSnapshot | null): boolean {
   return raw.isRepo === false || raw.errorKind === "not_a_git_repo";
 }
 
-function sanitizeGitMessage(raw: string | null | undefined): string {
-  if (raw === null || raw === undefined) return "";
-  const lines = raw
-    .replace(/\r\n/g, "\n")
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line !== "" && !line.startsWith("at "));
-  const first = lines[0] ?? "";
-  return first.length > 200 ? `${first.slice(0, 197)}…` : first;
-}
-
-function classifyGitErrorMessage(
-  errorKind: GitActionErrorKind | undefined,
-  rawMessage?: string | null,
-): string {
-  const detail = sanitizeGitMessage(rawMessage);
-  switch (errorKind) {
-    case "hook_failed":
-      return detail !== ""
-        ? `Git hook failed: ${detail}`
-        : "Git hook failed. Check your hook output and fix the reported issue.";
-    case "remote_rejected":
-      return detail !== ""
-        ? `Remote rejected: ${detail}`
-        : "Remote rejected the update. Pull latest changes or verify branch permissions.";
-    case "no_upstream":
-      return "No upstream branch is configured for this branch.";
-    case "nothing_to_commit":
-      return "Nothing to commit. Stage changes or enable Stage all.";
-    case "not_a_git_repo":
-      return "This workspace is not a Git repository.";
-    case "other":
-    case undefined:
-      return detail !== "" ? detail : "Git command failed.";
-  }
-}
-
-function vcsStatusLetter(status: GitChangeStatus): string {
-  switch (status) {
-    case "added":
-      return "A";
-    case "modified":
-      return "M";
-    case "deleted":
-      return "D";
-    case "renamed":
-      return "R";
-    case "untracked":
-      return "?";
-    case "conflicted":
-      return "!";
-  }
-}
-
-function vcsStatusClassList(status: GitChangeStatus): Record<string, boolean> {
-  return {
-    "text-emerald-600 dark:text-emerald-400": status === "added" || status === "untracked",
-    "text-red-600 dark:text-red-400": status === "deleted" || status === "conflicted",
-    "text-sky-600 dark:text-sky-400": status === "modified",
-    "text-amber-600 dark:text-amber-400": status === "renamed",
-  };
-}
-
 function stripTruncatedMarker(patch: string): string {
   return patch.replace(TRAILING_TRUNCATED_MARKER_RE, "");
-}
-
-interface DiffViewIndex {
-  readonly oldByDiffLine: ReadonlyMap<number, ReviewDiffLine>;
-  readonly newByDiffLine: ReadonlyMap<number, ReviewDiffLine>;
-  readonly keyToDiffCoord: ReadonlyMap<string, { readonly side: DiffSide; readonly line: number }>;
-}
-
-function buildDiffViewIndex(lines: readonly ReviewDiffLine[]): DiffViewIndex {
-  const oldByDiffLine = new Map<number, ReviewDiffLine>();
-  const newByDiffLine = new Map<number, ReviewDiffLine>();
-  const keyToDiffCoord = new Map<string, { readonly side: DiffSide; readonly line: number }>();
-  let oldIdx = 0;
-  let newIdx = 0;
-  for (const line of lines) {
-    if (line.kind === "del" && line.oldLineNumber !== null) {
-      oldByDiffLine.set(oldIdx, line);
-      if (line.annotationKey !== null) {
-        keyToDiffCoord.set(line.annotationKey, { side: "old", line: oldIdx });
-      }
-      oldIdx += 1;
-    } else if (line.kind === "add" && line.newLineNumber !== null) {
-      newByDiffLine.set(newIdx, line);
-      if (line.annotationKey !== null) {
-        keyToDiffCoord.set(line.annotationKey, { side: "new", line: newIdx });
-      }
-      newIdx += 1;
-    } else if (
-      line.kind === "context" &&
-      line.oldLineNumber !== null &&
-      line.newLineNumber !== null
-    ) {
-      oldByDiffLine.set(oldIdx, line);
-      newByDiffLine.set(newIdx, line);
-      if (line.annotationKey !== null) {
-        keyToDiffCoord.set(line.annotationKey, { side: "new", line: newIdx });
-      }
-      oldIdx += 1;
-      newIdx += 1;
-    }
-  }
-  return { oldByDiffLine, newByDiffLine, keyToDiffCoord };
-}
-
-interface ScopedDiffLineRange {
-  readonly filePath: string;
-  readonly range: DiffLineRange;
-}
-
-interface ChangesFileDiffBodyProps {
-  filePath: string;
-  patch: string;
-  section: RawPatchSectionInput | null;
-  layout: Accessor<DiffLayout>;
-  ignoreWhitespace: Accessor<boolean>;
-  softWrap: Accessor<boolean>;
-  resolvedAnnotations: Accessor<readonly ResolvedReviewAnnotation[]>;
-  commentTarget: Accessor<ReviewCommentTarget | null>;
-  activeContextKey: Accessor<string | null>;
-  renderAnnotation: (value: DiffAnnotation) => JSX.Element;
-  onRegisterRef: (filePath: string, ref: DiffViewRef) => void;
-  onUnregisterRef: (filePath: string) => void;
-  onOpenComposerFromRange: (index: DiffViewIndex, range: DiffLineRange) => void;
-  onOpenComposerFromDiffLine: (filePath: string, index: DiffViewIndex, diffLine: DiffLine) => void;
-  onLineSelectionChange: (filePath: string, range: DiffLineRange | null) => void;
-}
-
-function ChangesFileDiffBody(props: ChangesFileDiffBodyProps) {
-  const fileIndex = computed(() => {
-    const section = props.section ?? { patch: props.patch, fallbackPath: props.filePath };
-    return buildDiffViewIndex(parseReviewPatchSections([section]));
-  });
-  const annotations = computed<DiffAnnotation[]>(() => {
-    const index = fileIndex();
-    const list: DiffAnnotation[] = [];
-    for (const entry of props.resolvedAnnotations()) {
-      if (entry.status === "unresolved" || entry.annotation.filePath !== props.filePath) continue;
-      const key = entry.line?.annotationKey ?? entry.anchorKey;
-      if (!key) continue;
-      const coord = index.keyToDiffCoord.get(key);
-      if (!coord) continue;
-      list.push({
-        id: entry.annotation.id,
-        side: coord.side,
-        line: coord.line,
-      });
-    }
-    const target = props.commentTarget();
-    const contextKey = props.activeContextKey();
-    if (
-      target !== null &&
-      contextKey !== null &&
-      target.contextKey === contextKey &&
-      target.line.filePath === props.filePath &&
-      target.line.annotationKey !== null
-    ) {
-      const coord = index.keyToDiffCoord.get(target.line.annotationKey);
-      if (coord) {
-        list.push({
-          id: DRAFT_ANNOTATION_ID,
-          side: coord.side,
-          line: coord.line,
-        });
-      }
-    }
-    return list;
-  });
-
-  cleanup(() => props.onUnregisterRef(props.filePath));
-
-  return (
-    <DiffView
-      ref={(ref) => props.onRegisterRef(props.filePath, ref)}
-      patch={props.patch}
-      layout={props.layout()}
-      ignoreWhitespace={props.ignoreWhitespace()}
-      inline="wordAlt"
-      indicators="classic"
-      softWrap={props.softWrap()}
-      selectLineOnPress
-      fontSize={11}
-      lineHeight={20}
-      annotations={annotations()}
-      renderAnnotation={props.renderAnnotation}
-      renderAddAnnotation={(range) => (
-        <BaseButton
-          onPress={() => props.onOpenComposerFromRange(fileIndex(), range)}
-          accessibilityLabel="Add review comment"
-          class="size-4 items-center justify-center rounded bg-primary shadow-xs active:opacity-80"
-        >
-          <Text class="text-[11px] font-semibold leading-none text-primary-foreground">
-            +
-          </Text>
-        </BaseButton>
-      )}
-      onLineNumberPress={({ line }) => props.onOpenComposerFromDiffLine(props.filePath, fileIndex(), line)}
-      onLineSelectionChange={({ range }) => props.onLineSelectionChange(props.filePath, range)}
-      class="w-full max-h-[600px] border-t border-border/40"
-    />
-  );
-}
-
-interface ChangesDiffListRowProps {
-  entry: Accessor<ChangesDiffFileEntry>;
-  reviewSection: Accessor<RawPatchSectionInput | null>;
-  isExpanded: Accessor<boolean>;
-  diffScope: Accessor<GitDiffScope>;
-  matchingRows: Accessor<readonly VcsEntryRow[]>;
-  commentCount: Accessor<number>;
-  confirmDiscardKey: Accessor<string | null>;
-  discardingKey: Accessor<string | null>;
-  stagingKey: Accessor<string | null>;
-  hasOnOpenFile: Accessor<boolean>;
-  diffViewLayout: Accessor<DiffLayout>;
-  ignoreWhitespace: Accessor<boolean>;
-  softWrap: Accessor<boolean>;
-  resolvedAnnotations: Accessor<readonly ResolvedReviewAnnotation[]>;
-  commentTarget: Accessor<ReviewCommentTarget | null>;
-  activeContextKey: Accessor<string | null>;
-  renderAnnotation: (value: DiffAnnotation) => JSX.Element;
-  onToggleFile: (filePath: string) => void;
-  onCommentFile: (filePath: string) => void;
-  onCopyPath: (filePath: string) => void;
-  onOpenFile: (filePath: string) => void;
-  onOpenCommentsDrawer: (filePath: string) => void;
-  onToggleStage: (row: VcsEntryRow) => void;
-  onRequestDiscard: (row: VcsEntryRow) => void;
-  onConfirmDiscard: (row: VcsEntryRow) => void;
-  onCancelDiscard: () => void;
-  onRegisterDiffView: (filePath: string, ref: DiffViewRef) => void;
-  onUnregisterDiffView: (filePath: string) => void;
-  onOpenComposerFromRange: (index: DiffViewIndex, range: DiffLineRange) => void;
-  onOpenComposerFromDiffLine: (filePath: string, index: DiffViewIndex, diffLine: DiffLine) => void;
-  onLineSelectionChange: (filePath: string, range: DiffLineRange | null) => void;
-}
-
-function ChangesDiffListRow(props: ChangesDiffListRowProps) {
-  const hovered = signal(false);
-  effect(() => {
-    props.entry().path;
-    hovered.set(false);
-  });
-
-  const meta = computed(() => props.entry());
-  const statusMeta = computed(() => formatDiffFileStatus(meta().status));
-  const additions = computed(() => meta().additions);
-  const deletions = computed(() => meta().deletions);
-  const displayPath = computed(() => fileDisplayPath(meta().path, meta().previousPath));
-  const isBinary = computed(() => meta().binary === true);
-  const filePatch = computed(() => props.reviewSection()?.patch ?? meta().patch ?? "");
-  const hasTextDiff = computed(() => !isBinary() && filePatch().trim() !== "");
-  const primaryRow = computed(() => {
-    const rows = props.matchingRows();
-    if (rows.length === 0) return null;
-    return props.diffScope() === "staged"
-      ? (rows.find((r) => r.staged) ?? rows[0] ?? null)
-      : (rows.find((r) => !r.staged) ?? rows[0] ?? null);
-  });
-  const hasStaged = computed(() => props.matchingRows().some((r) => r.staged));
-  const rowConfirmingDiscard = computed(() => {
-    const row = primaryRow();
-    return row !== null && props.confirmDiscardKey() === row.key;
-  });
-  const rowOtherActionBusy = computed(() => {
-    const row = primaryRow();
-    if (row === null) return false;
-    return (
-      props.discardingKey() !== null ||
-      (props.stagingKey() !== null && props.stagingKey() !== row.key)
-    );
-  });
-  const showActions = computed(
-    () => hovered() || props.isExpanded() || rowConfirmingDiscard(),
-  );
-
-  return (
-    <View class="w-full flex-col border-b border-border/50">
-      <View
-        class="h-8 w-full flex-row items-center gap-2 bg-muted/35 px-2.5"
-        onMouseEnter={() => hovered.set(true)}
-        onMouseLeave={() => hovered.set(false)}
-        onFocusIn={() => hovered.set(true)}
-        onFocusOut={() => hovered.set(false)}
-      >
-        <BaseButton
-          testID={`vcs-diff-file-toggle-${meta().path}`}
-          accessibilityLabel={`${props.isExpanded() ? "Collapse" : "Expand"} diff for ${meta().path}`}
-          onPress={() => props.onToggleFile(meta().path)}
-          class="min-w-0 flex-1 flex-row items-center gap-2 py-1 transition hover:opacity-80"
-        >
-          <UiIcon
-            name={props.isExpanded() ? "chevronDown" : "chevronRight"}
-            class="size-3.5 shrink-0 tint-muted-foreground"
-          />
-          <UiBadge label={statusMeta().badge} tone={statusMeta().tone} mono />
-          <Text
-            testID={`vcs-diff-file-${meta().path}`}
-            class="min-w-0 flex-1 truncate font-mono text-xs text-foreground select-text"
-          >
-            {displayPath()}
-          </Text>
-        </BaseButton>
-
-        <If when={hasStaged() && props.diffScope() === "working"}>
-          <Badge
-            variant="outline"
-            label="Staged"
-            class="h-4 shrink-0 border-emerald-500/30 bg-emerald-500/10 px-1.5 text-[10px] font-normal text-emerald-700 dark:text-emerald-300"
-          />
-        </If>
-
-        <If when={isBinary()}>
-          <Badge
-            variant="outline"
-            label="Binary"
-            class="h-4 shrink-0 px-1.5 text-[10px] font-normal text-muted-foreground"
-          />
-        </If>
-
-        <If when={props.commentCount() > 0}>
-          <BaseButton
-            testID={`vcs-diff-file-comments-badge-${meta().path}`}
-            accessibilityLabel={`${props.commentCount()} review comments on ${meta().path}`}
-            onPress={() => props.onOpenCommentsDrawer(meta().path)}
-            class="shrink-0 rounded active:opacity-80"
-          >
-            <Badge
-              variant="secondary"
-              label={`${props.commentCount()} ${props.commentCount() === 1 ? "comment" : "comments"}`}
-              class="h-4 border border-primary/30 bg-primary/10 px-1.5 font-mono text-[10px] font-medium text-primary"
-            />
-          </BaseButton>
-        </If>
-
-        <If when={showActions()}>
-          <View class="shrink-0 flex-row items-center gap-0.5">
-            <UiTooltip
-              text="Add review comment"
-              side="bottom"
-              trigger={
-                <UiIconButton
-                  icon="messageSquare"
-                  size="xs"
-                  accessibilityLabel={`Add review comment on ${meta().path}`}
-                  onPress={() => props.onCommentFile(meta().path)}
-                  testID={`vcs-diff-comment-file-${meta().path}`}
-                />
-              }
-            />
-
-            <UiTooltip
-              text="Copy file path"
-              side="bottom"
-              trigger={
-                <UiIconButton
-                  icon="copy"
-                  size="xs"
-                  accessibilityLabel={`Copy path ${meta().path}`}
-                  onPress={() => props.onCopyPath(meta().path)}
-                  testID={`vcs-diff-copy-path-${meta().path}`}
-                />
-              }
-            />
-
-            <If when={props.hasOnOpenFile()}>
-              <UiTooltip
-                text="Open in Files"
-                side="bottom"
-                trigger={
-                  <UiIconButton
-                    icon="fileCode"
-                    size="xs"
-                    accessibilityLabel={`Open ${meta().path} in Files`}
-                    onPress={() => props.onOpenFile(meta().path)}
-                    testID={`vcs-diff-open-file-${meta().path}`}
-                  />
-                }
-              />
-            </If>
-
-            <If when={primaryRow() !== null && !rowConfirmingDiscard()}>
-              <UiTooltip
-                text={primaryRow()!.staged ? "Unstage file" : "Stage file"}
-                side="bottom"
-                trigger={
-                  <UiIconButton
-                    icon={primaryRow()!.staged ? "check" : "plus"}
-                    size="xs"
-                    active={primaryRow()!.staged}
-                    accessibilityLabel={`${primaryRow()!.staged ? "Unstage" : "Stage"} ${primaryRow()!.path}`}
-                    disabled={rowOtherActionBusy()}
-                    onPress={() => props.onToggleStage(primaryRow()!)}
-                    testID={`vcs-${primaryRow()!.staged ? "unstage" : "stage"}-${primaryRow()!.path}`}
-                  />
-                }
-              />
-              <UiTooltip
-                text="Discard changes"
-                side="bottom"
-                trigger={
-                  <UiIconButton
-                    icon="rotateCcw"
-                    size="xs"
-                    tone="danger"
-                    accessibilityLabel={`Discard changes to ${primaryRow()!.path}`}
-                    disabled={rowOtherActionBusy()}
-                    onPress={() => props.onRequestDiscard(primaryRow()!)}
-                    testID={`vcs-discard-${primaryRow()!.path}`}
-                  />
-                }
-              />
-            </If>
-
-            <If when={primaryRow() !== null && rowConfirmingDiscard()}>
-              <Text class="shrink-0 text-[11px] text-red-600 dark:text-red-400">Discard?</Text>
-              <UiIconButton
-                icon="check"
-                size="xs"
-                tone="danger"
-                accessibilityLabel={`Confirm discard changes to ${primaryRow()!.path}`}
-                disabled={props.discardingKey() !== null}
-                onPress={() => props.onConfirmDiscard(primaryRow()!)}
-                testID={`vcs-discard-${primaryRow()!.path}`}
-              />
-              <UiIconButton
-                icon="x"
-                size="xs"
-                accessibilityLabel={`Cancel discard for ${primaryRow()!.path}`}
-                disabled={props.discardingKey() === primaryRow()!.key}
-                onPress={props.onCancelDiscard}
-                testID={`vcs-cancel-discard-${primaryRow()!.path}`}
-              />
-            </If>
-          </View>
-        </If>
-
-        <View class="shrink-0 flex-row items-center gap-1.5 pl-0.5">
-          <If when={additions() > 0 || (deletions() === 0 && !isBinary())}>
-            <Text class="font-mono text-[11px] tabular-nums text-emerald-600 dark:text-emerald-400">
-              {`+${additions()}`}
-            </Text>
-          </If>
-          <If when={deletions() > 0}>
-            <Text class="font-mono text-[11px] tabular-nums text-rose-600 dark:text-rose-400">
-              {`-${deletions()}`}
-            </Text>
-          </If>
-        </View>
-      </View>
-
-      <If when={props.isExpanded()}>
-        <Each of={[meta().path]} key={(path) => path}>
-          {(path) => (
-            <If
-              when={hasTextDiff()}
-              else={
-                <View class="border-t border-border/40 bg-background px-3 py-2.5">
-                  <Text class="text-xs text-muted-foreground">
-                    {isBinary()
-                      ? "Binary file changed — no textual diff available."
-                      : "No textual diff available."}
-                  </Text>
-                </View>
-              }
-            >
-              <ChangesFileDiffBody
-                filePath={path()}
-                patch={filePatch()}
-                section={props.reviewSection()}
-                layout={props.diffViewLayout}
-                ignoreWhitespace={props.ignoreWhitespace}
-                softWrap={props.softWrap}
-                resolvedAnnotations={props.resolvedAnnotations}
-                commentTarget={props.commentTarget}
-                activeContextKey={props.activeContextKey}
-                renderAnnotation={props.renderAnnotation}
-                onRegisterRef={props.onRegisterDiffView}
-                onUnregisterRef={props.onUnregisterDiffView}
-                onOpenComposerFromRange={props.onOpenComposerFromRange}
-                onOpenComposerFromDiffLine={props.onOpenComposerFromDiffLine}
-                onLineSelectionChange={props.onLineSelectionChange}
-              />
-            </If>
-          )}
-        </Each>
-      </If>
-    </View>
-  );
-}
-
-interface ReviewCommentTarget {
-  readonly line: ReviewDiffLine;
-  readonly lines: readonly ReviewDiffLine[];
-  readonly contextKey: string;
-}
-
-interface GitOpFeedback {
-  readonly tone: "success" | "warning" | "error" | "info";
-  readonly message: string;
-  readonly action?: "push_set_upstream";
-}
-
-interface PendingCheckpointRollback {
-  readonly checkpoint: CheckpointRecord;
-  readonly environmentId: string;
-  readonly threadId: string;
-}
-
-interface RollbackThreadGate {
-  readonly badge: string;
-  readonly reason: string;
-}
-
-function threadRollbackGate(
-  thread: ThreadShell | null,
-  hasActiveRun: boolean,
-): RollbackThreadGate | null {
-  if (thread === null) {
-    return {
-      badge: "No thread",
-      reason: "Select a thread before rolling back a checkpoint.",
-    };
-  }
-  if (thread.archivedAt !== null) {
-    return {
-      badge: "Archived",
-      reason: "Unarchive this thread before rolling back a checkpoint.",
-    };
-  }
-  const handoff = thread.handoff;
-  if (handoff !== undefined) {
-    if (handoff.status === "released") {
-      return {
-        badge: "Read-only",
-        reason: `Rollback is disabled because this thread was handed off to ${handoff.targetEnvironmentId} and is read-only here.`,
-      };
-    }
-    if (handoff.status === "offered") {
-      return {
-        badge: "Handoff pending",
-        reason: `Rollback is disabled while a handoff to ${handoff.targetEnvironmentId} is pending. Cancel the handoff first.`,
-      };
-    }
-    if (handoff.status === "transferring") {
-      return {
-        badge: "Handoff active",
-        reason: `Rollback is disabled while this thread is being handed off to ${handoff.targetEnvironmentId}.`,
-      };
-    }
-  }
-  if (
-    thread.status === "running" ||
-    thread.status === "waiting_approval" ||
-    thread.activeRunId !== null ||
-    hasActiveRun
-  ) {
-    return {
-      badge: "Turn running",
-      reason: "Wait for the current or queued turn to settle before rolling back.",
-    };
-  }
-  return null;
-}
-
-function checkpointRollbackBlockReason(
-  checkpoint: CheckpointRecord,
-  threadReason: string | null,
-  rollingBackCheckpointId: string | null,
-): string | null {
-  if (checkpoint.status === "pending") {
-    return "Rollback is disabled while this checkpoint is still pending.";
-  }
-  if (checkpoint.status === "failed") {
-    return "Rollback is disabled because this checkpoint failed.";
-  }
-  if (
-    rollingBackCheckpointId !== null &&
-    rollingBackCheckpointId !== checkpoint.id
-  ) {
-    return "Wait for the active checkpoint rollback to finish.";
-  }
-  return threadReason;
-}
-
-function describeRollbackError(error: unknown): string {
-  if (error instanceof RpcHttpError) {
-    const detail = sanitizeGitMessage(error.message) || error.code || "Request rejected.";
-    if (error.status === 403) {
-      return `Rollback rejected (${error.status}): ${detail}. Operate permission is required.`;
-    }
-    if (error.status === 409) {
-      return `Rollback blocked (${error.status}): ${detail}`;
-    }
-    if (error.status === 404) {
-      return `Rollback target not found (${error.status}): ${detail}`;
-    }
-    return `Rollback failed (${error.status}): ${detail}`;
-  }
-  return sanitizeGitMessage(describeError(error)) || "Checkpoint rollback failed.";
-}
-
-function resolvedAnnotationLocation(entry: ResolvedReviewAnnotation): string {
-  return reviewLocationLabel({
-    filePath: entry.annotation.filePath,
-    lineNumber: entry.startLineNumber,
-    endLineNumber: entry.lineNumber,
-    repositoryName: entry.annotation.repositoryName,
-    repositoryRelativePath: entry.annotation.repositoryRelativePath,
-  });
-}
-
-interface VcsFileRowProps {
-  row: Accessor<VcsEntryRow>;
-  selectedKey: Accessor<string | null>;
-  stagingKey: Accessor<string | null>;
-  discardingKey: Accessor<string | null>;
-  confirmDiscardKey: Accessor<string | null>;
-  onSelect: (row: VcsEntryRow) => void;
-  onToggleStage: (row: VcsEntryRow) => void;
-  onDiscardRequest: (row: VcsEntryRow) => void;
-  onDiscardConfirm: (row: VcsEntryRow) => void;
-  onDiscardCancel: () => void;
-}
-
-function VcsFileRow(props: VcsFileRowProps) {
-  const selected = computed(() => props.selectedKey() === props.row().key);
-  const staging = computed(() => props.stagingKey() === props.row().key);
-  const discarding = computed(() => props.discardingKey() === props.row().key);
-  const confirmingDiscard = computed(
-    () => props.confirmDiscardKey() === props.row().key,
-  );
-  const side = computed(() => (props.row().staged ? "staged" : "unstaged"));
-  const otherActionBusy = computed(
-    () => props.discardingKey() !== null || (props.stagingKey() !== null && !staging()),
-  );
-
-  return (
-    <View
-      class="h-7 rounded-md flex-row items-center gap-1 px-2 transition"
-      classList={{
-        "bg-accent/70": selected(),
-        "hover:bg-accent/50": !selected(),
-      }}
-    >
-      <BaseButton
-        onPress={() => props.onSelect(props.row())}
-        accessibilityLabel={`View diff for ${props.row().path}`}
-        testID={`vcs-file-${side()}-${props.row().path}`}
-        class="flex-1 min-w-0 h-7 flex-row items-center gap-2 rounded-md active:opacity-80"
-      >
-        <Text
-          class="w-3 shrink-0 text-xs font-mono font-semibold"
-          classList={vcsStatusClassList(props.row().status)}
-        >
-          {vcsStatusLetter(props.row().status)}
-        </Text>
-        <Text class="flex-1 min-w-0 truncate text-xs font-mono text-foreground">
-          {props.row().path}
-        </Text>
-        <If when={props.row().oldPath !== undefined}>
-          <Text
-            class="shrink-0 truncate text-xs font-mono text-muted-foreground/70"
-            style={{ maxWidth: 88 }}
-          >
-            {`← ${props.row().oldPath ?? ""}`}
-          </Text>
-        </If>
-      </BaseButton>
-
-      <If when={!confirmingDiscard()}>
-        <UiIconButton
-          icon={props.row().staged ? "check" : "plus"}
-          size="xs"
-          active={props.row().staged}
-          accessibilityLabel={`${props.row().staged ? "Unstage" : "Stage"} ${props.row().path}`}
-          disabled={otherActionBusy()}
-          onPress={() => props.onToggleStage(props.row())}
-          testID={`vcs-${props.row().staged ? "unstage" : "stage"}-${props.row().path}`}
-        />
-        <UiIconButton
-          icon="rotateCcw"
-          size="xs"
-          tone="danger"
-          accessibilityLabel={`Discard changes to ${props.row().path}`}
-          disabled={otherActionBusy()}
-          onPress={() => props.onDiscardRequest(props.row())}
-          testID={`vcs-discard-${props.row().path}`}
-        />
-      </If>
-
-      <If when={confirmingDiscard()}>
-        <Text class="shrink-0 text-xs text-red-600 dark:text-red-400">Discard?</Text>
-        <UiIconButton
-          icon="check"
-          size="xs"
-          tone="danger"
-          accessibilityLabel={`Confirm discard changes to ${props.row().path}`}
-          disabled={props.discardingKey() !== null}
-          onPress={() => props.onDiscardConfirm(props.row())}
-          testID={`vcs-discard-${props.row().path}`}
-        />
-        <UiIconButton
-          icon="x"
-          size="xs"
-          accessibilityLabel={`Cancel discard for ${props.row().path}`}
-          disabled={discarding()}
-          onPress={props.onDiscardCancel}
-          testID={`vcs-cancel-discard-${props.row().path}`}
-        />
-      </If>
-    </View>
-  );
-}
-
-interface ReviewComposerProps {
-  target: Accessor<ReviewCommentTarget | null>;
-  draft: Accessor<string>;
-  autoFocus: Accessor<boolean>;
-  focusRequest: Accessor<number>;
-  onDraftChange: (value: string) => void;
-  onCancel: () => void;
-  onSubmit: () => void;
-  onQuote: () => void;
-  onOpenSource: () => void;
-}
-
-function ReviewComposer(props: ReviewComposerProps) {
-  let inputRef: InputRef | null = null;
-  let observedFocusRequest = props.focusRequest();
-  effect(() => {
-    const request = props.focusRequest();
-    if (request === observedFocusRequest) return;
-    observedFocusRequest = request;
-    queueMicrotask(() => {
-      if (request !== props.focusRequest()) return;
-      inputRef?.focus();
-    });
-  });
-  const targetLabel = computed(() => {
-    const target = props.target();
-    if (target === null) return "";
-    return reviewLocationLabel({
-      filePath: target.line.filePath ?? "",
-      lineNumber: target.lines[0]?.lineNumber ?? target.line.lineNumber,
-      endLineNumber: target.line.lineNumber,
-      repositoryName: target.line.repositoryName,
-      repositoryRelativePath: target.line.repositoryRelativePath,
-    });
-  });
-  return (
-    <View
-      class="gap-1.5 border-l-2 border-primary/60 bg-primary/5 px-2 py-2"
-      testID="vcs-review-composer"
-    >
-      <View class="flex-row items-center gap-1.5">
-        <BaseButton
-          onPress={props.onOpenSource}
-          accessibilityLabel={`Open ${targetLabel() || "review location"} in Files`}
-          testID="vcs-review-composer-open"
-          class="flex-1 min-w-0 flex-row items-center gap-1.5 rounded-md active:opacity-80"
-        >
-          <UiIcon name="quote" class="size-3 shrink-0 tint-primary" />
-          <Text
-            class="flex-1 min-w-0 truncate text-xs font-mono text-muted-foreground"
-            testID="vcs-review-composer-target"
-          >
-            {targetLabel()}
-          </Text>
-        </BaseButton>
-      </View>
-      <BaseInput
-        ref={(el) => {
-          inputRef = el;
-        }}
-        value={props.draft()}
-        onChange={({ value }) => props.onDraftChange(value)}
-        onSubmit={props.onSubmit}
-        onKeyDown={(event) => {
-          if (event.isComposing) return;
-          if (event.key === "Escape") {
-            props.onCancel();
-          }
-        }}
-        placeholder="Add a review comment…"
-        autoFocus={props.autoFocus()}
-        autoCapitalize="none"
-        autoCorrect={false}
-        submitBehavior="submit"
-        testID="vcs-review-comment-input"
-        class="h-7 w-full rounded-md border border-border/60 bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
-      />
-      <View class="flex-row items-center justify-end gap-1.5">
-        <Button
-          size="xs"
-          variant="ghost"
-          label="Cancel"
-          onPress={props.onCancel}
-          testID="vcs-review-comment-cancel"
-          class="h-6 px-2 text-xs"
-        />
-        <Button
-          size="xs"
-          variant="ghost"
-          label="Quote"
-          onPress={props.onQuote}
-          testID="vcs-review-comment-quote"
-          class="h-6 px-2 text-xs"
-        />
-        <Button
-          size="xs"
-          variant="default"
-          label="Add comment"
-          disabled={props.draft().trim() === ""}
-          onPress={props.onSubmit}
-          testID="vcs-review-comment-submit"
-          class="h-6 px-2 text-xs"
-        />
-      </View>
-    </View>
-  );
 }
 
 export function ChangesTab(props: ChangesTabProps) {
@@ -1164,11 +253,6 @@ export function ChangesTab(props: ChangesTabProps) {
     if (detail === null || detail.thread.id !== id) return false;
     return detail.runs.some((run) => run.status === "queued" || run.status === "running");
   });
-  const rollbackGate = computed(() =>
-    threadRollbackGate(activeThread(), threadHasActiveRun()),
-  );
-  const rollbackThreadReason = computed(() => rollbackGate()?.reason ?? null);
-
   const status = signal<GitStatusSnapshot | null>(null);
   const notAGitRepo = signal(false);
   const checkpoints = signal<CheckpointRecord[]>([]);
@@ -1176,35 +260,6 @@ export function ChangesTab(props: ChangesTabProps) {
   const loading = signal(false);
   const error = signal<string | null>(null);
   const actionError = signal<string | null>(null);
-  const branchError = signal<string | null>(null);
-  const branchBusy = signal(false);
-  const newBranchOpen = signal(false);
-  const newBranchName = signal("");
-
-  const gitOpBusy = signal<"init" | "pull" | "push" | null>(null);
-  const gitOpFeedback = signal<GitOpFeedback | null>(null);
-
-  const commitMessage = signal("");
-  const commitBusy = signal(false);
-  const gitProgress = signal("");
-  const hookLine = signal("");
-  const elapsedSeconds = signal(0);
-  effect(() => {
-    if (!commitBusy()) return;
-    const started = Date.now();
-    elapsedSeconds.set(0);
-    const timer = setInterval(() => elapsedSeconds.set(Math.floor((Date.now() - started) / 1000)), 1000);
-    cleanup(() => clearInterval(timer));
-  });
-  const stackedAction = signal<GitStackedAction>("commit");
-  const stageAll = signal(false);
-  const fileSelectionOpen = signal(false);
-  const chosenCommitPaths = signal<ReadonlySet<string>>(new Set<string>());
-  const prTitle = signal("");
-  const prBase = signal("");
-  let stackedGeneration = 0;
-  const retryAction = signal<GitStackedActionRequest | null>(null);
-  const stackedResult = signal<GitStackedActionResult | null>(null);
 
   const diffScope = signal<GitDiffScope>("working");
   const ignoreWhitespace = signal(false);
@@ -1223,7 +278,6 @@ export function ChangesTab(props: ChangesTabProps) {
   const diffPaneSize = signal(660);
   const treePaneSize = signal(220);
   const gitDrawerOpen = signal(false);
-  const reviewDrawerOpen = signal(false);
 
   const commits = signal<GitCommitSummary[]>([]);
   const commitsLoading = signal(false);
@@ -1254,42 +308,6 @@ export function ChangesTab(props: ChangesTabProps) {
   const diffError = signal<string | null>(null);
   const detectedBaseRef = signal<string | null>(null);
 
-  const annotations = signal<ReviewAnnotation[]>([]);
-  const localComments = signal<LocalDiffComment[]>([]);
-  const fileCommentDraft = signal<{
-    readonly filePath: string;
-    readonly side: LocalDiffCommentSide;
-    readonly startLine: string;
-    readonly endLine: string;
-    readonly body: string;
-  } | null>(null);
-  const fileCommentError = signal<string | null>(null);
-  const editingCommentId = signal<string | null>(null);
-  const editingCommentKind = signal<"annotation" | "local" | null>(null);
-  const editingCommentDraft = signal("");
-  const reviewHydratedKey = signal<string | null>(null);
-  const commentTarget = signal<ReviewCommentTarget | null>(null);
-  const commentDraft = signal("");
-  const composerAutoFocus = signal(true);
-  const composerFocusRequest = signal(0);
-  const detachedDraft = signal<ReviewSessionDraft | null>(null);
-  const reviewOpenNotice = signal<string | null>(null);
-  const localReviewWrite = computed(() => reviewWriteStatus(environmentId()));
-  const reviewBusy = signal(false);
-
-  const stagingKey = signal<string | null>(null);
-  const discardingKey = signal<string | null>(null);
-  const confirmDiscardKey = signal<string | null>(null);
-  const pendingPush = signal<{
-    env: string; tid: string; branch: string; label: string; proceed: () => void;
-    feature?: () => void;
-  } | null>(null);
-  let pushGeneration = 0;
-  const pendingRollback = signal<PendingCheckpointRollback | null>(null);
-  const rollingBackId = signal<string | null>(null);
-  const rollbackError = signal<string | null>(null);
-  const rollbackSuccess = signal<string | null>(null);
-
   let generation = 0;
   let diffGeneration = 0;
   let activeDiffController: AbortController | null = null;
@@ -1297,32 +315,6 @@ export function ChangesTab(props: ChangesTabProps) {
   let commitsGeneration = 0;
   let activeCommitsController: AbortController | null = null;
   let branchBaseRefsGeneration = 0;
-  let reviewGeneration = 0;
-  let reviewHydrationGeneration = 0;
-  let sourceOpenGeneration = 0;
-  let activeSourceOpenController: AbortController | null = null;
-  let rollbackGeneration = 0;
-  let rollbackInFlight = false;
-  let commentOriginKey: string | null = null;
-  let rangeAnchorLine: ReviewDiffLine | null = null;
-  let rangeAnchorContextKey: string | null = null;
-  let rangeEndpointLine: ReviewDiffLine | null = null;
-  let rangeEndpointContextKey: string | null = null;
-  let pendingLineFocusKey: string | null = null;
-  let reviewContextInitialized = false;
-  let lastReviewContextKey: string | null = null;
-  let lastCommitFileContext: string | null = null;
-  let activeDraftAnchor: ReviewAnnotation | null = null;
-  const selectedDiffRange = signal<ScopedDiffLineRange | null>(null);
-  let lastDraftRestoreState: {
-    readonly scopeKey: string;
-    readonly diff: GitFilePatch | VcsDiffSnapshot | null;
-    readonly loadedKey: string | null;
-    readonly loading: boolean;
-    readonly error: string | null;
-    readonly current: boolean;
-    readonly hasSelection: boolean;
-  } | null = null;
   let diffListRef: ListRef | null = null;
   const diffViewRefsByPath = new Map<string, DiffViewRef>();
 
@@ -1358,21 +350,6 @@ export function ChangesTab(props: ChangesTabProps) {
   };
 
   const rows = computed(() => vcsEntryRows(status()));
-  const commitFileCandidates = computed(() => selectableCommitFiles(status()));
-  const selectedCommitPaths = computed(() =>
-    orderedSelectedCommitPaths(chosenCommitPaths(), commitFileCandidates()),
-  );
-  const explicitCommitFilePaths = computed(() =>
-    fileSelectionOpen() ? selectedCommitPaths() : undefined,
-  );
-  const explicitCommitSelectionEmpty = computed(
-    () => fileSelectionOpen() && selectedCommitPaths().length === 0,
-  );
-  const allCommitFilesSelected = computed(
-    () =>
-      commitFileCandidates().length > 0 &&
-      selectedCommitPaths().length === commitFileCandidates().length,
-  );
   const unstagedRows = computed(() => rows().filter((row) => !row.staged));
   const stagedRows = computed(() => rows().filter((row) => row.staged));
   const visibleUnstagedRows = computed(() =>
@@ -1402,6 +379,83 @@ export function ChangesTab(props: ChangesTabProps) {
     return null;
   };
   const currentBranch = computed(currentBranchName);
+
+  const gitActions = createChangesGitActions({
+    registry: props.registry,
+    environmentId,
+    threadId,
+    status,
+    notAGitRepo,
+    branches,
+    checkpoints,
+    activeThread,
+    threadHasActiveRun,
+    rows,
+    stagedRows,
+    currentBranch,
+    workspaceRoot,
+    selectedKey,
+    actionError,
+    isMounted: () => mounted,
+    refresh: () => refresh(),
+    resetCommits: () => resetCommits(),
+    clearSelectedDiff: () => clearSelectedDiff(),
+  });
+  const {
+    rollbackGate,
+    rollbackThreadReason,
+    branchError,
+    branchBusy,
+    newBranchOpen,
+    newBranchName,
+    gitOpBusy,
+    gitOpFeedback,
+    commitMessage,
+    commitBusy,
+    gitProgress,
+    hookLine,
+    elapsedSeconds,
+    stackedAction,
+    stageAll,
+    fileSelectionOpen,
+    prTitle,
+    prBase,
+    retryAction,
+    stackedResult,
+    stagingKey,
+    discardingKey,
+    confirmDiscardKey,
+    pendingPush,
+    pendingRollback,
+    rollingBackId,
+    rollbackError,
+    rollbackSuccess,
+    commitFileCandidates,
+    selectedCommitPaths,
+    explicitCommitSelectionEmpty,
+    allCommitFilesSelected,
+    hasFeatureSelection,
+    pendingRollbackLiveCheckpoint,
+    pendingRollbackBusy,
+    pendingRollbackBlockReason,
+    handleGitInit,
+    handleGitPull,
+    confirmDefaultPush,
+    handleGitPush,
+    toggleStage,
+    switchBranch,
+    createBranch,
+    requestDiscard,
+    cancelDiscard,
+    confirmDiscard,
+    toggleFileSelection,
+    setCommitFileSelected,
+    toggleAllCommitFiles,
+    runStackedAction,
+    requestRollback,
+    cancelRollback,
+    confirmRollback,
+  } = gitActions;
   const checkpointRepositoryView = computed(() =>
     checkpointRepositoryDiffView(
       checkpointTurnDiff(),
@@ -1964,90 +1018,6 @@ export function ChangesTab(props: ChangesTabProps) {
       baseRef: null,
     };
   });
-  const activeReviewAnnotations = computed(() => {
-    const context = activeReviewContext();
-    if (context === null) return [];
-    const selectedRepository =
-      diffScope() === "checkpoint" && checkpointMode() !== "refs"
-        ? checkpointRepositoryView().selectedKey
-        : null;
-    return annotations().filter((annotation) => {
-      if (
-        annotation.contextKey !== context.key ||
-        annotation.context.environmentId !== context.environmentId ||
-        annotation.context.threadId !== context.threadId
-      ) {
-        return false;
-      }
-      if (selectedRepository !== null && annotation.repositoryKey !== selectedRepository) {
-        return false;
-      }
-      return true;
-    });
-  });
-  const resolvedActiveAnnotations = computed(() => {
-    const active = activeReviewAnnotations();
-    if (active.length === 0) return [];
-    return resolveReviewAnnotations(active, reviewDiffLines());
-  });
-  const resolvedAnnotationById = computed(() => {
-    const map = new Map<string, ResolvedReviewAnnotation>();
-    for (const entry of resolvedActiveAnnotations()) {
-      map.set(entry.annotation.id, entry);
-    }
-    return map;
-  });
-  const totalReviewCount = computed(
-    () => activeReviewAnnotations().length + localComments().length,
-  );
-  const fileCommentCounts = computed(() => {
-    const counts = new Map<string, number>();
-    for (const annotation of activeReviewAnnotations()) {
-      counts.set(
-        annotation.filePath,
-        (counts.get(annotation.filePath) ?? 0) + 1,
-      );
-    }
-    for (const [filePath, count] of countLocalDiffCommentsByFile(localComments())) {
-      counts.set(filePath, (counts.get(filePath) ?? 0) + count);
-    }
-    return counts;
-  });
-  const fileCommentPreviewSnippet = computed(() => {
-    const draft = fileCommentDraft();
-    if (draft === null) return "";
-    const parsedRange = parseLineRangeInput(draft.startLine, draft.endLine);
-    if (parsedRange === null) return "";
-    const entry = diffEntriesByPath().get(draft.filePath);
-    if (!entry || entry.binary || entry.patch.trim() === "") return "";
-    return extractDiffLineSnippet(
-      entry.patch,
-      draft.side,
-      parsedRange.startLine,
-      parsedRange.endLine,
-    );
-  });
-  const canSendReview = computed(() => {
-    const hasAnchored = activeReviewAnnotations().length > 0;
-    const hasLocal = localComments().length > 0;
-    if (!hasAnchored && !hasLocal) return false;
-    if (environmentId() === null || threadId() === null || reviewBusy()) return false;
-    if (diffLoading() || diffError() !== null) return false;
-    if (hasAnchored && !diffIsCurrent()) return false;
-    return true;
-  });
-  const detachedDraftLocation = computed(() => {
-    const draft = detachedDraft();
-    if (draft === null) return "";
-    const anchor = draft.anchor;
-    return reviewLocationLabel({
-      filePath: anchor.filePath,
-      lineNumber: anchor.lines[0]?.lineNumber ?? anchor.lineNumber,
-      endLineNumber: anchor.lineNumber,
-      repositoryName: anchor.repositoryName,
-      repositoryRelativePath: anchor.repositoryRelativePath,
-    });
-  });
   const reviewListKey = computed(
     () =>
       `${activeReviewContext()?.key ?? ""}\u0000${checkpointRepositoryKey() ?? ""}\u0000${selectedKey() ?? ""}`,
@@ -2065,37 +1035,54 @@ export function ChangesTab(props: ChangesTabProps) {
     ]),
   );
 
-  const revealDraft = () => {
-    const target = commentTarget();
-    if (!target || !target.line.filePath || target.line.lineNumber === null) return;
-    const key = target.line.annotationKey;
-    const side: DiffSide = target.line.side ?? "new";
-    const lineZero = Math.max(0, target.line.lineNumber - 1);
-    const filePath = target.line.filePath;
-    const context = reviewListKey();
-    const index = changesModel().visibleEntries.findIndex((entry) => entry.path === filePath);
-    if (index !== -1) {
-      if (!untracked(() => expandedPaths()).has(filePath)) {
-        const next = new Set(untracked(() => expandedPaths()));
-        next.add(filePath);
-        expandedPaths.set(next);
-      }
-      diffListRef?.scrollToIndex({ index, viewPosition: 0, animated: false });
-    }
-    queueMicrotask(() => {
-      if (
-        !mounted ||
-        context !== reviewListKey() ||
-        commentTarget()?.line.annotationKey !== key
-      ) {
-        return;
-      }
-      diffViewRefsByPath.get(filePath)?.revealLine(side, lineZero, {
-        vertical: "center",
-        animated: false,
-      });
-    });
-  };
+  const review = createChangesReviewController({
+    registry: props.registry,
+    dispatchCommand: (env, command) => dispatchChecked(props.registry, env, command),
+    environmentId,
+    threadId,
+    threadBusy,
+    actionError,
+    activeReviewContext,
+    diff,
+    diffLoadedKey,
+    diffLoading,
+    diffError,
+    diffIsCurrent,
+    hasDiffSelection,
+    reviewDiffLines,
+    diffEntriesByPath,
+    visibleEntries: () => changesModel().visibleEntries,
+    expandedPaths,
+    reviewListKey,
+    isMounted: () => mounted,
+    onOpenFile: props.onOpenFile,
+    scrollToFileIndex: (index, options) => diffListRef?.scrollToIndex({ index, ...options }),
+    getDiffViewRef: (filePath) => diffViewRefsByPath.get(filePath),
+    getAllDiffViewRefs: () => diffViewRefsByPath.values(),
+  });
+  const {
+    reviewDrawerOpen,
+    commentTarget,
+    commentDraft,
+    composerAutoFocus,
+    composerFocusRequest,
+    resolvedActiveAnnotations,
+    resolvedAnnotationById,
+    fileCommentCounts,
+    detachedDraft,
+    hasReviewBar,
+    revealDraft,
+    resetCommentTarget,
+    abortSourceOpen,
+    changeCommentDraft,
+    openComposerFromRange,
+    openComposerFromDiffLine,
+    handleFileLineSelectionChange,
+    openComposerSource,
+    cancelComment,
+    addAnnotation,
+    openFileCommentComposer,
+  } = review;
 
   const registerFileDiffView = (filePath: string, ref: DiffViewRef) => {
     diffViewRefsByPath.set(filePath, ref);
@@ -2189,90 +1176,6 @@ export function ChangesTab(props: ChangesTabProps) {
       activeDiffController.abort();
       activeDiffController = null;
     }
-  };
-
-  const resetCommentTarget = () => {
-    commentTarget.set(null);
-    commentDraft.set("");
-    selectedDiffRange.set(null);
-    for (const ref of diffViewRefsByPath.values()) {
-      ref.setSelectedLines(null);
-    }
-    commentOriginKey = null;
-    rangeAnchorLine = null;
-    rangeAnchorContextKey = null;
-    rangeEndpointLine = null;
-    rangeEndpointContextKey = null;
-    pendingLineFocusKey = null;
-    activeDraftAnchor = null;
-  };
-
-  const abortSourceOpen = () => {
-    sourceOpenGeneration += 1;
-    if (activeSourceOpenController !== null) {
-      activeSourceOpenController.abort();
-      activeSourceOpenController = null;
-    }
-    reviewOpenNotice.set(null);
-  };
-
-  const draftScopeKeyFor = (context: ReviewAnnotationContext) => ({
-    environmentId: context.environmentId,
-    threadId: context.threadId,
-    contextKey: context.key,
-    repositoryScopeKey: context.repositoryKey,
-  });
-
-  const createDraftAnchor = (
-    context: ReviewAnnotationContext,
-    target: ReviewCommentTarget,
-  ): ReviewAnnotation | null =>
-    createReviewAnnotation({
-      id: "review-draft",
-      context,
-      line: target.line,
-      selection: target.lines,
-      comment: "",
-      allowEmptyComment: true,
-    });
-
-  const persistOpenDraft = (
-    context: ReviewAnnotationContext,
-    target: ReviewCommentTarget,
-    text: string,
-  ) => {
-    if (activeDraftAnchor === null) {
-      activeDraftAnchor = createDraftAnchor(context, target);
-    }
-    if (activeDraftAnchor === null) return;
-    saveReviewSessionDraft({
-      ...draftScopeKeyFor(context),
-      anchor: activeDraftAnchor,
-      text,
-    });
-  };
-
-  const persistCurrentDraftText = (text: string) => {
-    const context = activeReviewContext();
-    const target = commentTarget();
-    if (context === null || target === null || target.contextKey !== context.key) {
-      return;
-    }
-    persistOpenDraft(context, target, text);
-  };
-
-  const changeCommentDraft = (value: string) => {
-    commentDraft.set(value);
-    persistCurrentDraftText(value);
-  };
-
-  const discardCommentDraft = () => {
-    const context = activeReviewContext();
-    if (context !== null) {
-      removeReviewSessionDraft(draftScopeKeyFor(context));
-    }
-    resetCommentTarget();
-    detachedDraft.set(null);
   };
 
   const clearSelectedDiff = () => {
@@ -2966,16 +1869,7 @@ export function ChangesTab(props: ChangesTabProps) {
   }
 
   function backgroundRefreshMutationBusy(): boolean {
-    return (
-      gitOpBusy() !== null ||
-      commitBusy() ||
-      branchBusy() ||
-      stagingKey() !== null ||
-      discardingKey() !== null ||
-      rollingBackId() !== null ||
-      rollbackInFlight ||
-      pendingRollback() !== null
-    );
+    return gitActions.mutationBusy();
   }
 
   function ensureAutoRefreshScheduled(delay = CHANGES_AUTO_REFRESH_INTERVAL_MS) {
@@ -3253,25 +2147,8 @@ export function ChangesTab(props: ChangesTabProps) {
     diffGeneration += 1;
     commitsGeneration += 1;
     branchBaseRefsGeneration += 1;
-    reviewGeneration += 1;
-    reviewHydrationGeneration += 1;
-    rollbackGeneration += 1;
-    rollbackInFlight = false;
-    reviewContextInitialized = false;
-    lastReviewContextKey = null;
-    commentOriginKey = null;
-    rangeAnchorLine = null;
-    rangeAnchorContextKey = null;
-    rangeEndpointLine = null;
-    rangeEndpointContextKey = null;
-    pendingLineFocusKey = null;
-    const nextAnnotations =
-      env !== null && tid !== null
-        ? listReviewSessionAnnotations(env, tid)
-        : [];
+    const resetReviewSignals = review.resetForThreadSwitch(env, tid);
     batch(() => {
-      if (!untracked(composerAutoFocus)) composerAutoFocus.set(true);
-      if (untracked(reviewOpenNotice) !== null) reviewOpenNotice.set(null);
       if (!sameWorkingRepo) {
         if (untracked(status) !== null) status.set(null);
         if (untracked(notAGitRepo)) notAGitRepo.set(false);
@@ -3302,23 +2179,6 @@ export function ChangesTab(props: ChangesTabProps) {
       if (untracked(loading)) loading.set(false);
       if (untracked(error) !== null) error.set(null);
       if (untracked(actionError) !== null) actionError.set(null);
-      if (untracked(branchError) !== null) branchError.set(null);
-      if (untracked(branchBusy)) branchBusy.set(false);
-      if (untracked(newBranchOpen)) newBranchOpen.set(false);
-      if (untracked(newBranchName) !== "") newBranchName.set("");
-      if (untracked(gitOpBusy) !== null) gitOpBusy.set(null);
-      if (untracked(gitOpFeedback) !== null) gitOpFeedback.set(null);
-      if (untracked(pendingPush) !== null) pendingPush.set(null);
-      if (untracked(retryAction) !== null) retryAction.set(null);
-      if (untracked(commitMessage) !== "") commitMessage.set("");
-      if (untracked(commitBusy)) commitBusy.set(false);
-      if (untracked(stackedAction) !== "commit") stackedAction.set("commit");
-      if (untracked(stageAll)) stageAll.set(false);
-      if (untracked(fileSelectionOpen)) fileSelectionOpen.set(false);
-      if (untracked(chosenCommitPaths).size > 0) chosenCommitPaths.set(new Set());
-      if (untracked(prTitle) !== "") prTitle.set("");
-      if (untracked(prBase) !== "") prBase.set("");
-      if (untracked(stackedResult) !== null) stackedResult.set(null);
       if (untracked(diffScope) !== "working") diffScope.set("working");
       if (untracked(commitsLoading)) commitsLoading.set(false);
       if (untracked(commitsError) !== null) commitsError.set(null);
@@ -3342,72 +2202,18 @@ export function ChangesTab(props: ChangesTabProps) {
       if (untracked(collapsedTreeDirs).size > 0) collapsedTreeDirs.set(new Set());
       if (untracked(selectedTreeId) !== null) selectedTreeId.set(null);
       if (untracked(gitDrawerOpen)) gitDrawerOpen.set(false);
-      if (untracked(reviewDrawerOpen)) reviewDrawerOpen.set(false);
       if (untracked(selectedKey) !== allFilesKey) selectedKey.set(allFilesKey);
       if (untracked(reviewWindow) !== null) reviewWindow.set(null);
       if (untracked(diffError) !== null) diffError.set(null);
       if (untracked(diffLoading)) diffLoading.set(false);
-      if (untracked(reviewHydratedKey) !== null) reviewHydratedKey.set(null);
-      if (nextAnnotations.length > 0 || untracked(annotations).length > 0) {
-        annotations.set(nextAnnotations);
-      }
-      if (untracked(localComments).length > 0) localComments.set([]);
-      if (untracked(fileCommentDraft) !== null) fileCommentDraft.set(null);
-      if (untracked(fileCommentError) !== null) fileCommentError.set(null);
-      if (untracked(editingCommentId) !== null) editingCommentId.set(null);
-      if (untracked(editingCommentKind) !== null) editingCommentKind.set(null);
-      if (untracked(editingCommentDraft) !== "") editingCommentDraft.set("");
-      if (untracked(commentTarget) !== null) commentTarget.set(null);
-      if (untracked(commentDraft) !== "") commentDraft.set("");
-      if (untracked(detachedDraft) !== null) detachedDraft.set(null);
-      if (untracked(reviewBusy)) reviewBusy.set(false);
-      if (untracked(stagingKey) !== null) stagingKey.set(null);
-      if (untracked(discardingKey) !== null) discardingKey.set(null);
-      if (untracked(confirmDiscardKey) !== null) confirmDiscardKey.set(null);
-      if (untracked(pendingRollback) !== null) pendingRollback.set(null);
-      if (untracked(rollingBackId) !== null) rollingBackId.set(null);
-      if (untracked(rollbackError) !== null) rollbackError.set(null);
-      if (untracked(rollbackSuccess) !== null) rollbackSuccess.set(null);
+      gitActions.resetForThreadSwitch();
+      resetReviewSignals();
     });
-    pushGeneration += 1;
-    stackedGeneration += 1;
+    gitActions.bumpGenerations();
     patchCache.clear();
-    activeDraftAnchor = null;
-    lastDraftRestoreState = null;
-    const hydrationGeneration = reviewHydrationGeneration;
     if (env !== null && tid !== null && !topicLead) {
       const switchGen = generation;
-      const markHydrated = () => {
-        if (
-          !mounted ||
-          hydrationGeneration !== reviewHydrationGeneration ||
-          environmentId() !== env ||
-          threadId() !== tid
-        ) {
-          return;
-        }
-        batch(() => {
-          const refreshed = listReviewSessionAnnotations(env, tid);
-          if (refreshed.length > 0 || untracked(annotations).length > 0) {
-            annotations.set(refreshed);
-          }
-          reviewHydratedKey.set(JSON.stringify([env, tid]));
-        });
-      };
-      void hydrateReviewSession(env).then(markHydrated, markHydrated);
-      void loadLocalDiffComments(env, tid).then((loaded) => {
-        if (
-          !mounted ||
-          hydrationGeneration !== reviewHydrationGeneration ||
-          environmentId() !== env ||
-          threadId() !== tid
-        ) {
-          return;
-        }
-        if (loaded.length > 0 || untracked(localComments).length > 0) {
-          localComments.set(loaded);
-        }
-      });
+      review.hydrateForThread(env, tid);
       // Defer the thread-switch VCS refresh slightly so Timeline and Sidebar
       // paint first without competing with a large repository diff rebuild.
       const switchRefreshTimer = setTimeout(() => {
@@ -3434,26 +2240,12 @@ export function ChangesTab(props: ChangesTabProps) {
     }
   });
 
-  // Remote storage events update confirmed annotations only; an open composer
-  // draft, selection and detached draft stay exactly where this page left them.
-  effect(() => {
-    const env = environmentId();
-    const tid = threadId();
-    if (env === null || tid === null) return;
-    const refresh = () => {
-      if (!mounted || environmentId() !== env || threadId() !== tid) return;
-      annotations.set(listReviewSessionAnnotations(env, tid));
-    };
-    const unsubscribe = subscribeReviewSessionAnnotations(env, refresh);
-    refresh();
-    cleanup(() => unsubscribe());
-  });
+  review.bindSubscriptionEffect();
 
   cleanup(() => {
     mounted = false;
     clearAutoRefreshTimer();
     abortActiveDiffRequest();
-    abortSourceOpen();
     if (activeCommitsController !== null) {
       activeCommitsController.abort();
       activeCommitsController = null;
@@ -3462,166 +2254,17 @@ export function ChangesTab(props: ChangesTabProps) {
     diffGeneration += 1;
     commitsGeneration += 1;
     branchBaseRefsGeneration += 1;
-    reviewGeneration += 1;
-    rollbackGeneration += 1;
-    reviewHydrationGeneration += 1;
-    pendingLineFocusKey = null;
+    gitActions.dispose();
+    review.dispose();
     if (activeRefresh !== null) {
       activeRefresh.controller.abort();
       activeRefresh = null;
     }
   });
 
-  effect(() => {
-    const candidates = commitFileCandidates();
-    const current = untracked(() => chosenCommitPaths());
-    const next = pruneCommitFileSelection(current, candidates);
-    if (next !== current) {
-      untracked(() => chosenCommitPaths.set(next));
-    }
-  });
+  gitActions.bindEffects();
 
-  effect(() => {
-    const contextKey = JSON.stringify([
-      environmentId(),
-      threadId(),
-      workspaceRoot(),
-      status()?.branch ?? branches()?.current ?? null,
-    ]);
-    if (lastCommitFileContext === null) {
-      lastCommitFileContext = contextKey;
-      return;
-    }
-    if (lastCommitFileContext === contextKey) return;
-    lastCommitFileContext = contextKey;
-    untracked(() => {
-      fileSelectionOpen.set(false);
-      chosenCommitPaths.set(new Set());
-    });
-  });
-
-  effect(() => {
-    const key = activeReviewContext()?.key ?? null;
-    if (!reviewContextInitialized) {
-      reviewContextInitialized = true;
-      lastReviewContextKey = key;
-      return;
-    }
-    if (lastReviewContextKey === key) return;
-    lastReviewContextKey = key;
-    untracked(() => {
-      abortSourceOpen();
-      resetCommentTarget();
-      detachedDraft.set(null);
-    });
-  });
-
-  effect(() => {
-    const context = activeReviewContext();
-    const currentDiff = diff();
-    const loadedKey = diffLoadedKey();
-    const loading = diffLoading();
-    const error = diffError();
-    const current = diffIsCurrent();
-    const selection = hasDiffSelection();
-    const lines = reviewDiffLines();
-    const env = environmentId();
-    const tid = threadId();
-    const hydratedKey = reviewHydratedKey();
-    if (
-      context === null ||
-      env === null ||
-      tid === null ||
-      hydratedKey !== JSON.stringify([env, tid])
-    ) {
-      return;
-    }
-    const scopeKey = JSON.stringify([
-      env,
-      tid,
-      hydratedKey,
-      context.key,
-      context.repositoryKey,
-    ]);
-    const previous = lastDraftRestoreState;
-    if (
-      previous !== null &&
-      previous.scopeKey === scopeKey &&
-      previous.diff === currentDiff &&
-      previous.loadedKey === loadedKey &&
-      previous.loading === loading &&
-      previous.error === error &&
-      previous.current === current &&
-      previous.hasSelection === selection
-    ) {
-      return;
-    }
-    lastDraftRestoreState = {
-      scopeKey,
-      diff: currentDiff,
-      loadedKey,
-      loading,
-      error,
-      current,
-      hasSelection: selection,
-    };
-    const draftScope = {
-      environmentId: context.environmentId,
-      threadId: context.threadId,
-      contextKey: context.key,
-      repositoryScopeKey: context.repositoryKey,
-    };
-    untracked(() => {
-      const stored = loadReviewSessionDraft(draftScope);
-      if (stored === null) {
-        detachedDraft.set(null);
-        return;
-      }
-      if (loading || !selection) {
-        detachedDraft.set(null);
-        return;
-      }
-      if (!current || lines.length === 0) {
-        detachedDraft.set(stored);
-        if (commentTarget() !== null) resetCommentTarget();
-        return;
-      }
-      const resolved = resolveReviewAnnotations([stored.anchor], lines)[0];
-      if (
-        resolved !== undefined &&
-        resolved.status !== "unresolved" &&
-        resolved.line !== null &&
-        resolved.resolvedLines.length > 0
-      ) {
-        const targetLine =
-          resolved.resolvedLines[resolved.resolvedLines.length - 1]!;
-        const copyLine = (line: ReviewDiffLine): ReviewDiffLine => ({
-          ...line,
-          contextBefore: [...line.contextBefore],
-          contextAfter: [...line.contextAfter],
-        });
-        const firstResolved = resolved.resolvedLines[0]!;
-        activeDraftAnchor = stored.anchor;
-        rangeAnchorLine = copyLine(firstResolved);
-        rangeAnchorContextKey = context.key;
-        rangeEndpointLine = copyLine(targetLine);
-        rangeEndpointContextKey = context.key;
-        commentOriginKey = targetLine.annotationKey;
-        composerAutoFocus.set(true);
-        commentTarget.set({
-          contextKey: context.key,
-          line: copyLine(targetLine),
-          lines: resolved.resolvedLines.map(copyLine),
-        });
-        commentDraft.set(stored.text);
-        revealDraft();
-        detachedDraft.set(null);
-      } else {
-        detachedDraft.set(stored);
-        if (commentTarget() !== null) resetCommentTarget();
-      }
-    });
-  });
+  review.bindContextEffects();
 
   // Resubscribe after foreground mutations and confirmation dialogs so the
   // first snapshot cannot overwrite a newer manual read with pre-action state.
@@ -3700,127 +2343,6 @@ export function ChangesTab(props: ChangesTabProps) {
     props.onChangedFileCount?.(count);
   });
 
-  const handleGitInit = async () => {
-    const env = environmentId();
-    const tid = threadId();
-    if (env === null || tid === null || gitOpBusy() !== null) return;
-    gitOpBusy.set("init");
-    gitOpFeedback.set(null);
-    actionError.set(null);
-    try {
-      const result = await props.registry.gitInit(env, tid);
-      if (result.ok) {
-        notAGitRepo.set(false);
-        gitOpFeedback.set({
-          tone: "success",
-          message: result.summary !== "" ? result.summary : "Initialized Git repository.",
-        });
-        await refresh();
-      } else {
-        gitOpFeedback.set({
-          tone: "error",
-          message: classifyGitErrorMessage(result.errorKind, result.stderr || result.summary),
-        });
-      }
-    } catch (initError) {
-      gitOpFeedback.set({
-        tone: "error",
-        message: sanitizeGitMessage(describeError(initError)),
-      });
-    } finally {
-      gitOpBusy.set(null);
-    }
-  };
-
-  const handleGitPull = async () => {
-    const env = environmentId();
-    const tid = threadId();
-    if (env === null || tid === null || gitOpBusy() !== null) return;
-    gitOpBusy.set("pull");
-    gitOpFeedback.set(null);
-    actionError.set(null);
-    try {
-      const result = await props.registry.gitPull(env, tid);
-      if (result.ok) {
-        gitOpFeedback.set({
-          tone: "success",
-          message: result.summary !== "" ? result.summary : "Pulled latest changes.",
-        });
-        await refresh();
-      } else {
-        gitOpFeedback.set({
-          tone: result.errorKind === "no_upstream" ? "warning" : "error",
-          message: classifyGitErrorMessage(result.errorKind, result.stderr || result.summary),
-        });
-      }
-    } catch (pullError) {
-      gitOpFeedback.set({
-        tone: "error",
-        message: sanitizeGitMessage(describeError(pullError)),
-      });
-    } finally {
-      gitOpBusy.set(null);
-    }
-  };
-
-  const confirmDefaultPush = (feature = false) => {
-    const pending = pendingPush();
-    if (!pending) return;
-    pendingPush.set(null);
-    if (pending.env !== environmentId() || pending.tid !== threadId() ||
-        pending.branch !== currentBranch() || !status()?.isDefaultRef) return;
-    if (feature) pending.feature?.();
-    else pending.proceed();
-  };
-
-  const handleGitPush = async (setUpstream = false, confirmed = false) => {
-    const env = environmentId();
-    const tid = threadId();
-    if (env === null || tid === null || gitOpBusy() !== null) return;
-    const branch = currentBranch();
-    if (!branch) {
-      actionError.set("Check out a branch before pushing.");
-      return;
-    }
-    if (!confirmed && status()?.isDefaultRef) {
-      pendingPush.set({ env, tid, branch, label: setUpstream ? "Push and set upstream" : "Push",
-        proceed: () => void handleGitPush(setUpstream, true) });
-      return;
-    }
-    const mine = ++pushGeneration;
-    const active = () => mounted && mine === pushGeneration && env === environmentId() && tid === threadId();
-    gitOpBusy.set("push");
-    gitOpFeedback.set(null);
-    actionError.set(null);
-    try {
-      const result = await props.registry.gitPush(env, tid, setUpstream, branch);
-      if (!active() || branch !== currentBranch()) return;
-      if (result.ok) {
-        gitOpFeedback.set({
-          tone: "success",
-          message: result.summary !== "" ? result.summary : "Pushed changes to remote.",
-        });
-        await refresh();
-      } else {
-        gitOpFeedback.set({
-          tone: result.errorKind === "no_upstream" ? "warning" : "error",
-          message: classifyGitErrorMessage(result.errorKind, result.stderr || result.summary),
-          ...(result.errorKind === "no_upstream" && !setUpstream
-            ? { action: "push_set_upstream" as const }
-            : {}),
-        });
-      }
-    } catch (pushError) {
-      if (!active() || branch !== currentBranch()) return;
-      gitOpFeedback.set({
-        tone: "error",
-        message: sanitizeGitMessage(describeError(pushError)),
-      });
-    } finally {
-      if (active()) gitOpBusy.set(null);
-    }
-  };
-
   const selectFile = async (row: VcsEntryRow) => {
     const scope = diffScope();
     if (!isFileListScope(scope)) return;
@@ -3829,971 +2351,7 @@ export function ChangesTab(props: ChangesTabProps) {
     await loadScopedDiff(scope, { path: row.path, staged: row.staged });
   };
 
-  const toggleStage = async (row: VcsEntryRow) => {
-    const env = environmentId();
-    const tid = threadId();
-    if (env === null || tid === null || stagingKey() !== null) return;
-    stagingKey.set(row.key);
-    actionError.set(null);
-    try {
-      const next = row.staged
-        ? await props.registry.unstageFile(env, tid, row.path)
-        : await props.registry.stageFile(env, tid, row.path);
-      status.set(next);
-      confirmDiscardKey.set(null);
-      if (selectedKey() !== null && selectedKey()?.endsWith(`:${row.path}`) === true) {
-        clearSelectedDiff();
-      }
-    } catch (stageError) {
-      actionError.set(describeError(stageError));
-    } finally {
-      stagingKey.set(null);
-    }
-  };
-
-  const switchBranch = async (branch: string) => {
-    const env = environmentId();
-    const tid = threadId();
-    if (env === null || tid === null || branchBusy()) return;
-    if (branch === currentBranch()) return;
-    branchBusy.set(true);
-    branchError.set(null);
-    actionError.set(null);
-    try {
-      const next = await props.registry.checkoutVcsBranch(env, tid, branch, false);
-      status.set(next);
-      resetCommits();
-      clearSelectedDiff();
-      confirmDiscardKey.set(null);
-      await refresh();
-    } catch (checkoutError) {
-      branchError.set(describeError(checkoutError));
-    } finally {
-      branchBusy.set(false);
-    }
-  };
-
-  const createBranch = async () => {
-    const env = environmentId();
-    const tid = threadId();
-    const name = newBranchName().trim();
-    if (env === null || tid === null || branchBusy()) return;
-    if (name === "") {
-      branchError.set("Enter a new branch name.");
-      return;
-    }
-    branchBusy.set(true);
-    branchError.set(null);
-    actionError.set(null);
-    try {
-      const next = await props.registry.checkoutVcsBranch(env, tid, name, true);
-      status.set(next);
-      newBranchOpen.set(false);
-      newBranchName.set("");
-      resetCommits();
-      clearSelectedDiff();
-      confirmDiscardKey.set(null);
-      await refresh();
-    } catch (checkoutError) {
-      branchError.set(describeError(checkoutError));
-    } finally {
-      branchBusy.set(false);
-    }
-  };
-
-  const requestDiscard = (row: VcsEntryRow) => {
-    if (discardingKey() !== null || stagingKey() !== null) return;
-    confirmDiscardKey.set(row.key);
-  };
-
-  const cancelDiscard = () => {
-    confirmDiscardKey.set(null);
-  };
-
-  const confirmDiscard = async (row: VcsEntryRow) => {
-    const env = environmentId();
-    const tid = threadId();
-    if (env === null || tid === null || discardingKey() !== null) return;
-    discardingKey.set(row.key);
-    actionError.set(null);
-    try {
-      await props.registry.discardVcsFile(env, tid, row.path);
-      if (confirmDiscardKey() === row.key) confirmDiscardKey.set(null);
-      await refresh();
-    } catch (discardError) {
-      actionError.set(describeError(discardError));
-    } finally {
-      discardingKey.set(null);
-    }
-  };
-
-  const featureSelection = (all: boolean) => all ? rows().length > 0 : stagedRows().length > 0;
-  const requestHasChanges = (request: GitStackedActionRequest) =>
-    request.filePaths !== undefined
-      ? request.filePaths.length > 0
-      : featureSelection(request.stageAll);
-  const hasFeatureSelection = computed(() =>
-    fileSelectionOpen() ? selectedCommitPaths().length > 0 : featureSelection(stageAll()),
-  );
-  const toggleFileSelection = () => {
-    if (fileSelectionOpen()) {
-      fileSelectionOpen.set(false);
-      chosenCommitPaths.set(new Set());
-      return;
-    }
-    stageAll.set(false);
-    fileSelectionOpen.set(true);
-  };
-  const setCommitFileSelected = (path: string, checked: boolean) => {
-    chosenCommitPaths.update((current) =>
-      toggleCommitFileSelection(current, path, checked),
-    );
-  };
-  const toggleAllCommitFiles = () => {
-    chosenCommitPaths.update((current) =>
-      setAllCommitFileSelection(
-        current,
-        commitFileCandidates(),
-        !allCommitFilesSelected(),
-      ),
-    );
-  };
-  const runStackedAction = async (retry = false, confirmed?: GitStackedActionRequest, feature = false) => {
-    const env = environmentId();
-    const tid = threadId();
-    if (env === null || tid === null || commitBusy()) return;
-    if (!confirmed && !retry && explicitCommitSelectionEmpty()) {
-      actionError.set("Select at least one file to commit.");
-      return;
-    }
-    const action = stackedAction();
-    const branch = currentBranch();
-    const title = prTitle().trim();
-    const base = prBase().trim();
-    const filePaths = explicitCommitFilePaths();
-    const request: GitStackedActionRequest | null = confirmed ?? (retry ? retryAction() : {
-      action,
-      message: commitMessage().trim(),
-      ...(feature ? { featureBranch: true } : {}),
-      stageAll: filePaths === undefined ? stageAll() : false,
-      ...(branch ? { expectedBranch: branch } : {}),
-      ...(filePaths !== undefined ? { filePaths: [...filePaths] } : {}),
-      ...(action === "commit_push_pr" && title ? { prTitle: title } : {}),
-      ...(action === "commit_push_pr" && base ? { prBase: base } : {}),
-    });
-    if (!request) return;
-    if (!request.message) {
-      actionError.set("Enter a commit message.");
-      return;
-    }
-    if (request.featureBranch && (!requestHasChanges(request) ||
-        (request.expectedBranch ?? null) !== branch)) {
-      actionError.set("Check the starting branch and select changes before creating a feature branch.");
-      return;
-    }
-    if (!request.featureBranch && request.action !== "commit" && (!branch || request.expectedBranch !== branch)) {
-      actionError.set("Check out the intended branch and refresh before pushing.");
-      return;
-    }
-    if (!confirmed && !request.featureBranch && request.action !== "commit" && branch && status()?.isDefaultRef) {
-      pendingPush.set({ env, tid, branch,
-        label: retry ? "Retry " + stackedStepLabel(request.resume?.step ?? "push") : stackedActionLabel(request.action, false),
-        feature: !retry && requestHasChanges(request)
-          ? () => void runStackedAction(false, { ...request, featureBranch: true })
-          : undefined,
-        proceed: () => void runStackedAction(retry, request) });
-      return;
-    }
-    const mine = ++stackedGeneration;
-    const active = () => mounted && mine === stackedGeneration &&
-      env === environmentId() && tid === threadId();
-    hookLine.set("");
-    gitProgress.set("Working…");
-    commitBusy.set(true);
-    actionError.set(null);
-    if (!retry) {
-      stackedResult.set(null);
-      retryAction.set(null);
-    }
-    try {
-      const result = await props.registry.gitStackedAction(env, tid, request, (phase, hook) => {
-        if (!active()) return;
-        if (hook?.kind === "hook_output") {
-          hookLine.set(hook.text);
-          return;
-        }
-        hookLine.set("");
-        if (hook?.kind === "hook_started") {
-          gitProgress.set(`Running ${hook.hookName}…`);
-          return;
-        }
-        switch (phase) {
-          case "branch": gitProgress.set("Preparing feature branch…"); break;
-          case "prepare": gitProgress.set("Checking branch…"); break;
-          case "stage": gitProgress.set("Staging changes…"); break;
-          case "commit": gitProgress.set("Committing…"); break;
-          case "push": gitProgress.set("Pushing…"); break;
-          case "pull_request": gitProgress.set("Checking or creating PR…"); break;
-        }
-      });
-      if (!active()) return;
-      hookLine.set("");
-      gitProgress.set("Refreshing…");
-      stackedResult.set(result);
-      const failed = result.steps.find(step => !step.ok)?.step;
-      if (result.ok) retryAction.set(null);
-      if (result.commit && result.branch && (failed === "push" || failed === "pull_request")) {
-        retryAction.set(
-          retryStackedActionRequest(request, {
-            branch: result.branch,
-            step: failed,
-            commit: result.commit,
-          }),
-        );
-      }
-      if (!retry && (result.ok || result.commit) && commitMessage().trim() === request.message) {
-        commitMessage.set("");
-      }
-      if (result.ok && request.action === "commit_push_pr" && prTitle().trim() === (request.prTitle ?? "")) {
-        prTitle.set("");
-      }
-      await refresh();
-    } catch (commitError) {
-      if (active()) actionError.set(sanitizeGitMessage(describeError(commitError)));
-    } finally {
-      if (active()) commitBusy.set(false);
-    }
-  };
-
-  const pendingRollbackLiveCheckpoint = computed(() => {
-    const pending = pendingRollback();
-    if (pending === null) return null;
-    if (pending.environmentId !== environmentId() || pending.threadId !== threadId()) {
-      return null;
-    }
-    return (
-      checkpoints().find((entry) => entry.id === pending.checkpoint.id) ??
-      pending.checkpoint
-    );
-  });
-  const pendingRollbackBusy = computed(() => {
-    const pending = pendingRollback();
-    return pending !== null && rollingBackId() === pending.checkpoint.id;
-  });
-  const pendingRollbackBlockReason = computed(() => {
-    const pending = pendingRollback();
-    if (pending === null) return null;
-    if (pending.environmentId !== environmentId() || pending.threadId !== threadId()) {
-      return "The active thread or environment changed. Close this dialog and retry.";
-    }
-    const live = checkpoints().find((entry) => entry.id === pending.checkpoint.id);
-    if (live === undefined) {
-      return "This checkpoint is no longer listed for the current thread.";
-    }
-    return checkpointRollbackBlockReason(live, rollbackThreadReason(), rollingBackId());
-  });
-
-  const requestRollback = (checkpoint: CheckpointRecord) => {
-    const env = environmentId();
-    const tid = threadId();
-    if (env === null || tid === null) return;
-    if (rollbackInFlight || rollingBackId() !== null || pendingRollback() !== null) return;
-    const reason = checkpointRollbackBlockReason(
-      checkpoint,
-      rollbackThreadReason(),
-      rollingBackId(),
-    );
-    if (reason !== null) return;
-    rollbackError.set(null);
-    rollbackSuccess.set(null);
-    pendingRollback.set({
-      checkpoint,
-      environmentId: env,
-      threadId: tid,
-    });
-  };
-
-  const cancelRollback = () => {
-    if (rollbackInFlight || rollingBackId() !== null) return;
-    pendingRollback.set(null);
-    rollbackError.set(null);
-  };
-
-  const confirmRollback = async () => {
-    const pending = pendingRollback();
-    if (pending === null || rollbackInFlight || rollingBackId() !== null) return;
-    const env = environmentId();
-    const tid = threadId();
-    if (env === null || tid === null || pending.environmentId !== env || pending.threadId !== tid) {
-      pendingRollback.set(null);
-      rollbackError.set(null);
-      return;
-    }
-    const live = checkpoints().find((entry) => entry.id === pending.checkpoint.id);
-    const reason =
-      live === undefined
-        ? "This checkpoint is no longer listed for the current thread."
-        : checkpointRollbackBlockReason(live, rollbackThreadReason(), rollingBackId());
-    if (reason !== null) {
-      rollbackError.set(reason);
-      return;
-    }
-    rollbackInFlight = true;
-    const mine = ++rollbackGeneration;
-    rollingBackId.set(pending.checkpoint.id);
-    rollbackError.set(null);
-    rollbackSuccess.set(null);
-    actionError.set(null);
-    try {
-      await props.registry.rollbackCheckpoint(
-        pending.environmentId,
-        pending.threadId,
-        pending.checkpoint.runId,
-      );
-      if (
-        mine !== rollbackGeneration ||
-        environmentId() !== pending.environmentId ||
-        threadId() !== pending.threadId
-      ) {
-        return;
-      }
-      pendingRollback.set(null);
-      rollbackSuccess.set(
-        `Rolled back to ${pending.checkpoint.gitRef}. Local timeline history was preserved.`,
-      );
-      await refresh();
-    } catch (err) {
-      if (
-        mine !== rollbackGeneration ||
-        environmentId() !== pending.environmentId ||
-        threadId() !== pending.threadId
-      ) {
-        return;
-      }
-      rollbackError.set(describeRollbackError(err));
-    } finally {
-      if (mine === rollbackGeneration) {
-        rollbackInFlight = false;
-        rollingBackId.set(null);
-      }
-    }
-  };
-
-  const copyReviewLine = (line: ReviewDiffLine): ReviewDiffLine => ({
-    ...line,
-    contextBefore: [...line.contextBefore],
-    contextAfter: [...line.contextAfter],
-  });
-
-  const focusComposerInput = () => {
-    composerFocusRequest.update((value) => value + 1);
-  };
-
-  const resolveReviewLineFromDiff = (
-    index: DiffViewIndex,
-    side: DiffSide,
-    diffLineIndex: number,
-  ): ReviewDiffLine | null => {
-    const map = side === "old" ? index.oldByDiffLine : index.newByDiffLine;
-    return map.get(diffLineIndex) ?? null;
-  };
-
-  const openComposerFromRange = (index: DiffViewIndex, range: DiffLineRange) => {
-    const context = activeReviewContext();
-    if (context === null) return;
-    const startLine = resolveReviewLineFromDiff(index, range.side, range.start);
-    const endLine = resolveReviewLineFromDiff(index, range.side, range.end);
-    if (startLine === null || endLine === null) {
-      const fallback = endLine ?? startLine;
-      if (fallback !== null) openCommentComposer(fallback);
-      return;
-    }
-    const selection = selectReviewLineRange(reviewDiffLines(), startLine, endLine);
-    if (selection === null || selection.length === 0) {
-      openCommentComposer(endLine);
-      return;
-    }
-    const targetLine = selection[selection.length - 1]!;
-    const current = commentTarget();
-    const hadOpenTarget = current !== null && current.contextKey === context.key;
-    rangeAnchorLine = copyReviewLine(selection[0]!);
-    rangeAnchorContextKey = context.key;
-    rangeEndpointLine = copyReviewLine(targetLine);
-    rangeEndpointContextKey = context.key;
-    commentOriginKey = targetLine.annotationKey;
-    const nextTarget: ReviewCommentTarget = {
-      contextKey: context.key,
-      line: copyReviewLine(targetLine),
-      lines: selection.map(copyReviewLine),
-    };
-    commentTarget.set(nextTarget);
-    const text = hadOpenTarget ? commentDraft() : "";
-    if (!hadOpenTarget) commentDraft.set("");
-    activeDraftAnchor = createDraftAnchor(context, nextTarget);
-    persistOpenDraft(context, nextTarget, text);
-    detachedDraft.set(null);
-    composerAutoFocus.set(true);
-    focusComposerInput();
-  };
-
-  const openComposerFromDiffLine = (
-    filePath: string,
-    index: DiffViewIndex,
-    diffLine: DiffLine,
-  ) => {
-    const scoped = selectedDiffRange();
-    const range = scoped?.filePath === filePath ? scoped.range : null;
-    if (
-      range !== null &&
-      range.side === diffLine.side &&
-      range.start !== range.end &&
-      diffLine.line >= range.start &&
-      diffLine.line <= range.end
-    ) {
-      openComposerFromRange(index, range);
-      return;
-    }
-    const resolved = resolveReviewLineFromDiff(index, diffLine.side, diffLine.line);
-    if (resolved !== null) {
-      openCommentComposer(resolved);
-    }
-  };
-
-  const handleFileLineSelectionChange = (filePath: string, range: DiffLineRange | null) => {
-    if (range === null) {
-      if (selectedDiffRange()?.filePath === filePath) {
-        selectedDiffRange.set(null);
-      }
-      return;
-    }
-    selectedDiffRange.set({ filePath, range });
-  };
-
-  const openReviewSourceTarget = async (
-    plan: ReviewSourceJump,
-    snapshots: readonly ReviewSourceSnapshot[],
-    contextKey: string,
-  ) => {
-    const env = environmentId();
-    const tid = threadId();
-    const context = activeReviewContext();
-    if (env === null || tid === null || context === null || context.key !== contextKey) {
-      return;
-    }
-    if (plan.target === null) {
-      abortSourceOpen();
-      reviewOpenNotice.set(reviewSourceJumpReasonMessage(plan.reason));
-      return;
-    }
-    const onOpenFile = props.onOpenFile;
-    if (onOpenFile === undefined) {
-      abortSourceOpen();
-      reviewOpenNotice.set("Opening workspace files is unavailable in this view.");
-      return;
-    }
-    abortSourceOpen();
-    const target = plan.target;
-    const loadedKey = diffLoadedKey();
-    const mine = ++sourceOpenGeneration;
-    const controller = new AbortController();
-    activeSourceOpenController = controller;
-    try {
-      const file = await props.registry.readFile(
-        env,
-        tid,
-        target.path,
-        controller.signal,
-      );
-      if (
-        !mounted ||
-        mine !== sourceOpenGeneration ||
-        controller.signal.aborted ||
-        environmentId() !== env ||
-        threadId() !== tid ||
-        activeReviewContext()?.key !== contextKey ||
-        diffLoadedKey() !== loadedKey
-      ) {
-        return;
-      }
-      const drift = verifyReviewSourceContent({ target, snapshots, file });
-      if (drift !== null) {
-        reviewOpenNotice.set(reviewSourceJumpReasonMessage(drift, target));
-        return;
-      }
-      onOpenFile(target.path, target.startLine);
-    } catch {
-      if (
-        !mounted ||
-        mine !== sourceOpenGeneration ||
-        controller.signal.aborted ||
-        environmentId() !== env ||
-        threadId() !== tid ||
-        activeReviewContext()?.key !== contextKey
-      ) {
-        return;
-      }
-      reviewOpenNotice.set(
-        `Could not verify ${target.path}; the line was not opened.`,
-      );
-    } finally {
-      if (activeSourceOpenController === controller) {
-        activeSourceOpenController = null;
-      }
-    }
-  };
-
-  const openAnnotationSource = (annotationId: string) => {
-    const context = activeReviewContext();
-    if (context === null) return;
-    const entry = resolvedActiveAnnotations().find(
-      (candidate) => candidate.annotation.id === annotationId,
-    );
-    if (entry === undefined) return;
-    void openReviewSourceTarget(
-      reviewSourceJumpForResolved(context.scope, entry),
-      reviewSourceSnapshotsFromResolved(entry),
-      context.key,
-    );
-  };
-
-  const openComposerSource = () => {
-    const context = activeReviewContext();
-    const target = commentTarget();
-    if (
-      context === null ||
-      target === null ||
-      target.contextKey !== context.key
-    ) {
-      return;
-    }
-    void openReviewSourceTarget(
-      reviewSourceJumpForTarget(context.scope, target),
-      reviewSourceSnapshotsFromTarget(target),
-      context.key,
-    );
-  };
-
-  const openCommentComposer = (line: ReviewDiffLine, event?: PressEvent) => {
-    const context = activeReviewContext();
-    if (
-      context === null ||
-      line.annotationKey === null ||
-      !line.annotatable ||
-      line.filePath === null ||
-      line.side === null ||
-      line.lineNumber === null
-    ) {
-      return;
-    }
-    const current = commentTarget();
-    const keyboardActivation = event !== undefined && event.clickCount === 0;
-    if (
-      keyboardActivation &&
-      current !== null &&
-      current.contextKey === context.key &&
-      current.lines.some((entry) => entry.annotationKey === line.annotationKey)
-    ) {
-      focusComposerInput();
-      return;
-    }
-    if (
-      !keyboardActivation &&
-      event?.modifiers.shift === true &&
-      rangeAnchorLine !== null &&
-      rangeAnchorContextKey === context.key
-    ) {
-      const selection = selectReviewLineRange(
-        reviewDiffLines(),
-        rangeAnchorLine,
-        line,
-      );
-      if (selection !== null && selection.length > 0) {
-        const targetLine = selection[selection.length - 1]!;
-        const hadOpenTarget = current !== null && current.contextKey === context.key;
-        commentOriginKey = line.annotationKey;
-        rangeEndpointLine = copyReviewLine(line);
-        rangeEndpointContextKey = context.key;
-        const nextTarget: ReviewCommentTarget = {
-          contextKey: context.key,
-          line: copyReviewLine(targetLine),
-          lines: selection.map(copyReviewLine),
-        };
-        commentTarget.set(nextTarget);
-        const text = hadOpenTarget ? commentDraft() : "";
-        if (!hadOpenTarget) commentDraft.set("");
-        activeDraftAnchor = createDraftAnchor(context, nextTarget);
-        persistOpenDraft(context, nextTarget, text);
-        detachedDraft.set(null);
-        composerAutoFocus.set(false);
-        return;
-      }
-    }
-    rangeAnchorLine = copyReviewLine(line);
-    rangeAnchorContextKey = context.key;
-    rangeEndpointLine = copyReviewLine(line);
-    rangeEndpointContextKey = context.key;
-    if (
-      current !== null &&
-      current.contextKey === context.key &&
-      current.line.annotationKey === line.annotationKey &&
-      current.lines.length === 1
-    ) {
-      if (keyboardActivation) focusComposerInput();
-      return;
-    }
-    commentOriginKey = line.annotationKey;
-    const nextTarget: ReviewCommentTarget = {
-      contextKey: context.key,
-      line: copyReviewLine(line),
-      lines: [copyReviewLine(line)],
-    };
-    commentTarget.set(nextTarget);
-    commentDraft.set("");
-    activeDraftAnchor = createDraftAnchor(context, nextTarget);
-    persistOpenDraft(context, nextTarget, "");
-    detachedDraft.set(null);
-    composerAutoFocus.set(true);
-    focusComposerInput();
-  };
-
-  const cancelComment = () => {
-    discardCommentDraft();
-  };
-
-  const discardDetachedDraft = () => {
-    const context = activeReviewContext();
-    if (context !== null) {
-      removeReviewSessionDraft(draftScopeKeyFor(context));
-    }
-    resetCommentTarget();
-    detachedDraft.set(null);
-  };
-
-  const addAnnotation = (allowEmpty: boolean) => {
-    const target = commentTarget();
-    const context = activeReviewContext();
-    const comment = commentDraft().trim();
-    if (
-      target === null ||
-      context === null ||
-      target.contextKey !== context.key ||
-      (!allowEmpty && comment === "")
-    ) {
-      return;
-    }
-    const annotation = createReviewAnnotation({
-      id: crypto.randomUUID(),
-      context,
-      line: target.line,
-      selection: target.lines,
-      comment,
-      allowEmptyComment: allowEmpty,
-    });
-    if (annotation === null) return;
-    annotations.update((list) => [...list, annotation]);
-    saveReviewSessionAnnotation(annotation);
-    removeReviewSessionDraft(draftScopeKeyFor(context));
-    resetCommentTarget();
-    detachedDraft.set(null);
-  };
-
-  const openFileCommentComposer = (filePath: string) => {
-    const entry = diffEntriesByPath().get(filePath);
-    const defaultRange =
-      entry && !entry.binary && entry.patch.trim() !== ""
-        ? firstPatchLineRange(entry.patch, "new")
-        : { startLine: 1, endLine: 1 };
-    fileCommentError.set(null);
-    fileCommentDraft.set({
-      filePath,
-      side: "new",
-      startLine: String(defaultRange.startLine),
-      endLine: String(defaultRange.endLine),
-      body: "",
-    });
-    reviewDrawerOpen.set(true);
-  };
-
-  const cancelFileCommentComposer = () => {
-    fileCommentDraft.set(null);
-    fileCommentError.set(null);
-  };
-
-  const submitFileComment = () => {
-    const env = environmentId();
-    const tid = threadId();
-    const draft = fileCommentDraft();
-    if (env === null || tid === null || draft === null) return;
-    const range = parseLineRangeInput(draft.startLine, draft.endLine);
-    if (range === null) {
-      fileCommentError.set("Enter valid positive line numbers.");
-      return;
-    }
-    const body = draft.body.trim();
-    if (body === "") {
-      fileCommentError.set("Enter a review comment.");
-      return;
-    }
-    const entry = diffEntriesByPath().get(draft.filePath);
-    const lineSnippet =
-      entry && !entry.binary && entry.patch.trim() !== ""
-        ? extractDiffLineSnippet(entry.patch, draft.side, range.startLine, range.endLine)
-        : "";
-    const next = addLocalDiffComment(localComments(), {
-      id: crypto.randomUUID(),
-      filePath: draft.filePath,
-      side: draft.side,
-      startLine: range.startLine,
-      endLine: range.endLine,
-      lineSnippet,
-      body,
-    });
-    localComments.set(next);
-    void saveLocalDiffComments(env, tid, next);
-    fileCommentDraft.set(null);
-    fileCommentError.set(null);
-    reviewDrawerOpen.set(true);
-  };
-
-  const startEditAnnotation = (id: string, currentText: string) => {
-    editingCommentKind.set("annotation");
-    editingCommentId.set(id);
-    editingCommentDraft.set(currentText);
-  };
-
-  const startEditLocalComment = (id: string, currentText: string) => {
-    editingCommentKind.set("local");
-    editingCommentId.set(id);
-    editingCommentDraft.set(currentText);
-  };
-
-  const cancelEditComment = () => {
-    editingCommentId.set(null);
-    editingCommentKind.set(null);
-    editingCommentDraft.set("");
-  };
-
-  const saveEditComment = () => {
-    const id = editingCommentId();
-    const kind = editingCommentKind();
-    const nextText = editingCommentDraft().trim();
-    if (id === null || kind === null || nextText === "") return;
-    if (kind === "annotation") {
-      let updated: ReviewAnnotation | null = null;
-      annotations.update((list) =>
-        list.map((entry) => {
-          if (entry.id !== id) return entry;
-          updated = { ...entry, comment: nextText };
-          return updated;
-        }),
-      );
-      if (updated !== null) {
-        void saveReviewSessionAnnotation(updated);
-      }
-    } else {
-      const env = environmentId();
-      const tid = threadId();
-      const next = updateLocalDiffComment(localComments(), id, { body: nextText });
-      localComments.set(next);
-      if (env !== null && tid !== null) {
-        void saveLocalDiffComments(env, tid, next);
-      }
-    }
-    cancelEditComment();
-  };
-
-  const removeLocalComment = (id: string) => {
-    const env = environmentId();
-    const tid = threadId();
-    const next = removeLocalDiffComment(localComments(), id);
-    localComments.set(next);
-    if (editingCommentId() === id && editingCommentKind() === "local") {
-      cancelEditComment();
-    }
-    if (env !== null && tid !== null) {
-      void saveLocalDiffComments(env, tid, next);
-    }
-  };
-
-  const removeAnnotation = (id: string) => {
-    annotations.update((list) => list.filter((annotation) => annotation.id !== id));
-    if (editingCommentId() === id && editingCommentKind() === "annotation") {
-      cancelEditComment();
-    }
-    const env = environmentId();
-    const tid = threadId();
-    if (env !== null && tid !== null) {
-      removeReviewSessionAnnotations(env, tid, [id]);
-    }
-  };
-
-  const clearAnnotations = () => {
-    const env = environmentId();
-    const tid = threadId();
-    const context = activeReviewContext();
-    if (context !== null) {
-      const activeIds = new Set(
-        activeReviewAnnotations().map((annotation) => annotation.id),
-      );
-      if (activeIds.size > 0) {
-        annotations.update((list) =>
-          list.filter((annotation) => !activeIds.has(annotation.id)),
-        );
-        removeReviewSessionAnnotations(
-          context.environmentId,
-          context.threadId,
-          activeIds,
-        );
-      }
-    }
-    localComments.set(clearLocalDiffComments());
-    if (env !== null && tid !== null) {
-      void clearStoredLocalDiffComments(env, tid);
-    }
-    cancelFileCommentComposer();
-    cancelEditComment();
-    discardCommentDraft();
-  };
-
-  const toLocalCommentFromResolved = (entry: ResolvedReviewAnnotation): LocalDiffComment => {
-    const annotation = entry.annotation;
-    const isRange = entry.lines.length > 1;
-    const lineSnippet = isRange
-      ? entry.lines
-          .map((line) => `${line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "}${line.lineText}`)
-          .join("\n")
-      : annotation.lineText;
-    const note =
-      entry.status === "unresolved"
-        ? `${annotation.comment}${annotation.comment !== "" ? "\n\n" : ""}_Line not found in current diff; anchored to the original quoted line._`
-        : annotation.comment !== ""
-          ? annotation.comment
-          : "(Quoted line)";
-    return {
-      id: annotation.id,
-      filePath: annotation.filePath,
-      side: annotation.side,
-      startLine: entry.startLineNumber,
-      endLine: entry.lineNumber,
-      lineSnippet,
-      body: note,
-      createdAt: "",
-    };
-  };
-
-  const sendReview = async () => {
-    const env = environmentId();
-    const tid = threadId();
-    const context = activeReviewContext();
-    const pendingAnchored = activeReviewAnnotations();
-    const pendingLocal = localComments();
-    if (
-      env === null ||
-      tid === null ||
-      (pendingAnchored.length === 0 && pendingLocal.length === 0) ||
-      reviewBusy() ||
-      diffLoading() ||
-      diffError() !== null ||
-      (pendingAnchored.length > 0 && (context === null || !diffIsCurrent()))
-    ) {
-      return;
-    }
-    const contextKey = context?.key ?? null;
-    const pendingIds = new Set(pendingAnchored.map((annotation) => annotation.id));
-    const sentLocalIds = new Set(pendingLocal.map((comment) => comment.id));
-    const resolvedPending =
-      pendingAnchored.length > 0
-        ? resolveReviewAnnotations(pendingAnchored, reviewDiffLines())
-        : [];
-    const batch: LocalDiffComment[] = [
-      ...resolvedPending.map(toLocalCommentFromResolved),
-      ...pendingLocal,
-    ];
-    const prompt = formatLocalDiffReviewPrompt(batch, {
-      contextLabel: context?.label ?? null,
-    });
-    if (prompt === "") return;
-    const mine = ++reviewGeneration;
-    reviewBusy.set(true);
-    actionError.set(null);
-    try {
-      await dispatchChecked(props.registry, env, {
-        type: "runSendMessage",
-        threadId: tid,
-        runId: crypto.randomUUID(),
-        text: prompt,
-        createdBy: "user",
-        creationSource: "client",
-        queueIfRunning: threadBusy(),
-      });
-      if (
-        mine !== reviewGeneration ||
-        environmentId() !== env ||
-        threadId() !== tid
-      ) {
-        return;
-      }
-      if (contextKey !== null && pendingIds.size > 0) {
-        annotations.update((list) =>
-          list.filter(
-            (annotation) =>
-              !(annotation.contextKey === contextKey && pendingIds.has(annotation.id)),
-          ),
-        );
-        removeReviewSessionAnnotations(env, tid, pendingIds);
-      }
-      if (sentLocalIds.size > 0) {
-        const remainingLocal = localComments().filter(
-          (comment) => !sentLocalIds.has(comment.id),
-        );
-        localComments.set(remainingLocal);
-        void saveLocalDiffComments(env, tid, remainingLocal);
-      }
-      cancelFileCommentComposer();
-      cancelEditComment();
-      toast.success(
-        batch.length === 1
-          ? "Sent 1 review comment"
-          : `Sent ${batch.length} review comments`,
-      );
-    } catch (sendError) {
-      if (
-        mine === reviewGeneration &&
-        environmentId() === env &&
-        threadId() === tid
-      ) {
-        actionError.set(describeError(sendError));
-      }
-    } finally {
-      if (mine === reviewGeneration) reviewBusy.set(false);
-    }
-  };
-
-  effect(() => {
-    if (
-      commentTarget() === null &&
-      fileCommentDraft() === null &&
-      editingCommentId() === null
-    ) {
-      return;
-    }
-    const unbind = keymap.bind(
-      "escape",
-      () => {
-        if (editingCommentId() !== null) {
-          cancelEditComment();
-          return;
-        }
-        if (fileCommentDraft() !== null) {
-          cancelFileCommentComposer();
-          return;
-        }
-        cancelComment();
-      },
-      { when: "always", overFocused: true, repeat: false },
-    );
-    cleanup(() => unbind());
-  });
+  review.bindEscapeEffect();
 
   const renderDiffAnnotation = (value: DiffAnnotation) => {
     if (value.id === DRAFT_ANNOTATION_ID) {
@@ -4813,91 +2371,7 @@ export function ChangesTab(props: ChangesTabProps) {
     }
     const entry = resolvedAnnotationById().get(value.id);
     if (!entry) return <View />;
-    const isEditing = () =>
-      editingCommentKind() === "annotation" &&
-      editingCommentId() === entry.annotation.id;
-    return (
-      <View class="gap-1 border-l-2 border-primary/50 bg-background/95 px-2.5 py-1.5 shadow-xs">
-        <View class="flex-row items-center gap-1.5">
-          <BaseButton
-            onPress={() => openAnnotationSource(entry.annotation.id)}
-            accessibilityLabel={`Open ${resolvedAnnotationLocation(entry)} in Files`}
-            class="flex-1 min-w-0 flex-row items-center gap-1.5 rounded-md active:opacity-80"
-          >
-            <UiIcon name="fileCode" class="size-3 shrink-0 tint-muted-foreground" />
-            <Text class="flex-1 min-w-0 truncate text-xs font-mono font-medium text-foreground">
-              {resolvedAnnotationLocation(entry)}
-            </Text>
-          </BaseButton>
-          <If when={entry.statusLabel !== null}>
-            <Badge
-              variant="outline"
-              label={entry.statusLabel ?? ""}
-              class="h-4 border-amber-500/30 bg-amber-500/10 px-1 text-[10px] text-amber-700 dark:text-amber-300"
-            />
-          </If>
-          <UiIconButton
-            icon="pencil"
-            size="xs"
-            accessibilityLabel={`Edit review comment on ${resolvedAnnotationLocation(entry)}`}
-            onPress={() =>
-              startEditAnnotation(entry.annotation.id, entry.annotation.comment)
-            }
-          />
-          <UiIconButton
-            icon="trash"
-            size="xs"
-            tone="danger"
-            accessibilityLabel={`Delete review comment on ${reviewLocationLabel({
-              filePath: entry.annotation.filePath,
-              lineNumber: entry.startLineNumber,
-              endLineNumber: entry.lineNumber,
-              repositoryName: entry.annotation.repositoryName,
-              repositoryRelativePath: entry.annotation.repositoryRelativePath,
-            })}`}
-            onPress={() => removeAnnotation(entry.annotation.id)}
-          />
-        </View>
-        <If when={isEditing()}>
-          <View class="gap-1 pt-0.5">
-            <BaseInput
-              value={editingCommentDraft()}
-              onChange={({ value: next }) => editingCommentDraft.set(next)}
-              onSubmit={saveEditComment}
-              onKeyDown={(event) => {
-                if (event.isComposing) return;
-                if (event.key === "Escape") cancelEditComment();
-              }}
-              autoFocus
-              placeholder="Edit review comment…"
-              class="h-7 w-full rounded-md border border-border/60 bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
-            />
-            <View class="flex-row items-center justify-end gap-1.5">
-              <Button
-                size="xs"
-                variant="ghost"
-                label="Cancel"
-                onPress={cancelEditComment}
-                class="h-6 px-2 text-xs"
-              />
-              <Button
-                size="xs"
-                variant="default"
-                label="Save"
-                disabled={editingCommentDraft().trim() === ""}
-                onPress={saveEditComment}
-                class="h-6 px-2 text-xs"
-              />
-            </View>
-          </View>
-        </If>
-        <If when={!isEditing() && entry.annotation.comment !== ""}>
-          <Text class="text-xs text-foreground select-text">
-            {entry.annotation.comment}
-          </Text>
-        </If>
-      </View>
-    );
+    return <ReviewAnnotationCard entry={entry} review={review} />;
   };
 
   const renderTreeItem = (entry: TreeEntry) => {
@@ -4964,16 +2438,6 @@ export function ChangesTab(props: ChangesTabProps) {
     if (w === null) return false;
     return w.end - w.start < windowItems().length;
   });
-
-  const hasReviewBar = computed(
-    () =>
-      totalReviewCount() > 0 ||
-      fileCommentDraft() !== null ||
-      detachedDraft() !== null ||
-      reviewOpenNotice() !== null ||
-      localReviewWrite() === "failed" ||
-      localReviewWrite() === "saving",
-  );
 
   const emptyChangesDescription = computed(() => {
     const scope = diffScope();
@@ -6323,449 +3787,7 @@ export function ChangesTab(props: ChangesTabProps) {
 
         {/* Compact Review Comments bar — shown when comments, composer, or notices exist */}
         <If when={hasReviewBar()}>
-          <View
-            testID="vcs-review-panel"
-            class="shrink-0 border-t border-border/60 bg-muted/20 px-3 py-2 gap-1.5"
-          >
-            <View class="flex-row items-center gap-1.5">
-              <BaseButton
-                onPress={() => reviewDrawerOpen.update((open) => !open)}
-                accessibilityLabel={
-                  reviewDrawerOpen() ? "Collapse review comments" : "Expand review comments"
-                }
-                class="flex-1 min-w-0 flex-row items-center gap-1.5"
-              >
-                <UiIcon
-                  name={reviewDrawerOpen() ? "chevronDown" : "chevronRight"}
-                  class="size-3.5 shrink-0 tint-muted-foreground"
-                />
-                <UiIcon name="messageSquare" class="size-3.5 shrink-0 tint-muted-foreground" />
-                <If when={localReviewWrite() === "saving"} else={
-                  <View class="flex-row items-center gap-1.5 min-w-0">
-                    <Text class="truncate text-xs font-medium text-muted-foreground">
-                      Review comments
-                    </Text>
-                    <Badge
-                      variant="secondary"
-                      label={`${totalReviewCount()}`}
-                      class="h-4 px-1.5 font-mono text-[10px]"
-                    />
-                  </View>
-                }>
-                  <Text class="truncate text-xs text-muted-foreground" testID="vcs-review-saving">
-                    Saving locally…
-                  </Text>
-                </If>
-              </BaseButton>
-              <If when={totalReviewCount() > 0}>
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  label="Clear all"
-                  onPress={clearAnnotations}
-                  testID="vcs-clear-review"
-                  class="h-6 px-2 text-xs"
-                />
-              </If>
-              <Button
-                size="xs"
-                variant="default"
-                label={sendReviewButtonLabel(totalReviewCount(), reviewBusy())}
-                disabled={!canSendReview()}
-                onPress={() => void sendReview()}
-                testID="vcs-send-review"
-                class="h-6 px-2 text-xs"
-              >
-                <If when={reviewBusy()}>
-                  <Spinner class="size-3" />
-                </If>
-              </Button>
-            </View>
-
-            <If when={fileCommentDraft() !== null}>
-              <Card
-                class="gap-0 rounded-md border-primary/40 bg-background py-0 shadow-none"
-                testID="vcs-file-comment-composer"
-              >
-                <CardContent class="gap-1.5 p-2">
-                  <View class="flex-row items-center gap-1.5">
-                    <UiIcon name="messageSquare" class="size-3 shrink-0 tint-primary" />
-                    <Text class="min-w-0 flex-1 truncate font-mono text-xs font-medium text-foreground">
-                      {fileCommentDraft()?.filePath ?? ""}
-                    </Text>
-                    <CompactSelect
-                      items={[
-                        { value: "new", title: "New" },
-                        { value: "old", title: "Old" },
-                      ]}
-                      value={fileCommentDraft()?.side ?? "new"}
-                      size="xs"
-                      onValueChange={({ value }) => {
-                        if (value !== "old" && value !== "new") return;
-                        fileCommentDraft.update((current) =>
-                          current === null ? null : { ...current, side: value },
-                        );
-                      }}
-                      accessibilityLabel="Diff side"
-                      testID="vcs-file-comment-side"
-                      class="w-[68px]"
-                    />
-                    <BaseInput
-                      value={fileCommentDraft()?.startLine ?? ""}
-                      onChange={({ value }) => {
-                        fileCommentError.set(null);
-                        fileCommentDraft.update((current) =>
-                          current === null ? null : { ...current, startLine: value },
-                        );
-                      }}
-                      placeholder="Start"
-                      accessibilityLabel="Start line"
-                      testID="vcs-file-comment-start-line"
-                      class="h-6 w-14 rounded-md border border-border/60 bg-background px-1.5 font-mono text-xs text-foreground"
-                    />
-                    <Text class="text-xs text-muted-foreground">–</Text>
-                    <BaseInput
-                      value={fileCommentDraft()?.endLine ?? ""}
-                      onChange={({ value }) => {
-                        fileCommentError.set(null);
-                        fileCommentDraft.update((current) =>
-                          current === null ? null : { ...current, endLine: value },
-                        );
-                      }}
-                      placeholder="End"
-                      accessibilityLabel="End line"
-                      testID="vcs-file-comment-end-line"
-                      class="h-6 w-14 rounded-md border border-border/60 bg-background px-1.5 font-mono text-xs text-foreground"
-                    />
-                  </View>
-                  <If when={fileCommentPreviewSnippet() !== ""}>
-                    <View class="rounded border border-border/50 bg-muted/40 px-2 py-1">
-                      <Text
-                        class="font-mono text-[11px] text-muted-foreground select-text"
-                        testID="vcs-file-comment-snippet"
-                      >
-                        {fileCommentPreviewSnippet()}
-                      </Text>
-                    </View>
-                  </If>
-                  <BaseInput
-                    value={fileCommentDraft()?.body ?? ""}
-                    onChange={({ value }) => {
-                      fileCommentError.set(null);
-                      fileCommentDraft.update((current) =>
-                        current === null ? null : { ...current, body: value },
-                      );
-                    }}
-                    onSubmit={submitFileComment}
-                    onKeyDown={(event) => {
-                      if (event.isComposing) return;
-                      if (event.key === "Escape") cancelFileCommentComposer();
-                    }}
-                    autoFocus
-                    placeholder="Add a review comment for this line range…"
-                    accessibilityLabel="Review comment body"
-                    testID="vcs-file-comment-body"
-                    class="h-7 w-full rounded-md border border-border/60 bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
-                  />
-                  <If when={fileCommentError() !== null}>
-                    <Text class="text-xs text-red-600 dark:text-red-400">
-                      {fileCommentError() ?? ""}
-                    </Text>
-                  </If>
-                  <View class="flex-row items-center justify-end gap-1.5">
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      label="Cancel"
-                      onPress={cancelFileCommentComposer}
-                      testID="vcs-file-comment-cancel"
-                      class="h-6 px-2 text-xs"
-                    />
-                    <Button
-                      size="xs"
-                      variant="default"
-                      label="Add comment"
-                      disabled={(fileCommentDraft()?.body ?? "").trim() === ""}
-                      onPress={submitFileComment}
-                      testID="vcs-file-comment-submit"
-                      class="h-6 px-2 text-xs"
-                    />
-                  </View>
-                </CardContent>
-              </Card>
-            </If>
-
-            <If when={localReviewWrite() === "failed"}>
-              <Alert variant="destructive" icon="circle-alert" class="px-2 py-1.5" testID="vcs-review-storage-failed">
-                <AlertDescription
-                  description="Could not save reviews on this device. Recent edits may be lost on reload."
-                  class="text-xs"
-                />
-              </Alert>
-            </If>
-            <If when={reviewOpenNotice() !== null}>
-              <Alert
-                variant="default"
-                icon="triangle-alert"
-                class="border-amber-500/30 bg-amber-500/10 px-2 py-1.5"
-                testID="vcs-review-open-notice"
-              >
-                <AlertDescription
-                  description={reviewOpenNotice() ?? ""}
-                  class="text-xs text-amber-800 dark:text-amber-300"
-                />
-              </Alert>
-            </If>
-            <If when={detachedDraft() !== null}>
-              <Alert
-                variant="default"
-                icon="triangle-alert"
-                class="border-amber-500/40 bg-amber-500/10 px-2 py-1.5"
-                testID="vcs-review-draft-kept"
-              >
-                <AlertDescription class="gap-1">
-                  <Text
-                    class="text-xs text-amber-800 dark:text-amber-300"
-                    testID="vcs-review-draft-kept-location"
-                  >
-                    {`Draft kept — ${detachedDraftLocation()} is not in the current diff.`}
-                  </Text>
-                  <If when={(detachedDraft()?.text ?? "") !== ""}>
-                    <Text
-                      class="text-xs font-mono text-foreground select-text"
-                      testID="vcs-review-draft-text"
-                    >
-                      {detachedDraft()?.text ?? ""}
-                    </Text>
-                  </If>
-                  <Button
-                    size="xs"
-                    variant="ghost"
-                    label="Discard draft"
-                    onPress={discardDetachedDraft}
-                    testID="vcs-review-draft-discard"
-                    class="h-6 self-start px-2 text-xs"
-                  />
-                </AlertDescription>
-              </Alert>
-            </If>
-
-            <If when={reviewDrawerOpen() && totalReviewCount() > 0}>
-              <Scroll style={{ maxHeight: 200 }} contentClass="gap-1" testID="vcs-review-annotations">
-                <Each of={resolvedActiveAnnotations()} key={(entry) => entry.annotation.id}>
-                  {(entry) => {
-                    const isEditing = computed(
-                      () =>
-                        editingCommentKind() === "annotation" &&
-                        editingCommentId() === entry().annotation.id,
-                    );
-                    return (
-                      <View
-                        class="gap-1 rounded-md border border-border/60 bg-background px-2 py-1.5"
-                        testID={`vcs-review-annotation-${entry().annotation.id}`}
-                      >
-                        <View class="flex-row items-center gap-1.5">
-                          <BaseButton
-                            onPress={() => openAnnotationSource(entry().annotation.id)}
-                            accessibilityLabel={`Open ${resolvedAnnotationLocation(entry())} in Files`}
-                            testID={`vcs-review-annotation-open-${entry().annotation.id}`}
-                            class="flex-1 min-w-0 flex-row items-center gap-1.5 rounded-md active:opacity-80"
-                          >
-                            <UiIcon name="fileCode" class="size-3 shrink-0 tint-muted-foreground" />
-                            <Text class="flex-1 min-w-0 truncate text-xs font-mono font-medium text-foreground">
-                              {resolvedAnnotationLocation(entry())}
-                            </Text>
-                          </BaseButton>
-                          <Badge
-                            variant="secondary"
-                            label={`${entry().annotation.side} · ${
-                              entry().lines.length > 1
-                                ? entry().rangeLabel
-                                : entry().annotation.lineKind === "add"
-                                  ? "added"
-                                  : entry().annotation.lineKind === "del"
-                                    ? "deleted"
-                                    : "context"
-                            }`}
-                            class="h-4 shrink-0 px-1.5 text-[10px] font-normal"
-                          />
-                          <UiIconButton
-                            icon="pencil"
-                            size="xs"
-                            accessibilityLabel={`Edit review comment on ${resolvedAnnotationLocation(entry())}`}
-                            onPress={() =>
-                              startEditAnnotation(
-                                entry().annotation.id,
-                                entry().annotation.comment,
-                              )
-                            }
-                            testID={`vcs-review-annotation-edit-${entry().annotation.id}`}
-                          />
-                          <UiIconButton
-                            icon="trash"
-                            size="xs"
-                            tone="danger"
-                            accessibilityLabel={`Delete review comment on ${reviewLocationLabel({
-                              filePath: entry().annotation.filePath,
-                              lineNumber: entry().startLineNumber,
-                              endLineNumber: entry().lineNumber,
-                              repositoryName: entry().annotation.repositoryName,
-                              repositoryRelativePath:
-                                entry().annotation.repositoryRelativePath,
-                            })}`}
-                            onPress={() => removeAnnotation(entry().annotation.id)}
-                            testID={`vcs-review-annotation-delete-${entry().annotation.id}`}
-                          />
-                        </View>
-                        <If when={isEditing()}>
-                          <View class="gap-1 pt-0.5">
-                            <BaseInput
-                              value={editingCommentDraft()}
-                              onChange={({ value }) => editingCommentDraft.set(value)}
-                              onSubmit={saveEditComment}
-                              onKeyDown={(event) => {
-                                if (event.isComposing) return;
-                                if (event.key === "Escape") cancelEditComment();
-                              }}
-                              autoFocus
-                              placeholder="Edit review comment…"
-                              testID={`vcs-review-annotation-edit-input-${entry().annotation.id}`}
-                              class="h-7 w-full rounded-md border border-border/60 bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
-                            />
-                            <View class="flex-row items-center justify-end gap-1.5">
-                              <Button
-                                size="xs"
-                                variant="ghost"
-                                label="Cancel"
-                                onPress={cancelEditComment}
-                                class="h-6 px-2 text-xs"
-                              />
-                              <Button
-                                size="xs"
-                                variant="default"
-                                label="Save"
-                                disabled={editingCommentDraft().trim() === ""}
-                                onPress={saveEditComment}
-                                testID={`vcs-review-annotation-edit-save-${entry().annotation.id}`}
-                                class="h-6 px-2 text-xs"
-                              />
-                            </View>
-                          </View>
-                        </If>
-                        <If when={!isEditing() && entry().annotation.comment !== ""}>
-                          <Text class="text-xs text-foreground select-text">
-                            {entry().annotation.comment}
-                          </Text>
-                        </If>
-                      </View>
-                    );
-                  }}
-                </Each>
-
-                <Each of={localComments()} key={(comment) => comment.id}>
-                  {(comment) => {
-                    const rangeLabel = computed(() =>
-                      localDiffCommentRangeLabel(comment()),
-                    );
-                    const isEditing = computed(
-                      () =>
-                        editingCommentKind() === "local" &&
-                        editingCommentId() === comment().id,
-                    );
-                    return (
-                      <View
-                        class="gap-1 rounded-md border border-border/60 bg-background px-2 py-1.5"
-                        testID={`vcs-local-comment-${comment().id}`}
-                      >
-                        <View class="flex-row items-center gap-1.5">
-                          <BaseButton
-                            onPress={() => jumpToFile(comment().filePath)}
-                            accessibilityLabel={`Jump to ${comment().filePath}:${rangeLabel()}`}
-                            testID={`vcs-local-comment-open-${comment().id}`}
-                            class="flex-1 min-w-0 flex-row items-center gap-1.5 rounded-md active:opacity-80"
-                          >
-                            <UiIcon name="fileCode" class="size-3 shrink-0 tint-muted-foreground" />
-                            <Text class="flex-1 min-w-0 truncate text-xs font-mono font-medium text-foreground">
-                              {`${comment().filePath}:${rangeLabel()}`}
-                            </Text>
-                          </BaseButton>
-                          <Badge
-                            variant="secondary"
-                            label={`${comment().side} · ${rangeLabel()}`}
-                            class="h-4 shrink-0 px-1.5 text-[10px] font-normal"
-                          />
-                          <UiIconButton
-                            icon="pencil"
-                            size="xs"
-                            accessibilityLabel={`Edit review comment on ${comment().filePath}:${rangeLabel()}`}
-                            onPress={() =>
-                              startEditLocalComment(comment().id, comment().body)
-                            }
-                            testID={`vcs-local-comment-edit-${comment().id}`}
-                          />
-                          <UiIconButton
-                            icon="trash"
-                            size="xs"
-                            tone="danger"
-                            accessibilityLabel={`Delete review comment on ${comment().filePath}:${rangeLabel()}`}
-                            onPress={() => removeLocalComment(comment().id)}
-                            testID={`vcs-local-comment-delete-${comment().id}`}
-                          />
-                        </View>
-                        <If when={comment().lineSnippet.trim() !== ""}>
-                          <View class="rounded border border-border/40 bg-muted/35 px-2 py-1">
-                            <Text class="font-mono text-[11px] text-muted-foreground select-text">
-                              {comment().lineSnippet}
-                            </Text>
-                          </View>
-                        </If>
-                        <If when={isEditing()}>
-                          <View class="gap-1 pt-0.5">
-                            <BaseInput
-                              value={editingCommentDraft()}
-                              onChange={({ value }) => editingCommentDraft.set(value)}
-                              onSubmit={saveEditComment}
-                              onKeyDown={(event) => {
-                                if (event.isComposing) return;
-                                if (event.key === "Escape") cancelEditComment();
-                              }}
-                              autoFocus
-                              placeholder="Edit review comment…"
-                              testID={`vcs-local-comment-edit-input-${comment().id}`}
-                              class="h-7 w-full rounded-md border border-border/60 bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring"
-                            />
-                            <View class="flex-row items-center justify-end gap-1.5">
-                              <Button
-                                size="xs"
-                                variant="ghost"
-                                label="Cancel"
-                                onPress={cancelEditComment}
-                                class="h-6 px-2 text-xs"
-                              />
-                              <Button
-                                size="xs"
-                                variant="default"
-                                label="Save"
-                                disabled={editingCommentDraft().trim() === ""}
-                                onPress={saveEditComment}
-                                testID={`vcs-local-comment-edit-save-${comment().id}`}
-                                class="h-6 px-2 text-xs"
-                              />
-                            </View>
-                          </View>
-                        </If>
-                        <If when={!isEditing()}>
-                          <Text class="text-xs text-foreground select-text">
-                            {comment().body}
-                          </Text>
-                        </If>
-                      </View>
-                    );
-                  }}
-                </Each>
-              </Scroll>
-            </If>
-          </View>
+          <ChangesReviewPanel review={review} onJumpToFile={jumpToFile} />
         </If>
       </If>
       <Dialog
