@@ -325,7 +325,7 @@ function rel(file) {
     "src/ui/ChangesTab.tsx": 7000,
     "src/ui/ChatComposer.tsx": 6500,
     "src/ui/Sidebar.tsx": 6250,
-    "src/ui/FilesTab.tsx": 4750,
+    "src/ui/FilesTab.tsx": 750,
     "src/ui/SettingsDialog.tsx": 3750,
     "src/ui/Workspace.tsx": 3000,
   };

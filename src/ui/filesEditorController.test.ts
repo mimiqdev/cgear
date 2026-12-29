@@ -1,0 +1,261 @@
+import { expect, test } from "nsh/test";
+import { signal } from "nsh";
+
+import type { FileContent, FileWriteRequest, FileWriteResult } from "../contracts";
+import {
+  createFilesEditorController,
+  editorPositionToOffset,
+  formatFileQuoteSnippet,
+  isValidSelectionPageBounds,
+  offsetToEditorPosition,
+  selectionSnapshotFromOffsets,
+} from "./filesEditorController";
+
+function fileContent(overrides: Partial<FileContent> = {}): FileContent {
+  return {
+    path: "src/app.ts",
+    exists: true,
+    content: "line 1\nline 2\nline 3",
+    sha256: "sha-1",
+    sizeBytes: 20,
+    binary: false,
+    truncated: false,
+    ...overrides,
+  };
+}
+
+function setup(overrides: { isTopicLead?: boolean; pinned?: boolean } = {}) {
+  const environmentId = signal<string | null>("env-1");
+  const threadId = signal<string | null>("thread-1");
+  const isTopicLead = signal(overrides.isTopicLead ?? false);
+  const draftRevision = signal(0);
+  let draft = "";
+  let epoch = 1;
+  const selectedTreeIds: string[] = [];
+  const expandedAncestors: string[] = [];
+  const readCalls: Array<{ path: string; signal: AbortSignal | undefined }> = [];
+  const writeCalls: FileWriteRequest[] = [];
+  let nextRead: (path: string, abortSignal?: AbortSignal) => Promise<FileContent> = async (path) =>
+    fileContent({ path });
+  let nextWrite: (request: FileWriteRequest) => Promise<FileWriteResult> = async (request) => ({
+    path: request.path,
+    sha256: "sha-2",
+    conflict: false,
+    missing: false,
+  });
+
+  const editor = createFilesEditorController({
+    registry: {
+      activeStore: () => null,
+      getConnection: () =>
+        overrides.pinned === true
+          ? {
+              saved: {
+                host: "host.local",
+                port: 443,
+                useTls: true,
+                serverPublicKey: "pinned-key",
+              },
+            }
+          : null,
+      fetchAttachmentBytes: async () => {
+        throw new Error("unused");
+      },
+      fetchWorkspaceRawFileBytes: async () => ({
+        contentType: "image/svg+xml",
+        bytes: new Uint8Array([60, 115, 118, 103, 47, 62]),
+      }),
+      attachmentUrl: () => null,
+      workspaceRawFileUrl: (_env, _tid, path) => `https://host.local/raw/${path}`,
+      readFile: (_env, _tid, path, abortSignal) => {
+        readCalls.push({ path, signal: abortSignal });
+        return nextRead(path, abortSignal);
+      },
+      writeFile: (_env, _tid, request) => {
+        writeCalls.push(request);
+        return nextWrite(request);
+      },
+      getDraft: () => draft,
+      setDraft: async (_env, _tid, next) => {
+        draft = next;
+        draftRevision.update((r) => r + 1);
+      },
+      draftRevision,
+    },
+    environmentId,
+    threadId,
+    isTopicLead,
+    isCurrentContext: (env, tid, e) =>
+      e === epoch && environmentId() === env && threadId() === tid,
+    getContextEpoch: () => epoch,
+    onSelectTreeId: (path) => selectedTreeIds.push(path),
+    onExpandAncestors: (path) => expandedAncestors.push(path),
+    knownFileSizeBytes: (path) => (path.endsWith(".png") ? 2048 : 0),
+  });
+
+  editor.beginContext("env-1", "thread-1");
+
+  return {
+    editor,
+    environmentId,
+    threadId,
+    isTopicLead,
+    selectedTreeIds,
+    expandedAncestors,
+    readCalls,
+    writeCalls,
+    setNextRead: (fn: typeof nextRead) => {
+      nextRead = fn;
+    },
+    setNextWrite: (fn: typeof nextWrite) => {
+      nextWrite = fn;
+    },
+    getDraft: () => draft,
+    bumpEpoch: () => {
+      epoch += 1;
+    },
+  };
+}
+
+test("editor position helpers round-trip offsets and clamp out-of-range inputs", () => {
+  const text = "alpha\nbeta\ngamma";
+  expect(offsetToEditorPosition(text, 0)).toEqual({ line: 0, column: 0 });
+  expect(offsetToEditorPosition(text, 7)).toEqual({ line: 1, column: 1 });
+  expect(offsetToEditorPosition(text, 999)).toEqual({ line: 2, column: 5 });
+  expect(editorPositionToOffset(text, { line: 1, column: 1 })).toBe(7);
+  expect(editorPositionToOffset(text, { line: 1, column: 99 })).toBe(10);
+  expect(editorPositionToOffset(text, { line: 99, column: 0 })).toBe(text.length);
+});
+
+test("formatFileQuoteSnippet escalates backtick fences and handles optional notes", () => {
+  expect(formatFileQuoteSnippet("a.ts", 3, 3, "const x = 1;", "")).toBe(
+    "> `a.ts:L3`\n```\nconst x = 1;\n```",
+  );
+  expect(formatFileQuoteSnippet("a.ts", 3, 5, "```ts\ncode\n```", "check this")).toBe(
+    "> `a.ts:L3-L5`\n````\n```ts\ncode\n```\n````\ncheck this",
+  );
+});
+
+test("selectionSnapshotFromOffsets and isValidSelectionPageBounds validate inputs", () => {
+  expect(selectionSnapshotFromOffsets("hello\nworld", 0, 5)).toEqual({
+    text: "hello",
+    startLine: 1,
+    endLine: 1,
+    startOffset: 0,
+    endOffset: 5,
+  });
+  expect(selectionSnapshotFromOffsets("   ", 0, 3)).toBeNull();
+  expect(isValidSelectionPageBounds({ origin: { x: 0, y: 0 }, size: { width: 10, height: 0 } })).toBe(true);
+  expect(isValidSelectionPageBounds({ origin: { x: 0, y: 0 }, size: { width: 0, height: 0 } })).toBe(false);
+});
+
+test("openFile skips readFile for binary images and keeps SVG readable with inline preview", async () => {
+  const { editor, readCalls, setNextRead } = setup();
+
+  await editor.openFile("assets/logo.png");
+  expect(readCalls).toHaveLength(0);
+  expect(editor.openedFile()?.binary).toBe(true);
+  expect(editor.openedFile()?.sizeBytes).toBe(2048);
+  expect(editor.isPureBinaryPreview()).toBe(true);
+
+  setNextRead(async (path) => fileContent({ path, content: "<svg viewBox='0 0 1 1'/>" }));
+  await editor.openFile("assets/icon.svg");
+  expect(readCalls).toHaveLength(1);
+  expect(editor.currentPreviewResolution()?.category).toBe("svg");
+  expect(editor.activePreviewMode()).toBe("preview");
+  expect(editor.isPureBinaryPreview()).toBe(false);
+
+  editor.handlePreviewModeChange("source");
+  expect(editor.activePreviewMode()).toBe("source");
+  editor.handlePreviewModeChange("table");
+  expect(editor.activePreviewMode()).toBe("source");
+});
+
+test("edit, save, conflict and discard flow preserves revisions and draft", async () => {
+  const { editor, writeCalls, setNextWrite } = setup();
+  await editor.openFile("src/app.ts");
+  expect(editor.draftDirty()).toBe(false);
+
+  editor.handleEditorChange("line 1\nedited");
+  expect(editor.draftDirty()).toBe(true);
+  expect(editor.canSave()).toBe(true);
+
+  setNextWrite(async (req) => ({
+    path: req.path,
+    sha256: "sha-disk",
+    conflict: true,
+    missing: false,
+    diskContent: "line 1\ndisk change",
+  }));
+  await editor.save();
+  expect(writeCalls[0]).toEqual({
+    path: "src/app.ts",
+    content: "line 1\nedited",
+    ifRevisions: ["sha-1"],
+  });
+  expect(editor.conflict()?.conflict).toBe(true);
+  expect(editor.conflictDiff()).not.toBeNull();
+
+  editor.requestConflictDiscard();
+  expect(editor.conflictDiscardConfirm()).toBe(true);
+  editor.cancelConflictDiscard();
+  expect(editor.conflictDiscardConfirm()).toBe(false);
+
+  setNextWrite(async (req) => ({
+    path: req.path,
+    sha256: "sha-overwritten",
+    conflict: false,
+    missing: false,
+  }));
+  await editor.save("overwrite");
+  expect(writeCalls[1]?.ifRevisions).toEqual(["sha-disk"]);
+  expect(editor.conflict()).toBeNull();
+  expect(editor.draftDirty()).toBe(false);
+  expect(editor.openedFile()?.sha256).toBe("sha-overwritten");
+});
+
+test("insertQuoteRange clamps reversed bounds and writes snippet to composer draft", async () => {
+  const { editor, getDraft } = setup();
+  await editor.openFile("src/app.ts");
+  editor.quoteStartLine.set("3");
+  editor.quoteEndLine.set("1");
+  editor.quoteNote.set("Look here");
+
+  editor.insertQuoteRange();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  expect(getDraft()).toContain("> `src/app.ts:L1-L3`");
+  expect(getDraft()).toContain("line 1\nline 2\nline 3");
+  expect(getDraft()).toContain("Look here");
+});
+
+test("handleMarkdownFileLink rejects unsafe URLs and resolves relative file links with line numbers", async () => {
+  const { editor, readCalls, expandedAncestors } = setup();
+  await editor.openFile("docs/guide.md");
+  readCalls.length = 0;
+
+  editor.handleMarkdownFileLink("javascript:alert(1)");
+  expect(readCalls).toHaveLength(0);
+
+  editor.handleMarkdownFileLink("../src/app.ts#L2");
+  await Promise.resolve();
+  expect(expandedAncestors).toContain("src/app.ts");
+  expect(readCalls[0]?.path).toBe("src/app.ts");
+});
+
+test("isTopicLead suppresses openFile and forgetEnvironment resets only matching environment", async () => {
+  const topic = setup({ isTopicLead: true });
+  await topic.editor.openFile("src/app.ts");
+  expect(topic.readCalls).toHaveLength(0);
+
+  const normal = setup();
+  await normal.editor.openFile("src/app.ts");
+  expect(normal.editor.openedFile()?.path).toBe("src/app.ts");
+
+  normal.editor.forgetEnvironment("other-env");
+  expect(normal.editor.openedFile()?.path).toBe("src/app.ts");
+
+  normal.editor.forgetEnvironment("env-1");
+  expect(normal.editor.openedFile()).toBeNull();
+});
