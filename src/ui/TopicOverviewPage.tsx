@@ -86,6 +86,9 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
   const briefError = signal<string | null>(null);
 
   const selectedMemoryId = signal<TopicMemoryEntryId | null>(null);
+  const narrowShowMemoryDetail = signal(false);
+  const memorySearchQuery = signal("");
+  const memoryKindFilter = signal<TopicMemoryKind | "all">("all");
   const showSuperseded = signal(false);
   const memoryEditorMode = signal<"none" | "create" | "edit">("none");
   const editingEntry = signal<TopicMemoryEntry | null>(null);
@@ -104,10 +107,13 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
   const historyError = signal<string | null>(null);
 
   const linkProjectId = signal("");
+  const projectNoteDrafts = signal<Record<string, string>>({});
   const grantTargetTopicId = signal("");
   const askGrants = signal<TopicAskGrant[]>([]);
   const scopeBusy = signal(false);
   const scopeError = signal<string | null>(null);
+
+  const measuredWidth = signal<number | null>(null);
 
   const workersViewMode = signal<"list" | "dag">("list");
   const acceptanceBusyTaskId = signal<string | null>(null);
@@ -145,8 +151,30 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     return props.topic;
   });
 
+  const leadThreadShell = computed(() => {
+    const s = store();
+    if (!s) return null;
+    return s.threads().find((t) => t.id === liveTopic().leadThreadId) ?? null;
+  });
+
+  const topicPendingAttention = computed(() =>
+    props.registry.getTopicPendingAttention(props.environmentId, liveTopic().id),
+  );
+
+  const leadWaiting = computed(() => {
+    const lead = leadThreadShell();
+    if (lead !== null && (lead.status === "waiting_approval" || lead.pendingRequestCount > 0)) {
+      return true;
+    }
+    const leadId = liveTopic().leadThreadId;
+    return topicPendingAttention().some(
+      (entry) =>
+        entry.item.threadId === leadId && entry.item.requestKind !== "automation_paused",
+    );
+  });
+
   const isArchived = computed(() => isTopicArchived(liveTopic()));
-  const statusPill = computed(() => resolveTopicStatusPill(liveTopic()));
+  const statusPill = computed(() => resolveTopicStatusPill(liveTopic(), leadWaiting()));
 
   const effectiveWorkerCeiling = computed<RuntimeMode>(() =>
     narrowRuntimeModeToCeiling(liveTopic().workerRuntimeCeiling, sessionCeiling()),
@@ -184,12 +212,6 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     const s = store();
     if (!s) return null;
     return s.getThreadDetail(liveTopic().leadThreadId);
-  });
-
-  const leadThreadShell = computed(() => {
-    const s = store();
-    if (!s) return null;
-    return s.threads().find((t) => t.id === liveTopic().leadThreadId) ?? null;
   });
 
   const leadSessionEpoch = computed(
@@ -234,10 +256,6 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
 
   const activeMemories = computed(() =>
     allSortedMemories().filter((e) => e.status === "active"),
-  );
-
-  const topicPendingAttention = computed(() =>
-    props.registry.getTopicPendingAttention(props.environmentId, liveTopic().id),
   );
 
   const topicAttentionByThread = computed<ReadonlyMap<ThreadId, number>>(() => {
@@ -431,6 +449,9 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       briefReloading.set(false);
       briefError.set(null);
       selectedMemoryId.set(null);
+      narrowShowMemoryDetail.set(false);
+      memorySearchQuery.set("");
+      memoryKindFilter.set("all");
       memoryEditorMode.set("none");
       editingEntry.set(null);
       historyEntry.set(null);
@@ -438,6 +459,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       historyLoading.set(false);
       historyError.set(null);
       linkProjectId.set("");
+      projectNoteDrafts.set({});
       scopeError.set(null);
       loadError.set(null);
     }
@@ -601,6 +623,26 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     memoryEditorMode.set("edit");
   };
 
+  const memoryEditorDirty = computed(() => {
+    const mode = memoryEditorMode();
+    if (mode === "none") return false;
+    if (mode === "create") {
+      return memSlug().trim() !== "" || memContent().trim() !== "";
+    }
+    const editing = editingEntry();
+    if (!editing) return false;
+    return (
+      memKind() !== editing.kind ||
+      memContent() !== editing.content ||
+      memLocked() !== editing.locked ||
+      memProjectId() !== (editing.projectId ?? "")
+    );
+  });
+
+  const handleEditorDirtyWarning = () => {
+    memError.set("Save or cancel your unsaved changes before switching entries.");
+  };
+
   const cancelEditMemory = () => {
     memoryEditorMode.set("none");
     editingEntry.set(null);
@@ -639,10 +681,19 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
       });
       memoryEditorMode.set("none");
       editingEntry.set(null);
+      if (!editing) {
+        memorySearchQuery.set("");
+        memoryKindFilter.set("all");
+      }
       lastFetchedKey = "";
       await refreshDetail();
       const created = untracked(allSortedMemories).find((e) => e.slug === slug);
-      if (created) selectedMemoryId.set(created.id);
+      if (created) {
+        selectedMemoryId.set(created.id);
+        if (!memoryWideLayout()) {
+          narrowShowMemoryDetail.set(true);
+        }
+      }
       toast.success(editing ? "Memory updated" : "Memory added");
     } catch (err) {
       memError.set(describeError(err));
@@ -838,6 +889,15 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     }
   };
 
+  const clearProjectNoteDraft = (projectId: ProjectId) => {
+    projectNoteDrafts.update((prev) => {
+      if (!(projectId in prev)) return prev;
+      const next = { ...prev };
+      delete next[projectId];
+      return next;
+    });
+  };
+
   const updateProjectBinding = async (
     projectId: ProjectId,
     isPrimary: boolean,
@@ -853,6 +913,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
         isPrimary,
         note: note.trim(),
       });
+      clearProjectNoteDraft(projectId);
       lastFetchedKey = "";
       await refreshDetail();
       toast.success(isPrimary ? "Primary project updated" : "Project role note saved");
@@ -872,6 +933,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
         topicId: liveTopic().id,
         projectId,
       });
+      clearProjectNoteDraft(projectId);
       lastFetchedKey = "";
       await refreshDetail();
       toast.success("Project unlinked");
@@ -979,10 +1041,12 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     rolloverBusy.set(true);
     rolloverError.set(null);
     try {
+      const defaultModel = liveTopic().defaultModelSelection;
       const receipt = await props.registry.dispatchCommand(props.environmentId, {
         type: "topicLeadRolloverSession",
         commandId: `cmd_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
         topicId: liveTopic().id,
+        ...(defaultModel !== undefined ? { modelSelection: defaultModel } : {}),
       });
       if (receipt.status === "rejected") {
         rolloverError.set(receipt.error ?? "Session rollover rejected");
@@ -1019,12 +1083,12 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     }),
   );
 
-  const viewportWidth = computed(() => windowSize().width);
-  const showSecondaryMeta = computed(() => viewportWidth() >= 520);
-  const overviewWideLayout = computed(() => viewportWidth() >= 900);
-  const memoryWideLayout = computed(() => viewportWidth() >= 860);
+  const containerWidth = computed(() => measuredWidth() ?? windowSize().width);
+  const showSecondaryMeta = computed(() => containerWidth() >= 520);
+  const overviewWideLayout = computed(() => containerWidth() >= 900);
+  const memoryWideLayout = computed(() => containerWidth() >= 860);
   const workerWaveGroups = computed(() =>
-    buildTopicWorkerWaveGroups(workerDag(), viewportWidth()),
+    buildTopicWorkerWaveGroups(workerDag(), containerWidth()),
   );
 
   const tabs = computed<{ key: TopicOverviewTab; label: string }[]>(() => [
@@ -1035,8 +1099,16 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
   ]);
 
   const jumpToMemoryEntry = (entryId: TopicMemoryEntryId) => {
+    memorySearchQuery.set("");
+    memoryKindFilter.set("all");
+    if (memoryEditorMode() === "edit" && editingEntry()?.id === entryId) {
+      narrowShowMemoryDetail.set(true);
+      activeTab.set("memory");
+      return;
+    }
     selectedMemoryId.set(entryId);
     memoryEditorMode.set("none");
+    narrowShowMemoryDetail.set(true);
     activeTab.set("memory");
   };
 
@@ -1044,6 +1116,12 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
     <View
       testID="topic-overview-page"
       class="flex-1 min-h-0 flex-col bg-background"
+      onLayout={(event) => {
+        const w = Math.round(event.bounds.size.width);
+        if (w > 0 && w !== untracked(measuredWidth)) {
+          measuredWidth.set(w);
+        }
+      }}
     >
       {/* Compact Fixed Header */}
       <View
@@ -1067,6 +1145,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
                   classList={{
                     "bg-emerald-500/12": statusPill().tone === "emerald",
                     "bg-amber-500/12": statusPill().tone === "amber",
+                    "bg-destructive/12": statusPill().tone === "destructive",
                     "bg-muted": statusPill().tone === "muted",
                   }}
                 >
@@ -1075,6 +1154,7 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
                     classList={{
                       "text-emerald-700 dark:text-emerald-400": statusPill().tone === "emerald",
                       "text-amber-700 dark:text-amber-400": statusPill().tone === "amber",
+                      "text-destructive": statusPill().tone === "destructive",
                       "text-muted-foreground": statusPill().tone === "muted",
                     }}
                   >
@@ -1209,12 +1289,14 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
             themeStyle={() => props.registry.themeStyle()}
             wideLayout={overviewWideLayout}
             topic={liveTopic}
+            leadWaiting={leadWaiting}
             workers={workers}
             topicAttentionByThread={topicAttentionByThread}
             acceptanceBusyTaskId={acceptanceBusyTaskId}
             onRecordUserAcceptance={(task, state) => void recordUserAcceptance(task, state)}
             onOpenWorkerThread={props.onOpenWorkerThread}
             onOpenLeadMessage={props.onOpenLeadMessage}
+            onBackToChat={props.onBackToChat}
             onJumpToWorkers={() => activeTab.set("workers")}
             briefEditing={briefEditing}
             briefDraft={briefDraft}
@@ -1265,9 +1347,17 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
           wideLayout={memoryWideLayout}
           selectedMemoryId={selectedMemoryId}
           onSelectMemoryId={(id) => selectedMemoryId.set(id)}
+          narrowShowDetail={narrowShowMemoryDetail}
+          onChangeNarrowShowDetail={(show) => narrowShowMemoryDetail.set(show)}
+          searchQuery={memorySearchQuery}
+          onChangeSearchQuery={(q) => memorySearchQuery.set(q)}
+          kindFilter={memoryKindFilter}
+          onChangeKindFilter={(kind) => memoryKindFilter.set(kind)}
           showSuperseded={showSuperseded}
           onToggleShowSuperseded={() => showSuperseded.set(!showSuperseded())}
           editorMode={memoryEditorMode}
+          editorDirty={memoryEditorDirty}
+          onEditorDirtyWarning={handleEditorDirtyWarning}
           editingEntry={editingEntry}
           memSlug={memSlug}
           memKind={memKind}
@@ -1340,6 +1430,10 @@ export function TopicOverviewPage(props: TopicOverviewPageProps) {
             leadModelOptions={leadModelOptions}
             onChangeLinkProjectId={(value) => linkProjectId.set(value)}
             onLinkProject={() => void linkProject()}
+            projectNoteDrafts={projectNoteDrafts}
+            onChangeProjectNoteDraft={(projectId, value) =>
+              projectNoteDrafts.update((prev) => ({ ...prev, [projectId]: value }))
+            }
             onUpdateProjectBinding={(projectId, isPrimary, note) =>
               void updateProjectBinding(projectId, isPrimary, note)
             }

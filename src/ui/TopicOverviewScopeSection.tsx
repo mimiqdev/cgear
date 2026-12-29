@@ -1,5 +1,5 @@
 import type { Accessor } from "nsh";
-import { computed, effect, signal, Text, View } from "nsh";
+import { computed, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { Button, Switch } from "nsh-shadcn";
 
@@ -41,6 +41,8 @@ export interface TopicOverviewScopeSectionProps {
   leadModelOptions: Accessor<readonly LeadModelOption[]>;
   onChangeLinkProjectId: (value: string) => void;
   onLinkProject: () => void;
+  projectNoteDrafts: Accessor<Readonly<Record<string, string>>>;
+  onChangeProjectNoteDraft: (projectId: ProjectId, value: string) => void;
   onUpdateProjectBinding: (projectId: ProjectId, isPrimary: boolean, note: string) => void;
   onUnlinkProject: (projectId: ProjectId) => void;
   onUpdateTopicSetting: (patch: {
@@ -121,15 +123,9 @@ export function TopicOverviewScopeSection(props: TopicOverviewScopeSectionProps)
                     binding().projectId,
                 );
                 const isMulti = computed(() => props.boundProjects().length >= 2);
-                const noteDraft = signal(binding().note);
-                let lastSyncedNote = binding().note;
-                effect(() => {
-                  const serverNote = binding().note;
-                  if (serverNote !== lastSyncedNote) {
-                    lastSyncedNote = serverNote;
-                    noteDraft.set(serverNote);
-                  }
-                });
+                const noteDraft = computed(
+                  () => props.projectNoteDrafts()[binding().projectId] ?? binding().note,
+                );
                 const noteDirty = computed(() => noteDraft().trim() !== binding().note.trim());
                 return (
                   <View class="min-w-0 flex-col">
@@ -187,7 +183,9 @@ export function TopicOverviewScopeSection(props: TopicOverviewScopeSectionProps)
                             value={noteDraft()}
                             disabled={props.scopeBusy()}
                             testID={`topic-overview-project-note-${binding().projectId}`}
-                            onChange={({ value }) => noteDraft.set(value)}
+                            onChange={({ value }) =>
+                              props.onChangeProjectNoteDraft(binding().projectId, value)
+                            }
                             onSubmit={() => {
                               if (noteDirty() && !props.scopeBusy()) {
                                 props.onUpdateProjectBinding(

@@ -225,8 +225,11 @@ export default function TopicOverviewPageFixture() {
   const events = signal<string[]>([]);
   const record = (ev: string) => events.update((prev) => [...prev, ev]);
   const activeTopic = signal<TopicShell>(INITIAL_TOPIC);
+  const constrainWidth = signal(false);
   let failNextUsage = false;
   let hasActiveWorker = false;
+  let leadWaiting = false;
+  let fixtureMemories: TopicMemoryEntry[] = [...MEMORIES];
 
   const store = new EnvironmentStore(ENV_ID);
   store.projects.set(PROJECTS);
@@ -236,17 +239,21 @@ export default function TopicOverviewPageFixture() {
   store.pendingAttention.set([]);
   store.threads.set([LEAD_THREAD]);
 
-  const setActiveWorker = (enabled: boolean) => {
-    hasActiveWorker = enabled;
+  const syncThreads = () => {
+    const lead: ThreadShell = {
+      ...LEAD_THREAD,
+      status: leadWaiting ? "waiting_approval" : "idle",
+      pendingRequestCount: leadWaiting ? 1 : 0,
+    };
     store.threadDetails.set(LEAD_ID, {
-      thread: LEAD_THREAD,
+      thread: lead,
       items: [],
       itemsHasOlder: false,
       runs: [],
       pendingApprovals: [],
       pendingQuestions: [],
       pendingSecretRequests: [],
-      delegatedTasks: enabled ? [ACTIVE_WORKER_TASK] : [],
+      delegatedTasks: hasActiveWorker ? [ACTIVE_WORKER_TASK] : [],
       checkpoints: [],
       queuedMessages: [],
       workspaceNotes: [],
@@ -254,8 +261,8 @@ export default function TopicOverviewPageFixture() {
     } as never);
     // Force reactive bump on threads list so computed dependencies re-read threadDetails.
     store.threads.set([
-      LEAD_THREAD,
-      ...(enabled
+      lead,
+      ...(hasActiveWorker
         ? [
             {
               ...LEAD_THREAD,
@@ -272,6 +279,10 @@ export default function TopicOverviewPageFixture() {
           ]
         : []),
     ]);
+  };
+  const setActiveWorker = (enabled: boolean) => {
+    hasActiveWorker = enabled;
+    syncThreads();
   };
   setActiveWorker(false);
 
@@ -303,7 +314,7 @@ export default function TopicOverviewPageFixture() {
 
   registry.fetchTopicDetail = async (): Promise<TopicDetail> => ({
     topic: store.topics()[0] ?? INITIAL_TOPIC,
-    memoryEntries: MEMORIES,
+    memoryEntries: fixtureMemories,
   });
 
   let fixtureGrants: TopicAskGrant[] = [
@@ -516,6 +527,42 @@ export default function TopicOverviewPageFixture() {
           revision: current.revision + 1,
         },
       ]);
+    } else if (cmd.type === "topicMemoryUpsert") {
+      const existing = fixtureMemories.find((m) => m.slug === cmd.slug);
+      if (existing) {
+        fixtureMemories = fixtureMemories.map((m) =>
+          m.slug === cmd.slug
+            ? {
+                ...m,
+                kind: cmd.kind,
+                content: cmd.content,
+                locked: cmd.locked ?? m.locked,
+                revision: m.revision + 1,
+                updatedAt: "2026-12-28T00:00:00Z",
+              }
+            : m,
+        );
+      } else {
+        fixtureMemories = [
+          {
+            id: `mem-${fixtureMemories.length + 10}`,
+            topicId: cmd.topicId,
+            slug: cmd.slug,
+            kind: cmd.kind,
+            content: cmd.content,
+            status: "active",
+            locked: cmd.locked ?? false,
+            author: cmd.author,
+            revision: 1,
+            createdAt: "2026-12-28T00:00:00Z",
+            updatedAt: "2026-12-28T00:00:00Z",
+          },
+          ...fixtureMemories,
+        ];
+      }
+      store.topics.set([{ ...current, revision: current.revision + 1 }]);
+    } else if (cmd.type === "topicLeadRolloverSession") {
+      record(`rollover:${cmd.modelSelection?.model ?? "none"}`);
     }
     return {
       commandId: cmd.commandId ?? "cmd-test",
@@ -616,6 +663,46 @@ export default function TopicOverviewPageFixture() {
         <View
           role="button"
           focusable
+          testID="fixture-toggle-lead-waiting"
+          onPress={() => {
+            leadWaiting = !leadWaiting;
+            syncThreads();
+          }}
+        >
+          <Text class="text-[10px]">Toggle Lead Waiting</Text>
+        </View>
+        <View
+          role="button"
+          focusable
+          testID="fixture-toggle-constrain-width"
+          onPress={() => constrainWidth.set(!constrainWidth())}
+        >
+          <Text class="text-[10px]">Toggle 458px</Text>
+        </View>
+        <View
+          role="button"
+          focusable
+          testID="fixture-set-default-model"
+          onPress={() => {
+            const cur = store.topics()[0]!;
+            store.topics.set([
+              {
+                ...cur,
+                defaultModelSelection: {
+                  instanceId: "codex" as ProviderInstanceId,
+                  model: "gpt-6.3-astra",
+                  options: [],
+                },
+                revision: cur.revision + 1,
+              },
+            ]);
+          }}
+        >
+          <Text class="text-[10px]">Set Default Model</Text>
+        </View>
+        <View
+          role="button"
+          focusable
           testID="fixture-toggle-paused-attention"
           onPress={() => {
             const cur = store.topics()[0]!;
@@ -648,7 +735,7 @@ export default function TopicOverviewPageFixture() {
           <Text class="text-[10px]">Toggle Paused Attention</Text>
         </View>
       </View>
-      <View class="flex-1 min-h-0">
+      <View class="flex-1 min-h-0" style={constrainWidth() ? { width: 458 } : undefined}>
         <TopicOverviewPage
           registry={registry}
           environmentId={ENV_ID}

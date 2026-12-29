@@ -1,5 +1,5 @@
 import type { Accessor } from "nsh";
-import { computed, signal, Scroll, Text, View } from "nsh";
+import { computed, Scroll, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import {
   Button,
@@ -68,11 +68,19 @@ export interface TopicOverviewMemoryTabProps {
 
   selectedMemoryId: Accessor<TopicMemoryEntryId | null>;
   onSelectMemoryId: (id: TopicMemoryEntryId | null) => void;
+  narrowShowDetail: Accessor<boolean>;
+  onChangeNarrowShowDetail: (show: boolean) => void;
+  searchQuery: Accessor<string>;
+  onChangeSearchQuery: (q: string) => void;
+  kindFilter: Accessor<TopicMemoryKind | "all">;
+  onChangeKindFilter: (kind: TopicMemoryKind | "all") => void;
   showSuperseded: Accessor<boolean>;
   onToggleShowSuperseded: () => void;
 
   // Inline create/edit form state
   editorMode: Accessor<"none" | "create" | "edit">;
+  editorDirty: Accessor<boolean>;
+  onEditorDirtyWarning: () => void;
   editingEntry: Accessor<TopicMemoryEntry | null>;
   memSlug: Accessor<string>;
   memKind: Accessor<TopicMemoryKind>;
@@ -101,18 +109,18 @@ export interface TopicOverviewMemoryTabProps {
 }
 
 export function TopicOverviewMemorySection(props: TopicOverviewMemoryTabProps) {
-  const searchQuery = signal("");
-  const kindFilter = signal<TopicMemoryKind | "all">("all");
-  const narrowShowDetail = signal(false);
-
   const filteredMemories = computed(() =>
     filterTopicMemories({
       entries: props.allMemories(),
       showSuperseded: props.showSuperseded(),
-      kindFilter: kindFilter(),
-      query: searchQuery(),
+      kindFilter: props.kindFilter(),
+      query: props.searchQuery(),
       projectTitleById: props.projectTitleById(),
     }),
+  );
+
+  const hasActiveFilter = computed(
+    () => props.searchQuery().trim() !== "" || props.kindFilter() !== "all",
   );
 
   const selectedEntry = computed<TopicMemoryEntry | null>(() => {
@@ -121,28 +129,37 @@ export function TopicOverviewMemorySection(props: TopicOverviewMemoryTabProps) {
     if (id !== null) {
       const fromFiltered = list.find((e) => e.id === id);
       if (fromFiltered) return fromFiltered;
-      const fromAll = props.allMemories().find((e) => e.id === id);
-      if (fromAll && (props.showSuperseded() || fromAll.status === "active")) {
-        return fromAll;
-      }
     }
     return list[0] ?? null;
   });
 
   const handleSelectRow = (id: TopicMemoryEntryId) => {
+    if (props.editorMode() === "edit" && props.editingEntry()?.id === id) {
+      if (!props.wideLayout()) {
+        props.onChangeNarrowShowDetail(true);
+      }
+      return;
+    }
     if (props.editorMode() !== "none") {
+      if (props.editorDirty()) {
+        props.onEditorDirtyWarning();
+        if (!props.wideLayout()) {
+          props.onChangeNarrowShowDetail(true);
+        }
+        return;
+      }
       props.onCancelEditMemory();
     }
     props.onSelectMemoryId(id);
     if (!props.wideLayout()) {
-      narrowShowDetail.set(true);
+      props.onChangeNarrowShowDetail(true);
     }
   };
 
   const handleOpenCreate = () => {
     props.onOpenCreateMemory();
     if (!props.wideLayout()) {
-      narrowShowDetail.set(true);
+      props.onChangeNarrowShowDetail(true);
     }
   };
 
@@ -172,8 +189,8 @@ export function TopicOverviewMemorySection(props: TopicOverviewMemoryTabProps) {
             <Input
               class="h-7 w-full rounded-md border border-border/60 bg-muted/25 px-2.5 text-xs text-foreground placeholder:text-muted-foreground/75 focus-visible:border-ring/70 focus-visible:bg-background"
               placeholder="Search memory..."
-              value={searchQuery()}
-              onChange={({ value }) => searchQuery.set(value)}
+              value={props.searchQuery()}
+              onChange={({ value }) => props.onChangeSearchQuery(value)}
               testID="topic-memory-search"
             />
           </View>
@@ -191,13 +208,13 @@ export function TopicOverviewMemorySection(props: TopicOverviewMemoryTabProps) {
         <View class="flex-row flex-wrap items-center gap-1">
           <Each of={KIND_FILTERS} key={(k) => k}>
             {(k) => {
-              const active = () => kindFilter() === k();
+              const active = () => props.kindFilter() === k();
               return (
                 <View
                   role="button"
                   focusable
                   testID={`topic-memory-filter-${k()}`}
-                  onPress={() => kindFilter.set(k())}
+                  onPress={() => props.onChangeKindFilter(k())}
                   class="rounded px-2 py-0.5 transition-colors"
                   classList={{
                     "bg-primary/12": active(),
@@ -243,7 +260,7 @@ export function TopicOverviewMemorySection(props: TopicOverviewMemoryTabProps) {
         <If when={filteredMemories().length === 0}>
           <View class="px-4 py-6">
             <Text class="text-xs text-muted-foreground" testID="topic-memory-empty">
-              {searchQuery().trim() !== "" || kindFilter() !== "all"
+              {hasActiveFilter()
                 ? "No memory entries match the current filter."
                 : "No memory entries yet. Click + New to add durable decisions, constraints, or facts."}
             </Text>
@@ -324,10 +341,11 @@ export function TopicOverviewMemorySection(props: TopicOverviewMemoryTabProps) {
             size="xs"
             leading={<UiIcon name="arrowLeft" class="size-3.5 shrink-0 tint-muted-foreground" />}
             label="Back to Memory list"
+            testID="topic-memory-back-to-list"
             class="-ml-2 h-6 px-2 text-xs text-muted-foreground hover:text-foreground"
             onPress={() => {
-              if (props.editorMode() === "create") props.onCancelEditMemory();
-              narrowShowDetail.set(false);
+              if (props.editorMode() !== "none") props.onCancelEditMemory();
+              props.onChangeNarrowShowDetail(false);
             }}
           />
         </View>
@@ -452,8 +470,20 @@ export function TopicOverviewMemorySection(props: TopicOverviewMemoryTabProps) {
               return (
                 <View class="flex flex-col gap-5" testID="topic-memory-detail">
                   <View class="flex flex-col gap-3 border-b border-border/60 pb-4">
-                    <View class="flex-row flex-wrap items-start justify-between gap-3">
-                      <View class="min-w-0 flex-1 flex-col gap-1.5">
+                    <View
+                      class={
+                        props.wideLayout()
+                          ? "flex-row flex-wrap items-start justify-between gap-3"
+                          : "flex-col gap-3"
+                      }
+                    >
+                      <View
+                        class={
+                          props.wideLayout()
+                            ? "min-w-[200px] flex-1 flex-col gap-1.5"
+                            : "min-w-0 w-full flex-col gap-1.5"
+                        }
+                      >
                         <View class="flex-row flex-wrap items-center gap-2">
                           <View class={`rounded px-1.5 py-0.5 ${memoryKindSurfaceClass(entry().kind)}`}>
                             <Text
@@ -603,8 +633,10 @@ export function TopicOverviewMemorySection(props: TopicOverviewMemoryTabProps) {
 
           <If when={props.editorMode() === "none" && selectedEntry() === null}>
             <View class="py-10">
-              <Text class="text-xs text-muted-foreground">
-                Select a memory entry on the left, or click + New to create one.
+              <Text class="text-xs text-muted-foreground" testID="topic-memory-detail-empty">
+                {hasActiveFilter()
+                  ? "No memory entries match the current filter."
+                  : "Select a memory entry on the left, or click + New to create one."}
               </Text>
             </View>
           </If>
@@ -621,7 +653,7 @@ export function TopicOverviewMemorySection(props: TopicOverviewMemoryTabProps) {
       <If
         when={props.wideLayout()}
         else={
-          <If when={narrowShowDetail() || props.editorMode() !== "none"} else={listPane}>
+          <If when={props.narrowShowDetail() || props.editorMode() !== "none"} else={listPane}>
             {detailPane}
           </If>
         }

@@ -47,6 +47,16 @@ describe("TopicOverviewPage 4-tab layout and interactions", () => {
       await app.press("id:fixture-toggle-paused-attention");
       await app.waitUntil(() => app.texts("id:topic-overview-status").join(" ").includes("Active"));
 
+      // Lead waiting-for-approval surfaces Waiting status and Live strip with quick jump to Lead.
+      await app.press("id:fixture-toggle-lead-waiting");
+      await app.waitUntil(() => app.texts("id:topic-overview-status").join(" ").includes("Waiting"));
+      await app.waitFor("id:topic-live-strip-lead-waiting");
+      await app.press("id:topic-live-strip-lead-waiting");
+      await app.waitUntil(() => app.texts("id:overview-page-events")[0]?.includes("back"));
+      await app.press("id:fixture-toggle-lead-waiting");
+      await app.waitUntil(() => app.texts("id:topic-overview-status").join(" ").includes("Active"));
+      await app.waitUntil(() => !app.shows("id:topic-overview-live-strip"));
+
       // Live / Needs Attention Strip is hidden when idle and shown when a Worker is running.
       expect(app.shows("id:topic-overview-live-strip")).toBe(false);
       await app.press("id:fixture-toggle-active-worker");
@@ -54,6 +64,20 @@ describe("TopicOverviewPage 4-tab layout and interactions", () => {
       expect(app.texts("id:topic-overview-live-strip").join(" ")).toContain("1 running");
       await app.press("id:fixture-toggle-active-worker");
       await app.waitUntil(() => !app.shows("id:topic-overview-live-strip"));
+
+      // Container width drives responsive breakpoints even inside a wide window (1100px window, 458px pane).
+      await app.press("id:fixture-toggle-constrain-width");
+      await app.waitUntil(() => {
+        const briefBox = app.layout("id:topic-brief-section");
+        const quickBox = app.layout("id:topic-quick-controls");
+        return Boolean(briefBox && quickBox && quickBox.y >= briefBox.y + briefBox.height - 2);
+      });
+      await app.press("id:fixture-toggle-constrain-width");
+      await app.waitUntil(() => {
+        const briefBox = app.layout("id:topic-brief-section");
+        const quickBox = app.layout("id:topic-quick-controls");
+        return Boolean(briefBox && quickBox && Math.abs(quickBox.y - briefBox.y) < 120 && quickBox.x > briefBox.x + 100);
+      });
 
       // Overview Brief renders Markdown by default and toggles into editor with conflict handling.
       expect(app.shows("id:topic-brief-rendered")).toBe(true);
@@ -99,23 +123,52 @@ describe("TopicOverviewPage 4-tab layout and interactions", () => {
         app.texts("id:overview-page-events")[0]?.includes("lead-msg:item-anchor-1"),
       );
 
-      // Kind filter pills narrow the Master list.
+      // Kind filter pills narrow the Master list and sync detail selection automatically.
       await app.press("id:topic-memory-filter-fact");
       await app.waitUntil(() => app.shows("id:topic-memory-row-api-theme-parity"));
       expect(app.shows("id:topic-memory-row-flat-hairline-layout")).toBe(false);
+      await app.waitUntil(() =>
+        app.texts("id:topic-memory-detail-slug").join(" ").includes("api-theme-parity"),
+      );
       await app.press("id:topic-memory-filter-all");
       await app.waitFor("id:topic-memory-row-flat-hairline-layout");
 
-      // Search filters by slug/content.
+      // Search filters by slug/content; unmatched search shows empty-filter state instead of stale detail.
       await app.type("id:topic-memory-search", "860px");
       await app.waitUntil(() => !app.shows("id:topic-memory-row-flat-hairline-layout"));
       expect(app.shows("id:topic-memory-row-memory-split-breakpoint")).toBe(true);
+      await app.waitUntil(() =>
+        app.texts("id:topic-memory-detail-slug").join(" ").includes("memory-split-breakpoint"),
+      );
+      await app.type("id:topic-memory-search", "zzzz-no-match");
+      await app.waitUntil(() => app.shows("id:topic-memory-detail-empty"));
+      expect(app.shows("id:topic-memory-detail")).toBe(false);
+
+      // Creating a new Memory entry clears active filters and selects the newly created entry.
+      await app.press("id:topic-memory-add");
+      await app.waitFor("id:topic-memory-editor");
+      await app.type("id:topic-memory-slug-input", "fresh-decision");
+      await app.type("id:topic-memory-content-input", "Keep breakpoints container-driven.");
+      await app.press("id:topic-memory-save");
+      await app.waitFor("id:topic-memory-detail");
+      await app.waitUntil(() =>
+        app.texts("id:topic-memory-detail-slug").join(" ").includes("fresh-decision"),
+      );
+
       await app.press("id:topic-memory-toggle-superseded");
       await app.waitUntil(() => app.texts("id:topic-memory-toggle-superseded").join(" ").includes("Active / Superseded"));
 
-      // Inline Edit toggles cleanly inside detail pane.
+      // Re-clicking the active row or another row while editing with unsaved changes preserves the draft.
       await app.press("id:topic-memory-detail-edit");
       await app.waitFor("id:topic-memory-editor");
+      await app.type("id:topic-memory-content-input", " (unsaved)");
+      await app.press("id:topic-memory-row-fresh-decision");
+      expect(app.shows("id:topic-memory-editor")).toBe(true);
+      await app.press("id:topic-memory-row-api-theme-parity");
+      expect(app.shows("id:topic-memory-editor")).toBe(true);
+      await app.waitUntil(() =>
+        app.texts("id:topic-memory-editor").join(" ").includes("unsaved changes"),
+      );
       await app.press("id:topic-memory-cancel-edit");
       await app.waitFor("id:topic-memory-detail");
 
@@ -199,6 +252,21 @@ describe("TopicOverviewPage 4-tab layout and interactions", () => {
       expect(app.shows("id:topic-overview-export-md")).toBe(true);
       expect(app.shows("id:topic-overview-archive")).toBe(true);
 
+      // Rollover uses the Topic's saved defaultModelSelection.
+      await app.press("id:fixture-set-default-model");
+      await app.press("id:topic-rollover-session");
+      await app.waitUntil(() =>
+        app.texts("id:overview-page-events")[0]?.includes("rollover:gpt-6.3-astra"),
+      );
+
+      // Unsaved bound-project note draft survives switching tabs away and back.
+      await app.type("id:topic-overview-project-note-proj-a", " Updated");
+      await app.waitFor("id:topic-overview-save-note-proj-a");
+      await app.press("id:topic-tab-overview");
+      await app.waitFor("id:topic-overview-summary-tab");
+      await app.press("id:topic-tab-settings");
+      await app.waitFor("id:topic-overview-save-note-proj-a");
+
       // Cross-Topic ask grants render and revoke cleanly.
       await app.waitFor("id:topic-ask-grants-section");
       await app.waitFor("id:topic-ask-grant-row-topic-other");
@@ -244,6 +312,24 @@ describe("TopicOverviewPage 4-tab layout and interactions", () => {
           expect(backBox.x + backBox.width).toBeLessThanOrEqual(rightBound);
           expect(restoreBox.x + restoreBox.width).toBeLessThanOrEqual(rightBound);
         }
+
+        // Unarchive so Pinned Rules are active, then jump from Pinned Rule directly into narrow Memory detail.
+        await app.press("id:fixture-toggle-archive");
+        await app.waitFor("id:topic-pinned-rule-flat-hairline-layout");
+        await app.press("id:topic-pinned-rule-flat-hairline-layout");
+        await app.waitFor("id:topic-memory-detail");
+        const slugBox = app.layout("id:topic-memory-detail-slug");
+        expect(slugBox).not.toBeNull();
+        if (slugBox) {
+          expect(slugBox.width).toBeGreaterThan(120);
+        }
+
+        // Clicking Back to Memory list while in edit mode exits edit mode cleanly.
+        await app.press("id:topic-memory-detail-edit");
+        await app.waitFor("id:topic-memory-editor");
+        await app.press("id:topic-memory-back-to-list");
+        await app.waitFor("id:topic-memory-master-pane");
+        expect(app.shows("id:topic-memory-editor")).toBe(false);
       } finally {
         app.dispose();
       }

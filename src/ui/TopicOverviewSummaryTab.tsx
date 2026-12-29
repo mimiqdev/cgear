@@ -61,6 +61,7 @@ export interface TopicOverviewSummaryTabProps {
   topic: Accessor<TopicShell>;
 
   // Live / attention strip
+  leadWaiting: Accessor<boolean>;
   workers: Accessor<readonly DelegatedTaskRecord[]>;
   topicAttentionByThread: Accessor<ReadonlyMap<ThreadId, number>>;
   acceptanceBusyTaskId: Accessor<string | null>;
@@ -70,6 +71,7 @@ export interface TopicOverviewSummaryTabProps {
   ) => void;
   onOpenWorkerThread?: (threadId: ThreadId) => void;
   onOpenLeadMessage?: (itemId: TurnItemId) => void;
+  onBackToChat?: () => void;
   onJumpToWorkers: () => void;
 
   // Topic Brief
@@ -137,7 +139,7 @@ export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
   const attentionSummary = computed(() => {
     let running = 0;
     let failed = 0;
-    let needsAttention = 0;
+    let needsAttention = props.leadWaiting() ? 1 : 0;
     for (const task of attentionWorkers()) {
       const explicit = props.topicAttentionByThread().get(task.childThreadId) ?? 0;
       if (
@@ -163,6 +165,8 @@ export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
     if (failed > 0) parts.push(`${failed} failed`);
     return parts.join(" · ") || `${attentionWorkers().length} active`;
   });
+
+  const showLiveStrip = computed(() => props.leadWaiting() || attentionWorkers().length > 0);
 
   const pendingDecisionTasks = computed(() =>
     attentionWorkers().filter((task) => task.acceptance !== undefined),
@@ -197,14 +201,25 @@ export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
   const leftColumn = (
     <View class="min-w-0 flex flex-col gap-6" style={props.wideLayout() ? { flex: 62 } : undefined}>
       {/* Live / Needs Attention Strip — hidden when completely idle */}
-      <If when={attentionWorkers().length > 0}>
+      <If when={showLiveStrip()}>
         <View
           testID="topic-overview-live-strip"
-          class="min-w-0 flex flex-col gap-2.5 border-l-2 border-l-amber-500 bg-muted/30 px-3.5 py-3 rounded-r-md"
+          class="min-w-0 flex flex-col gap-2.5 border-l-2 bg-muted/30 px-3.5 py-3 rounded-r-md"
+          classList={{
+            "border-l-destructive": props.leadWaiting(),
+            "border-l-amber-500": !props.leadWaiting(),
+          }}
         >
           <View class="flex-row flex-wrap items-center justify-between gap-2">
             <View class="flex-row items-center gap-2 min-w-0">
-              <View class="size-2 shrink-0 rounded-full bg-amber-500" style={statusMarkStyle(props.themeStyle())} />
+              <View
+                class="size-2 shrink-0 rounded-full"
+                style={statusMarkStyle(props.themeStyle())}
+                classList={{
+                  "bg-destructive": props.leadWaiting(),
+                  "bg-amber-500": !props.leadWaiting(),
+                }}
+              />
               <Text class="text-[11px] font-semibold uppercase tracking-wider text-foreground">
                 Live &amp; Needs Attention
               </Text>
@@ -212,15 +227,39 @@ export function TopicOverviewSummaryTab(props: TopicOverviewSummaryTabProps) {
                 {attentionSummary()}
               </Text>
             </View>
-            <Button
-              variant="ghost"
-              size="xs"
-              label="Inspect →"
-              testID="topic-live-strip-inspect"
-              class="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
-              onPress={props.onJumpToWorkers}
-            />
+            <If when={attentionWorkers().length > 0}>
+              <Button
+                variant="ghost"
+                size="xs"
+                label="Inspect →"
+                testID="topic-live-strip-inspect"
+                class="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                onPress={props.onJumpToWorkers}
+              />
+            </If>
           </View>
+
+          <If when={props.leadWaiting()}>
+            <View
+              role="button"
+              focusable
+              testID="topic-live-strip-lead-waiting"
+              onPress={() => props.onBackToChat?.()}
+              class="flex-row items-center gap-2 py-1.5 rounded px-1 -mx-1 hover:bg-accent/50"
+            >
+              <View
+                class="size-1.5 shrink-0 rounded-full bg-destructive"
+                style={statusMarkStyle(props.themeStyle())}
+              />
+              <Text class="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
+                Lead is awaiting your approval or response
+              </Text>
+              <Text class="shrink-0 text-[11px] text-destructive">
+                Open Lead
+              </Text>
+              <UiIcon name="chevronRight" class="size-3 shrink-0 tint-muted-foreground/60" />
+            </View>
+          </If>
 
           <If when={quickWorkerRows().length > 0}>
             <View class="flex flex-col">

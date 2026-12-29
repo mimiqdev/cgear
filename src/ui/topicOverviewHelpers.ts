@@ -64,11 +64,15 @@ export function isTopicArchived(topic: Pick<TopicShell, "status" | "archivedAt">
   return topic.status === "archived" || Boolean(topic.archivedAt);
 }
 
-export function resolveTopicStatusPill(topic: Pick<TopicShell, "status" | "archivedAt" | "automationPaused">): {
-  label: "Active" | "Paused" | "Archived";
-  tone: "emerald" | "amber" | "muted";
+export function resolveTopicStatusPill(
+  topic: Pick<TopicShell, "status" | "archivedAt" | "automationPaused">,
+  leadWaiting = false,
+): {
+  label: "Active" | "Waiting" | "Paused" | "Archived";
+  tone: "emerald" | "amber" | "destructive" | "muted";
 } {
   if (isTopicArchived(topic)) return { label: "Archived", tone: "muted" };
+  if (leadWaiting) return { label: "Waiting", tone: "destructive" };
   if (topic.automationPaused) return { label: "Paused", tone: "amber" };
   return { label: "Active", tone: "emerald" };
 }
