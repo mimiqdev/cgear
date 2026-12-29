@@ -80,6 +80,7 @@ export interface UiButtonProps {
   busy?: boolean;
   selected?: boolean;
   accessibilityLabel?: string;
+  class?: string;
   style?: StyleProp<ViewStyle>;
   testID?: string;
   mono?: boolean;
@@ -87,6 +88,10 @@ export interface UiButtonProps {
 
 export function UiButton(props: UiButtonProps) {
   const isDisabled = () => Boolean(props.disabled || props.busy);
+  const baseClass = () =>
+    props.class
+      ? `flex-row items-center justify-center rounded-md border font-medium transition active:opacity-85 disabled:opacity-45 ${props.class}`
+      : "flex-row items-center justify-center rounded-md border font-medium transition active:opacity-85 disabled:opacity-45";
   return (
     <Button
       variant={mapButtonVariant(props.variant)}
@@ -102,7 +107,7 @@ export function UiButton(props: UiButtonProps) {
       onPress={props.onPress}
       style={props.style}
       testID={props.testID}
-      class="flex-row items-center justify-center rounded-md border font-medium transition active:opacity-85 disabled:opacity-45"
+      class={baseClass()}
       classList={{
         "h-6 gap-1 px-2 text-xs": props.size === "xs",
         "h-7 gap-1.5 px-2.5 text-xs": props.size === "sm",

@@ -87,6 +87,81 @@ describe("AssistantCitationCommentEditor", () => {
       app.dispose();
     }
   });
+
+  test("fits cleanly at 390px and 320px across C-Gear and Clean Dark/Light themes with preserved Send/Save behavior", async () => {
+    for (const width of [390, 320]) {
+      const app = await open("./AssistantCitation.fixture.tsx", {
+        platform: "linux",
+        width,
+        height: 700,
+      });
+      try {
+        for (const themeBtn of [
+          "theme-cgear-dark",
+          "theme-cgear-light",
+          "theme-clean-dark",
+          "theme-clean-light",
+        ]) {
+          await app.press(`id:${themeBtn}`);
+          await app.press("id:fixture-mode-popover");
+          await app.waitFor("id:citation-comment-overlay");
+
+          const overlayBox = app.layout("id:citation-comment-overlay");
+          const frameBox = app.layout("id:citation-comment-frame");
+          const editorBox = app.layout("id:citation-comment-editor");
+          const cancelBox = app.layout("id:citation-comment-cancel");
+          const saveBox = app.layout("id:citation-comment-save");
+          const sendBox = app.layout("id:citation-comment-send");
+          expect(overlayBox).not.toBeNull();
+          expect(frameBox).not.toBeNull();
+          expect(editorBox).not.toBeNull();
+          expect(cancelBox).not.toBeNull();
+          expect(saveBox).not.toBeNull();
+          expect(sendBox).not.toBeNull();
+
+          if (overlayBox && frameBox && editorBox && cancelBox && saveBox && sendBox) {
+            // Strictly within viewport width with zero horizontal clipping.
+            expect(overlayBox.x).toBeGreaterThanOrEqual(-1);
+            expect(overlayBox.x + overlayBox.width).toBeLessThanOrEqual(width + 1);
+            // Under C-Gear the 1px chamfer border frame insets the inner editor by ~2px total.
+            if (themeBtn.startsWith("theme-cgear")) {
+              expect(frameBox.width - editorBox.width).toBeGreaterThanOrEqual(1);
+            } else {
+              expect(Math.abs(frameBox.width - editorBox.width)).toBeLessThanOrEqual(0.5);
+            }
+            // Single-row footer alignment inside overlay.
+            expect(Math.abs(cancelBox.y - saveBox.y)).toBeLessThanOrEqual(2);
+            expect(Math.abs(saveBox.y - sendBox.y)).toBeLessThanOrEqual(2);
+            expect(sendBox.x + sendBox.width).toBeLessThanOrEqual(
+              overlayBox.x + overlayBox.width + 1,
+            );
+          }
+
+          await app.press("id:fixture-mode-dialog");
+          await app.waitFor("id:citation-comment-dialog");
+          const dialogBox = app.layout("id:citation-comment-dialog");
+          expect(dialogBox).not.toBeNull();
+          if (dialogBox) {
+            expect(dialogBox.x).toBeGreaterThanOrEqual(-1);
+            expect(dialogBox.x + dialogBox.width).toBeLessThanOrEqual(width + 1);
+          }
+          await app.press("id:citation-comment-close");
+          await app.waitFor("id:citation-comment-dialog", { state: "gone" });
+        }
+
+        // Verify C-Gear Send action still dispatches cleanly.
+        await app.press("id:theme-cgear-dark");
+        await app.press("id:fixture-mode-popover");
+        await app.waitFor("id:citation-comment-overlay");
+        await app.type("id:citation-comment-input", "C-Gear sharp send");
+        await app.press("id:citation-comment-send");
+        await app.waitFor("id:citation-comment-overlay", { state: "gone" });
+        expect(app.texts("id:fixture-events")[0]).toContain("send:C-Gear sharp send");
+      } finally {
+        app.dispose();
+      }
+    }
+  });
 });
 
 function expectContained(

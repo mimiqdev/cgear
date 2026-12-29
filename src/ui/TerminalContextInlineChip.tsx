@@ -5,6 +5,7 @@ import {
   TooltipContent,
 } from "nsh-shadcn";
 
+import type { ThemeStyle } from "../runtime";
 import { UiIcon, UiIconButton } from "./icons";
 import {
   terminalContextChipLabel,
@@ -16,6 +17,7 @@ import {
 export interface TerminalContextInlineChipProps {
   chip: TerminalContextChip;
   onRemove: (chipId: string) => void;
+  themeStyle?: ThemeStyle;
 }
 
 /**
@@ -24,6 +26,7 @@ export interface TerminalContextInlineChipProps {
  * compact snippet tooltip; the sibling `×` button removes the chip cleanly.
  */
 export function TerminalContextInlineChip(props: TerminalContextInlineChipProps) {
+  const isCGear = computed(() => props.themeStyle === "cgear");
   const label = computed(() => terminalContextChipLabel(props.chip));
   const rangeLabel = computed(() => terminalContextChipRangeLabel(props.chip));
   const preview = computed(() => terminalContextPreviewText(props.chip));
@@ -31,7 +34,11 @@ export function TerminalContextInlineChip(props: TerminalContextInlineChipProps)
   return (
     <View
       testID={`terminal-context-chip-${props.chip.id}`}
-      class="max-w-72 flex-row items-center gap-0.5 rounded-md border border-border/70 bg-muted/50 py-0.5 pl-1.5 pr-0.5"
+      class={
+        isCGear()
+          ? "max-w-72 flex-row items-center gap-0.5 rounded-[2px] border border-border/85 bg-muted/50 py-0.5 pl-1.5 pr-0.5"
+          : "max-w-72 flex-row items-center gap-0.5 rounded-md border border-border/70 bg-muted/50 py-0.5 pl-1.5 pr-0.5"
+      }
     >
       <Popover
         side="top"
@@ -42,7 +49,11 @@ export function TerminalContextInlineChip(props: TerminalContextInlineChipProps)
             role="button"
             focusable
             accessibilityLabel={`Terminal output ${label()}. Press to inspect.`}
-            class="min-w-0 flex-1 flex-row items-center gap-1.5 rounded px-0.5 py-0.5 hover:bg-accent/60"
+            class={
+              isCGear()
+                ? "min-w-0 flex-1 flex-row items-center gap-1.5 rounded-[2px] px-0.5 py-0.5 hover:bg-accent/60"
+                : "min-w-0 flex-1 flex-row items-center gap-1.5 rounded px-0.5 py-0.5 hover:bg-accent/60"
+            }
           >
             <Tooltip
               side="top"

@@ -1,13 +1,15 @@
-import { mount, signal, Text, View } from "nsh";
+import { mount, setColorScheme, setTheme, signal, Text, View } from "nsh";
 import { Bubble, BubbleContent, Message, MessageContent } from "nsh-shadcn";
 
 import type { EnvironmentId, ThreadId } from "../contracts";
+import type { ThemeStyle } from "../runtime";
 import { AssistantCitationCommentEditor, AssistantCitationEmbed } from "./AssistantCitation";
 import {
   ASSISTANT_CITATION_MAX_COMMENT_LENGTH,
   createAssistantCitationFromMessage,
   type AssistantCitation,
 } from "./assistantCitations";
+import { themeForStyle } from "./cgearTheme";
 
 function makeCitation(comment?: string): AssistantCitation {
   const base = createAssistantCitationFromMessage({
@@ -79,6 +81,7 @@ function Fixture() {
   const mode = signal<"popover" | "dialog" | "embed">("popover");
   const open = signal(true);
   const withSend = signal(true);
+  const themeStyle = signal<ThemeStyle>("clean");
   const citation = signal<AssistantCitation>(makeCitation());
   const cjkCitation = makeLongCjkCitation();
   const mixedCitation = makeLongMixedCitation();
@@ -87,6 +90,12 @@ function Fixture() {
 
   const record = (entry: string) => {
     events.set([...events(), entry]);
+  };
+
+  const applyStyle = (style: ThemeStyle, appearance: "dark" | "light") => {
+    themeStyle.set(style);
+    setTheme(themeForStyle(style));
+    setColorScheme(appearance);
   };
 
   return (
@@ -167,6 +176,38 @@ function Fixture() {
           }}
         >
           <Text>Embed preview</Text>
+        </View>
+        <View
+          role="button"
+          focusable
+          testID="theme-cgear-dark"
+          onPress={() => applyStyle("cgear", "dark")}
+        >
+          <Text>C-Gear Dark</Text>
+        </View>
+        <View
+          role="button"
+          focusable
+          testID="theme-cgear-light"
+          onPress={() => applyStyle("cgear", "light")}
+        >
+          <Text>C-Gear Light</Text>
+        </View>
+        <View
+          role="button"
+          focusable
+          testID="theme-clean-dark"
+          onPress={() => applyStyle("clean", "dark")}
+        >
+          <Text>Clean Dark</Text>
+        </View>
+        <View
+          role="button"
+          focusable
+          testID="theme-clean-light"
+          onPress={() => applyStyle("clean", "light")}
+        >
+          <Text>Clean Light</Text>
         </View>
       </View>
 
@@ -259,10 +300,11 @@ function Fixture() {
         <AssistantCitationCommentEditor
           citation={citation()}
           open={open()}
+          themeStyle={themeStyle()}
           mode={mode() === "dialog" ? "dialog" : "popover"}
           anchorBounds={
             mode() === "popover"
-              ? { origin: { x: 400, y: 120 }, size: { width: 120, height: 24 } }
+              ? { origin: { x: 24, y: 120 }, size: { width: 120, height: 24 } }
               : null
           }
           onOpenChange={(next) => {

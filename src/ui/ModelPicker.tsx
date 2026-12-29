@@ -698,6 +698,8 @@ export function ModelPicker(props: ModelPickerProps) {
     }
   };
 
+  const isCGear = computed(() => props.registry.themeStyle() === "cgear");
+
   return (
     <>
       <Button
@@ -707,13 +709,23 @@ export function ModelPicker(props: ModelPickerProps) {
         accessibilityLabel="Model"
         onPress={() => open.set(true)}
         testID={props.testID ?? "model-picker-trigger"}
-        class="h-7 flex-row items-center gap-1.5 rounded-full px-2 text-xs text-muted-foreground hover:bg-accent/70 hover:text-foreground"
+        class={
+          isCGear()
+            ? "h-7 min-w-0 shrink flex-row items-center gap-1.5 rounded-[2px] px-2 text-xs text-muted-foreground hover:bg-accent/70 hover:text-foreground"
+            : "h-7 min-w-0 shrink flex-row items-center gap-1.5 rounded-full px-2 text-xs text-muted-foreground hover:bg-accent/70 hover:text-foreground"
+        }
         style={{ maxWidth: 280 }}
       >
         <View class="flex-row items-center gap-1.5 min-w-0">
           <If when={activeProviderMonogram()}>
             {(initial) => (
-              <View class="size-4 shrink-0 items-center justify-center rounded-full bg-muted/90">
+              <View
+                class={
+                  isCGear()
+                    ? "size-4 shrink-0 items-center justify-center rounded-[2px] bg-muted/90"
+                    : "size-4 shrink-0 items-center justify-center rounded-full bg-muted/90"
+                }
+              >
                 <Text class="text-xs font-semibold leading-none text-muted-foreground">
                   {initial()}
                 </Text>

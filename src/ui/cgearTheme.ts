@@ -141,6 +141,56 @@ export const CGEAR_CHROME: Readonly<Record<"light" | "dark", CGearChromePalette>
 /** A flat-topped hexagon as a `clipPath`, for status marks under the C-Gear theme. */
 export const HEXAGON_CLIP_PATH = "polygon(25% 6.7%, 75% 6.7%, 100% 50%, 75% 93.3%, 25% 93.3%, 0 50%)";
 
+/**
+ * High-contrast monochrome primary action for C-Gear controls (Send, Save, Approve):
+ * crisp dark-on-light and light-on-dark ink without clashing sky-blue fills.
+ */
+export const CGEAR_MONOCHROME_PRIMARY_BUTTON_CLASS =
+  "border border-transparent bg-foreground text-background shadow-none hover:bg-foreground/90 active:opacity-85 disabled:bg-muted disabled:text-muted-foreground disabled:shadow-none disabled:opacity-100";
+
+/** Drop shadows that follow a chamfered `clipPath` silhouette on floating C-Gear surfaces. */
+export const CGEAR_POPOVER_DROP_SHADOW = "drop-shadow(0 8px 20px rgb(0 0 0 / 26%))";
+export const CGEAR_DIALOG_DROP_SHADOW = "drop-shadow(0 14px 32px rgb(0 0 0 / 34%))";
+
+/** 45-degree chamfered octagon `clipPath` matching C-Gear's cut-corner chrome language. */
+export function chamferClipPath(insetPx: number): string {
+  const inset = round1(Math.max(0, insetPx));
+  const c = `${inset}px`;
+  const far = `calc(100% - ${c})`;
+  return `polygon(0 ${c}, ${c} 0, ${far} 0, 100% ${c}, 100% ${far}, ${far} 100%, ${c} 100%, 0 ${far})`;
+}
+
+/**
+ * Outer/inner style pair for a C-Gear chamfered surface with a continuous `borderPx` cut-corner stroke.
+ * Outer wraps with `padding: borderPx` and the border color; inner paints the surface fill with a
+ * geometrically matched inset (`inset - (2 - sqrt(2)) * borderPx`) so diagonals match straight edges.
+ * Under Clean, returns empty style objects so Clean's rounded surfaces stay untouched.
+ */
+export function cgearChamferFrameStyles(
+  style: ThemeStyle,
+  insetPx: number,
+  borderPx = 1,
+): {
+  readonly outer: { padding?: number; borderRadius?: number; clipPath?: string };
+  readonly inner: { borderRadius?: number; clipPath?: string };
+} {
+  if (style !== "cgear") return { outer: {}, inner: {} };
+  const innerInset = Math.max(0, round1(insetPx - (2 - Math.SQRT2) * borderPx));
+  return {
+    outer: { padding: borderPx, borderRadius: 0, clipPath: chamferClipPath(insetPx) },
+    inner: { borderRadius: 0, clipPath: chamferClipPath(innerInset) },
+  };
+}
+
+/** Single-layer C-Gear chamfer style for solid-fill buttons/keycaps. Under Clean, returns `{}`. */
+export function cgearChamferStyle(
+  style: ThemeStyle,
+  insetPx: number,
+): { borderRadius?: number; clipPath?: string } {
+  if (style !== "cgear") return {};
+  return { borderRadius: 0, clipPath: chamferClipPath(insetPx) };
+}
+
 /** Turns a round status dot into a hexagon `height` points tall under C-Gear; Clean keeps the dot. */
 export function statusMarkStyle(
   style: ThemeStyle,
