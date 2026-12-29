@@ -10,6 +10,7 @@ import {
   collectTopicThreadIdsByEnv,
   isTopicChildActiveOrRelevant,
   isTopicCompletedHeaderItem,
+  resolveTopicLeadStatus,
   topicCompletedShelfKey,
   type SidebarListEnvironmentInput,
 } from "./sidebarListRows";
@@ -473,11 +474,16 @@ test("buildSidebarListRows merges topics section and tree rows into the unified 
     "tree_thread",
     "topic_completed_header",
     "section_divider",
+    "threads_section_header",
     "unified_thread",
   ]);
   expect(rows[1]?.kind === "tree_thread" && rows[1].topicLead !== undefined).toBe(true);
   expect(rows[2]?.kind === "topic_completed_header" && rows[2].completed.count === 1).toBe(true);
   expect(rows[2]?.kind === "topic_completed_header" && rows[2].completed.expanded === false).toBe(true);
+  expect(rows[4]?.kind === "threads_section_header" ? { count: rows[4].count, collapsed: rows[4].collapsed } : null).toEqual({
+    count: 1,
+    collapsed: false,
+  });
 
   const collapsedTopicList = buildSidebarListRows({
     environments: [env],
@@ -514,8 +520,212 @@ test("buildSidebarListRows merges topics section and tree rows into the unified 
   expect(collapsedTopicList.map((r) => r.kind)).toEqual([
     "topics_section_header",
     "section_divider",
+    "threads_section_header",
     "unified_thread",
   ]);
+});
+
+test("buildSidebarListRows emits collapsible THREADS section below Topics, auto-expands on search, and omits it when not applicable", () => {
+  const p1 = makeProject("p1", "Alpha");
+  const env: SidebarListEnvironmentInput = {
+    environmentId: "env1" as EnvironmentId,
+    displayName: "Local",
+    hostPort: "127.0.0.1:7319",
+    connectionState: "connected",
+    isActiveEnvironment: true,
+    projects: [p1],
+  };
+  const topic = makeTopic();
+  const lead = makeThread("lead-1", "scratch-1");
+  const pinned = makeThread("pin-1", "p1", { title: "Pinned Alpha", pinnedAt: "2026-01-03T00:00:00Z" });
+  const regular = makeThread("reg-1", "p1", { title: "Regular Beta" });
+  const settled = makeThread("set-1", "p1", { title: "Settled Gamma", settledOverride: "settled" });
+  const topicRows = buildTopicSectionItems({
+    entry: {
+      environmentId: env.environmentId,
+      environmentName: env.displayName,
+      connectionState: env.connectionState,
+      topic,
+      threads: [lead],
+      attentionCount: 0,
+    },
+    showArchived: false,
+    searchQuery: "",
+    threadFilter: "all",
+  });
+  const makeSections = (threads: ThreadShell[], searchQuery = "") =>
+    partitionSidebarThreadSections({
+      environments: [
+        {
+          environmentId: env.environmentId,
+          environmentName: env.displayName,
+          projects: env.projects,
+          threads,
+        },
+      ],
+      snoozedKeys: new Set(),
+      snoozeEntries: {},
+      scopedProjectKey: null,
+      searchQuery,
+      threadFilter: "all",
+      activeThreadKey: null,
+      settledVisibleCount: SETTLED_SHELF_PAGE_SIZE,
+    });
+  const baseTopics = {
+    collapsed: false,
+    showArchived: false,
+    totalCount: 1,
+    rows: topicRows,
+    showHeader: true,
+    showEmptyState: true,
+  };
+  const base = {
+    environments: [env],
+    visibleEnvironments: [env],
+    allProjectCount: 1,
+    isUnifiedMode: true,
+    orgPrefs: DEFAULT_SIDEBAR_ORGANIZATION_PREFERENCES,
+    searchQuery: "",
+    threadFilter: "all" as const,
+    scopedProject: null,
+    showProjectBadge: true,
+    hasNewThreadTarget: true,
+    defaultEnvId: env.environmentId,
+    unifiedSnoozedExpanded: false,
+    unifiedSettledExpanded: false,
+    visibleProjectGroups: [],
+    visibleGroupKeyRows: [],
+    collapsedProjects: {},
+    topicsSection: baseTopics,
+    snoozedKeys: new Set<string>(),
+    showBottomSnoozedShelf: false,
+    bottomSnoozedExpanded: false,
+    snoozedShelfEntries: [],
+  };
+
+  // Collapsed THREADS hides standalone threads while keeping total count (pinned + active + settled).
+  const collapsed = buildSidebarListRows({
+    ...base,
+    unifiedSections: makeSections([pinned, regular, settled]),
+    unifiedThreadsCollapsed: true,
+    threadsByEnv: new Map([[env.environmentId, [pinned, regular, settled]]]),
+  });
+  assertUniqueKeys(collapsed);
+  expect(collapsed.map((r) => r.kind)).toEqual([
+    "topics_section_header",
+    "tree_thread",
+    "section_divider",
+    "threads_section_header",
+  ]);
+  const collapsedHeader = collapsed[3];
+  expect(collapsedHeader?.kind === "threads_section_header" ? { count: collapsedHeader.count, collapsed: collapsedHeader.collapsed } : null).toEqual({
+    count: 3,
+    collapsed: true,
+  });
+
+  // Searching auto-expands THREADS so matching standalone rows remain visible.
+  const searched = buildSidebarListRows({
+    ...base,
+    searchQuery: "beta",
+    unifiedSections: makeSections([pinned, regular, settled], "beta"),
+    unifiedThreadsCollapsed: true,
+    threadsByEnv: new Map([[env.environmentId, [pinned, regular, settled]]]),
+  });
+  expect(searched.map((r) => r.kind)).toEqual([
+    "topics_section_header",
+    "tree_thread",
+    "section_divider",
+    "threads_section_header",
+    "unified_thread",
+  ]);
+  const searchHeader = searched[3];
+  expect(searchHeader?.kind === "threads_section_header" ? { count: searchHeader.count, collapsed: searchHeader.collapsed } : null).toEqual({
+    count: 1,
+    collapsed: false,
+  });
+
+  // Omitted in unified mode when no standalone threads exist.
+  const noStandalone = buildSidebarListRows({
+    ...base,
+    unifiedSections: makeSections([]),
+    threadsByEnv: new Map([[env.environmentId, []]]),
+  });
+  expect(noStandalone.some((r) => r.kind === "threads_section_header")).toBe(false);
+
+  // Omitted in folder/projects mode even when Topics section is shown.
+  const projectsMode = buildSidebarListRows({
+    ...base,
+    isUnifiedMode: false,
+    orgPrefs: { ...DEFAULT_SIDEBAR_ORGANIZATION_PREFERENCES, threadListMode: "projects", projectGroupingMode: "separate" },
+    unifiedSections: makeSections([regular]),
+    threadsByEnv: new Map([[env.environmentId, [regular]]]),
+  });
+  expect(projectsMode.some((r) => r.kind === "threads_section_header")).toBe(false);
+});
+
+test("resolveTopicLeadStatus maps aggregated Topic state with running > waiting > paused > idle precedence", () => {
+  const activeTopic = makeTopic({ automationPaused: false });
+  const pausedTopic = makeTopic({ automationPaused: true });
+
+  expect(
+    resolveTopicLeadStatus({
+      topic: pausedTopic,
+      isRunning: true,
+      isWaitingApproval: true,
+      attentionCount: 2,
+    }),
+  ).toMatchObject({ kind: "running", label: "Running", accessibilityLabel: "Status: Running" });
+
+  expect(
+    resolveTopicLeadStatus({
+      topic: pausedTopic,
+      isRunning: false,
+      isWaitingApproval: true,
+      attentionCount: 0,
+    }),
+  ).toMatchObject({
+    kind: "waiting",
+    label: "Waiting",
+    tooltip: "Waiting for approval",
+    accessibilityLabel: "Status: Waiting for approval",
+  });
+
+  expect(
+    resolveTopicLeadStatus({
+      topic: activeTopic,
+      isRunning: false,
+      isWaitingApproval: false,
+      attentionCount: 3,
+    }),
+  ).toMatchObject({
+    kind: "waiting",
+    label: "Waiting",
+    tooltip: "Waiting for approval (3)",
+    accessibilityLabel: "Status: Waiting for approval (3)",
+  });
+
+  expect(
+    resolveTopicLeadStatus({
+      topic: pausedTopic,
+      isRunning: false,
+      isWaitingApproval: false,
+      attentionCount: 0,
+    }),
+  ).toMatchObject({
+    kind: "paused",
+    label: "Paused",
+    tooltip: "Automation paused",
+    accessibilityLabel: "Status: Paused",
+  });
+
+  expect(
+    resolveTopicLeadStatus({
+      topic: activeTopic,
+      isRunning: false,
+      isWaitingApproval: false,
+      attentionCount: 0,
+    }),
+  ).toMatchObject({ kind: "idle", label: "Idle", tooltip: "Idle", accessibilityLabel: "Status: Idle" });
 });
 
 test("collapsedThreadKeys hides child rows uniformly in project, grouped, and visible selection builders", () => {

@@ -97,6 +97,7 @@ describe("Sidebar shell snapshot hydration", () => {
       const rightEdge = (frame: { x: number; width: number }) => frame.x + frame.width;
 
       const topicsToggle = findNode((node) => node.testID === "sidebar-topics-toggle");
+      const threadsToggle = findNode((node) => node.testID === "sidebar-threads-toggle");
       const completedHeader = findNode((node) =>
         (node.testID ?? "").startsWith("sidebar-topic-completed-header-"),
       );
@@ -106,6 +107,9 @@ describe("Sidebar shell snapshot hydration", () => {
       if (topicsToggle === null) {
         throw new Error("sidebar-topics-toggle is not on screen");
       }
+      if (threadsToggle === null) {
+        throw new Error("sidebar-threads-toggle is not on screen");
+      }
       if (completedHeader === null) {
         throw new Error("sidebar-topic-completed-header is not on screen");
       }
@@ -113,6 +117,9 @@ describe("Sidebar shell snapshot hydration", () => {
         throw new Error("sidebar-topic-archive-completed is not on screen");
       }
       const newTopicBtn = frameOf(app, "sidebar-new-topic");
+      const newThreadSectionBtn = frameOf(app, "sidebar-threads-new");
+      const topicsLabel = firstTextNode(topicsToggle);
+      const threadsLabel = firstTextNode(threadsToggle);
       const leadToggle = frameOf(app, "thread-toggle-thread-lead-1");
       const leadTitle = firstTextNode(findNode((node) => node.testID === "sidebar-topic-topic-1")!);
       const emptyLeadNode = findNode((node) => node.testID === "sidebar-topic-topic-2")!;
@@ -123,6 +130,8 @@ describe("Sidebar shell snapshot hydration", () => {
       const completedLabel = completedHeader.children.find((child) => child.type === "text");
       const nonTextHeaderChildren = completedHeader.children.filter((child) => child.type !== "text");
       if (
+        topicsLabel === null ||
+        threadsLabel === null ||
         leadTitle === null ||
         emptyLeadTitle === null ||
         activeChildTitle === null ||
@@ -134,9 +143,12 @@ describe("Sidebar shell snapshot hydration", () => {
       expect(nonTextHeaderChildren.length).toBe(1);
       const completedChevron = nonTextHeaderChildren[0]!;
 
-      // Strict left-to-right hierarchy: TOPICS toggle <= Lead toggle < Completed chevron < label === active child title.
+      // Strict left-to-right hierarchy: TOPICS toggle === THREADS toggle === Lead toggle < Completed chevron < label === active child title.
       expect(topicsToggle.frame.x <= leadToggle.x).toBe(true);
       expect(topicsToggle.frame.x).toBe(leadToggle.x);
+      expect(threadsToggle.frame.x).toBe(topicsToggle.frame.x);
+      expect(threadsLabel.frame.x).toBe(topicsLabel.frame.x);
+      expect(threadsLabel.frame.x).toBe(leadTitle.frame.x);
       expect(completedChevron.frame.x > leadToggle.x).toBe(true);
       expect(completedLabel.frame.x).toBe(activeChildTitle.frame.x);
       expect(leadTitle.frame.x).toBe(activeChildTitle.frame.x);
@@ -147,7 +159,8 @@ describe("Sidebar shell snapshot hydration", () => {
         true,
       );
 
-      // Right-edge alignment across TOPICS "+", Completed archive button, and hovered thread row action.
+      // Right-edge alignment across TOPICS "+", THREADS "+", Completed archive button, and hovered thread row action.
+      expect(Math.abs(rightEdge(newTopicBtn) - rightEdge(newThreadSectionBtn)) <= 2).toBe(true);
       expect(Math.abs(rightEdge(newTopicBtn) - rightEdge(completedArchive.frame)) <= 2).toBe(true);
       await app.hover("id:thread-thread-normal-1");
       await app.waitFor("id:archive-thread-thread-normal-1");
@@ -214,6 +227,56 @@ describe("Sidebar shell snapshot hydration", () => {
       await app.press(`id:${completedHeader.testID}`);
       expect(app.count("id:thread-thread-completed-1")).toBe(0);
       expect(app.texts("id:active-thread")).toContain("thread-completed-1");
+    } finally {
+      app.dispose();
+    }
+  });
+
+  test("renders semantic Topic status instead of relative timestamps and collapses/expands THREADS (auto-expanding on search)", async () => {
+    const app = await open("./sidebarHydration.fixture.tsx", {
+      platform: "linux",
+      width: 400,
+      height: 800,
+    });
+    try {
+      await app.waitFor("id:sidebar-topic-topic-1");
+      await app.waitFor("id:sidebar-threads-section");
+      await app.waitFor("id:thread-thread-normal-1");
+
+      // Topic Lead rows show semantic live status (Running / Idle) instead of timestamps.
+      await app.waitFor("id:topic-status-topic-1");
+      await app.waitFor("id:topic-status-topic-2");
+      expect(app.texts("id:topic-status-topic-1")).toContain("Running");
+      expect(app.texts("id:topic-status-topic-2")).toContain("Idle");
+      const status1 = frameOf(app, "topic-status-topic-1");
+      const status2 = frameOf(app, "topic-status-topic-2");
+      expect(Math.abs((status1.x + status1.width) - (status2.x + status2.width)) <= 2).toBe(true);
+      expect(app.texts("id:sidebar-threads-toggle")).toEqual(["THREADS1"]);
+      expect(app.texts()).toContain("THREADS");
+      expect(app.texts()).toContain("1");
+      // Confirm Topic Lead rows do not render a relative timestamp while the regular thread still does.
+      const relativeTimeRe = /^\d+[mhd]$|^now$/;
+      const topicRowTexts = [
+        ...app.texts("id:sidebar-topic-topic-1"),
+        ...app.texts("id:sidebar-topic-topic-2"),
+        ...app.texts("id:topic-status-topic-1"),
+        ...app.texts("id:topic-status-topic-2"),
+      ];
+      expect(topicRowTexts.some((t) => relativeTimeRe.test(t))).toBe(false);
+      // Only the single non-Topic regular thread (topic-1 worker is running, both Topic Leads show status) has a relative timestamp.
+      expect(app.texts().filter((t) => relativeTimeRe.test(t)).length).toBe(1);
+
+      // Collapsing THREADS hides standalone threads; expanding shows them again.
+      await app.press("id:sidebar-threads-toggle");
+      expect(app.count("id:thread-thread-normal-1")).toBe(0);
+      await app.press("id:sidebar-threads-toggle");
+      await app.waitFor("id:thread-thread-normal-1");
+
+      // Searching while THREADS is collapsed auto-expands matching standalone threads.
+      await app.press("id:sidebar-threads-toggle");
+      expect(app.count("id:thread-thread-normal-1")).toBe(0);
+      await app.type("id:sidebar-search", "Normal");
+      await app.waitFor("id:thread-thread-normal-1");
     } finally {
       app.dispose();
     }

@@ -44,6 +44,64 @@ export interface TopicLeadMeta {
   readonly isStale: boolean;
 }
 
+export type TopicLeadStatusKind = "running" | "waiting" | "paused" | "idle";
+
+export interface TopicLeadStatusPresentation {
+  readonly kind: TopicLeadStatusKind;
+  readonly label: string;
+  readonly tooltip: string;
+  readonly accessibilityLabel: string;
+  readonly dotClass: string;
+  readonly textClass: string;
+}
+
+export function resolveTopicLeadStatus(
+  meta: Pick<TopicLeadMeta, "isRunning" | "isWaitingApproval" | "attentionCount" | "topic">,
+): TopicLeadStatusPresentation {
+  if (meta.isRunning) {
+    return {
+      kind: "running",
+      label: "Running",
+      tooltip: "Running",
+      accessibilityLabel: "Status: Running",
+      dotClass: "bg-emerald-500",
+      textClass: "text-emerald-600 dark:text-emerald-400",
+    };
+  }
+  if (meta.isWaitingApproval || meta.attentionCount > 0) {
+    const waitingLabel =
+      meta.attentionCount > 0
+        ? `Waiting for approval (${meta.attentionCount})`
+        : "Waiting for approval";
+    return {
+      kind: "waiting",
+      label: "Waiting",
+      tooltip: waitingLabel,
+      accessibilityLabel: `Status: ${waitingLabel}`,
+      dotClass: "bg-amber-500",
+      textClass: "text-amber-600 dark:text-amber-400",
+    };
+  }
+  if (meta.topic.automationPaused) {
+    return {
+      kind: "paused",
+      label: "Paused",
+      tooltip: "Automation paused",
+      accessibilityLabel: "Status: Paused",
+      dotClass: "bg-muted-foreground/50",
+      textClass: "text-muted-foreground",
+    };
+  }
+  return {
+    kind: "idle",
+    label: "Idle",
+    tooltip: "Idle",
+    accessibilityLabel: "Status: Idle",
+    dotClass: "bg-muted-foreground/35",
+    textClass: "text-muted-foreground/70",
+  };
+}
+
 export interface TopicSidebarEntryInput {
   readonly environmentId: EnvironmentId;
   readonly environmentName: string;
@@ -685,6 +743,12 @@ export type SidebarListRow =
       readonly showArchived: boolean;
     }
   | {
+      readonly kind: "threads_section_header";
+      readonly key: "sec:threads";
+      readonly count: number;
+      readonly collapsed: boolean;
+    }
+  | {
       readonly kind: "topic_completed_header";
       readonly key: string;
       readonly completed: TopicCompletedShelfMeta;
@@ -824,6 +888,7 @@ export interface BuildSidebarListRowsInput {
   readonly hasNewThreadTarget: boolean;
   readonly defaultEnvId: EnvironmentId | null;
   readonly unifiedSections: SidebarThreadSectionPartition;
+  readonly unifiedThreadsCollapsed?: boolean;
   readonly unifiedSnoozedExpanded: boolean;
   readonly unifiedSettledExpanded: boolean;
   readonly visibleProjectGroups: readonly SidebarProjectGroup[];
@@ -878,25 +943,29 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
     return rows;
   }
 
-  if (input.topicsSection !== undefined && input.topicsSection.showHeader) {
+  const topicsHeaderShown =
+    input.topicsSection !== undefined && input.topicsSection.showHeader;
+  const threadsCollapsed = !searching && (input.unifiedThreadsCollapsed ?? false);
+
+  if (topicsHeaderShown) {
     rows.push({
       kind: "topics_section_header",
       key: "sec:topics",
-      count: input.topicsSection.totalCount,
-      collapsed: input.topicsSection.collapsed,
-      showArchived: input.topicsSection.showArchived,
+      count: input.topicsSection!.totalCount,
+      collapsed: input.topicsSection!.collapsed,
+      showArchived: input.topicsSection!.showArchived,
     });
-    if (!input.topicsSection.collapsed) {
-      if (input.topicsSection.rows.length === 0) {
-        if (input.topicsSection.showEmptyState) {
+    if (!input.topicsSection!.collapsed) {
+      if (input.topicsSection!.rows.length === 0) {
+        if (input.topicsSection!.showEmptyState) {
           rows.push({
             kind: "topics_empty",
             key: "empty:topics",
-            showArchived: input.topicsSection.showArchived,
+            showArchived: input.topicsSection!.showArchived,
           });
         }
       } else {
-        for (const item of input.topicsSection.rows) {
+        for (const item of input.topicsSection!.rows) {
           if (isTopicCompletedHeaderItem(item)) {
             rows.push({
               kind: "topic_completed_header",
@@ -950,6 +1019,19 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
     if (input.threadFilter === "all") {
       const { pinned, active, snoozed, settled, visibleSettled, remainingSettledCount, archived } =
         input.unifiedSections;
+      const standaloneCount = pinned.length + active.length + snoozed.length + settled.length;
+
+      if (topicsHeaderShown && standaloneCount > 0) {
+        rows.push({
+          kind: "threads_section_header",
+          key: "sec:threads",
+          count: standaloneCount,
+          collapsed: threadsCollapsed,
+        });
+        if (threadsCollapsed) {
+          return rows;
+        }
+      }
 
       if (pinned.length > 0) {
         rows.push({
@@ -1083,7 +1165,19 @@ export function buildSidebarListRows(input: BuildSidebarListRowsInput): SidebarL
     }
 
     // Unified filtered view
-    if (input.unifiedSections.filtered.length === 0) {
+    const filteredCount = input.unifiedSections.filtered.length;
+    if (topicsHeaderShown && filteredCount > 0) {
+      rows.push({
+        kind: "threads_section_header",
+        key: "sec:threads",
+        count: filteredCount,
+        collapsed: threadsCollapsed,
+      });
+      if (threadsCollapsed) {
+        return rows;
+      }
+    }
+    if (filteredCount === 0) {
       rows.push({
         kind: "empty_state",
         key: "empty:filtered",

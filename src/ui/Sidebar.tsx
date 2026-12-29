@@ -122,6 +122,7 @@ import {
   type SidebarThreadListMode,
   type WebStorageLike,
 } from "./sidebarOrganization";
+import { SidebarSectionHeader, TopicStatusIndicator } from "./sidebarChrome";
 import { resolveSidebarThreadPullRequest } from "./sidebarPullRequest";
 import {
   archiveTopicCompletedThreads,
@@ -508,6 +509,7 @@ export function Sidebar(props: SidebarProps) {
   };
   const newTopicDialogOpen = signal(false);
   const topicsCollapsed = signal(false);
+  const threadsCollapsed = signal(false);
   const expandedCompletedTopics = signal<Record<string, boolean>>({});
   const expandedCompletedTopicKeys = computed<ReadonlySet<string>>(() => {
     const record = expandedCompletedTopics();
@@ -1545,6 +1547,9 @@ export function Sidebar(props: SidebarProps) {
       (entry) => !topicLeadThreadKeys().has(entry.key),
     );
     if (isUnifiedMode()) {
+      if (threadsCollapsed() && searchQuery().trim() === "") {
+        return topicWorkers;
+      }
       return [
         ...topicWorkers,
         ...getVisibleUnifiedEntries(unifiedSections(), {
@@ -2491,6 +2496,7 @@ export function Sidebar(props: SidebarProps) {
       hasNewThreadTarget: newThreadTarget() !== null,
       defaultEnvId: defaultEnvId(),
       unifiedSections: unifiedSections(),
+      unifiedThreadsCollapsed: threadsCollapsed(),
       unifiedSnoozedExpanded: unifiedSnoozedExpanded(),
       unifiedSettledExpanded: unifiedSettledExpanded(),
       visibleProjectGroups: visibleProjectGroups(),
@@ -3450,56 +3456,63 @@ export function Sidebar(props: SidebarProps) {
                   () => row() as Extract<SidebarListRow, { kind: "topics_section_header" }>,
                 );
                 return (
-                  <View
+                  <SidebarSectionHeader
                     testID="sidebar-topics-section"
-                    class="flex-row items-center justify-between pl-1.5 pr-0.5 py-1"
+                    toggleTestID="sidebar-topics-toggle"
+                    label="Topics"
+                    count={() => header().count}
+                    collapsed={() => header().collapsed}
+                    recycleKey="sec:topics:toggle"
+                    onToggle={() => topicsCollapsed.update((v) => !v)}
                   >
-                    <View
-                      role="button"
-                      focusable
-                      onPress={() => topicsCollapsed.update((v) => !v)}
-                      class="flex-row items-center gap-1.5"
-                      testID="sidebar-topics-toggle"
-                    >
-                      <View class="size-4 shrink-0 items-center justify-center">
-                        <UiIcon
-                          name="chevronRight"
-                          rotateDeg={() => resolveChevronRotateDeg(!header().collapsed)}
-                          recycleKey={() => "sec:topics:toggle"}
-                          class="size-3 shrink-0 tint-muted-foreground"
-                        />
-                      </View>
-                      <Text class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                        Topics
-                      </Text>
-                      <If when={header().count > 0}>
-                        <Text class="text-[11px] text-muted-foreground/80">
-                          {`${header().count}`}
-                        </Text>
-                      </If>
-                    </View>
-                    <View class="flex-row items-center gap-1">
-                      <Button
-                        variant={props.activePage?.() === "all-topics" ? "secondary" : "ghost"}
-                        size="xs"
-                        label="All"
-                        class="h-5 px-1.5 text-[10px]"
-                        onPress={() =>
-                          props.onOpenPage?.(
-                            props.activePage?.() === "all-topics" ? "chat" : "all-topics",
-                          )
-                        }
-                        testID="sidebar-all-topics"
-                      />
-                      <UiIconButton
-                        icon="plus"
-                        size="xs"
-                        accessibilityLabel="New Topic"
-                        onPress={() => newTopicDialogOpen.set(true)}
-                        testID="sidebar-new-topic"
-                      />
-                    </View>
-                  </View>
+                    <Button
+                      variant={props.activePage?.() === "all-topics" ? "secondary" : "ghost"}
+                      size="xs"
+                      label="All"
+                      class="h-5 px-1.5 text-[10px]"
+                      onPress={() =>
+                        props.onOpenPage?.(
+                          props.activePage?.() === "all-topics" ? "chat" : "all-topics",
+                        )
+                      }
+                      testID="sidebar-all-topics"
+                    />
+                    <UiIconButton
+                      icon="plus"
+                      size="xs"
+                      accessibilityLabel="New Topic"
+                      onPress={() => newTopicDialogOpen.set(true)}
+                      testID="sidebar-new-topic"
+                    />
+                  </SidebarSectionHeader>
+                );
+              }}
+            </If>
+
+            <If when={row().kind === "threads_section_header"}>
+              {() => {
+                const header = computed(
+                  () => row() as Extract<SidebarListRow, { kind: "threads_section_header" }>,
+                );
+                return (
+                  <SidebarSectionHeader
+                    testID="sidebar-threads-section"
+                    toggleTestID="sidebar-threads-toggle"
+                    label="Threads"
+                    count={() => header().count}
+                    collapsed={() => header().collapsed}
+                    recycleKey="sec:threads:toggle"
+                    onToggle={() => threadsCollapsed.update((v) => !v)}
+                  >
+                    <UiIconButton
+                      icon="plus"
+                      size="xs"
+                      disabled={newThreadTarget() === null}
+                      accessibilityLabel="New Thread"
+                      onPress={createGlobalThread}
+                      testID="sidebar-threads-new"
+                    />
+                  </SidebarSectionHeader>
                 );
               }}
             </If>
@@ -5145,18 +5158,7 @@ function ThreadRow(props: ThreadRowProps) {
           props.registry.getThreadPullRequest(props.environmentId(), thread().id),
         ),
   );
-  const effectiveStatus = computed<ThreadStatus>(() => {
-    const meta = topicLead();
-    if (meta === undefined) return thread().status;
-    if (meta.isRunning) return "running";
-    if (meta.isWaitingApproval) return "waiting_approval";
-    return thread().status;
-  });
-  const effectiveActivity = computed(() => {
-    const meta = topicLead();
-    return meta !== undefined ? meta.activeActivity : thread().activeActivity;
-  });
-  const statusBadge = computed(() => threadStatusBadge(effectiveStatus()));
+  const statusBadge = computed(() => threadStatusBadge(thread().status));
   const branchLabel = computed(() =>
     isTopicLead() ? null : visibleBranchLabel(thread()),
   );
@@ -5560,7 +5562,8 @@ function ThreadRow(props: ThreadRowProps) {
                     classList={{
                       "flex-1": !isTopicLead(),
                       shrink: isTopicLead(),
-                      "font-medium text-sidebar-accent-foreground": active() || isTopicLead(),
+                      "font-semibold text-sidebar-accent-foreground": isTopicLead(),
+                      "font-medium text-sidebar-accent-foreground": active() && !isTopicLead(),
                       "text-sidebar-foreground/85": !active() && !isTopicLead(),
                     }}
                   >
@@ -5592,9 +5595,6 @@ function ThreadRow(props: ThreadRowProps) {
                       <>
                         <If when={meta().attentionCount > 0}>
                           <Badge variant="destructive" label={`${meta().attentionCount}`} />
-                        </If>
-                        <If when={meta().topic.automationPaused}>
-                          <Badge variant="secondary" label="Paused" />
                         </If>
                         <If when={meta().isStale}>
                           <Badge variant="outline" label="Stale" />
@@ -5763,21 +5763,26 @@ function ThreadRow(props: ThreadRowProps) {
               "opacity-100": !showQuickActions() || inSelectionMode(),
             }}
           >
-            <If when={effectiveStatus() === "running"}>
-              <ThreadActivityIndicator
-                threadId={thread().id}
-                activity={effectiveActivity()}
-              />
+            <If when={topicLead()}>
+              {(meta) => <TopicStatusIndicator meta={meta} />}
             </If>
-            <If when={effectiveStatus() !== "running" && statusBadge() !== null}>
-              <Text class={`shrink-0 text-xs font-medium tabular-nums ${statusBadge()!.className}`}>
-                {statusBadge()!.label}
-              </Text>
-            </If>
-            <If when={statusBadge() === null}>
-              <Text class="shrink-0 text-xs tabular-nums text-muted-foreground/70">
-                {formatRelativeShort(thread().updatedAt)}
-              </Text>
+            <If when={!isTopicLead()}>
+              <If when={thread().status === "running"}>
+                <ThreadActivityIndicator
+                  threadId={thread().id}
+                  activity={thread().activeActivity}
+                />
+              </If>
+              <If when={thread().status !== "running" && statusBadge() !== null}>
+                <Text class={`shrink-0 text-xs font-medium tabular-nums ${statusBadge()!.className}`}>
+                  {statusBadge()!.label}
+                </Text>
+              </If>
+              <If when={statusBadge() === null}>
+                <Text class="shrink-0 text-xs tabular-nums text-muted-foreground/70">
+                  {formatRelativeShort(thread().updatedAt)}
+                </Text>
+              </If>
             </If>
           </View>
 
