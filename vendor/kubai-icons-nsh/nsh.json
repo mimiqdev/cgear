@@ -1,0 +1,7 @@
+{
+  "exports": {
+    "kubai-icons-nsh/line": "tsx/line.ts",
+    "kubai-icons-nsh/duotone": "tsx/duotone.ts",
+    "kubai-icons-nsh/layered": "tsx/layered.ts"
+  }
+}
