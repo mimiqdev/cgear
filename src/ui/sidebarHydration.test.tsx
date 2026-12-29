@@ -68,7 +68,7 @@ describe("Sidebar shell snapshot hydration", () => {
     }
   });
 
-  test("left-aligns Topic Completed header and indents it with child rows", async () => {
+  test("aligns sidebar left/right rails and nests expanded Completed children inside Completed header", async () => {
     const app = await open("./sidebarHydration.fixture.tsx", {
       platform: "linux",
       width: 400,
@@ -77,6 +77,7 @@ describe("Sidebar shell snapshot hydration", () => {
     try {
       await app.waitFor("id:sidebar-topic-topic-1");
       await app.waitFor("id:thread-thread-worker-1");
+      await app.waitFor("id:thread-thread-normal-1");
       const findNode = (predicate: (node: ReturnType<App["layoutTree"]>[number]) => boolean) => {
         const pending = [...app.layoutTree()];
         for (let node = pending.pop(); node !== undefined; node = pending.pop()) {
@@ -85,35 +86,75 @@ describe("Sidebar shell snapshot hydration", () => {
         }
         return null;
       };
+      const firstTextNode = (node: ReturnType<App["layoutTree"]>[number]) => {
+        const pending = [node];
+        for (let cur = pending.shift(); cur !== undefined; cur = pending.shift()) {
+          if (cur.type === "text") return cur;
+          pending.push(...cur.children);
+        }
+        return null;
+      };
+      const rightEdge = (frame: { x: number; width: number }) => frame.x + frame.width;
+
+      const topicsToggle = findNode((node) => node.testID === "sidebar-topics-toggle");
       const completedHeader = findNode((node) =>
         (node.testID ?? "").startsWith("sidebar-topic-completed-header-"),
       );
+      const completedArchive = findNode((node) =>
+        (node.testID ?? "").startsWith("sidebar-topic-archive-completed-"),
+      );
+      if (topicsToggle === null) {
+        throw new Error("sidebar-topics-toggle is not on screen");
+      }
       if (completedHeader === null) {
         throw new Error("sidebar-topic-completed-header is not on screen");
       }
-      const leadToggle = frameOf(app, "thread-toggle-thread-lead-1");
-      const activeChildRow = frameOf(app, "thread-thread-worker-1");
-      const completedLabel = completedHeader.children.find((child) => child.type === "text");
-      if (completedLabel === undefined) {
-        throw new Error("Completed (N) label node is not inside completed header");
+      if (completedArchive === null) {
+        throw new Error("sidebar-topic-archive-completed is not on screen");
       }
-      const firstHeaderChild = completedHeader.children.reduce(
-        (leftmost, child) => (child.frame.x < leftmost.frame.x ? child : leftmost),
-        completedHeader.children[0]!,
-      );
-      // Chevron (leftmost child inside Completed header) aligns with child rows, never centered.
-      expect(firstHeaderChild.frame.x).toBe(activeChildRow.x);
-      expect(activeChildRow.x > leadToggle.x).toBe(true);
+      const newTopicBtn = frameOf(app, "sidebar-new-topic");
+      const leadToggle = frameOf(app, "thread-toggle-thread-lead-1");
+      const leadTitle = firstTextNode(findNode((node) => node.testID === "sidebar-topic-topic-1")!);
+      const activeChildNode = findNode((node) => node.testID === "thread-thread-worker-1")!;
+      const activeChildTitle = firstTextNode(activeChildNode);
+      const completedLabel = completedHeader.children.find((child) => child.type === "text");
+      const nonTextHeaderChildren = completedHeader.children.filter((child) => child.type !== "text");
+      if (leadTitle === null || activeChildTitle === null || completedLabel === undefined) {
+        throw new Error("Expected title nodes are missing");
+      }
+      // Completed header renders only the chevron + label (no redundant check icon).
+      expect(nonTextHeaderChildren.length).toBe(1);
+      const completedChevron = nonTextHeaderChildren[0]!;
+
+      // Strict left-to-right hierarchy: TOPICS toggle <= Lead toggle < Completed chevron < label === active child title.
+      expect(topicsToggle.frame.x <= leadToggle.x).toBe(true);
+      expect(topicsToggle.frame.x).toBe(leadToggle.x);
+      expect(completedChevron.frame.x > leadToggle.x).toBe(true);
+      expect(completedLabel.frame.x).toBe(activeChildTitle.frame.x);
+      expect(leadTitle.frame.x).toBe(activeChildTitle.frame.x);
       expect(completedLabel.frame.x < completedHeader.frame.x + completedHeader.frame.width / 2).toBe(
         true,
       );
 
-      // Expanding reveals completed child aligned with active child rows.
+      // Right-edge alignment across TOPICS "+", Completed archive button, and hovered thread row action.
+      expect(Math.abs(rightEdge(newTopicBtn) - rightEdge(completedArchive.frame)) <= 2).toBe(true);
+      await app.hover("id:thread-thread-normal-1");
+      await app.waitFor("id:archive-thread-thread-normal-1");
+      const normalArchiveBtn = frameOf(app, "archive-thread-thread-normal-1");
+      expect(Math.abs(rightEdge(completedArchive.frame) - rightEdge(normalArchiveBtn)) <= 2).toBe(
+        true,
+      );
+
+      // Expanding reveals completed child nested strictly inside Completed (N) label.
       await app.press(`id:${completedHeader.testID}`);
       await app.waitFor("id:thread-thread-completed-1");
-      const completedChildRow = frameOf(app, "thread-thread-completed-1");
-      expect(completedChildRow.x).toBe(activeChildRow.x);
-      expect(completedChildRow.y > completedHeader.frame.y).toBe(true);
+      const completedChildNode = findNode((node) => node.testID === "thread-thread-completed-1")!;
+      const completedChildTitle = firstTextNode(completedChildNode);
+      if (completedChildTitle === null) {
+        throw new Error("Completed child title node is missing");
+      }
+      expect(completedChildTitle.frame.x > completedLabel.frame.x).toBe(true);
+      expect(completedChildNode.frame.y > completedHeader.frame.y).toBe(true);
 
       // Selecting the completed child keeps it below Completed (1) with the count unchanged.
       await app.press("id:thread-thread-completed-1");

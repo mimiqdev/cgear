@@ -249,11 +249,16 @@ export interface SidebarProps {
 
 const THEME_CYCLE: readonly ThemePreference[] = ["system", "dark", "light"];
 const DEFAULT_BRANCH_NAMES = new Set(["main", "master"]);
-const UNIFIED_ROW_PADDING_LEFT_PX = 14;
+const UNIFIED_ROW_PADDING_LEFT_PX = 10;
+const TOPIC_LEAD_PADDING_LEFT_PX = 6;
+const TOPIC_CHILD_PADDING_LEFT_PX = 28;
 const THREAD_DEPTH_INDENT_PX = 14;
 const TOPIC_COMPLETED_BUTTON_PADDING_X_PX = 6;
+const TOPIC_COMPLETED_ICON_AND_GAP_PX = 14;
 const TOPIC_COMPLETED_ROW_PADDING_LEFT_PX =
-  UNIFIED_ROW_PADDING_LEFT_PX + THREAD_DEPTH_INDENT_PX - TOPIC_COMPLETED_BUTTON_PADDING_X_PX;
+  TOPIC_CHILD_PADDING_LEFT_PX -
+  TOPIC_COMPLETED_BUTTON_PADDING_X_PX -
+  TOPIC_COMPLETED_ICON_AND_GAP_PX;
 
 function nextTheme(current: ThemePreference): ThemePreference {
   const index = THEME_CYCLE.indexOf(current);
@@ -3447,7 +3452,7 @@ export function Sidebar(props: SidebarProps) {
                 return (
                   <View
                     testID="sidebar-topics-section"
-                    class="flex-row items-center justify-between px-1 py-1"
+                    class="flex-row items-center justify-between pl-1.5 pr-0.5 py-1"
                   >
                     <View
                       role="button"
@@ -3456,12 +3461,14 @@ export function Sidebar(props: SidebarProps) {
                       class="flex-row items-center gap-1.5"
                       testID="sidebar-topics-toggle"
                     >
-                      <UiIcon
-                        name="chevronRight"
-                        rotateDeg={() => resolveChevronRotateDeg(!header().collapsed)}
-                        recycleKey={() => "sec:topics:toggle"}
-                        class="size-3 shrink-0 tint-muted-foreground"
-                      />
+                      <View class="size-4 shrink-0 items-center justify-center">
+                        <UiIcon
+                          name="chevronRight"
+                          rotateDeg={() => resolveChevronRotateDeg(!header().collapsed)}
+                          recycleKey={() => "sec:topics:toggle"}
+                          class="size-3 shrink-0 tint-muted-foreground"
+                        />
+                      </View>
                       <Text class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
                         Topics
                       </Text>
@@ -3525,7 +3532,7 @@ export function Sidebar(props: SidebarProps) {
                 return (
                   <View
                     testID={`sidebar-topic-completed-row-${safeDomToken(shelfKey())}`}
-                    class="h-6 w-full flex-row items-center gap-0.5 pr-1"
+                    class="h-6 w-full flex-row items-center gap-0.5 pr-0.5"
                     style={{ paddingLeft: TOPIC_COMPLETED_ROW_PADDING_LEFT_PX }}
                   >
                     <Button
@@ -3548,10 +3555,6 @@ export function Sidebar(props: SidebarProps) {
                         rotateDeg={() => resolveChevronRotateDeg(meta().expanded)}
                         recycleKey={() => header().key}
                         class="size-2.5 shrink-0 tint-muted-foreground"
-                      />
-                      <UiIcon
-                        name="check"
-                        class="size-3 shrink-0 tint-muted-foreground/80"
                       />
                       <Text class="truncate text-[11px] font-medium text-muted-foreground">
                         {`Completed (${meta().count})`}
@@ -4083,7 +4086,7 @@ export function Sidebar(props: SidebarProps) {
                     environmentName={computed(() => tRow().environmentName)}
                     environmentLabel={computed(() => tRow().environmentLabel)}
                     inset={computed(() =>
-                      isTopicRow() ? ("unified" as const) : ("folder" as const),
+                      isTopicRow() ? ("topic" as const) : ("folder" as const),
                     )}
                     scopeKey={computed(() => tRow().scopeKey)}
                     row={computed(() => tRow().row)}
@@ -5009,7 +5012,7 @@ interface ThreadRowProps {
   environmentName: Accessor<string>;
   environmentLabel?: Accessor<string | undefined>;
   projectLabel?: Accessor<string | undefined>;
-  inset?: Accessor<"folder" | "unified">;
+  inset?: Accessor<"folder" | "unified" | "topic">;
   scopeKey: Accessor<string>;
   row: Accessor<ThreadTreeRow>;
   runningSubagentCount: Accessor<number>;
@@ -5049,16 +5052,24 @@ function ThreadRow(props: ThreadRowProps) {
     isTopicLead() ? null : (props.environmentLabel?.() ?? null),
   );
   const isUnifiedInset = computed(() => props.inset?.() === "unified");
+  const isTopicInset = computed(() => props.inset?.() === "topic");
+  const isFlatInset = computed(() => isUnifiedInset() || isTopicInset());
   const inSelectionMode = computed(
     () => props.selection.selectionMode() && !isTopicLead(),
   );
   const depthIndentPx = computed(() => Math.min(depth(), 4) * THREAD_DEPTH_INDENT_PX);
   const rowPaddingLeft = computed(() => {
     if (inSelectionMode()) return 8 + depthIndentPx();
+    if (isTopicInset()) {
+      if (depth() === 0) return TOPIC_LEAD_PADDING_LEFT_PX;
+      return TOPIC_CHILD_PADDING_LEFT_PX + (Math.min(depth(), 4) - 1) * THREAD_DEPTH_INDENT_PX;
+    }
     if (isUnifiedInset()) return UNIFIED_ROW_PADDING_LEFT_PX + depthIndentPx();
     return depth() === 0 ? 32 : 30 + depthIndentPx();
   });
-  const unreadDotLeft = computed(() => (isUnifiedInset() ? 5 : 16) + depthIndentPx());
+  const unreadDotLeft = computed(() =>
+    isFlatInset() ? Math.max(0, rowPaddingLeft() - 8) : 16 + depthIndentPx(),
+  );
   const threadKey = computed(() => threadIdentityKey(props.environmentId(), thread().id));
   const threadDomId = computed(() => safeDomToken(threadKey()));
   effect(() => {
@@ -5423,8 +5434,8 @@ function ThreadRow(props: ThreadRowProps) {
       <View
         class="relative h-9 rounded-lg flex-row items-center gap-1.5 transition"
         classList={{
-          "pr-2.5": !isUnifiedInset() || inSelectionMode(),
-          "pr-2": isUnifiedInset() && !inSelectionMode(),
+          "pr-2.5": !isFlatInset() || inSelectionMode(),
+          "pr-0.5": isFlatInset() && !inSelectionMode(),
           "bg-primary/12 ring-1 ring-inset ring-primary/50 text-sidebar-accent-foreground":
             selected(),
           "ring-2 ring-primary":
@@ -5742,6 +5753,7 @@ function ThreadRow(props: ThreadRowProps) {
           <View
             class="flex-row items-center justify-end transition-opacity"
             classList={{
+              "pr-1.5": isFlatInset() && !inSelectionMode(),
               "opacity-0": showQuickActions() && !inSelectionMode(),
               "opacity-100": !showQuickActions() || inSelectionMode(),
             }}

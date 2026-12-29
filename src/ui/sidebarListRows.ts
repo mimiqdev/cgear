@@ -618,7 +618,7 @@ export function buildTopicSectionItems(input: BuildTopicTreeRowsInput): TopicSec
         });
         if (expanded) {
           for (const child of completedChildren) {
-            walk(child, depth + 1, visited);
+            walk(child, depth + 2, visited);
           }
         }
       }
